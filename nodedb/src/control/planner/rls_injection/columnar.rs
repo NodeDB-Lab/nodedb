@@ -26,15 +26,20 @@ pub(super) fn inject_columnar(ctx: &RlsCtx<'_>, op: &mut ColumnarOp) -> crate::R
              no row filter",
         ),
 
-        // Always ship the write predicate: plain inserts/upserts must also check
-        // any existing row replaced at the key, and `ON CONFLICT DO UPDATE`
-        // checks both any replaced row and the merged post-image.
+        // Plain insert: admit incoming rows upfront so violating pushes fail
+        // with a Control-Plane authz refusal, and always ship the predicate so
+        // the Data Plane checks replaced rows and conflict merges.
         ColumnarOp::Insert {
             collection,
+            payload,
+            on_conflict_updates,
             rls_write_check,
             rls_filters,
             ..
         } => {
+            if on_conflict_updates.is_empty() {
+                ctx.admit_write_batch(collection, payload)?;
+            }
             ctx.set_write_check(collection, rls_write_check)?;
             ctx.set_post_filters(collection, rls_filters)
         }
@@ -289,10 +294,11 @@ mod tests {
         }
     }
 
-    /// A columnar insert (plain `Insert`, `Put`, `InsertIfAbsent`,
-    /// `InsertUnique`) ships the compiled write predicate to the Data Plane
-    /// so the gate evaluates both the incoming image and any existing row
-    /// replaced at the key.
+    /// A plain columnar insert (`Insert`, `Put`, `InsertIfAbsent`,
+    /// `InsertUnique`) admits conforming incoming rows upfront and ships the
+    /// compiled write predicate to the Data Plane so the gate also checks any
+    /// existing row replaced at the key, while rejecting violating rows
+    /// immediately.
     #[test]
     fn columnar_insert_carries_the_write_predicate() {
         let store = store_with_write_policy("events");
@@ -308,7 +314,7 @@ mod tests {
                     nodedb_types::DatabaseId::DEFAULT,
                     "events",
                 ),
-                payload: rows(&["42", "99"]),
+                payload: rows(&["42", "42"]),
                 format: "msgpack".into(),
                 intent,
                 on_conflict_updates: Vec::new(),
@@ -327,7 +333,64 @@ mod tests {
                 write_check(&plan).has_predicate(),
                 "{intent:?} must carry the write predicate to the Data Plane"
             );
+
+            let mut violating = PhysicalPlan::Columnar(ColumnarOp::Insert {
+                collection: nodedb_types::QualifiedCollection::new(
+                    nodedb_types::DatabaseId::DEFAULT,
+                    "events",
+                ),
+                payload: rows(&["42", "99"]),
+                format: "msgpack".into(),
+                intent,
+                on_conflict_updates: Vec::new(),
+                surrogates: Vec::new(),
+                schema_bytes: Vec::new(),
+                provenance: None,
+                wal_lsn: None,
+                system_from: None,
+                restored_versions: Vec::new(),
+                rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+                returning: None,
+                rls_filters: Vec::new(),
+            });
+            assert!(
+                matches!(
+                    inject(&mut violating, &store),
+                    Err(crate::Error::RejectedAuthz { .. })
+                ),
+                "{intent:?} with a violating row must fail upfront"
+            );
         }
+    }
+
+    /// A payload that is not a decodable row batch fails closed rather than
+    /// being waved through as "not rows".
+    #[test]
+    fn an_undecodable_insert_payload_is_rejected_under_a_write_policy() {
+        let store = store_with_write_policy("events");
+        let mut plan = PhysicalPlan::Columnar(ColumnarOp::Insert {
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "events",
+            ),
+            payload: vec![0xC1],
+            format: "msgpack".into(),
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: Vec::new(),
+            surrogates: Vec::new(),
+            schema_bytes: Vec::new(),
+            provenance: None,
+            wal_lsn: None,
+            system_from: None,
+            restored_versions: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(matches!(
+            inject(&mut plan, &store),
+            Err(crate::Error::RejectedAuthz { .. })
+        ));
     }
 
     /// …and with no policy the slot says so, rather than staying un-injected.
