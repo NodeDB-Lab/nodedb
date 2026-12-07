@@ -36,8 +36,8 @@ use super::engine_option::validate_engine_name;
 use super::request::CreateCollectionRequest;
 
 use super::build_flags::{
-    declare_hash_chain_columns, err, resolve_crdt_flag, validate_crdt_signing_storage,
-    validate_name,
+    authorize_dropped_collection_replace, declare_hash_chain_columns, err, resolve_crdt_flag,
+    validate_crdt_signing_storage, validate_name,
 };
 use super::build_post_create::{create_serial_sequences, log_vector_fields};
 use super::build_primary_engine::{resolve_primary_engine, vector_engine_options};
@@ -157,79 +157,25 @@ pub async fn build_and_persist(
     let existing = catalog
         .get_collection(database_id, tenant_id.as_u64(), name)
         .map_err(|error| DdlError::from_error(&error))?;
-    if let Some(existing) = existing {
-        if existing.is_active {
+    let replacing_dropped = match existing {
+        Some(ref existing) if existing.is_active => {
             return Err(err(
                 "42P07",
                 format!("{} '{name}' already exists", variant.label),
             ));
         }
-
-        // Soft-deleted collection with the same name. A re-CREATE is an
-        // explicit request for a FRESH collection, distinct from UNDROP
-        // recovery — so the old catalog row and its Data Plane storage
-        // keys must be gone before the new collection registers over the
-        // reused `{db}:{tenant}:{name}:` storage prefix. Otherwise the
-        // stale rows resurrect until the retention GC runs (days later).
-        //
-        // Purge it through the SAME replicated entry DROP ... PURGE
-        // proposes: every node removes the catalog row and reclaims every
-        // engine's storage before its applied index passes the entry, and
-        // the entry writes the purge-log row that tells sync clients holding
-        // the old incarnation to drop it, online and at their next connect.
-        //
-        // Overwriting a committed soft-deleted collection reclaims storage
-        // irreversibly via PurgeCollection, so refuse inside an open transaction.
-        let in_txn = crate::control::server::shared::session::ddl_buffer::is_active();
-        if in_txn
-            && catalog
-                .get_committed_collection(database_id, tenant_id.as_u64(), name)
-                .map_err(|error| DdlError::from_error(&error))?
-                .is_some_and(|c| !c.is_active)
-        {
-            return Err(DdlError::from_error(&crate::Error::NotInTransactionBlock {
-                statement: "CREATE COLLECTION over soft-deleted collection".into(),
-            }));
-        }
-        // The purge precedes the CREATE's catalog entry, so it needs its own
-        // audit intent when proposed immediately.
-        if !in_txn {
-            super::super::super::audit_intent::record_action_intent(
+        Some(ref existing) => {
+            authorize_dropped_collection_replace(
                 state,
                 identity,
-                Some(tenant_id),
-                &format!("CREATE COLLECTION {name} purges its soft-deleted incarnation"),
+                database_id,
+                existing,
+                variant.label,
             )?;
+            true
         }
-        let purge = crate::control::catalog_entry::CatalogEntry::PurgeCollection {
-            database_id: database_id.as_u64(),
-            tenant_id: tenant_id.as_u64(),
-            name: name.to_string(),
-            // Frozen by the proposer's stamp.
-            target_descriptor_version: 0,
-            target_hlc: nodedb_types::Hlc::ZERO,
-        };
-        // A purge buffered in an open transaction applies at COMMIT, ahead
-        // of the CREATE's own entry.
-        if let ProposeOutcome::Replicated { .. } = propose_and_apply_async(state, &purge).await?
-            && catalog
-                .get_collection(database_id, tenant_id.as_u64(), name)
-                .map_err(|error| DdlError::from_error(&error))?
-                .is_some()
-        {
-            // The reclaim queued a durable retry and the row stays until it
-            // finishes. A collection built now would register over storage
-            // the old incarnation still owns.
-            return Err(err(
-                "55006",
-                format!(
-                    "the dropped {} '{name}' is still being reclaimed; retry the CREATE once \
-                     the reclaim finishes",
-                    variant.label
-                ),
-            ));
-        }
-    }
+        None => false,
+    };
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -380,6 +326,59 @@ pub async fn build_and_persist(
         has_implicit_edges: false,
         declared_primary_key,
     };
+
+    if replacing_dropped {
+        // Soft-deleted collection with the same name. A re-CREATE is an
+        // explicit request for a FRESH collection, distinct from UNDROP
+        // recovery — so the old catalog row and its Data Plane storage keys
+        // must be gone before the new collection registers over the reused
+        // `{db}:{tenant}:{name}:` storage prefix. All validation above ran
+        // first so an invalid CREATE leaves the dropped incarnation intact.
+        //
+        // Overwriting a committed soft-deleted collection reclaims storage
+        // irreversibly via PurgeCollection, so refuse inside an open txn.
+        let in_txn = crate::control::server::shared::session::ddl_buffer::is_active();
+        if in_txn
+            && catalog
+                .get_committed_collection(database_id, tenant_id.as_u64(), name)
+                .map_err(|error| DdlError::from_error(&error))?
+                .is_some_and(|c| !c.is_active)
+        {
+            return Err(DdlError::from_error(&crate::Error::NotInTransactionBlock {
+                statement: "CREATE COLLECTION over soft-deleted collection".into(),
+            }));
+        }
+        if !in_txn {
+            super::super::super::audit_intent::record_action_intent(
+                state,
+                identity,
+                Some(tenant_id),
+                &format!("CREATE COLLECTION {name} purges its soft-deleted incarnation"),
+            )?;
+        }
+        let purge = crate::control::catalog_entry::CatalogEntry::PurgeCollection {
+            database_id: database_id.as_u64(),
+            tenant_id: tenant_id.as_u64(),
+            name: name.to_string(),
+            target_descriptor_version: 0,
+            target_hlc: nodedb_types::Hlc::ZERO,
+        };
+        if let ProposeOutcome::Replicated { .. } = propose_and_apply_async(state, &purge).await?
+            && catalog
+                .get_collection(database_id, tenant_id.as_u64(), name)
+                .map_err(|error| DdlError::from_error(&error))?
+                .is_some()
+        {
+            return Err(err(
+                "55006",
+                format!(
+                    "the dropped {} '{name}' is still being reclaimed; retry the CREATE once \
+                     the reclaim finishes",
+                    variant.label
+                ),
+            ));
+        }
+    }
 
     // The apply of a new incarnation clears the name's storage before the
     // engine registers, on every node, this one included.
