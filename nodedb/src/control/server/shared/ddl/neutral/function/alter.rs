@@ -12,7 +12,7 @@ use crate::control::state::SharedState;
 
 use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::auth_support::{require_tenant_admin, status};
+use super::super::auth_support::{require_owner_candidate, require_tenant_admin, status};
 
 /// Persisted function metadata deliberately excludes WASM bytes. Any ALTER
 /// re-proposes the complete module so followers can apply it atomically.
@@ -85,6 +85,8 @@ pub async fn alter_function(
         .get_function_in_database(database_id, tenant_id, &name)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| DdlError::new("42883", format!("function '{name}' does not exist")))?;
+
+    require_owner_candidate(state, identity, &new_owner)?;
 
     let old_owner = func.owner.clone();
     func.owner = new_owner.clone();

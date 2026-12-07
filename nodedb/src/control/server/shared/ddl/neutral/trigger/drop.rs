@@ -13,7 +13,7 @@ use crate::control::state::SharedState;
 
 use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::auth_support::{require_tenant_admin, status};
+use super::super::auth_support::{require_owner_candidate, require_tenant_admin, status};
 use super::create::emit_trigger_put;
 
 /// Existence check used by the `DROP TRIGGER IF EXISTS` guard in the neutral
@@ -169,14 +169,10 @@ async fn alter_trigger_owner(
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| DdlError::new("42704", format!("trigger '{name}' does not exist")))?;
 
-    // Do not mutate a definition until the target principal is known to
-    // exist. The tenant-admin gate in `alter_trigger` authorizes the transfer.
-    if state.credentials.get_user(&new_owner).is_none() {
-        return Err(DdlError::new(
-            "42704",
-            format!("user '{new_owner}' not found"),
-        ));
-    }
+    // Do not mutate a definition until the target principal is valid for the
+    // caller's tenant. The tenant-admin gate in `alter_trigger` authorizes the
+    // transfer.
+    require_owner_candidate(state, identity, &new_owner)?;
 
     let old_owner = trigger.owner.clone();
     trigger.owner = new_owner.clone();
