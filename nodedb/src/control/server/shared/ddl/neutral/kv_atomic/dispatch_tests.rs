@@ -44,7 +44,9 @@ fn declared_columns_are_the_lower_case_function_names() {
 fn shape_atomic_result_unwraps_incr_and_decr_to_int8_scalar() {
     let payload =
         nodedb_types::json_to_msgpack(&serde_json::json!({ "value": 13 })).expect("encode msgpack");
-    let DdlResult::Rows(shaped) = shape_atomic_result("KV_INCR", &payload).expect("incr") else {
+    let DdlResult::Rows(shaped) =
+        shape_atomic_result("KV_INCR", &payload, |text| text).expect("incr")
+    else {
         panic!("expected Rows");
     };
     assert_eq!(shaped.columns, vec!["kv_incr"]);
@@ -56,7 +58,9 @@ fn shape_atomic_result_unwraps_incr_and_decr_to_int8_scalar() {
 
     let neg_payload =
         nodedb_types::json_to_msgpack(&serde_json::json!({ "value": -5 })).expect("encode msgpack");
-    let DdlResult::Rows(decr) = shape_atomic_result("KV_DECR", &neg_payload).expect("decr") else {
+    let DdlResult::Rows(decr) =
+        shape_atomic_result("KV_DECR", &neg_payload, |text| text).expect("decr")
+    else {
         panic!("expected Rows");
     };
     assert_eq!(decr.columns, vec!["kv_decr"]);
@@ -70,7 +74,9 @@ fn shape_atomic_result_unwraps_incr_and_decr_to_int8_scalar() {
         &serde_json::json!({ "success": true, "current_value": null }),
     )
     .expect("encode msgpack");
-    let DdlResult::Rows(cas) = shape_atomic_result("KV_CAS", &cas_payload).expect("cas") else {
+    let DdlResult::Rows(cas) =
+        shape_atomic_result("KV_CAS", &cas_payload, |text| text).expect("cas")
+    else {
         panic!("expected Rows");
     };
     assert_eq!(cas.column_types, vec![DdlColType::Text]);

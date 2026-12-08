@@ -149,21 +149,18 @@ pub(crate) async fn dispatch_and_respond(
         Err(StagingGateError::Rejected { code }) => return Err(refusal_to_ddl(code.as_ref())),
     };
 
-    Ok(vec![shape_atomic_result(
-        state,
-        &gate,
-        collections,
-        func_name,
-        &payload,
-    )?])
+    // Only a single-collection reply carries a stored value to redact.
+    let redact = |text: String| match collections {
+        [collection] => redact_atomic_reply_json(state, &gate, collection, func_name, text),
+        _ => text,
+    };
+    Ok(vec![shape_atomic_result(func_name, &payload, redact)?])
 }
 
 fn shape_atomic_result(
-    state: &SharedState,
-    gate: &CollectionReadGate<'_>,
-    collections: &[&str],
     func_name: &str,
     payload: &[u8],
+    redact: impl FnOnce(String) -> String,
 ) -> Result<DdlResult, DdlError> {
     let col_name = func_name.to_lowercase();
     if matches!(func_name, "KV_INCR" | "KV_DECR") {
@@ -193,12 +190,7 @@ fn shape_atomic_result(
     }
     // The reply text is a client-facing value, so only this arm renders JSON.
     let payload_text = crate::data::executor::response_codec::decode_payload_to_json(payload);
-    let payload_text = if let [collection] = collections {
-        redact_atomic_reply_json(state, gate, collection, func_name, payload_text)
-    } else {
-        payload_text
-    };
-    Ok(single_text_col(&col_name, payload_text))
+    Ok(single_text_col(&col_name, redact(payload_text)))
 }
 
 /// Apply column redaction to the stored value field returned inside `KV_GETSET`
