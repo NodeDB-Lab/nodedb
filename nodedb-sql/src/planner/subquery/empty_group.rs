@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use nodedb_crs::CrsContext;
+use nodedb_query::EvalError;
 use nodedb_types::Value;
 use sqlparser::ast::{self, VisitMut, VisitorMut};
 
@@ -23,19 +24,30 @@ use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
 use crate::types::SqlValue;
 
+/// Result of folding a scalar subquery expression over an empty input group.
+#[derive(Debug, Clone)]
+pub(crate) enum EmptyGroupValue {
+    /// Folded to a literal-spellable SQL constant (or SQL NULL).
+    Value(SqlValue),
+    /// Evaluation hit a runtime data exception (e.g. `1 / count(*)`) or
+    /// produced a non-spellable value; keep the substituted AST so the row
+    /// evaluator raises or materializes it only when an empty group occurs.
+    RuntimeExpr(Box<ast::Expr>),
+}
+
 /// The value `expr` takes over an empty group, or `None` when the planner
-/// cannot evaluate it at plan time.
+/// cannot analyze it as an empty-group constant or deferred runtime expression.
 ///
 /// Each aggregate call in `expr` is replaced by its value over empty input,
 /// then the expression is evaluated by the row evaluator over an empty row.
-/// An aggregate inside a nested subquery belongs to that subquery and stays.
-/// A column outside every aggregate, an evaluation error, a nested subquery
-/// or a volatile call gives `None`. The caller plans the subquery first, so
-/// a malformed expression has already raised its own error.
+/// Runtime data exceptions (such as `1 / count(*)`) defer via
+/// [`EmptyGroupValue::RuntimeExpr`] so only rows with an empty inner group hit
+/// the error. A column outside every aggregate, a nested subquery, a volatile
+/// call, or an unknown function gives `None`.
 pub(crate) fn empty_group_value(
     expr: &ast::Expr,
     functions: &FunctionRegistry,
-) -> Option<SqlValue> {
+) -> Option<EmptyGroupValue> {
     let mut replaced = expr.clone();
     let _ = replaced.visit(&mut EmptyInput {
         functions,
@@ -47,10 +59,35 @@ pub(crate) fn empty_group_value(
     }
     let evaluable = crate::query_expr::convert_sql_expr(&converted).ok()?;
     let empty_row = Value::Object(HashMap::new());
-    evaluable
-        .eval(&empty_row, &CrsContext::builtin_only())
-        .ok()
-        .map(ndb_to_sql_value)
+    match evaluable.eval(&empty_row, &CrsContext::builtin_only()) {
+        Ok(val) => {
+            let sql_val = ndb_to_sql_value(val);
+            if matches!(sql_val, SqlValue::Null) || literal_expr(&sql_val).is_some() {
+                Some(EmptyGroupValue::Value(sql_val))
+            } else {
+                Some(EmptyGroupValue::RuntimeExpr(Box::new(replaced)))
+            }
+        }
+        Err(err) => match err {
+            EvalError::DivisionByZero
+            | EvalError::VectorDimensionMismatch { .. }
+            | EvalError::ArgumentType { .. }
+            | EvalError::InvalidJsonPath { .. }
+            | EvalError::NumericOverflow { .. }
+            | EvalError::Crs { .. }
+            | EvalError::MixedSrid { .. }
+            | EvalError::Transform { .. }
+            | EvalError::Geometry { .. }
+            | EvalError::ArgumentValue { .. }
+            | EvalError::InvalidTextRepresentation { .. }
+            | EvalError::InvalidDatetimeFormat { .. }
+            | EvalError::NumericFieldOverflow { .. }
+            | EvalError::OutOfRange(_)
+            | EvalError::NumericSpecialValue { .. }
+            | EvalError::MathDomain(_) => Some(EmptyGroupValue::RuntimeExpr(Box::new(replaced))),
+            EvalError::UnknownFunction { .. } => None,
+        },
+    }
 }
 
 /// Rewrites every aggregate call of the visited query level to its value
@@ -138,7 +175,10 @@ mod tests {
     }
 
     fn empty(sql: &str) -> Option<SqlValue> {
-        empty_group_value(&item(sql), &FunctionRegistry::new())
+        match empty_group_value(&item(sql), &FunctionRegistry::new()) {
+            Some(EmptyGroupValue::Value(v)) => Some(v),
+            _ => None,
+        }
     }
 
     /// `count` over no rows is 0. Every other aggregate is NULL.
@@ -183,10 +223,31 @@ mod tests {
         ));
     }
 
-    /// An evaluation error gives no value, never a guess.
+    /// A runtime data error over empty input defers to runtime evaluation.
     #[test]
-    fn an_evaluation_error_gives_no_value() {
-        assert!(empty("SELECT 1 / count(*) FROM t").is_none());
+    fn runtime_evaluation_error_defers_to_runtime_expr() {
+        let res = empty_group_value(
+            &item("SELECT 1 / count(*) FROM t"),
+            &FunctionRegistry::new(),
+        );
+        assert!(
+            matches!(res, Some(EmptyGroupValue::RuntimeExpr(_))),
+            "expected RuntimeExpr, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn volatile_or_outer_column_gives_none() {
+        assert!(
+            empty_group_value(&item("SELECT random() FROM t"), &FunctionRegistry::new()).is_none()
+        );
+        assert!(
+            empty_group_value(
+                &item("SELECT a + count(*) FROM t"),
+                &FunctionRegistry::new()
+            )
+            .is_none()
+        );
     }
 
     /// An integer default spells as a number literal.

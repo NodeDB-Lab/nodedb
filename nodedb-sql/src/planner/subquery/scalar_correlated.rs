@@ -29,7 +29,7 @@ use super::correlated_side::{
     refuse_cross_key_shapes, refuse_fetch, side_field, side_keys, side_query, side_select,
     single_item,
 };
-use super::empty_group::{empty_group_value, literal_expr};
+use super::empty_group::{EmptyGroupValue, empty_group_value, literal_expr};
 use super::extract::SubqueryJoin;
 use super::scalar::{ScalarSubqueryResult, qualified_side, scalar_value_key};
 
@@ -152,10 +152,13 @@ pub(super) fn try_plan_correlated(
     let replacement_expr = match empty_value_expr {
         None => value_ref,
         Some(expr) => match empty_group_value(&expr, functions) {
-            Some(SqlValue::Null) => value_ref,
-            Some(default) => {
+            Some(EmptyGroupValue::Value(SqlValue::Null)) => value_ref,
+            Some(EmptyGroupValue::Value(default)) => {
                 let literal = literal_expr(&default).ok_or_else(|| unspellable(&default))?;
                 absent_reads(side_field(qualifier, &present_key), literal, value_ref)
+            }
+            Some(EmptyGroupValue::RuntimeExpr(empty_expr)) => {
+                absent_reads(side_field(qualifier, &present_key), *empty_expr, value_ref)
             }
             None => {
                 return Err(SqlError::FeatureNotSupported {
@@ -330,5 +333,83 @@ mod tests {
         let key = scalar_present_key();
         assert!(nodedb_query::working_field::is_working_field(&key));
         assert_ne!(key, scalar_value_key());
+    }
+
+    #[test]
+    fn correlated_empty_group_division_by_zero_defers_to_runtime_case() {
+        use crate::catalog::SqlCatalogError;
+        use crate::temporal::TemporalScope;
+        use nodedb_types::DatabaseId;
+        use sqlparser::ast::Statement;
+
+        struct Cat;
+        impl SqlCatalog for Cat {
+            fn get_collection(
+                &self,
+                _: DatabaseId,
+                name: &str,
+            ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+                let col = |n: &str| ColumnInfo {
+                    name: n.into(),
+                    data_type: SqlDataType::Int64,
+                    nullable: true,
+                    is_primary_key: false,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                };
+                Ok(match name {
+                    "outer_t" | "inner_t" => Some(CollectionInfo {
+                        name: name.into(),
+                        engine: EngineType::DocumentStrict,
+                        columns: vec![col("k"), col("v")],
+                        primary_key: Some("k".into()),
+                        has_auto_tier: false,
+                        indexes: Vec::new(),
+                        bitemporal: false,
+                        primary: nodedb_types::PrimaryEngine::Document,
+                        vector_primary: None,
+                        partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                        open_schema: false,
+                        text_indexes: None,
+                    }),
+                    _ => None,
+                })
+            }
+        }
+
+        let stmts = crate::parser::statement::parse_sql(
+            "SELECT k, (SELECT 1 / count(*) FROM inner_t WHERE inner_t.k = outer_t.k) AS r FROM outer_t",
+        )
+        .expect("parse");
+        let Statement::Query(query) = &stmts[0] else {
+            panic!("expected query");
+        };
+        let plan = crate::planner::select::plan_query(
+            query,
+            &Cat,
+            &FunctionRegistry::new(),
+            TemporalScope::default(),
+        )
+        .expect("plan must defer 1 / count(*) instead of returning FeatureNotSupported");
+        let inner_join = match &plan {
+            SqlPlan::Subquery { input, .. } => input.as_ref(),
+            other => other,
+        };
+        match inner_join {
+            SqlPlan::Join {
+                join_type,
+                condition,
+                ..
+            } => {
+                assert_eq!(*join_type, JoinType::ScalarLeft);
+                assert!(
+                    condition.is_none(),
+                    "preserve condition: None on subquery join"
+                );
+            }
+            other => panic!("expected ScalarLeft Join, got {other:?}"),
+        }
     }
 }
