@@ -106,7 +106,14 @@ impl<D: TxnDataPlane> BufferedCommit<'_, D> {
                 }
             }?;
         compensate_finalized_ddl(self.state, ddl_compensation).await;
-        reservation_release::release_and_rollback(self.state, self.sessions, self.session_id).await;
+        reservation_release::release_and_rollback(
+            self.state,
+            self.sessions,
+            self.session_id,
+            self.identity,
+            self.dp,
+        )
+        .await;
         Some(CommitOutcome::Aborted { reason })
     }
 
