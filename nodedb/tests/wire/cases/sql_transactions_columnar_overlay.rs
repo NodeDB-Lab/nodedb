@@ -245,10 +245,6 @@ async fn columnar_in_tx_on_conflict_update_stages_the_merged_row() {
         .await
         .unwrap();
     server
-        .exec("CREATE UNIQUE INDEX upsert_tx_pk ON upsert_tx (id)")
-        .await
-        .unwrap();
-    server
         .exec("INSERT INTO upsert_tx (id, v, note) VALUES ('a', 1, 'orig')")
         .await
         .unwrap();
