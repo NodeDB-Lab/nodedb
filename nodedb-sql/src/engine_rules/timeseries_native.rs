@@ -8,7 +8,9 @@
 //! timeseries row source.
 
 use crate::engine_rules::AggregateParams;
-use crate::types::{AggregateExpr, ColumnInfo, Filter, FilterExpr, SqlDataType, SqlExpr};
+use crate::types::{
+    AggregateExpr, BinaryOp, ColumnInfo, Filter, FilterExpr, SqlDataType, SqlExpr, UnaryOp,
+};
 
 /// Aggregate functions the grouped timeseries scan accumulates.
 const NATIVE_FUNCTIONS: &[&str] = &["count", "sum", "avg", "min", "max", "ts_stddev"];
@@ -29,7 +31,7 @@ pub(super) fn native_shape(p: &AggregateParams) -> Option<NativeShape> {
     if p.grouping_sets.is_some()
         || p.input_joins
         || p.hidden_aggregates
-        || p.filters.iter().any(has_expr_filter)
+        || p.filters.iter().any(needs_row_filter_eval)
     {
         return None;
     }
@@ -77,17 +79,50 @@ pub(super) fn native_shape(p: &AggregateParams) -> Option<NativeShape> {
         })
 }
 
-/// Whether `filter` contains a general SQL expression that requires row-level evaluation.
-fn has_expr_filter(filter: &Filter) -> bool {
+/// Whether `filter` requires row-level evaluation that the grouped scan cannot execute.
+fn needs_row_filter_eval(filter: &Filter) -> bool {
     match &filter.expr {
-        FilterExpr::Expr(_) => true,
-        FilterExpr::And(items) | FilterExpr::Or(items) => items.iter().any(has_expr_filter),
-        FilterExpr::Not(inner) => has_expr_filter(inner),
+        FilterExpr::Expr(expr) => sql_expr_needs_row_eval(expr),
+        FilterExpr::And(items) | FilterExpr::Or(items) => items.iter().any(needs_row_filter_eval),
+        FilterExpr::Not(inner) => needs_row_filter_eval(inner),
+        FilterExpr::InList { .. } => true,
         FilterExpr::Comparison { .. }
-        | FilterExpr::InList { .. }
         | FilterExpr::Between { .. }
         | FilterExpr::IsNull { .. }
         | FilterExpr::IsNotNull { .. } => false,
+    }
+}
+
+/// Whether `expr` lowers outside the grouped scan's native column-vs-literal bitmask predicates.
+fn sql_expr_needs_row_eval(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::BinaryOp {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+        } => sql_expr_needs_row_eval(left) || sql_expr_needs_row_eval(right),
+        SqlExpr::UnaryOp {
+            op: UnaryOp::Not,
+            expr,
+        } => sql_expr_needs_row_eval(expr),
+        SqlExpr::BinaryOp {
+            left,
+            op:
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le,
+            right,
+        } => !matches!(
+            (left.as_ref(), right.as_ref()),
+            (SqlExpr::Column { .. }, SqlExpr::Literal(_))
+        ),
+        SqlExpr::IsNull { expr, .. } => !matches!(expr.as_ref(), SqlExpr::Column { .. }),
+        SqlExpr::Between {
+            expr, low, high, ..
+        } => {
+            !(matches!(expr.as_ref(), SqlExpr::Column { .. })
+                && matches!(low.as_ref(), SqlExpr::Literal(_))
+                && matches!(high.as_ref(), SqlExpr::Literal(_)))
+        }
+        _ => true,
     }
 }
 
@@ -166,5 +201,72 @@ mod tests {
         assert!(buckets_time_key(&bucket("ts"), Some("ts")));
         assert!(!buckets_time_key(&bucket("recorded_at"), Some("ts")));
         assert!(!buckets_time_key(&bucket("ts"), None));
+    }
+
+    #[test]
+    fn simple_range_filter_uses_native_shape_while_expr_falls_back() {
+        let params = |filters| AggregateParams {
+            collection: "m".into(),
+            alias: None,
+            filters,
+            group_by: Vec::new(),
+            aggregates: vec![AggregateExpr {
+                function: "count".into(),
+                args: vec![SqlExpr::Wildcard],
+                alias: "count".into(),
+                distinct: false,
+                grouping_col_index: None,
+                filter_text: None,
+                arg_text: None,
+            }],
+            having: Vec::new(),
+            limit: usize::MAX,
+            time_bucket: None,
+            grouping_sets: None,
+            columns: vec![ColumnInfo {
+                name: "ts".into(),
+                data_type: SqlDataType::Int64,
+                nullable: false,
+                is_primary_key: false,
+                default: None,
+                raw_type: None,
+                int_width: None,
+                float_width: None,
+            }],
+            has_auto_tier: true,
+            bitemporal: false,
+            temporal: crate::temporal::TemporalScope::default(),
+            hidden_aggregates: false,
+            input_joins: false,
+            time_key: Some("ts".into()),
+        };
+
+        let range = Filter {
+            expr: FilterExpr::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column {
+                    table: None,
+                    name: "ts".into(),
+                }),
+                op: BinaryOp::Ge,
+                right: Box::new(SqlExpr::Literal(SqlValue::Int(60_000))),
+            }),
+        };
+        assert!(native_shape(&params(vec![range])).is_some());
+
+        let div_expr = Filter {
+            expr: FilterExpr::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::BinaryOp {
+                    left: Box::new(SqlExpr::Literal(SqlValue::Int(1))),
+                    op: BinaryOp::Div,
+                    right: Box::new(SqlExpr::Column {
+                        table: None,
+                        name: "val".into(),
+                    }),
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(SqlExpr::Literal(SqlValue::Int(1))),
+            }),
+        };
+        assert!(native_shape(&params(vec![div_expr])).is_none());
     }
 }
