@@ -100,6 +100,7 @@ pub async fn weighted_pick(
     // column, so a redaction rule on it is refused rather than masked: a masked
     // weight will change which row is drawn, not only how it prints.
     let gate = CollectionReadGate::open(state, identity, database_id, &collection)?;
+    gate.require_kv_engine(&collection, "WEIGHTED_PICK")?;
     gate.refuse_if_field_redacted(&collection, &weight_col, "the sampling weight")?;
 
     // Step 1: Scan the collection to get all entries.
@@ -123,13 +124,7 @@ pub async fn weighted_pick(
     let mut keys: Vec<String> = Vec::with_capacity(entries.len());
 
     for (key_str, row) in entries {
-        let weight = row_weight(&row, &weight_col).unwrap_or(0.0);
-        if weight < 0.0 {
-            return Err(ddl_err(
-                "42601",
-                format!("WEIGHTED_PICK: negative weight {weight} for key '{key_str}'"),
-            ));
-        }
+        let weight = extract_row_weight(&row, &weight_col, &key_str)?;
         keys.push(key_str);
         weights.push(weight);
     }
@@ -279,13 +274,13 @@ struct ScanTarget {
 }
 
 /// Scan every row of a KV collection as `(key, row)`. A KV scan row is a
-/// document map carrying the row's `key` beside its value fields.
+/// native `Value::Object` map carrying the row's `key` beside its value fields.
 async fn scan_all_entries(
     state: &SharedState,
     gate: &CollectionReadGate<'_>,
     target: ScanTarget,
     collection: &str,
-) -> Result<Vec<(String, serde_json::Value)>, DdlError> {
+) -> Result<Vec<(String, nodedb_types::Value)>, DdlError> {
     let ScanTarget {
         tenant_id,
         database_id,
@@ -324,19 +319,20 @@ async fn scan_all_entries(
         DdlError::from_error_in_context(&format!("WEIGHTED_PICK: the scan of '{collection}'"), &e)
     })?;
 
-    // KV scan returns a flat msgpack array of entry maps.
-    let payload_text = crate::data::executor::response_codec::decode_payload_to_json(&payload);
-    let json: serde_json::Value = sonic_rs::from_str(&payload_text).map_err(|e| {
-        DdlError::internal(format!(
-            "WEIGHTED_PICK: the scan of '{collection}' returned undecodable rows: {e}"
-        ))
-    })?;
+    // Decode MessagePack natively so non-finite floats (NaN/Inf) are preserved
+    // rather than lossy-collapsed to JSON `null`.
+    let decoded =
+        crate::data::executor::response_codec::decode_payload_value(&payload).map_err(|e| {
+            DdlError::internal(format!(
+                "WEIGHTED_PICK: the scan of '{collection}' returned undecodable rows: {e}"
+            ))
+        })?;
 
-    let entries = match json {
-        serde_json::Value::Array(arr) => arr,
+    let entries = match decoded {
+        nodedb_types::Value::Array(arr) => arr,
         other => {
             return Err(DdlError::internal(format!(
-                "WEIGHTED_PICK: the scan of '{collection}' returned {other}, not rows"
+                "WEIGHTED_PICK: the scan of '{collection}' returned {other:?}, not rows"
             )));
         }
     };
@@ -352,21 +348,56 @@ async fn scan_all_entries(
 
 /// The key of one KV scan row. A row without a text `key` fails the pick: a
 /// skipped row changes the row set the pick draws from.
-fn scan_row_key(row: &serde_json::Value, collection: &str) -> Result<String, DdlError> {
-    row.get("key")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            DdlError::internal(format!(
-                "WEIGHTED_PICK: a scan row of '{collection}' has no text 'key'"
-            ))
-        })
+fn scan_row_key(row: &nodedb_types::Value, collection: &str) -> Result<String, DdlError> {
+    match row.get("key") {
+        Some(nodedb_types::Value::String(s)) => Ok(s.clone()),
+        _ => Err(DdlError::internal(format!(
+            "WEIGHTED_PICK: a scan row of '{collection}' has no text 'key'"
+        ))),
+    }
 }
 
-/// The numeric weight column of one KV scan row.
-fn row_weight(row: &serde_json::Value, weight_col: &str) -> Option<f64> {
-    let v = row.get(weight_col)?;
-    v.as_f64().or_else(|| v.as_i64().map(|i| i as f64))
+/// Extract and check a non-negative finite weight from one KV scan row.
+fn extract_row_weight(
+    row: &nodedb_types::Value,
+    weight_col: &str,
+    key_str: &str,
+) -> Result<f64, DdlError> {
+    use nodedb_types::Value;
+    let check = |w: f64| -> Result<f64, DdlError> {
+        if !w.is_finite() {
+            return Err(ddl_err(
+                "22023",
+                format!("WEIGHTED_PICK: non-finite weight {w} for key '{key_str}'"),
+            ));
+        }
+        if w < 0.0 {
+            return Err(ddl_err(
+                "42601",
+                format!("WEIGHTED_PICK: negative weight {w} for key '{key_str}'"),
+            ));
+        }
+        Ok(w)
+    };
+    match row.get(weight_col) {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(Value::Float(f)) => check(*f),
+        Some(Value::Integer(i)) => check(*i as f64),
+        Some(Value::Decimal(d)) => check(nodedb_types::decimal_float::decimal_to_f64(*d)),
+        Some(Value::String(s)) => {
+            let parsed = s.trim().parse::<f64>().map_err(|_| {
+                ddl_err(
+                    "22023",
+                    format!("WEIGHTED_PICK: non-numeric weight '{s}' for key '{key_str}'"),
+                )
+            })?;
+            check(parsed)
+        }
+        Some(other) => Err(ddl_err(
+            "22023",
+            format!("WEIGHTED_PICK: non-numeric weight for key '{key_str}': {other:?}"),
+        )),
+    }
 }
 
 /// Parse a named parameter like "weight => 'col'" or "SEED => 'value'".
@@ -423,4 +454,115 @@ fn unix_epoch_secs() -> u64 {
 
 fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::wal::WalManager;
+    use nodedb_types::Value;
+
+    #[test]
+    fn extract_row_weight_handles_valid_and_rejects_nan_inf_negative_nonnumeric() {
+        let make_row = |v: Value| {
+            Value::Object(HashMap::from([
+                ("key".to_string(), Value::String("k1".into())),
+                ("w".to_string(), v),
+            ]))
+        };
+
+        assert_eq!(
+            extract_row_weight(&make_row(Value::Integer(5)), "w", "k1").unwrap(),
+            5.0
+        );
+        assert_eq!(
+            extract_row_weight(&make_row(Value::Float(2.5)), "w", "k1").unwrap(),
+            2.5
+        );
+        assert_eq!(
+            extract_row_weight(&make_row(Value::Null), "w", "k1").unwrap(),
+            0.0
+        );
+        assert_eq!(
+            extract_row_weight(&Value::Object(HashMap::new()), "w", "k1").unwrap(),
+            0.0
+        );
+        assert_eq!(
+            extract_row_weight(
+                &make_row(Value::Decimal(rust_decimal::Decimal::new(125, 2))),
+                "w",
+                "k1"
+            )
+            .unwrap(),
+            1.25
+        );
+
+        for bad in [
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(-0.5),
+            Value::Integer(-1),
+            Value::Decimal(rust_decimal::Decimal::new(-1, 0)),
+            Value::String("NaN".into()),
+            Value::String("inf".into()),
+            Value::String("-3".into()),
+            Value::String("abc".into()),
+            Value::Bool(true),
+        ] {
+            assert!(
+                extract_row_weight(&make_row(bad.clone()), "w", "k1").is_err(),
+                "weight {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn weighted_pick_rejects_non_kv_collection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal =
+            Arc::new(WalManager::open_for_testing(&dir.path().join("wp-engine.wal")).expect("wal"));
+        let (dispatcher, _sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+
+        let tenant = crate::types::TenantId::new(1);
+        let mut doc_coll = crate::control::security::catalog::StoredCollection::stamped_for_test(
+            tenant.as_u64(),
+            "not_kv",
+            "admin",
+        );
+        doc_coll.collection_type = nodedb_types::CollectionType::document();
+        state
+            .credentials
+            .catalog()
+            .put_collection(DatabaseId::DEFAULT, &doc_coll)
+            .expect("put doc coll");
+
+        let caller = AuthenticatedIdentity::from_catalog_principal(
+            crate::control::security::identity::CatalogPrincipal {
+                user_id: 1,
+                username: "admin".to_string(),
+                tenant_id: tenant,
+                auth_method: AuthMethod::Trust,
+                roles: vec![Role::Superuser],
+                is_superuser: true,
+                default_database: None,
+                accessible_databases: DatabaseSet::All,
+            },
+        );
+        let err = weighted_pick(
+            &state,
+            &caller,
+            DatabaseId::DEFAULT,
+            "SELECT * FROM WEIGHTED_PICK('not_kv', weight => 'w', count => 1)",
+        )
+        .await
+        .expect_err("WEIGHTED_PICK on document collection must fail");
+        assert_eq!(err.sqlstate, "0A000");
+    }
 }

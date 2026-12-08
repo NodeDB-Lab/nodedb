@@ -229,6 +229,21 @@ impl<'a> CollectionReadGate<'a> {
     /// columnar-family collection answers with no rows. `what` names the
     /// feature in the refusal.
     pub fn require_document_engine(&self, collection: &str, what: &str) -> Result<(), DdlError> {
+        self.require_engine(collection, what, "document", |ty| ty.is_document())
+    }
+
+    /// Fail closed unless `collection` is a key-value collection.
+    pub fn require_kv_engine(&self, collection: &str, what: &str) -> Result<(), DdlError> {
+        self.require_engine(collection, what, "kv", |ty| ty.is_kv())
+    }
+
+    fn require_engine(
+        &self,
+        collection: &str,
+        what: &str,
+        expected: &str,
+        matches: impl FnOnce(&nodedb_types::CollectionType) -> bool,
+    ) -> Result<(), DdlError> {
         let bare = self.bare_name(collection)?;
         let stored = self
             .state
@@ -241,11 +256,11 @@ impl<'a> CollectionReadGate<'a> {
                 UNDEFINED_TABLE,
                 format!("{what}: collection '{bare}' does not exist"),
             )),
-            Some(stored) if stored.collection_type.is_document() => Ok(()),
+            Some(stored) if matches(&stored.collection_type) => Ok(()),
             Some(stored) => Err(gate_err(
                 FEATURE_NOT_SUPPORTED,
                 format!(
-                    "{what} reads document collections; '{bare}' is a {} collection",
+                    "{what} reads {expected} collections; '{bare}' is a {} collection",
                     stored.collection_type.as_str()
                 ),
             )),
@@ -499,5 +514,71 @@ mod tests {
             .refuse_if_field_redacted("orders", "ssn", "test op")
             .expect_err("non-default DB redaction rule must refuse bare name");
         assert_eq!(redact_err.sqlstate, FEATURE_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn require_kv_engine_allows_kv_and_refuses_other_engines_and_missing() {
+        use nodedb_types::CollectionType;
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("read-gate-kv.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+
+        let tenant = TenantId::new(1);
+        let mut doc_coll = crate::control::security::catalog::StoredCollection::stamped_for_test(
+            tenant.as_u64(),
+            "docs",
+            "admin",
+        );
+        doc_coll.collection_type = CollectionType::document();
+        state
+            .credentials
+            .catalog()
+            .put_collection(DatabaseId::DEFAULT, &doc_coll)
+            .expect("put docs");
+
+        let mut kv_coll = crate::control::security::catalog::StoredCollection::stamped_for_test(
+            tenant.as_u64(),
+            "kv_items",
+            "admin",
+        );
+        let kv_schema = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ])
+        .expect("kv schema");
+        kv_coll.collection_type = CollectionType::kv(kv_schema);
+        state
+            .credentials
+            .catalog()
+            .put_collection(DatabaseId::DEFAULT, &kv_coll)
+            .expect("put kv");
+
+        let caller = AuthenticatedIdentity::new_regular(
+            1,
+            "admin",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::Superuser],
+            None,
+            DatabaseSet::All,
+        );
+        let gate =
+            CollectionReadGate::for_request(&state, &caller, DatabaseId::DEFAULT).expect("gate");
+
+        assert!(gate.require_kv_engine("kv_items", "WEIGHTED_PICK").is_ok());
+
+        let doc_err = gate
+            .require_kv_engine("docs", "WEIGHTED_PICK")
+            .expect_err("document collection must be refused by require_kv_engine");
+        assert_eq!(doc_err.sqlstate, FEATURE_NOT_SUPPORTED);
+
+        let missing_err = gate
+            .require_kv_engine("missing", "WEIGHTED_PICK")
+            .expect_err("missing collection must return UNDEFINED_TABLE");
+        assert_eq!(missing_err.sqlstate, UNDEFINED_TABLE);
     }
 }
