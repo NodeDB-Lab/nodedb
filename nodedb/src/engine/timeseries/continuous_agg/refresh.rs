@@ -10,8 +10,9 @@
 //!
 //! Cells feed the partial state exactly as the ad-hoc aggregate scan feeds
 //! its accumulator: an `Int64` or `Timestamp` cell as an exact integer, a
-//! `Float64` cell as a float, and a symbol cell not at all. A GROUP BY cell
-//! keys by its value (see [`GroupCell`]).
+//! `Float64` cell as a float, a `Decimal` as an exact decimal, and non-null
+//! `Symbol` / `DictEncoded` / `Uuid` / `Bool` cells as text, UUID, and bool.
+//! A GROUP BY cell keys by its value (see [`GroupCell`]).
 
 use std::collections::HashMap;
 
@@ -149,11 +150,14 @@ fn refresh_rows_where(
             .position(|(column, _)| column == name)
     };
 
-    // Source column of each layout slot.
-    let slot_columns: Vec<Option<&ColumnData>> = layout
+    // Source column and optional symbol dictionary of each layout slot.
+    let slot_columns: Vec<(Option<&ColumnData>, Option<&SymbolDictionary>)> = layout
         .columns()
         .iter()
-        .map(|name| column_index(name).and_then(|idx| src.columns.get(idx)))
+        .map(|name| match column_index(name) {
+            Some(idx) => (src.columns.get(idx), src.symbol_dicts.get(&idx)),
+            None => (None, None),
+        })
         .collect();
 
     // Source column and dictionary of each GROUP BY column.
@@ -196,7 +200,7 @@ fn refresh_rows_where(
         if let Some(&ordinal) = ordinals.get(row) {
             partial.max_ordinal = partial.max_ordinal.max(ordinal);
         }
-        for (slot, column) in slot_columns.iter().enumerate() {
+        for (slot, (column, dict)) in slot_columns.iter().enumerate() {
             let Some(state) = partial.columns.get_mut(slot) else {
                 continue;
             };
@@ -216,11 +220,34 @@ fn refresh_rows_where(
                         state.add_decimal(ts, *d);
                     }
                 }
-                Some(ColumnData::Symbol(_))
-                | Some(ColumnData::DictEncoded { .. })
-                | Some(ColumnData::Uuid(_))
-                | Some(ColumnData::Bool(_))
-                | None => {}
+                Some(ColumnData::Symbol(ids)) => {
+                    if let Some(s) = ids.get(row).and_then(|id| dict.and_then(|d| d.get(*id))) {
+                        state.add_text(ts, s);
+                    }
+                }
+                Some(ColumnData::DictEncoded {
+                    ids,
+                    dictionary,
+                    valid,
+                    ..
+                }) => {
+                    if valid.get(row).copied().unwrap_or(false)
+                        && let Some(s) = ids.get(row).and_then(|id| dictionary.get(*id as usize))
+                    {
+                        state.add_text(ts, s);
+                    }
+                }
+                Some(ColumnData::Uuid(v)) => {
+                    if let Some(Some(bytes)) = v.get(row) {
+                        state.add_uuid(ts, *bytes);
+                    }
+                }
+                Some(ColumnData::Bool(v)) => {
+                    if let Some(Some(b)) = v.get(row) {
+                        state.add_bool(ts, *b);
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -295,5 +322,114 @@ mod tests {
         second.max_ordinal = 9;
         first.merge(&second);
         assert_eq!(first.max_ordinal, 9);
+    }
+
+    #[test]
+    fn refresh_count_distinct_supports_symbol_dict_uuid_and_bool_and_null_buckets() {
+        use crate::engine::timeseries::continuous_agg::definition::{
+            AggFunction, AggregateExpr, RefreshPolicy,
+        };
+        use nodedb_types::Value;
+
+        let schema = ColumnarSchema {
+            columns: vec![
+                ("ts".into(), ColumnType::Timestamp(TimeKind::Millis)),
+                ("host".into(), ColumnType::Symbol),
+                ("tag".into(), ColumnType::Text),
+                ("uid".into(), ColumnType::Uuid),
+                ("ok".into(), ColumnType::Bool),
+            ],
+            timestamp_idx: 0,
+            codecs: vec![nodedb_codec::ColumnCodec::Auto; 5],
+        };
+        let mut sym = SymbolDictionary::new();
+        let s_a = sym.resolve("a", 10).expect("s_a");
+        let s_b = sym.resolve("b", 10).expect("s_b");
+
+        let u1 = [1u8; 16];
+        let u2 = [2u8; 16];
+
+        let columns = vec![
+            ColumnData::Timestamp(vec![
+                T0,
+                T0 + 1_000,
+                T0 + 2_000,
+                T0 + 3_000,
+                // Second bucket: all NULLs -> distinct counts must be 0.
+                T0 + 60_000,
+            ]),
+            ColumnData::Symbol(vec![s_a, s_b, s_a, u32::MAX, u32::MAX]),
+            ColumnData::DictEncoded {
+                ids: vec![0, 1, 0, 0, 0],
+                dictionary: vec!["red".into(), "blue".into()],
+                reverse: HashMap::from([("red".into(), 0), ("blue".into(), 1)]),
+                valid: vec![true, true, false, true, false],
+            },
+            ColumnData::Uuid(vec![Some(u1), Some(u1), Some(u2), None, None]),
+            ColumnData::Bool(vec![Some(true), Some(false), Some(true), None, None]),
+        ];
+        let dicts = HashMap::from([(1usize, sym)]);
+        let src = RefreshSource {
+            schema: &schema,
+            columns: &columns,
+            symbol_dicts: &dicts,
+            row_count: 5,
+        };
+
+        let def = ContinuousAggregateDef {
+            database_id: 0,
+            name: "c".into(),
+            source: "s".into(),
+            bucket_interval: "1m".into(),
+            bucket_interval_ms: 60_000,
+            group_by: Vec::new(),
+            aggregates: vec![
+                AggregateExpr {
+                    function: AggFunction::CountDistinct,
+                    source_column: "host".into(),
+                    output_column: "d_host".into(),
+                },
+                AggregateExpr {
+                    function: AggFunction::CountDistinct,
+                    source_column: "tag".into(),
+                    output_column: "d_tag".into(),
+                },
+                AggregateExpr {
+                    function: AggFunction::CountDistinct,
+                    source_column: "uid".into(),
+                    output_column: "d_uid".into(),
+                },
+                AggregateExpr {
+                    function: AggFunction::CountDistinct,
+                    source_column: "ok".into(),
+                    output_column: "d_ok".into(),
+                },
+            ],
+            refresh_policy: RefreshPolicy::OnFlush,
+            retention_period_ms: 0,
+            stale: false,
+            incarnation: Default::default(),
+        };
+
+        let res = refresh_rows(&def, &src);
+        let layout = ColumnLayout::of(&def);
+        let b0 = res.delta.get(&(T0, Vec::new())).expect("first bucket");
+        let b1 = res
+            .delta
+            .get(&(T0 + 60_000, Vec::new()))
+            .expect("second bucket");
+
+        for (i, expected) in [2i64, 2, 2, 2].into_iter().enumerate() {
+            assert_eq!(
+                b0.finalize(&def.aggregates[i], &layout).unwrap(),
+                Value::Integer(expected),
+                "col {i}"
+            );
+            assert_eq!(
+                b1.finalize(&def.aggregates[i], &layout).unwrap(),
+                Value::Integer(0),
+                "all-NULL bucket col {i} must return 0"
+            );
+        }
     }
 }
