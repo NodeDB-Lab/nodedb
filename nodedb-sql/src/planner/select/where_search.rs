@@ -411,11 +411,20 @@ fn plan_spatial_from_where(
             context: name.into(),
         });
     }
-    let field = extract_column_name(&args[0])?;
-    let geom_arg = args.get(1).ok_or_else(|| SqlError::MissingField {
-        field: "query geometry".into(),
-        context: name.into(),
-    })?;
+    if args.len() < 2 {
+        return Err(SqlError::MissingField {
+            field: "query geometry".into(),
+            context: name.into(),
+        });
+    }
+    let (field, geom_arg, predicate) =
+        match (try_column_name(&args[0])?, try_column_name(&args[1])?) {
+            (Some(col), None) => (col, &args[1], predicate),
+            (None, Some(col)) => (col, &args[0], flip_asymmetric_spatial(predicate)),
+            // Two columns or two non-column geometries have no single indexed column;
+            // fall back to row-level scalar evaluation in WHERE.
+            (Some(_), Some(_)) | (None, None) => return Ok(None),
+        };
     let crs = catalog.crs_context();
     let geometry =
         crate::planner::geometry_expr::resolve_geometry_expr(geom_arg, &crs).map_err(|e| {
@@ -455,4 +464,165 @@ fn plan_spatial_from_where(
         projection,
         computed_tail::TailBounds::default(),
     )))
+}
+
+fn try_column_name(expr: &ast::Expr) -> Result<Option<String>> {
+    match expr {
+        ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => {
+            extract_column_name(expr).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Swap `Contains` and `Within` when `args` pass `(query_geometry, col)`
+/// instead of `(col, query_geometry)`: executor scans test `doc OP query`.
+fn flip_asymmetric_spatial(predicate: SpatialPredicate) -> SpatialPredicate {
+    match predicate {
+        SpatialPredicate::Contains => SpatialPredicate::Within,
+        SpatialPredicate::Within => SpatialPredicate::Contains,
+        SpatialPredicate::DWithin | SpatialPredicate::DWithin3D | SpatialPredicate::Intersects => {
+            predicate
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::SqlCatalogError;
+    use crate::temporal::TemporalScope;
+    use nodedb_types::DatabaseId;
+    use sqlparser::ast::Statement;
+
+    struct SpatialCatalog;
+
+    impl SqlCatalog for SpatialCatalog {
+        fn get_collection(
+            &self,
+            _: DatabaseId,
+            name: &str,
+        ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+            Ok((name == "places").then(|| CollectionInfo {
+                name: "places".into(),
+                engine: EngineType::Spatial,
+                columns: vec![ColumnInfo {
+                    name: "loc".into(),
+                    data_type: SqlDataType::Geometry,
+                    nullable: true,
+                    is_primary_key: false,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                }],
+                primary_key: Some("id".into()),
+                has_auto_tier: false,
+                indexes: Vec::new(),
+                bitemporal: false,
+                primary: nodedb_types::PrimaryEngine::Columnar,
+                vector_primary: None,
+                partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                open_schema: CollectionInfo::open_schema_for(EngineType::Spatial),
+                text_indexes: None,
+            }))
+        }
+    }
+
+    fn plan(sql: &str) -> Result<SqlPlan> {
+        let stmts = crate::parser::statement::parse_sql(sql).expect("parse sql");
+        let Statement::Query(query) = &stmts[0] else {
+            panic!("expected query");
+        };
+        crate::planner::select::plan_query(
+            query,
+            &SpatialCatalog,
+            &FunctionRegistry::new(),
+            TemporalScope::default(),
+        )
+    }
+
+    #[test]
+    fn geometry_first_spatial_predicates_flip_asymmetric_relations() {
+        let poly = "'POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))'";
+        match plan(&format!(
+            "SELECT * FROM places WHERE ST_Contains({poly}, loc)"
+        ))
+        .unwrap()
+        {
+            SqlPlan::SpatialScan {
+                field, predicate, ..
+            } => {
+                assert_eq!(field, "loc");
+                assert_eq!(predicate, SpatialPredicate::Within);
+            }
+            other => panic!("expected SpatialScan, got {other:?}"),
+        }
+
+        match plan(&format!(
+            "SELECT * FROM places WHERE ST_Within({poly}, loc)"
+        ))
+        .unwrap()
+        {
+            SqlPlan::SpatialScan {
+                field, predicate, ..
+            } => {
+                assert_eq!(field, "loc");
+                assert_eq!(predicate, SpatialPredicate::Contains);
+            }
+            other => panic!("expected SpatialScan, got {other:?}"),
+        }
+
+        match plan(&format!(
+            "SELECT * FROM places WHERE ST_Intersects({poly}, loc)"
+        ))
+        .unwrap()
+        {
+            SqlPlan::SpatialScan {
+                field, predicate, ..
+            } => {
+                assert_eq!(field, "loc");
+                assert_eq!(predicate, SpatialPredicate::Intersects);
+            }
+            other => panic!("expected SpatialScan, got {other:?}"),
+        }
+
+        match plan("SELECT * FROM places WHERE ST_DWithin(ST_Point(1.0, 2.0), loc, 500)").unwrap() {
+            SqlPlan::SpatialScan {
+                field,
+                predicate,
+                distance_meters,
+                ..
+            } => {
+                assert_eq!(field, "loc");
+                assert_eq!(predicate, SpatialPredicate::DWithin);
+                assert_eq!(distance_meters, 500.0);
+            }
+            other => panic!("expected SpatialScan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn column_first_and_two_column_or_invalid_geometry_behave_correctly() {
+        let poly = "'POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))'";
+        match plan(&format!(
+            "SELECT * FROM places WHERE ST_Contains(loc, {poly})"
+        ))
+        .unwrap()
+        {
+            SqlPlan::SpatialScan { predicate, .. } => {
+                assert_eq!(predicate, SpatialPredicate::Contains);
+            }
+            other => panic!("expected SpatialScan, got {other:?}"),
+        }
+
+        let two_cols = plan("SELECT * FROM places WHERE ST_Contains(loc, loc)").unwrap();
+        assert!(matches!(two_cols, SqlPlan::Scan { .. }), "{two_cols:?}");
+
+        let bad_geom = plan("SELECT * FROM places WHERE ST_Contains('NOT_WKT', loc)").unwrap_err();
+        assert!(
+            matches!(bad_geom, SqlError::InvalidFunction { .. }),
+            "{bad_geom:?}"
+        );
+    }
 }
