@@ -34,9 +34,18 @@ pub fn optimize(plan: SqlPlan, catalog: &dyn SqlCatalog) -> crate::Result<SqlPla
             ref engine,
             ref filters,
             ref projection,
+            ref limit,
+            offset,
+            ref window_functions,
             ref temporal,
             ..
-        } if filters.len() == 1 && !temporal.is_temporal() && has_point_lookup(engine) => {
+        } if filters.len() == 1
+            && !temporal.is_temporal()
+            && offset == 0
+            && *limit != Some(0)
+            && window_functions.is_empty()
+            && has_point_lookup(engine) =>
+        {
             let info = catalog.get_collection(DatabaseId::DEFAULT, collection)?;
             // A composite-key collection carries multiple `is_primary_key`
             // columns; a single-column equality never identifies one row.
@@ -437,5 +446,157 @@ mod tests {
         };
         let plan = optimize(scan, &UsersCatalog).unwrap();
         assert!(matches!(plan, SqlPlan::Scan { .. }), "{plan:?}");
+    }
+
+    #[test]
+    fn positive_offset_stays_a_scan() {
+        let SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit,
+            distinct,
+            window_functions,
+            temporal,
+            ..
+        } = id_scan()
+        else {
+            panic!("id_scan is a scan");
+        };
+        let scan = SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit,
+            offset: 1,
+            distinct,
+            window_functions,
+            temporal,
+        };
+        let plan = optimize(scan, &UsersCatalog).unwrap();
+        assert!(matches!(plan, SqlPlan::Scan { offset: 1, .. }), "{plan:?}");
+    }
+
+    #[test]
+    fn limit_zero_stays_a_scan() {
+        let SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            offset,
+            distinct,
+            window_functions,
+            temporal,
+            ..
+        } = id_scan()
+        else {
+            panic!("id_scan is a scan");
+        };
+        let scan = SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit: Some(0),
+            offset,
+            distinct,
+            window_functions,
+            temporal,
+        };
+        let plan = optimize(scan, &UsersCatalog).unwrap();
+        assert!(
+            matches!(plan, SqlPlan::Scan { limit: Some(0), .. }),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn window_functions_stay_a_scan() {
+        let SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit,
+            offset,
+            distinct,
+            temporal,
+            ..
+        } = id_scan()
+        else {
+            panic!("id_scan is a scan");
+        };
+        let scan = SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit,
+            offset,
+            distinct,
+            window_functions: vec![WindowSpec {
+                function: "row_number".into(),
+                args: Vec::new(),
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                alias: "rn".into(),
+                frame: Default::default(),
+            }],
+            temporal,
+        };
+        let plan = optimize(scan, &UsersCatalog).unwrap();
+        assert!(
+            matches!(plan, SqlPlan::Scan { ref window_functions, .. } if window_functions.len() == 1),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn limit_one_with_zero_offset_and_no_windows_uses_point_get() {
+        let SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            distinct,
+            window_functions,
+            temporal,
+            ..
+        } = id_scan()
+        else {
+            panic!("id_scan is a scan");
+        };
+        let scan = SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit: Some(1),
+            offset: 0,
+            distinct,
+            window_functions,
+            temporal,
+        };
+        let plan = optimize(scan, &UsersCatalog).unwrap();
+        assert!(matches!(plan, SqlPlan::PointGet { .. }), "{plan:?}");
     }
 }
