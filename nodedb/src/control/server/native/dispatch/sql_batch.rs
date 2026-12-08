@@ -211,6 +211,20 @@ async fn execute_one_session_stmt(
     if let Err(error) = authorize_database(ctx.identity, database_id, &emitter) {
         return error_to_native(seq, &crate::Error::from(error));
     }
+    let rebound_ctx;
+    let ctx = if database_id != ctx.database_id() {
+        rebound_ctx = DispatchCtx {
+            state: ctx.state,
+            identity: ctx.identity,
+            scope: ctx.scope.clone().rebind_database(database_id),
+            query_ctx: ctx.query_ctx,
+            sessions: ctx.sessions,
+            peer_addr: ctx.peer_addr,
+        };
+        &rebound_ctx
+    } else {
+        ctx
+    };
 
     if upper.starts_with("EXPLAIN ") && !upper.starts_with("EXPLAIN TIERS ") {
         let frame = handle_explain(ctx, seq, sql_trimmed).await;

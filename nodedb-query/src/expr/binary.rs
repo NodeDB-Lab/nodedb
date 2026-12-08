@@ -170,34 +170,42 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
             if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
                 if let (Value::DateTime(dt), Value::Integer(micros)) = (left, right) {
-                    let delta = if op == BinaryOp::Add {
-                        *micros
+                    let sum = if op == BinaryOp::Add {
+                        dt.micros.checked_add(*micros)
                     } else {
-                        micros
-                            .checked_neg()
-                            .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?
-                    };
-                    let sum = dt
-                        .micros
-                        .checked_add(delta)
-                        .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?;
+                        dt.micros.checked_sub(*micros)
+                    }
+                    .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?;
                     return Ok(Value::DateTime(nodedb_types::NdbDateTime::from_micros(sum)));
                 }
                 if let (Value::NaiveDateTime(dt), Value::Integer(micros)) = (left, right) {
-                    let delta = if op == BinaryOp::Add {
-                        *micros
+                    let sum = if op == BinaryOp::Add {
+                        dt.micros.checked_add(*micros)
                     } else {
-                        micros
-                            .checked_neg()
-                            .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?
-                    };
-                    let sum = dt
-                        .micros
-                        .checked_add(delta)
-                        .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?;
+                        dt.micros.checked_sub(*micros)
+                    }
+                    .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?;
                     return Ok(Value::NaiveDateTime(
                         nodedb_types::NdbDateTime::from_micros(sum),
                     ));
+                }
+                if op == BinaryOp::Add {
+                    if let (Value::Integer(micros), Value::DateTime(dt)) = (left, right) {
+                        let sum = dt
+                            .micros
+                            .checked_add(*micros)
+                            .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?;
+                        return Ok(Value::DateTime(nodedb_types::NdbDateTime::from_micros(sum)));
+                    }
+                    if let (Value::Integer(micros), Value::NaiveDateTime(dt)) = (left, right) {
+                        let sum = dt
+                            .micros
+                            .checked_add(*micros)
+                            .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?;
+                        return Ok(Value::NaiveDateTime(
+                            nodedb_types::NdbDateTime::from_micros(sum),
+                        ));
+                    }
                 }
             }
             let any_decimal =
@@ -657,6 +665,26 @@ mod tests {
         assert_eq!(
             binop(s("1.0"), BinaryOp::Eq, Value::Integer(1)),
             Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn datetime_integer_addition_is_commutative_and_subtraction_uses_checked_sub() {
+        let dt = Value::DateTime(nodedb_types::NdbDateTime::from_micros(1_000));
+        let ndt = Value::NaiveDateTime(nodedb_types::NdbDateTime::from_micros(1_000));
+        let delta = Value::Integer(500);
+        assert_eq!(
+            binop(delta.clone(), BinaryOp::Add, dt.clone()),
+            Value::DateTime(nodedb_types::NdbDateTime::from_micros(1_500))
+        );
+        assert_eq!(
+            binop(delta, BinaryOp::Add, ndt),
+            Value::NaiveDateTime(nodedb_types::NdbDateTime::from_micros(1_500))
+        );
+        let neg_dt = Value::DateTime(nodedb_types::NdbDateTime::from_micros(-10));
+        assert_eq!(
+            binop(neg_dt, BinaryOp::Sub, Value::Integer(i64::MIN)),
+            Value::DateTime(nodedb_types::NdbDateTime::from_micros(i64::MAX - 9))
         );
     }
 }

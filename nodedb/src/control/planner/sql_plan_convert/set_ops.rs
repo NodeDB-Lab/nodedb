@@ -421,6 +421,18 @@ pub(super) fn lower_subquery_projection(
                 names.push(format!("{qualifier}.*"));
             }
             Projection::Star | Projection::QualifiedStar(_) => return Ok(Vec::new()),
+            Projection::Computed {
+                expr: nodedb_sql::types::SqlExpr::Column { table, name },
+                ..
+            } => {
+                let key = match table {
+                    Some(t) if merged_doc_body => format!("{t}.{name}"),
+                    _ => row_key(name),
+                };
+                if !names.contains(&key) {
+                    names.push(key);
+                }
+            }
             Projection::Computed { alias, .. } => names.push(alias.clone()),
             Projection::CpComputed { expr, .. } => {
                 for column in nodedb_sql::types::plan::referenced_columns(expr) {
@@ -693,5 +705,33 @@ mod tests {
         // An ascending sort, or a score of another query, keeps every match.
         assert_eq!(body_top_k(&wrapped("rust db", true)), usize::MAX);
         assert_eq!(body_top_k(&wrapped("rust", false)), usize::MAX);
+    }
+
+    #[test]
+    fn lower_subquery_projection_keeps_source_key_for_aliased_column() {
+        let proj = vec![
+            Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: Some("t".into()),
+                    name: "a".into(),
+                },
+                alias: "x".into(),
+            },
+            Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: None,
+                    name: "b".into(),
+                },
+                alias: "y".into(),
+            },
+        ];
+        assert_eq!(
+            lower_subquery_projection(&proj, &[], false).expect("single"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            lower_subquery_projection(&proj, &[], true).expect("merged"),
+            vec!["t.a".to_string(), "b".to_string()]
+        );
     }
 }

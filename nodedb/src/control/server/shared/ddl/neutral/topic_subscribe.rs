@@ -49,26 +49,31 @@ pub fn subscribe_to(
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     let topic_name = parse_ident_token(parts.get(2).copied().unwrap_or(""))?;
-    let since_seq: u64 = if let Some(pos) = find_ascii_case_insensitive(sql, " SINCE ") {
-        let tok = sql[pos + 7..]
-            .split_whitespace()
-            .next()
-            .map(|s| s.trim_end_matches(';'))
-            .unwrap_or("");
-        if tok.is_empty() {
-            return Err(err(
-                "22023",
-                "SUBSCRIBE TO: SINCE requires a non-negative integer sequence",
-            ));
+    let since_seq: u64 = {
+        let trimmed = sql.trim_end().trim_end_matches(';').trim_end();
+        let mut tokens = trimmed.split_whitespace().skip(3);
+        let mut seq = 0u64;
+        while let Some(word) = tokens.next() {
+            if word.eq_ignore_ascii_case("SINCE") {
+                let tok = tokens.next().unwrap_or("");
+                if tok.is_empty() {
+                    return Err(err(
+                        "22023",
+                        "SUBSCRIBE TO: SINCE requires a non-negative integer sequence",
+                    ));
+                }
+                seq = tok.parse::<u64>().map_err(|_| {
+                    err(
+                        "22023",
+                        format!(
+                            "SUBSCRIBE TO: SINCE must be a non-negative integer sequence, got '{tok}'"
+                        ),
+                    )
+                })?;
+                break;
+            }
         }
-        tok.parse::<u64>().map_err(|_| {
-            err(
-                "22023",
-                format!("SUBSCRIBE TO: SINCE must be a non-negative integer sequence, got '{tok}'"),
-            )
-        })?
-    } else {
-        0
+        seq
     };
 
     // Check for GROUP clause: SUBSCRIBE TO topic GROUP group_name [SINCE seq]
@@ -247,5 +252,22 @@ mod tests {
             nodedb_types::Value::String("1".into())
         );
         assert_eq!(state.ep_topic_registry.receiver_count(), 0);
+
+        for bad_sql in [
+            "SUBSCRIBE TO orders SINCE;",
+            "SUBSCRIBE TO orders SINCE",
+            "SUBSCRIBE TO orders GROUP g SINCE;",
+            "SUBSCRIBE TO orders SINCE abc;",
+        ] {
+            let err = subscribe_to(
+                &state,
+                &identity,
+                DatabaseId::DEFAULT,
+                bad_sql,
+                &["SUBSCRIBE", "TO", "orders", "SINCE"],
+            )
+            .expect_err("trailing or invalid SINCE must fail");
+            assert_eq!(err.sqlstate, "22023", "sql={bad_sql}");
+        }
     }
 }
