@@ -114,6 +114,8 @@ async fn ensure_source_is_empty(
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
             prefilter: None,
+            // The emptiness check reads every row. A policy filter could hide one.
+            rls_filters: Vec::new(),
         },
     );
     let resp = crate::control::server::dispatch_utils::dispatch_to_data_plane(
