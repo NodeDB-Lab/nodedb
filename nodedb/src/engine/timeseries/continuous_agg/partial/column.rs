@@ -77,7 +77,7 @@ impl ColumnPartial {
             ts,
             Value::Integer(v),
             fnv1a_hash(&v.to_le_bytes()),
-            v as f64,
+            Some(v as f64),
         );
     }
 
@@ -92,7 +92,7 @@ impl ColumnPartial {
             ts,
             Value::Float(v),
             fnv1a_hash(&v.to_bits().to_le_bytes()),
-            v,
+            Some(v),
         );
     }
 
@@ -105,18 +105,43 @@ impl ColumnPartial {
             ts,
             Value::Decimal(v),
             fnv1a_hash(&v.normalize().serialize()),
-            nodedb_types::decimal_float::decimal_to_f64(v),
+            Some(nodedb_types::decimal_float::decimal_to_f64(v)),
         );
     }
 
-    /// Feed the sketches and the extremes with a cell already added to the
-    /// sum. `hash` is its sketch identity, `reading` its `f64` reading.
-    fn add_cell(&mut self, ts: i64, cell: Value, hash: u64, reading: f64) {
+    /// Add one non-null text/symbol cell at timestamp `ts` for distinct/extreme aggregates.
+    pub fn add_text(&mut self, ts: i64, v: &str) {
+        self.add_cell(
+            ts,
+            Value::String(v.to_owned()),
+            fnv1a_hash(v.as_bytes()),
+            None,
+        );
+    }
+
+    /// Add one non-null UUID cell at timestamp `ts` for distinct/extreme aggregates.
+    pub fn add_uuid(&mut self, ts: i64, bytes: [u8; 16]) {
+        self.add_cell(
+            ts,
+            crate::engine::timeseries::row_cells::uuid_value(Some(bytes)),
+            fnv1a_hash(&bytes),
+            None,
+        );
+    }
+
+    /// Add one non-null boolean cell at timestamp `ts` for distinct/extreme aggregates.
+    pub fn add_bool(&mut self, ts: i64, v: bool) {
+        self.add_cell(ts, Value::Bool(v), fnv1a_hash(&[u8::from(v)]), None);
+    }
+
+    /// Feed the sketches and the extremes with one cell. `hash` is its sketch
+    /// identity, `reading` its numeric `f64` reading (absent for non-numeric types).
+    fn add_cell(&mut self, ts: i64, cell: Value, hash: u64, reading: Option<f64>) {
         if let Some(hll) = &mut self.hll {
             hll.add(hash);
         }
-        if let Some(td) = &mut self.tdigest {
-            td.add(reading);
+        if let (Some(td), Some(r)) = (&mut self.tdigest, reading) {
+            td.add(r);
         }
         if let Some(ss) = &mut self.topk {
             ss.add(hash);
@@ -249,5 +274,31 @@ mod tests {
         c.add_int(1, AT);
         let estimate = c.hll.as_ref().map_or(0.0, HyperLogLog::estimate);
         assert!(estimate > 1.5, "two distinct values, estimate {estimate}");
+    }
+
+    #[test]
+    fn text_uuid_bool_feed_hll_without_touching_numeric_sum() {
+        let mut c = ColumnPartial::with_sketches(&[AggFunction::CountDistinct]);
+        c.add_text(1, "alpha");
+        c.add_text(2, "beta");
+        c.add_text(3, "alpha");
+        assert_eq!(c.sum.count(), 0);
+        assert_eq!(c.hll.as_ref().map_or(0, |h| h.estimate().round() as i64), 2);
+
+        let mut u = ColumnPartial::with_sketches(&[AggFunction::CountDistinct]);
+        let id1 = [1u8; 16];
+        let id2 = [2u8; 16];
+        u.add_uuid(1, id1);
+        u.add_uuid(2, id1);
+        u.add_uuid(3, id2);
+        assert_eq!(u.sum.count(), 0);
+        assert_eq!(u.hll.as_ref().map_or(0, |h| h.estimate().round() as i64), 2);
+
+        let mut b = ColumnPartial::with_sketches(&[AggFunction::CountDistinct]);
+        b.add_bool(1, true);
+        b.add_bool(2, true);
+        assert_eq!(b.hll.as_ref().map_or(0, |h| h.estimate().round() as i64), 1);
+        b.add_bool(3, false);
+        assert_eq!(b.hll.as_ref().map_or(0, |h| h.estimate().round() as i64), 2);
     }
 }

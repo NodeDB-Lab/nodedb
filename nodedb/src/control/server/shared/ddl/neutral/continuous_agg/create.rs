@@ -113,10 +113,10 @@ pub async fn create_continuous_aggregate(
 
     // Validate source collection exists and is timeseries.
     let tenant_id = identity.tenant_id;
-    {
+    let source_coll = {
         let catalog = state.credentials.catalog();
-        match catalog.get_collection(database_id, tenant_id.as_u64(), &def.source) {
-            Ok(Some(coll)) if coll.collection_type.is_timeseries() => {}
+        let coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &def.source) {
+            Ok(Some(coll)) if coll.collection_type.is_timeseries() => coll,
             Ok(Some(_)) => {
                 return Err(err(
                     "42809",
@@ -129,7 +129,7 @@ pub async fn create_continuous_aggregate(
                     format!("collection '{}' does not exist", def.source),
                 ));
             }
-        }
+        };
 
         if let Ok(Some(_)) =
             catalog.get_continuous_aggregate(database_id.as_u64(), tenant_id.as_u64(), &def.name)
@@ -155,7 +155,8 @@ pub async fn create_continuous_aggregate(
                 format!("relation '{}' is a system catalog table", def.name),
             ));
         }
-    }
+        coll
+    };
     authorize_source(state, identity, database_id, &def.source)?;
     let qualified_source = nodedb_types::QualifiedCollection::new(database_id, &def.source);
     crate::control::planner::redaction_refusal::refuse_redacted_aggregate_columns(
@@ -166,6 +167,7 @@ pub async fn create_continuous_aggregate(
         &def.aggregates,
     )
     .map_err(|e| DdlError::from_error(&e))?;
+    validate_source_columns(&source_coll, &def)?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -247,10 +249,118 @@ fn authorize_source(
     ))
 }
 
+fn validate_source_columns(
+    coll: &crate::control::security::catalog::StoredCollection,
+    def: &ContinuousAggregateDef,
+) -> Result<(), DdlError> {
+    use crate::engine::timeseries::continuous_agg::AggFunction;
+
+    for col in &def.group_by {
+        if lookup_source_column_type(coll, col).is_none() {
+            return Err(err(
+                "42703",
+                format!("GROUP BY column '{col}' does not exist on '{}'", def.source),
+            ));
+        }
+    }
+
+    for agg in &def.aggregates {
+        if agg.source_column == "*" {
+            if agg.function == AggFunction::Count {
+                continue;
+            }
+            return Err(err(
+                "42601",
+                format!(
+                    "{}(*) is not supported; specify a column name",
+                    agg.function.as_str()
+                ),
+            ));
+        }
+
+        let Some(column_type) = lookup_source_column_type(coll, &agg.source_column) else {
+            return Err(err(
+                "42703",
+                format!(
+                    "column '{}' does not exist on '{}'",
+                    agg.source_column, def.source
+                ),
+            ));
+        };
+
+        if matches!(
+            agg.function,
+            AggFunction::Sum | AggFunction::Avg | AggFunction::Percentile(_)
+        ) && !is_numeric_aggregate_input(column_type)
+        {
+            return Err(err(
+                "42804",
+                format!(
+                    "{}({}) requires a numeric column, got {}",
+                    agg.function.as_str(),
+                    agg.source_column,
+                    column_type
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn lookup_source_column_type(
+    coll: &crate::control::security::catalog::StoredCollection,
+    name: &str,
+) -> Option<nodedb_types::columnar::ColumnType> {
+    use nodedb_types::columnar::ColumnType;
+
+    let field_match = coll.fields.iter().find(|(col, _)| col == name).or_else(|| {
+        coll.fields
+            .iter()
+            .find(|(col, _)| col.eq_ignore_ascii_case(name))
+    });
+    if let Some((_, type_str)) = field_match {
+        // Timeseries stores custom/SYMBOL/TEXT types as string-like columns,
+        // never as numeric accumulators.
+        return Some(ColumnType::from_declared_type(type_str).unwrap_or(ColumnType::String));
+    }
+
+    coll.added_columns
+        .iter()
+        .find(|c| c.name == name)
+        .or_else(|| {
+            coll.added_columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+        })
+        .map(|c| c.column_type)
+}
+
+fn is_numeric_aggregate_input(column_type: nodedb_types::columnar::ColumnType) -> bool {
+    matches!(
+        column_type,
+        nodedb_types::columnar::ColumnType::Int64
+            | nodedb_types::columnar::ColumnType::Float64
+            | nodedb_types::columnar::ColumnType::Decimal(_)
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::super::parse::parse_create_sql;
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::catalog::StoredCollection;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::control::security::predicate::{CompareOp, PredicateValue, RlsPredicate};
+    use crate::control::security::redaction::{RedactionMode, RedactionPolicy, RedactionRule};
+    use crate::control::security::rls::{PolicyType, RlsPolicy};
     use crate::engine::timeseries::continuous_agg::{AggFunction, RefreshPolicy};
+    use crate::wal::WalManager;
+    use nodedb_types::columnar::{ColumnDef, ColumnType};
+    use nodedb_types::{CollectionType, QualifiedCollection, TenantId};
 
     #[test]
     fn parse_create_basic() {
@@ -376,5 +486,250 @@ mod tests {
     fn parse_missing_bucket_errors() {
         let sql = "CREATE CONTINUOUS AGGREGATE m1 ON metrics AGGREGATE sum(val)";
         assert!(parse_create_sql(sql).is_err());
+    }
+
+    fn ts_source(name: &str) -> StoredCollection {
+        let mut coll = StoredCollection::stamped_for_test(1, name, "owner");
+        coll.collection_type = CollectionType::timeseries("ts", "1h");
+        coll.fields = vec![
+            ("ts".into(), "TIMESTAMP TIME_KEY".into()),
+            ("host".into(), "TEXT".into()),
+            ("sym".into(), "SYMBOL".into()),
+            ("active".into(), "BOOL".into()),
+            ("trace".into(), "UUID".into()),
+            ("cpu".into(), "FLOAT".into()),
+            ("count_i".into(), "INT".into()),
+            ("cost".into(), "DECIMAL(10, 2)".into()),
+            ("ssn".into(), "TEXT".into()),
+            ("salary".into(), "DOUBLE".into()),
+        ];
+        coll.added_columns = vec![ColumnDef::nullable("region", ColumnType::String)];
+        coll
+    }
+
+    #[test]
+    fn source_schema_validation_accepts_valid_and_rejects_bad_columns_and_types() {
+        let coll = ts_source("metrics");
+
+        let valid = parse_create_sql(
+            "CREATE CONTINUOUS AGGREGATE ok_view ON metrics BUCKET '1m' \
+             AGGREGATE COUNT(*), COUNT(host), count_distinct(host) AS hosts, \
+             approx_count_distinct(sym) AS syms, count_distinct(active) AS bools, \
+             count_distinct(trace) AS traces, SUM(cpu), AVG(count_i), \
+             ts_percentile(cost, 0.95), MIN(host), MAX(trace), FIRST(active), LAST(sym), \
+             approx_topk(region, 5) GROUP BY host, sym, region",
+        )
+        .unwrap();
+        assert!(validate_source_columns(&coll, &valid).is_ok());
+
+        for bad_agg in [
+            "AGGREGATE SUM(missing_col)",
+            "AGGREGATE COUNT(missing_col)",
+            "AGGREGATE count_distinct(missing_col)",
+        ] {
+            let sql = format!("CREATE CONTINUOUS AGGREGATE v ON metrics BUCKET '1m' {bad_agg}");
+            let def = parse_create_sql(&sql).unwrap();
+            let err = validate_source_columns(&coll, &def).unwrap_err();
+            assert_eq!(err.sqlstate, "42703", "{bad_agg}: {err:?}");
+        }
+
+        let bad_gb = parse_create_sql(
+            "CREATE CONTINUOUS AGGREGATE v ON metrics BUCKET '1m' \
+             AGGREGATE COUNT(*) GROUP BY nonexistent_group",
+        )
+        .unwrap();
+        assert_eq!(
+            validate_source_columns(&coll, &bad_gb)
+                .unwrap_err()
+                .sqlstate,
+            "42703"
+        );
+
+        for bad_wild in [
+            "AGGREGATE SUM(*)",
+            "AGGREGATE AVG(*)",
+            "AGGREGATE count_distinct(*)",
+            "AGGREGATE ts_percentile(*, 0.5)",
+        ] {
+            let sql = format!("CREATE CONTINUOUS AGGREGATE v ON metrics BUCKET '1m' {bad_wild}");
+            let def = parse_create_sql(&sql).unwrap();
+            let err = validate_source_columns(&coll, &def).unwrap_err();
+            assert_eq!(err.sqlstate, "42601", "{bad_wild}: {err:?}");
+        }
+
+        for non_numeric in [
+            "AGGREGATE SUM(host)",
+            "AGGREGATE AVG(sym)",
+            "AGGREGATE SUM(active)",
+            "AGGREGATE AVG(trace)",
+            "AGGREGATE ts_percentile(host, 0.9)",
+            "AGGREGATE SUM(ts)",
+        ] {
+            let sql = format!("CREATE CONTINUOUS AGGREGATE v ON metrics BUCKET '1m' {non_numeric}");
+            let def = parse_create_sql(&sql).unwrap();
+            let err = validate_source_columns(&coll, &def).unwrap_err();
+            assert_eq!(err.sqlstate, "42804", "{non_numeric}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_preserves_security_checks_before_source_schema_checks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("cagg-create.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+
+        let tenant = TenantId::new(1);
+        let coll = ts_source("metrics");
+        state
+            .credentials
+            .catalog()
+            .put_collection(DatabaseId::DEFAULT, &coll)
+            .expect("put collection");
+
+        // 1. Caller without collection READ permission gets 42501 even with nonexistent column.
+        let blind = AuthenticatedIdentity::new_regular(
+            10,
+            "blind",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::Custom("blind_role".into())],
+            None,
+            DatabaseSet::All,
+        );
+        let err = create_continuous_aggregate(
+            &state,
+            &blind,
+            &CreateContinuousAggregateRequest {
+                name: "v1",
+                source: "metrics",
+                bucket_raw: "1m",
+                aggregate_exprs_raw: "SUM(no_such_col)",
+                group_by: &[],
+                with_clause_raw: "",
+                database_id: DatabaseId::DEFAULT,
+            },
+        )
+        .await
+        .expect_err("missing READ must refuse");
+        assert_eq!(err.sqlstate, "42501");
+
+        // 2. Non-owner bound by RLS read policy gets 42501 before column checks.
+        let qualified = QualifiedCollection::new(DatabaseId::DEFAULT, "metrics");
+        state
+            .rls
+            .create_policy(RlsPolicy {
+                name: "metrics_read".into(),
+                collection: qualified.as_str().to_string(),
+                display_collection: "metrics".into(),
+                tenant_id: tenant.as_u64(),
+                policy_type: PolicyType::Read,
+                compiled_predicate: Some(RlsPredicate::Compare {
+                    field: "host".into(),
+                    op: CompareOp::Eq,
+                    value: PredicateValue::AuthRef("username".into()),
+                }),
+                mode: Default::default(),
+                on_deny: Default::default(),
+                enabled: true,
+                created_by: "owner".into(),
+                created_at: 0,
+            })
+            .expect("rls policy");
+        let reader = AuthenticatedIdentity::new_regular(
+            11,
+            "reader",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::ReadWrite],
+            None,
+            DatabaseSet::All,
+        );
+        let err = create_continuous_aggregate(
+            &state,
+            &reader,
+            &CreateContinuousAggregateRequest {
+                name: "v2",
+                source: "metrics",
+                bucket_raw: "1m",
+                aggregate_exprs_raw: "SUM(no_such_col)",
+                group_by: &[],
+                with_clause_raw: "",
+                database_id: DatabaseId::DEFAULT,
+            },
+        )
+        .await
+        .expect_err("RLS policy must bind non-owner");
+        assert_eq!(err.sqlstate, "42501");
+
+        state
+            .rls
+            .drop_policy(tenant.as_u64(), qualified.as_str(), "metrics_read");
+
+        // 3. Redacted column stays 42501 ahead of schema validation.
+        state.redaction.create_policy(RedactionPolicy {
+            name: "mask_ssn".into(),
+            tenant_id: tenant.as_u64(),
+            collection: qualified.as_str().to_string(),
+            display_collection: "metrics".into(),
+            for_role: "readwrite".into(),
+            rules: vec![RedactionRule {
+                field: "ssn".into(),
+                mode: RedactionMode::Mask("***".into()),
+            }],
+        });
+        let err = create_continuous_aggregate(
+            &state,
+            &reader,
+            &CreateContinuousAggregateRequest {
+                name: "v3",
+                source: "metrics",
+                bucket_raw: "1m",
+                aggregate_exprs_raw: "count_distinct(ssn)",
+                group_by: &[],
+                with_clause_raw: "",
+                database_id: DatabaseId::DEFAULT,
+            },
+        )
+        .await
+        .expect_err("redacted column must be refused");
+        assert_eq!(err.sqlstate, "42501");
+
+        // 4. Authorized caller without RLS/redaction hits schema column & type checks.
+        let err = create_continuous_aggregate(
+            &state,
+            &reader,
+            &CreateContinuousAggregateRequest {
+                name: "v4",
+                source: "metrics",
+                bucket_raw: "1m",
+                aggregate_exprs_raw: "SUM(host)",
+                group_by: &[],
+                with_clause_raw: "",
+                database_id: DatabaseId::DEFAULT,
+            },
+        )
+        .await
+        .expect_err("SUM(TEXT) must fail 42804");
+        assert_eq!(err.sqlstate, "42804");
+
+        let err = create_continuous_aggregate(
+            &state,
+            &reader,
+            &CreateContinuousAggregateRequest {
+                name: "v5",
+                source: "metrics",
+                bucket_raw: "1m",
+                aggregate_exprs_raw: "COUNT(*)",
+                group_by: &[String::from("missing_gb")],
+                with_clause_raw: "",
+                database_id: DatabaseId::DEFAULT,
+            },
+        )
+        .await
+        .expect_err("missing GROUP BY must fail 42703");
+        assert_eq!(err.sqlstate, "42703");
     }
 }

@@ -87,7 +87,10 @@ impl PartialAggregate {
             .slot(&expr.source_column)
             .and_then(|slot| self.columns.get(slot))
         else {
-            return Ok(Value::Null);
+            return Ok(match expr.function {
+                AggFunction::CountDistinct => Value::Integer(0),
+                _ => Value::Null,
+            });
         };
         let cell = |v: Option<&Value>| v.cloned().unwrap_or(Value::Null);
         Ok(match &expr.function {
@@ -98,12 +101,11 @@ impl PartialAggregate {
             AggFunction::First => cell(column.first.as_ref().map(|f| &f.value)),
             AggFunction::Last => cell(column.last.as_ref().map(|l| &l.value)),
             // A distinct count is a whole number: the estimate rounds, as
-            // the ad-hoc `approx_count_distinct` rounds it.
-            AggFunction::CountDistinct => column
-                .hll
-                .as_ref()
-                .filter(|_| column.sum.count() > 0)
-                .map_or(Value::Null, |h| Value::Integer(h.estimate().round() as i64)),
+            // the ad-hoc `approx_count_distinct` rounds it, and an empty
+            // bucket evaluates to 0 rather than NULL.
+            AggFunction::CountDistinct => column.hll.as_ref().map_or(Value::Integer(0), |h| {
+                Value::Integer(h.estimate().round() as i64)
+            }),
             AggFunction::Percentile(q) => column
                 .tdigest
                 .as_ref()
@@ -224,5 +226,25 @@ mod tests {
                 .unwrap(),
             Value::Integer(7)
         );
+    }
+
+    #[test]
+    fn count_distinct_returns_zero_on_empty_bucket_and_counts_non_numeric_types() {
+        let exprs = [
+            expr(AggFunction::CountDistinct, "tag"),
+            expr(AggFunction::CountDistinct, "missing"),
+        ];
+        let l = layout(vec![exprs[0].clone()]);
+        let mut empty = PartialAggregate::new(0, Vec::new(), &l);
+        assert_eq!(empty.finalize(&exprs[0], &l).unwrap(), Value::Integer(0));
+        assert_eq!(empty.finalize(&exprs[1], &l).unwrap(), Value::Integer(0));
+
+        empty.count = 3;
+        assert_eq!(empty.finalize(&exprs[0], &l).unwrap(), Value::Integer(0));
+
+        empty.columns[0].add_text(1, "host-a");
+        empty.columns[0].add_text(2, "host-b");
+        empty.columns[0].add_text(3, "host-a");
+        assert_eq!(empty.finalize(&exprs[0], &l).unwrap(), Value::Integer(2));
     }
 }
