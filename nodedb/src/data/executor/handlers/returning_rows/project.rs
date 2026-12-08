@@ -72,14 +72,17 @@ fn rows_payload(
         .iter()
         .filter(|doc| rls_eval::rls_check_value(rls_filters, doc, crs))
         .collect();
-    let mut star_names: Vec<String> = visible
-        .first()
-        .and_then(|row| match row {
-            Value::Object(fields) => Some(fields.keys().cloned().collect()),
+    let star_names: Vec<String> = visible
+        .iter()
+        .filter_map(|row| match row {
+            Value::Object(fields) => Some(fields.keys()),
             _ => None,
         })
-        .unwrap_or_default();
-    star_names.sort_unstable();
+        .flatten()
+        .cloned()
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect();
     let items = match &spec.columns {
         ReturningColumns::Star => vec![ReturningItem::Star],
         ReturningColumns::Named(items) => items.clone(),
@@ -385,6 +388,58 @@ mod tests {
         assert_eq!(cells(&payload.rows[0]), [Value::Integer(4)]);
         assert!(
             build_rows_payload(&spec, &[], &rows, &nodedb_crs::CrsContext::builtin_only()).is_err()
+        );
+    }
+
+    #[test]
+    fn star_collects_sorted_union_across_all_heterogeneous_visible_rows() {
+        let docs = vec![
+            Value::from(json!({"id": "hidden", "owner": "alice", "secret": "x"})),
+            Value::from(json!({"id": "r1", "owner": "bob", "alpha": 1})),
+            Value::from(json!({"id": "r2", "owner": "bob", "zeta": true, "beta": "b"})),
+        ];
+        let spec = ReturningSpec {
+            columns: ReturningColumns::Star,
+            precommit: None,
+        };
+        let payload = build_rows_payload(
+            &spec,
+            &owner_policy("bob"),
+            &docs,
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("build");
+        let decoded = decode(&payload);
+        assert_eq!(
+            decoded.columns,
+            vec![
+                "alpha".to_string(),
+                "beta".to_string(),
+                "id".to_string(),
+                "owner".to_string(),
+                "zeta".to_string(),
+            ]
+        );
+        assert_eq!(decoded.rows.len(), 2);
+        assert_eq!(
+            cells(&decoded.rows[0]),
+            vec![
+                Value::Integer(1),
+                Value::Null,
+                Value::String("r1".into()),
+                Value::String("bob".into()),
+                Value::Null,
+            ]
+        );
+        assert_eq!(
+            cells(&decoded.rows[1]),
+            vec![
+                Value::Null,
+                Value::String("b".into()),
+                Value::String("r2".into()),
+                Value::String("bob".into()),
+                Value::Bool(true),
+            ]
         );
     }
 }
