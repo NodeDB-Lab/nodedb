@@ -24,7 +24,8 @@ use super::entry::CloneWriteOutcome;
 use super::policy::target_write_predicate;
 use super::probes::{ProbeTarget, fetch_source_row, probe_row_in_target};
 use super::util::{
-    ShadowedClone, authorize_source_read, load_shadowed_clone, synthetic_affected_response,
+    DeleteCopyUpParams, ShadowedClone, authorize_source_read, copyup_and_tombstone_delete,
+    load_shadowed_clone, synthetic_affected_response, synthetic_empty_returning_response,
     write_err,
 };
 
@@ -355,13 +356,56 @@ async fn intercept_unpoliced(
         DocWriteKind::Delete {
             document_id,
             surrogate,
-            ..
+            has_returning,
         } => {
             let row_in_target =
                 probe_row_in_target(state, identity, target, &document_id, surrogate)
                     .await
                     .map_err(|e| write_err(format!("clone write probe: {e}")))?;
             let src = source_surrogate(state, tenant_id, clone, &document_id).await?;
+            if row_in_target {
+                if let Some(src) = src {
+                    perform_clone_tombstone(TombstoneParams {
+                        tenant_id,
+                        state,
+                        target_db_id: db_id,
+                        target_collection: &clone.coll_name,
+                        source_surrogate: src,
+                    })
+                    .await
+                    .map_err(|e| write_err(format!("clone tombstone: {e}")))?;
+                }
+                return Ok(CloneWriteOutcome::Passthrough);
+            }
+            if has_returning {
+                let Some(src_surr) = src.filter(|s| !hidden.contains(&s.as_u32())) else {
+                    return Ok(CloneWriteOutcome::Handled(
+                        synthetic_empty_returning_response(state.next_request_id()),
+                    ));
+                };
+                let Some(source_row) =
+                    copy_source_row(state, identity, view, &document_id, src_surr)
+                        .await
+                        .map_err(|e| write_err(format!("clone delete fetch source: {e}")))?
+                else {
+                    return Ok(CloneWriteOutcome::Handled(
+                        synthetic_empty_returning_response(state.next_request_id()),
+                    ));
+                };
+                return copyup_and_tombstone_delete(
+                    DeleteCopyUpParams {
+                        state,
+                        tenant_id,
+                        target_db_id: db_id,
+                        target_collection: &clone.coll_name,
+                        source_surrogate: src_surr,
+                        document_id,
+                        source_row,
+                    },
+                    &mut task.plan,
+                )
+                .await;
+            }
             if let Some(src) = src {
                 perform_clone_tombstone(TombstoneParams {
                     tenant_id,
@@ -372,9 +416,6 @@ async fn intercept_unpoliced(
                 })
                 .await
                 .map_err(|e| write_err(format!("clone tombstone: {e}")))?;
-            }
-            if row_in_target {
-                return Ok(CloneWriteOutcome::Passthrough);
             }
             let source_row = match src.filter(|s| !hidden.contains(&s.as_u32())) {
                 Some(s) => fetch_source_row(state, identity, view, &document_id, s)

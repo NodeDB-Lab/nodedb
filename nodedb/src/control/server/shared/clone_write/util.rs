@@ -5,15 +5,21 @@
 
 use std::sync::Arc;
 
-use nodedb_types::{CloneOrigin, CloneStatus, DatabaseId, Lsn, TenantId};
+use nodedb_physical::physical_plan::PhysicalPlan;
+use nodedb_types::{CloneOrigin, CloneStatus, DatabaseId, Lsn, Surrogate, TenantId};
 
 use crate::bridge::envelope::{Response, Status};
+use crate::control::clone::copyup::{CopyUpParams, perform_clone_copyup};
+use crate::control::clone::tombstone::{TombstoneParams, perform_clone_tombstone};
+use crate::control::maintenance::clone_materializer::SourceRow;
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::server::shared::authorization::authorize_collection;
 use crate::control::state::SharedState;
 use crate::types::RequestId;
+
+use super::entry::CloneWriteOutcome;
 
 /// Metadata for a cloned collection that still reads from its source.
 pub(super) struct ShadowedClone {
@@ -162,6 +168,48 @@ pub(super) fn synthetic_empty_returning_response(request_id: RequestId) -> Respo
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
     }
+}
+
+/// Parameters to copy up a source row, tombstone its source surrogate, and
+/// retarget a point `DELETE ... RETURNING` plan to the target copy.
+pub(super) struct DeleteCopyUpParams<'a> {
+    pub state: &'a SharedState,
+    pub tenant_id: TenantId,
+    pub target_db_id: DatabaseId,
+    pub target_collection: &'a str,
+    pub source_surrogate: Surrogate,
+    pub document_id: String,
+    pub source_row: SourceRow,
+}
+
+/// Copy up `source_row` into target, tombstone `source_surrogate`, and retarget
+/// `plan` so a point `DELETE ... RETURNING` passes through to project its rows.
+pub(super) async fn copyup_and_tombstone_delete(
+    params: DeleteCopyUpParams<'_>,
+    plan: &mut PhysicalPlan,
+) -> crate::Result<CloneWriteOutcome> {
+    let target_surrogate = perform_clone_copyup(CopyUpParams {
+        state: params.state,
+        tenant_id: params.tenant_id,
+        target_db_id: params.target_db_id,
+        target_collection: params.target_collection,
+        source_surrogate: params.source_surrogate,
+        source_doc_id: params.document_id,
+        source_row: params.source_row,
+    })
+    .await
+    .map_err(|e| write_err(format!("clone delete copyup: {e}")))?;
+    perform_clone_tombstone(TombstoneParams {
+        tenant_id: params.tenant_id,
+        state: params.state,
+        target_db_id: params.target_db_id,
+        target_collection: params.target_collection,
+        source_surrogate: params.source_surrogate,
+    })
+    .await
+    .map_err(|e| write_err(format!("clone tombstone: {e}")))?;
+    super::document::retarget_point_surrogate(plan, target_surrogate);
+    Ok(CloneWriteOutcome::Passthrough)
 }
 
 /// Wrap a clone write-path failure as a typed dispatch error.
