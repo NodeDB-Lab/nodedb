@@ -150,7 +150,11 @@ pub async fn select_topk(
     let (collection, _, response) =
         run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
     respond_rows(
-        state, identity, database_id, &collection, &response,
+        state,
+        identity,
+        database_id,
+        &collection,
+        &response,
         projection.as_deref(),
     )
 }
@@ -183,7 +187,11 @@ pub async fn select_range(
     let (collection, _, response) =
         run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
     respond_rows(
-        state, identity, database_id, &collection, &response,
+        state,
+        identity,
+        database_id,
+        &collection,
+        &response,
         projection.as_deref(),
     )
 }
