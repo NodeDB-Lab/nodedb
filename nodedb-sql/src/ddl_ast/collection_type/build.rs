@@ -44,6 +44,13 @@ pub fn build_collection_type(
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.clone())
     };
+    let is_bitemporal = bitemporal
+        || opt_val("bitemporal").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "on" | "yes"
+            )
+        });
 
     match engine {
         Some("kv") => {
@@ -84,6 +91,13 @@ pub fn build_collection_type(
             ))
         }
         Some("spatial") => {
+            if is_bitemporal {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: "bitemporal is not supported on spatial collections: spatial is an \
+                             index engine and does not carry temporal columns"
+                        .into(),
+                });
+            }
             reject_reserved_columns(columns)?;
             let geom_col = find_geom_col(columns).ok_or_else(|| SqlError::MissingField {
                 field: "geometry column (GEOMETRY type or SPATIAL_INDEX modifier)".to_string(),
@@ -437,5 +451,41 @@ mod tests {
         } else {
             panic!("expected KeyValue");
         }
+    }
+
+    #[test]
+    fn spatial_rejects_bitemporal_flag_and_option() {
+        let geom_cols = cols(&[("loc", "GEOMETRY"), ("name", "TEXT")]);
+
+        let err = build_collection_type(Some("spatial"), &geom_cols, &[], true, false).unwrap_err();
+        assert!(
+            matches!(err, SqlError::FeatureNotSupported { .. }),
+            "bitemporal flag on spatial must fail with FeatureNotSupported, got {err:?}"
+        );
+
+        for val in ["true", "TRUE", "1", "on", "yes"] {
+            let err = build_collection_type(
+                Some("spatial"),
+                &geom_cols,
+                &opts(&[("bitemporal", val)]),
+                false,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SqlError::FeatureNotSupported { .. }),
+                "bitemporal={val} on spatial must fail with FeatureNotSupported, got {err:?}"
+            );
+        }
+
+        let (ct, _) = build_collection_type(
+            Some("spatial"),
+            &geom_cols,
+            &opts(&[("bitemporal", "false")]),
+            false,
+            false,
+        )
+        .expect("bitemporal=false on spatial must succeed");
+        assert!(ct.is_spatial());
     }
 }
