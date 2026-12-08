@@ -142,19 +142,14 @@ impl JoinChain<'_> {
                 None => self.relation_plan(&join_item.relation)?,
             };
 
+            let left_ids = relations_before(from, position);
             let right_ids = right_side_identifiers(&join_item.relation)?;
-            let (join_type, mut on_keys, condition) = extract_join_spec(
+            let (join_type, on_keys, condition) = extract_join_spec(
                 &join_item.join_operator,
                 self.rows_scope,
-                right_ids.first().map(String::as_str),
+                &left_ids,
+                &right_ids,
             )?;
-
-            // Orient equi-keys to FROM order: `on.0` references the left input
-            // and `on.1` the right input. The ON clause writes the operands in
-            // either order (`ON right.k = left.k`). The physical join builds
-            // the hash index on the right key, so a reversed pair indexes the
-            // wrong side and matches zero rows.
-            super::constraint::orient_keys_to_sides(&mut on_keys, &right_ids);
 
             current_plan = SqlPlan::Join {
                 left: Box::new(current_plan),
@@ -240,33 +235,83 @@ fn relations_before(from: &ast::TableWithJoins, position: usize) -> Vec<String> 
     names
 }
 
-/// Push the names the relations of `factor` go by onto `names`.
+/// Push the scope keys the relations of `factor` go by onto `names`.
 fn factor_names(factor: &ast::TableFactor, names: &mut Vec<String>) {
-    if let ast::TableFactor::NestedJoin {
-        table_with_joins, ..
-    } = factor
-    {
-        names.extend(relations_before(
-            table_with_joins,
-            table_with_joins.joins.len(),
-        ));
-    } else if let Some(name) = crate::resolver::derived::factor_reference_name(factor) {
-        names.push(name);
+    match factor {
+        ast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            names.extend(relations_before(
+                table_with_joins,
+                table_with_joins.joins.len(),
+            ));
+        }
+        ast::TableFactor::Table {
+            args: Some(args),
+            alias: None,
+            ..
+        } => {
+            if let Some(arg) = args.args.first().and_then(extract_first_string_arg) {
+                names.push(arg);
+            } else if let Some(name) = crate::resolver::derived::factor_reference_name(factor) {
+                names.push(name);
+            }
+        }
+        _ => {
+            if let Some(name) = crate::resolver::derived::factor_reference_name(factor) {
+                names.push(name);
+            }
+        }
     }
 }
 
-/// Collect the normalized identifiers (alias and/or table name) by which a
-/// right-side join relation can be referenced in an ON clause. Used to orient
-/// equi-keys so the right-side operand is always `on.1`.
+/// Extract a string-literal first positional argument for unaliased `ARRAY_*` TVFs.
+fn extract_first_string_arg(arg: &ast::FunctionArg) -> Option<String> {
+    let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr)) = arg else {
+        return None;
+    };
+    match expr {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s) => {
+                Some(s.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Collect the active scope keys (`alias` if aliased, else table name, or nested
+/// factor keys) for the right side of a join. Using only the active scope key
+/// prevents a self-join (`users JOIN users AS b`) from claiming `users` on the
+/// right side as well as the left.
 fn right_side_identifiers(factor: &ast::TableFactor) -> Result<Vec<String>> {
     let mut ids = Vec::new();
-    if let Some((name, alias)) = crate::parser::normalize::table_name_from_factor(factor)? {
-        if let Some(alias) = alias {
-            ids.push(alias);
+    match factor {
+        ast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            ids.extend(relations_before(
+                table_with_joins,
+                table_with_joins.joins.len(),
+            ));
         }
-        ids.push(name);
-    } else if let Some(alias) = derived_alias(factor)? {
-        ids.push(alias);
+        ast::TableFactor::Table {
+            args: Some(_),
+            alias: None,
+            ..
+        } => {
+            // Validate table name, then push the array TVF scope key if present.
+            let _ = crate::parser::normalize::table_name_from_factor(factor)?;
+            factor_names(factor, &mut ids);
+        }
+        _ => {
+            if let Some((name, alias)) = crate::parser::normalize::table_name_from_factor(factor)? {
+                ids.push(alias.unwrap_or(name));
+            } else if let Some(alias) = derived_alias(factor)? {
+                ids.push(alias);
+            }
+        }
     }
     Ok(ids)
 }
