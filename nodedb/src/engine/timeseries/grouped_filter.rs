@@ -108,16 +108,17 @@ pub fn eval_filters_to_bitmask<'a>(
     row_count: usize,
 ) -> Result<Vec<u64>, UnsupportedPredicate> {
     let rt = simd_filter::filter_runtime();
-    let truth_mask = eval_group_truth_mask(rt, filters, schema, columns, sym_lookup, row_count)?;
+    let truth_mask =
+        eval_group_truth_mask(rt, filters, schema, columns, sym_lookup, row_count, false)?;
     Ok(truth_mask.true_mask)
 }
 
 /// Evaluate RLS predicates fail-closed FIRST, then user `WHERE` filters with `?`.
 ///
-/// If evaluating `rls_filters` fails (for example, an unlowerable predicate or
-/// missing column), every row in the batch is treated as hidden so policy errors
-/// cannot leak schema/row state and user `WHERE` filters never inspect hidden rows.
-/// If `rls_filters` hides every row in the batch, `where_filters` is skipped.
+/// Missing columns in `rls_filters` evaluate as SQL NULL in three-valued logic
+/// (hiding rows without error), while unlowerable `rls_filters` predicates fail
+/// with `UnsupportedPredicate` before `where_filters` runs. If `rls_filters`
+/// hides every row in the batch, `where_filters` is skipped.
 pub fn eval_rls_then_where_bitmask<'a>(
     rls_filters: &[ScanFilter],
     where_filters: &[ScanFilter],
@@ -130,15 +131,28 @@ pub fn eval_rls_then_where_bitmask<'a>(
     let mut mask = if rls_filters.is_empty() {
         simd_filter::bitmask_all(row_count)
     } else {
-        match eval_group_truth_mask(rt, rls_filters, schema, columns, sym_lookup, row_count) {
-            Ok(truth) => truth.true_mask,
-            Err(_) => return Ok(vec![0u64; simd_filter::words_for(row_count)]),
-        }
+        eval_group_truth_mask(
+            rt,
+            rls_filters,
+            schema,
+            columns,
+            sym_lookup,
+            row_count,
+            true,
+        )?
+        .true_mask
     };
     if !where_filters.is_empty() && simd_filter::popcount(&mask) > 0 {
-        let where_mask =
-            eval_group_truth_mask(rt, where_filters, schema, columns, sym_lookup, row_count)?
-                .true_mask;
+        let where_mask = eval_group_truth_mask(
+            rt,
+            where_filters,
+            schema,
+            columns,
+            sym_lookup,
+            row_count,
+            false,
+        )?
+        .true_mask;
         mask = simd_filter::bitmask_and(&mask, &where_mask);
     }
     Ok(mask)
@@ -151,10 +165,19 @@ fn eval_group_truth_mask<'a>(
     columns: &[Option<&'a ColumnData>],
     sym_lookup: &dyn Fn(usize) -> Option<&'a nodedb_types::timeseries::SymbolDictionary>,
     row_count: usize,
+    missing_col_unknown: bool,
 ) -> Result<TruthMask, UnsupportedPredicate> {
     let mut acc = TruthMask::all_true(row_count);
     for f in filters {
-        let step = eval_single_truth_mask(rt, f, schema, columns, sym_lookup, row_count)?;
+        let step = eval_single_truth_mask(
+            rt,
+            f,
+            schema,
+            columns,
+            sym_lookup,
+            row_count,
+            missing_col_unknown,
+        )?;
         acc = acc.and(step, row_count);
     }
     Ok(acc)
@@ -167,10 +190,19 @@ fn eval_clauses_truth_mask<'a>(
     columns: &[Option<&'a ColumnData>],
     sym_lookup: &dyn Fn(usize) -> Option<&'a nodedb_types::timeseries::SymbolDictionary>,
     row_count: usize,
+    missing_col_unknown: bool,
 ) -> Result<TruthMask, UnsupportedPredicate> {
     let mut acc = TruthMask::all_false(row_count);
     for group in clauses {
-        let step = eval_group_truth_mask(rt, group, schema, columns, sym_lookup, row_count)?;
+        let step = eval_group_truth_mask(
+            rt,
+            group,
+            schema,
+            columns,
+            sym_lookup,
+            row_count,
+            missing_col_unknown,
+        )?;
         acc = acc.or(step, row_count);
     }
     Ok(acc)
@@ -183,18 +215,34 @@ fn eval_single_truth_mask<'a>(
     columns: &[Option<&'a ColumnData>],
     sym_lookup: &dyn Fn(usize) -> Option<&'a nodedb_types::timeseries::SymbolDictionary>,
     row_count: usize,
+    missing_col_unknown: bool,
 ) -> Result<TruthMask, UnsupportedPredicate> {
     match f.op {
         FilterOp::MatchAll => return Ok(TruthMask::all_true(row_count)),
         FilterOp::Or => {
-            return eval_clauses_truth_mask(rt, &f.clauses, schema, columns, sym_lookup, row_count);
+            return eval_clauses_truth_mask(
+                rt,
+                &f.clauses,
+                schema,
+                columns,
+                sym_lookup,
+                row_count,
+                missing_col_unknown,
+            );
         }
         FilterOp::Not => {
             if f.clauses.is_empty() {
                 return Ok(TruthMask::all_false(row_count));
             }
-            let inner =
-                eval_clauses_truth_mask(rt, &f.clauses, schema, columns, sym_lookup, row_count)?;
+            let inner = eval_clauses_truth_mask(
+                rt,
+                &f.clauses,
+                schema,
+                columns,
+                sym_lookup,
+                row_count,
+                missing_col_unknown,
+            )?;
             return Ok(inner.not(row_count));
         }
         _ => {}
@@ -206,11 +254,33 @@ fn eval_single_truth_mask<'a>(
     if f.expr.is_some() {
         return Err(UnsupportedPredicate::new(f, "expression predicate"));
     }
+    if !matches!(
+        f.op,
+        FilterOp::IsNull
+            | FilterOp::IsNotNull
+            | FilterOp::Eq
+            | FilterOp::Ne
+            | FilterOp::Gt
+            | FilterOp::Gte
+            | FilterOp::Lt
+            | FilterOp::Lte
+    ) {
+        return Err(UnsupportedPredicate::new(
+            f,
+            "operator not supported by grouped scan",
+        ));
+    }
 
-    let col_pos = schema
-        .iter()
-        .position(|(n, _)| n == &f.field)
-        .ok_or(UnsupportedPredicate::new(f, "column not in the schema"))?;
+    let Some(col_pos) = schema.iter().position(|(n, _)| n == &f.field) else {
+        if missing_col_unknown {
+            return Ok(match f.op {
+                FilterOp::IsNull => TruthMask::all_true(row_count),
+                FilterOp::IsNotNull => TruthMask::all_false(row_count),
+                _ => TruthMask::all_unknown(row_count),
+            });
+        }
+        return Err(UnsupportedPredicate::new(f, "column not in the schema"));
+    };
     let (_, col_type) = &schema[col_pos];
     let col_data =
         columns[col_pos].ok_or(UnsupportedPredicate::new(f, "column data not loaded"))?;
@@ -552,5 +622,33 @@ mod tests {
             2,
         );
         assert!(err.is_err(), "visible batch must surface WHERE errors");
+    }
+
+    #[test]
+    fn unlowerable_rls_predicate_errors_and_skips_where() {
+        let schema = vec![("v".to_string(), ColumnType::Float64)];
+        let col = ColumnData::Float64(vec![1.0, 2.0]);
+        let cols = vec![Some(&col)];
+        let sym = |_: usize| None;
+
+        let like_rls = ScanFilter {
+            field: "v".into(),
+            op: FilterOp::Like,
+            value: Value::String("1%".into()),
+            clauses: Vec::new(),
+            expr: None,
+        };
+        let invalid_where = ScanFilter {
+            field: "missing_col".into(),
+            op: FilterOp::Eq,
+            value: Value::Float(1.0),
+            clauses: Vec::new(),
+            expr: None,
+        };
+
+        let err =
+            eval_rls_then_where_bitmask(&[like_rls], &[invalid_where], &schema, &cols, &sym, 2)
+                .expect_err("unlowerable RLS predicate must fail closed with error");
+        assert_ne!(err.field, "missing_col");
     }
 }
