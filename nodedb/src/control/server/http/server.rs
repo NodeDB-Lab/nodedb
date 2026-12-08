@@ -58,17 +58,20 @@ use super::routes;
 
 /// Build the axum router with all endpoints.
 ///
-/// JSON routes (all `/v1/` routes except SSE streams and the WebSocket
-/// endpoint) get `stamp_content_type` applied via `map_response` so every
-/// response carries `application/vnd.nodedb.v1+json; charset=utf-8` without
-/// per-handler boilerplate.
+/// JSON routes (all `/v1/` routes except NDJSON, SSE streams, and the
+/// WebSocket endpoint) get `stamp_content_type` applied via `map_response` so
+/// every response carries `application/vnd.nodedb.v1+json; charset=utf-8`
+/// without per-handler boilerplate.
 ///
-/// SSE and WebSocket routes are kept on a separate sub-router that does NOT
-/// carry the `map_response` layer — those handlers set their own
-/// `Content-Type` (text/event-stream, or the WS upgrade response).
+/// NDJSON, SSE, and WebSocket routes are kept on a separate sub-router that
+/// does NOT carry the `map_response` layer — those handlers set their own
+/// `Content-Type` (application/x-ndjson, text/event-stream, or the WS upgrade
+/// response).
 pub(super) fn build_router(state: AppState) -> Router {
     // ── Streaming / non-JSON routes (no Content-Type stamp) ──────────────────
     let streaming_routes = Router::new()
+        // NDJSON streaming query — application/x-ndjson.
+        .route("/v1/query/stream", post(routes::query::query_ndjson))
         // WebSocket RPC — upgrade response, not JSON.
         .route("/v1/ws", get(routes::ws_rpc::ws_handler))
         // SSE CDC stream — text/event-stream.
@@ -82,7 +85,6 @@ pub(super) fn build_router(state: AppState) -> Router {
     // ── JSON routes (Content-Type stamped to v1 vendor type) ─────────────────
     let mut json_routes = Router::new()
         .route("/v1/query", post(routes::query::query))
-        .route("/v1/query/stream", post(routes::query::query_ndjson))
         .route("/v1/status", get(routes::status::status))
         .route("/v1/cluster/status", get(routes::cluster::cluster_status))
         .route(
