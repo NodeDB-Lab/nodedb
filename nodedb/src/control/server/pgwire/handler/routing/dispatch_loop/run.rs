@@ -36,7 +36,6 @@ use super::super::super::super::types::{
 use super::super::super::core::NodeDbPgHandler;
 use super::super::super::plan::{PlanKind, describe_plan};
 use super::super::cluster_array::ClusterArrayResult;
-use super::super::execute_dml_hooks::{self, PreDispatchHandled};
 use super::super::result_shaping::ResultShaping;
 use super::super::streaming::StreamSelectContext;
 use super::finish::StatementTail;
@@ -154,15 +153,6 @@ impl NodeDbPgHandler {
                 let plan = task.plan.clone();
                 let tag_role = statement_tag.role_of(&plan);
                 let task_database_id = task.database_id;
-                let hooks = execute_dml_hooks::PreDispatchContext {
-                    auth: auth_ctx,
-                    tenant_id,
-                    database_id: task_database_id,
-                    session_id,
-                    plan_kind: describe_plan(&plan),
-                    projection,
-                    result_formats,
-                };
                 match self
                     .route_statement_txn_task(route, task, &mut statement_events)
                     .await?
@@ -200,12 +190,26 @@ impl NodeDbPgHandler {
                         continue;
                     }
                     StatementTxnOutcome::Clone(resp) => {
-                        match self.clone_write_answer(hooks, &plan, &resp)? {
-                            PreDispatchHandled::Rows(response) => responses.push(response),
-                            PreDispatchHandled::Write(handled) => {
-                                handled.fold_into(&mut statement_tag, tag_role)?;
-                            }
-                        }
+                        let _ = self
+                            .shape_task_response(
+                                ShapeTaskParams {
+                                    response: &resp,
+                                    plan: &plan,
+                                    plan_kind: describe_plan(&plan),
+                                    tag_role,
+                                    projection,
+                                    result_formats,
+                                    session_id,
+                                    tenant_id,
+                                    database_id: task_database_id,
+                                    auth_ctx,
+                                    session_sequences: session_sequences.clone(),
+                                },
+                                &mut responses,
+                                &mut returning_rows,
+                                &mut statement_tag,
+                            )
+                            .await?;
                         continue;
                     }
                 }

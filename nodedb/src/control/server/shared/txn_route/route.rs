@@ -269,6 +269,7 @@ where
     let mut tag = ConflictTagFold::default();
     for op in ops {
         let counts = plan_counts_toward_statement_tag(&op.plan, has_user_write);
+        let op_returning = matches!(describe_plan(&op.plan), PlanKind::ReturningRows);
         match route_point(ctx, op, expanded, dispatch).await? {
             TxnTaskOutcome::Staged(outcome) => {
                 if counts {
@@ -278,10 +279,17 @@ where
                 returning_rows.extend(outcome.returning_rows);
             }
             TxnTaskOutcome::CloneHandled(resp) => {
-                let changed = require_affected_count(resp.payload.as_ref())
-                    .map_err(StagingGateError::Dispatch)? as usize;
-                if counts {
-                    affected += changed;
+                if op_returning {
+                    if !resp.payload.is_empty() {
+                        returning_rows.push(resp.payload.to_vec());
+                    }
+                } else {
+                    let changed = require_affected_count(resp.payload.as_ref())
+                        .map_err(StagingGateError::Dispatch)?
+                        as usize;
+                    if counts {
+                        affected += changed;
+                    }
                 }
             }
             TxnTaskOutcome::InsteadOf => {}
@@ -355,9 +363,14 @@ where
         {
             TxnCloneWriteOutcome::Passthrough => {}
             TxnCloneWriteOutcome::Handled(resp) => {
-                let changed = require_affected_count(resp.payload.as_ref())
-                    .map_err(StagingGateError::Dispatch)?
-                    > 0;
+                let changed = if matches!(describe_plan(&task.plan), PlanKind::ReturningRows) {
+                    clone_returning_changed(resp.payload.as_ref())
+                        .map_err(StagingGateError::Dispatch)?
+                } else {
+                    require_affected_count(resp.payload.as_ref())
+                        .map_err(StagingGateError::Dispatch)?
+                        > 0
+                };
                 fire_after_changed(ctx, scope, row.as_ref(), changed).await?;
                 return Ok(TxnTaskOutcome::CloneHandled(resp));
             }
@@ -400,6 +413,18 @@ where
     let changed = matches!(&outcome, TxnTaskOutcome::Staged(staged) if staged.affected > 0);
     fire_after_changed(ctx, scope, row.as_ref(), changed).await?;
     Ok(outcome)
+}
+
+fn clone_returning_changed(payload: &[u8]) -> crate::Result<bool> {
+    if payload.is_empty() {
+        return Ok(false);
+    }
+    let reply =
+        zerompk::from_msgpack::<crate::data::executor::response_codec::ReturningRowsReply>(payload)
+            .map_err(|e| crate::Error::Codec {
+                detail: format!("clone RETURNING payload decode: {e}"),
+            })?;
+    Ok(!reply.rows.is_empty())
 }
 
 /// Fire the SYNC AFTER ROW bodies of `row` when its write changed a row.
