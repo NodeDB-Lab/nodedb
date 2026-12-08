@@ -5,8 +5,8 @@
 
 use crate::bridge::envelope::PhysicalPlan;
 use nodedb_physical::physical_plan::{
-    ArrayOp, ColumnarOp, CrdtOp, CrdtWriteVerb, DocumentOp, GraphOp, KvBatchIntent, KvOp,
-    SpatialOp, TimeseriesOp, VectorOp,
+    ArrayOp, ColumnarInsertIntent, ColumnarOp, CrdtOp, CrdtWriteVerb, DocumentOp, GraphOp,
+    KvBatchIntent, KvOp, SpatialOp, TimeseriesOp, VectorOp,
 };
 
 /// Allow-list of plans the in-transaction path stages at statement time: Document
@@ -244,6 +244,29 @@ fn kv_write_shape(op: &KvOp) -> Option<StagedWriteShape> {
 /// classification this is derived from.
 pub fn is_stageable_write(plan: &PhysicalPlan) -> bool {
     stageable_write_shape(plan).is_some()
+}
+
+/// Whether an in-transaction stageable write lacks per-key conflict tracking on
+/// the Data Plane and must record `ReadKey::Predicate` in the SSI read-set
+/// before staging so `SERIALIZABLE` detects lost updates and phantom races.
+pub fn records_predicate_read_before_stage(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::Columnar(
+            ColumnarOp::Insert {
+                intent: ColumnarInsertIntent::Insert
+                    | ColumnarInsertIntent::InsertIfAbsent
+                    | ColumnarInsertIntent::Put
+                    | ColumnarInsertIntent::InsertUnique,
+                ..
+            } | ColumnarOp::Update { .. }
+                | ColumnarOp::Delete { .. }
+                | ColumnarOp::ResolvedUpdate { .. }
+                | ColumnarOp::ResolvedDelete { .. }
+                | ColumnarOp::Truncate { .. },
+        ) | PhysicalPlan::Kv(KvOp::PredicateUpdate { .. } | KvOp::PredicateDelete { .. })
+            | PhysicalPlan::Spatial(SpatialOp::Delete { .. })
+    )
 }
 
 /// Whether `plan` is a stageable write that answers its `RETURNING` clause
@@ -1184,5 +1207,156 @@ mod tests {
         });
         assert!(!is_stageable_write(&plan));
         assert_eq!(stageable_write_shape(&plan), None);
+    }
+
+    #[test]
+    fn unkeyed_dml_records_predicate_read_before_stage() {
+        use nodedb_types::geometry::{Geometry, Srid, SridGeometry};
+
+        let coll = QualifiedCollection::new(DatabaseId::DEFAULT, "c");
+        let rls_write_check = nodedb_types::RlsWriteCheck::NoPolicyApplies;
+        for intent in [
+            ColumnarInsertIntent::Insert,
+            ColumnarInsertIntent::InsertIfAbsent,
+            ColumnarInsertIntent::Put,
+            ColumnarInsertIntent::InsertUnique,
+        ] {
+            let plan = PhysicalPlan::Columnar(ColumnarOp::Insert {
+                collection: coll.clone(),
+                payload: Vec::new(),
+                format: "msgpack".into(),
+                intent,
+                on_conflict_updates: Vec::new(),
+                surrogates: Vec::new(),
+                schema_bytes: Vec::new(),
+                provenance: None,
+                wal_lsn: None,
+                system_from: None,
+                restored_versions: Vec::new(),
+                rls_write_check: rls_write_check.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+            });
+            assert!(
+                records_predicate_read_before_stage(&plan),
+                "{intent:?} must record predicate read"
+            );
+        }
+
+        let restore = PhysicalPlan::Columnar(ColumnarOp::Insert {
+            collection: coll.clone(),
+            payload: Vec::new(),
+            format: "msgpack".into(),
+            intent: ColumnarInsertIntent::Restore,
+            on_conflict_updates: Vec::new(),
+            surrogates: Vec::new(),
+            schema_bytes: Vec::new(),
+            provenance: None,
+            wal_lsn: None,
+            system_from: None,
+            restored_versions: Vec::new(),
+            rls_write_check: rls_write_check.clone(),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(!records_predicate_read_before_stage(&restore));
+
+        for plan in [
+            PhysicalPlan::Columnar(ColumnarOp::Update {
+                collection: coll.clone(),
+                filters: Vec::new(),
+                updates: Vec::new(),
+                system_from: None,
+                rls_write_check: rls_write_check.clone(),
+                system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Columnar(ColumnarOp::Delete {
+                collection: coll.clone(),
+                filters: Vec::new(),
+                system_from: None,
+                rls_write_check: rls_write_check.clone(),
+                system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+                collection: coll.clone(),
+                rows: Vec::new(),
+                system_from: None,
+                rls_write_check: rls_write_check.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+                collection: coll.clone(),
+                pks: Vec::new(),
+                system_from: None,
+                rls_write_check: rls_write_check.clone(),
+                provenance: None,
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Columnar(ColumnarOp::Truncate {
+                collection: coll.clone(),
+                restart_identity: false,
+                system_from: None,
+                erase_history: false,
+                provenance: None,
+            }),
+            kv_plan(KvOp::PredicateUpdate {
+                collection: coll.clone(),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+                filters: Vec::new(),
+                updates: Vec::new(),
+                rls_write_check: rls_write_check.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+                system_time: nodedb_types::SystemTimeScope::Current,
+            }),
+            kv_plan(KvOp::PredicateDelete {
+                collection: coll.clone(),
+                filters: Vec::new(),
+                rls_write_check: rls_write_check.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+                system_time: nodedb_types::SystemTimeScope::Current,
+            }),
+            PhysicalPlan::Spatial(SpatialOp::Delete {
+                collection: coll.clone(),
+                field: "geom".into(),
+                surrogate: None,
+                provenance: None,
+            }),
+        ] {
+            assert!(
+                records_predicate_read_before_stage(&plan),
+                "{plan:?} must record predicate read"
+            );
+        }
+
+        let keyed_spatial_insert = PhysicalPlan::Spatial(SpatialOp::Insert {
+            collection: coll.clone(),
+            field: "geom".into(),
+            surrogate: nodedb_types::Surrogate::new(1),
+            geometry: SridGeometry::new(Srid::WGS84, Geometry::point(1.0, 2.0)),
+            provenance: None,
+        });
+        assert!(!records_predicate_read_before_stage(&keyed_spatial_insert));
+
+        let keyed_kv_put = kv_plan(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: coll,
+            key: b"k".to_vec(),
+            value: Vec::new(),
+            ttl_ms: 0,
+            surrogate: nodedb_types::Surrogate::new(1),
+            rls_write_check,
+            returning: None,
+            rls_filters: Vec::new(),
+            provenance: None,
+        });
+        assert!(!records_predicate_read_before_stage(&keyed_kv_put));
     }
 }
