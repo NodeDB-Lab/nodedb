@@ -46,12 +46,11 @@ pub(crate) fn build_strict_schema(
             col = col.with_default(expr);
         }
 
-        // GENERATED ALWAYS AS: store the expression when type_str has one.
+        // GENERATED ALWAYS AS: store the expression and honor explicit top-level NOT NULL.
         if let Some(clause) = super::generated::parse_generated_clause(type_str)? {
             col.generated_expr = Some(clause.expr_json);
             col.generated_deps = clause.deps;
-            // Generated columns are nullable (computed value may be null).
-            col.nullable = true;
+            col.nullable = !is_pk && !has_top_level_not_null(type_str);
         }
 
         col_defs.push(col);
@@ -73,6 +72,49 @@ pub(crate) fn build_strict_schema(
             detail: e.to_string(),
         })
     }
+}
+
+/// True when `NOT NULL` appears at paren depth 0 outside quotes (ignoring
+/// `IS NOT NULL` inside a `GENERATED ALWAYS AS (...)` expression).
+fn has_top_level_not_null(type_str: &str) -> bool {
+    const KW: &[u8] = b"NOT NULL";
+    let bytes = type_str.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')')
+                && bytes
+                    .get(i..i + KW.len())
+                    .is_some_and(|w| w.eq_ignore_ascii_case(KW))
+                && bytes
+                    .get(i + KW.len())
+                    .is_none_or(|next| next.is_ascii_whitespace() || *next == b',') =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -110,5 +152,44 @@ mod tests {
         assert_eq!(width("r"), (None, Some(FloatWidth::F32)));
         assert_eq!(width("d"), (None, Some(FloatWidth::F64)));
         assert_eq!(width("t"), (None, None));
+    }
+
+    #[test]
+    fn generated_columns_preserve_explicit_not_null_only_at_top_level() {
+        let cols: Vec<(String, String)> = [
+            ("id", "INT PRIMARY KEY"),
+            ("a", "INT"),
+            ("b", "INT"),
+            ("gen_nullable", "INT GENERATED ALWAYS AS (a + b) STORED"),
+            ("gen_nn_before", "INT NOT NULL GENERATED ALWAYS AS (a + b) STORED"),
+            ("gen_nn_after", "INT GENERATED ALWAYS AS (a + b) STORED NOT NULL"),
+            ("gen_nn_tight", "INT GENERATED ALWAYS AS (a + b)NOT NULL"),
+            (
+                "gen_inner_not_null",
+                "INT GENERATED ALWAYS AS (CASE WHEN a IS NOT NULL THEN 1 ELSE 0 END) STORED",
+            ),
+            (
+                "gen_both_not_null",
+                "INT NOT NULL GENERATED ALWAYS AS (CASE WHEN a IS NOT NULL THEN 1 ELSE 0 END) STORED",
+            ),
+        ]
+        .into_iter()
+        .map(|(n, d)| (n.to_string(), d.to_string()))
+        .collect();
+        let schema = build_strict_schema(&cols, false).expect("valid schema");
+        let is_nullable = |name: &str| {
+            schema
+                .columns
+                .iter()
+                .find(|c| c.name == name)
+                .expect("column present")
+                .nullable
+        };
+        assert!(is_nullable("gen_nullable"));
+        assert!(!is_nullable("gen_nn_before"));
+        assert!(!is_nullable("gen_nn_after"));
+        assert!(!is_nullable("gen_nn_tight"));
+        assert!(is_nullable("gen_inner_not_null"));
+        assert!(!is_nullable("gen_both_not_null"));
     }
 }
