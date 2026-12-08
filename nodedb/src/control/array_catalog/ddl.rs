@@ -58,22 +58,22 @@ pub(crate) async fn run_trusted_array_ddl(
         plan,
         ..
     } = task;
-    let (statement, key, payload) = match &plan {
+    let (statement, key, count) = match &plan {
         PhysicalPlan::Array(ArrayOp::OpenArray { array_id, .. }) => {
             refuse_name_under_redaction(&state.redaction, array_id)?;
-            ("CREATE ARRAY", "opened", None)
+            ("CREATE ARRAY", "opened", 1)
         }
-        PhysicalPlan::Array(ArrayOp::DropArray { .. }) => ("DROP ARRAY", "dropped", None),
+        PhysicalPlan::Array(ArrayOp::DropArray { .. }) => ("DROP ARRAY", "dropped", 1),
         PhysicalPlan::Meta(MetaOp::AlterArray {
             audit_retain_ms, ..
         }) => {
-            // The acknowledgement a core answered ALTER ARRAY with: the new
-            // retention, or 0 when it is cleared.
+            // The acknowledgement reported for ALTER ARRAY: the updated retention
+            // in milliseconds, or 0 when cleared.
             let ack = audit_retain_ms
                 .flatten()
-                .and_then(|ms| u64::try_from(ms).ok())
+                .and_then(|ms| usize::try_from(ms).ok())
                 .unwrap_or(0);
-            ("ALTER ARRAY", "altered", Some(ack.to_le_bytes().to_vec()))
+            ("ALTER ARRAY", "altered", ack)
         }
         _ => {
             return Err(crate::Error::PlanError {
@@ -92,10 +92,7 @@ pub(crate) async fn run_trusted_array_ddl(
         Ok(vec![entry_for(catalog, tenant_id, database_id, &plan)?])
     })
     .await?;
-    let payload = match payload {
-        Some(bytes) => bytes,
-        None => crate::data::executor::response_codec::encode_count(key, 1)?,
-    };
+    let payload = crate::data::executor::response_codec::encode_count(key, count)?;
     Ok(Response {
         request_id: RequestId::new(0),
         status: Status::Ok,
@@ -461,5 +458,49 @@ mod tests {
                 array_id: ArrayId::in_database(TenantId::new(1), DatabaseId::DEFAULT, "grid"),
             }
         )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alter_array_emits_msgpack_encode_count_acknowledgement() {
+        let cluster = crate::control::cluster::test_one_node::boot().await;
+        let state = &cluster.state;
+
+        let open_task = PhysicalTask {
+            tenant_id: TenantId::new(1),
+            vshard_id: crate::types::VShardId::new(0),
+            database_id: DatabaseId::DEFAULT,
+            plan: open_plan("grid"),
+            post_set_op: nodedb_physical::physical_task::PostSetOp::None,
+            txn_id: None,
+        };
+        let open_resp = run_trusted_array_ddl(state, open_task)
+            .await
+            .expect("open array");
+        assert_eq!(open_resp.status, Status::Ok);
+
+        let alter_task = PhysicalTask {
+            tenant_id: TenantId::new(1),
+            vshard_id: crate::types::VShardId::new(0),
+            database_id: DatabaseId::DEFAULT,
+            plan: PhysicalPlan::Meta(MetaOp::AlterArray {
+                array_id: "grid".to_string(),
+                audit_retain_ms: Some(Some(60_000)),
+                minimum_audit_retain_ms: None,
+                schema_msgpack: None,
+            }),
+            post_set_op: nodedb_physical::physical_task::PostSetOp::None,
+            txn_id: None,
+        };
+        let resp = run_trusted_array_ddl(state, alter_task)
+            .await
+            .expect("alter array");
+        let decoded = crate::data::executor::response_codec::decode_payload_value(&resp.payload)
+            .expect("ALTER ARRAY acknowledgement must decode cleanly as MessagePack");
+        let map = decoded.as_object().expect("count map");
+        assert_eq!(
+            map.get("altered"),
+            Some(&nodedb_types::Value::Integer(60_000))
+        );
+        cluster.shutdown().await;
     }
 }
