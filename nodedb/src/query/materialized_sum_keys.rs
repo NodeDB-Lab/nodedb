@@ -26,9 +26,8 @@ use nodedb_physical::physical_plan::{MaterializedSumBinding, ResolvedSumTarget, 
 /// leaves and credits the one it joins, so a resolution covering one side only
 /// leaves the other's total wrong.
 ///
-/// A row whose join column is absent or is not a string does not participate in
-/// the binding at all, exactly as the delta fold treats it — there is no target
-/// for it to move value onto.
+/// A row whose join column is absent or not a scalar string/integer/boolean
+/// does not participate in the binding at all, matching the delta fold rule.
 ///
 /// `updates` is empty for a statement that writes no assignments (a delete, a
 /// truncate) and for a caller that hands in the POST-images itself rather than
@@ -46,7 +45,7 @@ pub fn binding_join_keys(
 
     let mut keys: Vec<String> = Vec::new();
     for row in rows {
-        if let Some(value) = string_value(row.get(&binding.join_column)) {
+        if let Some(value) = join_key_value(row.get(&binding.join_column)) {
             keys.push(value);
         }
     }
@@ -60,7 +59,7 @@ pub fn binding_join_keys(
         Some(UpdateValue::Literal(bytes)) => {
             if !rows.is_empty()
                 && let Ok(decoded) = nodedb_types::json_from_msgpack(bytes)
-                && let Some(value) = string_value(Some(&decoded))
+                && let Some(value) = join_key_value(Some(&decoded))
             {
                 keys.push(value);
             }
@@ -73,7 +72,7 @@ pub fn binding_join_keys(
                 let evaluated = expr
                     .eval(&nodedb_types::Value::from(row.clone()), crs)
                     .map_err(crate::Error::from)?;
-                if let Some(value) = string_value(Some(&serde_json::Value::from(evaluated))) {
+                if let Some(value) = join_key_value(Some(&serde_json::Value::from(evaluated))) {
                     keys.push(value);
                 }
             }
@@ -107,10 +106,9 @@ pub fn missing_join_key<'a>(
     })
 }
 
-/// A join value is a STRING or it is nothing — the same rule the delta fold
-/// applies, so the two cannot disagree about which rows participate.
-fn string_value(value: Option<&serde_json::Value>) -> Option<String> {
-    value.and_then(|v| v.as_str()).map(str::to_string)
+/// Scalar join-key extraction aligned with [`super::materialized_sum_delta::binding_join_value`].
+fn join_key_value(value: Option<&serde_json::Value>) -> Option<String> {
+    value.and_then(super::materialized_sum_delta::json_join_key)
 }
 
 #[cfg(test)]
@@ -249,5 +247,28 @@ mod tests {
             missing_join_key("audit_totals", &["a1".to_string()], &resolved),
             Some("a1")
         );
+    }
+
+    #[test]
+    fn integer_and_bool_join_keys_extract_across_rows_and_updates() {
+        let int_lit = nodedb_types::json_to_msgpack(&serde_json::json!(99)).expect("encode");
+        let int_keys = binding_join_keys(
+            &binding(),
+            &[("account_id".to_string(), UpdateValue::Literal(int_lit))],
+            &[serde_json::json!({"account_id": 42, "amount": 10})],
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("extract int keys");
+        assert_eq!(int_keys, vec!["42".to_string(), "99".to_string()]);
+
+        let bool_lit = nodedb_types::json_to_msgpack(&serde_json::json!(false)).expect("encode");
+        let bool_keys = binding_join_keys(
+            &binding(),
+            &[("account_id".to_string(), UpdateValue::Literal(bool_lit))],
+            &[serde_json::json!({"account_id": true, "amount": 10})],
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("extract bool keys");
+        assert_eq!(bool_keys, vec!["false".to_string(), "true".to_string()]);
     }
 }
