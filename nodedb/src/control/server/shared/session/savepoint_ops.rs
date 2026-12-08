@@ -99,10 +99,11 @@ fn require_usable_txn(
     }
 }
 
-/// Dispatch a savepoint overlay meta-op to a specific vShard's core.
+/// Dispatch a savepoint overlay meta-op to a specific vShard's leader core.
 async fn dispatch_overlay_savepoint(
     tenant_id: TenantId,
     vshard_id: VShardId,
+    txn_id: crate::types::TxnId,
     dp: &impl TxnDataPlane,
     op: MetaOp,
 ) -> Result<(), SavepointError> {
@@ -112,15 +113,26 @@ async fn dispatch_overlay_savepoint(
         database_id: crate::types::DatabaseId::DEFAULT,
         plan: PhysicalPlan::Meta(op),
         post_set_op: PostSetOp::None,
-        txn_id: None,
+        txn_id: Some(txn_id),
     };
     // Savepoint overlay meta-ops are not writes — no WAL record, no version.
-    dp.dispatch_no_wal(task)
-        .await
-        .map(|_| ())
-        .map_err(|e| SavepointError::OverlayDispatch {
-            message: format!("savepoint overlay meta-op on vShard {vshard_id:?} failed: {e}"),
-        })
+    let response = match dp.shared_state() {
+        Some(state) => super::leader_forward::dispatch_overlay_meta_op(state, dp, task).await,
+        None => dp.dispatch_no_wal(task).await,
+    }
+    .map_err(|e| SavepointError::OverlayDispatch {
+        message: format!("savepoint overlay meta-op on vShard {vshard_id:?} failed: {e}"),
+    })?;
+    if response.status == crate::bridge::envelope::Status::Error {
+        let reason = response.error_code.as_deref().map_or_else(
+            || "unknown Data-Plane error".to_string(),
+            |code| format!("{code:?}"),
+        );
+        return Err(SavepointError::OverlayDispatch {
+            message: format!("savepoint overlay meta-op on vShard {vshard_id:?} failed: {reason}"),
+        });
+    }
+    Ok(())
 }
 
 /// Handle SAVEPOINT `<name>`.
@@ -146,6 +158,7 @@ pub async fn run_savepoint(
             dispatch_overlay_savepoint(
                 tenant_id,
                 vshard_id,
+                txn_id,
                 dp,
                 MetaOp::MarkSavepoint { txn_id, savepoint },
             )
@@ -208,6 +221,7 @@ pub async fn run_rollback_to_savepoint(
             dispatch_overlay_savepoint(
                 tenant_id,
                 vshard_id,
+                txn_id,
                 dp,
                 MetaOp::RollbackToSavepoint { txn_id, savepoint },
             )
@@ -607,5 +621,84 @@ mod tests {
             crate::Error::from(error),
             crate::Error::BadRequest { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_overlay_savepoint_threads_txn_id_and_surfaces_status_error() {
+        #[derive(Default)]
+        struct TxnIdDp {
+            seen_txn_ids: Mutex<Vec<Option<crate::types::TxnId>>>,
+            fail_status: bool,
+        }
+
+        impl TxnDataPlane for TxnIdDp {
+            fn dispatch_no_wal<'a>(
+                &'a self,
+                task: PhysicalTask,
+            ) -> Pin<Box<dyn Future<Output = crate::Result<Response>> + Send + 'a>> {
+                self.seen_txn_ids.lock().unwrap().push(task.txn_id);
+                let fail = self.fail_status;
+                Box::pin(async move {
+                    Ok(Response {
+                        request_id: RequestId::new(1),
+                        status: if fail { Status::Error } else { Status::Ok },
+                        attempt: 1,
+                        partial: false,
+                        payload: Payload::empty(),
+                        watermark_lsn: Lsn::ZERO,
+                        error_code: fail.then(|| {
+                            Box::new(crate::bridge::envelope::ErrorCode::Internal {
+                                detail: "overlay boom".into(),
+                            })
+                        }),
+                        stage_vote: None,
+                        read_vshards: crate::types::ReadShards::new(),
+                        write_set: Vec::new(),
+                    })
+                })
+            }
+
+            fn event_source(&self) -> crate::event::EventSource {
+                crate::event::EventSource::User
+            }
+        }
+
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5206".parse().unwrap();
+        store.ensure_session(addr);
+        store.begin(addr).unwrap();
+        let expected_txn_id = store.tx_id(addr).expect("txn id");
+        assert!(store.buffer_write(addr, staged_task(4)));
+
+        let dp = TxnIdDp::default();
+        run_savepoint(
+            &store,
+            SessionId::from(&addr),
+            TenantId::new(1),
+            &dp,
+            "sp_id",
+        )
+        .await
+        .expect("savepoint");
+        assert_eq!(
+            *dp.seen_txn_ids.lock().unwrap(),
+            vec![Some(expected_txn_id)]
+        );
+
+        let error_dp = TxnIdDp {
+            seen_txn_ids: Mutex::new(Vec::new()),
+            fail_status: true,
+        };
+        let err = run_savepoint(
+            &store,
+            SessionId::from(&addr),
+            TenantId::new(1),
+            &error_dp,
+            "sp_fail",
+        )
+        .await
+        .expect_err("Status::Error must fail savepoint");
+        assert!(matches!(err, SavepointError::OverlayDispatch { .. }));
+        assert_eq!(store.transaction_state(addr), TransactionState::Failed);
     }
 }

@@ -57,7 +57,7 @@ impl TxnDataPlane for NativeTxnDp<'_> {
                     plan: task.plan,
                     trace_id: TraceId::ZERO,
                     event_source: crate::event::EventSource::User,
-                    txn_id: None,
+                    txn_id: task.txn_id,
                     wal_lsn: None,
                     // Batch COMMIT record, not per-task WAL append — see
                     // `dispatch_task_no_wal`'s equivalent limitation.
@@ -72,6 +72,10 @@ impl TxnDataPlane for NativeTxnDp<'_> {
 
     fn event_source(&self) -> crate::event::EventSource {
         crate::event::EventSource::User
+    }
+
+    fn shared_state(&self) -> Option<&crate::control::state::SharedState> {
+        Some(self.state)
     }
 }
 

@@ -94,4 +94,11 @@ pub trait TxnDataPlane {
     fn applied_key_vshard(&self) -> Option<u32> {
         None
     }
+
+    /// Control-Plane shared state for leader-aware routing of overlay
+    /// meta-operations (drop, savepoint mark/rewind). `None` in unit test
+    /// stubs without shared state.
+    fn shared_state(&self) -> Option<&crate::control::state::SharedState> {
+        None
+    }
 }
