@@ -21,25 +21,27 @@ pub struct AliasTable {
     prob: Vec<f64>,
     /// Alias index for each slot.
     alias: Vec<usize>,
+    /// Original validated non-negative weights (used for Efraimidis-Spirakis sampling without replacement).
+    weights: Vec<f64>,
     /// Number of items.
     n: usize,
 }
 
 impl AliasTable {
-    /// Build an alias table from non-negative weights.
+    /// Build an alias table from non-negative finite weights.
     ///
     /// Weights do not need to sum to 1 — they are normalized internally.
-    /// Zero-weight items are never selected. All weights must be non-negative.
+    /// Zero-weight items are never selected. All weights must be finite and non-negative.
     ///
-    /// Returns `None` if weights are empty or all zero.
+    /// Returns `None` if weights are empty, contain negative/non-finite values, or sum to zero.
     pub fn new(weights: &[f64]) -> Option<Self> {
         let n = weights.len();
-        if n == 0 {
+        if n == 0 || weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
             return None;
         }
 
         let total: f64 = weights.iter().sum();
-        if total <= 0.0 {
+        if !total.is_finite() || total <= 0.0 {
             return None;
         }
 
@@ -82,7 +84,12 @@ impl AliasTable {
             prob[s] = 1.0;
         }
 
-        Some(Self { prob, alias, n })
+        Some(Self {
+            prob,
+            alias,
+            weights: weights.to_vec(),
+            n,
+        })
     }
 
     /// Sample one index (O(1) per call).
@@ -92,45 +99,28 @@ impl AliasTable {
         if u < self.prob[i] { i } else { self.alias[i] }
     }
 
-    /// Sample `count` indices without replacement.
+    /// Sample up to `count` positive-weight indices without replacement using
+    /// Efraimidis-Spirakis weighted reservoir keys (`ln(w) - ln(-ln(u))`).
     ///
-    /// If `count >= n`, returns all indices (shuffled).
-    /// Uses rejection sampling: resample if we pick an already-selected index.
-    /// For count << n this is efficient. For count close to n, falls back to shuffle.
+    /// Zero-weight items are never selected.
     pub fn sample_without_replacement(&self, rng: &mut SeedableRng, count: usize) -> Vec<usize> {
-        let count = count.min(self.n);
-
-        if count == self.n {
-            // Return all indices.
-            return (0..self.n).collect();
+        if count == 0 {
+            return Vec::new();
         }
-
-        // For small count/n ratio, use rejection sampling.
-        if count <= self.n / 2 {
-            let mut selected = std::collections::HashSet::with_capacity(count);
-            let mut result = Vec::with_capacity(count);
-            let max_attempts = count * 20; // Prevent infinite loop on degenerate distributions.
-            let mut attempts = 0;
-
-            while result.len() < count && attempts < max_attempts {
-                let idx = self.sample(rng);
-                if selected.insert(idx) {
-                    result.push(idx);
-                }
-                attempts += 1;
-            }
-            result
-        } else {
-            // For large count, shuffle all indices and take first `count`.
-            let mut indices: Vec<usize> = (0..self.n).collect();
-            // Fisher-Yates shuffle.
-            for i in (1..self.n).rev() {
-                let j = rng.gen_range((i + 1) as u64) as usize;
-                indices.swap(i, j);
-            }
-            indices.truncate(count);
-            indices
-        }
+        let mut keyed: Vec<(f64, usize)> = self
+            .weights
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w > 0.0)
+            .map(|(idx, &w)| {
+                let raw = rng.gen_f64();
+                let u = if raw == 0.0 { 0.5_f64.powi(54) } else { raw };
+                let key = w.ln() - (-u.ln()).ln();
+                (key, idx)
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        keyed.into_iter().take(count).map(|(_, idx)| idx).collect()
     }
 
     /// Sample `count` indices with replacement (same index can appear multiple times).
@@ -258,5 +248,41 @@ mod tests {
         let seq2: Vec<usize> = (0..20).map(|_| table.sample(&mut rng2)).collect();
 
         assert_eq!(seq1, seq2);
+    }
+
+    #[test]
+    fn invalid_weights_return_none() {
+        assert!(AliasTable::new(&[f64::NAN, 1.0]).is_none());
+        assert!(AliasTable::new(&[f64::INFINITY, 1.0]).is_none());
+        assert!(AliasTable::new(&[f64::NEG_INFINITY, 1.0]).is_none());
+        assert!(AliasTable::new(&[-1.0, 2.0]).is_none());
+        assert!(AliasTable::new(&[1e308, 1e308]).is_none());
+    }
+
+    #[test]
+    fn without_replacement_respects_weights_above_half_n() {
+        let weights = vec![1.0, 100.0, 1000.0];
+        let table = AliasTable::new(&weights).unwrap();
+        let mut rng = SeedableRng::from_seed_str("es-above-half");
+        let mut counts = [0u32; 3];
+        for _ in 0..500 {
+            let pick = table.sample_without_replacement(&mut rng, 2);
+            assert_eq!(pick.len(), 2);
+            assert_ne!(pick[0], pick[1]);
+            for idx in pick {
+                counts[idx] += 1;
+            }
+        }
+        assert!(counts[2] > 450, "weight 1000 item count={}", counts[2]);
+        assert!(counts[1] > counts[0] * 10, "counts={counts:?}");
+    }
+
+    #[test]
+    fn without_replacement_skips_zero_weight_items() {
+        let table = AliasTable::new(&[0.0, 5.0, 0.0, 1.0]).unwrap();
+        let mut rng = SeedableRng::from_seed_str("es-zero");
+        let picked = table.sample_without_replacement(&mut rng, 4);
+        assert_eq!(picked.len(), 2);
+        assert!(picked.iter().all(|&i| i == 1 || i == 3), "{picked:?}");
     }
 }
