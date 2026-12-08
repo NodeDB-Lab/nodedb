@@ -36,13 +36,50 @@
 use crate::bridge::envelope::{Payload, PhysicalPlan, Response};
 use crate::control::gateway::dispatcher::{DispatchRouteParams, dispatch_route};
 use crate::control::gateway::live_leaders::resolve_live_decision;
+use crate::control::gateway::retry::{RetryPacing, retry_not_leader};
 use crate::control::gateway::{GatewayVersionSet, RouteDecision, TaskRoute};
 use crate::control::server::graph_dispatch::cluster_resolve::gateway_shared;
+use crate::control::server::shared::session::StatementDeadline;
 use crate::control::server::shared::session::deadline::hop_budget_ms;
+use crate::control::server::shared::session::outcome::TxnDataPlane;
 use crate::control::server::shared::write_admission::bare_ok_response;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, RequestId, TenantId, TraceId};
 use nodedb_physical::physical_task::PhysicalTask;
+
+/// Dispatch a staging-overlay meta-op (`DropTxnOverlay`, `MarkSavepoint`,
+/// `RollbackToSavepoint`) to the vShard's current leader, retrying transient
+/// `NotLeader` errors up to the active statement deadline.
+pub(crate) async fn dispatch_overlay_meta_op(
+    state: &SharedState,
+    dp: &impl TxnDataPlane,
+    task: PhysicalTask,
+) -> crate::Result<Response> {
+    match resolve_leader(&task, state) {
+        RouteDecision::Local => dp.dispatch_no_wal(task).await,
+        _ => {
+            let shared = gateway_shared(state)?;
+            let routing_ref = shared.cluster_routing.as_deref();
+            let op_deadline = StatementDeadline::of_statement(&shared).tokio_instant();
+            let pacing = RetryPacing::from_tuning(&shared.tuning.cluster_transport);
+            let version_plan = task.plan.clone();
+            retry_not_leader(routing_ref, op_deadline, pacing, |attempt| {
+                let task = task.clone();
+                let version_plan = version_plan.clone();
+                async move {
+                    match resolve_leader(&task, state) {
+                        RouteDecision::Local => dp.dispatch_no_wal(task).await,
+                        remote => {
+                            forward_to_leader(state, remote, task, &version_plan, attempt.deadline)
+                                .await
+                        }
+                    }
+                }
+            })
+            .await
+        }
+    }
+}
 
 /// Resolve the current leader for `task`'s target vShard against live Raft
 /// leadership (falling back to the routing-table hint), so a staging choke point
