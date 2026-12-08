@@ -23,8 +23,9 @@ use super::entry::CloneWriteOutcome;
 use super::policy::admit_doc_stored_body;
 use super::probes::{ProbeTarget, fetch_source_row, fetch_target_row};
 use super::util::{
-    ShadowedClone, clone_engine_name, clone_write_requires_materialize,
-    synthetic_affected_response, synthetic_empty_returning_response, write_err,
+    DeleteCopyUpParams, ShadowedClone, clone_engine_name, clone_write_requires_materialize,
+    copyup_and_tombstone_delete, synthetic_affected_response, synthetic_empty_returning_response,
+    write_err,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -187,28 +188,19 @@ pub(super) async fn intercept_policed(
                         "source row is no longer visible to project under RETURNING",
                     )?);
                 };
-                let target_surrogate = perform_clone_copyup(CopyUpParams {
-                    state,
-                    tenant_id,
-                    target_db_id: db_id,
-                    target_collection: &clone.coll_name,
-                    source_surrogate: src_surr,
-                    source_doc_id: document_id,
-                    source_row,
-                })
-                .await
-                .map_err(|e| write_err(format!("clone delete copyup: {e}")))?;
-                perform_clone_tombstone(TombstoneParams {
-                    tenant_id,
-                    state,
-                    target_db_id: db_id,
-                    target_collection: &clone.coll_name,
-                    source_surrogate: src_surr,
-                })
-                .await
-                .map_err(|e| write_err(format!("clone tombstone: {e}")))?;
-                retarget_point_surrogate(&mut task.plan, target_surrogate);
-                return Ok(CloneWriteOutcome::Passthrough);
+                return copyup_and_tombstone_delete(
+                    DeleteCopyUpParams {
+                        state,
+                        tenant_id,
+                        target_db_id: db_id,
+                        target_collection: &clone.coll_name,
+                        source_surrogate: src_surr,
+                        document_id,
+                        source_row,
+                    },
+                    &mut task.plan,
+                )
+                .await;
             }
             perform_clone_tombstone(TombstoneParams {
                 tenant_id,
