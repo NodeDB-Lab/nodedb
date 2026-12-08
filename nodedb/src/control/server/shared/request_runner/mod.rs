@@ -17,5 +17,6 @@ pub(crate) use execute::{
     RequestOutput, RunnerRequest, StatementOutput, run_multi_statement_txn, run_stateless,
 };
 pub(crate) use render::{
-    DmlTagAccumulator, render_ddl_results_json, render_output_ndjson, render_request_rows_json,
+    DmlTagAccumulator, RenderedRequestJson, render_ddl_results_json, render_ddl_table_json,
+    render_output_ndjson, render_request_rows_json, render_request_table_json,
 };

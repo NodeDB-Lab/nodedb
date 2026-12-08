@@ -23,7 +23,9 @@ use crate::control::server::shared::session::commit::restart_identity::restart_p
 use crate::types::{DatabaseId, TenantId, TraceId};
 
 use super::super::super::super::auth::{ApiError, AppState};
-use super::append::{ShapedAppend, append_payload, append_response, meter_task_dispatch};
+use super::append::{
+    ShapedAppend, ShapedJsonResult, append_payload, append_response, meter_task_dispatch,
+};
 use super::encode::gateway_error;
 use super::orchestrated::run_orchestrated;
 
@@ -38,11 +40,11 @@ pub(super) struct TaskLoopParams<'a> {
     pub(super) trace_id: TraceId,
 }
 
-/// Run every admitted task and return the statement's JSON rows.
+/// Run every admitted task and return the statement's column headers and JSON rows.
 pub(super) async fn run_task_loop(
     tasks: Vec<PhysicalTask>,
     params: TaskLoopParams<'_>,
-) -> Result<Vec<serde_json::Value>, ApiError> {
+) -> Result<ShapedJsonResult, ApiError> {
     let TaskLoopParams {
         state,
         identity,
@@ -53,12 +55,19 @@ pub(super) async fn run_task_loop(
         trace_id,
     } = params;
 
-    let mut result_rows = Vec::new();
+    let mut result = ShapedJsonResult::default();
     // Checked once, not per task: keeps the per-task extraction below a true
     // no-op when metering is disabled (the default).
     let metering_enabled = state.shared.metering_config.enabled;
 
     for task in tasks {
+        let task = crate::control::server::exchange::resolve::materialize_task_providers(
+            &state.shared,
+            identity,
+            task,
+        )
+        .await
+        .map_err(gateway_error)?;
         // Extracted before `task.plan` is cloned/moved into any branch below.
         let plan_metering_info = metering_enabled.then(|| PlanMeteringInfo::extract(&task.plan));
         // A spent hard quota refuses the task before it runs; charging below is
@@ -66,7 +75,7 @@ pub(super) async fn run_task_loop(
         if let Some(info) = &plan_metering_info {
             admit_quota_for_dispatch(&state.shared, &scope, info).map_err(gateway_error)?;
         }
-        let rows_before = result_rows.len();
+        let rows_before = result.rows.len();
 
         // Captured before dispatch moves `task.plan`. Resolved once per task,
         // reused for every payload it produced.
@@ -85,14 +94,14 @@ pub(super) async fn run_task_loop(
         };
 
         if let Some(orchestrated) = run_orchestrated(&state.shared, identity, &task).await? {
-            append_payload(&mut result_rows, &orchestrated.payload, &append).await?;
+            append_payload(&mut result, &orchestrated.payload, &append).await?;
             if orchestrated.metered {
                 meter_task_dispatch(
                     &state.shared,
                     &scope,
                     &plan_metering_info,
                     rows_before,
-                    &result_rows,
+                    &result.rows,
                 );
             }
             continue;
@@ -117,13 +126,13 @@ pub(super) async fn run_task_loop(
         .map_err(gateway_error)?
         {
             crate::control::server::shared::clone_write::CloneCheckedOutcome::Handled(resp) => {
-                append_response(&mut result_rows, resp, &append).await?;
+                append_response(&mut result, resp, &append).await?;
                 meter_task_dispatch(
                     &state.shared,
                     &scope,
                     &plan_metering_info,
                     rows_before,
-                    &result_rows,
+                    &result.rows,
                 );
                 continue;
             }
@@ -140,13 +149,13 @@ pub(super) async fn run_task_loop(
                     )
                     .await
                     .map_err(gateway_error)?;
-                    append_response(&mut result_rows, resp, &append).await?;
+                    append_response(&mut result, resp, &append).await?;
                     meter_task_dispatch(
                         &state.shared,
                         &scope,
                         &plan_metering_info,
                         rows_before,
-                        &result_rows,
+                        &result.rows,
                     );
                     continue;
                 }
@@ -171,16 +180,16 @@ pub(super) async fn run_task_loop(
         restart_plan_identity(&state.shared, task_database_id, tenant_id, &plan_for_shape)
             .map_err(gateway_error)?;
         for payload in &payloads {
-            append_payload(&mut result_rows, payload, &append).await?;
+            append_payload(&mut result, payload, &append).await?;
         }
         meter_task_dispatch(
             &state.shared,
             &scope,
             &plan_metering_info,
             rows_before,
-            &result_rows,
+            &result.rows,
         );
     }
 
-    Ok(result_rows)
+    Ok(result)
 }

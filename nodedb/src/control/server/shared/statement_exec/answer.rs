@@ -91,8 +91,8 @@ impl StatementFold {
         count
     }
 
-    /// Shape `payload`, the answer `plan` gave as `plan_kind`, and fold its
-    /// rows. Returns the row count, `None` when the payload carries no rows.
+    /// Shape `payload` as `plan_kind` and fold its rows when it answered with a
+    /// row set. Returns the row count, `None` when the payload answered none.
     pub(crate) async fn fold_rows(
         &mut self,
         exec: &StatementExec<'_>,
@@ -100,20 +100,9 @@ impl StatementFold {
         plan_kind: PlanKind,
         payload: &[u8],
     ) -> Result<Option<u64>, StatementError> {
-        let shaper = StatementShaper {
-            state: exec.state,
-            auth: exec.scope.auth(),
-            tenant_id: exec.tenant_id(),
-            projection: exec.output_schema,
-            sequences: exec.sequences,
-        };
-        match shaper
-            .shape(plan, plan_kind, exec.database_id, payload)
-            .await
-        {
-            Ok(ShapeOutcome::Rows(shaped)) => Ok(Some(self.fold_shaped(shaped))),
-            Ok(ShapeOutcome::Passthrough) => Ok(None),
-            Err(error) => Err(StatementError::Shape(error)),
+        match shape_task_rows(exec, plan, plan_kind, payload).await? {
+            Some(shaped) => Ok(Some(self.fold_shaped(shaped))),
+            None => Ok(None),
         }
     }
 
@@ -202,9 +191,17 @@ impl StatementFold {
     ) -> Result<Option<u64>, StatementError> {
         let plan_kind = describe_plan(plan);
         let count_bearing = matches!(plan_kind, PlanKind::DmlResult(_) | PlanKind::DmlResultByOp);
-        // A `RETURNING` write that answered no row still answers its
-        // columns, as PostgreSQL does.
-        let answers_rows = matches!(plan_kind, PlanKind::ReturningRows);
+        // Every row-producing plan kind shapes empty payloads so zero-row
+        // SELECTs and RETURNING writes preserve their announced columns, as
+        // PostgreSQL does.
+        let answers_rows = matches!(
+            plan_kind,
+            PlanKind::ReturningRows
+                | PlanKind::SingleDocument
+                | PlanKind::MultiRow
+                | PlanKind::ArraySlice
+                | PlanKind::GraphRag
+        );
         if payload.is_empty() && !count_bearing && !answers_rows {
             // Not a count-bearing plan (graph / vector / index write): no
             // count and no verb to report. A count-bearing plan with no
@@ -212,8 +209,14 @@ impl StatementFold {
             self.tag.fold_opaque();
             return Ok(None);
         }
-        if let Some(rows) = self.fold_rows(exec, plan, plan_kind, payload).await? {
-            return Ok(Some(rows));
+        if let Some(shaped) = shape_task_rows(exec, plan, plan_kind, payload).await? {
+            // An empty payload without announced columns (e.g. an unprojected
+            // internal PointGet or maintenance op) carries no headers to keep.
+            if payload.is_empty() && shaped.columns.is_empty() && shaped.rows.is_empty() {
+                self.tag.fold_opaque();
+                return Ok(None);
+            }
+            return Ok(Some(self.fold_shaped(shaped)));
         }
         // A count-bearing write reports the rows it touched and its verb; an
         // opaque execution reports neither. A count of one per dispatched
@@ -245,5 +248,142 @@ impl StatementFold {
             tag: self.tag.finish(),
             last_lsn: self.last_lsn,
         }
+    }
+}
+
+async fn shape_task_rows(
+    exec: &StatementExec<'_>,
+    plan: &PhysicalPlan,
+    plan_kind: PlanKind,
+    payload: &[u8],
+) -> Result<Option<ShapedRows>, StatementError> {
+    let shaper = StatementShaper {
+        state: exec.state,
+        auth: exec.scope.auth(),
+        tenant_id: exec.tenant_id(),
+        projection: exec.output_schema,
+        sequences: exec.sequences,
+    };
+    match shaper
+        .shape(plan, plan_kind, exec.database_id, payload)
+        .await
+    {
+        Ok(ShapeOutcome::Rows(shaped)) => Ok(Some(shaped)),
+        Ok(ShapeOutcome::Passthrough) => Ok(None),
+        Err(error) => Err(StatementError::Shape(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::identity::{AuthenticatedIdentity, DatabaseSet};
+    use crate::control::security::request_scope::RequestAuthScope;
+    use crate::control::sequence::SessionSequenceAccess;
+    use crate::control::server::response_shape::schema::{OutputColumn, OutputSchema};
+    use crate::control::server::response_shape::types::DdlColType;
+    use crate::control::state::SharedState;
+    use crate::types::{DatabaseId, TenantId};
+    use crate::wal::WalManager;
+    use nodedb_physical::physical_plan::DocumentOp;
+    use nodedb_types::{QualifiedCollection, SystemTimeScope};
+
+    fn strict_projection() -> OutputSchema {
+        OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    display_name: "id".to_string(),
+                    lookup_key: "id".to_string(),
+                    ty: DdlColType::Text,
+                },
+                OutputColumn {
+                    display_name: "val".to_string(),
+                    lookup_key: "val".to_string(),
+                    ty: DdlColType::Int8,
+                },
+            ],
+            is_star: false,
+            star: Default::default(),
+            cp_computed: Vec::new(),
+            declared_key: None,
+        }
+    }
+
+    fn point_get_plan(db_id: DatabaseId) -> PhysicalPlan {
+        PhysicalPlan::Document(DocumentOp::PointGet {
+            collection: QualifiedCollection::new(db_id, "hdr_tbl"),
+            document_id: "missing".to_string(),
+            surrogate: None,
+            pk_bytes: b"missing".to_vec(),
+            rls_filters: Vec::new(),
+            system_time: SystemTimeScope::Current,
+            valid_at_ms: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn fold_answer_preserves_columns_for_empty_point_get_with_projection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("fold-answer.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 8);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let identity = AuthenticatedIdentity::new_internal_service(
+            1,
+            "system",
+            TenantId::new(1),
+            Vec::new(),
+            true,
+            None,
+            DatabaseSet::All,
+        );
+        let scope =
+            RequestAuthScope::for_database(&identity, state.auth_stores(), DatabaseId::DEFAULT)
+                .expect("scope");
+        let sequences = SessionSequenceAccess::for_session(
+            &state,
+            None,
+            DatabaseId::DEFAULT,
+            identity.tenant_id,
+        );
+        let plan = point_get_plan(DatabaseId::DEFAULT);
+        let projection = strict_projection();
+
+        let exec_with_cols = StatementExec {
+            state: &state,
+            identity: &identity,
+            scope: &scope,
+            output_schema: Some(&projection),
+            database_id: DatabaseId::DEFAULT,
+            sequences: &sequences,
+        };
+        let mut fold_with_cols = StatementFold::for_tasks(&[]);
+        let counted = fold_with_cols
+            .fold_answer(&exec_with_cols, &plan, &[])
+            .await
+            .expect("empty projected point get succeeds");
+        assert_eq!(counted, Some(0));
+        let answer = fold_with_cols.finish();
+        assert_eq!(answer.rows.len(), 1);
+        assert_eq!(answer.rows[0].columns, vec!["id", "val"]);
+        assert!(answer.rows[0].rows.is_empty());
+
+        let exec_without_cols = StatementExec {
+            output_schema: None,
+            ..exec_with_cols
+        };
+        let mut fold_without_cols = StatementFold::for_tasks(&[]);
+        let unprojected = fold_without_cols
+            .fold_answer(&exec_without_cols, &plan, &[])
+            .await
+            .expect("empty unprojected point get succeeds");
+        assert_eq!(unprojected, None);
+        let unprojected_answer = fold_without_cols.finish();
+        assert!(unprojected_answer.rows.is_empty());
+        assert_eq!(unprojected_answer.tag, Some(FoldedTag::Opaque));
     }
 }

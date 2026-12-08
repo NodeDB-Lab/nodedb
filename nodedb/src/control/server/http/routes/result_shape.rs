@@ -95,8 +95,11 @@ pub(super) fn shape_error_to_api(e: NodeDbError) -> ApiError {
 /// Outcome of shaping one Data-Plane payload for an HTTP response.
 pub(super) enum HttpShaped {
     /// Row-producing plan kinds, already decoded, envelope-unwrapped, and
-    /// (when a projection applies) column-selected.
-    Rows(Vec<serde_json::Value>),
+    /// (when a projection applies) column-selected, together with their headers.
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<serde_json::Value>,
+    },
     /// Tag/execution plan kinds — the caller keeps its existing raw
     /// decode/base64 behavior for these.
     Passthrough,
@@ -114,13 +117,14 @@ pub(super) async fn shape_http_payload(
         // `_<n>` suffix (`SELECT w.id, b.id` → `{"id": …, "id_1": …}`) — a
         // JSON object cannot repeat a key, and dropping the duplicate would
         // silently lose a projected column.
-        ShapeOutcome::Rows(shaped) => Ok(HttpShaped::Rows(
-            shaped
+        ShapeOutcome::Rows(shaped) => Ok(HttpShaped::Rows {
+            columns: shaped.columns,
+            rows: shaped
                 .rows
                 .iter()
                 .map(|row| serde_json::Value::Object(row_to_wire_json(row)))
                 .collect(),
-        )),
+        }),
         ShapeOutcome::Passthrough => Ok(HttpShaped::Passthrough),
     }
 }
@@ -168,7 +172,7 @@ pub(super) async fn append_ndjson_payload(
 ) -> u64 {
     let payload = request.payload;
     match shape_http_payload(request).await {
-        Ok(HttpShaped::Rows(rows)) => {
+        Ok(HttpShaped::Rows { rows, .. }) => {
             let count = rows.len() as u64;
             for row in rows {
                 ndjson.push_str(&row.to_string());
@@ -197,4 +201,11 @@ pub(super) fn ddl_results_to_json(
     results: Vec<crate::control::server::shared::ddl::DdlResult>,
 ) -> Vec<serde_json::Value> {
     crate::control::server::shared::request_runner::render_ddl_results_json(results)
+}
+
+/// Render protocol-neutral DDL results to column headers and JSON rows.
+pub(super) fn ddl_results_to_table_json(
+    results: Vec<crate::control::server::shared::ddl::DdlResult>,
+) -> crate::control::server::shared::request_runner::RenderedRequestJson {
+    crate::control::server::shared::request_runner::render_ddl_table_json(results)
 }

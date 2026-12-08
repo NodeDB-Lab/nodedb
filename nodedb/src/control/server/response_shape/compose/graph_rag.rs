@@ -25,7 +25,10 @@ pub fn shape_graph_rag(
     crs_set: &nodedb_crs::CustomCrsSet,
 ) -> crate::Result<ShapedRows> {
     if payload.is_empty() {
-        return Ok(empty_shaped());
+        return Ok(super::super::frozen_answer::apply_announced_projection(
+            empty_shaped(),
+            projection,
+        ));
     }
     let Ok(decoded) = decode_payload_value(payload) else {
         return Ok(empty_shaped());

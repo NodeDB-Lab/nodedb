@@ -35,7 +35,10 @@ pub(super) fn shape_array_slice(
     crs_set: &nodedb_crs::CustomCrsSet,
 ) -> crate::Result<ShapedRows> {
     if payload.is_empty() {
-        return Ok(empty_shaped());
+        return Ok(super::super::frozen_answer::apply_announced_projection(
+            empty_shaped(),
+            projection,
+        ));
     }
     let decoded = zerompk::from_msgpack::<ArraySliceResponse>(payload).ok();
     let (rows_bytes, truncated) = match &decoded {

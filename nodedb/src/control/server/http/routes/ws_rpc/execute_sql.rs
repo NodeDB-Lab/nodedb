@@ -190,7 +190,7 @@ pub(super) async fn execute_sql_rpc(
     let AtomicStatement {
         tasks, lease_scope, ..
     } = match routed {
-        RoutedStatement::Answered(rows) => return Ok(rows_result(rows)),
+        RoutedStatement::Answered(answered) => return Ok(rows_result(answered.rows)),
         RoutedStatement::PerTask(statement) => statement,
     };
 
