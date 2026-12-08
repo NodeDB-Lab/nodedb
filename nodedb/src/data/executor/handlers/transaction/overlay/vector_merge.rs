@@ -54,21 +54,31 @@ pub(in crate::data::executor) struct VectorMergeParams<'a> {
 }
 
 /// Extract `field` from a decoded staged document as a numeric vector.
-/// Returns `None` when the field is absent or is not a JSON array of
-/// numbers -- such a row is skipped rather than fabricating a fake hit.
+/// Accepts native JSON arrays as well as string-encoded vector literals
+/// (`"[1, 2]"`, `"ARRAY[1, 2]"`). Returns `None` when absent, empty, or
+/// malformed/non-finite so such a row is skipped rather than fabricated.
 fn extract_vector_field(doc: &serde_json::Value, field: &str) -> Option<Vec<f32>> {
-    let arr = doc.get(field)?.as_array()?;
-    arr.iter().map(json_number_as_f32).collect()
+    match doc.get(field)? {
+        serde_json::Value::Array(arr) if !arr.is_empty() => {
+            arr.iter().map(json_number_as_f32).collect()
+        }
+        serde_json::Value::String(s) => {
+            crate::data::executor::vector_string::parse_vector_string(s.trim())
+                .filter(|v| !v.is_empty())
+        }
+        _ => None,
+    }
 }
 
-/// Coerce one array element to `f32`. Document storage round-trips a vector
-/// component as a JSON number when it is integral (e.g. `0.0` -> `0`) but as a
-/// JSON string when it carries a fractional part (e.g. `0.1` -> `"0.1"`), so
-/// both encodings must be accepted or a staged vector silently fails to merge.
+/// Coerce one array element to a finite `f32`. Document storage round-trips a
+/// vector component as a JSON number when it is integral (e.g. `0.0` -> `0`)
+/// but as a JSON string when it carries a fractional part (e.g. `0.1` -> `"0.1"`),
+/// so both encodings must be accepted or a staged vector silently fails to merge.
 fn json_number_as_f32(v: &serde_json::Value) -> Option<f32> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
         .map(|f| f as f32)
+        .filter(|f| f.is_finite())
 }
 
 /// Evaluate a single [`PayloadAtom`] against a staged row's decoded JSON
@@ -358,5 +368,34 @@ mod tests {
             },
             &lookup
         ));
+    }
+
+    #[test]
+    fn extract_vector_field_handles_arrays_and_vector_strings() {
+        let arr_doc = serde_json::json!({"emb": [1, "0.5", -0.25]});
+        assert_eq!(
+            extract_vector_field(&arr_doc, "emb"),
+            Some(vec![1.0, 0.5, -0.25])
+        );
+
+        let json_str = serde_json::json!({"emb": "[1, 2.5]"});
+        assert_eq!(extract_vector_field(&json_str, "emb"), Some(vec![1.0, 2.5]));
+
+        let array_lit = serde_json::json!({"emb": "  ARRAY[0.1, 0.2]  "});
+        assert_eq!(
+            extract_vector_field(&array_lit, "emb"),
+            Some(vec![0.1, 0.2])
+        );
+
+        for bad in [
+            serde_json::json!({"emb": "[]"}),
+            serde_json::json!({"emb": "not-a-vector"}),
+            serde_json::json!({"emb": "[nan, 1]"}),
+            serde_json::json!({"emb": ["inf", 1]}),
+            serde_json::json!({"emb": []}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(extract_vector_field(&bad, "emb"), None, "bad={bad}");
+        }
     }
 }
