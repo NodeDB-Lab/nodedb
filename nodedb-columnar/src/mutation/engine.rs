@@ -340,28 +340,35 @@ impl MutationEngine {
 
     /// Encode a row key as index bytes.
     ///
-    /// A single-column key is that column's value. A composite key is a
-    /// `Value::Array` of every key column, in schema order. Both encode to
-    /// the bytes [`Self::encode_pk_from_row`] gives the row.
-    ///
-    /// `SchemaMismatch` when a composite key is not an array of one value
-    /// per key column.
+    /// A single-column key is that column's value (`Value::Null` is refused,
+    /// and a `Value::Array` is refused as a shape mismatch rather than decoded
+    /// as a composite key). A composite key is a `Value::Array` of one non-null
+    /// scalar per key column, in schema order. Both encode to the bytes
+    /// [`Self::encode_pk_from_row`] gives the row.
     pub fn encode_key(&self, key: &Value) -> Result<Vec<u8>, ColumnarError> {
         self.require_primary_key()?;
-        let key_columns = self.pk_col_indices.len();
-        if key_columns > 1 {
-            let parts = match key {
-                Value::Array(parts) => parts.len(),
-                _ => 1,
-            };
-            if parts != key_columns {
-                return Err(ColumnarError::SchemaMismatch {
-                    expected: key_columns,
-                    got: parts,
-                });
-            }
+        if matches!(key, Value::Null) {
+            return Err(ColumnarError::NullViolation(
+                self.schema.columns[self.pk_col_indices[0]].name.clone(),
+            ));
         }
-        Ok(encode_pk(key))
+        let key_columns = self.pk_col_indices.len();
+        if key_columns == 1 {
+            return self.encode_pk_part(self.pk_col_indices[0], key);
+        }
+        match key {
+            Value::Array(parts) if parts.len() == key_columns => {
+                self.encode_composite_pk_parts(parts.iter())
+            }
+            Value::Array(parts) => Err(ColumnarError::SchemaMismatch {
+                expected: key_columns,
+                got: parts.len(),
+            }),
+            _ => Err(ColumnarError::SchemaMismatch {
+                expected: key_columns,
+                got: 1,
+            }),
+        }
     }
 
     // -- Internal helpers --
@@ -372,6 +379,34 @@ impl MutationEngine {
             return Err(ColumnarError::MissingPrimaryKey);
         }
         Ok(())
+    }
+
+    /// Encode one primary-key column value after refusing `Null` and
+    /// array shapes that belong only to composite keys.
+    fn encode_pk_part(&self, col_idx: usize, value: &Value) -> Result<Vec<u8>, ColumnarError> {
+        match value {
+            Value::Null => Err(ColumnarError::NullViolation(
+                self.schema.columns[col_idx].name.clone(),
+            )),
+            Value::Array(parts) => Err(ColumnarError::SchemaMismatch {
+                expected: 1,
+                got: parts.len(),
+            }),
+            _ => Ok(encode_pk(value)),
+        }
+    }
+
+    /// Check every composite primary-key column value and join them with
+    /// [`crate::pk_index::encode_composite_pk`].
+    fn encode_composite_pk_parts<'a>(
+        &self,
+        values: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<Vec<u8>, ColumnarError> {
+        let parts: Vec<&'a Value> = values.into_iter().collect();
+        for (&col_idx, &val) in self.pk_col_indices.iter().zip(&parts) {
+            self.encode_pk_part(col_idx, val)?;
+        }
+        Ok(crate::pk_index::encode_composite_pk(&parts))
     }
 
     /// Extract PK bytes from a row of values.
@@ -385,10 +420,9 @@ impl MutationEngine {
         }
 
         if self.pk_col_indices.len() == 1 {
-            Ok(encode_pk(&values[self.pk_col_indices[0]]))
+            self.encode_pk_part(self.pk_col_indices[0], &values[self.pk_col_indices[0]])
         } else {
-            let pk_values: Vec<&Value> = self.pk_col_indices.iter().map(|&i| &values[i]).collect();
-            Ok(crate::pk_index::encode_composite_pk(&pk_values))
+            self.encode_composite_pk_parts(self.pk_col_indices.iter().map(|&i| &values[i]))
         }
     }
 }
@@ -872,6 +906,120 @@ mod tests {
         assert!(
             matches!(err, ColumnarError::SegmentIdExhausted),
             "expected SegmentIdExhausted, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn null_pk_is_rejected_and_distinct_from_null_text() {
+        let str_schema = ColumnarSchema {
+            columns: vec![
+                ColumnDef::required("id", ColumnType::String).with_primary_key(),
+                ColumnDef::nullable("val", ColumnType::Int64),
+            ],
+            version: 1,
+        };
+        let mut engine = MutationEngine::new("col".into(), str_schema);
+        engine
+            .insert(&[Value::String("Null".into()), Value::Integer(1)], 1)
+            .expect("literal 'Null' string PK is allowed");
+
+        let err = engine
+            .encode_key(&Value::Null)
+            .expect_err("Value::Null key must fail");
+        assert!(
+            matches!(err, ColumnarError::NullViolation(ref c) if c == "id"),
+            "got {err:?}"
+        );
+
+        let err = engine
+            .insert_if_absent(&[Value::Null, Value::Integer(2)], 1)
+            .expect_err("insert_if_absent with Value::Null must fail, not collide with 'Null'");
+        assert!(
+            matches!(err, ColumnarError::NullViolation(ref c) if c == "id"),
+            "got {err:?}"
+        );
+
+        let err = engine
+            .delete(&Value::Null, 2)
+            .expect_err("delete with Value::Null must fail, not delete 'Null'");
+        assert!(
+            matches!(err, ColumnarError::NullViolation(ref c) if c == "id"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn single_column_pk_rejects_array_shape() {
+        let mut engine = MutationEngine::new("col".into(), test_schema());
+        for bad in [
+            Value::Array(vec![]),
+            Value::Array(vec![Value::Integer(1)]),
+            Value::Array(vec![Value::Integer(1), Value::Integer(2)]),
+        ] {
+            let err = engine
+                .encode_key(&bad)
+                .expect_err("array key must fail on single-column PK");
+            assert!(
+                matches!(err, ColumnarError::SchemaMismatch { expected: 1, .. }),
+                "bad={bad:?}, got {err:?}"
+            );
+        }
+
+        let err = engine
+            .insert(
+                &[
+                    Value::Array(vec![Value::Integer(1)]),
+                    Value::String("x".into()),
+                    Value::Null,
+                ],
+                1,
+            )
+            .expect_err("array PK cell in row must fail");
+        assert!(
+            matches!(
+                err,
+                ColumnarError::SchemaMismatch {
+                    expected: 1,
+                    got: 1
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn composite_pk_rejects_null_component() {
+        let comp_schema = ColumnarSchema {
+            columns: vec![
+                ColumnDef::required("a", ColumnType::String).with_primary_key(),
+                ColumnDef::required("b", ColumnType::Int64).with_primary_key(),
+                ColumnDef::nullable("val", ColumnType::Int64),
+            ],
+            version: 1,
+        };
+        let mut engine = MutationEngine::new("col".into(), comp_schema);
+        let err = engine
+            .encode_key(&Value::Null)
+            .expect_err("Value::Null composite lookup must return NullViolation");
+        assert!(
+            matches!(err, ColumnarError::NullViolation(_)),
+            "got {err:?}"
+        );
+
+        let err = engine
+            .encode_key(&Value::Array(vec![Value::String("k".into()), Value::Null]))
+            .expect_err("composite array with Null element must return NullViolation");
+        assert!(
+            matches!(err, ColumnarError::NullViolation(ref c) if c == "b"),
+            "got {err:?}"
+        );
+
+        let err = engine
+            .insert(&[Value::Null, Value::Integer(1), Value::Null], 1)
+            .expect_err("insert with Null composite component must fail");
+        assert!(
+            matches!(err, ColumnarError::NullViolation(ref c) if c == "a"),
+            "got {err:?}"
         );
     }
 }
