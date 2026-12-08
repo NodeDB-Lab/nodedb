@@ -20,57 +20,35 @@ fn main() {
 
 /// Short hash of the current commit, or `None` when git is unavailable.
 fn git_commit() -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let commit = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    if commit.is_empty() {
-        None
-    } else {
-        Some(commit)
-    }
+    git(&["rev-parse", "--short", "HEAD"])
 }
 
-/// Paths, resolved via `git`, whose mtime tracks the current commit: the
-/// git-dir `HEAD` file, and — when `HEAD` is a symbolic ref — the ref file
-/// it points at. Empty when git is unavailable.
+/// The files whose change moves the current commit. Each path is resolved by
+/// `git`, because a linked worktree keeps `HEAD` in its own git directory and
+/// its refs in the shared one. Only existing files are returned: Cargo reruns
+/// on every build for a watched path that does not exist.
+///
+/// `logs/HEAD` covers a commit on a packed branch, which creates a loose ref
+/// and leaves `HEAD` and `packed-refs` unchanged. Empty outside a git checkout.
 fn git_head_ref_paths() -> Vec<String> {
-    let Some(git_dir) = git_dir() else {
-        return Vec::new();
-    };
-    let mut paths = vec![format!("{git_dir}/HEAD")];
-    if let Some(head_ref) = symbolic_ref() {
-        paths.push(format!("{git_dir}/{head_ref}"));
+    let mut names = vec!["HEAD".to_owned(), "logs/HEAD".to_owned()];
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        names.push(branch);
+        names.push("packed-refs".to_owned());
     }
-    paths
+    names
+        .iter()
+        .filter_map(|name| git(&["rev-parse", "--path-format=absolute", "--git-path", name]))
+        .filter(|path| std::path::Path::new(path).exists())
+        .collect()
 }
 
-fn git_dir() -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .output()
-        .ok()?;
+/// Trimmed output of a successful, non-empty `git` command.
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
-    let dir = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    if dir.is_empty() { None } else { Some(dir) }
-}
-
-/// The ref `HEAD` points at (e.g. `refs/heads/main`), or `None` on a
-/// detached `HEAD`.
-fn symbolic_ref() -> Option<String> {
-    let output = Command::new("git")
-        .args(["symbolic-ref", "-q", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let r = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    if r.is_empty() { None } else { Some(r) }
+    let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (!text.is_empty()).then_some(text)
 }
