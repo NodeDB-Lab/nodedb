@@ -563,6 +563,7 @@ mod tests {
                         surrogate: nodedb_types::Surrogate::new(1),
                         returning: None,
                         rls_filters: Vec::new(),
+                        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                         provenance: None,
                     },
                 ),
