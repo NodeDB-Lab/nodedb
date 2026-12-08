@@ -133,7 +133,7 @@ SUBSCRIBE sessions
 Atomic increment, decrement, compare-and-swap, and get-and-set without full-value read-modify-write cycles. Each operation is atomic within a single TPC core — no cross-core coordination needed.
 
 ```sql
--- Atomic increment (returns new value)
+-- Atomic increment (returns the new value as one INT8 column)
 SELECT KV_INCR('player_scores', 'player-123', 10);
 
 -- Atomic decrement

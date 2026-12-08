@@ -18,9 +18,10 @@
 //! do — the caller never sees a partial resolved set.
 
 use nodedb_physical::physical_plan::UpdateValue;
+use nodedb_types::Value;
 use tracing::debug;
 
-use crate::bridge::envelope::{ErrorCode, Response};
+use crate::bridge::envelope::Response;
 use crate::bridge::scan_filter::decode_scan_filters;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_resolve::{
@@ -50,26 +51,22 @@ impl CoreLoop {
             task.request.tenant_id,
             collection.to_string(),
         );
-        let engine = match self.columnar_engines.get(&key) {
-            Some(e) => e,
-            None => {
-                if self.doc_configs.contains_key(&key) {
-                    if let Err(e) = decode_scan_filters(filters, "columnar DML filter") {
-                        return self.response_error(task, e);
-                    }
-                    let empty = Vec::<nodedb_types::Value>::new();
-                    return match response_codec::encode(&empty) {
-                        Ok(bytes) => self.response_with_payload(task, bytes),
-                        Err(e) => self.response_error(task, e),
-                    };
-                }
-                return self.response_error(
-                    task,
-                    ErrorCode::Internal {
-                        detail: format!("columnar engine not found for collection '{collection}'"),
-                    },
-                );
+        // A core with no engine for the collection holds none of its rows, so
+        // it resolves no row. A pass received from another node runs on every
+        // core of this node, and only the vShard's core holds the rows.
+        let Some(engine) = self.columnar_engines.get(&key) else {
+            if let Err(e) = decode_scan_filters(filters, "columnar DML filter") {
+                return self.response_error(task, e);
             }
+            let encoded = if is_update {
+                response_codec::encode(&Vec::<(Value, Vec<Value>)>::new())
+            } else {
+                response_codec::encode(&Vec::<Value>::new())
+            };
+            return match encoded {
+                Ok(bytes) => self.response_with_payload(task, bytes),
+                Err(e) => self.response_error(task, e),
+            };
         };
 
         let schema = engine.schema().clone();

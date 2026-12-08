@@ -22,7 +22,7 @@
 //! waits for applies only on replicas of its root source's group.
 
 use futures::future::{BoxFuture, Either, Ready, ready};
-use nodedb_physical::physical_plan::MetaOp;
+use nodedb_physical::physical_plan::{ColumnarOp, MetaOp};
 
 use crate::bridge::envelope::{ErrorCode, Payload, PhysicalPlan, Response, Status};
 use crate::control::cluster::linearizable_read::{
@@ -77,14 +77,17 @@ pub(crate) fn route_owned_read(
 }
 
 /// Whether `plan` must run on a replica of its collection's group: a read of
-/// user rows, or a refresh wait. A refresh wait reads the cut state of its
-/// root source, which only a replica of the root's group holds. It needs the
-/// `Alter` grant, so the permission alone does not place it.
+/// user rows, a columnar resolve pass, or a refresh wait. The permission
+/// alone does not place the last two. A columnar resolve pass
+/// (`ResolveDml`) needs the `Write` grant and reads the rows a governed
+/// UPDATE/DELETE writes. A refresh wait needs the `Alter` grant and reads the
+/// cut state of its root source. Only a replica of the group holds either.
 fn runs_on_owner(plan: &PhysicalPlan) -> bool {
     matches!(required_permission(plan), Permission::Read)
         || matches!(
             plan,
             PhysicalPlan::Meta(MetaOp::AwaitContinuousAggregateRefresh { .. })
+                | PhysicalPlan::Columnar(ColumnarOp::ResolveDml { .. })
         )
 }
 
@@ -198,42 +201,6 @@ pub(crate) fn owner_response(
         outcome.read_vshards,
         None,
     ))
-}
-
-/// Prepare a read-only pass that must run on this node's cores.
-///
-/// A columnar DML resolve pass (`ResolveDml`) reads rows but needs the
-/// `Write` grant, so the gateway will carry it as a write. It runs
-/// here, which is sound only where [`read_placement`] places the read: on a
-/// node that replicates `vshard_id`'s group, and that leads it for a
-/// transaction's pass. Otherwise the pass is refused with `NotLeader` naming
-/// the leader, and no pass reads a replica that lacks its rows or overlay. A
-/// served pass confirms the group first.
-pub(crate) async fn prepare_local_pass(
-    shared: &SharedState,
-    vshard_id: VShardId,
-    txn_id: Option<TxnId>,
-) -> crate::Result<()> {
-    match read_placement(shared, vshard_id, txn_id)? {
-        ReadPlacement::Here(hosted) => {
-            confirm_linearizable_read(shared, &hosted, StatementDeadline::of_statement(shared))
-                .await
-        }
-        ReadPlacement::Owner => {
-            let (leader_node, leader_term) = shared
-                .cluster_routing
-                .as_ref()
-                .map(|lock| lock.read().unwrap_or_else(|p| p.into_inner()))
-                .and_then(|routing| routing.leader_at_term_for_vshard(vshard_id.as_u32()).ok())
-                .unwrap_or((0, 0));
-            Err(crate::Error::NotLeader {
-                vshard_id,
-                leader_node,
-                leader_addr: String::new(),
-                leader_term,
-            })
-        }
-    }
 }
 
 /// Whether live Raft names this node the leader of `vshard_id`'s group.

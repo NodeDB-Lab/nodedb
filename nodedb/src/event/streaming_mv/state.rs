@@ -71,7 +71,8 @@ impl GroupState {
     /// AVG take only a numeric value, MIN / MAX any value, COUNT the event.
     pub fn update(&mut self, func: AggFunction, input: &AggInput) -> bool {
         let taken = match (func, input) {
-            (AggFunction::Count, AggInput::Event) => true,
+            (AggFunction::Count, AggInput::Event | AggInput::Value(_)) => true,
+            (AggFunction::Count, AggInput::Absent) => false,
             (AggFunction::Sum | AggFunction::Avg, AggInput::Value(v)) => self.sum.add_value(v),
             (AggFunction::Min, AggInput::Value(v)) => {
                 if value_replaces(v, self.min.as_ref(), false) {
@@ -124,6 +125,8 @@ pub struct MvState {
     pub group_by_columns: Vec<String>,
     /// Aggregate definitions.
     pub aggregates: Vec<AggDef>,
+    /// Compiled WHERE filter evaluated against incoming events.
+    filter: Option<nodedb_query::SqlExpr>,
     /// group_key → { agg_index → GroupState }.
     groups: RwLock<HashMap<String, Vec<GroupState>>>,
 }
@@ -134,8 +137,31 @@ impl MvState {
             name,
             group_by_columns,
             aggregates,
+            filter: None,
             groups: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Attach the `WHERE` filter compiled from `filter_expr`.
+    pub fn with_filter(mut self, filter_expr: Option<&str>) -> crate::Result<Self> {
+        self.filter = filter_expr
+            .map(nodedb_sql::compile_streaming_mv_filter)
+            .transpose()
+            .map_err(|e| crate::Error::PlanError {
+                detail: format!("invalid streaming MV WHERE predicate: {e}"),
+            })?;
+        Ok(self)
+    }
+
+    /// Set a filter no event passes.
+    pub(crate) fn admitting_no_event(mut self) -> Self {
+        self.filter = Some(nodedb_query::SqlExpr::Literal(Value::Bool(false)));
+        self
+    }
+
+    /// Compiled `WHERE` filter expression, if any.
+    pub(crate) fn filter(&self) -> Option<&nodedb_query::SqlExpr> {
+        self.filter.as_ref()
     }
 
     /// Update the MV state with a new event.

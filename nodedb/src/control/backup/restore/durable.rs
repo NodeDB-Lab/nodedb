@@ -48,6 +48,7 @@ pub(crate) async fn reissue_plan_durably(
         crate::control::write_resolve::WriteResolveContext {
             tenant_id,
             database_id,
+            trace_id: crate::types::TraceId::ZERO,
         },
         vshard,
         &plan,

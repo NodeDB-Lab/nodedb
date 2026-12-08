@@ -101,6 +101,9 @@ pub(super) fn compatible(
     match (captured, current) {
         (StorageMode::Schemaless, StorageMode::Schemaless) => Ok(()),
         (StorageMode::Strict { schema: captured }, StorageMode::Strict { schema: current }) => {
+            // A tuple is positional, and RENAME COLUMN changes a name under
+            // a new schema version. Names must match only at one version.
+            let one_version = captured.version == current.version;
             let captured = layout(captured, stored)?;
             let current = layout(current, stored)?;
             if captured.bitemporal != current.bitemporal
@@ -110,7 +113,7 @@ pub(super) fn compatible(
                     .iter()
                     .zip(&current.columns)
                     .any(|(left, right)| {
-                        left.name != right.name
+                        (one_version && left.name != right.name)
                             || left.column_type != right.column_type
                             || left.added_at_version != right.added_at_version
                     })

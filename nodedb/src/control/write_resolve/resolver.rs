@@ -21,6 +21,9 @@ use super::resolved_rows::ResolvedRows;
 pub struct WriteResolveContext {
     pub tenant_id: TenantId,
     pub database_id: DatabaseId,
+    /// The trace of the statement the write belongs to. `TraceId::ZERO` when
+    /// the caller holds none: the owner hop then opens its own.
+    pub trace_id: crate::types::TraceId,
 }
 
 /// One engine's resolve-before-propose implementation.

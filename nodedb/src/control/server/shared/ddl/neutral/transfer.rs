@@ -20,6 +20,9 @@
 //! A `TRANSFER_ITEM` between collections on two vShards runs as one
 //! read-dependent Calvin transaction instead (see `transfer_cross_shard`).
 
+use crate::control::planner::sql_plan_convert::kv_transfer_field::{
+    KvTransferTarget, kv_transfer_target, kv_transfer_target_is_not_kv,
+};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::state::SharedState;
@@ -55,8 +58,11 @@ pub async fn transfer(
     let source_key = unquote(&args[1]);
     let dest_key = unquote(&args[2]);
     let field = unquote(&args[3]);
-    let decimal_field =
-        transfer_field_is_decimal(state, identity, database_id, &collection, &field)?;
+    let target = transfer_target(state, identity, database_id, &collection, &field)?;
+    if target.not_kv {
+        return Err(not_kv_error("TRANSFER", &collection));
+    }
+    let decimal_field = target.decimal_field;
     let amount = parse_amount(args[4].trim(), &field, decimal_field)?;
     if !amount.is_positive() {
         return Err(ddl_err("42601", "TRANSFER: amount must be positive"));
@@ -147,6 +153,9 @@ pub async fn transfer_item(
     let item_id = unquote(&args[2]);
     let source_owner = unquote(&args[3]);
     let dest_owner = unquote(&args[4]);
+    for collection in [&source_collection, &dest_collection] {
+        require_kv_collection(state, identity, database_id, collection)?;
+    }
 
     // A move between collections on two vShards runs as one read-dependent
     // Calvin transaction. A move within one vShard runs on its core.
@@ -216,31 +225,59 @@ pub async fn transfer_item(
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-/// Whether the catalog declares `field` of `collection` as `DECIMAL`.
+/// The engine and the `field` type the catalog holds for `collection`.
 ///
 /// The caller's grants are checked first, the pair `dispatch_and_respond`
 /// checks: a caller refused the collection learns nothing of its columns.
-fn transfer_field_is_decimal(
+fn transfer_target(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     collection: &str,
     field: &str,
-) -> Result<bool, DdlError> {
+) -> Result<KvTransferTarget, DdlError> {
+    authorize_transfer(state, identity, database_id, collection)?;
+    kv_transfer_target(state, identity.tenant_id, database_id, collection, field)
+        .map_err(|error| DdlError::from_error(&error))
+}
+
+/// Refuse `collection` unless it is key-value. The caller's grants are
+/// checked first, so a refused caller learns nothing of the engine.
+fn require_kv_collection(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    collection: &str,
+) -> Result<(), DdlError> {
+    authorize_transfer(state, identity, database_id, collection)?;
+    if kv_transfer_target_is_not_kv(state, identity.tenant_id, database_id, collection)
+        .map_err(|error| DdlError::from_error(&error))?
+    {
+        return Err(not_kv_error("TRANSFER_ITEM", collection));
+    }
+    Ok(())
+}
+
+/// The write and read grants every transfer needs on `collection`.
+fn authorize_transfer(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    collection: &str,
+) -> Result<(), DdlError> {
     let gate = super::read_gate::CollectionReadGate::for_request(state, identity, database_id)?;
     gate.authorize(collection)?;
     gate.authorize_permission(
         collection,
         crate::control::security::identity::Permission::Write,
-    )?;
-    crate::control::planner::sql_plan_convert::kv_transfer_field::kv_transfer_field_is_decimal(
-        state,
-        identity.tenant_id,
-        database_id,
-        collection,
-        field,
     )
-    .map_err(|error| DdlError::from_error(&error))
+}
+
+fn not_kv_error(function: &str, collection: &str) -> DdlError {
+    ddl_err(
+        "0A000",
+        format!("{function} needs a key-value collection, and '{collection}' is not one"),
+    )
 }
 
 /// The `TRANSFER` amount literal, typed by the field it moves.

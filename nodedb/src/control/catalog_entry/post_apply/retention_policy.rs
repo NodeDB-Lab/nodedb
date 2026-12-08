@@ -10,11 +10,13 @@
 //! The policy's downsample tiers are continuous aggregates. They register on
 //! every core of this node when the policy applies, and unregister when its
 //! removal applies, as a user aggregate's do. Like a user aggregate's, that
-//! dispatch runs on its own task: boot registers the tiers of every stored
-//! policy again, so a dispatch lost to a crash is repaired at the next boot.
+//! dispatch runs on its own task, which the node's shutdown drops: boot
+//! registers the tiers of every stored policy again, so a dispatch lost to a
+//! crash or a shutdown is repaired at the next boot.
 
 use std::sync::Arc;
 
+use super::async_dispatch::detached::spawn_until_shutdown;
 use crate::control::state::SharedState;
 use crate::engine::timeseries::retention_policy::RetentionPolicyDef;
 use crate::engine::timeseries::retention_policy::autowire::{register_tiers, unregister_tiers};
@@ -35,7 +37,7 @@ pub fn put(def: &RetentionPolicyDef, shared: &Arc<SharedState>) {
     }
     let shared = Arc::clone(shared);
     let def = def.clone();
-    tokio::spawn(async move {
+    spawn_until_shutdown(shared.shutdown.subscribe(), async move {
         if let Err(e) = register_tiers(&shared, &def).await {
             crate::diag::retention_autowire_orphaned(
                 &e,
@@ -67,7 +69,7 @@ pub fn delete(database_id: u64, tenant_id: u64, name: &str, shared: &Arc<SharedS
         return;
     };
     let shared = Arc::clone(shared);
-    tokio::spawn(async move {
+    spawn_until_shutdown(shared.shutdown.subscribe(), async move {
         if let Err(e) = unregister_tiers(&shared, &def).await {
             crate::diag::retention_autowire_orphaned(
                 &e,

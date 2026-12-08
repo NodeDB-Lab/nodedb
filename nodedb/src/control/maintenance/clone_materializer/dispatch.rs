@@ -47,7 +47,8 @@ pub(crate) async fn dispatch_to_owner(
 /// Dispatch a `PhysicalPlan` to the Data Plane and await the response.
 ///
 /// A write bypasses routing and replication: it reaches only this node's copy
-/// of the shard. A read runs where the owning group serves it. Materializer
+/// of the shard. A read runs where the owning group serves it. A columnar
+/// resolve pass (`ResolveDml`) writes nothing and runs as a read. Materializer
 /// scans and writes use [`dispatch_to_owner`].
 ///
 /// `txn_id` stamps the request with the transaction whose staging overlay
@@ -62,34 +63,42 @@ pub(crate) async fn dispatch_local(
     plan: PhysicalPlan,
     txn_id: Option<TxnId>,
 ) -> crate::Result<Response> {
-    let vshard_id =
-        nodedb_types::CollectionKey::from_qualified_str(database_id, collection_qualified)?
-            .vshard();
-    dispatch_local_on_vshard(state, tenant_id, database_id, vshard_id, plan, txn_id).await
+    dispatch_local_traced(
+        state,
+        tenant_id,
+        database_id,
+        collection_qualified,
+        plan,
+        txn_id,
+        TraceId::ZERO,
+    )
+    .await
 }
 
-/// Run a read-only resolve pass that carries a `Write` grant (columnar DML's
-/// `ResolveDml`) on this node's cores. `MERGE` and `UPDATE ... FROM` resolve
-/// through `DocumentOp::ResolveWrite`, a read, which [`dispatch_local`] routes
-/// to the owner.
-///
-/// The gateway carries such a plan as a write, so the pass cannot be sent
-/// to the owner. It runs here only when this node replicates the collection's
-/// home group, confirmed, and is refused with `NotLeader` otherwise
-/// (`dispatch_utils::prepare_local_pass`).
-pub(crate) async fn dispatch_resolve_pass(
+/// [`dispatch_local`] under the trace of the statement the pass belongs to,
+/// so the owner hop and the Data Plane request carry it.
+pub(crate) async fn dispatch_local_traced(
     state: &SharedState,
     tenant_id: TenantId,
     database_id: DatabaseId,
     collection_qualified: &str,
     plan: PhysicalPlan,
     txn_id: Option<TxnId>,
+    trace_id: TraceId,
 ) -> crate::Result<Response> {
     let vshard_id =
         nodedb_types::CollectionKey::from_qualified_str(database_id, collection_qualified)?
             .vshard();
-    crate::control::server::dispatch_utils::prepare_local_pass(state, vshard_id, txn_id).await?;
-    dispatch_local_on_vshard(state, tenant_id, database_id, vshard_id, plan, txn_id).await
+    dispatch_local_on_vshard_traced(
+        state,
+        tenant_id,
+        database_id,
+        vshard_id,
+        plan,
+        txn_id,
+        trace_id,
+    )
+    .await
 }
 
 /// [`dispatch_local`] for a plan whose home vShard is not derived from a
@@ -103,13 +112,17 @@ pub(crate) async fn dispatch_resolve_pass(
 /// resolve passes, predicate write resolution). A read runs where the group
 /// that owns `vshard_id` serves it, confirmed (`dispatch_utils::owner_read`):
 /// a stale or absent replica aims the write at the wrong rows.
-pub(crate) async fn dispatch_local_on_vshard(
+///
+/// The request and the owner hop carry `trace_id`, the trace of the statement
+/// the pass belongs to.
+pub(crate) async fn dispatch_local_on_vshard_traced(
     state: &SharedState,
     tenant_id: TenantId,
     database_id: DatabaseId,
     vshard_id: VShardId,
     plan: PhysicalPlan,
     txn_id: Option<TxnId>,
+    trace_id: TraceId,
 ) -> crate::Result<Response> {
     let plan = if plan_is_write(&plan) {
         plan
@@ -118,7 +131,7 @@ pub(crate) async fn dispatch_local_on_vshard(
             tenant_id,
             database_id,
             vshard_id,
-            trace_id: TraceId::ZERO,
+            trace_id,
             txn_id,
             linearizable: true,
         };
@@ -127,7 +140,16 @@ pub(crate) async fn dispatch_local_on_vshard(
             OwnedRead::Served(response) => return Ok(response),
         }
     };
-    dispatch_on_this_node(state, tenant_id, database_id, vshard_id, plan, txn_id).await
+    dispatch_on_this_node_traced(
+        state,
+        tenant_id,
+        database_id,
+        vshard_id,
+        plan,
+        txn_id,
+        trace_id,
+    )
+    .await
 }
 
 /// Dispatch `plan` to this node's core for `vshard_id` and await the
@@ -137,8 +159,30 @@ pub(crate) async fn dispatch_on_this_node(
     tenant_id: TenantId,
     database_id: DatabaseId,
     vshard_id: VShardId,
+    plan: PhysicalPlan,
+    txn_id: Option<TxnId>,
+) -> crate::Result<Response> {
+    dispatch_on_this_node_traced(
+        state,
+        tenant_id,
+        database_id,
+        vshard_id,
+        plan,
+        txn_id,
+        TraceId::ZERO,
+    )
+    .await
+}
+
+/// [`dispatch_on_this_node`] with the request stamped by `trace_id`.
+pub(crate) async fn dispatch_on_this_node_traced(
+    state: &SharedState,
+    tenant_id: TenantId,
+    database_id: DatabaseId,
+    vshard_id: VShardId,
     mut plan: PhysicalPlan,
     txn_id: Option<TxnId>,
+    trace_id: TraceId,
 ) -> crate::Result<Response> {
     // This dispatch skips the write funnel, so a KV write's declared columns
     // resolve here, before the core.
@@ -157,7 +201,7 @@ pub(crate) async fn dispatch_on_this_node(
         plan,
         deadline: deadline.instant(),
         priority: Priority::Normal,
-        trace_id: TraceId::ZERO,
+        trace_id,
         consistency: ReadConsistency::Strong,
         idempotency_key: None,
         event_source: crate::event::EventSource::User,

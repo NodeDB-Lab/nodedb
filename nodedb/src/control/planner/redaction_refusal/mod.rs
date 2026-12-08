@@ -22,4 +22,4 @@ pub use plan::{
     refuse_unredactable_graph_collection, refuse_unredactable_graph_match,
     refuse_unredactable_graph_match_scoped, refuse_unredactable_plan, refuse_unredactable_tasks,
 };
-pub use streaming_mv::refuse_redacted_streaming_mv;
+pub use streaming_mv::{refuse_redacted_streaming_mv, refuse_redacted_streaming_mv_filters};

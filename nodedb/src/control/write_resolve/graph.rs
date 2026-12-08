@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use nodedb_types::{DatabaseId, RlsWriteCheck};
 
 use crate::bridge::envelope::{PhysicalPlan, Status};
-use crate::control::maintenance::clone_materializer::dispatch_local_on_vshard;
+use crate::control::maintenance::clone_materializer::dispatch_local_on_vshard_traced;
 use crate::control::state::SharedState;
 use nodedb_physical::physical_plan::GraphOp;
 
@@ -102,13 +102,14 @@ impl EngineWriteResolver for GraphWriteResolver {
         op: PhysicalPlan,
     ) -> crate::Result<ResolvedRows> {
         let collection = &self.collection;
-        let resp = dispatch_local_on_vshard(
+        let resp = dispatch_local_on_vshard_traced(
             state,
             ctx.tenant_id,
             ctx.database_id,
             self.vshard(ctx.database_id)?,
             op,
             None,
+            ctx.trace_id,
         )
         .await?;
         if resp.status != Status::Ok {

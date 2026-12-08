@@ -297,7 +297,7 @@ async fn reconcile_vector_params(
             key.3.clone(),
             Arc::clone(shared),
         )
-        .await;
+        .await?;
     }
     for (key, bytes) in &after.vector_params {
         if before.vector_params.get(key) == Some(bytes) {
@@ -306,7 +306,7 @@ async fn reconcile_vector_params(
         let params = zerompk::from_msgpack(bytes).map_err(|e| crate::Error::Internal {
             detail: format!("metadata snapshot install: decode vector index params: {e}"),
         })?;
-        install_vector_index_params(params, Arc::clone(shared)).await;
+        install_vector_index_params(params, Arc::clone(shared)).await?;
     }
     Ok(())
 }

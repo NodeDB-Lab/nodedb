@@ -31,6 +31,11 @@ use nodedb_physical::physical_plan::{ColumnarOp, MetaOp};
 ///
 /// A columnar truncate that erases history requires [`Permission::Admin`]. It
 /// still clears base state, so it is added to the write set here.
+///
+/// A columnar resolve pass (`ColumnarOp::ResolveDml`) requires the `Write`
+/// grant but mutates nothing: it reports the rows a governed UPDATE/DELETE
+/// writes. It is subtracted from the write set, so it routes as a read to
+/// the node that holds its rows.
 pub fn plan_is_write(plan: &PhysicalPlan) -> bool {
     if matches!(
         plan,
@@ -43,13 +48,14 @@ pub fn plan_is_write(plan: &PhysicalPlan) -> bool {
     }
     if matches!(
         plan,
-        PhysicalPlan::Meta(
-            MetaOp::StageWrite { .. }
-                | MetaOp::MarkSavepoint { .. }
-                | MetaOp::RollbackToSavepoint { .. }
-                | MetaOp::StageSourcePage { .. }
-                | MetaOp::ClassifyStagedWrite { .. },
-        )
+        PhysicalPlan::Columnar(ColumnarOp::ResolveDml { .. })
+            | PhysicalPlan::Meta(
+                MetaOp::StageWrite { .. }
+                    | MetaOp::MarkSavepoint { .. }
+                    | MetaOp::RollbackToSavepoint { .. }
+                    | MetaOp::StageSourcePage { .. }
+                    | MetaOp::ClassifyStagedWrite { .. },
+            )
     ) {
         return false;
     }
@@ -122,5 +128,22 @@ mod tests {
             });
             assert!(plan_is_write(&plan), "erase_history = {erase_history}");
         }
+    }
+
+    /// The resolve pass needs the `Write` grant, and it writes nothing.
+    #[test]
+    fn a_columnar_resolve_pass_is_not_a_write() {
+        let plan = PhysicalPlan::Columnar(ColumnarOp::ResolveDml {
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "c",
+            ),
+            filters: Vec::new(),
+            updates: Vec::new(),
+            is_update: false,
+            rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+        });
+        assert_eq!(required_permission(&plan), Permission::Write);
+        assert!(!plan_is_write(&plan));
     }
 }

@@ -20,6 +20,7 @@ A correctness and capability release. It adds parallel graph edges with weights,
   - `RETURNING` emits DML command tags (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) with no trailing `OK`;
   - extended-query `Parse` rejects multi-statement SQL with `42601`;
   - `version` is no longer a zero-argument SQL keyword — use `version()` or a `version` column directly;
+  - `KV_INCR` and `KV_DECR` answer one `INT8` number over pgwire, HTTP and the native protocol, where they answered the text `{"value":n}`;
   - `SHOW GRAPH STATS` returns integer counts instead of strings.
 - **Rust API (`nodedb-types`, `nodedb-client`):**
   - `ShardVersion` and `WriteVersion` are removed;

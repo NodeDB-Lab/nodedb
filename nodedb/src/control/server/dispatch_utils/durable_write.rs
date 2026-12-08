@@ -220,6 +220,7 @@ async fn propose_if_replicable(
         crate::control::write_resolve::WriteResolveContext {
             tenant_id,
             database_id,
+            trace_id: crate::types::TraceId::ZERO,
         },
         vshard_id,
         plan,

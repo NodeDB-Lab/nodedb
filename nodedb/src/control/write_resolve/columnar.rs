@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use nodedb_types::{RlsWriteCheck, Value};
 
 use crate::bridge::envelope::{PhysicalPlan, Status};
-use crate::control::maintenance::clone_materializer::dispatch_resolve_pass;
+use crate::control::maintenance::clone_materializer::dispatch_local_traced;
 use crate::control::state::SharedState;
 use nodedb_physical::physical_plan::{ColumnarOp, ReturningSpec};
 
@@ -114,6 +114,11 @@ impl EngineWriteResolver for ColumnarWriteResolver {
 
     /// A refused row surfaces as `DataPlane(RejectedAuthz)`, same as a direct
     /// predicate `UPDATE`/`DELETE` — both go through `admit_columnar_row`.
+    ///
+    /// The pass runs where the collection's home group serves a read: here
+    /// when this node replicates the group, on the group's leader otherwise.
+    /// The policy decision rides in the op's `rls_write_check`, so the owner
+    /// judges each row against the same identity this node would.
     async fn resolve(
         &self,
         state: &SharedState,
@@ -121,9 +126,16 @@ impl EngineWriteResolver for ColumnarWriteResolver {
         op: PhysicalPlan,
     ) -> crate::Result<ResolvedRows> {
         let collection = self.collection.as_str();
-        let resp =
-            dispatch_resolve_pass(state, ctx.tenant_id, ctx.database_id, collection, op, None)
-                .await?;
+        let resp = dispatch_local_traced(
+            state,
+            ctx.tenant_id,
+            ctx.database_id,
+            collection,
+            op,
+            None,
+            ctx.trace_id,
+        )
+        .await?;
         if resp.status != Status::Ok {
             return Err(match resp.error_code {
                 Some(code) => crate::Error::DataPlane(*code),
