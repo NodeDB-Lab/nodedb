@@ -280,7 +280,7 @@ mod tests {
                 source: nodedb_physical::physical_plan::RowSource::DocumentPages(page),
                 ..
             }) => {
-                assert_eq!(sorted(injected_resources(&page.filters)), readable());
+                assert_eq!(sorted(injected_resources(&page.rls_filters)), readable());
             }
             other => panic!("plan shape changed: {other:?}"),
         }
