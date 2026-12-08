@@ -14,10 +14,6 @@ async fn spatial_insert_duplicate_pk_refuses_with_23505() {
         )
         .await
         .unwrap();
-    server
-        .exec("CREATE UNIQUE INDEX places_pk ON places (id)")
-        .await
-        .unwrap();
 
     server
         .exec("INSERT INTO places (id, geom, label) VALUES ('p1', ST_Point(0.0, 0.0), 'origin')")
