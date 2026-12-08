@@ -61,9 +61,13 @@ fn eval_nanoid(args: &[Value]) -> Result<Value, EvalError> {
             reason: "length must be positive".into(),
         });
     }
-    Ok(Value::String(nodedb_types::id_gen::nanoid_with_length(
-        len as usize,
-    )))
+    nodedb_types::id_gen::nanoid_with_length(len as usize)
+        .map(Value::String)
+        .map_err(|e| EvalError::ArgumentValue {
+            function: "nanoid",
+            position: 1,
+            reason: e.to_string(),
+        })
 }
 
 #[cfg(test)]
@@ -110,5 +114,17 @@ mod tests {
             eval("uuid_version", Value::String(UUID.into())),
             Value::Integer(4)
         );
+    }
+
+    #[test]
+    fn nanoid_accepts_the_longest_length_and_refuses_one_more() {
+        let Value::String(id) = eval("nanoid", Value::Integer(255)) else {
+            panic!("nanoid answers a string");
+        };
+        assert_eq!(id.len(), 255);
+        for length in [256, 100_000] {
+            let answer = try_eval("nanoid", &[Value::Integer(length)]).expect("known function");
+            assert!(answer.is_err(), "nanoid({length}) must be refused");
+        }
     }
 }
