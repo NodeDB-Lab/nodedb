@@ -223,9 +223,21 @@ pub(super) async fn send_to_leader(
         Ok(other) => Err(crate::Error::Internal {
             detail: format!("surrogate-exchange: unexpected reply from node {leader}: {other:?}"),
         }),
-        Err(e) => Err(crate::Error::Internal {
+        Err(e) => Err(classify_rpc_error(leader, e)),
+    }
+}
+
+/// Classify a Nexar RPC error: disconnected / unreachable / timed-out links
+/// become `RetryableRefusal` (`40001`) so clients/callers retry cleanly.
+fn classify_rpc_error(leader: u64, e: nodedb_cluster::ClusterError) -> crate::Error {
+    if e.is_link_failure() || matches!(e, nodedb_cluster::ClusterError::ShardTimeout { .. }) {
+        crate::Error::RetryableRefusal {
+            reason: format!("surrogate-exchange RPC to node {leader} failed: {e}"),
+        }
+    } else {
+        crate::Error::Internal {
             detail: format!("surrogate-exchange RPC to node {leader} failed: {e}"),
-        }),
+        }
     }
 }
 
@@ -385,4 +397,49 @@ fn finish(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_rpc_error;
+    use nodedb_cluster::ClusterError;
+    use nodedb_types::error::ErrorCode;
+
+    #[test]
+    fn disconnected_and_timeout_rpcs_classify_as_retryable_40001() {
+        for err in [
+            ClusterError::Transport {
+                detail: "connection closed".to_string(),
+            },
+            ClusterError::NodeUnreachable { node_id: 2 },
+            ClusterError::CircuitOpen {
+                node_id: 2,
+                failures: 3,
+            },
+            ClusterError::Unanswered {
+                node_id: 2,
+                detail: "stream lost".to_string(),
+            },
+            ClusterError::ShardTimeout {
+                vshard_id: 4,
+                elapsed_ms: 500,
+            },
+        ] {
+            let mapped = classify_rpc_error(2, err);
+            assert!(
+                matches!(mapped, crate::Error::RetryableRefusal { .. }),
+                "expected RetryableRefusal, got {mapped:?}"
+            );
+            let public = crate::error_classify::classify(&mapped);
+            assert_eq!(public.code(), ErrorCode::WRITE_CONFLICT);
+        }
+
+        let internal = classify_rpc_error(
+            2,
+            ClusterError::Codec {
+                detail: "corrupt frame".to_string(),
+            },
+        );
+        assert!(matches!(internal, crate::Error::Internal { .. }));
+    }
 }
