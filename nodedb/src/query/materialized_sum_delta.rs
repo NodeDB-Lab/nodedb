@@ -19,19 +19,29 @@ use rust_decimal::Decimal;
 
 use nodedb_physical::physical_plan::MaterializedSumBinding;
 
+/// Render a scalar JSON join key to the target primary-key string form:
+/// strings verbatim, exact integers (`i64`/`u64`) as decimal, booleans as
+/// `"true"`/`"false"`. Non-integer floats, nulls, arrays, and objects yield `None`.
+pub(super) fn json_join_key(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
 /// The row's join-key value, or `None` when the row does not participate in the
 /// binding at all.
 ///
-/// A join value is a STRING or it is nothing — the same rule
-/// [`binding_join_keys`](super::materialized_sum_keys::binding_join_keys)
-/// applies, so the two cannot disagree about which rows participate.
+/// Supports string, integer, and boolean scalars using the same rendering as
+/// [`binding_join_keys`](super::materialized_sum_keys::binding_join_keys) and
+/// target primary-key binding, so all paths agree on which rows participate.
 pub fn binding_join_value(
     binding: &MaterializedSumBinding,
     doc: &serde_json::Value,
 ) -> Option<String> {
-    doc.get(&binding.join_column)
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+    doc.get(&binding.join_column).and_then(json_join_key)
 }
 
 /// Evaluate the binding's value expression against one row image.
@@ -153,6 +163,46 @@ mod tests {
             binding_amount(&binding(), &doc, &nodedb_crs::CrsContext::builtin_only())
                 .expect("evaluate"),
             Decimal::from_str("1500.75").expect("decimal")
+        );
+    }
+
+    #[test]
+    fn integer_and_bool_join_keys_fold_deltas() {
+        let int_deltas = binding_insert_deltas(
+            &binding(),
+            &[
+                serde_json::json!({"account_id": 42, "amount": 10}),
+                serde_json::json!({"account_id": -7, "amount": 5}),
+            ],
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("fold integer keys");
+        assert_eq!(
+            int_deltas,
+            vec![
+                ("42".to_string(), Decimal::from_str("10").expect("decimal")),
+                ("-7".to_string(), Decimal::from_str("5").expect("decimal")),
+            ]
+        );
+
+        let bool_deltas = binding_insert_deltas(
+            &binding(),
+            &[
+                serde_json::json!({"account_id": true, "amount": 3}),
+                serde_json::json!({"account_id": false, "amount": 4}),
+            ],
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("fold bool keys");
+        assert_eq!(
+            bool_deltas,
+            vec![
+                ("true".to_string(), Decimal::from_str("3").expect("decimal")),
+                (
+                    "false".to_string(),
+                    Decimal::from_str("4").expect("decimal")
+                ),
+            ]
         );
     }
 }

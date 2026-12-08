@@ -917,4 +917,58 @@ mod tests {
 
         assert!(!drives_cross_shard_sum(&state, source, TENANT, DB).expect("index probe"));
     }
+
+    #[tokio::test]
+    async fn integer_and_bool_join_keys_resolve_target_surrogates() {
+        let (state, _directory) = test_state();
+        declare_binding(&state);
+        let int_surrogate = state
+            .surrogate_assigner
+            .assign(
+                nodedb_types::CollectionKey::from_bare(DB, "accounts"),
+                TENANT,
+                b"42",
+            )
+            .await
+            .expect("bind int target");
+        let bool_surrogate = state
+            .surrogate_assigner
+            .assign(
+                nodedb_types::CollectionKey::from_bare(DB, "accounts"),
+                TENANT,
+                b"true",
+            )
+            .await
+            .expect("bind bool target");
+
+        let encode_body = |key: rmpv::Value| -> Vec<u8> {
+            let map = rmpv::Value::Map(vec![
+                (rmpv::Value::String("account_id".into()), key),
+                (
+                    rmpv::Value::String("amount".into()),
+                    rmpv::Value::Integer(15.into()),
+                ),
+            ]);
+            let mut buf = Vec::new();
+            rmpv::encode::write_value(&mut buf, &map).expect("encode body");
+            buf
+        };
+
+        let mut tasks = vec![
+            insert_task("entries", encode_body(rmpv::Value::Integer(42.into()))),
+            insert_task("entries", encode_body(rmpv::Value::Boolean(true))),
+        ];
+        resolve_materialized_sum_targets(&state, &mut tasks, TENANT, DB, None, TraceId::ZERO)
+            .await
+            .expect("resolution succeeds");
+
+        assert_eq!(
+            resolved_of(&tasks[0]),
+            &[ResolvedSumTarget::new("accounts", "42", int_surrogate)]
+        );
+        assert_eq!(
+            resolved_of(&tasks[1]),
+            &[ResolvedSumTarget::new("accounts", "true", bool_surrogate)]
+        );
+    }
 }

@@ -44,11 +44,14 @@ pub fn value_to_decimal(v: &Value) -> Option<rust_decimal::Decimal> {
 
 /// The text a typed cell matches as: the text a plain row stores it as.
 ///
-/// A string, UUID or ULID is itself, a Decimal or duration its text, and an
-/// instant its ISO 8601 text. Any other value has no text form.
+/// A string, UUID or ULID is itself, an integer or bool its decimal/boolean
+/// string, a Decimal or duration its text, and an instant its ISO 8601 text.
+/// Any other value has no text form.
 pub fn value_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) | Value::Uuid(s) | Value::Ulid(s) => Some(s.clone()),
+        Value::Integer(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
         Value::Decimal(d) => Some(d.to_string()),
         Value::Duration(d) => Some(d.to_string()),
         Value::DateTime(dt) | Value::NaiveDateTime(dt) => Some(dt.to_string()),
@@ -103,4 +106,18 @@ pub fn empty_result() -> Vec<DdlResult> {
         vec!["result".to_string()],
         Vec::new(),
     ))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_text_renders_integers_and_booleans_like_pk_identity() {
+        assert_eq!(value_text(&Value::Integer(42)).as_deref(), Some("42"));
+        assert_eq!(value_text(&Value::Integer(-9)).as_deref(), Some("-9"));
+        assert_eq!(value_text(&Value::Bool(true)).as_deref(), Some("true"));
+        assert_eq!(value_text(&Value::Bool(false)).as_deref(), Some("false"));
+        assert_eq!(value_text(&Value::Null), None);
+    }
 }
