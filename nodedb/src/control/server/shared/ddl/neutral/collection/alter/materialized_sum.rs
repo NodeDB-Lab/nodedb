@@ -82,11 +82,21 @@ pub(super) async fn add_materialized_sum(
 
     let catalog = state.credentials.catalog();
 
-    let mut coll = load_active_collection(state, database_id, tenant_id, target_collection)?;
+    let mut coll = {
+        ensure_not_array(
+            state,
+            identity.tenant_id,
+            database_id,
+            target_collection,
+            "target",
+        )?;
+        load_active_collection(state, database_id, tenant_id, target_collection)?
+    };
     crate::control::server::shared::ddl::neutral::collection::enforcement::validate_sum_target(
         &coll,
     )
     .map_err(|e| err(e.sqlstate(), e.to_string()))?;
+    validate_sum_collection(&coll, "target")?;
 
     if coll
         .materialized_sums
@@ -117,6 +127,7 @@ pub(super) async fn add_materialized_sum(
         .flat_map(|c| c.materialized_sums)
         .collect();
     validate_binding_depth(&existing_bindings, target_collection, source_collection)?;
+    ensure_source_empty(state, identity, database_id, source_collection).await?;
 
     declare_target_column(&mut coll, target_column, target_column_type)?;
     coll.materialized_sums.push(def);
@@ -306,27 +317,16 @@ async fn authorize_and_validate_sum_source(
         )?;
     read_gate.collection_gate().authorize(source_collection)?;
 
-    let is_array = {
-        let guard = state
-            .array_catalog
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .lookup_by_name_in_database(identity.tenant_id, database_id, source_collection)
-            .is_some()
-    };
-    if is_array {
-        return Err(err(
-            "0A000",
-            format!(
-                "collection '{source_collection}' cannot be a materialized-sum source: array \
-                 collections do not support materialized-sum triggers"
-            ),
-        ));
-    }
+    ensure_not_array(
+        state,
+        identity.tenant_id,
+        database_id,
+        source_collection,
+        "source",
+    )?;
 
     let source = load_active_collection(state, database_id, tenant_id, source_collection)?;
-    validate_sum_source(&source)?;
+    validate_sum_collection(&source, "source")?;
 
     let qualified_source = nodedb_types::QualifiedCollection::new(database_id, source_collection);
     crate::control::planner::redaction_refusal::refuse_redacted_materialized_sum(
@@ -358,29 +358,57 @@ async fn authorize_and_validate_sum_source(
     Ok(())
 }
 
-/// Refuse `ADD MATERIALIZED_SUM` when `source` cannot maintain materialized-sum
-/// write triggers (non-document engines, CRDT, or vector-primary collections).
-fn validate_sum_source(source: &StoredCollection) -> Result<(), DdlError> {
+fn ensure_not_array(
+    state: &SharedState,
+    tenant_id: nodedb_types::TenantId,
+    database_id: DatabaseId,
+    collection: &str,
+    role: &str,
+) -> Result<(), DdlError> {
+    let is_array = {
+        let guard = state
+            .array_catalog
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .lookup_by_name_in_database(tenant_id, database_id, collection)
+            .is_some()
+    };
+    if is_array {
+        return Err(err(
+            "0A000",
+            format!(
+                "collection '{collection}' cannot be a materialized-sum {role}: array \
+                 collections do not support materialized-sum triggers"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse `ADD MATERIALIZED_SUM` when `coll` is not an active document collection
+/// (`CRDT`, `vector-primary`, `columnar`, `timeseries`, `spatial`, or `kv`).
+fn validate_sum_collection(coll: &StoredCollection, role: &str) -> Result<(), DdlError> {
     let unsupported = |reason: &str| {
         err(
             "0A000",
             format!(
-                "collection '{}' cannot be a materialized-sum source: {reason}",
-                source.name
+                "collection '{}' cannot be a materialized-sum {role}: {reason}",
+                coll.name
             ),
         )
     };
-    if source.crdt {
+    if coll.crdt {
         return Err(unsupported(
             "CRDT collections reconcile writes outside the atomic materialized-sum path",
         ));
     }
-    if source.primary == nodedb_types::PrimaryEngine::Vector || source.vector_primary.is_some() {
+    if coll.primary == nodedb_types::PrimaryEngine::Vector || coll.vector_primary.is_some() {
         return Err(unsupported(
             "vector-primary collections do not support materialized-sum triggers",
         ));
     }
-    match &source.collection_type {
+    match &coll.collection_type {
         CollectionType::Document(_) => Ok(()),
         CollectionType::Columnar(profile) => Err(unsupported(&format!(
             "{} collections do not support materialized-sum triggers",
@@ -390,6 +418,77 @@ fn validate_sum_source(source: &StoredCollection) -> Result<(), DdlError> {
             "key-value collections do not support materialized-sum triggers",
         )),
     }
+}
+
+/// Refuse `ADD MATERIALIZED_SUM` when `source_collection` already has live rows,
+/// because initial backfill of existing source rows is not supported.
+async fn ensure_source_empty(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    source_collection: &str,
+) -> Result<(), DdlError> {
+    let scan_plan = crate::bridge::envelope::PhysicalPlan::Document(
+        nodedb_physical::physical_plan::DocumentOp::Scan {
+            collection: nodedb_types::QualifiedCollection::new(database_id, source_collection),
+            limit: 1,
+            offset: 0,
+            sort_keys: Vec::new(),
+            filters: Vec::new(),
+            rls_filters: Vec::new(),
+            distinct: false,
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+            valid_at_ms: None,
+            prefilter: None,
+        },
+    );
+    let payloads: Vec<Vec<u8>> = if let Ok(gateway) = state.installed_gateway() {
+        let gw_ctx = crate::control::gateway::core::QueryContext {
+            tenant_id: identity.tenant_id,
+            trace_id: crate::types::TraceId::ZERO,
+            database_id,
+            txn_id: None,
+            linearizable: true,
+        };
+        gateway
+            .execute_internal_outcome(&gw_ctx, scan_plan)
+            .await
+            .map_err(|e| DdlError::from_error_in_context("source emptiness scan failed", &e))?
+            .payloads
+    } else {
+        let source_vshard =
+            nodedb_types::CollectionKey::from_bare(database_id, source_collection).vshard();
+        let resp = crate::control::server::dispatch_utils::dispatch_to_data_plane(
+            state,
+            identity.tenant_id,
+            database_id,
+            source_vshard,
+            scan_plan,
+            crate::types::TraceId::ZERO,
+        )
+        .await
+        .map_err(|e| DdlError::from_error_in_context("source emptiness scan failed", &e))?;
+        vec![resp.payload.to_vec()]
+    };
+    for payload in &payloads {
+        let rows =
+            crate::control::server::shared::ddl::neutral::query_functions::helpers::scan_rows(
+                payload,
+            )?;
+        if !rows.is_empty() {
+            return Err(err(
+                "0A000",
+                format!(
+                    "cannot create MATERIALIZED_SUM on non-empty source collection \
+                     '{source_collection}': initial backfill is not supported"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -495,55 +594,68 @@ mod tests {
     }
 
     #[test]
-    fn validate_sum_source_allows_documents_and_refuses_other_engines() {
+    fn validate_sum_collection_allows_documents_and_refuses_other_engines() {
         use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
         use nodedb_types::{PrimaryEngine, VectorPrimaryConfig};
 
-        let schemaless = StoredCollection::new(1, "docs", "owner");
-        assert!(validate_sum_source(&schemaless).is_ok());
+        for role in ["source", "target"] {
+            let schemaless = StoredCollection::new(1, "docs", "owner");
+            assert!(validate_sum_collection(&schemaless, role).is_ok());
 
-        let mut strict = StoredCollection::new(1, "strict_docs", "owner");
-        strict.collection_type = CollectionType::strict(
-            StrictSchema::new(vec![
-                ColumnDef::required("id", ColumnType::String).with_primary_key(),
-            ])
-            .expect("schema"),
-        );
-        assert!(validate_sum_source(&strict).is_ok());
+            let mut strict = StoredCollection::new(1, "strict_docs", "owner");
+            strict.collection_type = CollectionType::strict(
+                StrictSchema::new(vec![
+                    ColumnDef::required("id", ColumnType::String).with_primary_key(),
+                ])
+                .expect("schema"),
+            );
+            assert!(validate_sum_collection(&strict, role).is_ok());
 
-        let mut crdt = StoredCollection::new(1, "crdt_docs", "owner");
-        crdt.crdt = true;
-        assert_eq!(validate_sum_source(&crdt).unwrap_err().sqlstate, "0A000");
+            let mut crdt = StoredCollection::new(1, "crdt_docs", "owner");
+            crdt.crdt = true;
+            assert_eq!(
+                validate_sum_collection(&crdt, role).unwrap_err().sqlstate,
+                "0A000"
+            );
 
-        let mut kv = StoredCollection::new(1, "kv_items", "owner");
-        kv.collection_type = CollectionType::kv(
-            StrictSchema::new(vec![
-                ColumnDef::required("id", ColumnType::String).with_primary_key(),
-            ])
-            .expect("schema"),
-        );
-        assert_eq!(validate_sum_source(&kv).unwrap_err().sqlstate, "0A000");
+            let mut kv = StoredCollection::new(1, "kv_items", "owner");
+            kv.collection_type = CollectionType::kv(
+                StrictSchema::new(vec![
+                    ColumnDef::required("id", ColumnType::String).with_primary_key(),
+                ])
+                .expect("schema"),
+            );
+            assert_eq!(
+                validate_sum_collection(&kv, role).unwrap_err().sqlstate,
+                "0A000"
+            );
 
-        for ct in [
-            CollectionType::columnar(),
-            CollectionType::timeseries("ts", "1h"),
-            CollectionType::spatial("geom"),
-        ] {
-            let mut c = StoredCollection::new(1, "col", "owner");
-            c.collection_type = ct;
-            assert_eq!(validate_sum_source(&c).unwrap_err().sqlstate, "0A000");
+            for ct in [
+                CollectionType::columnar(),
+                CollectionType::timeseries("ts", "1h"),
+                CollectionType::spatial("geom"),
+            ] {
+                let mut c = StoredCollection::new(1, "col", "owner");
+                c.collection_type = ct;
+                assert_eq!(
+                    validate_sum_collection(&c, role).unwrap_err().sqlstate,
+                    "0A000"
+                );
+            }
+
+            let mut vec_primary = StoredCollection::new(1, "vec_docs", "owner");
+            vec_primary.primary = PrimaryEngine::Vector;
+            vec_primary.vector_primary = Some(VectorPrimaryConfig {
+                vector_field: "emb".to_string(),
+                dim: 4,
+                ..VectorPrimaryConfig::default()
+            });
+            assert_eq!(
+                validate_sum_collection(&vec_primary, role)
+                    .unwrap_err()
+                    .sqlstate,
+                "0A000"
+            );
         }
-
-        let mut vec_primary = StoredCollection::new(1, "vec_docs", "owner");
-        vec_primary.primary = PrimaryEngine::Vector;
-        vec_primary.vector_primary = Some(VectorPrimaryConfig {
-            vector_field: "emb".to_string(),
-            dim: 4,
-            ..VectorPrimaryConfig::default()
-        });
-        assert_eq!(
-            validate_sum_source(&vec_primary).unwrap_err().sqlstate,
-            "0A000"
-        );
     }
 }
