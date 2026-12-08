@@ -87,6 +87,22 @@ pub async fn dispatch_triggers(
     dispatch_event_triggers(event, state, queue, true).await;
 }
 
+/// Trigger execution modes dispatched for `source`.
+///
+/// Explicit transaction commits emit writes under `EventSource::Deferred`, so
+/// default (`Async`) triggers must fire alongside `Deferred` triggers on commit
+/// without double-firing or re-firing `Sync` triggers (which already ran in-block).
+fn dispatch_modes(source: EventSource) -> &'static [TriggerExecutionMode] {
+    match source {
+        EventSource::User | EventSource::ImplicitClient => &[TriggerExecutionMode::Async],
+        EventSource::Deferred => &[TriggerExecutionMode::Async, TriggerExecutionMode::Deferred],
+        EventSource::Trigger
+        | EventSource::RaftFollower
+        | EventSource::CrdtSync
+        | EventSource::Restore => &[],
+    }
+}
+
 /// Dispatch a `WriteEvent` to matching AFTER ROW triggers, and to AFTER
 /// STATEMENT triggers when `fire_statement` is true.
 pub(in crate::event::trigger) async fn dispatch_event_triggers(
@@ -95,7 +111,7 @@ pub(in crate::event::trigger) async fn dispatch_event_triggers(
     queue: &mut ActionRetryQueue,
     fire_statement: bool,
 ) {
-    let Some((mode, collection)) = trigger_target(event) else {
+    let Some((_, collection)) = trigger_target(event) else {
         if !matches!(
             event.source,
             EventSource::User | EventSource::ImplicitClient | EventSource::Deferred
@@ -108,7 +124,7 @@ pub(in crate::event::trigger) async fn dispatch_event_triggers(
         }
         return;
     };
-    let mode_filter = Some(mode);
+    let modes = dispatch_modes(event.source);
 
     let identity = trigger_identity(event.tenant_id);
     let op_str = event.op.to_string();
@@ -154,35 +170,37 @@ pub(in crate::event::trigger) async fn dispatch_event_triggers(
             }
         }
     };
-    if let Some((new_fields, old_fields)) = fields {
-        let report = fire_for_operation(FireForOperationParams {
-            operation: &op_str,
-            state,
-            identity: &identity,
-            database_id: event.database_id,
-            tenant_id: event.tenant_id,
-            collection,
-            new_fields: new_fields.as_ref(),
-            old_fields: old_fields.as_ref(),
-            cascade_depth: 0,
-            mode_filter,
-            cross_shard_origin: Some(CrossShardOrigin {
-                source_lsn: event.lsn.as_u64(),
-                source_sequence: event.sequence,
-                source_vshard: event.vshard_id.as_u32(),
-                source_collection: event.collection.to_string(),
-            }),
-            on_error: FireErrorPolicy::Continue,
-            only_trigger: None,
-        })
-        .await;
-        record_row_failures(
-            &source,
-            report,
-            new_fields.as_ref(),
-            old_fields.as_ref(),
-            queue,
-        );
+    if let Some((new_fields, old_fields)) = &fields {
+        for &mode in modes {
+            let report = fire_for_operation(FireForOperationParams {
+                operation: &op_str,
+                state,
+                identity: &identity,
+                database_id: event.database_id,
+                tenant_id: event.tenant_id,
+                collection,
+                new_fields: new_fields.as_ref(),
+                old_fields: old_fields.as_ref(),
+                cascade_depth: 0,
+                mode_filter: Some(mode),
+                cross_shard_origin: Some(CrossShardOrigin {
+                    source_lsn: event.lsn.as_u64(),
+                    source_sequence: event.sequence,
+                    source_vshard: event.vshard_id.as_u32(),
+                    source_collection: event.collection.to_string(),
+                }),
+                on_error: FireErrorPolicy::Continue,
+                only_trigger: None,
+            })
+            .await;
+            record_row_failures(
+                &source,
+                report,
+                new_fields.as_ref(),
+                old_fields.as_ref(),
+                queue,
+            );
+        }
     }
 
     if !fire_statement {
@@ -194,29 +212,31 @@ pub(in crate::event::trigger) async fn dispatch_event_triggers(
     let Some(dml_event) = dml_event_of(&event.op) else {
         return;
     };
-    let report = fire_after_statement(FireAfterStatementParams {
-        state,
-        identity: &identity,
-        scope: TriggerScope {
-            database_id: event.database_id,
-            tenant_id: event.tenant_id,
-        },
-        collection,
-        event: dml_event,
-        cascade_depth: 0,
-        mode_filter,
-        cross_shard_origin: Some(CrossShardOrigin {
-            source_lsn: event.lsn.as_u64(),
-            source_sequence: event.sequence,
-            source_vshard: event.vshard_id.as_u32(),
-            source_collection: event.collection.to_string(),
-        }),
-        on_error: FireErrorPolicy::Continue,
-        only_trigger: None,
-        joined: None,
-    })
-    .await;
-    record_statement_failures(&source, report, queue);
+    for &mode in modes {
+        let report = fire_after_statement(FireAfterStatementParams {
+            state,
+            identity: &identity,
+            scope: TriggerScope {
+                database_id: event.database_id,
+                tenant_id: event.tenant_id,
+            },
+            collection,
+            event: dml_event,
+            cascade_depth: 0,
+            mode_filter: Some(mode),
+            cross_shard_origin: Some(CrossShardOrigin {
+                source_lsn: event.lsn.as_u64(),
+                source_sequence: event.sequence,
+                source_vshard: event.vshard_id.as_u32(),
+                source_collection: event.collection.to_string(),
+            }),
+            on_error: FireErrorPolicy::Continue,
+            only_trigger: None,
+            joined: None,
+        })
+        .await;
+        record_statement_failures(&source, report, queue);
+    }
 }
 
 /// The NEW and OLD row fields of `event`, with the row identity injected.
@@ -429,6 +449,73 @@ mod tests {
     fn a_document_image_that_is_not_a_map_is_an_error() {
         assert!(super::row_fields(Some(b"x"), "a").is_err());
         assert!(super::row_fields(None, "a").expect("no image").is_none());
+    }
+
+    #[tokio::test]
+    async fn deferred_source_fires_async_and_deferred_modes_without_sync() {
+        use crate::control::security::catalog::trigger_types::{
+            StoredTrigger, TriggerBatchMode, TriggerEvents, TriggerExecutionMode,
+            TriggerGranularity, TriggerSecurity, TriggerTiming,
+        };
+        use crate::event::action::{ActionId, ActionRetryQueue};
+        use crate::event::types::EventSource;
+        use crate::types::DatabaseId;
+
+        let dir = tempfile::tempdir().expect("create trigger test dir");
+        let (_wal, _watermarks, state, _dlq, _cdc) =
+            crate::event::test_utils::event_test_deps(&dir);
+        let mk = |name: &str, mode: TriggerExecutionMode| StoredTrigger {
+            tenant_id: 1,
+            database_id: DatabaseId::DEFAULT,
+            name: name.into(),
+            collection: "orders".into(),
+            timing: TriggerTiming::After,
+            events: TriggerEvents {
+                on_insert: true,
+                on_update: false,
+                on_delete: false,
+            },
+            granularity: TriggerGranularity::Row,
+            when_condition: None,
+            body_sql: format!("BEGIN RAISE EXCEPTION '{name}'; END"),
+            priority: 0,
+            enabled: true,
+            execution_mode: mode,
+            security: TriggerSecurity::Definer,
+            batch_mode: TriggerBatchMode::default(),
+            owner: "nodedb".into(),
+            created_at: 0,
+            descriptor_version: 0,
+            modification_hlc: nodedb_types::Hlc::ZERO,
+        };
+        state
+            .trigger_registry
+            .register(mk("t_sync", TriggerExecutionMode::Sync));
+        state
+            .trigger_registry
+            .register(mk("t_async", TriggerExecutionMode::Async));
+        state
+            .trigger_registry
+            .register(mk("t_deferred", TriggerExecutionMode::Deferred));
+
+        let mut event = crate::event::test_utils::write_event_in(DatabaseId::DEFAULT, "orders");
+        event.source = EventSource::Deferred;
+
+        let mut queue = ActionRetryQueue::in_memory();
+        super::dispatch_event_triggers(&event, &state, &mut queue, false).await;
+        let fired: Vec<String> = queue
+            .take_all()
+            .into_iter()
+            .filter_map(|item| match item.key.action {
+                ActionId::TriggerRow { trigger_name } => Some(trigger_name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fired,
+            vec!["t_async".to_string(), "t_deferred".to_string()],
+            "Deferred events must fire both Async and Deferred triggers once, never Sync"
+        );
     }
 }
 
