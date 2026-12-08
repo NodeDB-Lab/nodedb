@@ -274,7 +274,10 @@ fn shape_generic_rows(
     crs_set: &nodedb_crs::CustomCrsSet,
 ) -> crate::Result<ShapedRows> {
     if payload.is_empty() {
-        return Ok(empty_shaped());
+        return Ok(super::super::frozen_answer::apply_announced_projection(
+            empty_shaped(),
+            projection,
+        ));
     }
     match decode_row_payload_value(payload, context) {
         Ok(value) => shape_decoded_rows(value, context, projection, redaction, sequences, crs_set),
@@ -419,6 +422,50 @@ mod tests {
             shaped.rows[0]["blob"],
             nodedb_types::Value::Bytes(vec![0, 255, 7])
         );
+    }
+
+    #[test]
+    fn empty_point_get_preserves_projected_column_headers() {
+        use crate::control::server::response_shape::schema::{OutputColumn, OutputSchema};
+        use crate::control::server::response_shape::types::DdlColType;
+
+        let projection = OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    lookup_key: "id".to_string(),
+                    display_name: "id".to_string(),
+                    ty: DdlColType::Text,
+                },
+                OutputColumn {
+                    lookup_key: "amount".to_string(),
+                    display_name: "amount".to_string(),
+                    ty: DdlColType::Int8,
+                },
+            ],
+            is_star: false,
+            star: Default::default(),
+            declared_key: None,
+            cp_computed: Vec::new(),
+        };
+
+        let ShapeOutcome::Rows(shaped) = shape_payload_no_plan(
+            &[],
+            PlanKind::SingleDocument,
+            RowContext::Flat,
+            Some(&projection),
+            None,
+            None,
+            nodedb_crs::CustomCrsSet::empty(),
+        )
+        .expect("empty point get shapes") else {
+            panic!("empty point get must yield Rows");
+        };
+        assert_eq!(shaped.columns, vec!["id".to_string(), "amount".to_string()]);
+        assert_eq!(
+            shaped.column_types,
+            vec![DdlColType::Text, DdlColType::Int8]
+        );
+        assert!(shaped.rows.is_empty());
     }
 }
 

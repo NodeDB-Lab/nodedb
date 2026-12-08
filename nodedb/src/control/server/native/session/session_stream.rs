@@ -99,6 +99,7 @@ pub(super) async fn emit_sql_stream(
 
     let mut emitted: usize = 0;
     let mut columns_sent = false;
+    let mut pending_columns: Option<Vec<String>> = None;
     let mut last_lsn: u64 = 0;
 
     while emitted < limit {
@@ -146,6 +147,9 @@ pub(super) async fn emit_sql_stream(
             redaction.as_ref().map(|r| r.ctx(&state.redaction)),
             &crate::control::crs_context::crs_set_for(state),
         )?;
+        if !columns_sent && !cols.is_empty() && pending_columns.is_none() {
+            pending_columns = Some(cols);
+        }
         if batch_rows.is_empty() {
             continue;
         }
@@ -160,7 +164,7 @@ pub(super) async fn emit_sql_stream(
             None
         } else {
             columns_sent = true;
-            if cols.is_empty() { None } else { Some(cols) }
+            pending_columns.take()
         };
 
         // Intermediate frame: Partial status; the terminal frame carries
@@ -181,11 +185,31 @@ pub(super) async fn emit_sql_stream(
         codec::write_frame(stream, &bytes).await?;
     }
 
+    let terminal_columns = if columns_sent {
+        None
+    } else {
+        pending_columns
+            .or_else(|| {
+                let empty = crate::control::server::response_shape::types::ShapedRows::from_rows(
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                );
+                let projected =
+                    crate::control::server::response_shape::frozen_answer::apply_announced_projection(
+                        empty,
+                        projection.as_ref(),
+                    );
+                (!projected.columns.is_empty()).then_some(projected.columns)
+            })
+            .filter(|c| !c.is_empty())
+    };
+
     // Terminal frame: Ok status closes the multi-frame reassembly.
     let terminal = NativeResponse {
         seq,
         status: ResponseStatus::Ok,
-        columns: None,
+        columns: terminal_columns,
         rows: Some(Vec::new()),
         rows_affected: Some(emitted as u64),
         command: None,
@@ -468,5 +492,73 @@ mod tests {
         assert_eq!(frames.len(), 1, "empty result emits exactly one frame");
         assert_eq!(frames[0].status, ResponseStatus::Ok, "terminal Ok");
         assert_eq!(frames[0].rows_affected, Some(0), "zero rows emitted");
+    }
+
+    #[tokio::test]
+    async fn empty_stream_with_projection_preserves_columns_in_terminal_frame() {
+        use crate::control::server::response_shape::schema::{OutputColumn, OutputSchema};
+        use crate::control::server::response_shape::types::DdlColType;
+
+        let schema = OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    lookup_key: "id".to_string(),
+                    display_name: "id".to_string(),
+                    ty: DdlColType::Int8,
+                },
+                OutputColumn {
+                    lookup_key: "name".to_string(),
+                    display_name: "name".to_string(),
+                    ty: DdlColType::Text,
+                },
+            ],
+            is_star: false,
+            star: Default::default(),
+            declared_key: None,
+            cp_computed: Vec::new(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accept = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut conn = ConnStream::Plain(sock);
+            let sql_stream = SqlStream {
+                seq: 42,
+                limit: usize::MAX,
+                stream: Box::pin(futures::stream::empty()),
+                projection: Some(schema),
+                redaction: None,
+                lease_scope: None,
+                row_context: RowContext::ScanEnvelope,
+            };
+            emit_sql_stream(
+                &mut conn,
+                sql_stream,
+                FrameFormat::MessagePack,
+                &shared_state(),
+                crate::types::DatabaseId::DEFAULT,
+                None,
+            )
+            .await
+            .expect("emit");
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let mut len_buf = [0u8; FRAME_HEADER_LEN];
+        client.read_exact(&mut len_buf).await.expect("frame header");
+        let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
+        let mut body = vec![0u8; len];
+        client.read_exact(&mut body).await.expect("frame body");
+        accept.await.expect("join");
+
+        let decoded: NativeResponse = zerompk::from_msgpack(&body[..]).expect("decode");
+        assert_eq!(decoded.status, ResponseStatus::Ok);
+        assert_eq!(
+            decoded.columns,
+            Some(vec!["id".to_string(), "name".to_string()])
+        );
+        assert_eq!(decoded.rows, Some(Vec::new()));
+        assert_eq!(decoded.rows_affected, Some(0));
     }
 }

@@ -193,8 +193,8 @@ async fn ndjson_at_consistency(
     .await;
     let (tasks, lease_scope) = match routed {
         Ok(RoutedStatement::PerTask(statement)) => (statement.tasks, statement.lease_scope),
-        Ok(RoutedStatement::Answered(rows)) => {
-            return ndjson_response(rows_to_ndjson(rows), rate_limit_headers);
+        Ok(RoutedStatement::Answered(answered)) => {
+            return ndjson_response(rows_to_ndjson(answered.rows), rate_limit_headers);
         }
         // A statement that stopped answers one error line, as a task that
         // stopped in the loop below does; constraint violations surface as

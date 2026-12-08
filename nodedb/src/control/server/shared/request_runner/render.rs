@@ -65,9 +65,23 @@ impl DmlTagAccumulator {
     }
 }
 
-/// Render a list of protocol-neutral [`DdlResult`] values into JSON rows,
-/// preserving `#523` `rows_affected` on DDL status rows.
-pub(crate) fn render_ddl_results_json(results: Vec<DdlResult>) -> Vec<serde_json::Value> {
+/// JSON rows and optional announced column headers rendered from DDL or
+/// multi-statement execution.
+pub(crate) struct RenderedRequestJson {
+    pub(crate) columns: Option<Vec<String>>,
+    pub(crate) rows: Vec<serde_json::Value>,
+}
+
+fn capture_columns(target: &mut Option<Vec<String>>, columns: &[String]) {
+    if target.is_none() && !columns.is_empty() {
+        *target = Some(columns.to_vec());
+    }
+}
+
+/// Render a list of protocol-neutral [`DdlResult`] values into JSON rows and
+/// optional column headers, preserving `#523` `rows_affected` on DDL status rows.
+pub(crate) fn render_ddl_table_json(results: Vec<DdlResult>) -> RenderedRequestJson {
+    let mut columns = None;
     let mut rows = Vec::new();
     for result in results {
         match result {
@@ -84,6 +98,7 @@ pub(crate) fn render_ddl_results_json(results: Vec<DdlResult>) -> Vec<serde_json
                 rows.push(serde_json::Value::Object(obj));
             }
             DdlResult::Rows(shaped) | DdlResult::Returning { rows: shaped, .. } => {
+                capture_columns(&mut columns, &shaped.columns);
                 for row in &shaped.rows {
                     rows.push(serde_json::Value::Object(row_to_wire_json(row)));
                 }
@@ -93,20 +108,27 @@ pub(crate) fn render_ddl_results_json(results: Vec<DdlResult>) -> Vec<serde_json
             }
         }
     }
-    rows
+    RenderedRequestJson { columns, rows }
 }
 
-/// Convert a finished multi-statement [`RequestOutput`] into JSON rows for
-/// HTTP `/v1/query` and WebSocket RPC:
+/// Render a list of protocol-neutral [`DdlResult`] values into JSON rows,
+/// preserving `#523` `rows_affected` on DDL status rows.
+pub(crate) fn render_ddl_results_json(results: Vec<DdlResult>) -> Vec<serde_json::Value> {
+    render_ddl_table_json(results).rows
+}
+
+/// Convert a finished multi-statement [`RequestOutput`] into JSON rows and
+/// optional column headers for HTTP `/v1/query` and WebSocket RPC:
 ///
-/// - If any statement produced query or `RETURNING` data rows, return those
-///   data rows in statement order.
+/// - If any statement produced query or `RETURNING` data rows (or announced
+///   column headers without preceding DDL statuses), return those headers and rows.
 /// - Otherwise if DDL status rows were produced, return those (preserving `#523`
 ///   `rows_affected`), followed by any folded planned-DML `{"affected": n}` row.
 /// - Otherwise if the batch was rolled back via a `ROLLBACK` wrapper, return a
 ///   single `{"type": "execution", "tag": "ROLLBACK"}` status object.
 /// - Otherwise if planned DML writes ran, return one `[{"affected": n}]` row.
-pub(crate) fn render_request_rows_json(output: &RequestOutput) -> Vec<serde_json::Value> {
+pub(crate) fn render_request_table_json(output: &RequestOutput) -> RenderedRequestJson {
+    let mut data_columns = None;
     let mut data_rows = Vec::new();
     let mut ddl_statuses = Vec::new();
     let mut dml_fold = DmlTagAccumulator::default();
@@ -117,6 +139,7 @@ pub(crate) fn render_request_rows_json(output: &RequestOutput) -> Vec<serde_json
                 for res in results {
                     match res {
                         DdlResult::Rows(shaped) | DdlResult::Returning { rows: shaped, .. } => {
+                            capture_columns(&mut data_columns, &shaped.columns);
                             for row in &shaped.rows {
                                 data_rows.push(serde_json::Value::Object(row_to_wire_json(row)));
                             }
@@ -129,6 +152,9 @@ pub(crate) fn render_request_rows_json(output: &RequestOutput) -> Vec<serde_json
                 }
             }
             StatementOutput::Planned(answer) => {
+                for shaped in &answer.rows {
+                    capture_columns(&mut data_columns, &shaped.columns);
+                }
                 append_planned_rows(&mut data_rows, answer);
                 if answer.rows.is_empty() {
                     dml_fold.fold_answer_tag(answer.tag);
@@ -138,24 +164,54 @@ pub(crate) fn render_request_rows_json(output: &RequestOutput) -> Vec<serde_json
     }
 
     if !data_rows.is_empty() {
-        return data_rows;
+        return RenderedRequestJson {
+            columns: data_columns,
+            rows: data_rows,
+        };
     }
     if !ddl_statuses.is_empty() {
         if let Some((_, Some(affected))) = dml_fold.finish() {
             ddl_statuses.push(serde_json::json!({ "affected": affected }));
         }
-        return ddl_statuses;
+        return RenderedRequestJson {
+            columns: None,
+            rows: ddl_statuses,
+        };
+    }
+    if data_columns.is_some() && !output.rolled_back {
+        return RenderedRequestJson {
+            columns: data_columns,
+            rows: Vec::new(),
+        };
     }
     if output.rolled_back {
-        return vec![serde_json::json!({ "type": "execution", "tag": "ROLLBACK" })];
+        return RenderedRequestJson {
+            columns: None,
+            rows: vec![serde_json::json!({ "type": "execution", "tag": "ROLLBACK" })],
+        };
     }
     if let Some((_, Some(affected))) = dml_fold.finish() {
-        return vec![serde_json::json!({ "affected": affected })];
+        return RenderedRequestJson {
+            columns: None,
+            rows: vec![serde_json::json!({ "affected": affected })],
+        };
     }
     if dml_fold.verb.is_some() {
-        return vec![serde_json::json!({ "affected": 0 })];
+        return RenderedRequestJson {
+            columns: None,
+            rows: vec![serde_json::json!({ "affected": 0 })],
+        };
     }
-    Vec::new()
+    RenderedRequestJson {
+        columns: None,
+        rows: Vec::new(),
+    }
+}
+
+/// Convert a finished multi-statement [`RequestOutput`] into JSON rows for
+/// HTTP `/v1/query` and WebSocket RPC.
+pub(crate) fn render_request_rows_json(output: &RequestOutput) -> Vec<serde_json::Value> {
+    render_request_table_json(output).rows
 }
 
 fn append_planned_rows(out: &mut Vec<serde_json::Value>, answer: &StatementAnswer) {

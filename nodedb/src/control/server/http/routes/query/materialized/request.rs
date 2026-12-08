@@ -23,7 +23,7 @@ use super::super::super::super::peer::PeerAddr;
 use super::super::super::super::transport::ClientTransport;
 use super::super::super::super::types::{HttpQueryRequest, HttpQueryResponse};
 use super::super::super::atomic_statement::{RoutedStatement, route_http_statement};
-use super::super::super::result_shape::ddl_results_to_json;
+use super::super::super::result_shape::ddl_results_to_table_json;
 use super::super::{DatabaseQueryParam, resolve_database_id};
 use super::encode::ddl_error_to_api;
 use super::shape::{TaskLoopParams, run_task_loop};
@@ -113,11 +113,14 @@ async fn query_at_consistency(
         .map_err(|err| {
             super::super::super::result_shape::runner_error_to_api(err, identity.tenant_id)
         })?;
-        let json_rows =
-            crate::control::server::shared::request_runner::render_request_rows_json(&output);
+        let rendered =
+            crate::control::server::shared::request_runner::render_request_table_json(&output);
         return Ok((
             rate_limit_headers,
-            axum::Json(HttpQueryResponse::ok(json_rows)),
+            axum::Json(HttpQueryResponse::with_columns(
+                rendered.rows,
+                rendered.columns,
+            )),
         ));
     }
 
@@ -139,10 +142,13 @@ async fn query_at_consistency(
     {
         return match result {
             Ok(results) => {
-                let json_rows = ddl_results_to_json(results);
+                let rendered = ddl_results_to_table_json(results);
                 Ok((
                     rate_limit_headers,
-                    axum::Json(HttpQueryResponse::ok(json_rows)),
+                    axum::Json(HttpQueryResponse::with_columns(
+                        rendered.rows,
+                        rendered.columns,
+                    )),
                 ))
             }
             Err(e) => Err(ddl_error_to_api(e)),
@@ -179,9 +185,22 @@ async fn query_at_consistency(
     let lease_scope = admission.lease_scope;
 
     if tasks.is_empty() {
+        let empty = crate::control::server::response_shape::types::ShapedRows::from_rows(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let projected =
+            crate::control::server::response_shape::frozen_answer::apply_announced_projection(
+                empty,
+                Some(&output_schema),
+            );
         return Ok((
             rate_limit_headers,
-            axum::Json(HttpQueryResponse::ok(vec![])),
+            axum::Json(HttpQueryResponse::with_columns(
+                vec![],
+                Some(projected.columns),
+            )),
         ));
     }
 
@@ -219,8 +238,14 @@ async fn query_at_consistency(
     let AtomicStatement {
         tasks, lease_scope, ..
     } = match routed {
-        RoutedStatement::Answered(rows) => {
-            return Ok((rate_limit_headers, axum::Json(HttpQueryResponse::ok(rows))));
+        RoutedStatement::Answered(answered) => {
+            return Ok((
+                rate_limit_headers,
+                axum::Json(HttpQueryResponse::with_columns(
+                    answered.rows,
+                    answered.columns,
+                )),
+            ));
         }
         RoutedStatement::PerTask(statement) => statement,
     };
@@ -242,20 +267,20 @@ async fn query_at_consistency(
             trace_id,
         },
     );
-    let result_rows = if read_only {
+    let shaped = if read_only {
         lease_scope.guard(run).await.map_err(ApiError::from)??
     } else {
-        let rows = run.await?;
+        let shaped = run.await?;
         if let Some(database) = sync_database {
             crate::control::mirror::source::sync::await_mirror_sync(&state.shared, database)
                 .await
                 .map_err(ApiError::from)?;
         }
-        rows
+        shaped
     };
 
     Ok((
         rate_limit_headers,
-        axum::Json(HttpQueryResponse::ok(result_rows)),
+        axum::Json(HttpQueryResponse::with_columns(shaped.rows, shaped.columns)),
     ))
 }

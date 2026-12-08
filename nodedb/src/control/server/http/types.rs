@@ -60,6 +60,8 @@ pub struct HttpCrdtApplyRequest {
 #[serde(rename_all = "snake_case")]
 pub struct HttpQueryResponse {
     pub status: Cow<'static, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
     /// Row payloads decoded to JSON. Intentionally `serde_json::Value` — row
     /// shapes are engine-specific and must not be re-encoded at this layer.
     pub rows: Vec<serde_json::Value>,
@@ -69,6 +71,16 @@ impl HttpQueryResponse {
     pub fn ok(rows: Vec<serde_json::Value>) -> Self {
         Self {
             status: Cow::Borrowed("ok"),
+            columns: None,
+            rows,
+        }
+    }
+
+    /// Build a success response preserving query column names when present.
+    pub fn with_columns(rows: Vec<serde_json::Value>, columns: Option<Vec<String>>) -> Self {
+        Self {
+            status: Cow::Borrowed("ok"),
+            columns: columns.filter(|cols| !cols.is_empty()),
             rows,
         }
     }
@@ -194,8 +206,15 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["status"], "ok");
+        assert!(v.get("columns").is_none());
         assert!(v["rows"].is_array());
         assert_eq!(v["rows"][0]["id"], 1);
+
+        let with_cols =
+            HttpQueryResponse::with_columns(vec![], Some(vec!["id".into(), "val".into()]));
+        let v_cols: serde_json::Value = serde_json::to_value(&with_cols).unwrap();
+        assert_eq!(v_cols["columns"], serde_json::json!(["id", "val"]));
+        assert_eq!(v_cols["rows"], serde_json::json!([]));
     }
 
     #[test]

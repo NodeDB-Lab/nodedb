@@ -18,10 +18,17 @@ use crate::control::server::shared::statement_exec::{
     route_atomic_statement,
 };
 
+/// The JSON rows and optional announced column headers answered by an atomic
+/// statement.
+pub(super) struct AnsweredRows {
+    pub(super) columns: Option<Vec<String>>,
+    pub(super) rows: Vec<serde_json::Value>,
+}
+
 /// What the shared router did with a statement.
 pub(super) enum RoutedStatement {
-    /// An atomic route ran the statement. Its answer as JSON rows.
-    Answered(Vec<serde_json::Value>),
+    /// An atomic route ran the statement. Its answer as column headers + JSON rows.
+    Answered(AnsweredRows),
     /// No atomic route applies. The route runs its per-task loop.
     PerTask(AtomicStatement),
 }
@@ -51,11 +58,16 @@ pub(super) async fn route_http_statement(
     Ok(RoutedStatement::Answered(answer_json_rows(answer)))
 }
 
-/// A statement's answer as JSON rows, each keyed by its cell keys as
-/// `shape_http_payload` keys a row. A write that answers no rows answers one
-/// `{"affected": n}` row: the shape a single write's count takes on these
+/// A statement's answer as column headers + JSON rows, each keyed by its cell
+/// keys as `shape_http_payload` keys a row. A write that answers no rows answers
+/// one `{"affected": n}` row: the shape a single write's count takes on these
 /// routes. A derived task (a balance move, an implicit edge) adds no count.
-fn answer_json_rows(answer: StatementAnswer) -> Vec<serde_json::Value> {
+fn answer_json_rows(answer: StatementAnswer) -> AnsweredRows {
+    let columns = answer
+        .rows
+        .iter()
+        .find(|shaped| !shaped.columns.is_empty())
+        .map(|shaped| shaped.columns.clone());
     let mut rows: Vec<serde_json::Value> = answer
         .rows
         .iter()
@@ -71,13 +83,13 @@ fn answer_json_rows(answer: StatementAnswer) -> Vec<serde_json::Value> {
     {
         rows.push(serde_json::json!({ "affected": outcome.affected }));
     }
-    rows
+    AnsweredRows { columns, rows }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::server::response_shape::types::DmlOutcome;
+    use crate::control::server::response_shape::types::{DmlOutcome, ShapedRows};
 
     fn answer(tag: Option<FoldedTag>) -> StatementAnswer {
         StatementAnswer {
@@ -90,16 +102,40 @@ mod tests {
 
     #[test]
     fn a_counted_write_answers_one_affected_row() {
-        let rows = answer_json_rows(answer(Some(FoldedTag::Dml(DmlOutcome {
+        let answered = answer_json_rows(answer(Some(FoldedTag::Dml(DmlOutcome {
             verb: "INSERT",
             affected: 2,
         }))));
-        assert_eq!(rows, vec![serde_json::json!({ "affected": 2 })]);
+        assert_eq!(answered.columns, None);
+        assert_eq!(answered.rows, vec![serde_json::json!({ "affected": 2 })]);
     }
 
     #[test]
     fn an_opaque_statement_answers_no_rows() {
-        assert!(answer_json_rows(answer(Some(FoldedTag::Opaque))).is_empty());
-        assert!(answer_json_rows(answer(None)).is_empty());
+        assert!(
+            answer_json_rows(answer(Some(FoldedTag::Opaque)))
+                .rows
+                .is_empty()
+        );
+        assert!(answer_json_rows(answer(None)).rows.is_empty());
+    }
+
+    #[test]
+    fn zero_row_select_preserves_column_headers() {
+        let answered = answer_json_rows(StatementAnswer {
+            rows: vec![ShapedRows::from_rows(
+                vec!["id".to_string(), "val".to_string()],
+                ShapedRows::text_types(2),
+                Vec::new(),
+            )],
+            warnings: Vec::new(),
+            tag: None,
+            last_lsn: 0,
+        });
+        assert_eq!(
+            answered.columns,
+            Some(vec!["id".to_string(), "val".to_string()])
+        );
+        assert!(answered.rows.is_empty());
     }
 }

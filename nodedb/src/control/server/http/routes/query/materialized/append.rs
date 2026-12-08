@@ -45,26 +45,40 @@ pub(super) struct ShapedAppend<'a> {
     pub(super) redaction: &'a QueryRedaction,
 }
 
+/// Shaped JSON rows and optional announced column headers accumulated across a
+/// statement's tasks.
+#[derive(Default)]
+pub(super) struct ShapedJsonResult {
+    pub(super) columns: Option<Vec<String>>,
+    pub(super) rows: Vec<serde_json::Value>,
+}
+
 /// Shape a response. A refusal becomes the HTTP error its code maps to.
 pub(super) async fn append_response(
-    result_rows: &mut Vec<serde_json::Value>,
+    result: &mut ShapedJsonResult,
     response: crate::bridge::envelope::Response,
     append: &ShapedAppend<'_>,
 ) -> Result<(), ApiError> {
     if response.status != Status::Ok {
         return Err(response_error(&response));
     }
-    append_payload(result_rows, &response.payload.to_vec(), append).await
+    append_payload(result, &response.payload.to_vec(), append).await
 }
 
-/// Shape one payload into rows, or pass a write's or tag's payload through
-/// as one JSON row. An empty payload adds nothing.
+/// Shape one payload into rows (preserving column headers even on an empty
+/// query result), or pass a write's or tag's payload through as one JSON row.
+/// An empty non-row payload adds nothing.
 pub(super) async fn append_payload(
-    result_rows: &mut Vec<serde_json::Value>,
+    result: &mut ShapedJsonResult,
     payload: &[u8],
     append: &ShapedAppend<'_>,
 ) -> Result<(), ApiError> {
-    if payload.is_empty() {
+    if payload.is_empty()
+        && matches!(
+            append.plan_kind,
+            PlanKind::Execution | PlanKind::DmlResult(_) | PlanKind::DmlResultByOp
+        )
+    {
         return Ok(());
     }
     // HTTP carries no session: `nextval` advances the registry, `currval`
@@ -88,8 +102,13 @@ pub(super) async fn append_payload(
     })
     .await
     {
-        Ok(HttpShaped::Rows(rows)) => result_rows.extend(rows),
-        Ok(HttpShaped::Passthrough) => result_rows.push(passthrough_json_row(payload)),
+        Ok(HttpShaped::Rows { columns, rows }) => {
+            if result.columns.is_none() && !columns.is_empty() {
+                result.columns = Some(columns);
+            }
+            result.rows.extend(rows);
+        }
+        Ok(HttpShaped::Passthrough) => result.rows.push(passthrough_json_row(payload)),
         Err(e) => return Err(shape_error_to_api(e)),
     }
     Ok(())

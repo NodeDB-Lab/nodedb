@@ -166,8 +166,8 @@ pub(super) fn answer_to_native(seq: u64, answer: StatementAnswer) -> NativeRespo
         }
         rows.extend(task_rows);
     }
-    if !rows.is_empty() {
-        r.columns = columns;
+    if let Some(cols) = columns {
+        r.columns = Some(cols);
         r.rows = Some(rows);
     }
     match answer.tag {
@@ -240,5 +240,38 @@ mod tests {
             out.rows,
             Some(vec![vec![Value::Integer(1)], vec![Value::Integer(2)]])
         );
+    }
+
+    #[test]
+    fn answer_to_native_preserves_columns_on_zero_row_select_and_omits_them_for_plain_dml() {
+        use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+        use crate::control::server::shared::statement_exec::StatementAnswer;
+
+        let empty_select = StatementAnswer {
+            rows: vec![ShapedRows::from_rows(
+                vec!["id".to_owned(), "name".to_owned()],
+                vec![DdlColType::Int8, DdlColType::Text],
+                Vec::new(),
+            )],
+            tag: None,
+            last_lsn: 0,
+            warnings: Vec::new(),
+        };
+        let select_frame = answer_to_native(7, empty_select);
+        assert_eq!(
+            select_frame.columns,
+            Some(vec!["id".to_owned(), "name".to_owned()])
+        );
+        assert_eq!(select_frame.rows, Some(Vec::new()));
+
+        let plain_dml = StatementAnswer {
+            rows: Vec::new(),
+            tag: None,
+            last_lsn: 0,
+            warnings: Vec::new(),
+        };
+        let dml_frame = answer_to_native(8, plain_dml);
+        assert_eq!(dml_frame.columns, None);
+        assert_eq!(dml_frame.rows, None);
     }
 }
