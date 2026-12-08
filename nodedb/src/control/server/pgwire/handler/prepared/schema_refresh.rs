@@ -59,6 +59,7 @@ pub(super) struct AnalyzedStatement {
     pub result_columns: Vec<ResultColumn>,
     pub output_schema: OutputSchema,
     pub is_dsl: bool,
+    pub has_live_schema: bool,
     pub plans: Vec<nodedb_sql::types::SqlPlan>,
     pub collection_stamps: Vec<CollectionStamp>,
     pub plannable_error: Option<crate::Error>,
@@ -141,11 +142,18 @@ pub(super) fn should_report_analysis_error(error: &crate::Error, sql: &str, is_d
 
 /// Reject DDL-induced result type drift after `RowDescription` was committed
 /// on the wire (SQLSTATE `0A000`, `"cached plan must not change result type"`).
+///
+/// Without DDL on any referenced collection, differences between Describe
+/// (NULL placeholders) and Execute (bound parameter values) only reflect
+/// runtime parameter substitution rather than catalog drift.
 pub(super) fn check_result_compatibility(
     committed: &ResultSignature,
     live: &ResultSignature,
     committed_fixed_star: bool,
 ) -> PgWireResult<()> {
+    if !stamps_changed(&committed.collection_stamps, &live.collection_stamps) {
+        return Ok(());
+    }
     let open_star = committed_fixed_star || (committed.is_star && !committed.expanded);
     let incompatible = committed.columns != live.columns
         || committed.is_star != live.is_star
@@ -185,6 +193,7 @@ pub(super) async fn analyze_statement(input: AnalysisInput<'_>) -> PgWireResult<
             result_columns: Vec::new(),
             output_schema: OutputSchema::default(),
             is_dsl: true,
+            has_live_schema: false,
             plans: Vec::new(),
             collection_stamps: Vec::new(),
             plannable_error: None,
@@ -197,6 +206,7 @@ pub(super) async fn analyze_statement(input: AnalysisInput<'_>) -> PgWireResult<
             result_columns: Vec::new(),
             output_schema: OutputSchema::default(),
             is_dsl: false,
+            has_live_schema: false,
             plans: Vec::new(),
             collection_stamps: Vec::new(),
             plannable_error: None,
@@ -227,25 +237,46 @@ pub(super) async fn analyze_statement(input: AnalysisInput<'_>) -> PgWireResult<
     let catalog = build_origin_catalog(state, identity, database_id, &client_encoding);
     let param_types = compute_param_types(sql, client_types, &catalog);
 
-    let (plans, result_columns, output_schema, collection_stamps) = if should_plan {
-        if let Some(inferred) = try_infer_with_stamps(
-            state,
-            sql,
-            &param_types,
-            bound_params,
-            &catalog,
-            database_id,
-            identity.tenant_id,
-        ) {
+    let (has_live_schema, plans, result_columns, output_schema, collection_stamps) = if should_plan
+    {
+        if let Some((plans, result_columns, output_schema, collection_stamps)) =
+            try_infer_with_stamps(
+                state,
+                sql,
+                &param_types,
+                bound_params,
+                &catalog,
+                database_id,
+                identity.tenant_id,
+            )
+        {
             if plannable_error.is_some() {
                 plannable_error = None;
             }
-            inferred
+            (
+                true,
+                plans,
+                result_columns,
+                output_schema,
+                collection_stamps,
+            )
         } else {
-            (Vec::new(), Vec::new(), OutputSchema::default(), Vec::new())
+            (
+                false,
+                Vec::new(),
+                Vec::new(),
+                OutputSchema::default(),
+                Vec::new(),
+            )
         }
     } else {
-        (Vec::new(), Vec::new(), OutputSchema::default(), Vec::new())
+        (
+            false,
+            Vec::new(),
+            Vec::new(),
+            OutputSchema::default(),
+            Vec::new(),
+        )
     };
 
     let (is_dsl, result_columns) = resolve_dsl(
@@ -260,6 +291,7 @@ pub(super) async fn analyze_statement(input: AnalysisInput<'_>) -> PgWireResult<
         result_columns,
         output_schema,
         is_dsl,
+        has_live_schema,
         plans,
         collection_stamps,
         plannable_error,
@@ -465,6 +497,35 @@ mod tests {
         let err =
             check_result_compatibility(&schemaless_v1, &schemaless_recreated, true).unwrap_err();
         assert!(err.to_string().contains("0A000"), "{err}");
+    }
+
+    #[test]
+    fn compatibility_ignores_param_derived_drift_without_ddl() {
+        let describe_enc = ResultSignature {
+            columns: vec![col("pg_encoding_to_char(NULL)", DdlColType::Text)],
+            is_star: false,
+            expanded: false,
+            declared_key: None,
+            collection_stamps: Vec::new(),
+        };
+        let execute_enc = ResultSignature {
+            columns: vec![col("pg_encoding_to_char(6)", DdlColType::Text)],
+            ..describe_enc.clone()
+        };
+        assert!(check_result_compatibility(&describe_enc, &execute_enc, false).is_ok());
+
+        let describe_param = ResultSignature {
+            columns: vec![col("$1 + 1", DdlColType::Text)],
+            is_star: false,
+            expanded: false,
+            declared_key: None,
+            collection_stamps: vec![stamp("st", 10, 1)],
+        };
+        let execute_param = ResultSignature {
+            columns: vec![col("2147483647 + 1", DdlColType::Int8)],
+            ..describe_param.clone()
+        };
+        assert!(check_result_compatibility(&describe_param, &execute_param, false).is_ok());
     }
 
     #[test]

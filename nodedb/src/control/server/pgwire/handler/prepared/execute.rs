@@ -170,7 +170,9 @@ impl NodeDbPgHandler {
             {
                 return Err(error_to_pg(error));
             }
-            check_result_compatibility(&stmt_desc.signature, &live_sig, stmt_desc.fixed_star)?;
+            if live.has_live_schema {
+                check_result_compatibility(&stmt_desc.signature, &live_sig, stmt_desc.fixed_star)?;
+            }
         }
         if let Some(portal_desc) = stmt.portal_describe(portal) {
             if let Some(error) = &live.plannable_error
@@ -178,7 +180,13 @@ impl NodeDbPgHandler {
             {
                 return Err(error_to_pg(error));
             }
-            check_result_compatibility(&portal_desc.signature, &live_sig, portal_desc.fixed_star)?;
+            if live.has_live_schema {
+                check_result_compatibility(
+                    &portal_desc.signature,
+                    &live_sig,
+                    portal_desc.fixed_star,
+                )?;
+            }
         }
 
         if live.is_dsl {
