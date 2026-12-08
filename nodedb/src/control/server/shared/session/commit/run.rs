@@ -77,7 +77,8 @@ pub async fn run_commit(
     let read_vshards = match read_vshards_of(&read_set) {
         Ok(vshards) => vshards,
         Err(error) => {
-            reservation_release::release_and_rollback(state, sessions, session_id).await;
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
             return CommitOutcome::Aborted {
                 reason: AbortReason::Dispatch(error),
             };
@@ -90,7 +91,8 @@ pub async fn run_commit(
     let metering_scopes = match resolve_buffered_write_scopes(state, identity, &buffered) {
         Ok(scopes) => scopes,
         Err(error) => {
-            reservation_release::release_and_rollback(state, sessions, session_id).await;
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
             return CommitOutcome::Aborted {
                 reason: AbortReason::Dispatch(error),
             };
@@ -115,15 +117,11 @@ pub async fn run_commit(
         // transaction commits without validation.
         // No buffered DML for this DDL to race, so finalize it here,
         // symmetrically with the buffered branch below.
-        let ddl_compensation = match begin_ddl(state, sessions, session_id).await {
-            Ok(result) => result,
-            Err(error) => {
-                reservation_release::release_and_rollback(state, sessions, session_id).await;
-                return CommitOutcome::Aborted {
-                    reason: AbortReason::DdlPropose(error),
-                };
-            }
-        };
+        let ddl_compensation =
+            match begin_ddl_or_rollback(state, sessions, session_id, identity, dp).await {
+                Ok(result) => result,
+                Err(reason) => return CommitOutcome::Aborted { reason },
+            };
         // A transaction whose bodies published with no buffered write (an
         // INSTEAD OF body that replaced every write) commits its messages in
         // a redo record of their own. Nothing else dispatches in this path:
@@ -132,7 +130,8 @@ pub async fn run_commit(
         // finalize to compensate.
         if let Some(reason) = commit_publishes(state, tenant_id, publishes).await {
             compensate_finalized_ddl(state, &ddl_compensation).await;
-            reservation_release::release_and_rollback(state, sessions, session_id).await;
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
             return CommitOutcome::Aborted { reason };
         }
     } else {
@@ -146,7 +145,8 @@ pub async fn run_commit(
             sessions,
             session_id,
         ) {
-            reservation_release::release_and_rollback(state, sessions, session_id).await;
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
             return CommitOutcome::Aborted { reason };
         }
         // Reserve and finalize the buffered DDL BEFORE dispatching any
@@ -160,21 +160,20 @@ pub async fn run_commit(
         ) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                reservation_release::release_and_rollback(state, sessions, session_id).await;
+                reservation_release::release_and_rollback(
+                    state, sessions, session_id, identity, dp,
+                )
+                .await;
                 return CommitOutcome::Aborted {
                     reason: AbortReason::Dispatch(error),
                 };
             }
         };
-        let ddl_compensation = match begin_ddl(state, sessions, session_id).await {
-            Ok(result) => result,
-            Err(error) => {
-                reservation_release::release_and_rollback(state, sessions, session_id).await;
-                return CommitOutcome::Aborted {
-                    reason: AbortReason::DdlPropose(error),
-                };
-            }
-        };
+        let ddl_compensation =
+            match begin_ddl_or_rollback(state, sessions, session_id, identity, dp).await {
+                Ok(result) => result,
+                Err(reason) => return CommitOutcome::Aborted { reason },
+            };
         let dispatch = BufferedCommit {
             sessions,
             session_id,
@@ -209,6 +208,37 @@ pub async fn run_commit(
         deferred_effects,
     })
     .await
+}
+
+/// Finalize buffered DDL and, on error, run full abort rollback cleanup plus
+/// Data-Plane DDL restoration (because `begin_ddl` consumes `ddl_buffer` before
+/// proposing).
+async fn begin_ddl_or_rollback(
+    state: &SharedState,
+    sessions: &SessionStore,
+    session_id: SessionId,
+    identity: &AuthenticatedIdentity,
+    dp: &impl TxnDataPlane,
+) -> Result<Option<Vec<nodedb_cluster::PendingDdlObject>>, AbortReason> {
+    let ddl_snapshot = super::super::ddl_buffer::with_buffered(|buf| buf.to_vec());
+    match begin_ddl(state, sessions, session_id).await {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
+            if let Some(snapshot) = ddl_snapshot.filter(|s| !s.is_empty())
+                && !super::super::ddl_buffer::is_active()
+                && let Err(restore_err) =
+                    super::super::ddl_rollback::restore_data_plane(state, &snapshot).await
+            {
+                tracing::warn!(
+                    error = %restore_err,
+                    "failed to restore Data Plane DDL after COMMIT DDL failure"
+                );
+            }
+            Err(AbortReason::DdlPropose(error))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -470,5 +500,57 @@ mod tests {
         ));
         assert!(sessions.dp_staged_markers(addr).is_empty());
         assert_eq!(sessions.transaction_state(addr), TransactionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn aborted_commit_runs_full_rollback_cleanup_for_notifies_and_cursors() {
+        use crate::control::server::response_shape::types::ShapedRows;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = std::sync::Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("aborted-cleanup.wal"))
+                .expect("wal"),
+        );
+        let (dispatcher, _data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let sessions = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5324".parse().expect("addr");
+        sessions.ensure_session(addr);
+        sessions.begin(addr).expect("begin");
+        sessions.buffer_notify(addr, DatabaseId::DEFAULT, "ev".into(), "msg".into());
+        sessions.declare_cursor(
+            addr,
+            "cur_no_hold".into(),
+            ShapedRows::text_rows(vec!["x".into()], Vec::new()),
+            false,
+            false,
+        );
+        sessions.declare_cursor(
+            addr,
+            "cur_with_hold".into(),
+            ShapedRows::text_rows(vec!["x".into()], Vec::new()),
+            false,
+            true,
+        );
+        sessions.fail_transaction(addr);
+
+        let outcome = run_commit(
+            &sessions,
+            SessionId::from(&addr),
+            &identity(),
+            &state,
+            &UnreachedDp,
+        )
+        .await;
+        assert!(matches!(outcome, CommitOutcome::RolledBack));
+        assert_eq!(sessions.transaction_state(addr), TransactionState::Idle);
+        assert!(sessions.fetch_cursor(addr, "cur_no_hold", 1).is_err());
+        assert!(sessions.fetch_cursor(addr, "cur_with_hold", 1).is_ok());
+        sessions.read_session(addr, |s| {
+            assert!(
+                s.pending_notifies.is_empty(),
+                "aborted COMMIT must discard pending NOTIFYs"
+            );
+        });
     }
 }
