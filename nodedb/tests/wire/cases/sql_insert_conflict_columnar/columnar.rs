@@ -16,10 +16,6 @@ async fn columnar_insert_duplicate_pk_refuses_with_23505() {
         )
         .await
         .unwrap();
-    server
-        .exec("CREATE UNIQUE INDEX metrics_pk ON metrics (id)")
-        .await
-        .unwrap();
 
     server
         .exec("INSERT INTO metrics (id, region, value) VALUES ('m1', 'us-east', 1.0)")
@@ -69,10 +65,6 @@ async fn columnar_full_scan_hides_tombstoned_upsert() {
         .exec("CREATE COLLECTION m (id TEXT PRIMARY KEY, v INT) WITH (engine='columnar')")
         .await
         .unwrap();
-    server
-        .exec("CREATE UNIQUE INDEX m_pk ON m (id)")
-        .await
-        .unwrap();
 
     server
         .exec("INSERT INTO m (id, v) VALUES ('a', 1), ('b', 2), ('c', 3)")
@@ -120,10 +112,6 @@ async fn columnar_insert_on_conflict_do_nothing_keeps_original() {
         .exec("CREATE COLLECTION m (id TEXT PRIMARY KEY, v INT) WITH (engine='columnar')")
         .await
         .unwrap();
-    server
-        .exec("CREATE UNIQUE INDEX m_pk ON m (id)")
-        .await
-        .unwrap();
 
     server
         .exec("INSERT INTO m (id, v) VALUES ('a', 1)")
@@ -152,10 +140,6 @@ async fn columnar_insert_on_conflict_do_update_merges_excluded() {
         .exec(
             "CREATE COLLECTION m (id TEXT PRIMARY KEY, v INT, note TEXT) WITH (engine='columnar')",
         )
-        .await
-        .unwrap();
-    server
-        .exec("CREATE UNIQUE INDEX m_pk ON m (id)")
         .await
         .unwrap();
 
@@ -196,10 +180,6 @@ async fn columnar_upsert_keyword_overwrites_on_pk() {
 
     server
         .exec("CREATE COLLECTION m (id TEXT PRIMARY KEY, v INT) WITH (engine='columnar')")
-        .await
-        .unwrap();
-    server
-        .exec("CREATE UNIQUE INDEX m_pk ON m (id)")
         .await
         .unwrap();
 

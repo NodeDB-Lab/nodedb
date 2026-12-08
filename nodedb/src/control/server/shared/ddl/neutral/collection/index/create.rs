@@ -131,6 +131,17 @@ pub async fn create_index(
         ));
     }
 
+    if let nodedb_types::CollectionType::Columnar(profile) = &coll.collection_type {
+        let engine = profile.as_str();
+        return Err(err(
+            "0A000",
+            format!(
+                "collection '{collection}' uses engine '{engine}', which does not support \
+                 secondary indexes"
+            ),
+        ));
+    }
+
     // Reject duplicates within this collection. `IF NOT EXISTS` turns this
     // into a no-op, matching CREATE COLLECTION IF NOT EXISTS.
     if coll.indexes.iter().any(|i| i.name == index_name) {
@@ -269,4 +280,70 @@ pub async fn create_index(
     );
 
     Ok(create_index_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::catalog::StoredCollection;
+    use crate::control::security::identity::{DatabaseSet, Role};
+    use crate::wal::WalManager;
+    use nodedb_types::{CollectionType, TenantId};
+
+    #[tokio::test]
+    async fn create_index_refuses_columnar_timeseries_and_spatial_collections() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let wal = std::sync::Arc::new(
+            WalManager::open_for_testing(&dir.path().join("idx-refuse.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 1);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let identity = AuthenticatedIdentity::new_internal_service(
+            1,
+            "owner",
+            TenantId::new(1),
+            vec![Role::ReadWrite],
+            false,
+            None,
+            DatabaseSet::All,
+        );
+        let catalog = state.credentials.catalog();
+
+        for (name, ct, unique, if_not_exists) in [
+            ("col_tbl", CollectionType::columnar(), false, false),
+            ("col_uniq", CollectionType::columnar(), true, true),
+            (
+                "ts_tbl",
+                CollectionType::timeseries("ts", "1h"),
+                true,
+                false,
+            ),
+            ("sp_tbl", CollectionType::spatial("geom"), false, false),
+        ] {
+            let mut stored = StoredCollection::stamped_for_test(1, name, "owner");
+            stored.collection_type = ct;
+            catalog
+                .put_collection(DatabaseId::DEFAULT, &stored)
+                .expect("put collection");
+
+            let err = create_index(
+                &state,
+                &identity,
+                &CreateIndexRequest {
+                    is_unique: unique,
+                    index_name_opt: None,
+                    collection: name,
+                    field: "v",
+                    case_insensitive: false,
+                    where_condition: None,
+                    database_id: DatabaseId::DEFAULT,
+                    if_not_exists,
+                },
+            )
+            .await
+            .expect_err("columnar-family secondary index must be refused");
+            assert_eq!(err.sqlstate, "0A000", "{name}: {err:?}");
+        }
+    }
 }
