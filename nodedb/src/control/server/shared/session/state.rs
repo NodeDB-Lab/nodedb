@@ -60,6 +60,8 @@ pub struct SavepointEntry {
     pub ddl_buffer_len: usize,
     /// `pending_publishes` length captured when the savepoint was established.
     pub pending_publish_len: usize,
+    /// `pending_notifies` length captured when the savepoint was established.
+    pub pending_notify_len: usize,
     /// The id the cores record their overlay positions under. Unique for
     /// the transaction, and larger for each later savepoint.
     pub overlay_savepoint: u64,

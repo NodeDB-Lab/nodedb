@@ -39,6 +39,7 @@ impl SessionStore {
             let pending_offset_len = session.pending_offset_commits.len();
             let pending_inference_len = session.pending_field_inference.len();
             let pending_publish_len = session.pending_publishes.len();
+            let pending_notify_len = session.pending_notifies.len();
             session.savepoints.push(SavepointEntry {
                 name,
                 buffer_len,
@@ -47,6 +48,7 @@ impl SessionStore {
                 pending_inference_len,
                 ddl_buffer_len,
                 pending_publish_len,
+                pending_notify_len,
                 overlay_savepoint,
             });
         });
@@ -96,6 +98,7 @@ impl SessionStore {
             let pending_inference_len = session.savepoints[pos].pending_inference_len;
             let ddl_buffer_len = session.savepoints[pos].ddl_buffer_len;
             let pending_publish_len = session.savepoints[pos].pending_publish_len;
+            let pending_notify_len = session.savepoints[pos].pending_notify_len;
             let overlay_savepoint = session.savepoints[pos].overlay_savepoint;
             if session.tx_buffer.len() != session.tx_lease_scopes.len() {
                 return Err(crate::Error::Internal {
@@ -114,6 +117,7 @@ impl SessionStore {
                 .pending_field_inference
                 .truncate(pending_inference_len);
             session.pending_publishes.truncate(pending_publish_len);
+            session.pending_notifies.truncate(pending_notify_len);
             debug_assert_eq!(session.tx_buffer.len(), session.tx_lease_scopes.len());
             session.savepoints.truncate(pos + 1);
             // ROLLBACK TO leaves an aborted block usable again, as in
@@ -312,5 +316,27 @@ mod tests {
         drop(markers);
         assert_eq!(Arc::strong_count(&scope_before), 2);
         assert_eq!(Arc::strong_count(&scope_after), 1);
+    }
+
+    #[test]
+    fn rollback_to_savepoint_truncates_pending_notifies() {
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:6018".parse().expect("address");
+        store.ensure_session(addr);
+        store.begin(addr).expect("begin");
+
+        store.buffer_notify(addr, DatabaseId::DEFAULT, "ch".into(), "before".into());
+        store.create_savepoint(addr, "sp".into(), 1, 0);
+        store.buffer_notify(addr, DatabaseId::DEFAULT, "ch".into(), "after".into());
+
+        store
+            .rollback_to_savepoint(addr, "sp")
+            .expect("rollback to savepoint");
+        store.read_session(addr, |session| {
+            assert_eq!(
+                session.pending_notifies,
+                vec![(DatabaseId::DEFAULT, "ch".into(), "before".into())]
+            );
+        });
     }
 }
