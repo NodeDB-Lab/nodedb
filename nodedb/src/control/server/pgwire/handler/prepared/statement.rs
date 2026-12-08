@@ -236,6 +236,7 @@ pub(super) fn concrete_projection(
     if columns.is_empty() {
         return None;
     }
+    let positional_non_star = !live_schema.is_star && columns.len() == live_schema.columns.len();
     let single_span = (live_schema.is_star && live_schema.star.spans.len() == 1)
         .then(|| &live_schema.star.spans[0]);
     let prefix_len = single_span.map_or(0, |s| s.columns.start);
@@ -250,7 +251,9 @@ pub(super) fn concrete_projection(
             .iter()
             .enumerate()
             .map(|(idx, c)| {
-                let bound_key = if can_map_bounds {
+                let bound_key = if positional_non_star {
+                    live_schema.columns.get(idx).map(|lc| lc.lookup_key.clone())
+                } else if can_map_bounds {
                     if idx < prefix_len {
                         live_schema.columns.get(idx).map(|lc| lc.lookup_key.clone())
                     } else if idx >= columns.len() - suffix_len {
@@ -276,4 +279,60 @@ pub(super) fn concrete_projection(
         cp_computed: live_schema.cp_computed.clone(),
         declared_key: live_schema.declared_key.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concrete_projection_rebinds_non_star_lookup_keys_positionally() {
+        let committed = vec![
+            ResultColumn {
+                name: "pg_encoding_to_char(NULL)".to_owned(),
+                lookup_key: "pg_encoding_to_char(NULL)".to_owned(),
+                ty: DdlColType::Text,
+            },
+            ResultColumn {
+                name: "cast(null as bigint) + 1".to_owned(),
+                lookup_key: "cast(null as bigint) + 1".to_owned(),
+                ty: DdlColType::Int8,
+            },
+        ];
+        let live_schema = OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    display_name: "pg_encoding_to_char(6)".to_owned(),
+                    lookup_key: "pg_encoding_to_char(6)".to_owned(),
+                    ty: DdlColType::Text,
+                },
+                OutputColumn {
+                    display_name: "cast(2147483647 as bigint) + 1".to_owned(),
+                    lookup_key: "cast(2147483647 as bigint) + 1".to_owned(),
+                    ty: DdlColType::Int8,
+                },
+            ],
+            is_star: false,
+            star: Default::default(),
+            cp_computed: Vec::new(),
+            declared_key: None,
+        };
+
+        let projected = concrete_projection(&committed, &live_schema).expect("non-empty columns");
+        assert!(!projected.is_star);
+        assert_eq!(
+            projected.columns[0].display_name,
+            "pg_encoding_to_char(NULL)"
+        );
+        assert_eq!(projected.columns[0].lookup_key, "pg_encoding_to_char(6)");
+        assert_eq!(
+            projected.columns[1].display_name,
+            "cast(null as bigint) + 1"
+        );
+        assert_eq!(
+            projected.columns[1].lookup_key,
+            "cast(2147483647 as bigint) + 1"
+        );
+        assert_eq!(projected.columns[1].ty, DdlColType::Int8);
+    }
 }

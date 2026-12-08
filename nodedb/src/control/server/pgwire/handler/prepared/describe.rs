@@ -126,7 +126,9 @@ impl NodeDbPgHandler {
 
         let live_sig = result_signature(&live);
         if let Some(committed) = stmt.statement_describe() {
-            check_result_compatibility(&committed.signature, &live_sig, committed.fixed_star)?;
+            if live.has_live_schema {
+                check_result_compatibility(&committed.signature, &live_sig, committed.fixed_star)?;
+            }
             return Ok(DescribeStatementResponse::new(
                 merged_param_types(&target.parameter_types, &committed.param_types),
                 ParsedStatement::fields_for_columns(&committed.result_columns, &TEXT_RESULTS),
@@ -240,7 +242,9 @@ impl NodeDbPgHandler {
 
         let live_sig = result_signature(&live);
         if let Some(stmt_desc) = stmt.statement_describe() {
-            check_result_compatibility(&stmt_desc.signature, &live_sig, stmt_desc.fixed_star)?;
+            if live.has_live_schema {
+                check_result_compatibility(&stmt_desc.signature, &live_sig, stmt_desc.fixed_star)?;
+            }
             stmt.record_portal_describe(target, stmt_desc.clone());
             return Ok(portal_response(
                 &stmt_desc.result_columns,
@@ -250,7 +254,13 @@ impl NodeDbPgHandler {
         }
 
         if let Some(portal_desc) = stmt.portal_describe(target) {
-            check_result_compatibility(&portal_desc.signature, &live_sig, portal_desc.fixed_star)?;
+            if live.has_live_schema {
+                check_result_compatibility(
+                    &portal_desc.signature,
+                    &live_sig,
+                    portal_desc.fixed_star,
+                )?;
+            }
             return Ok(portal_response(
                 &portal_desc.result_columns,
                 portal_desc.portal_formats.as_deref(),
