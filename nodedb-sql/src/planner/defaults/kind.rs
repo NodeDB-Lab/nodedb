@@ -60,9 +60,7 @@ impl Generator {
             Self::Cuid2 => nodedb_types::Value::String(nodedb_types::id_gen::cuid2()),
             Self::Cuid2Len(len) => nodedb_types::Value::String(cuid2_with_length(len)?),
             Self::Nanoid => nodedb_types::Value::String(nodedb_types::id_gen::nanoid()),
-            Self::NanoidLen(len) => {
-                nodedb_types::Value::String(nodedb_types::id_gen::nanoid_with_length(len))
-            }
+            Self::NanoidLen(len) => nodedb_types::Value::String(nanoid_with_length(len)?),
             Self::Now => nodedb_types::Value::String(now_rfc3339()?),
         };
         Ok(value)
@@ -74,6 +72,14 @@ impl Generator {
 pub(super) fn cuid2_with_length(len: usize) -> crate::Result<String> {
     nodedb_types::id_gen::cuid2_with_length(len).map_err(|e| SqlError::Parse {
         detail: format!("CUID2({len}) default expression is invalid: {e}"),
+    })
+}
+
+/// Generate a NanoID of `len` characters, mapping a rejected length to a
+/// planning error.
+fn nanoid_with_length(len: usize) -> crate::Result<String> {
+    nodedb_types::id_gen::nanoid_with_length(len).map_err(|e| SqlError::Parse {
+        detail: format!("NANOID({len}) default expression is invalid: {e}"),
     })
 }
 
@@ -114,13 +120,14 @@ pub(super) fn keyword_generator(upper: &str) -> Option<Generator> {
 /// Returns `Ok(None)` when `expr` is none of them, leaving it to the parser.
 /// This is the one list of literal forms; the DDL gate reuses it.
 ///
-/// `CUID2(N)` validates its length here, so a rejected length raises at
-/// declaration rather than at the first insert.
+/// `NANOID(N)` and `CUID2(N)` validate their length here, so a rejected length
+/// raises at declaration rather than at the first insert.
 pub(super) fn parametric_or_literal(expr: &str, upper: &str) -> crate::Result<Option<DefaultKind>> {
     // NANOID(N) — custom length.
     if upper.starts_with("NANOID(") && upper.ends_with(')') {
         let len_str = &upper[7..upper.len() - 1];
         if let Ok(len) = len_str.parse::<usize>() {
+            nanoid_with_length(len)?;
             return Ok(Some(DefaultKind::Generator(Generator::NanoidLen(len))));
         }
     }
@@ -168,5 +175,18 @@ mod tests {
         let stored = now_rfc3339().expect("clock in range");
         let parsed = chrono::DateTime::parse_from_rfc3339(&stored).expect("RFC-3339");
         assert!(parsed.timestamp_millis() >= before, "{stored}");
+    }
+
+    #[test]
+    fn a_nanoid_default_outside_the_length_range_is_refused_at_declaration() {
+        for expr in ["NANOID(0)", "NANOID(256)", "NANOID(100000)"] {
+            assert!(parametric_or_literal(expr, expr).is_err(), "{expr}");
+        }
+        for expr in ["NANOID(1)", "NANOID(255)"] {
+            assert!(
+                matches!(parametric_or_literal(expr, expr), Ok(Some(_))),
+                "{expr}"
+            );
+        }
     }
 }

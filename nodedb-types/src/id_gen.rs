@@ -164,9 +164,24 @@ pub fn nanoid() -> String {
     nanoid::nanoid!()
 }
 
-/// Generate a NanoID with custom length.
-pub fn nanoid_with_length(length: usize) -> String {
-    nanoid::nanoid!(length)
+/// Longest NanoID a caller can ask for. The generator allocates the whole
+/// length up front, so an unbounded request takes the server's memory.
+const NANOID_MAX_REQUEST_LEN: usize = 255;
+
+/// Generate a NanoID with a custom length.
+///
+/// # Errors
+///
+/// Returns [`IdError::LengthOutOfRange`] if `length` is outside `[1, 255]`.
+pub fn nanoid_with_length(length: usize) -> Result<String, IdError> {
+    if !(1..=NANOID_MAX_REQUEST_LEN).contains(&length) {
+        return Err(IdError::LengthOutOfRange {
+            requested: length,
+            min: 1,
+            max: NANOID_MAX_REQUEST_LEN,
+        });
+    }
+    Ok(nanoid::nanoid!(length))
 }
 
 /// Validate whether a string looks like a NanoID.
@@ -363,7 +378,7 @@ mod tests {
 
     #[test]
     fn nanoid_custom_length() {
-        let id = nanoid_with_length(32);
+        let id = nanoid_with_length(32).expect("in range");
         assert!(is_nanoid(&id));
         assert_eq!(id.len(), 32);
     }
@@ -371,14 +386,22 @@ mod tests {
     #[test]
     fn nanoid_detection_bounds() {
         // Below minimum (9 chars) — not detected as nanoid
-        let short = nanoid_with_length(9);
+        let short = nanoid_with_length(9).expect("in range");
         assert!(!is_nanoid(&short), "9-char nanoid should not be detected");
         // Above maximum (65 chars) — not detected
-        let long = nanoid_with_length(65);
+        let long = nanoid_with_length(65).expect("in range");
         assert!(!is_nanoid(&long), "65-char nanoid should not be detected");
         // At bounds
-        assert!(is_nanoid(&nanoid_with_length(10)));
-        assert!(is_nanoid(&nanoid_with_length(64)));
+        assert!(is_nanoid(&nanoid_with_length(10).expect("in range")));
+        assert!(is_nanoid(&nanoid_with_length(64).expect("in range")));
+    }
+
+    #[test]
+    fn nanoid_request_bounds() {
+        assert_eq!(nanoid_with_length(1).expect("shortest").len(), 1);
+        assert_eq!(nanoid_with_length(255).expect("longest").len(), 255);
+        assert!(nanoid_with_length(0).is_err());
+        assert!(nanoid_with_length(256).is_err());
     }
 
     #[test]
