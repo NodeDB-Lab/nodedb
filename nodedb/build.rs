@@ -60,9 +60,10 @@ fn main() {
     println!("cargo:rustc-env=NODEDB_RUST_VERSION={rust_version}");
 }
 
-/// The files whose change moves the current commit: the HEAD file, and the
-/// ref file and packed refs of the branch it names, each one that exists.
-/// Empty outside a git checkout.
+/// The files whose change moves the current commit: `HEAD`, its reflog, and
+/// the ref file and packed refs of the branch it names, each one that exists.
+/// The reflog covers a commit on a packed branch, which creates a loose ref
+/// and leaves `HEAD` and `packed-refs` unchanged. Empty outside a git checkout.
 fn git_head_paths() -> Vec<String> {
     let git = |args: &[&str]| {
         Command::new("git")
@@ -79,6 +80,14 @@ fn git_head_paths() -> Vec<String> {
         return paths;
     };
     paths.push(head);
+    if let Some(reflog) = git(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "logs/HEAD",
+    ]) {
+        paths.push(reflog);
+    }
     if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
         for name in [branch.as_str(), "packed-refs"] {
             if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", name]) {
