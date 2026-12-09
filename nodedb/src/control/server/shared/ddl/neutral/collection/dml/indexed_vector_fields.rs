@@ -6,8 +6,8 @@
 //! The Data Plane indexes a document's vectors when it stores the document:
 //!
 //! - A strict collection indexes every `VECTOR(n)` column.
-//! - Any other collection indexes each field that has its own vector index.
-//!   When no field has one, a default-field vector index covers `embedding`.
+//! - Any other collection indexes each field that has its own vector index,
+//!   plus `embedding` when a default-field vector index exists.
 //! - A schemaless collection also indexes every declared `VECTOR(n)` column.
 //!
 //! The `{ ... }` handler also sends a vector insert for numeric-array
@@ -69,7 +69,7 @@ pub(super) fn indexed_vector_fields(
             named.insert(p.field_name.clone());
         }
     }
-    if named.is_empty() && has_default {
+    if has_default {
         named.insert(DEFAULT_VECTOR_FIELD.to_string());
     }
     if collection_type.is_some_and(CollectionType::is_schemaless) {
