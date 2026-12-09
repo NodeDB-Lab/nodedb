@@ -78,16 +78,10 @@ fn convert_window_spec(
             ),
         });
     }
-    let name = func
-        .name
-        .0
-        .iter()
-        .map(|p| match p {
-            ast::ObjectNamePart::Identifier(ident) => normalize_ident(ident),
-            _ => String::new(),
-        })
-        .collect::<Vec<_>>()
-        .join(".");
+    let name = match func.name.0.first() {
+        Some(ast::ObjectNamePart::Identifier(ident)) => normalize_ident(ident),
+        _ => String::new(),
+    };
 
     // Reject unknown names at plan time. PostgreSQL permits aggregates as
     // windows, so accept either Window or Aggregate categories.
@@ -117,6 +111,8 @@ fn convert_window_spec(
             ),
         });
     }
+
+    reject_unsupported_window_modifiers(func, &name)?;
 
     let args = convert_window_args(func, &name, scope)?;
     validate_constant_args(&name, &args)?;
@@ -195,12 +191,47 @@ fn convert_window_spec(
     })
 }
 
+/// Reject window call modifiers (`FILTER`, `IGNORE/RESPECT NULLS`, `WITHIN
+/// GROUP`, `DISTINCT`/`ALL`, argument `ORDER BY`, parameters, subquery args)
+/// rather than silently dropping them and computing wrong window results.
+fn reject_unsupported_window_modifiers(func: &ast::Function, name: &str) -> Result<()> {
+    if func.filter.is_some() {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "FILTER clause in window function '{name}() OVER (...)' is not supported"
+            ),
+        });
+    }
+    if let Some(treatment) = &func.null_treatment {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "{treatment} modifier in window function '{name}() OVER (...)' is not supported"
+            ),
+        });
+    }
+    if !func.within_group.is_empty() {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "WITHIN GROUP clause in window function '{name}() OVER (...)' is not supported"
+            ),
+        });
+    }
+    if !matches!(func.parameters, ast::FunctionArguments::None) {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "function parameters in window function '{name}() OVER (...)' are not supported"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Convert a window function's argument list.
 ///
 /// Each argument is a full expression that the evaluator evaluates per row.
-/// An argument the converter cannot represent is an error, never a dropped
-/// argument: discarding one silently turns `SUM(price * qty) OVER (...)` into
-/// a windowed column of NULLs that still reports success.
+/// An argument or modifier the converter cannot represent is an error, never a
+/// dropped modifier or argument: discarding one silently computes wrong window
+/// values while still reporting success.
 fn convert_window_args(
     func: &ast::Function,
     name: &str,
@@ -208,6 +239,20 @@ fn convert_window_args(
 ) -> Result<Vec<SqlExpr>> {
     let mut args = match &func.args {
         ast::FunctionArguments::List(list) => {
+            if let Some(treatment) = &list.duplicate_treatment {
+                return Err(SqlError::Unsupported {
+                    detail: format!(
+                        "{treatment} modifier in window function '{name}() OVER (...)' is not supported"
+                    ),
+                });
+            }
+            if let Some(clause) = list.clauses.first() {
+                return Err(SqlError::Unsupported {
+                    detail: format!(
+                        "argument clause '{clause}' in window function '{name}() OVER (...)' is not supported"
+                    ),
+                });
+            }
             let mut args = Vec::with_capacity(list.args.len());
             for arg in &list.args {
                 match arg {
@@ -230,7 +275,14 @@ fn convert_window_args(
             }
             args
         }
-        _ => Vec::new(),
+        ast::FunctionArguments::None => Vec::new(),
+        ast::FunctionArguments::Subquery(_) => {
+            return Err(SqlError::Unsupported {
+                detail: format!(
+                    "subquery argument in window function '{name}() OVER (...)' is not supported"
+                ),
+            });
+        }
     };
     crate::planner::compare_type::type_function_call(
         name,
@@ -518,5 +570,44 @@ mod tests {
         let count_star = select_of("SELECT count(*) OVER () AS c FROM t");
         let specs = extract_window_functions(&count_star, &reg, &scope).unwrap();
         assert!(specs[0].args.is_empty());
+    }
+
+    #[test]
+    fn unsupported_window_call_modifiers_are_rejected() {
+        let reg = FunctionRegistry::new();
+        let scope = open_scope("t");
+        for (sql, expected_token) in [
+            (
+                "SELECT sum(x) FILTER (WHERE y > 0) OVER () FROM t",
+                "FILTER",
+            ),
+            ("SELECT count(DISTINCT x) OVER () FROM t", "DISTINCT"),
+            ("SELECT count(ALL x) OVER () FROM t", "ALL"),
+            (
+                "SELECT first_value(x) IGNORE NULLS OVER (ORDER BY y) FROM t",
+                "IGNORE NULLS",
+            ),
+            (
+                "SELECT first_value(x) RESPECT NULLS OVER (ORDER BY y) FROM t",
+                "RESPECT NULLS",
+            ),
+            (
+                "SELECT sum(x) WITHIN GROUP (ORDER BY y) OVER () FROM t",
+                "WITHIN GROUP",
+            ),
+            ("SELECT sum(x ORDER BY y) OVER () FROM t", "ORDER BY"),
+        ] {
+            let select = select_of(sql);
+            let err = extract_window_functions(&select, &reg, &scope).unwrap_err();
+            match err {
+                SqlError::Unsupported { detail } => {
+                    assert!(
+                        detail.contains(expected_token),
+                        "{sql}: expected '{expected_token}' in error detail, got: {detail}"
+                    );
+                }
+                other => panic!("{sql}: expected SqlError::Unsupported, got {other:?}"),
+            }
+        }
     }
 }
