@@ -95,6 +95,19 @@ impl BlacklistStore {
         }
     }
 
+    /// Open a persistent blacklist store, loading active entries from `catalog`.
+    pub fn open(catalog: SystemCatalog) -> crate::Result<Self> {
+        let store = Self {
+            entries: RwLock::new(HashMap::new()),
+            cidr_entries: RwLock::new(CidrSet::new()),
+            catalog: Some(catalog),
+        };
+        if let Some(ref cat) = store.catalog {
+            store.load_from(cat)?;
+        }
+        Ok(store)
+    }
+
     /// Load blacklist entries from a catalog (borrows, does not own).
     ///
     /// Called during `SharedState::open()` after the credential store's
@@ -392,7 +405,7 @@ impl BlacklistStore {
             .values()
             .cloned()
             .chain(cidrs.iter().cloned())
-            .filter(|e| !e.is_expired() && kind_filter.map(|k| e.kind == k).unwrap_or(true))
+            .filter(|e| !e.is_expired() && kind_filter.is_none_or(|k| e.kind == k))
             .collect()
     }
 
@@ -724,5 +737,41 @@ mod tests {
         assert_eq!(store.count(), 3);
         assert_eq!(store.list(Some("ip")).len(), 2);
         assert_eq!(store.list(None).len(), 3);
+    }
+
+    #[test]
+    fn blacklist_persists_and_reloads_across_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("catalog.redb");
+
+        {
+            let catalog = SystemCatalog::open(&path).expect("open catalog");
+            let store = BlacklistStore::open(catalog).expect("open blacklist store");
+            store
+                .blacklist_user("u_banned", "abuse", "admin", 0)
+                .expect("ban user");
+            store
+                .blacklist_user("u_unbanned", "temp", "admin", 0)
+                .expect("ban temp user");
+            store
+                .blacklist_ip("198.51.100.7", "ip ban", "admin", 0)
+                .expect("ban exact ip");
+            store
+                .blacklist_ip("10.20.0.0/16", "cidr ban", "admin", 0)
+                .expect("ban cidr");
+            assert!(
+                store
+                    .unblacklist_user("u_unbanned")
+                    .expect("unban temp user")
+            );
+        }
+
+        let catalog = SystemCatalog::open(&path).expect("reopen catalog");
+        let reloaded = BlacklistStore::open(catalog).expect("reopen blacklist store");
+        assert!(reloaded.check_user("u_banned").is_some());
+        assert!(reloaded.check_user("u_unbanned").is_none());
+        assert!(reloaded.check_ip("198.51.100.7").is_some());
+        assert!(reloaded.check_ip("10.20.1.9").is_some());
+        assert!(reloaded.check_ip("10.21.1.9").is_none());
     }
 }

@@ -101,7 +101,7 @@ pub(super) fn run(
     let api_keys = ApiKeyStore::new();
     let roles = RoleStore::new();
     let permissions = PermissionStore::new();
-    let blacklist = BlacklistStore::new();
+    let blacklist = BlacklistStore::open(credentials.catalog().clone())?;
     let trigger_registry = TriggerRegistry::new();
     let stream_registry = Arc::new(crate::event::cdc::StreamRegistry::new());
     let group_registry = crate::event::cdc::GroupRegistry::new();
