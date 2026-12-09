@@ -91,11 +91,12 @@ impl<Req, Rsp> BridgeChannel<Req, Rsp> {
     /// `req_capacity`: Size of the Control→Data request queue.
     /// `rsp_capacity`: Size of the Data→Control response queue.
     pub fn new(req_capacity: usize, rsp_capacity: usize) -> std::io::Result<Self> {
-        let (req_producer, req_consumer) = RingBuffer::channel::<Req>(req_capacity);
-        let (rsp_producer, rsp_consumer) = RingBuffer::channel::<Rsp>(rsp_capacity);
-
         let req_wake = Arc::new(WakePair::new()?);
         let rsp_wake = Arc::new(WakePair::new()?);
+        let (req_producer, req_consumer) =
+            RingBuffer::channel_with_wake::<Req>(req_capacity, Arc::clone(&req_wake));
+        let (rsp_producer, rsp_consumer) =
+            RingBuffer::channel_with_wake::<Rsp>(rsp_capacity, Arc::clone(&rsp_wake));
         let backpressure = Arc::new(BackpressureController::default());
 
         Ok(Self {
