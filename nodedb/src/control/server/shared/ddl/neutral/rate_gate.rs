@@ -148,7 +148,7 @@ pub async fn rate_check(
         // Read TTL to compute retry_after_ms.
         let ttl_remaining = read_ttl_ms("RATE_CHECK", state, tenant_id, vshard, &rate_key).await?;
         Err(ddl_err(
-            "53300",
+            nodedb_types::error::sqlstate::TOO_MANY_CONNECTIONS,
             format!(
                 "rate limit exceeded for {gate_name}:{key}, retry after {ttl_remaining}ms (current={current}, max={max_count})"
             ),

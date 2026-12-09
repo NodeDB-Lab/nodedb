@@ -312,6 +312,35 @@ async fn a_rate_gate_counter_replays_through_check_and_reset() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rate_check_over_limit_returns_too_many_connections_sqlstate() {
+    let server = TestServer::start().await;
+    let first = json(&server, "SELECT RATE_CHECK('limit_gate', 'p1', 2, 600)").await;
+    assert_eq!(first["allowed"], true, "first call must succeed: {first}");
+    let second = json(&server, "SELECT RATE_CHECK('limit_gate', 'p1', 2, 600)").await;
+    assert_eq!(
+        second["allowed"], true,
+        "second call must succeed: {second}"
+    );
+
+    let error = server
+        .client
+        .simple_query("SELECT RATE_CHECK('limit_gate', 'p1', 2, 600)")
+        .await
+        .expect_err("rate_check over max_count must fail");
+    let db_error = error.as_db_error().expect("pgwire server DbError");
+    assert_eq!(
+        db_error.code().code(),
+        nodedb_types::error::sqlstate::TOO_MANY_CONNECTIONS,
+        "rate limit error must report SQLSTATE 53300: {db_error}"
+    );
+    assert!(
+        db_error.message().contains("rate limit exceeded"),
+        "expected rate limit message, got: {}",
+        db_error.message()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_audited_weighted_pick_logs_its_audit_record() {
     let server = TestServer::start().await;
     exec(

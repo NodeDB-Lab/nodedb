@@ -229,7 +229,7 @@ SQL-callable rate limiting for per-key action throttling. Built on atomic KV cou
 -- Check and consume a rate gate (3 attacks per 10 seconds)
 SELECT RATE_CHECK('attack_cooldown', 'player-123', 3, 10);
 -- Returns: {"allowed": true, "current": 1, "max_count": 3, "remaining": 2}
--- If over limit: SQLSTATE 54001 error with retry_after_ms
+-- If over limit: SQLSTATE 53300 error with retry_after_ms
 
 -- Check remaining budget without consuming
 SELECT RATE_REMAINING('attack_cooldown', 'player-123', 3, 10);
