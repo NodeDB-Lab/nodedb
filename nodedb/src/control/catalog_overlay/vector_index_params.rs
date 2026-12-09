@@ -74,6 +74,44 @@ pub fn resolve_vector_index_params(
     super::core::resolve(committed, |entry| targets(entry, &target), step)
 }
 
+/// Resolve every vector index parameter row of `collection` through this
+/// connection's uncommitted DDL.
+pub fn resolve_collection_vector_index_params(
+    database_id: u64,
+    tenant_id: u64,
+    collection: &str,
+    committed: Vec<StoredVectorIndexParams>,
+) -> Vec<StoredVectorIndexParams> {
+    let mut by_field: std::collections::BTreeMap<String, StoredVectorIndexParams> = committed
+        .into_iter()
+        .map(|entry| (entry.field_name.clone(), entry))
+        .collect();
+    crate::control::server::shared::session::ddl_buffer::with_buffered(|buffered| {
+        for item in buffered {
+            match &item.entry {
+                CatalogEntry::PutVectorIndexParams(stored)
+                    if stored.database_id == database_id
+                        && stored.tenant_id == tenant_id
+                        && stored.collection == collection =>
+                {
+                    by_field.insert(stored.field_name.clone(), (**stored).clone());
+                }
+                CatalogEntry::DeleteVectorIndexParams {
+                    database_id: db,
+                    tenant_id: tid,
+                    collection: coll,
+                    field_name,
+                    ..
+                } if *db == database_id && *tid == tenant_id && coll == collection => {
+                    by_field.remove(field_name);
+                }
+                _ => {}
+            }
+        }
+    });
+    by_field.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

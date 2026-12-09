@@ -157,11 +157,11 @@ pub(in crate::data::executor) struct VectorSearchParams<'a> {
     pub tid: u64,
     pub collection: &'a str,
     pub query_vector: &'a [f32],
-    pub top_k: usize,
+    pub top_k: Option<usize>,
     pub ef_search: usize,
-    /// Per-query distance metric (from SQL operator). Overrides the
-    /// collection-configured metric at search time.
-    pub metric: DistanceMetric,
+    /// Optional per-query distance metric override. When `None`, the Data
+    /// Plane resolves the metric configured on the target vector index.
+    pub metric: Option<DistanceMetric>,
     pub filter_bitmap: Option<&'a nodedb_types::SurrogateBitmap>,
     pub field_name: &'a str,
     /// RLS / permission-tree post-candidate filters (`Vec<ScanFilter>` msgpack).

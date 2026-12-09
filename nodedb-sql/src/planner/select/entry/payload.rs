@@ -30,6 +30,7 @@ fn is_pure_vector_projection(projection: &[Projection]) -> bool {
                 if !name.eq_ignore_ascii_case("vector_distance")
                     && !name.eq_ignore_ascii_case("vector_cosine_distance")
                     && !name.eq_ignore_ascii_case("vector_neg_inner_product")
+                    && !name.eq_ignore_ascii_case("vector_metric_distance")
                 {
                     return false;
                 }

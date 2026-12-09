@@ -41,4 +41,6 @@ pub use self::retention_policy::{
 };
 pub use self::sequence::resolve_tenant_sequences;
 pub use self::trigger::resolve_trigger;
-pub use self::vector_index_params::resolve_vector_index_params;
+pub use self::vector_index_params::{
+    resolve_collection_vector_index_params, resolve_vector_index_params,
+};

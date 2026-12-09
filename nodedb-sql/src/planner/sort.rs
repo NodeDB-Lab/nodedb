@@ -19,12 +19,16 @@ pub fn convert_sort_keys(
     exprs: &[sqlparser::ast::OrderByExpr],
     scope: &TableScope,
 ) -> Result<Vec<SortKey>> {
-    let scope = ColumnScope::Relations(scope);
+    let col_scope = ColumnScope::Relations(scope);
     exprs
         .iter()
         .map(|o| {
+            let mut expr = convert_expr(&o.expr, &col_scope)?;
+            crate::planner::select::vector_metric::rewrite_scalar_vector_distance_in_expr(
+                &mut expr, scope,
+            );
             Ok(SortKey {
-                expr: convert_expr(&o.expr, &scope)?,
+                expr,
                 ascending: sort_ascending(&o.options)?,
                 nulls_first: sort_nulls_first(&o.options)?,
             })

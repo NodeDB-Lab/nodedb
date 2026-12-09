@@ -101,7 +101,7 @@ pub fn convert_projection(
     scope: &TableScope,
 ) -> Result<Vec<Projection>> {
     let cp_scope = cp_projection_scope(scope);
-    let scope = ColumnScope::Relations(scope);
+    let col_scope = ColumnScope::Relations(scope);
     let mut result = Vec::new();
     for item in items {
         match item {
@@ -111,7 +111,8 @@ pub fn convert_projection(
                     result.push(cp);
                     continue;
                 }
-                let sql_expr = convert_expr(expr, &scope)?;
+                let mut sql_expr = convert_expr(expr, &col_scope)?;
+                super::vector_metric::rewrite_scalar_vector_distance_in_expr(&mut sql_expr, scope);
                 match &sql_expr {
                     SqlExpr::Column { table, name } => {
                         result.push(Projection::Column(qualified_name(table.as_deref(), name)));
@@ -133,7 +134,8 @@ pub fn convert_projection(
                     result.push(cp);
                     continue;
                 }
-                let sql_expr = convert_expr(expr, &scope)?;
+                let mut sql_expr = convert_expr(expr, &col_scope)?;
+                super::vector_metric::rewrite_scalar_vector_distance_in_expr(&mut sql_expr, scope);
                 result.push(Projection::Computed {
                     expr: sql_expr,
                     alias,
@@ -184,6 +186,7 @@ pub fn qualified_name(table: Option<&str>, name: &str) -> String {
 /// bare integer where an instant is stored.
 pub fn convert_where_to_filters(expr: &ast::Expr, scope: &TableScope) -> Result<Vec<Filter>> {
     let mut sql_expr = canonicalize_predicate(convert_expr(expr, &ColumnScope::Relations(scope))?);
+    super::vector_metric::rewrite_scalar_vector_distance_in_expr(&mut sql_expr, scope);
     coerce_predicate_literals(&mut sql_expr, scope)?;
     Ok(vec![Filter {
         expr: FilterExpr::Expr(sql_expr),
@@ -206,6 +209,7 @@ pub(crate) fn convert_where_to_filters_with_catalog(
         catalog.mark_session_dependent();
     }
     let mut sql_expr = canonicalize_predicate(sql_expr);
+    super::vector_metric::rewrite_scalar_vector_distance_in_expr(&mut sql_expr, scope);
     coerce_predicate_literals(&mut sql_expr, scope)?;
     Ok(vec![Filter {
         expr: FilterExpr::Expr(sql_expr),
@@ -356,21 +360,32 @@ pub fn extract_float(expr: &ast::Expr) -> Result<f64> {
     }
 }
 
-/// Map a vector distance function name to its `DistanceMetric`.
+/// Map an explicit metric-selecting distance function to its `DistanceMetric`.
 ///
-/// `vector_distance` (and the rewritten `<->` operator) → L2;
-/// `vector_cosine_distance` (and `<=>`) → Cosine;
-/// `vector_neg_inner_product` (and `<#>`) → InnerProduct.
-/// Unknown names default to L2 — callers must gate on a `VectorSearch`
-/// search-trigger before invoking this so unknown names cannot leak in.
-pub(super) fn metric_from_func_name(name: &str) -> DistanceMetric {
+/// `vector_cosine_distance` (`<=>`) → `Some(Cosine)`;
+/// `vector_neg_inner_product` (`<#>`) → `Some(InnerProduct)`;
+/// `vector_distance` / `__search_vector_distance__` (`<->`, `SEARCH`) → `None`
+/// (defer to the collection/index metric).
+pub(crate) fn explicit_metric_from_func_name(name: &str) -> Option<DistanceMetric> {
     if name.eq_ignore_ascii_case("vector_cosine_distance") {
-        DistanceMetric::Cosine
+        Some(DistanceMetric::Cosine)
     } else if name.eq_ignore_ascii_case("vector_neg_inner_product") {
-        DistanceMetric::InnerProduct
+        Some(DistanceMetric::InnerProduct)
     } else {
-        DistanceMetric::L2
+        None
     }
+}
+
+/// Resolve the search metric from explicit operator choice or `table`'s
+/// configured index metadata on `field`. Returns `None` when neither specifies
+/// one so the Data Plane uses the runtime index metric (or `L2` fallback).
+pub(crate) fn resolve_vector_search_metric(
+    name: &str,
+    field: &str,
+    table: Option<&crate::resolver::columns::ResolvedTable>,
+) -> Option<DistanceMetric> {
+    explicit_metric_from_func_name(name)
+        .or_else(|| table.and_then(|t| t.info.vector_index_metric(field)))
 }
 
 /// Extract a float array from ARRAY[...], make_array(...), or a JSON-array

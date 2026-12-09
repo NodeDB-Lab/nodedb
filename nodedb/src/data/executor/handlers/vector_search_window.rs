@@ -21,6 +21,45 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::engine::vector::collection::VectorCollection;
 use crate::engine::vector::distance::DistanceMetric;
 
+/// Derive a local node-id candidate bitmap from payload pre-filter atoms, or
+/// `None` if no indexed bitmap covers every predicate.
+pub(super) fn payload_filter_bitmap(
+    collection: &VectorCollection,
+    payload_filters: &[nodedb_types::PayloadAtom],
+) -> Option<roaring::RoaringBitmap> {
+    let preds: Vec<nodedb_vector::collection::FilterPredicate> = payload_filters
+        .iter()
+        .map(|atom| match atom {
+            nodedb_types::PayloadAtom::Eq(f, v) => nodedb_vector::collection::FilterPredicate::Eq {
+                field: f.to_ascii_lowercase(),
+                value: v.clone(),
+            },
+            nodedb_types::PayloadAtom::In(f, vs) => {
+                nodedb_vector::collection::FilterPredicate::In {
+                    field: f.to_ascii_lowercase(),
+                    values: vs.clone(),
+                }
+            }
+            nodedb_types::PayloadAtom::Range {
+                field,
+                low,
+                low_inclusive,
+                high,
+                high_inclusive,
+            } => nodedb_vector::collection::FilterPredicate::Range {
+                field: field.to_ascii_lowercase(),
+                low: low.clone(),
+                low_inclusive: *low_inclusive,
+                high: high.clone(),
+                high_inclusive: *high_inclusive,
+            },
+            _ => nodedb_vector::collection::FilterPredicate::And(vec![]),
+        })
+        .collect();
+    let conj = nodedb_vector::collection::FilterPredicate::And(preds);
+    collection.payload.pre_filter(&conj)
+}
+
 /// One ranking request against a vector index.
 pub(super) struct SearchWindow<'a> {
     pub collection: &'a VectorCollection,
@@ -52,10 +91,9 @@ pub(super) struct BodySource<'a> {
     pub filter_columns: Option<&'a [String]>,
 }
 
-/// The ranked hits and the window width that produced them.
+/// The ranked hits produced by a search window.
 pub(super) struct WindowHits {
     pub hits: Vec<VectorSearchHit>,
-    pub fetch_k: usize,
 }
 
 /// Candidates a first window asks for per wanted hit when the index scans
@@ -86,6 +124,63 @@ pub(super) fn first_window(top_k: usize, has_residual: bool) -> usize {
 }
 
 impl CoreLoop {
+    /// Attach either filter-only columns or the full row body to one search hit.
+    pub(super) fn attach_hit_body(
+        &self,
+        bodies: &BodySource<'_>,
+        hit: VectorSearchHit,
+    ) -> crate::Result<VectorSearchHit> {
+        match bodies.filter_columns {
+            Some(columns) => self.attach_filter_body(
+                bodies.database_id,
+                bodies.tid,
+                bodies.collection,
+                columns,
+                bodies.at,
+                hit,
+            ),
+            None => self.attach_body(
+                bodies.database_id,
+                bodies.tid,
+                bodies.collection,
+                bodies.attach,
+                bodies.at,
+                hit,
+            ),
+        }
+    }
+
+    /// Rank every eligible vector under `window.metric` without HNSW beam
+    /// caps (`MAX_EF_SEARCH`) or `top_k` truncation, attaching requested bodies.
+    pub(super) fn rank_all_exact(
+        &self,
+        window: &SearchWindow<'_>,
+        bodies: &BodySource<'_>,
+    ) -> crate::Result<Vec<VectorSearchHit>> {
+        let ranked = match (window.cut, window.bitmap) {
+            (Some((at, allow)), _) => {
+                window
+                    .collection
+                    .search_all_at(window.query_vector, window.metric, allow, at)
+            }
+            (None, Some(bitmap)) => window.collection.search_all_with_bitmap_bytes_and_metric(
+                window.query_vector,
+                bitmap,
+                window.metric,
+            ),
+            (None, None) => window
+                .collection
+                .search_all_with_metric(window.query_vector, window.metric),
+        }
+        .map_err(crate::Error::from)?;
+        let mut hits = Vec::with_capacity(ranked.len());
+        for r in ranked {
+            let built = build_search_hit(Some(window.collection), r.id, r.distance);
+            hits.push(self.attach_hit_body(bodies, built)?);
+        }
+        Ok(hits)
+    }
+
     /// Rank `fetch_k` candidates and attach their bodies.
     ///
     /// With a non-empty `residual` and no candidate bitmap, the first window
@@ -158,39 +253,22 @@ impl CoreLoop {
                     Some(hit) => hit,
                     None => {
                         let built = build_search_hit(Some(window.collection), r.id, r.distance);
-                        match bodies.filter_columns {
-                            Some(columns) => self.attach_filter_body(
-                                bodies.database_id,
-                                bodies.tid,
-                                bodies.collection,
-                                columns,
-                                bodies.at,
-                                built,
-                            )?,
-                            None => self.attach_body(
-                                bodies.database_id,
-                                bodies.tid,
-                                bodies.collection,
-                                bodies.attach,
-                                bodies.at,
-                                built,
-                            )?,
-                        }
+                        self.attach_hit_body(bodies, built)?
                     }
                 };
                 hits.push(hit);
             }
             if !has_filter || exhausted {
-                return Ok(WindowHits { hits, fetch_k });
+                return Ok(WindowHits { hits });
             }
             // Stop widening on a visible WHERE error so `keep_passing` (outside
             // a transaction) or CP `admit_hits` (after tombstone merge) surfaces
             // it cleanly.
             let Ok(passed) = passing(&hits, rls, residual, &crs) else {
-                return Ok(WindowHits { hits, fetch_k });
+                return Ok(WindowHits { hits });
             };
             if passed >= top_k {
-                return Ok(WindowHits { hits, fetch_k });
+                return Ok(WindowHits { hits });
             }
             fetch_k = wider_window(fetch_k, hits.len(), passed, top_k);
             ranked_before = ranked.iter().map(|r| r.id).zip(hits).collect();
@@ -218,13 +296,13 @@ fn wider_window(fetch_k: usize, ranked: usize, passed: usize, top_k: usize) -> u
 }
 
 /// Keep the hits whose body passes `rls` (fail-closed) then `residual` (`?`),
-/// nearest first, cut to `top_k`.
+/// nearest first, optionally cut to `top_k`.
 pub(super) fn keep_passing(
     hits: &mut Vec<VectorSearchHit>,
     rls: &[ScanFilter],
     residual: &[ScanFilter],
     crs: &nodedb_crs::CrsContext<'_>,
-    top_k: usize,
+    top_k: Option<usize>,
 ) -> crate::Result<()> {
     let mut kept = Vec::with_capacity(hits.len());
     for hit in hits.drain(..) {
@@ -236,7 +314,9 @@ pub(super) fn keep_passing(
             kept.push(hit);
         }
     }
-    kept.truncate(top_k);
+    if let Some(limit) = top_k {
+        kept.truncate(limit);
+    }
     *hits = kept;
     Ok(())
 }

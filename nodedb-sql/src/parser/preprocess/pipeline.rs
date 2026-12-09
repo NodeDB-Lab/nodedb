@@ -14,7 +14,7 @@ use super::function_args::rewrite_object_literal_args;
 use super::lex::{first_sql_word, has_brace_outside_literals, has_operator_outside_literals};
 use super::object_literal_stmt::{text_after_into, try_rewrite_object_literal};
 use super::search_vector::{
-    try_rewrite_nested_search_using_vector, try_rewrite_search_using_vector,
+    try_rewrite_nested_search_using_vector_strict, try_rewrite_search_using_vector_strict,
 };
 use super::temporal::extract as extract_temporal;
 use super::vector_ops::{
@@ -62,9 +62,9 @@ pub fn preprocess(sql: &str) -> Result<Option<PreprocessedSql>, SqlError> {
     // The same clause in subquery position — `FROM (SEARCH ...) s` — is
     // rewritten in place so a k-NN result composes with joins and filters.
     let (temporal_sql, search_vector_rewritten) =
-        match try_rewrite_search_using_vector(&temporal_sql) {
+        match try_rewrite_search_using_vector_strict(&temporal_sql) {
             Some(rewritten) => (rewritten, true),
-            None => match try_rewrite_nested_search_using_vector(&temporal_sql) {
+            None => match try_rewrite_nested_search_using_vector_strict(&temporal_sql) {
                 Some(rewritten) => (rewritten, true),
                 None => (temporal_sql, false),
             },

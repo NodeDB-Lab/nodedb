@@ -226,7 +226,7 @@ impl CoreLoop {
                 &rls,
                 &residual,
                 &self.crs_context(),
-                top_k,
+                Some(top_k),
             )
         {
             return self.response_error(task, e);

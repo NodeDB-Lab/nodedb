@@ -313,5 +313,6 @@ pub fn catalog_collection_info(name: &str) -> Option<CollectionInfo> {
         // NodeDB models a subset of the columns clients ask for.
         open_schema: true,
         text_indexes: None,
+        vector_indexes: None,
     })
 }

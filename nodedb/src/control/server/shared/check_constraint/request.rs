@@ -272,6 +272,7 @@ fn update_targets_single_key(
         partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
         open_schema: true,
         text_indexes: None,
+        vector_indexes: None,
     };
     extract_point_keys(Some(selection), &info, crs).len() == 1
 }

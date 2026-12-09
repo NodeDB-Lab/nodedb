@@ -149,8 +149,13 @@ pub(in crate::planner::select) fn apply_order_by(
         exprs
             .iter()
             .map(|o| {
+                let mut expr = convert_expr(&o.expr, &ColumnScope::Relations(&sort_scope))?;
+                crate::planner::select::vector_metric::rewrite_scalar_vector_distance_in_expr(
+                    &mut expr,
+                    &sort_scope,
+                );
                 Ok(SortKey {
-                    expr: convert_expr(&o.expr, &ColumnScope::Relations(&sort_scope))?,
+                    expr,
                     ascending: sort_ascending(&o.options)?,
                     nulls_first: sort_nulls_first(&o.options)?,
                 })
@@ -363,8 +368,13 @@ fn post_process_score_order(
         nulls_first: sort_nulls_first(&first.options)?,
     }];
     for o in &exprs[1..] {
+        let mut expr = convert_expr(&o.expr, &ColumnScope::Relations(&sort_scope))?;
+        crate::planner::select::vector_metric::rewrite_scalar_vector_distance_in_expr(
+            &mut expr,
+            &sort_scope,
+        );
         keys.push(SortKey {
-            expr: convert_expr(&o.expr, &ColumnScope::Relations(&sort_scope))?,
+            expr,
             ascending: sort_ascending(&o.options)?,
             nulls_first: sort_nulls_first(&o.options)?,
         });

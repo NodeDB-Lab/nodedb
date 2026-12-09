@@ -36,6 +36,7 @@ mod sequence_access;
 mod sql_catalog_impl;
 mod text_index_fields;
 mod type_convert;
+mod vector_index_specs;
 
 pub use adapter::OriginCatalog;
 pub(crate) use text_index_fields::check_text_read;

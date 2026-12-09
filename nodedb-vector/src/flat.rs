@@ -149,7 +149,21 @@ impl FlatIndex {
         filter: &crate::visibility::NodeFilter<'_>,
         id_offset: u32,
     ) -> Result<Vec<SearchResult>, VectorError> {
-        self.scan_admitting(query, top_k, metric, &|i: u32, deleted: bool| {
+        self.scan_admitting(query, Some(top_k), metric, &|i: u32, deleted: bool| {
+            filter.admits(i.saturating_add(id_offset), deleted)
+        })
+    }
+
+    /// Exhaustive exact search of every vector `filter` admits under `metric`,
+    /// sorted nearest-first without truncation.
+    pub fn search_all_admitting(
+        &self,
+        query: &[f32],
+        metric: DistanceMetric,
+        filter: &crate::visibility::NodeFilter<'_>,
+        id_offset: u32,
+    ) -> Result<Vec<SearchResult>, VectorError> {
+        self.scan_admitting(query, None, metric, &|i: u32, deleted: bool| {
             filter.admits(i.saturating_add(id_offset), deleted)
         })
     }
@@ -163,7 +177,7 @@ impl FlatIndex {
         metric: DistanceMetric,
         filter: Option<(&RoaringBitmap, u32)>,
     ) -> Result<Vec<SearchResult>, VectorError> {
-        self.scan_admitting(query, top_k, metric, &|i: u32, deleted: bool| {
+        self.scan_admitting(query, Some(top_k), metric, &|i: u32, deleted: bool| {
             !deleted
                 && filter
                     .is_none_or(|(bitmap, id_offset)| bitmap.contains(i.saturating_add(id_offset)))
@@ -171,21 +185,26 @@ impl FlatIndex {
     }
 
     /// Exact scan of the vectors `admit` accepts under `metric`. `admit`
-    /// takes a local id and whether the vector is soft-deleted.
+    /// takes a local id and whether the vector is soft-deleted. `None` returns
+    /// every matching vector sorted nearest-first.
     fn scan_admitting<A: Fn(u32, bool) -> bool>(
         &self,
         query: &[f32],
-        top_k: usize,
+        top_k: Option<usize>,
         metric: DistanceMetric,
         admit: &A,
     ) -> Result<Vec<SearchResult>, VectorError> {
         check_dim(self.dim, query.len())?;
         let n = self.len();
-        if n == 0 || top_k == 0 {
+        if n == 0 || top_k == Some(0) {
             return Ok(Vec::new());
         }
 
-        let mut candidates: Vec<SearchResult> = Vec::with_capacity(n.min(top_k * 2));
+        let cap = match top_k {
+            Some(k) => n.min(k.saturating_mul(2)),
+            None => n,
+        };
+        let mut candidates: Vec<SearchResult> = Vec::with_capacity(cap);
         for i in 0..n {
             if !admit(i as u32, self.deleted[i]) {
                 continue;
@@ -198,13 +217,15 @@ impl FlatIndex {
             });
         }
 
-        if candidates.len() > top_k {
-            candidates.select_nth_unstable_by(top_k, |a, b| {
+        if let Some(k) = top_k
+            && candidates.len() > k
+        {
+            candidates.select_nth_unstable_by(k, |a, b| {
                 a.distance
                     .partial_cmp(&b.distance)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            candidates.truncate(top_k);
+            candidates.truncate(k);
         }
         candidates.sort_by(|a, b| {
             a.distance

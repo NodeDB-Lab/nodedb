@@ -60,7 +60,7 @@ pub(crate) enum SelectSearchCall {
     Vector {
         field: String,
         query_vector: Vec<f32>,
-        metric: DistanceMetric,
+        metric: Option<DistanceMetric>,
         ann_options: VectorAnnOptions,
     },
     MultiVector {
@@ -287,6 +287,17 @@ fn call_from_sql(
     else {
         return None;
     };
+    if name.eq_ignore_ascii_case("vector_metric_distance") {
+        let [col, q, SqlExpr::Literal(SqlValue::String(m))] = args.as_slice() else {
+            return None;
+        };
+        return Some(SelectSearchCall::Vector {
+            field: sql_column_name(col)?,
+            query_vector: sql_float_array(q)?,
+            metric: DistanceMetric::parse(m),
+            ann_options: VectorAnnOptions::default(),
+        });
+    }
     match functions.search_trigger(name) {
         SearchTrigger::VectorSearch => {
             let (field, query) = match args.as_slice() {
@@ -297,7 +308,7 @@ fn call_from_sql(
             Some(SelectSearchCall::Vector {
                 field,
                 query_vector: sql_float_array(query)?,
-                metric: metric_from_name(name),
+                metric: crate::planner::select::helpers::explicit_metric_from_func_name(name),
                 ann_options: VectorAnnOptions::default(),
             })
         }
@@ -417,16 +428,6 @@ fn hybrid_from_sql(args: &[SqlExpr], functions: &FunctionRegistry) -> Option<Sel
         ))
     } else {
         None
-    }
-}
-
-fn metric_from_name(name: &str) -> DistanceMetric {
-    if name.eq_ignore_ascii_case("vector_cosine_distance") {
-        DistanceMetric::Cosine
-    } else if name.eq_ignore_ascii_case("vector_neg_inner_product") {
-        DistanceMetric::InnerProduct
-    } else {
-        DistanceMetric::L2
     }
 }
 

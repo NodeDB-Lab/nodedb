@@ -28,12 +28,13 @@ pub enum VectorOp {
     Search {
         collection: QualifiedCollection,
         query_vector: Vec<f32>,
-        top_k: usize,
+        /// Maximum hits requested. `None` returns all matching rows sorted by distance.
+        top_k: Option<usize>,
         /// Optional search beam width override. If 0, uses default `4 * top_k`.
         ef_search: usize,
-        /// Per-query distance metric override. Overrides the collection-default
-        /// metric configured at index creation time.
-        metric: DistanceMetric,
+        /// Per-query distance metric override. `None` uses the collection's
+        /// configured index metric at execution time (falling back to `L2`).
+        metric: Option<DistanceMetric>,
         /// Pre-computed bitmap of eligible surrogates (from filter evaluation).
         filter_bitmap: Option<SurrogateBitmap>,
         /// Named vector field to search. Empty string = default field.

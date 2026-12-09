@@ -236,11 +236,13 @@ pub enum SqlPlan {
         collection: String,
         field: String,
         query_vector: Vec<f32>,
-        top_k: usize,
+        /// Maximum hits requested. `None` returns all matching rows sorted by distance.
+        top_k: Option<usize>,
         ef_search: usize,
-        /// Distance metric requested by the query operator (`<->`, `<=>`, `<#>`).
-        /// Overrides the collection-default metric at search time.
-        metric: DistanceMetric,
+        /// Distance metric requested by the query operator (`<->`, `<=>`, `<#>`), or
+        /// resolved from the index metadata. `None` uses the index's configured metric
+        /// at execution time (falling back to `L2`).
+        metric: Option<DistanceMetric>,
         filters: Vec<Filter>,
         /// Optional cross-engine prefilter: when set, the ND-array slice
         /// runs first and its output cells' surrogates form a bitmap that

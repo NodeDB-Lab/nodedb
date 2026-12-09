@@ -46,7 +46,7 @@ fn vector_cross_tenant_insert_does_not_contaminate_search() {
         PhysicalPlan::Vector(VectorOp::Search {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "embeddings"),
             query_vector: vec![2.0f32, 0.0, 0.0],
-            top_k: 10,
+            top_k: Some(10),
             ef_search: 0,
             filter_bitmap: None,
             field_name: String::new(),
@@ -56,7 +56,7 @@ fn vector_cross_tenant_insert_does_not_contaminate_search() {
             ann_options: Default::default(),
             skip_payload_fetch: false,
             payload_filters: Vec::new(),
-            metric: DistanceMetric::L2,
+            metric: Some(DistanceMetric::L2),
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );
@@ -96,7 +96,7 @@ fn vector_cross_tenant_insert_does_not_contaminate_search() {
         PhysicalPlan::Vector(VectorOp::Search {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "embeddings"),
             query_vector: vec![2.0f32, 0.0, 0.0],
-            top_k: 10,
+            top_k: Some(10),
             ef_search: 0,
             filter_bitmap: None,
             field_name: String::new(),
@@ -106,7 +106,7 @@ fn vector_cross_tenant_insert_does_not_contaminate_search() {
             ann_options: Default::default(),
             skip_payload_fetch: false,
             payload_filters: Vec::new(),
-            metric: DistanceMetric::L2,
+            metric: Some(DistanceMetric::L2),
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );

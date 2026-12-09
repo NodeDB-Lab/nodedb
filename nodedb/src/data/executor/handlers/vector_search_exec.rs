@@ -5,6 +5,7 @@
 use roaring::RoaringBitmap;
 use tracing::debug;
 
+use super::scan_budget::{KEY_BYTES, RowBudget};
 use super::vector_search::{
     VectorSearchParams, encode_hits_response, surrogate_bitmap_to_global_ids,
 };
@@ -90,7 +91,7 @@ impl CoreLoop {
                 (None, None) => None,
             };
         let filter_bitmap = effective_filter.as_ref();
-        debug!(core = self.core_id, %collection, top_k, ef_search, "vector search");
+        debug!(core = self.core_id, %collection, ?top_k, ef_search, "vector search");
 
         // Scan-quiesce gate.
         let _scan_guard = match self.acquire_scan_guard(task, tid, collection) {
@@ -111,9 +112,12 @@ impl CoreLoop {
         let staged_top_k = if has_residual_bytes {
             usize::MAX
         } else {
-            top_k
+            top_k.unwrap_or(usize::MAX)
         };
-        let staged_only = |core: &Self, txn_id| {
+        let resolved_metric = metric.unwrap_or_else(|| {
+            self.resolve_vector_index_metric(database_id, tid, collection, field_name)
+        });
+        let staged_only = |core: &Self, txn_id, active_metric| {
             core.search_overlay_only(
                 task,
                 super::transaction::overlay::VectorMergeParams {
@@ -123,7 +127,7 @@ impl CoreLoop {
                     collection,
                     field_name,
                     query_vector,
-                    metric,
+                    metric: active_metric,
                     top_k: staged_top_k,
                     filter_bitmap,
                     payload_filters,
@@ -134,10 +138,22 @@ impl CoreLoop {
         let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
         let Some(collection_ref) = self.vector_collections.get(&effective_key) else {
             if let Some(txn_id) = overlay_txn {
-                return staged_only(self, txn_id);
+                return staged_only(self, txn_id, resolved_metric);
+            }
+            if let Some(configured_dim) =
+                self.configured_vector_dim(database_id, tid, collection, field_name, &effective_key)
+            {
+                if configured_dim != 0 && configured_dim != query_vector.len() {
+                    return self.response_error(
+                        task,
+                        super::vector::dimension_mismatch(configured_dim, query_vector.len()),
+                    );
+                }
+                return super::vector_search::empty_hits_response(self, task);
             }
             return self.response_error(task, ErrorCode::NotFound);
         };
+        let effective_metric = metric.unwrap_or_else(|| collection_ref.params().metric);
         // The index width is fixed even while it holds no vector, so a
         // query of another width fails here too.
         if collection_ref.dim() != query_vector.len() {
@@ -149,7 +165,7 @@ impl CoreLoop {
         // An index with no live node can still hold nodes a cut reads.
         if collection_ref.is_empty() && cut.at.is_none() {
             if let Some(txn_id) = overlay_txn {
-                return staged_only(self, txn_id);
+                return staged_only(self, txn_id, effective_metric);
             }
             return super::vector_search::empty_hits_response(self, task);
         }
@@ -171,11 +187,6 @@ impl CoreLoop {
                 );
             }
         }
-
-        // A residual or RLS filter starts from a wider window, and `rank_window`
-        // widens it until `top_k` candidates pass. Rerank breadth is the
-        // collection's concern: `breadth.oversample` reaches it.
-        let fetch_k = super::vector_search_window::first_window(top_k, has_residual_bytes);
         let rls: Vec<nodedb_query::scan_filter::ScanFilter> = if rls_filters.is_empty() {
             Vec::new()
         } else {
@@ -215,39 +226,7 @@ impl CoreLoop {
         let payload_bm: Option<RoaringBitmap> = if payload_filters.is_empty() || cut.at.is_some() {
             None
         } else {
-            let preds: Vec<nodedb_vector::collection::FilterPredicate> = payload_filters
-                .iter()
-                .map(|atom| match atom {
-                    nodedb_types::PayloadAtom::Eq(f, v) => {
-                        nodedb_vector::collection::FilterPredicate::Eq {
-                            field: f.to_ascii_lowercase(),
-                            value: v.clone(),
-                        }
-                    }
-                    nodedb_types::PayloadAtom::In(f, vs) => {
-                        nodedb_vector::collection::FilterPredicate::In {
-                            field: f.to_ascii_lowercase(),
-                            values: vs.clone(),
-                        }
-                    }
-                    nodedb_types::PayloadAtom::Range {
-                        field,
-                        low,
-                        low_inclusive,
-                        high,
-                        high_inclusive,
-                    } => nodedb_vector::collection::FilterPredicate::Range {
-                        field: field.to_ascii_lowercase(),
-                        low: low.clone(),
-                        low_inclusive: *low_inclusive,
-                        high: high.clone(),
-                        high_inclusive: *high_inclusive,
-                    },
-                    _ => nodedb_vector::collection::FilterPredicate::And(vec![]),
-                })
-                .collect();
-            let conj = nodedb_vector::collection::FilterPredicate::And(preds);
-            collection_ref.payload.pre_filter(&conj)
+            super::vector_search_window::payload_filter_bitmap(collection_ref, payload_filters)
         };
         // Payload predicates no bitmap answers are evaluated against each
         // candidate's body, so a payload filter always restricts the hits.
@@ -332,69 +311,68 @@ impl CoreLoop {
             }
             cols
         });
-        let window = self.rank_window(
-            &SearchWindow {
-                collection: collection_ref,
-                query_vector,
-                ef_search,
-                oversample: breadth.oversample,
-                metric,
-                bitmap: bitmap_bytes.as_deref(),
-                cut: cut.at.map(|at| (at, cut_allow.as_ref())),
+        let search_window = SearchWindow {
+            collection: collection_ref,
+            query_vector,
+            ef_search,
+            oversample: breadth.oversample,
+            metric: effective_metric,
+            bitmap: bitmap_bytes.as_deref(),
+            cut: cut.at.map(|at| (at, cut_allow.as_ref())),
+        };
+        let body_source = BodySource {
+            database_id: task.request.database_id.as_u64(),
+            tid,
+            collection,
+            attach: attach || !body_payload.is_empty(),
+            at: cut.at,
+            filter_columns: filter_columns.as_deref(),
+        };
+        // Bounded searches widen the ANN window until `k` filtered rows pass;
+        // unbounded searches (`top_k == None`) rank every eligible vector
+        // exhaustively under exact distance, bypassing HNSW beam caps.
+        let mut hits = match top_k {
+            Some(limit) => {
+                let fetch_k = super::vector_search_window::first_window(limit, has_residual_bytes);
+                match self.rank_window(
+                    &search_window,
+                    &body_source,
+                    &rls,
+                    &window_residual,
+                    limit,
+                    fetch_k,
+                ) {
+                    Ok(WindowHits { hits }) => hits,
+                    Err(e) => return self.response_error(task, e),
+                }
+            }
+            None => match self.rank_all_exact(&search_window, &body_source) {
+                Ok(hits) => hits,
+                Err(e) => return self.response_error(task, e),
             },
-            &BodySource {
-                database_id: task.request.database_id.as_u64(),
-                tid,
-                collection,
-                attach: attach || !body_payload.is_empty(),
-                at: cut.at,
-                filter_columns: filter_columns.as_deref(),
-            },
-            &rls,
-            &window_residual,
-            top_k,
-            fetch_k,
-        );
-        // A query of the wrong dimension is the caller's data error (22000);
-        // the core keeps serving.
-        let WindowHits { mut hits, fetch_k } = match window {
-            Ok(window) => window,
-            Err(e) => return self.response_error(task, e),
         };
         // Evaluate RLS fail-closed BEFORE `body_payload`, propagating genuine
         // expression errors on RLS-visible hits.
         if !body_payload.is_empty() {
-            let crs = self.crs_context();
-            let mut kept = Vec::with_capacity(hits.len());
-            for mut hit in hits.drain(..) {
-                let pass = match hit.body.as_deref() {
-                    Some(body) => {
-                        match nodedb_query::scan_filter::ScanFilter::rls_then_where_binary(
-                            &rls,
-                            &body_payload,
-                            body,
-                            &crs,
-                        ) {
-                            Ok(matched) => matched,
-                            Err(e) => return self.response_error(task, e),
-                        }
-                    }
-                    None => false,
-                };
-                if pass {
-                    if !attach {
-                        hit.body = None;
-                    }
-                    kept.push(hit);
+            if let Err(e) = super::vector_search_window::keep_passing(
+                &mut hits,
+                &rls,
+                &body_payload,
+                &self.crs_context(),
+                None,
+            ) {
+                return self.response_error(task, e);
+            }
+            if !attach {
+                for hit in &mut hits {
+                    hit.body = None;
                 }
             }
-            hits = kept;
         }
         // Outside a transaction, enforce `rls_then_where_binary` and keep the
         // nearest `top_k` survivors. Inside a transaction, staged overlay merges
         // first (removing tombstones) and Control Plane `admit_hits` filters.
         let truncate_to = if (!rls.is_empty() || !residual.is_empty()) && overlay_txn.is_some() {
-            let _ = fetch_k;
             usize::MAX
         } else if !rls.is_empty() || !residual.is_empty() {
             if let Err(e) = super::vector_search_window::keep_passing(
@@ -406,9 +384,9 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
-            top_k
+            top_k.unwrap_or(usize::MAX)
         } else {
-            top_k
+            top_k.unwrap_or(usize::MAX)
         };
         // The hits that passed the filter carry whole bodies.
         if filter_columns.is_some() {
@@ -443,7 +421,7 @@ impl CoreLoop {
                     collection,
                     field_name,
                     query_vector,
-                    metric,
+                    metric: effective_metric,
                     top_k: truncate_to,
                     filter_bitmap,
                     payload_filters,
@@ -452,8 +430,21 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
-        } else {
-            hits.truncate(truncate_to);
+        } else if let Some(limit) = top_k {
+            hits.truncate(limit);
+        }
+        if top_k.is_none() {
+            let mut budget = RowBudget::new(self.effective_scan_budget_bytes());
+            for hit in &hits {
+                let bytes = hit
+                    .body
+                    .as_ref()
+                    .map_or(0, Vec::len)
+                    .saturating_add(KEY_BYTES);
+                if let Err(e) = budget.charge(bytes) {
+                    return self.response_error(task, e);
+                }
+            }
         }
         if let Some(ref m) = self.metrics {
             m.record_vector_search(0);

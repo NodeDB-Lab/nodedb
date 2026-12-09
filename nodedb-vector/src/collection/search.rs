@@ -20,7 +20,8 @@ use crate::rerank::SearchBreadth;
 
 use super::lifecycle::VectorCollection;
 use super::payload_index::FilterPredicate;
-use super::search_sealed::{search_sealed, search_sealed_filtered};
+use super::search_sealed::{search_sealed, search_sealed_all, search_sealed_filtered};
+use crate::visibility::NodeFilter;
 
 /// Shift segment-local result ids to global ids and append them.
 pub(super) fn push_shifted(all: &mut Vec<SearchResult>, results: Vec<SearchResult>, base_id: u32) {
@@ -222,6 +223,70 @@ impl VectorCollection {
             );
         }
         Ok(finish(all, top_k))
+    }
+
+    /// Exhaustive exact search over every live vector under `metric`, sorted
+    /// nearest-first without truncation. Bypasses HNSW beam caps so an
+    /// unbounded `ORDER BY vector_distance(...)` returns the full collection.
+    pub fn search_all_with_metric(
+        &self,
+        query: &[f32],
+        metric: DistanceMetric,
+    ) -> Result<Vec<SearchResult>, VectorError> {
+        self.search_all_with_filter(query, metric, &NodeFilter::default())
+    }
+
+    /// Exhaustive exact search over every live vector in `bitmap`, scored under
+    /// `metric`, sorted nearest-first without truncation.
+    pub fn search_all_with_bitmap_bytes_and_metric(
+        &self,
+        query: &[f32],
+        bitmap: &[u8],
+        metric: DistanceMetric,
+    ) -> Result<Vec<SearchResult>, VectorError> {
+        let filter = decode_filter_bitmap(bitmap)?;
+        self.search_all_with_filter(
+            query,
+            metric,
+            &NodeFilter {
+                allow: Some(&filter),
+                hide: None,
+                revive: None,
+            },
+        )
+    }
+
+    pub(super) fn search_all_with_filter(
+        &self,
+        query: &[f32],
+        metric: DistanceMetric,
+        filter: &NodeFilter<'_>,
+    ) -> Result<Vec<SearchResult>, VectorError> {
+        check_dim(self.dim, query.len())?;
+        let mut all: Vec<SearchResult> = Vec::new();
+        if let Some(ivf) = &self.ivf {
+            all.extend(ivf.search_all_admitting(query, metric, filter)?);
+        }
+        push_shifted(
+            &mut all,
+            self.growing
+                .search_all_admitting(query, metric, filter, self.growing_base_id)?,
+            self.growing_base_id,
+        );
+        for seg in &self.sealed {
+            let results = search_sealed_all(seg, query, filter, metric)?;
+            push_shifted(&mut all, results, seg.base_id);
+        }
+        for seg in &self.building {
+            push_shifted(
+                &mut all,
+                seg.flat
+                    .search_all_admitting(query, metric, filter, seg.base_id)?,
+                seg.base_id,
+            );
+        }
+        all.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        Ok(all)
     }
 
     /// Search with a structured payload predicate.
@@ -644,5 +709,54 @@ mod tests {
             .search_with_bitmap_bytes(&[705.0, 0.0], 3, 64, &bitmap)
             .unwrap();
         assert_eq!(ids(&results), vec![701, 700, 10]);
+    }
+
+    #[test]
+    fn search_all_with_metric_bypasses_beam_cap_across_all_segments() {
+        // Insert 8500 vectors (> MAX_EF_SEARCH = 8192): seal 8300 into HNSW
+        // and leave 200 in growing, delete two, then run exhaustive exact scan.
+        let mut coll = VectorCollection::new(
+            2,
+            HnswParams {
+                metric: DistanceMetric::L2,
+                ..HnswParams::default()
+            },
+        );
+        for i in 0u32..8300 {
+            coll.insert(vec![i as f32, 1.0]).unwrap();
+        }
+        let req = coll.seal("seg_big", test_memory()).unwrap();
+        let sealed_n = req.vectors.len();
+        assert!(
+            coll.complete_build(req.segment_id, build_now(&req))
+                .installed()
+        );
+        for i in 8300u32..8500 {
+            coll.insert(vec![i as f32, 1.0]).unwrap();
+        }
+        assert!(sealed_n < 8500 && !coll.growing.is_empty());
+        assert!(coll.delete(100));
+        assert!(coll.delete(8499));
+
+        let all = coll
+            .search_all_with_metric(&[0.0, 1.0], DistanceMetric::L2)
+            .unwrap();
+        assert_eq!(all.len(), 8498);
+        assert_eq!(all[0].id, 0);
+        assert_eq!(all[0].distance, 0.0);
+        assert!(all.windows(2).all(|w| w[0].distance <= w[1].distance));
+        assert!(all.iter().all(|r| r.id != 100 && r.id != 8499));
+
+        let cos = coll
+            .search_all_with_metric(&[1.0, 0.0], DistanceMetric::Cosine)
+            .unwrap();
+        assert_eq!(cos.len(), 8498);
+        assert!(cos.windows(2).all(|w| w[0].distance <= w[1].distance));
+
+        let subset = bitmap_bytes([10, 100, 5000, 8498]);
+        let filtered = coll
+            .search_all_with_bitmap_bytes_and_metric(&[5000.0, 1.0], &subset, DistanceMetric::L2)
+            .unwrap();
+        assert_eq!(ids(&filtered), vec![5000, 8498, 10]);
     }
 }

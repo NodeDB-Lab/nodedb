@@ -30,6 +30,7 @@ mod select_stmt;
 mod subquery_wrap;
 mod text_call;
 mod text_options;
+pub(crate) mod vector_metric;
 mod where_search;
 mod where_type;
 

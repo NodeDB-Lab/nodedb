@@ -15,29 +15,58 @@
 //! vector, fail the statement with a typed [`EvalError`].
 
 use nodedb_types::Value;
-use nodedb_types::vector_distance::{cosine_distance, l2_squared, neg_inner_product};
+use nodedb_types::vector_distance::{DistanceMetric, distance};
 
 use crate::expr::EvalError;
 
 /// The expected-type text an argument error names.
 const NUMERIC_VECTOR: &str = "a numeric vector";
 
-/// A distance between two vectors of equal dimension.
-type Metric = fn(&[f32], &[f32]) -> f32;
-
 pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
-    let (function, metric): (&'static str, Metric) = match name {
-        "vector_distance" => ("vector_distance", l2_squared),
-        "vector_cosine_distance" => ("vector_cosine_distance", cosine_distance),
-        "vector_neg_inner_product" => ("vector_neg_inner_product", neg_inner_product),
-        _ => return None,
+    match name {
+        "vector_distance" => Some(eval_distance("vector_distance", DistanceMetric::L2, args)),
+        "vector_cosine_distance" => Some(eval_distance(
+            "vector_cosine_distance",
+            DistanceMetric::Cosine,
+            args,
+        )),
+        "vector_neg_inner_product" => Some(eval_distance(
+            "vector_neg_inner_product",
+            DistanceMetric::InnerProduct,
+            args,
+        )),
+        "vector_metric_distance" => Some(eval_metric_distance(args)),
+        _ => None,
+    }
+}
+
+fn eval_metric_distance(args: &[Value]) -> Result<Value, EvalError> {
+    let function = "vector_metric_distance";
+    let metric_val = args.get(2).unwrap_or(&Value::Null);
+    let metric = match metric_val {
+        Value::Null => return Ok(Value::Null),
+        Value::String(name) => {
+            DistanceMetric::parse(name).ok_or_else(|| EvalError::ArgumentValue {
+                function,
+                position: 3,
+                reason: format!("unknown distance metric '{name}'"),
+            })?
+        }
+        other => {
+            return Err(EvalError::ArgumentType {
+                function,
+                position: 3,
+                expected: "a metric name string",
+                got: other.type_name(),
+            });
+        }
     };
-    Some(eval_distance(function, metric, args))
+    eval_distance(function, metric, args)
 }
 
 fn eval_distance(
     function: &'static str,
-    metric: Metric,
+    metric: DistanceMetric,
     args: &[Value],
 ) -> Result<Value, EvalError> {
     let left = args.first().unwrap_or(&Value::Null);
@@ -54,7 +83,7 @@ fn eval_distance(
             got: b.len(),
         });
     }
-    Ok(Value::Float(f64::from(metric(&a, &b))))
+    Ok(Value::Float(f64::from(distance(&a, &b, metric))))
 }
 
 /// Read a vector argument: a vector value, an array of numbers, or JSON text
@@ -249,5 +278,70 @@ mod tests {
     #[test]
     fn other_names_are_not_claimed() {
         assert!(try_eval("bm25_score", &[]).is_none());
+    }
+
+    #[test]
+    fn metric_distance_evaluates_all_supported_metrics() {
+        let a = vector(&[1.0, 2.0]);
+        let b = vector(&[3.0, 6.0]);
+        for (metric_name, expected) in [
+            ("l2", DistanceMetric::L2),
+            ("euclidean", DistanceMetric::L2),
+            ("cosine", DistanceMetric::Cosine),
+            ("inner_product", DistanceMetric::InnerProduct),
+            ("ip", DistanceMetric::InnerProduct),
+            ("dot", DistanceMetric::InnerProduct),
+            ("manhattan", DistanceMetric::Manhattan),
+            ("l1", DistanceMetric::Manhattan),
+            ("chebyshev", DistanceMetric::Chebyshev),
+            ("linf", DistanceMetric::Chebyshev),
+            ("hamming", DistanceMetric::Hamming),
+            ("jaccard", DistanceMetric::Jaccard),
+            ("pearson", DistanceMetric::Pearson),
+        ] {
+            let res = try_eval(
+                "vector_metric_distance",
+                &[a.clone(), b.clone(), Value::String(metric_name.into())],
+            )
+            .expect("registered function")
+            .expect("metric result");
+            let expected_val = f64::from(distance(&[1.0_f32, 2.0], &[3.0, 6.0], expected));
+            assert_eq!(res, Value::Float(expected_val), "metric {metric_name}");
+        }
+    }
+
+    #[test]
+    fn metric_distance_rejects_unknown_or_non_string_metric_and_passes_null() {
+        let a = vector(&[1.0, 0.0]);
+        let b = vector(&[0.0, 1.0]);
+        assert_eq!(
+            try_eval(
+                "vector_metric_distance",
+                &[a.clone(), b.clone(), Value::Null]
+            )
+            .expect("registered"),
+            Ok(Value::Null)
+        );
+        assert!(matches!(
+            try_eval(
+                "vector_metric_distance",
+                &[a.clone(), b.clone(), Value::String("bogus".into())]
+            )
+            .expect("registered"),
+            Err(EvalError::ArgumentValue {
+                function: "vector_metric_distance",
+                position: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            try_eval("vector_metric_distance", &[a, b, Value::Integer(42)]).expect("registered"),
+            Err(EvalError::ArgumentType {
+                function: "vector_metric_distance",
+                position: 3,
+                got: "int",
+                ..
+            })
+        ));
     }
 }

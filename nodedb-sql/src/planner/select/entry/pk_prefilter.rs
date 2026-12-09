@@ -262,7 +262,7 @@ mod tests {
             "no declared vector column: the collection-level index"
         );
         assert_eq!(pk_prefilter, Some(vec![SqlValue::String("a".into())]));
-        assert_eq!(top_k, 2);
+        assert_eq!(top_k, Some(2));
     }
 
     /// The prefilter reads the plan's WHERE filters, which

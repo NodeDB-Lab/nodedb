@@ -3,7 +3,6 @@
 //! Vector engine plan builders.
 
 use nodedb_types::protocol::TextFields;
-use nodedb_types::vector_distance::DistanceMetric;
 use nodedb_types::{QualifiedCollection, SurrogateBitmap};
 
 use super::super::DispatchCtx;
@@ -21,7 +20,7 @@ pub(crate) async fn build_search(
         .ok_or_else(|| crate::Error::BadRequest {
             detail: "missing 'query_vector'".to_string(),
         })?;
-    let top_k = fields.top_k.unwrap_or(10) as usize;
+    let top_k = Some(fields.top_k.unwrap_or(10) as usize);
     let ef_search = fields.ef_search.unwrap_or(0) as usize;
     let field_name = fields.field_name.clone().unwrap_or_default();
     // The allowed ids restrict the candidates before ranking: an id bound to
@@ -51,10 +50,8 @@ pub(crate) async fn build_search(
         query_vector: query_vector.clone(),
         top_k,
         ef_search,
-        // The native protocol has no SQL operator context; use the collection
-        // default metric (L2 as the wire sentinel — the Data Plane will apply
-        // the collection-configured metric when these match).
-        metric: DistanceMetric::L2,
+        // Native protocol requests defer metric choice to the collection index config.
+        metric: None,
         filter_bitmap,
         field_name,
         rls_filters: Vec::new(),

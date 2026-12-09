@@ -338,20 +338,12 @@ fn parse_storage_dtype(s: Option<&str>) -> Result<VectorStorageDtype, NodeDbErro
 
 /// Parse a metric string to `DistanceMetric`.
 fn parse_metric(m: &str) -> Result<DistanceMetric, NodeDbError> {
-    match m.to_lowercase().as_str() {
-        "l2" | "euclidean" => Ok(DistanceMetric::L2),
-        "cosine" => Ok(DistanceMetric::Cosine),
-        "ip" | "inner_product" | "innerproduct" | "dot" => Ok(DistanceMetric::InnerProduct),
-        "manhattan" | "l1" => Ok(DistanceMetric::Manhattan),
-        "chebyshev" | "linf" | "l_inf" => Ok(DistanceMetric::Chebyshev),
-        "hamming" => Ok(DistanceMetric::Hamming),
-        "jaccard" => Ok(DistanceMetric::Jaccard),
-        "pearson" => Ok(DistanceMetric::Pearson),
-        other => Err(NodeDbError::bad_request(format!(
-            "unknown distance metric '{other}'; valid values: l2, cosine, ip, manhattan, \
+    DistanceMetric::parse(m).ok_or_else(|| {
+        NodeDbError::bad_request(format!(
+            "unknown distance metric '{m}'; valid values: l2, cosine, ip, manhattan, \
              chebyshev, hamming, jaccard, pearson"
-        ))),
-    }
+        ))
+    })
 }
 
 #[cfg(test)]

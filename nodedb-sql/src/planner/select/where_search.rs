@@ -17,7 +17,7 @@ use sqlparser::ast;
 use super::entry_ann::parse_ann_options;
 use super::helpers::{
     convert_where_to_filters_with_catalog, extract_column_name, extract_float, extract_float_array,
-    extract_func_args, metric_from_func_name,
+    extract_func_args, resolve_vector_search_metric,
 };
 use super::text_call::{TextCall, resolve_text_call};
 use crate::error::{Result, SqlError};
@@ -328,13 +328,14 @@ fn plan_vector_from_where(
         .ef_search_override
         .unwrap_or(DEFAULT_TOP_K * DEFAULT_EF_SEARCH_MULTIPLIER);
 
+    let metric = resolve_vector_search_metric(name, &field, Some(table));
     Ok(Some(SqlPlan::VectorSearch {
         collection: table.name.clone(),
         field,
         query_vector,
-        top_k: DEFAULT_TOP_K,
+        top_k: Some(DEFAULT_TOP_K),
         ef_search,
-        metric: metric_from_func_name(name),
+        metric,
         filters: extra_filter_to_filters(extra_filters, table, catalog)?,
         array_prefilter: None,
         index_prefilter: None,
@@ -525,6 +526,7 @@ mod tests {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::Spatial),
                 text_indexes: None,
+                vector_indexes: None,
             }))
         }
     }

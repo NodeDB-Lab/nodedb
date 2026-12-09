@@ -12,7 +12,7 @@ use sqlparser::ast::{self, FunctionArg, FunctionArguments};
 use super::super::entry_ann::parse_ann_options;
 use super::super::helpers::{
     extract_column_name, extract_float_array, extract_func_args, extract_string_literal,
-    metric_from_func_name, source_projection,
+    resolve_vector_search_metric, source_projection,
 };
 use super::super::text_call::{resolve_table_column, resolve_text_call};
 use super::aliases::function_call_name;
@@ -151,26 +151,16 @@ pub(super) fn try_extract_sort_search(
         }
         _ => {}
     }
-    let (collection, filters, array_prefilter, top_k_default) = match trigger {
+    let (collection, filters, array_prefilter, scan_limit) = match trigger {
         SearchTrigger::VectorSearch => match plan {
             SqlPlan::Scan {
                 collection,
                 filters,
                 limit,
                 ..
-            } => (
-                collection.clone(),
-                filters.clone(),
-                None,
-                limit.unwrap_or(10),
-            ),
+            } => (collection.clone(), filters.clone(), None, *limit),
             SqlPlan::Join { limit, .. } => match extract_vector_join_target(plan) {
-                Some(t) => (
-                    t.vector_collection,
-                    t.filters,
-                    t.array_prefilter,
-                    limit.unwrap_or(10),
-                ),
+                Some(t) => (t.vector_collection, t.filters, t.array_prefilter, *limit),
                 None => return Ok(None),
             },
             _ => return Ok(None),
@@ -184,12 +174,7 @@ pub(super) fn try_extract_sort_search(
                 filters,
                 limit,
                 ..
-            } => (
-                collection.clone(),
-                filters.clone(),
-                None,
-                limit.unwrap_or(10),
-            ),
+            } => (collection.clone(), filters.clone(), None, *limit),
             _ => return Ok(None),
         },
         _ => return Ok(None),
@@ -202,16 +187,22 @@ pub(super) fn try_extract_sort_search(
 
     match trigger {
         SearchTrigger::VectorSearch => {
+            let require_vector_index = name.eq_ignore_ascii_case("__search_vector_distance__");
+            let display_name = if require_vector_index {
+                "vector_distance"
+            } else {
+                name.as_str()
+            };
             let (field, query_arg) = match args.as_slice() {
                 [] => return Ok(None),
                 // A lone column is the searched field with no query vector:
                 // no signature takes it, as PostgreSQL reports `42883`.
                 [ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)] => {
-                    return Err(no_query_vector_error(&name));
+                    return Err(no_query_vector_error(display_name));
                 }
                 // `vector_distance(query)` (the `SEARCH c USING VECTOR(q, k)`
                 // form) searches the collection's default vector column.
-                [query] => (default_vector_field(&name, table)?, query),
+                [query] => (default_vector_field(display_name, table)?, query),
                 // Over one relation, its qualifier is redundant: `t.embedding`
                 // names the `embedding` column.
                 [column, query, ..] => {
@@ -226,19 +217,36 @@ pub(super) fn try_extract_sort_search(
                     (field, query)
                 }
             };
+            // Hand-written `ORDER BY vector_distance(...)` over a collection
+            // known to have no matching vector index falls through to sequential
+            // scan when no ANN options are requested, so exact distances are
+            // computed instead of querying a missing HNSW index. Explicit
+            // `SEARCH ... USING VECTOR(...)` and queries specifying ANN options
+            // (e.g. `quantization => 'sq8'`) keep `VectorSearch` so ANN options
+            // and explicit index checks remain enforced.
+            let has_ann_args = raw_func_args
+                .iter()
+                .any(|arg| !matches!(arg, FunctionArg::Unnamed(_)))
+                || args.len() > 2;
+            if !require_vector_index
+                && !has_ann_args
+                && let Some(table) = table
+                && table.info.has_vector_index(&field) == Some(false)
+            {
+                return Ok(None);
+            }
             let vector = extract_float_array(query_arg)?;
             let ann_options = parse_ann_options(raw_func_args)?;
-            let limit = top_k_default;
             let ef_search = ann_options
                 .ef_search_override
-                .unwrap_or(limit * DEFAULT_EF_SEARCH_MULTIPLIER);
-            let metric = metric_from_func_name(&name);
+                .unwrap_or_else(|| scan_limit.map_or(0, |k| k * DEFAULT_EF_SEARCH_MULTIPLIER));
+            let metric = resolve_vector_search_metric(&name, &field, table);
             let temporal = search_temporal(plan, &collection);
             Ok(Some(SortSearch::Ranked(SqlPlan::VectorSearch {
                 collection,
                 field,
                 query_vector: vector,
-                top_k: limit,
+                top_k: scan_limit,
                 ef_search,
                 metric,
                 filters,
@@ -276,7 +284,7 @@ pub(super) fn try_extract_sort_search(
                 collection,
                 field,
                 query_entries,
-                top_k: top_k_default,
+                top_k: scan_limit.unwrap_or(10),
                 // The scan's WHERE narrows the candidates before the cut.
                 filters,
                 projection: source_projection(plan),

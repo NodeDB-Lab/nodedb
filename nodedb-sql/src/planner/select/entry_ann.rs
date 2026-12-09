@@ -298,6 +298,7 @@ mod tests {
                     partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                     open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                     text_indexes: None,
+                    vector_indexes: None,
                 }))
             } else {
                 Ok(None)
@@ -525,7 +526,7 @@ mod tests {
             panic!("expected VectorSearch plan");
         };
         assert_eq!(ann_options.quantization, Some(VectorQuantization::Sq8));
-        assert_eq!(metric, DistanceMetric::L2);
+        assert_eq!(metric, None);
     }
 
     #[test]
@@ -542,7 +543,7 @@ mod tests {
             panic!("expected VectorSearch plan");
         };
         assert_eq!(ann_options.quantization, Some(VectorQuantization::Sq8));
-        assert_eq!(metric, DistanceMetric::Cosine);
+        assert_eq!(metric, Some(DistanceMetric::Cosine));
     }
 
     #[test]
@@ -559,6 +560,6 @@ mod tests {
             panic!("expected VectorSearch plan");
         };
         assert_eq!(ann_options.quantization, Some(VectorQuantization::Sq8));
-        assert_eq!(metric, DistanceMetric::InnerProduct);
+        assert_eq!(metric, Some(DistanceMetric::InnerProduct));
     }
 }

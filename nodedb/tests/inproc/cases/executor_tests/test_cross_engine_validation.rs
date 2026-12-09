@@ -107,7 +107,7 @@ fn cross_model_query_vector_graph_relational() {
                 "papers",
             ),
             query_vector: vec![5.0f32, 5.0f32.sin(), 5.0f32.cos()],
-            top_k: 3,
+            top_k: Some(3),
             ef_search: 0,
             filter_bitmap: None,
             field_name: String::new(),
@@ -117,7 +117,7 @@ fn cross_model_query_vector_graph_relational() {
             ann_options: Default::default(),
             skip_payload_fetch: false,
             payload_filters: Vec::new(),
-            metric: DistanceMetric::L2,
+            metric: Some(DistanceMetric::L2),
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );

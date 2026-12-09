@@ -274,9 +274,9 @@ async fn search_probe(node: &TestClusterNode, query: Vec<f32>) -> Result<Vec<u32
     let plan = PhysicalPlan::Vector(VectorOp::Search {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
         query_vector: query,
-        top_k: ROWS,
+        top_k: Some(ROWS),
         ef_search: 0,
-        metric: DistanceMetric::Cosine,
+        metric: Some(DistanceMetric::Cosine),
         filter_bitmap: None,
         field_name: FIELD.to_string(),
         rls_filters: Vec::new(),

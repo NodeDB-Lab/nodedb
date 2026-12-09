@@ -120,13 +120,7 @@ impl CoreLoop {
             fields = self.schemaless_vector_field_names(db, tid_u64, params.collection);
         }
         for field in &fields {
-            let key = Self::vector_index_key(db, tid_u64, params.collection, field);
-            let metric = self
-                .vector_collections
-                .get(&key)
-                .map(|c| c.params().metric)
-                .or_else(|| self.vector_params.get(&key).map(|p| p.metric))
-                .unwrap_or(DistanceMetric::L2);
+            let metric = self.resolve_vector_index_metric(db, tid_u64, params.collection, field);
             self.merge_vector_overlay_into_search(
                 VectorMergeParams {
                     txn_id: params.txn_id,

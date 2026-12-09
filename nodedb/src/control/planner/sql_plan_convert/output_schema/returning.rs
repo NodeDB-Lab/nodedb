@@ -102,6 +102,7 @@ mod tests {
                     EngineType::Timeseries,
                 ),
                 text_indexes: None,
+                vector_indexes: None,
             }))
         }
     }

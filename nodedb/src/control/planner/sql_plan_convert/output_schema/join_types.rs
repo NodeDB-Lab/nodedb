@@ -342,6 +342,7 @@ mod tests {
                     EngineType::DocumentStrict,
                 ),
                 text_indexes: None,
+                vector_indexes: None,
             }))
         }
     }

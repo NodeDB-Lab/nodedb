@@ -344,9 +344,9 @@ mod tests {
                 PhysicalPlan::Vector(VectorOp::Search {
                     collection: coll(),
                     query_vector: vec![0.0, 1.0],
-                    top_k: 4,
+                    top_k: Some(4),
                     ef_search: 16,
-                    metric: DistanceMetric::L2,
+                    metric: Some(DistanceMetric::L2),
                     filter_bitmap: None,
                     field_name: "emb".to_string(),
                     rls_filters: Vec::new(),

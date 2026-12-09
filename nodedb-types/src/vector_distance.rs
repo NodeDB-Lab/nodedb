@@ -37,6 +37,37 @@ pub enum DistanceMetric {
     Pearson = 7,
 }
 
+impl DistanceMetric {
+    /// Parse a case-insensitive metric name or alias into a `DistanceMetric`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "l2" | "euclidean" => Some(Self::L2),
+            "cosine" => Some(Self::Cosine),
+            "ip" | "inner_product" | "innerproduct" | "dot" => Some(Self::InnerProduct),
+            "manhattan" | "l1" => Some(Self::Manhattan),
+            "chebyshev" | "linf" | "l_inf" => Some(Self::Chebyshev),
+            "hamming" => Some(Self::Hamming),
+            "jaccard" => Some(Self::Jaccard),
+            "pearson" => Some(Self::Pearson),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name accepted by `parse` and DDL syntax.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::L2 => "l2",
+            Self::Cosine => "cosine",
+            Self::InnerProduct => "inner_product",
+            Self::Manhattan => "manhattan",
+            Self::Chebyshev => "chebyshev",
+            Self::Hamming => "hamming",
+            Self::Jaccard => "jaccard",
+            Self::Pearson => "pearson",
+        }
+    }
+}
+
 /// Euclidean (L2) squared distance.
 #[inline]
 pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {

@@ -18,9 +18,20 @@ const USING_KEYWORD: &str = "USING";
 const VECTOR_KEYWORD: &str = "VECTOR";
 
 pub fn try_rewrite_search_using_vector(sql: &str) -> Option<String> {
+    try_rewrite_search_using_vector_with(sql, "vector_distance")
+}
+
+/// Same as [`try_rewrite_search_using_vector`], emitting `__search_vector_distance__`
+/// so the planner can distinguish explicit `SEARCH ... USING VECTOR(...)` from
+/// hand-written `ORDER BY vector_distance(...)`.
+pub(super) fn try_rewrite_search_using_vector_strict(sql: &str) -> Option<String> {
+    try_rewrite_search_using_vector_with(sql, "__search_vector_distance__")
+}
+
+fn try_rewrite_search_using_vector_with(sql: &str, distance_fn: &str) -> Option<String> {
     let trimmed = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
     let rest = trimmed.trim_start();
-    let (select, consumed) = parse_search_clause(rest, "*")?;
+    let (select, consumed) = parse_search_clause(rest, "*", distance_fn)?;
     // A top-level `SEARCH` clause owns the whole statement; anything past the
     // closing paren is not part of the DSL form and must not be rewritten.
     if !rest.get(consumed..)?.trim().is_empty() {
@@ -36,6 +47,16 @@ pub fn try_rewrite_search_using_vector(sql: &str) -> Option<String> {
 ///
 /// Returns `None` when no occurrence was rewritten.
 pub fn try_rewrite_nested_search_using_vector(sql: &str) -> Option<String> {
+    try_rewrite_nested_search_using_vector_with(sql, "vector_distance")
+}
+
+/// Pipeline variant of [`try_rewrite_nested_search_using_vector`] tagging the
+/// rewritten sort trigger as explicit `SEARCH ... USING VECTOR(...)`.
+pub(super) fn try_rewrite_nested_search_using_vector_strict(sql: &str) -> Option<String> {
+    try_rewrite_nested_search_using_vector_with(sql, "__search_vector_distance__")
+}
+
+fn try_rewrite_nested_search_using_vector_with(sql: &str, distance_fn: &str) -> Option<String> {
     find_ascii_case_insensitive(sql, SEARCH_KEYWORD)?;
 
     let mut out = String::new();
@@ -49,7 +70,8 @@ pub fn try_rewrite_nested_search_using_vector(sql: &str) -> Option<String> {
         let inner_trimmed = inner.trim_start();
         let leading = inner.len() - inner_trimmed.len();
         let projection = sql.get(..open).and_then(in_operand).unwrap_or("*");
-        let Some((select, consumed)) = parse_search_clause(inner_trimmed, projection) else {
+        let Some((select, consumed)) = parse_search_clause(inner_trimmed, projection, distance_fn)
+        else {
             continue;
         };
         out.push_str(sql.get(copied..after_open)?);
@@ -96,7 +118,11 @@ fn trailing_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 ///
 /// Returns the canonical `SELECT` and the number of bytes consumed (through
 /// the clause's closing paren).
-fn parse_search_clause(input: &str, projection: &str) -> Option<(String, usize)> {
+fn parse_search_clause(
+    input: &str,
+    projection: &str,
+    distance_fn: &str,
+) -> Option<(String, usize)> {
     let after_search = keyword_rest(input, SEARCH_KEYWORD)?;
     let (collection, rest) = take_identifier(after_search.trim_start())?;
     let after_using = keyword_rest(rest, USING_KEYWORD)?;
@@ -105,8 +131,8 @@ fn parse_search_clause(input: &str, projection: &str) -> Option<(String, usize)>
     let (field, vector_expr, limit) = split_vector_args(body)?;
 
     let order_by = match field {
-        Some(name) => format!("vector_distance({name}, {vector_expr})"),
-        None => format!("vector_distance({vector_expr})"),
+        Some(name) => format!("{distance_fn}({name}, {vector_expr})"),
+        None => format!("{distance_fn}({vector_expr})"),
     };
     let select = format!("SELECT {projection} FROM {collection} ORDER BY {order_by} LIMIT {limit}");
     let consumed = input.len() - after_vector.len() + consumed_args;

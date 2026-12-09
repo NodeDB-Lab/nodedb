@@ -226,7 +226,7 @@ fn mixed_engine_isolation_no_cross_eviction() {
                 "mixed",
             ),
             query_vector: vec![25.0f32, 0.0, 0.0],
-            top_k: 3,
+            top_k: Some(3),
             ef_search: 0,
             filter_bitmap: None,
             field_name: String::new(),
@@ -236,7 +236,7 @@ fn mixed_engine_isolation_no_cross_eviction() {
             ann_options: Default::default(),
             skip_payload_fetch: false,
             payload_filters: Vec::new(),
-            metric: DistanceMetric::L2,
+            metric: Some(DistanceMetric::L2),
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );
