@@ -124,6 +124,18 @@ impl OriginArrayInbound {
                 ));
             }
         };
+        if let Err(e) = header
+            .snapshot_hlc
+            .validate()
+            .and_then(|()| header.schema_hlc.validate())
+        {
+            warn!(array = %msg.array, error = %e, "array_inbound: snapshot header HLC invalid");
+            return Err(reject(
+                &msg.array,
+                Hlc::ZERO,
+                format!("snapshot header HLC invalid: {e}"),
+            ));
+        }
         let key = (msg.array.clone(), header.snapshot_hlc.to_bytes());
 
         // Authorization deliberately precedes every snapshot-buffer mutation,
@@ -181,13 +193,14 @@ impl OriginArrayInbound {
                 ));
             }
         }
+        let total = header.total_chunks;
         let entry = snapshots.entry(key).or_insert_with(SnapshotAssembly::new);
-        entry.total_chunks = Some(header.total_chunks);
-        entry.header = Some(header.clone());
+        entry.total_chunks = Some(total);
+        entry.header = Some(header);
 
         Ok(InboundOutcome::SnapshotPartial {
             received: entry.chunks.len() as u32,
-            total: header.total_chunks,
+            total,
         })
     }
 
@@ -196,7 +209,14 @@ impl OriginArrayInbound {
         &self,
         msg: &ArraySnapshotChunkMsg,
     ) -> Result<InboundOutcome, ArrayRejectMsg> {
-        let snapshot_hlc = Hlc::from_bytes(&msg.snapshot_hlc_bytes);
+        let snapshot_hlc = Hlc::try_from_bytes(&msg.snapshot_hlc_bytes).map_err(|e| {
+            warn!(array = %msg.array, error = %e, "array_inbound: snapshot chunk HLC invalid");
+            reject(
+                &msg.array,
+                Hlc::ZERO,
+                format!("snapshot chunk HLC invalid: {e}"),
+            )
+        })?;
         let key = (msg.array.clone(), msg.snapshot_hlc_bytes);
 
         // Authorization deliberately precedes every snapshot-buffer mutation,
@@ -309,24 +329,26 @@ impl OriginArrayInbound {
                 entry.payload_bytes += chunk.payload.len();
                 entry.chunks.insert(msg.chunk_index, chunk);
             }
-            let complete = entry.header.as_ref().and_then(|header| {
-                (entry.chunks.len() == header.total_chunks as usize)
-                    .then(|| (header.clone(), entry.chunks.values().cloned().collect()))
-            });
-            if complete.is_some() {
+            let is_complete = entry
+                .header
+                .as_ref()
+                .is_some_and(|header| entry.chunks.len() == header.total_chunks as usize);
+            if is_complete {
                 // The assembly is terminal once complete. Remove it before
                 // decoding/applying so every subsequent failure releases it.
-                snapshots.remove(&key);
+                snapshots.remove(&key).and_then(|removed| {
+                    removed
+                        .header
+                        .map(|header| (header, removed.chunks.into_values().collect()))
+                })
+            } else {
+                None
             }
-            complete
         };
 
         let Some((header, mut chunks)) = assembled else {
             let snapshots = self.lock_snapshots(&msg.array, snapshot_hlc)?;
-            let received = snapshots
-                .get(&key)
-                .map(|e| e.chunks.len() as u32)
-                .unwrap_or(0);
+            let received = snapshots.get(&key).map_or(0, |e| e.chunks.len() as u32);
             return Ok(InboundOutcome::SnapshotPartial {
                 received,
                 total: msg.total_chunks,
@@ -474,5 +496,62 @@ mod tests {
             inbound.handle_snapshot_header(&header(2)),
             Ok(InboundOutcome::SnapshotPartial { .. })
         ));
+    }
+
+    #[test]
+    fn snapshot_header_with_out_of_range_hlc_draws_shape_invalid() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let inbound = writer(dir.path());
+        let invalid = Hlc {
+            physical_ms: nodedb_array::sync::hlc::MAX_PHYSICAL_MS + 1,
+            logical: 0,
+            replica_id: ReplicaId(3),
+        };
+        for (snapshot_hlc, schema_hlc) in [
+            (invalid, Hlc::ZERO),
+            (Hlc::new(1, 0, ReplicaId(3)).expect("hlc"), invalid),
+        ] {
+            let hdr = SnapshotHeader {
+                array: ARRAY.into(),
+                coord_range: CoordRange {
+                    lo: Vec::new(),
+                    hi: Vec::new(),
+                },
+                total_chunks: 1,
+                snapshot_hlc,
+                schema_hlc,
+            };
+            let msg = ArraySnapshotMsg {
+                array: ARRAY.into(),
+                header_payload: zerompk::to_msgpack_vec(&hdr).expect("encode header"),
+            };
+            let reject = inbound
+                .handle_snapshot_header(&msg)
+                .expect_err("invalid HLC in header must reject");
+            assert_eq!(reject.reason, ArrayRejectReason::ShapeInvalid);
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_chunk_with_out_of_range_hlc_draws_shape_invalid() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let inbound = writer(dir.path());
+        let invalid = Hlc {
+            physical_ms: nodedb_array::sync::hlc::MAX_PHYSICAL_MS + 1,
+            logical: 0,
+            replica_id: ReplicaId(3),
+        };
+        let msg = ArraySnapshotChunkMsg {
+            array: ARRAY.into(),
+            snapshot_hlc_bytes: invalid.to_bytes(),
+            chunk_index: 0,
+            total_chunks: 1,
+            payload: vec![1, 2, 3],
+        };
+        let reject = inbound
+            .handle_snapshot_chunk(&msg)
+            .await
+            .expect_err("invalid HLC in chunk must reject");
+        assert_eq!(reject.reason, ArrayRejectReason::ShapeInvalid);
     }
 }

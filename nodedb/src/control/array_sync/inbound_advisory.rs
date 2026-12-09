@@ -24,7 +24,14 @@ impl OriginArrayInbound {
     /// Forwards the ack into the `ArrayAckRegistry` on `SharedState` so the
     /// GC task can compute the min-ack frontier for each array.
     pub fn handle_ack(&self, msg: &ArrayAckMsg) -> Result<InboundOutcome, ArrayAdvisoryRefusedMsg> {
-        let ack_hlc = Hlc::from_bytes(&msg.ack_hlc_bytes);
+        let ack_hlc =
+            Hlc::try_from_bytes(&msg.ack_hlc_bytes).map_err(|error| ArrayAdvisoryRefusedMsg {
+                array: msg.array.clone(),
+                request: ArrayAdvisoryKind::Ack,
+                reason: ArrayRejectReason::ShapeInvalid,
+                detail: format!("invalid ack HLC: {error}"),
+                request_id: None,
+            })?;
         let _authorization = self
             .authorize_array(
                 &msg.array,
@@ -68,7 +75,12 @@ impl OriginArrayInbound {
             detail,
             request_id: Some(msg.request_id),
         };
-        let from_hlc = Hlc::from_bytes(&msg.from_hlc_bytes);
+        let from_hlc = Hlc::try_from_bytes(&msg.from_hlc_bytes).map_err(|error| {
+            refuse(
+                ArrayRejectReason::ShapeInvalid,
+                format!("invalid from_hlc: {error}"),
+            )
+        })?;
         let _authorization = self
             .authorize_array(
                 &msg.array,
@@ -286,5 +298,48 @@ mod tests {
         assert_eq!(refusal.reason, ArrayRejectReason::ArrayUnknown);
         assert_eq!(refusal.request_id, Some(88));
         assert!(delivery.try_recv().is_err());
+    }
+
+    #[test]
+    fn ack_with_out_of_range_hlc_draws_shape_invalid() {
+        let (inbound, _shared, _directory) = inbound_with_opposite_permission(Permission::Write);
+        let invalid_hlc = Hlc {
+            physical_ms: nodedb_array::sync::hlc::MAX_PHYSICAL_MS + 1,
+            logical: 0,
+            replica_id: nodedb_array::sync::replica_id::ReplicaId(1),
+        };
+        let msg = ArrayAckMsg {
+            array: ARRAY.to_owned(),
+            replica_id: 1,
+            ack_hlc_bytes: invalid_hlc.to_bytes(),
+            applied_seq: 0,
+            status: AckStatus::Applied,
+        };
+        let refusal = inbound
+            .handle_ack(&msg)
+            .expect_err("invalid ack HLC must draw refusal");
+        assert_eq!(refusal.reason, ArrayRejectReason::ShapeInvalid);
+        assert_eq!(refusal.request, ArrayAdvisoryKind::Ack);
+    }
+
+    #[test]
+    fn catchup_with_out_of_range_hlc_draws_shape_invalid() {
+        let (inbound, _shared, _directory) = inbound_with_opposite_permission(Permission::Read);
+        let invalid_hlc = Hlc {
+            physical_ms: nodedb_array::sync::hlc::MAX_PHYSICAL_MS + 1,
+            logical: 0,
+            replica_id: nodedb_array::sync::replica_id::ReplicaId(1),
+        };
+        let msg = ArrayCatchupRequestMsg {
+            array: ARRAY.to_owned(),
+            from_hlc_bytes: invalid_hlc.to_bytes(),
+            request_id: 99,
+        };
+        let refusal = inbound
+            .handle_catchup_request(&msg, "invalid-hlc-session")
+            .expect_err("invalid from_hlc must draw refusal");
+        assert_eq!(refusal.reason, ArrayRejectReason::ShapeInvalid);
+        assert_eq!(refusal.request, ArrayAdvisoryKind::CatchupRequest);
+        assert_eq!(refusal.request_id, Some(99));
     }
 }
