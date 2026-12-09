@@ -2,6 +2,7 @@
 
 pub mod crypto;
 pub mod database;
+mod manifest;
 pub mod read;
 pub mod types;
 pub mod verification;
