@@ -351,18 +351,7 @@ pub(crate) async fn apply_delta_and_finalize(
     .await
     {
         Ok(s) => s,
-        Err(e) => {
-            warn!(error = %e, "sync: surrogate assignment failed");
-            let detail = e.to_string();
-            return terminal_reject(
-                delta_msg,
-                detail.clone(),
-                CompensationHint::Custom {
-                    constraint: "surrogate".into(),
-                    detail,
-                },
-            );
-        }
+        Err(e) => return surrogate_error_outcome(delta_msg, &e),
     };
 
     // Server-authoritative provenance: producer_id + epoch come from the
@@ -447,8 +436,7 @@ pub(crate) async fn apply_delta_and_finalize(
 
     let trimmed_ops = dispatch_result
         .as_ref()
-        .map(|outcome| outcome.trimmed_ops)
-        .unwrap_or(0);
+        .map_or(0, |outcome| outcome.trimmed_ops);
 
     // Metered only on the dispatch success path, with the real ops-written
     // count — a failed dispatch (`dispatch_result.is_err()`) applied nothing
@@ -470,6 +458,39 @@ pub(crate) async fn apply_delta_and_finalize(
         ),
         trimmed_ops,
     }
+}
+
+/// Convert a pre-dispatch `assign_surrogate_routed` failure into either a
+/// retryable `Gap` ack (when retryable or when commit outcome is unknown) or a
+/// terminal `DeltaReject`.
+fn surrogate_error_outcome(delta_msg: &DeltaPushMsg, error: &crate::Error) -> DeltaDispatchOutcome {
+    use super::super::super::refusal::{is_retryable_dispatch_error, is_unknown_commit_outcome};
+
+    if (is_retryable_dispatch_error(error) || is_unknown_commit_outcome(error))
+        && !matches!(
+            compensation_hint_for_dispatch_error(error),
+            CompensationHint::RateLimited { .. }
+        )
+    {
+        warn!(
+            error = %error,
+            collection = %delta_msg.collection,
+            doc = %delta_msg.document_id,
+            "sync: surrogate assignment failed retryably; refusing the delta retryably"
+        );
+        return DeltaDispatchOutcome::refused(retryable_binding_refusal(delta_msg));
+    }
+
+    warn!(error = %error, "sync: surrogate assignment failed");
+    let detail = error.to_string();
+    let compensation = match compensation_hint_for_dispatch_error(error) {
+        hint @ CompensationHint::RateLimited { .. } => hint,
+        _ => CompensationHint::Custom {
+            constraint: "surrogate".into(),
+            detail: detail.clone(),
+        },
+    };
+    terminal_reject(delta_msg, detail, compensation)
 }
 
 #[cfg(test)]
@@ -693,5 +714,120 @@ mod tests {
                 expected: delta().seq
             }
         );
+    }
+
+    #[test]
+    fn surrogate_error_outcome_classifies_retryable_and_unknown_as_gap() {
+        let msg = delta();
+        let retryable_errors = [
+            crate::Error::NoLeader {
+                vshard_id: crate::types::VShardId::new(1),
+            },
+            crate::Error::NotLeader {
+                vshard_id: crate::types::VShardId::new(1),
+                leader_node: 2,
+                leader_addr: "10.0.0.2:9000".into(),
+                leader_term: 3,
+            },
+            crate::Error::RetryableRefusal {
+                reason: "link lost".into(),
+            },
+            crate::Error::DeadlineExceeded {
+                request_id: crate::types::RequestId::new(1),
+            },
+            crate::Error::ProposalOutcomeUnknown {
+                group_id: 1,
+                log_index: 7,
+            },
+        ];
+        for err in &retryable_errors {
+            let outcome = surrogate_error_outcome(&msg, err);
+            let frame = outcome.frame.expect("frame");
+            assert_eq!(frame.msg_type, SyncMessageType::DeltaAck, "{err:?}");
+            let ack = frame
+                .decode_body::<nodedb_types::sync::wire::DeltaAckMsg>()
+                .expect("decode ack");
+            assert_eq!(
+                ack.status,
+                nodedb_types::sync::wire::AckStatus::Gap { expected: msg.seq },
+                "{err:?}"
+            );
+        }
+
+        let rate = crate::Error::RateExceeded {
+            gate: "writes".into(),
+            detail: "limit".into(),
+            retry_after_ms: 250,
+        };
+        let rate_frame = surrogate_error_outcome(&msg, &rate).frame.expect("frame");
+        assert_eq!(rate_frame.msg_type, SyncMessageType::DeltaReject);
+        let rate_reject: DeltaRejectMsg = rate_frame.decode_body().expect("reject");
+        assert_eq!(
+            rate_reject.compensation,
+            Some(CompensationHint::RateLimited {
+                retry_after_ms: 250
+            })
+        );
+
+        let terminal = crate::Error::Internal {
+            detail: "fatal".into(),
+        };
+        let term_frame = surrogate_error_outcome(&msg, &terminal)
+            .frame
+            .expect("frame");
+        assert_eq!(term_frame.msg_type, SyncMessageType::DeltaReject);
+        let term_reject: DeltaRejectMsg = term_frame.decode_body().expect("reject");
+        assert!(matches!(
+            term_reject.compensation,
+            Some(CompensationHint::Custom { ref constraint, .. }) if constraint == "surrogate"
+        ));
+    }
+
+    #[tokio::test]
+    async fn apply_delta_and_finalize_returns_gap_ack_when_surrogate_assign_is_not_leader() {
+        let (state, _dir) = state_with_risk(RiskConfig::default());
+        grant_write(&state);
+        let msg = delta();
+        let mut coll = crate::control::security::catalog::StoredCollection::stamped_for_test(
+            3, "notes", "device",
+        );
+        coll.crdt = true;
+        coll.incarnation = msg.collection_incarnation;
+        state
+            .credentials
+            .catalog()
+            .put_collection(DatabaseId::DEFAULT, &coll)
+            .expect("put notes collection");
+
+        let proposer: Arc<crate::control::wal_replication::AsyncRaftProposer> =
+            Arc::new(|_vshard, _key, _bytes, _deadline| {
+                Box::pin(async {
+                    Err(crate::Error::NotLeader {
+                        vshard_id: crate::types::VShardId::new(0),
+                        leader_node: 2,
+                        leader_addr: "10.0.0.2:9000".into(),
+                        leader_term: 4,
+                    })
+                })
+            });
+        crate::control::vshard_admission::install_async_raft_proposer(
+            &state,
+            crate::control::vshard_admission::applying_submit(proposer),
+        )
+        .expect("install proposer");
+
+        let identity = pusher();
+        let outcome = apply_delta_and_finalize(&state, &msg, ack(), session(&identity)).await;
+
+        let frame = outcome.frame.expect("Gap ack frame");
+        assert_eq!(frame.msg_type, SyncMessageType::DeltaAck);
+        let decoded = frame
+            .decode_body::<nodedb_types::sync::wire::DeltaAckMsg>()
+            .expect("decode DeltaAckMsg");
+        assert_eq!(
+            decoded.status,
+            nodedb_types::sync::wire::AckStatus::Gap { expected: msg.seq }
+        );
+        assert_eq!(decoded.applied_seq, msg.seq.saturating_sub(1));
     }
 }
