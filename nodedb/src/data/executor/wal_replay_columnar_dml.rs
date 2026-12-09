@@ -364,6 +364,7 @@ impl CoreLoop {
             let plan = PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: qualified,
                 rows: rows.clone(),
+                expected_versions: Vec::new(),
                 system_from: record.system_from,
                 rls_write_check: replay_check.clone(),
                 returning: None,
@@ -411,6 +412,7 @@ impl CoreLoop {
             let plan = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 collection: qualified,
                 pks: pks.clone(),
+                expected_versions: Vec::new(),
                 system_from: record.system_from,
                 rls_write_check: replay_check.clone(),
                 provenance: record.provenance.clone(),

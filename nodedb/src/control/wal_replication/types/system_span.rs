@@ -37,6 +37,7 @@ impl ReplicatedWrite {
             } => Some(columnar_rows(payload, surrogates.len())),
             Self::ColumnarBulkDml { .. }
             | Self::ColumnarBulkDmlResolved { .. }
+            | Self::ColumnarBulkDmlResolvedChecked { .. }
             | Self::ColumnarTruncate { .. }
             | Self::PointPut { .. }
             | Self::PointInsert { .. }

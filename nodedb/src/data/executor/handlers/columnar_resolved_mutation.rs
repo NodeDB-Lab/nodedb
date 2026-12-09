@@ -47,6 +47,17 @@ pub(in crate::data::executor) struct ColumnarResolvedUpdate<'a> {
     pub rls_filters: &'a [u8],
 }
 
+/// Parameters for [`CoreLoop::execute_columnar_resolved_update_checked`].
+pub struct CheckedColumnarResolvedUpdate<'a> {
+    pub collection: &'a str,
+    pub rows: &'a [(Value, Vec<Value>)],
+    pub expected_versions: &'a [i64],
+    pub system_from: Option<i64>,
+    pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
+    pub returning: Option<&'a ReturningSpec>,
+    pub rls_filters: &'a [u8],
+}
+
 /// Parameters for [`CoreLoop::execute_columnar_resolved_delete`].
 ///
 /// Carries no `rls_write_check`: a delete has no post-image to decide, and the
@@ -59,18 +70,88 @@ pub(in crate::data::executor) struct ColumnarResolvedDelete<'a> {
     pub rls_filters: &'a [u8],
 }
 
+/// Parameters for [`CoreLoop::execute_columnar_resolved_delete_checked`].
+pub struct CheckedColumnarResolvedDelete<'a> {
+    pub collection: &'a str,
+    pub pks: &'a [Value],
+    pub expected_versions: &'a [i64],
+    pub system_from: Option<i64>,
+    pub returning: Option<&'a ReturningSpec>,
+    pub rls_filters: &'a [u8],
+}
+
+fn check_resolved_drift<'a>(
+    engine: &nodedb_columnar::MutationEngine,
+    pks: impl ExactSizeIterator<Item = &'a Value>,
+    expected_versions: Option<&[i64]>,
+    op_name: &str,
+) -> Result<(), ErrorCode> {
+    match expected_versions {
+        Some(versions) => {
+            if pks.len() != versions.len() {
+                return Err(ErrorCode::Internal {
+                    detail: format!(
+                        "columnar resolved {op_name}: row count ({}) differs from expected_versions ({})",
+                        pks.len(),
+                        versions.len()
+                    ),
+                });
+            }
+            for (pk, &expected) in pks.zip(versions) {
+                let pk_bytes = encode_pk(pk);
+                if engine.row_sys_from_by_pk(&pk_bytes) != Some(expected) {
+                    return Err(ErrorCode::OllpRetryRequired);
+                }
+            }
+        }
+        None => {
+            for pk in pks {
+                let pk_bytes = encode_pk(pk);
+                if engine.pk_index().get(&pk_bytes).is_none() {
+                    return Err(ErrorCode::OllpRetryRequired);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl CoreLoop {
+    /// Handle `ColumnarOp::ResolvedUpdate`: apply the shipped `(pk, post_image)`
+    /// rows when every live row version matches `expected_versions`, rejecting
+    /// concurrent PK or non-PK mutations with `OllpRetryRequired`.
+    pub fn execute_columnar_resolved_update_checked(
+        &mut self,
+        task: &ExecutionTask,
+        dml: CheckedColumnarResolvedUpdate<'_>,
+    ) -> Response {
+        let base = ColumnarResolvedUpdate {
+            collection: dml.collection,
+            rows: dml.rows,
+            system_from: dml.system_from,
+            rls_write_check: dml.rls_write_check,
+            returning: dml.returning,
+            rls_filters: dml.rls_filters,
+        };
+        self.execute_columnar_resolved_update_inner(task, base, Some(dml.expected_versions), None)
+    }
+
     /// Handle `ColumnarOp::ResolvedUpdate`: apply exactly the shipped
     /// `(pk, post-image)` rows, no filter scan, no assignment recomputation.
-    ///
-    /// Undo capture mirrors `execute_columnar_update` exactly: it is the same
-    /// delete-old-PK + insert-new-row mutation, so the same pre-image capture
-    /// (tombstoned original's location, replacement's PK, any displaced row)
-    /// applies unchanged.
     pub(in crate::data::executor) fn execute_columnar_resolved_update(
         &mut self,
         task: &ExecutionTask,
         dml: ColumnarResolvedUpdate<'_>,
+        undo_log: Option<&mut Vec<UndoEntry>>,
+    ) -> Response {
+        self.execute_columnar_resolved_update_inner(task, dml, None, undo_log)
+    }
+
+    fn execute_columnar_resolved_update_inner(
+        &mut self,
+        task: &ExecutionTask,
+        dml: ColumnarResolvedUpdate<'_>,
+        expected_versions: Option<&[i64]>,
         undo_log: Option<&mut Vec<UndoEntry>>,
     ) -> Response {
         let ColumnarResolvedUpdate {
@@ -82,6 +163,21 @@ impl CoreLoop {
             rls_filters,
         } = dml;
         debug!(core = self.core_id, %collection, "columnar resolved update");
+
+        if let Some(versions) = expected_versions
+            && versions.len() != rows.len()
+        {
+            return self.response_error(
+                task,
+                ErrorCode::Internal {
+                    detail: format!(
+                        "columnar resolved UPDATE: row count ({}) differs from expected_versions ({})",
+                        rows.len(),
+                        versions.len()
+                    ),
+                },
+            );
+        }
 
         let key = (
             task.request.database_id,
@@ -123,14 +219,14 @@ impl CoreLoop {
             );
         }
 
-        // Drift check BEFORE any mutation: every shipped PK must still exist
-        // in the engine's PK index, or the whole statement is refused with
-        // nothing mutated. See the module doc comment.
-        for (pk, _new_row) in rows {
-            let pk_bytes = encode_pk(pk);
-            if engine.pk_index().get(&pk_bytes).is_none() {
-                return self.response_error(task, ErrorCode::OllpRetryRequired);
-            }
+        // Drift check BEFORE any mutation: verify PK presence and live row version.
+        if let Err(code) = check_resolved_drift(
+            engine,
+            rows.iter().map(|(pk, _)| pk),
+            expected_versions,
+            "UPDATE",
+        ) {
+            return self.response_error(task, code);
         }
 
         // Every shipped post-image meets the declared column rule before the
@@ -220,15 +316,40 @@ impl CoreLoop {
         )
     }
 
+    /// Handle `ColumnarOp::ResolvedDelete`: remove the shipped PKs when every
+    /// live row version matches `expected_versions`, rejecting concurrent PK or
+    /// non-PK mutations with `OllpRetryRequired`.
+    pub fn execute_columnar_resolved_delete_checked(
+        &mut self,
+        task: &ExecutionTask,
+        dml: CheckedColumnarResolvedDelete<'_>,
+    ) -> Response {
+        let base = ColumnarResolvedDelete {
+            collection: dml.collection,
+            pks: dml.pks,
+            system_from: dml.system_from,
+            returning: dml.returning,
+            rls_filters: dml.rls_filters,
+        };
+        self.execute_columnar_resolved_delete_inner(task, base, Some(dml.expected_versions), None)
+    }
+
     /// Handle `ColumnarOp::ResolvedDelete`: remove exactly the shipped PKs,
     /// no filter scan.
-    ///
-    /// Undo capture mirrors `execute_columnar_delete` exactly, and so does the
-    /// close of a bitemporal key at `system_from`.
     pub(in crate::data::executor) fn execute_columnar_resolved_delete(
         &mut self,
         task: &ExecutionTask,
         dml: ColumnarResolvedDelete<'_>,
+        undo_log: Option<&mut Vec<UndoEntry>>,
+    ) -> Response {
+        self.execute_columnar_resolved_delete_inner(task, dml, None, undo_log)
+    }
+
+    fn execute_columnar_resolved_delete_inner(
+        &mut self,
+        task: &ExecutionTask,
+        dml: ColumnarResolvedDelete<'_>,
+        expected_versions: Option<&[i64]>,
         undo_log: Option<&mut Vec<UndoEntry>>,
     ) -> Response {
         let ColumnarResolvedDelete {
@@ -239,6 +360,21 @@ impl CoreLoop {
             rls_filters,
         } = dml;
         debug!(core = self.core_id, %collection, "columnar resolved delete");
+
+        if let Some(versions) = expected_versions
+            && versions.len() != pks.len()
+        {
+            return self.response_error(
+                task,
+                ErrorCode::Internal {
+                    detail: format!(
+                        "columnar resolved DELETE: pk count ({}) differs from expected_versions ({})",
+                        pks.len(),
+                        versions.len()
+                    ),
+                },
+            );
+        }
 
         let key = (
             task.request.database_id,
@@ -280,12 +416,9 @@ impl CoreLoop {
             );
         }
 
-        // Drift check BEFORE any mutation: every shipped PK must still exist.
-        for pk in pks {
-            let pk_bytes = encode_pk(pk);
-            if engine.pk_index().get(&pk_bytes).is_none() {
-                return self.response_error(task, ErrorCode::OllpRetryRequired);
-            }
+        // Drift check BEFORE any mutation: verify PK presence and live row version.
+        if let Err(code) = check_resolved_drift(engine, pks.iter(), expected_versions, "DELETE") {
+            return self.response_error(task, code);
         }
 
         // Read pre-images before tombstoning so RETURNING observes the removed rows.
@@ -1015,5 +1148,273 @@ mod tests {
         assert_eq!(h.core.aggregate_cache.len(), 1);
         assert!(h.core.aggregate_cache.contains_key(&unrelated_key));
         assert_eq!(query_count_and_sum(&mut h.core, &task), (2, Some(130)));
+    }
+
+    fn eq_filter(field: &str, v: i64) -> crate::bridge::scan_filter::ScanFilter {
+        crate::bridge::scan_filter::ScanFilter {
+            field: field.to_string(),
+            op: nodedb_query::scan_filter::FilterOp::Eq,
+            value: Value::Integer(v),
+            clauses: Vec::new(),
+            expr: None,
+        }
+    }
+
+    fn collection_schema(core: &CoreLoop) -> nodedb_types::columnar::ColumnarSchema {
+        let key = (
+            DatabaseId::DEFAULT,
+            TenantId::new(TID),
+            COLLECTION.to_string(),
+        );
+        core.columnar_engines
+            .get(&key)
+            .expect("columnar engine present")
+            .schema()
+            .clone()
+    }
+
+    fn concurrent_non_pk_update(core: &mut CoreLoop, task: &ExecutionTask, id: i64, new_v: i64) {
+        let filter_bytes = zerompk::to_msgpack_vec(&vec![eq_filter("id", id)]).expect("filter");
+        let updates = vec![(
+            "v".to_string(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(
+                nodedb_types::value_to_msgpack(&Value::Integer(new_v)).expect("encode lit"),
+            ),
+        )];
+        let resp = core.execute_columnar_update(
+            task,
+            ColumnarDml {
+                collection: COLLECTION,
+                filter_bytes: &filter_bytes,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: &[],
+            },
+            &updates,
+            None,
+        );
+        assert_eq!(resp.status, crate::bridge::envelope::Status::Ok);
+    }
+
+    #[test]
+    fn concurrent_non_pk_update_triggers_ollp_retry_for_resolved_update() {
+        use crate::data::executor::handlers::columnar_resolve::ResolveVersionedUpdateParams;
+
+        let mut h = make_core();
+        let task = task_for(&h);
+        insert_rows(&mut h.core, &task, vec![row(1, 10), row(2, 20)]);
+        let schema = collection_schema(&h.core);
+
+        let filter = [eq_filter("v", 10)];
+        let updates = vec![(
+            "v".to_string(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(
+                nodedb_types::value_to_msgpack(&Value::Integer(999)).expect("encode lit"),
+            ),
+        )];
+        let (resolved, versions) = h
+            .core
+            .resolve_columnar_update_rows_with_versions(ResolveVersionedUpdateParams {
+                database_id: DatabaseId::DEFAULT,
+                tid: TID,
+                collection: COLLECTION,
+                schema: &schema,
+                filter_predicates: &filter,
+                updates: &updates,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            })
+            .expect("resolve update");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(versions.len(), 1);
+
+        concurrent_non_pk_update(&mut h.core, &task, 1, 200);
+
+        let resp = h.core.execute_columnar_resolved_update_checked(
+            &task,
+            CheckedColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &resolved,
+                expected_versions: &versions,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some(&ErrorCode::OllpRetryRequired)
+        );
+        let mut ids = scan_ids(&mut h.core);
+        ids.sort();
+        assert_eq!(ids, vec![(1, 200), (2, 20)]);
+    }
+
+    #[test]
+    fn concurrent_aba_non_pk_update_triggers_ollp_retry() {
+        use crate::data::executor::handlers::columnar_resolve::ResolveVersionedUpdateParams;
+
+        let mut h = make_core();
+        let task = task_for(&h);
+        insert_rows(&mut h.core, &task, vec![row(1, 10)]);
+        let schema = collection_schema(&h.core);
+
+        let filter = [eq_filter("v", 10)];
+        let updates = vec![(
+            "v".to_string(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(
+                nodedb_types::value_to_msgpack(&Value::Integer(999)).expect("encode lit"),
+            ),
+        )];
+        let (resolved, versions) = h
+            .core
+            .resolve_columnar_update_rows_with_versions(ResolveVersionedUpdateParams {
+                database_id: DatabaseId::DEFAULT,
+                tid: TID,
+                collection: COLLECTION,
+                schema: &schema,
+                filter_predicates: &filter,
+                updates: &updates,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            })
+            .expect("resolve update");
+
+        concurrent_non_pk_update(&mut h.core, &task, 1, 20);
+        concurrent_non_pk_update(&mut h.core, &task, 1, 10);
+
+        let resp = h.core.execute_columnar_resolved_update_checked(
+            &task,
+            CheckedColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &resolved,
+                expected_versions: &versions,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some(&ErrorCode::OllpRetryRequired)
+        );
+        assert_eq!(scan_ids(&mut h.core), vec![(1, 10)]);
+    }
+
+    #[test]
+    fn concurrent_non_pk_update_triggers_ollp_retry_for_resolved_delete() {
+        use crate::data::executor::handlers::columnar_resolve::ResolveVersionedDeleteParams;
+
+        let mut h = make_core();
+        let task = task_for(&h);
+        insert_rows(&mut h.core, &task, vec![row(1, 10), row(2, 20)]);
+        let schema = collection_schema(&h.core);
+
+        let filter = [eq_filter("id", 1)];
+        let (pks, versions) = h
+            .core
+            .resolve_columnar_delete_rows_with_versions(ResolveVersionedDeleteParams {
+                database_id: DatabaseId::DEFAULT,
+                tid: TID,
+                collection: COLLECTION,
+                schema: &schema,
+                filter_predicates: &filter,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            })
+            .expect("resolve delete");
+        assert_eq!(pks.len(), 1);
+
+        concurrent_non_pk_update(&mut h.core, &task, 1, 555);
+
+        let resp = h.core.execute_columnar_resolved_delete_checked(
+            &task,
+            CheckedColumnarResolvedDelete {
+                collection: COLLECTION,
+                pks: &pks,
+                expected_versions: &versions,
+                system_from: None,
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some(&ErrorCode::OllpRetryRequired)
+        );
+        let mut ids = scan_ids(&mut h.core);
+        ids.sort();
+        assert_eq!(ids, vec![(1, 555), (2, 20)]);
+    }
+
+    #[test]
+    fn checked_resolved_update_and_delete_apply_when_versions_match() {
+        use crate::data::executor::handlers::columnar_resolve::{
+            ResolveVersionedDeleteParams, ResolveVersionedUpdateParams,
+        };
+
+        let mut h = make_core();
+        let task = task_for(&h);
+        insert_rows(&mut h.core, &task, vec![row(1, 10), row(2, 20)]);
+        let schema = collection_schema(&h.core);
+
+        let upd_filter = [eq_filter("id", 1)];
+        let updates = vec![(
+            "v".to_string(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(
+                nodedb_types::value_to_msgpack(&Value::Integer(111)).expect("encode lit"),
+            ),
+        )];
+        let (resolved, upd_versions) = h
+            .core
+            .resolve_columnar_update_rows_with_versions(ResolveVersionedUpdateParams {
+                database_id: DatabaseId::DEFAULT,
+                tid: TID,
+                collection: COLLECTION,
+                schema: &schema,
+                filter_predicates: &upd_filter,
+                updates: &updates,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            })
+            .expect("resolve update");
+        let upd_resp = h.core.execute_columnar_resolved_update_checked(
+            &task,
+            CheckedColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &resolved,
+                expected_versions: &upd_versions,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(upd_resp.status, crate::bridge::envelope::Status::Ok);
+
+        let del_filter = [eq_filter("id", 2)];
+        let (pks, del_versions) = h
+            .core
+            .resolve_columnar_delete_rows_with_versions(ResolveVersionedDeleteParams {
+                database_id: DatabaseId::DEFAULT,
+                tid: TID,
+                collection: COLLECTION,
+                schema: &schema,
+                filter_predicates: &del_filter,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            })
+            .expect("resolve delete");
+        let del_resp = h.core.execute_columnar_resolved_delete_checked(
+            &task,
+            CheckedColumnarResolvedDelete {
+                collection: COLLECTION,
+                pks: &pks,
+                expected_versions: &del_versions,
+                system_from: None,
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(del_resp.status, crate::bridge::envelope::Status::Ok);
+        assert_eq!(scan_ids(&mut h.core), vec![(1, 111)]);
     }
 }

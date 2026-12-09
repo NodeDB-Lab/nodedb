@@ -166,8 +166,8 @@ impl EngineWriteResolver for DocumentWriteResolver {
                 response_payload,
                 rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
             })),
-            ResolvedRows::Update(_)
-            | ResolvedRows::Delete(_)
+            ResolvedRows::Update { .. }
+            | ResolvedRows::Delete { .. }
             | ResolvedRows::Kv { .. }
             | ResolvedRows::Vector { .. }
             | ResolvedRows::Timeseries { .. }

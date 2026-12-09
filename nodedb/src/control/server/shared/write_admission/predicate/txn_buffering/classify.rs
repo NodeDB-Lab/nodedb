@@ -1667,6 +1667,7 @@ mod tests {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 rows: Vec::new(),
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
                 returning: None,
@@ -1675,6 +1676,7 @@ mod tests {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 pks: Vec::new(),
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
                 provenance: None,

@@ -25,6 +25,7 @@ pub(super) struct ColumnarBulkDmlResolvedWire<'a> {
     pub collection: &'a str,
     pub is_update: bool,
     pub rows: &'a [super::super::types::ColumnarResolvedRow],
+    pub expected_versions: &'a [i64],
     pub provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
     pub returning: Option<ReturningSpec>,
     pub rls_filters: &'a [u8],
@@ -185,6 +186,7 @@ pub(super) fn bulk_dml_resolved(
                 collection.to_owned(),
             )?,
             rows: decoded,
+            expected_versions: wire.expected_versions.to_vec(),
             system_from: None,
             rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
             returning: wire.returning,
@@ -202,6 +204,7 @@ pub(super) fn bulk_dml_resolved(
                 collection.to_owned(),
             )?,
             pks,
+            expected_versions: wire.expected_versions.to_vec(),
             system_from: None,
             rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
             provenance,
@@ -323,6 +326,7 @@ mod tests {
         let plan = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
             pks: pks.clone(),
+            expected_versions: Vec::new(),
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             provenance: Some(sync_provenance()),
@@ -404,12 +408,14 @@ mod tests {
                     nodedb_types::Value::String("x".into()),
                 ],
             )],
+            expected_versions: vec![42],
             system_from: None,
             rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
             returning: Some(spec.clone()),
             rls_filters: rls_filters.clone(),
         });
         let PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+            expected_versions,
             returning,
             rls_filters: decoded_filters,
             ..
@@ -417,12 +423,14 @@ mod tests {
         else {
             panic!("decoded to the wrong shape");
         };
+        assert_eq!(expected_versions, vec![42]);
         assert_eq!(returning, Some(spec.clone()));
         assert_eq!(decoded_filters, rls_filters);
 
         let resolved_delete = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
             pks: vec![nodedb_types::Value::Integer(1)],
+            expected_versions: vec![77],
             system_from: None,
             rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
             provenance: None,
@@ -430,6 +438,7 @@ mod tests {
             rls_filters: rls_filters.clone(),
         });
         let PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+            expected_versions,
             returning,
             rls_filters: decoded_filters,
             ..
@@ -437,6 +446,7 @@ mod tests {
         else {
             panic!("decoded to the wrong shape");
         };
+        assert_eq!(expected_versions, vec![77]);
         assert_eq!(returning, Some(spec));
         assert_eq!(decoded_filters, rls_filters);
     }

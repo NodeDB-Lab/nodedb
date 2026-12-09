@@ -17,6 +17,13 @@ impl MutationEngine {
         self.versions.get(&loc.segment_id)?.sys_from(loc.row_index)
     }
 
+    /// `sys_from` of the currently bound live row for `pk_bytes`, or `None`
+    /// when `pk_bytes` is unbound or has no stamp.
+    pub fn row_sys_from_by_pk(&self, pk_bytes: &[u8]) -> Option<i64> {
+        let loc = self.pk_index.get(pk_bytes).copied()?;
+        self.sys_from_at(loc)
+    }
+
     /// `sys_to` of the row at `loc`. `None` while the row is open, and
     /// after a purge removed it.
     pub fn sys_to_at(&self, loc: RowLocation) -> Option<i64> {
@@ -153,5 +160,50 @@ impl MutationEngine {
             stamps.reopen(loc.row_index);
         }
         self.chains.remove(pk, loc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+    use nodedb_types::value::Value;
+
+    use crate::mutation::engine::MutationEngine;
+    use crate::pk_index::encode_pk;
+
+    #[test]
+    fn row_sys_from_by_pk_tracks_updates_and_flushes() {
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::required("v", ColumnType::Int64),
+        ])
+        .expect("schema");
+        let mut engine = MutationEngine::new("t".into(), schema);
+        let pk = encode_pk(&Value::Integer(1));
+        assert_eq!(engine.row_sys_from_by_pk(&pk), None);
+
+        engine
+            .insert(&[Value::Integer(1), Value::Integer(10)], 10)
+            .expect("insert");
+        assert_eq!(engine.row_sys_from_by_pk(&pk), Some(10));
+
+        let seg_id = engine.next_segment_id();
+        let _ = engine.memtable_mut().drain();
+        engine.on_memtable_flushed(seg_id).expect("flush");
+        assert_eq!(engine.row_sys_from_by_pk(&pk), Some(10));
+
+        // Non-PK update bumps sys_from even when stamp <= prior stamp.
+        engine
+            .update(
+                &Value::Integer(1),
+                &[Value::Integer(1), Value::Integer(20)],
+                None,
+                10,
+            )
+            .expect("update");
+        assert_eq!(engine.row_sys_from_by_pk(&pk), Some(11));
+
+        engine.delete(&Value::Integer(1), 12).expect("delete");
+        assert_eq!(engine.row_sys_from_by_pk(&pk), None);
     }
 }

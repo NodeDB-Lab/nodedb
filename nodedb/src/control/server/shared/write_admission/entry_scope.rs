@@ -158,6 +158,7 @@ pub(super) fn entry_scope(
         | ReplicatedWrite::DropVectorIndex { .. }
         | ReplicatedWrite::ApplyBalanceDelta { .. }
         | ReplicatedWrite::ColumnarBulkDmlResolved { .. }
+        | ReplicatedWrite::ColumnarBulkDmlResolvedChecked { .. }
         | ReplicatedWrite::ColumnarTruncate { .. }
         | ReplicatedWrite::TimeseriesTruncate { .. }
         | ReplicatedWrite::TimeseriesAggregateRefresh { .. }

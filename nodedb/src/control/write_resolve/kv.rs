@@ -217,8 +217,8 @@ impl EngineWriteResolver for KvWriteResolver {
                 response_payload,
                 rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
             })),
-            ResolvedRows::Update(_)
-            | ResolvedRows::Delete(_)
+            ResolvedRows::Update { .. }
+            | ResolvedRows::Delete { .. }
             | ResolvedRows::Document { .. }
             | ResolvedRows::Vector { .. }
             | ResolvedRows::Timeseries { .. }

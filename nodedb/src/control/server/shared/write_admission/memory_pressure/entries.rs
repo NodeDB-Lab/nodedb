@@ -120,6 +120,11 @@ pub(super) fn entry_pressure_engines(
             collection,
             is_update: true,
             ..
+        }
+        | ReplicatedWrite::ColumnarBulkDmlResolvedChecked {
+            collection,
+            is_update: true,
+            ..
         } => {
             push_columnar_collection_engines(state, database_id, tenant_id, collection, out)?;
         }
@@ -170,6 +175,9 @@ pub(super) fn entry_pressure_engines(
             is_update: false, ..
         }
         | ReplicatedWrite::ColumnarBulkDmlResolved {
+            is_update: false, ..
+        }
+        | ReplicatedWrite::ColumnarBulkDmlResolvedChecked {
             is_update: false, ..
         }
         | ReplicatedWrite::VectorDelete { .. }

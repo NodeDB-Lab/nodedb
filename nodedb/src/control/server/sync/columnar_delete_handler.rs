@@ -107,6 +107,7 @@ impl ColumnarDeleteDispatcher for SharedStateColumnarDeleteDispatcher<'_> {
             ColumnarDeleteWrite::Keys(pks) => ColumnarOp::ResolvedDelete {
                 collection: qualified,
                 pks,
+                expected_versions: Vec::new(),
                 system_from: None,
                 // Inject Origin's write RLS + permission tree against the
                 // sync session's auth before dispatch so the Data Plane sync

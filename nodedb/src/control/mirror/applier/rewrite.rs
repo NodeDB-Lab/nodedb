@@ -129,6 +129,7 @@ pub(super) fn classify_write(write: &ReplicatedWrite) -> WriteClass<'_> {
         | ReplicatedWrite::DropVectorIndex { .. }
         | ReplicatedWrite::ApplyBalanceDelta { .. }
         | ReplicatedWrite::ColumnarBulkDmlResolved { .. }
+        | ReplicatedWrite::ColumnarBulkDmlResolvedChecked { .. }
         | ReplicatedWrite::ColumnarTruncate { .. }
         | ReplicatedWrite::TimeseriesTruncate { .. }
         | ReplicatedWrite::TimeseriesAggregateRefresh { .. }

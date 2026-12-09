@@ -1284,6 +1284,7 @@ mod tests {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: coll.clone(),
                 rows: Vec::new(),
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check: rls_write_check.clone(),
                 returning: None,
@@ -1292,6 +1293,7 @@ mod tests {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 collection: coll.clone(),
                 pks: Vec::new(),
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check: rls_write_check.clone(),
                 provenance: None,

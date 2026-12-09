@@ -99,6 +99,7 @@ impl CoreLoop {
             ColumnarOp::ResolvedUpdate {
                 collection,
                 rows,
+                expected_versions: _,
                 system_from: _,
                 rls_write_check,
                 returning,
@@ -115,6 +116,7 @@ impl CoreLoop {
             ColumnarOp::ResolvedDelete {
                 collection,
                 pks,
+                expected_versions: _,
                 system_from: _,
                 rls_write_check: _,
                 // Sync frames dispatch outside any transaction, so a staged

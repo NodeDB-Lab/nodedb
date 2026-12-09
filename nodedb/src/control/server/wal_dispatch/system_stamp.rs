@@ -285,6 +285,7 @@ mod tests {
         let mut replicated = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "m"),
             pks: vec![Value::Integer(1)],
+            expected_versions: Vec::new(),
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             provenance: None,

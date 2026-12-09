@@ -277,6 +277,10 @@ pub enum ColumnarOp {
         /// (primary key, full post-image) for each row the Control Plane
         /// resolved and the write policy admitted.
         rows: Vec<(nodedb_types::Value, Vec<nodedb_types::Value>)>,
+        /// Live `sys_from` ordinal captured for each row during resolve, used
+        /// at apply time to reject concurrent drift with `OllpRetryRequired`.
+        #[serde(default)]
+        expected_versions: Vec<i64>,
         /// System-time ordinal every new version this update writes to a
         /// bitemporal collection stamps in `_ts_system`, raised one above its
         /// key's bound row when that row sits at or above it. The write
@@ -308,6 +312,10 @@ pub enum ColumnarOp {
         collection: QualifiedCollection,
         /// Primary key of each row the write policy admitted for removal.
         pks: Vec<nodedb_types::Value>,
+        /// Live `sys_from` ordinal captured for each row during resolve, used
+        /// at apply time to reject concurrent drift with `OllpRetryRequired`.
+        #[serde(default)]
+        expected_versions: Vec<i64>,
         /// System-time ordinal at which a delete on a bitemporal collection
         /// closes each removed key: the stamp of the tombstone version it
         /// appends, raised one above the key's bound row when that row sits

@@ -259,6 +259,15 @@ fn all_write_variants_serialize() {
             returning: None,
             rls_filters: Vec::new(),
         },
+        ReplicatedWrite::ColumnarBulkDmlResolvedChecked {
+            collection: "cols".into(),
+            is_update: true,
+            rows: Vec::new(),
+            expected_versions: vec![11],
+            provenance: None,
+            returning: None,
+            rls_filters: Vec::new(),
+        },
     ];
 
     for write in writes {
