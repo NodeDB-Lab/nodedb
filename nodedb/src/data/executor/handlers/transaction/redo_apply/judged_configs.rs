@@ -16,16 +16,16 @@
 //! the core's current storage mode: the stored bytes are in that mode.
 //!
 //! Row bodies derive under a second decoded config, the install config, in
-//! the validate and the install alike. It takes the pin's storage mode when
-//! its kind is the core's current kind.
-//! Otherwise it takes the current mode: a CONVERT applies in data-log order.
+//! the validate and the install alike. It keeps the pin's storage mode when
+//! `current` matches its kind or is absent. Otherwise it takes `current`'s
+//! mode: a CONVERT applies in data-log order.
 
 use std::cell::OnceCell;
 use std::mem::size_of;
 use std::sync::Arc;
 
 use nodedb_crs::CustomCrsSet;
-use nodedb_physical::physical_plan::{ConfigPin, CrsPin, RedoPins, StorageMode, pin_digest};
+use nodedb_physical::physical_plan::{ConfigPin, CrsPin, RedoPins, pin_digest};
 
 use crate::data::executor::core_loop::doc_config_key::DocConfigRef;
 use crate::data::executor::core_loop::state_types::DocConfigs;
@@ -331,8 +331,8 @@ fn judged_for_validate(
 }
 
 /// The config an install derives row bodies under: `pin` over `current`.
-/// It keeps the pin's storage mode only when its kind is the current kind.
-/// A core with no current config holds schemaless rows.
+/// It keeps the pin's storage mode when `current` matches its kind or is
+/// absent (e.g., a soft-dropped collection).
 fn judged_for_install(
     current: Option<&CollectionConfig>,
     pin: &ConfigPin,
@@ -343,7 +343,7 @@ fn judged_for_install(
     let pinned_kind = std::mem::discriminant(&judged.storage_mode);
     let same_kind = match current_mode {
         Some(mode) => std::mem::discriminant(mode) == pinned_kind,
-        None => matches!(judged.storage_mode, StorageMode::Schemaless),
+        None => true,
     };
     if !same_kind {
         judged.storage_mode = current_mode.cloned().unwrap_or_default();
@@ -520,9 +520,9 @@ mod tests {
             .expect("install config")
     }
 
-    /// The install config keeps the pin's storage mode only when its kind
-    /// is the core's current kind. The validate config keeps the current
-    /// mode always.
+    /// The install config keeps the pin's storage mode when its kind matches
+    /// the core's current kind or when `current` is absent. The validate config
+    /// keeps the current mode always.
     #[test]
     fn the_install_config_takes_the_pinned_mode_of_the_current_kind() {
         let current_mode = strict(&["a", "b"]);
@@ -545,10 +545,23 @@ mod tests {
         let installed = install_lookup(&other_kind, &configs).expect("install config");
         assert_eq!(installed.storage_mode, current_mode);
 
-        let unregistered = view(pin_with(pinned_mode));
+        let unregistered = view(pin_with(pinned_mode.clone()));
         let none = DocConfigs::new();
         let installed = install_lookup(&unregistered, &none).expect("install config");
-        assert_eq!(installed.storage_mode, StorageMode::Schemaless);
+        assert_eq!(installed.storage_mode, pinned_mode);
+    }
+
+    /// When `current` is absent (such as after a soft `DROP COLLECTION`), the
+    /// install config preserves the pin's storage mode (`Strict` or
+    /// `Schemaless`).
+    #[test]
+    fn an_unregistered_or_dropped_collection_keeps_its_pinned_mode() {
+        let none = DocConfigs::new();
+        for pinned_mode in [strict(&["id", "name"]), StorageMode::Schemaless] {
+            let judged = view(pin_with(pinned_mode.clone()));
+            let installed = install_lookup(&judged, &none).expect("install config");
+            assert_eq!(installed.storage_mode, pinned_mode);
+        }
     }
 
     /// Priming decodes every install config, and a malformed pin is kept

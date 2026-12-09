@@ -46,6 +46,9 @@ pub struct SpawnCoreParams<'a> {
     /// so strict (Binary Tuple) collections redo-replay through their real
     /// schema instead of falling through to the raw-MessagePack fallback.
     pub doc_config_seed: Arc<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>>,
+    /// Catalog-sourced schemas of soft-dropped collections, consulted during
+    /// WAL replay only and cleared once replay finishes.
+    pub dropped_doc_config_seed: Arc<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>>,
     /// Catalog-sourced vector-index build parameters, applied before
     /// `replay_all_wal` (seed `vector_params` + `index_configs`) and again
     /// after it (rebuild the HNSW from the durable store), so vector search

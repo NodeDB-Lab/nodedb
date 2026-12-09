@@ -99,7 +99,11 @@ impl CoreLoop {
         collection: &str,
     ) -> SparseBodyFormat {
         let key = (database_id, tenant_id, collection.to_string());
-        let Some(config) = self.doc_configs.get(&key) else {
+        let Some(config) = self
+            .doc_configs
+            .get(&key)
+            .or_else(|| self.replay_dropped_doc_config(&key))
+        else {
             return SparseBodyFormat::Document;
         };
         if config.vector_primary.is_some() {

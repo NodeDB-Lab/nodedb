@@ -24,5 +24,5 @@ pub(super) use encode::{
     bytes_to_binary_tuple, bytes_to_binary_tuple_bitemporal, value_to_binary_tuple,
     value_to_binary_tuple_bitemporal,
 };
-pub(crate) use render::strict_row_to_msgpack;
+pub(crate) use render::{StrictImageFault, strict_row_to_msgpack};
 pub(crate) use reserved::refuse_reserved_strict_field;

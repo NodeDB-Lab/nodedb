@@ -24,6 +24,7 @@ use crate::data::executor::core_loop::CoreLoop;
 pub(super) fn seed_catalog_state(
     core: &mut CoreLoop,
     doc_config_seed: &[crate::data::executor::core_loop::DocConfigSeedEntry],
+    dropped_doc_config_seed: &[crate::data::executor::core_loop::DocConfigSeedEntry],
     vector_index_param_seed: &[nodedb_types::StoredVectorIndexParams],
     columnar_schema_seed: &[(
         crate::types::DatabaseId,
@@ -48,6 +49,7 @@ pub(super) fn seed_catalog_state(
     // re-persisted as raw MessagePack, corrupting the strict
     // store's O(1) field layout.
     core.seed_doc_configs(doc_config_seed);
+    core.seed_dropped_doc_configs(dropped_doc_config_seed);
 
     // Seed vector-index config from the durable catalog BEFORE
     // WAL replay. The `CREATE VECTOR INDEX` parameters otherwise

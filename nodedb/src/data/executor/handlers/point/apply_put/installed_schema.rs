@@ -214,22 +214,26 @@ impl CoreLoop {
         &self,
         key: &(DatabaseId, TenantId, String),
     ) -> crate::Result<Arc<StorageMode>> {
-        let schemaless = StorageMode::Schemaless;
-        let mode = self
-            .judged_doc_config(key)
-            .map(|config| &config.storage_mode)
-            .unwrap_or(&schemaless);
+        let mode: Cow<'_, StorageMode> = if let Some(config) = self.judged_doc_config(key) {
+            Cow::Borrowed(&config.storage_mode)
+        } else if let Some(layout_mode) = self.row_layout_storage_mode(key) {
+            Cow::Owned(layout_mode)
+        } else if let Some(config) = self.install_doc_config(key)? {
+            Cow::Borrowed(&config.storage_mode)
+        } else {
+            Cow::Borrowed(&StorageMode::Schemaless)
+        };
         let mut schemas = self
             .apply_scope
             .storage_schemas
             .try_borrow_mut()
             .map_err(|_| invalid("storage witness cache is already borrowed"))?;
         if let Some(schema) = schemas.get(key)
-            && &**schema == mode
+            && schema.as_ref() == mode.as_ref()
         {
             return Ok(Arc::clone(schema));
         }
-        let schema = Arc::new(mode.clone());
+        let schema = Arc::new(mode.into_owned());
         schemas.insert(key.clone(), Arc::clone(&schema));
         Ok(schema)
     }
