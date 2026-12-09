@@ -121,6 +121,9 @@ pub fn split(input: &Geometry, blade: &Geometry) -> Result<Geometry, SpatialErro
 
 /// Cut one line at every blade point on it and every blade crossing.
 fn split_line(line: &[[f64; 2]], blade: &Blade) -> Vec<Vec<[f64; 2]>> {
+    if line.len() < 2 {
+        return Vec::new();
+    }
     let mut cuts: Vec<(usize, f64)> = Vec::new();
     for (i, w) in line.windows(2).enumerate() {
         for p in &blade.points {
@@ -447,5 +450,21 @@ mod tests {
     #[test]
     fn point_input_is_refused() {
         assert!(split(&Geometry::point(0.0, 0.0), &square()).is_err());
+    }
+
+    #[test]
+    fn multiline_with_empty_member_splits_non_empty_members() {
+        let multi = Geometry::MultiLineString {
+            coordinates: vec![vec![], vec![[5.0, 0.0]], vec![[0.0, 0.0], [10.0, 0.0]]],
+        };
+        let blade = Geometry::point(4.0, 0.0);
+        let parts = members(split(&multi, &blade).unwrap());
+        assert_eq!(
+            parts,
+            vec![
+                Geometry::line_string(vec![[0.0, 0.0], [4.0, 0.0]]),
+                Geometry::line_string(vec![[4.0, 0.0], [10.0, 0.0]]),
+            ]
+        );
     }
 }
