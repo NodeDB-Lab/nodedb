@@ -285,7 +285,7 @@ impl KvEngine {
         let expire_at = if ttl_ms > 0 {
             // Explicit TTL: install the caller-resolved absolute instant if
             // given (replay), otherwise derive it live.
-            expire_override.unwrap_or(now_ms + ttl_ms)
+            expire_override.unwrap_or_else(|| now_ms.saturating_add(ttl_ms))
         } else if let Some(ref meta) = old_meta {
             // Existing key, preserve TTL.
             meta.expire_at_ms

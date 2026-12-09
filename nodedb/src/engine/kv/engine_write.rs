@@ -93,7 +93,7 @@ impl KvEngine {
     /// [`KvWriteRefusal`] and writes nothing.
     pub fn put(&mut self, params: KvPutParams<'_>) -> Result<Option<Vec<u8>>, KvWriteRefusal> {
         let expire_at = if params.ttl_ms > 0 {
-            params.now_ms + params.ttl_ms
+            params.now_ms.saturating_add(params.ttl_ms)
         } else {
             NO_EXPIRY
         };
@@ -345,7 +345,13 @@ impl KvEngine {
         ttl_ms: u64,
         now_ms: u64,
     ) -> bool {
-        self.expire_resolved(database_id, tenant_id, collection, key, now_ms + ttl_ms)
+        self.expire_resolved(
+            database_id,
+            tenant_id,
+            collection,
+            key,
+            now_ms.saturating_add(ttl_ms),
+        )
     }
 
     /// EXPIRE installing an already-resolved absolute expiry instant.
