@@ -644,6 +644,7 @@ mod subquery_in_exists_select_list_588;
 mod superuser_guard;
 mod sync_push_write_policy;
 mod tenant_boundary_512;
+mod tenant_quota_32_bit;
 mod timeseries_aggregate_derived_reads;
 mod timeseries_aggregate_order;
 mod timeseries_aggregate_output_shape;

@@ -98,12 +98,12 @@ pub async fn alter_tenant(
         "max_memory_bytes" => record.max_memory_bytes = value,
         "max_storage_bytes" => record.max_storage_bytes = value,
         "max_spill_bytes" => record.max_spill_bytes = value,
-        "max_concurrent_requests" => record.max_concurrent_requests = value as u32,
-        "max_qps" => record.max_qps = value as u32,
-        "max_vector_dim" => record.max_vector_dim = value as u32,
-        "max_graph_depth" => record.max_graph_depth = value as u32,
+        "max_concurrent_requests" => record.max_concurrent_requests = quota_u32(&field, value)?,
+        "max_qps" => record.max_qps = quota_u32(&field, value)?,
+        "max_vector_dim" => record.max_vector_dim = quota_u32(&field, value)?,
+        "max_graph_depth" => record.max_graph_depth = quota_u32(&field, value)?,
         "deactivated_collection_retention_days" => {
-            record.deactivated_collection_retention_days = Some(value as u32);
+            record.deactivated_collection_retention_days = Some(quota_u32(&field, value)?);
         }
         other => {
             return Err(ddl_err(
@@ -144,4 +144,27 @@ pub async fn alter_tenant(
     );
 
     Ok(status("ALTER TENANT"))
+}
+
+/// A quota field that holds 32 bits. A larger value is refused: a cast would
+/// wrap it to a small number, or zero.
+fn quota_u32(field: &str, value: u64) -> Result<u32, DdlError> {
+    u32::try_from(value).map_err(|_| {
+        ddl_err(
+            "22003",
+            format!("quota {field} must be at most {}, got {value}", u32::MAX),
+        )
+    })
+}
+
+#[cfg(test)]
+mod quota_cast_tests {
+    use super::*;
+
+    #[test]
+    fn a_quota_above_32_bits_is_refused_not_wrapped() {
+        assert_eq!(quota_u32("max_qps", 4_294_967_295).unwrap(), u32::MAX);
+        assert!(quota_u32("max_qps", 4_294_967_296).is_err());
+        assert!(quota_u32("max_qps", u64::MAX).is_err());
+    }
 }
