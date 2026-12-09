@@ -16,6 +16,6 @@ mod selector;
 
 pub use context::EvalContext;
 pub use helpers::{group_key, group_labels, labels_key, match_key};
-pub use query::{evaluate_instant, evaluate_range};
+pub use query::{check_range_points, evaluate_instant, evaluate_range};
 
 pub(crate) use dispatch::eval;

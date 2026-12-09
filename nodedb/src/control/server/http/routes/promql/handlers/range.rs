@@ -69,6 +69,7 @@ pub async fn range_query(
         series: series.into(),
         timestamp_ms: query.start_ms,
         lookback_ms,
+        max_points_per_series: tuning.max_points_per_series,
     };
     match promql::evaluate_range(
         &ctx,
@@ -91,18 +92,7 @@ fn parse_range_query(
     let start_ms = params.time_ms("start")?.ok_or_else(|| missing("start"))?;
     let end_ms = params.time_ms("end")?.ok_or_else(|| missing("end"))?;
     let step_ms = parse_step(params.required("step")?)?;
-    if end_ms < start_ms {
-        return Err(PromqlError::BadParameter {
-            param: "end".to_owned(),
-            detail: "end timestamp must not be before start time".to_owned(),
-        });
-    }
-    let points = (end_ms - start_ms) / step_ms + 1;
-    if !usize::try_from(points).is_ok_and(|p| p <= max_points_per_series) {
-        return Err(PromqlError::TooManyPoints {
-            limit: max_points_per_series,
-        });
-    }
+    promql::check_range_points(start_ms, end_ms, step_ms, max_points_per_series)?;
     Ok(RangeQuery {
         expr,
         start_ms,
@@ -136,6 +126,12 @@ mod tests {
     fn too_many_points_is_refused() {
         let err = parse_range_query(&params("query=up&start=0&end=100&step=1"), 10).unwrap_err();
         assert!(matches!(err, PromqlError::TooManyPoints { limit: 10 }));
+        let huge = parse_range_query(
+            &params("query=up&start=-9000000000000000&end=9000000000000000&step=1"),
+            100,
+        )
+        .unwrap_err();
+        assert!(matches!(huge, PromqlError::TooManyPoints { limit: 100 }));
     }
 
     #[test]

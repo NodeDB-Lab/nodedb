@@ -6,6 +6,7 @@
 //! vectors, and the JSON response envelope.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// Default lookback delta in milliseconds (5 minutes).
 ///
@@ -13,6 +14,9 @@ use std::collections::BTreeMap;
 /// "current" if its timestamp is within this window before the evaluation
 /// timestamp. Matches Prometheus default.
 pub const DEFAULT_LOOKBACK_MS: i64 = 300_000;
+
+/// Default maximum points per series in a range evaluation or subquery.
+pub const DEFAULT_MAX_POINTS_PER_SERIES: usize = 11_000;
 
 /// Ordered label set. BTreeMap ensures deterministic serialization.
 pub type Labels = BTreeMap<String, String>;
@@ -127,7 +131,7 @@ impl PromResult {
 fn write_value_json(out: &mut String, val: &Value) {
     match val {
         Value::Scalar(v, ts) => {
-            out.push_str(&format!("[{},\"{}\"]", *ts as f64 / 1000.0, format_f64(*v)));
+            let _ = write!(out, "[{},\"{}\"]", *ts as f64 / 1000.0, format_f64(*v));
         }
         Value::Vector(samples) => {
             out.push('[');
@@ -137,11 +141,12 @@ fn write_value_json(out: &mut String, val: &Value) {
                 }
                 out.push_str(r#"{"metric":"#);
                 write_labels_json(out, &s.labels);
-                out.push_str(r#","value":["#);
-                out.push_str(&format!("{}", s.timestamp_ms as f64 / 1000.0));
-                out.push_str(r#",""#);
-                out.push_str(&format_f64(s.value));
-                out.push_str("\"]}");
+                let _ = write!(
+                    out,
+                    r#","value":[{},"{}"]}}"#,
+                    s.timestamp_ms as f64 / 1000.0,
+                    format_f64(s.value)
+                );
             }
             out.push(']');
         }
@@ -158,11 +163,12 @@ fn write_value_json(out: &mut String, val: &Value) {
                     if j > 0 {
                         out.push(',');
                     }
-                    out.push('[');
-                    out.push_str(&format!("{}", sample.timestamp_ms as f64 / 1000.0));
-                    out.push_str(",\"");
-                    out.push_str(&format_f64(sample.value));
-                    out.push_str("\"]");
+                    let _ = write!(
+                        out,
+                        "[{},\"{}\"]",
+                        sample.timestamp_ms as f64 / 1000.0,
+                        format_f64(sample.value)
+                    );
                 }
                 out.push_str("]}");
             }
@@ -197,7 +203,9 @@ pub fn json_escape(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             // JSON forbids every other control character unescaped.
-            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
             c => out.push(c),
         }
     }

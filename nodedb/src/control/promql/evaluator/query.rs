@@ -14,6 +14,35 @@ pub fn evaluate_instant(ctx: &EvalContext, expr: &Expr) -> Result<Value, PromqlE
     eval(ctx, expr)
 }
 
+/// Check that `[start_ms, end_ms]` with `step_ms` is ordered, has a positive
+/// step, and produces at most `max_points_per_series` evaluation points.
+pub fn check_range_points(
+    start_ms: i64,
+    end_ms: i64,
+    step_ms: i64,
+    max_points_per_series: usize,
+) -> Result<usize, PromqlError> {
+    if step_ms <= 0 {
+        return Err(PromqlError::BadParameter {
+            param: "step".to_owned(),
+            detail: "step must be a positive duration".to_owned(),
+        });
+    }
+    if end_ms < start_ms {
+        return Err(PromqlError::BadParameter {
+            param: "end".to_owned(),
+            detail: "end timestamp must not be before start time".to_owned(),
+        });
+    }
+    let points = end_ms.abs_diff(start_ms) as u128 / (step_ms as u128) + 1;
+    usize::try_from(points)
+        .ok()
+        .filter(|&p| p <= max_points_per_series)
+        .ok_or(PromqlError::TooManyPoints {
+            limit: max_points_per_series,
+        })
+}
+
 /// Evaluate a PromQL expression over a time range with steps (range query).
 pub fn evaluate_range(
     ctx: &EvalContext,
@@ -22,6 +51,7 @@ pub fn evaluate_range(
     end_ms: i64,
     step_ms: i64,
 ) -> Result<Value, PromqlError> {
+    check_range_points(start_ms, end_ms, step_ms, ctx.max_points_per_series)?;
     let mut result_series: BTreeMap<String, RangeSeries> = BTreeMap::new();
 
     let mut ts = start_ms;
@@ -30,6 +60,7 @@ pub fn evaluate_range(
             series: std::sync::Arc::clone(&ctx.series),
             timestamp_ms: ts,
             lookback_ms: ctx.lookback_ms,
+            max_points_per_series: ctx.max_points_per_series,
         };
         let val = eval(&step_ctx, expr)?;
 
@@ -37,7 +68,7 @@ pub fn evaluate_range(
             for s in samples {
                 let key = labels_key(&s.labels);
                 let entry = result_series.entry(key).or_insert_with(|| RangeSeries {
-                    labels: s.labels.clone(),
+                    labels: s.labels,
                     samples: vec![],
                 });
                 entry.samples.push(Sample {
@@ -57,7 +88,10 @@ pub fn evaluate_range(
             });
         }
 
-        ts += step_ms;
+        match ts.checked_add(step_ms) {
+            Some(next) => ts = next,
+            None => break,
+        }
     }
 
     Ok(Value::Matrix(result_series.into_values().collect()))
@@ -76,6 +110,7 @@ mod tests {
             series: series.into(),
             timestamp_ms: ts,
             lookback_ms: DEFAULT_LOOKBACK_MS,
+            max_points_per_series: DEFAULT_MAX_POINTS_PER_SERIES,
         };
         evaluate_instant(&ctx, &expr).unwrap()
     }
@@ -207,6 +242,7 @@ mod tests {
             series: series.into(),
             timestamp_ms: 0,
             lookback_ms: DEFAULT_LOOKBACK_MS,
+            max_points_per_series: DEFAULT_MAX_POINTS_PER_SERIES,
         };
         let val = evaluate_range(&ctx, &expr, 1000, 3000, 1000).unwrap();
         if let Value::Matrix(m) = val {
@@ -287,5 +323,40 @@ mod tests {
             10_000,
         );
         assert!((scalar_of(val) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evaluate_range_enforces_order_point_cap_and_checked_step() {
+        let tokens = tokenize("up").unwrap();
+        let expr = parser::parse(&tokens).unwrap();
+        let series = vec![make_series("up", &[], &[(1000, 1.0)])];
+        let ctx = EvalContext {
+            series: series.into(),
+            timestamp_ms: 0,
+            lookback_ms: DEFAULT_LOOKBACK_MS,
+            max_points_per_series: 3,
+        };
+
+        assert!(matches!(
+            evaluate_range(&ctx, &expr, 3000, 1000, 1000),
+            Err(PromqlError::BadParameter { .. })
+        ));
+        assert!(matches!(
+            evaluate_range(&ctx, &expr, 1000, 3000, 0),
+            Err(PromqlError::BadParameter { .. })
+        ));
+        assert!(matches!(
+            evaluate_range(&ctx, &expr, 1000, 4000, 1000),
+            Err(PromqlError::TooManyPoints { limit: 3 })
+        ));
+        assert!(matches!(
+            evaluate_range(&ctx, &expr, i64::MIN, i64::MAX, 1),
+            Err(PromqlError::TooManyPoints { limit: 3 })
+        ));
+
+        // Exact cap passes, and upper bound near i64::MAX stops cleanly without wrapping.
+        assert!(evaluate_range(&ctx, &expr, 1000, 3000, 1000).is_ok());
+        assert!(evaluate_range(&ctx, &expr, i64::MAX - 500, i64::MAX, 1000).is_ok());
+        assert!(evaluate_range(&ctx, &expr, i64::MAX, i64::MAX, 1000).is_ok());
     }
 }

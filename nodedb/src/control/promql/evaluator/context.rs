@@ -16,6 +16,8 @@ pub struct EvalContext {
     pub timestamp_ms: i64,
     /// Lookback delta: how far back to search for a sample.
     pub lookback_ms: i64,
+    /// Maximum number of evaluation steps a range query or subquery can emit per series.
+    pub max_points_per_series: usize,
 }
 
 impl Default for EvalContext {
@@ -24,6 +26,7 @@ impl Default for EvalContext {
             series: Arc::from(Vec::new()),
             timestamp_ms: 0,
             lookback_ms: DEFAULT_LOOKBACK_MS,
+            max_points_per_series: DEFAULT_MAX_POINTS_PER_SERIES,
         }
     }
 }
