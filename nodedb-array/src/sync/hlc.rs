@@ -60,21 +60,29 @@ impl Hlc {
         replica_id: ReplicaId(0),
     };
 
-    /// Construct a new [`Hlc`], returning an error if `physical_ms` exceeds
-    /// [`MAX_PHYSICAL_MS`].
-    pub fn new(physical_ms: u64, logical: u16, replica_id: ReplicaId) -> ArrayResult<Self> {
-        if physical_ms > MAX_PHYSICAL_MS {
+    /// Validate that `physical_ms` does not exceed [`MAX_PHYSICAL_MS`].
+    pub fn validate(&self) -> ArrayResult<()> {
+        if self.physical_ms > MAX_PHYSICAL_MS {
             return Err(ArrayError::InvalidHlc {
                 detail: format!(
-                    "physical_ms {physical_ms} exceeds MAX_PHYSICAL_MS {MAX_PHYSICAL_MS}"
+                    "physical_ms {} exceeds MAX_PHYSICAL_MS {MAX_PHYSICAL_MS}",
+                    self.physical_ms
                 ),
             });
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    /// Construct a new [`Hlc`], returning an error if `physical_ms` exceeds
+    /// [`MAX_PHYSICAL_MS`].
+    pub fn new(physical_ms: u64, logical: u16, replica_id: ReplicaId) -> ArrayResult<Self> {
+        let hlc = Self {
             physical_ms,
             logical,
             replica_id,
-        })
+        };
+        hlc.validate()?;
+        Ok(hlc)
     }
 
     /// True when `self` is strictly later than `other` on the clock alone —
@@ -106,25 +114,24 @@ impl Hlc {
     /// No range validation is performed; the caller should use [`Hlc::new`]
     /// if validation is required.
     pub fn from_bytes(b: &[u8; 18]) -> Self {
-        let physical_ms = u64::from_be_bytes(
-            b[0..8]
-                .try_into()
-                .expect("invariant: b is [u8; 18], slice [0..8] is exactly 8 bytes"),
-        );
-        let logical = u16::from_be_bytes(
-            b[8..10]
-                .try_into()
-                .expect("invariant: b is [u8; 18], slice [8..10] is exactly 2 bytes"),
-        );
-        let replica_id =
-            ReplicaId(u64::from_be_bytes(b[10..18].try_into().expect(
-                "invariant: b is [u8; 18], slice [10..18] is exactly 8 bytes",
-            )));
+        let physical_ms = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let logical = u16::from_be_bytes([b[8], b[9]]);
+        let replica_id = ReplicaId(u64::from_be_bytes([
+            b[10], b[11], b[12], b[13], b[14], b[15], b[16], b[17],
+        ]));
         Self {
             physical_ms,
             logical,
             replica_id,
         }
+    }
+
+    /// Decode from an 18-byte big-endian slice produced by [`Hlc::to_bytes`],
+    /// rejecting values above [`MAX_PHYSICAL_MS`].
+    pub fn try_from_bytes(b: &[u8; 18]) -> ArrayResult<Self> {
+        let hlc = Self::from_bytes(b);
+        hlc.validate()?;
+        Ok(hlc)
     }
 }
 
@@ -211,8 +218,11 @@ impl HlcGenerator {
     ///
     /// Implements the standard HLC merge rule so that subsequent calls to
     /// [`next`](HlcGenerator::next) return timestamps strictly greater than
-    /// any observed remote timestamp.
+    /// any observed remote timestamp. Rejects timestamps whose `physical_ms`
+    /// exceeds [`MAX_PHYSICAL_MS`] before updating generator state so a malformed
+    /// remote observation cannot wedge [`next`](HlcGenerator::next).
     pub fn observe(&self, remote: Hlc) -> ArrayResult<()> {
+        remote.validate()?;
         let now_ms = Self::now_ms()?.min(MAX_PHYSICAL_MS);
 
         let mut guard = self.state.lock().map_err(|_| ArrayError::HlcLockPoisoned)?;
@@ -355,5 +365,41 @@ mod tests {
     fn hlc_zero_is_minimum() {
         let non_zero = Hlc::new(1, 0, ReplicaId::new(0)).unwrap();
         assert!(Hlc::ZERO < non_zero);
+    }
+
+    #[test]
+    fn observe_rejects_physical_ms_over_max_without_wedging_next() {
+        let g = HlcGenerator::new(test_replica());
+        let before = g.next().unwrap();
+
+        let malformed = Hlc {
+            physical_ms: MAX_PHYSICAL_MS + 1,
+            logical: 0,
+            replica_id: ReplicaId::new(99),
+        };
+        let err = g.observe(malformed).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::InvalidHlc { .. }),
+            "expected InvalidHlc, got: {err:?}"
+        );
+
+        let after = g.next().unwrap();
+        assert!(after > before, "next must remain monotonic");
+        assert!(after.physical_ms <= MAX_PHYSICAL_MS);
+    }
+
+    #[test]
+    fn try_from_bytes_rejects_physical_ms_over_max() {
+        let malformed = Hlc {
+            physical_ms: MAX_PHYSICAL_MS + 1,
+            logical: 3,
+            replica_id: ReplicaId::new(7),
+        };
+        let bytes = malformed.to_bytes();
+        let err = Hlc::try_from_bytes(&bytes).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::InvalidHlc { .. }),
+            "expected InvalidHlc, got: {err:?}"
+        );
     }
 }

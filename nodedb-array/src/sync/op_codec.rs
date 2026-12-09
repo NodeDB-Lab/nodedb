@@ -17,9 +17,12 @@ pub fn encode_op(op: &ArrayOp) -> ArrayResult<Vec<u8>> {
 
 /// Decode a single [`ArrayOp`] from MessagePack bytes.
 pub fn decode_op(bytes: &[u8]) -> ArrayResult<ArrayOp> {
-    zerompk::from_msgpack(bytes).map_err(|e| ArrayError::SegmentCorruption {
+    let op: ArrayOp = zerompk::from_msgpack(bytes).map_err(|e| ArrayError::SegmentCorruption {
         detail: format!("decode_op: {e}"),
-    })
+    })?;
+    op.header.hlc.validate()?;
+    op.header.schema_hlc.validate()?;
+    Ok(op)
 }
 
 /// Encode a slice of [`ArrayOp`]s as a single MessagePack value (array).
@@ -32,9 +35,15 @@ pub fn encode_op_batch(ops: &[ArrayOp]) -> ArrayResult<Vec<u8>> {
 /// Decode a `Vec<ArrayOp>` from MessagePack bytes produced by
 /// [`encode_op_batch`].
 pub fn decode_op_batch(bytes: &[u8]) -> ArrayResult<Vec<ArrayOp>> {
-    zerompk::from_msgpack(bytes).map_err(|e| ArrayError::SegmentCorruption {
-        detail: format!("decode_op_batch: {e}"),
-    })
+    let ops: Vec<ArrayOp> =
+        zerompk::from_msgpack(bytes).map_err(|e| ArrayError::SegmentCorruption {
+            detail: format!("decode_op_batch: {e}"),
+        })?;
+    for op in &ops {
+        op.header.hlc.validate()?;
+        op.header.schema_hlc.validate()?;
+    }
+    Ok(ops)
 }
 
 #[cfg(test)]
@@ -131,5 +140,21 @@ mod tests {
             decode_op_batch(garbage).is_err(),
             "decode_op_batch should error on garbage input"
         );
+    }
+
+    #[test]
+    fn decode_rejects_hlc_exceeding_max_physical_ms() {
+        let mut op = put_op("arr", 100);
+        op.header.hlc.physical_ms = crate::sync::hlc::MAX_PHYSICAL_MS + 1;
+        let single_bytes = encode_op(&op).unwrap();
+        assert!(matches!(
+            decode_op(&single_bytes),
+            Err(ArrayError::InvalidHlc { .. })
+        ));
+        let batch_bytes = encode_op_batch(&[op]).unwrap();
+        assert!(matches!(
+            decode_op_batch(&batch_bytes),
+            Err(ArrayError::InvalidHlc { .. })
+        ));
     }
 }

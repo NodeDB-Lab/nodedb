@@ -161,6 +161,7 @@ impl SchemaDoc {
         generator: &HlcGenerator,
         limits: SchemaSnapshotLimits,
     ) -> ArrayResult<()> {
+        remote_hlc.validate()?;
         let loro_bytes = admit_snapshot(bytes, limits)?;
         self.doc
             .import(loro_bytes)
@@ -200,6 +201,7 @@ impl SchemaDoc {
         committed_hlc: Hlc,
         limits: SchemaSnapshotLimits,
     ) -> ArrayResult<()> {
+        committed_hlc.validate()?;
         let loro_bytes = admit_snapshot(bytes, limits)?;
         self.doc
             .import(loro_bytes)
@@ -555,5 +557,27 @@ mod tests {
             ),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn import_snapshot_rejects_remote_hlc_over_max_without_mutating_doc_or_generator() {
+        let g_a = generator(1);
+        let doc_a = SchemaDoc::from_schema(replica(1), &simple_schema("remote"), &g_a).unwrap();
+        let snapshot = doc_a.export_snapshot().unwrap();
+
+        let g_b = generator(2);
+        let baseline = simple_schema("baseline");
+        let mut doc_b = SchemaDoc::from_schema(replica(2), &baseline, &g_b).unwrap();
+        let before_hlc = doc_b.schema_hlc();
+        let bad_hlc = Hlc {
+            physical_ms: crate::sync::hlc::MAX_PHYSICAL_MS + 1,
+            logical: 0,
+            replica_id: replica(1),
+        };
+        let err = doc_b.import_snapshot(&snapshot, bad_hlc, &g_b).unwrap_err();
+        assert!(matches!(err, ArrayError::InvalidHlc { .. }));
+        assert_eq!(doc_b.to_schema().unwrap(), baseline);
+        assert_eq!(doc_b.schema_hlc(), before_hlc);
+        assert!(g_b.next().is_ok());
     }
 }

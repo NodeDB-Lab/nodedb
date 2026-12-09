@@ -134,11 +134,15 @@ pub fn encode_snapshot(s: &TileSnapshot) -> ArrayResult<Vec<u8>> {
 
 /// Decode a [`TileSnapshot`] from MessagePack bytes produced by [`encode_snapshot`].
 ///
-/// Errors map to [`ArrayError::SegmentCorruption`].
+/// Errors map to [`ArrayError::SegmentCorruption`] or [`ArrayError::InvalidHlc`].
 pub fn decode_snapshot(b: &[u8]) -> ArrayResult<TileSnapshot> {
-    zerompk::from_msgpack(b).map_err(|e| ArrayError::SegmentCorruption {
-        detail: format!("snapshot decode failed: {e}"),
-    })
+    let snapshot: TileSnapshot =
+        zerompk::from_msgpack(b).map_err(|e| ArrayError::SegmentCorruption {
+            detail: format!("snapshot decode failed: {e}"),
+        })?;
+    snapshot.snapshot_hlc.validate()?;
+    snapshot.schema_hlc.validate()?;
+    Ok(snapshot)
 }
 
 // ─── Chunking ────────────────────────────────────────────────────────────────
@@ -349,5 +353,16 @@ mod tests {
         assert_eq!(header.total_chunks, 1);
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].payload.is_empty());
+    }
+
+    #[test]
+    fn decode_snapshot_rejects_hlc_exceeding_max_physical_ms() {
+        let mut s = snapshot(16);
+        s.snapshot_hlc.physical_ms = crate::sync::hlc::MAX_PHYSICAL_MS + 1;
+        let bytes = encode_snapshot(&s).unwrap();
+        assert!(matches!(
+            decode_snapshot(&bytes),
+            Err(ArrayError::InvalidHlc { .. })
+        ));
     }
 }
