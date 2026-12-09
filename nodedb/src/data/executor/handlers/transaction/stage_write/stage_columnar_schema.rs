@@ -157,7 +157,7 @@ impl CoreLoop {
             let new_pk =
                 staged_row_pk(engine, schema, new_row).map_err(|e| self.response_error(task, e))?;
             if new_pk != old_pk {
-                match self.staged_columnar_prior_row(txn_id, coll_key, Surrogate::ZERO, &new_pk) {
+                match self.staged_columnar_prior_row(txn_id, coll_key, schema, &new_pk) {
                     Ok(Some(row)) => displaced.push(row),
                     Ok(None) => {}
                     Err(e) => return Err(self.response_error(task, e)),

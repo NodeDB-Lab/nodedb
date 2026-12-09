@@ -46,21 +46,22 @@
 //! that is the set the autocommit handlers (`execute_columnar_delete` /
 //! `execute_columnar_update`) match against.
 
-use crate::data::executor::core_loop::bitemporal_time::raised_above;
-use crate::data::executor::handlers::columnar_write::system_stamp::stored_stamp;
 use nodedb_physical::physical_plan::UpdateValue;
 use nodedb_types::value::Value;
 
-use super::stage_columnar_schema::{StageDisplacedPkCheck, columnar_row_identity};
+use super::stage_columnar_overlay::StageColumnarWriteScope;
+use super::stage_columnar_schema::StageDisplacedPkCheck;
 use super::stage_returning::StageReturning;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::bitemporal_time::raised_above;
 use crate::data::executor::handlers::columnar_assignments::ColumnarAssignments;
 use crate::data::executor::handlers::columnar_read::block_predicates::block_predicates;
 use crate::data::executor::handlers::columnar_read::convert::row_to_value;
 use crate::data::executor::handlers::columnar_read::filter::row_matches_filters;
 use crate::data::executor::handlers::columnar_resolve::CurrentColumnarRow;
+use crate::data::executor::handlers::columnar_write::system_stamp::stored_stamp;
 use crate::data::executor::handlers::transaction::overlay::{
     ColumnarMatchedRow, ColumnarOverlayMergeParams,
 };
@@ -168,27 +169,19 @@ impl CoreLoop {
             return response;
         }
 
-        let affected = affected_rows.len();
-        let pre_images: Vec<Vec<Value>> = if returning.is_some() {
-            affected_rows.iter().map(|(_, r)| r.clone()).collect()
-        } else {
-            Vec::new()
+        let (affected, pre_images) = match self.stage_columnar_delete_rows(
+            StageColumnarWriteScope {
+                task,
+                txn_id,
+                coll_key: &coll_key,
+                schema: &schema,
+            },
+            affected_rows,
+            returning.is_some(),
+        ) {
+            Ok(res) => res,
+            Err(resp) => return resp,
         };
-        for (surrogate, row) in affected_rows {
-            if let Err(e) =
-                self.stage_note_columnar_base_row(txn_id, &coll_key, &schema, surrogate, &row)
-            {
-                return self.response_error(task, e);
-            }
-            let identity = columnar_row_identity(&schema, &row, surrogate);
-            if let Err(e) = self.txn_overlay_mut(txn_id).insert_tombstone(
-                coll_key.clone(),
-                surrogate,
-                &identity,
-            ) {
-                return self.response_error(task, e);
-            }
-        }
 
         self.stage_columnar_dml_outcome(task, affected, returning, Some(&schema), &pre_images)
     }
@@ -335,37 +328,20 @@ impl CoreLoop {
             }
         }
 
-        // The key the pre-image carried names the base row a key-changing
-        // update removes; recorded before the put below stages the surrogate.
-        for (surrogate, row) in &base_rows {
-            if let Err(e) =
-                self.stage_note_columnar_base_row(txn_id, &coll_key, &schema, *surrogate, row)
-            {
-                return self.response_error(task, e);
-            }
-        }
-        let post_images: Vec<Vec<Value>> = if returning.is_some() {
-            new_rows.iter().map(|(_, r)| r.clone()).collect()
-        } else {
-            Vec::new()
+        let (affected, post_images) = match self.stage_columnar_update_rows(
+            StageColumnarWriteScope {
+                task,
+                txn_id,
+                coll_key: &coll_key,
+                schema: &schema,
+            },
+            &base_rows,
+            new_rows,
+            returning.is_some(),
+        ) {
+            Ok(res) => res,
+            Err(resp) => return resp,
         };
-        for (surrogate, new_row) in new_rows {
-            let identity = columnar_row_identity(&schema, &new_row, surrogate);
-            let body = match nodedb_types::value_to_msgpack(&Value::Array(new_row)) {
-                Ok(b) => b,
-                Err(e) => {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("columnar update: row encode failed: {e}"),
-                        },
-                    );
-                }
-            };
-            if let Err(e) = self.stage_bulk_put(txn_id, &coll_key, surrogate, &identity, body) {
-                return self.response_error(task, e);
-            }
-        }
 
         self.stage_columnar_dml_outcome(task, affected, returning, Some(&schema), &post_images)
     }

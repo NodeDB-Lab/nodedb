@@ -44,10 +44,10 @@ use std::collections::{HashMap, HashSet};
 
 use nodedb_physical::physical_plan::{ColumnarInsertIntent, UpdateValue};
 use nodedb_types::Surrogate;
-use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
 
 use super::context::StageCtx;
+use super::stage_columnar_overlay::{columnar_pk_columns, encode_optional_row_pk};
 use super::stage_columnar_schema::columnar_row_identity;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -154,6 +154,16 @@ impl CoreLoop {
         ) {
             return self.response_error(task, ErrorCode::from(e));
         }
+        // Track engines THIS transaction newly auto-created before any early
+        // error return so rollback/reap drops phantom engines that never
+        // received committed state, while flushed or populated committed
+        // engines survive `drop_overlay_entry`.
+        if !engine_preexisted {
+            self.txn_created_columnar_engines
+                .entry(txn_id)
+                .or_default()
+                .insert(engine_key.clone());
+        }
         // The engine holds only committed columns. A staged row also carries
         // each column this transaction added, laid out after them.
         let schema = match self.columnar_txn_schema(&engine_key, Some(txn_id)) {
@@ -168,18 +178,6 @@ impl CoreLoop {
             }
             Err(e) => return self.response_error(task, ErrorCode::from(e)),
         };
-        // Track engines THIS transaction newly auto-created (never engines
-        // that already existed before the txn started) so `MetaOp::DropTxnOverlay`
-        // can drop the still-empty ones on rollback without touching engines
-        // a prior/concurrent write populated. The staged rows themselves go
-        // to the overlay below, never the engine's memtable, so a purely
-        // staged-then-rolled-back engine is guaranteed empty at that point.
-        if !engine_preexisted {
-            self.txn_created_columnar_engines
-                .entry(txn_id)
-                .or_default()
-                .insert(engine_key.clone());
-        }
 
         // Coerce every row, resolve the image it will actually persist, and let
         // the write policy decide all of them BEFORE the first
@@ -193,10 +191,16 @@ impl CoreLoop {
         // A prior STATEMENT's staged row is seen, because it is already in the
         // overlay. Splitting it the other way would make a refusal partially
         // durable in the overlay, which is the worse of the two.
-        let mut resolved: Vec<(Surrogate, Vec<Value>)> = Vec::with_capacity(ndb_rows.len());
-        // Rows earlier in this statement, by surrogate. A primary key maps to
-        // one surrogate, so a repeated key within the statement is caught here.
-        let mut written: HashSet<Surrogate> = HashSet::with_capacity(ndb_rows.len());
+        let mut overlay_idx = match self.columnar_overlay_index(txn_id, &engine_key, &schema) {
+            Ok(idx) => idx,
+            Err(e) => return self.response_error(task, e),
+        };
+        let has_pk = columnar_pk_columns(&schema).is_some();
+
+        let mut resolved: Vec<(Surrogate, Option<Vec<u8>>, Vec<Value>)> =
+            Vec::with_capacity(ndb_rows.len());
+        let mut written_pks: HashSet<Vec<u8>> = HashSet::with_capacity(ndb_rows.len());
+        let mut written_surrogates: HashSet<Surrogate> = HashSet::new();
         let merging = intent == ColumnarInsertIntent::Put && !on_conflict_updates.is_empty();
         let checks_replaced = matches!(
             intent,
@@ -247,24 +251,48 @@ impl CoreLoop {
                 }
             };
 
-            // A key that already exists keeps its row under `DO NOTHING` and
-            // refuses the statement under a declared natural primary key,
-            // exactly as the autocommit insert decides.
+            let pk_bytes = if has_pk {
+                let Some(engine) = self.columnar_engines.get(&engine_key) else {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!(
+                                "columnar engine of '{collection}' vanished while staging"
+                            ),
+                        },
+                    );
+                };
+                match super::stage_columnar_schema::staged_row_pk(engine, &schema, &values) {
+                    Ok(pk) => Some(pk),
+                    Err(error) => return self.response_error(task, error),
+                }
+            } else {
+                None
+            };
+
+            // Check PK conflicts in BASE ∪ OVERLAY by encoded primary key,
+            // catching both rows moved onto this PK and rows moved away from it.
             if matches!(
                 intent,
                 ColumnarInsertIntent::InsertIfAbsent | ColumnarInsertIntent::InsertUnique
             ) {
-                let exists = written.contains(&surrogate)
-                    || match self.staged_columnar_row_exists(
-                        txn_id,
-                        &engine_key,
-                        &schema,
-                        surrogate,
-                        &values,
-                    ) {
-                        Ok(exists) => exists,
-                        Err(error) => return self.response_error(task, error),
-                    };
+                let exists = match &pk_bytes {
+                    Some(pk) => {
+                        written_pks.contains(pk)
+                            || overlay_idx.pk_exists(self, txn_id, &engine_key, pk)
+                    }
+                    None => {
+                        written_surrogates.contains(&surrogate)
+                            || match self.staged_columnar_slot_exists(
+                                txn_id,
+                                &engine_key,
+                                surrogate,
+                            ) {
+                                Ok(exists) => exists,
+                                Err(error) => return self.response_error(task, error),
+                            }
+                    }
+                };
                 if exists {
                     if intent == ColumnarInsertIntent::InsertIfAbsent {
                         continue;
@@ -282,32 +310,17 @@ impl CoreLoop {
                     );
                 }
             }
-            written.insert(surrogate);
+            if let Some(pk) = &pk_bytes {
+                written_pks.insert(pk.clone());
+            } else {
+                written_surrogates.insert(surrogate);
+            }
 
-            let image = if track_prior {
-                let Some(engine) = self.columnar_engines.get(&engine_key) else {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!(
-                                "columnar engine of '{collection}' vanished while staging"
-                            ),
-                        },
-                    );
-                };
-                let pk_bytes =
-                    match super::stage_columnar_schema::staged_row_pk(engine, &schema, &values) {
-                        Ok(pk) => pk,
-                        Err(error) => return self.response_error(task, error),
-                    };
+            let (image, staged_pk) = if track_prior && has_pk {
+                let pk_bytes = pk_bytes.clone().unwrap_or_default();
                 let prior = match batch_priors.get(&pk_bytes) {
                     Some(row) => Some(row.clone()),
-                    None => match self.staged_columnar_prior_row(
-                        txn_id,
-                        &engine_key,
-                        surrogate,
-                        &pk_bytes,
-                    ) {
+                    None => match overlay_idx.prior_row(self, txn_id, &engine_key, &pk_bytes) {
                         Ok(prior) => prior,
                         Err(error) => return self.response_error(task, error),
                     },
@@ -329,17 +342,21 @@ impl CoreLoop {
                 } else {
                     values
                 };
+                let post_pk = match encode_optional_row_pk(&schema, &merged, collection) {
+                    Ok(pk) => pk,
+                    Err(error) => return self.response_error(task, error),
+                };
                 batch_priors.insert(pk_bytes, merged.clone());
-                merged
+                (merged, post_pk)
             } else {
-                values
+                (values, pk_bytes)
             };
 
-            resolved.push((surrogate, image));
+            resolved.push((surrogate, staged_pk, image));
         }
 
         // Every row is held to the row image limit before the first stages.
-        for (_, row) in &resolved {
+        for (_, _, row) in &resolved {
             if let Err(e) = crate::data::executor::row_image_native::check_columnar_row(
                 collection, &schema, row,
             ) {
@@ -359,14 +376,14 @@ impl CoreLoop {
         if let Err(response) = self.stage_admit_columnar_rows(
             task,
             rls_write_check,
-            resolved.iter().map(|(_, row)| row.as_slice()),
+            resolved.iter().map(|(_, _, row)| row.as_slice()),
             &schema,
             tid,
             collection,
         ) {
             return response;
         }
-        for (_, row) in &resolved {
+        for (_, _, row) in &resolved {
             if let Err(e) = self.check_columnar_constraints(
                 task.request.database_id.as_u64(),
                 tid,
@@ -378,10 +395,22 @@ impl CoreLoop {
             }
         }
 
+        let mut claimed = HashSet::with_capacity(resolved.len());
         let mut staged = 0usize;
-        for (surrogate, values) in resolved {
-            let identity = columnar_row_identity(&schema, &values, surrogate.as_u32());
-            let body = match nodedb_types::value_to_msgpack(&Value::Array(values)) {
+        for (planner_surrogate, pk_bytes, values) in resolved {
+            let (slot, wal_surrogate) = match self.resolve_columnar_write_slot(
+                txn_id,
+                &engine_key,
+                &overlay_idx,
+                &mut claimed,
+                pk_bytes.as_deref(),
+                planner_surrogate.as_u32(),
+            ) {
+                Ok(res) => res,
+                Err(e) => return self.response_error(task, e),
+            };
+            let identity = columnar_row_identity(&schema, &values, slot);
+            let body = match nodedb_types::value_to_msgpack(&Value::Array(values.clone())) {
                 Ok(b) => b,
                 Err(e) => {
                     return self.response_error(
@@ -393,9 +422,22 @@ impl CoreLoop {
                 }
             };
 
-            let ctx = StageCtx::new(task, tid, txn_id, collection, identity, surrogate);
+            let mut ctx = StageCtx::new(
+                task,
+                tid,
+                txn_id,
+                collection,
+                identity,
+                Surrogate::new(slot),
+            );
+            if let Some(wal) = wal_surrogate {
+                ctx = ctx.with_wal_surrogate(Surrogate::new(wal));
+            }
             if let Err(e) = self.stage_put(&ctx, body) {
                 return self.response_error(task, e);
+            }
+            if let Some(pk) = pk_bytes {
+                overlay_idx.live_puts_by_pk.insert(pk, (slot, values));
             }
             staged += 1;
         }
@@ -403,33 +445,22 @@ impl CoreLoop {
         self.stage_count_response(task, staged)
     }
 
-    /// Whether the row keyed like `values` exists as this transaction sees
-    /// it: its staged put or tombstone first, then the engine, unless the
-    /// transaction truncated the collection.
-    fn staged_columnar_row_exists(
+    /// Fallback existence check for keyless columnar tables without primary-key columns.
+    fn staged_columnar_slot_exists(
         &self,
         txn_id: TxnId,
         engine_key: &(nodedb_types::DatabaseId, TenantId, String),
-        schema: &ColumnarSchema,
         surrogate: Surrogate,
-        values: &[Value],
     ) -> Result<bool, ErrorCode> {
         if let Some(overlay) = self.txn_overlays.get(&txn_id) {
-            match overlay
-                .get(engine_key, surrogate.as_u32())
-                .map_err(ErrorCode::from)?
-                .as_deref()
-            {
-                Some(Staged::Put(_)) => return Ok(true),
-                Some(Staged::Tombstone) => return Ok(false),
-                None if overlay.is_truncated(engine_key) => return Ok(false),
-                None => {}
-            }
+            return Ok(matches!(
+                overlay
+                    .get(engine_key, surrogate.as_u32())
+                    .map_err(ErrorCode::from)?
+                    .as_deref(),
+                Some(Staged::Put(_))
+            ));
         }
-        let Some(engine) = self.columnar_engines.get(engine_key) else {
-            return Ok(false);
-        };
-        let pk_bytes = super::stage_columnar_schema::staged_row_pk(engine, schema, values)?;
-        Ok(engine.pk_index().contains(&pk_bytes))
+        Ok(false)
     }
 }
