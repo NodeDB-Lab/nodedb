@@ -34,7 +34,7 @@ impl CoreLoop {
         field_name: &str,
     ) -> Response {
         let database_id = task.request.database_id.as_u64();
-        let index_key = CoreLoop::vector_index_key(database_id, tid, collection, field_name);
+        let index_key = self.resolve_target_live_key(database_id, tid, collection, field_name);
         debug!(
             core = self.core_id,
             key = &index_key.2,
@@ -76,7 +76,7 @@ impl CoreLoop {
         field_name: &str,
     ) -> Response {
         let database_id = task.request.database_id.as_u64();
-        let index_key = CoreLoop::vector_index_key(database_id, tid, collection, field_name);
+        let index_key = self.resolve_target_live_key(database_id, tid, collection, field_name);
         debug!(core = self.core_id, key = &index_key.2, "vector seal");
 
         let memory = self.vector_build_memory(&index_key);
@@ -114,7 +114,7 @@ impl CoreLoop {
         field_name: &str,
     ) -> Response {
         let database_id = task.request.database_id.as_u64();
-        let index_key = CoreLoop::vector_index_key(database_id, tid, collection, field_name);
+        let index_key = self.resolve_target_live_key(database_id, tid, collection, field_name);
         debug!(
             core = self.core_id,
             key = &index_key.2,
@@ -166,7 +166,8 @@ impl CoreLoop {
         } = params;
 
         let database_id = task.request.database_id.as_u64();
-        let index_key = CoreLoop::vector_index_key(database_id, tid, collection, field_name);
+        let config_key = CoreLoop::vector_index_key(database_id, tid, collection, field_name);
+        let index_key = self.resolve_target_live_key(database_id, tid, collection, field_name);
         debug!(
             core = self.core_id,
             key = &index_key.2,
@@ -194,8 +195,12 @@ impl CoreLoop {
             dtype: current.dtype,
         };
         coll.set_params(new_params.clone());
-        self.vector_params
-            .insert(index_key.clone(), new_params.clone());
+        self.vector_params.insert(config_key, new_params.clone());
+        if index_key != CoreLoop::vector_index_key(database_id, tid, collection, field_name) {
+            self.vector_params
+                .entry(index_key.clone())
+                .and_modify(|p| *p = new_params.clone());
+        }
 
         // Each sealed segment is rebuilt on the builder thread with its ids
         // kept, then swapped in on this core; search reads the old graph until

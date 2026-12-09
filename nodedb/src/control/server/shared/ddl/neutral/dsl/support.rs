@@ -51,3 +51,19 @@ pub(super) fn ensure_index_target_supported(
     }
     Ok(())
 }
+
+/// Whether `collection` is configured with `primary = 'vector'`.
+pub(super) fn is_vector_primary_target(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    collection: &str,
+    context: &str,
+) -> Result<bool, DdlError> {
+    let coll = state
+        .credentials
+        .catalog()
+        .get_collection(database_id, tenant_id.as_u64(), collection)
+        .map_err(|e| DdlError::from_error_in_context(context, &e))?;
+    Ok(coll.is_some_and(|c| c.vector_primary.is_some()))
+}

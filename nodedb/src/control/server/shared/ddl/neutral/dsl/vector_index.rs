@@ -124,6 +124,13 @@ pub async fn create_vector_index(
         collection,
         CONTEXT,
     )?;
+    let is_vector_primary = super::support::is_vector_primary_target(
+        state,
+        database_id,
+        tenant_id,
+        collection,
+        CONTEXT,
+    )?;
 
     let existing = state
         .credentials
@@ -196,18 +203,21 @@ pub async fn create_vector_index(
     // parameters on this node, which is a no-op on an unmaterialized index.
     //
     // Inside an explicit transaction the parameters install at COMMIT from
-    // the buffered catalog row, so the pre-flight changes nothing: it probes
-    // for a materialized index and refuses the same way.
+    // the buffered catalog row, so the pre-flight changes nothing: only a
+    // vector-primary index (which does not backfill document rows) probes for
+    // a materialized index and refuses the same way.
     if ddl_buffer::is_active() {
-        crate::control::server::shared::ddl::engine_apply::refuse_materialized_vector_index(
-            state,
-            tenant_id,
-            database_id,
-            collection,
-            &field_name,
-            CONTEXT,
-        )
-        .await?;
+        if is_vector_primary {
+            crate::control::server::shared::ddl::engine_apply::refuse_materialized_vector_index(
+                state,
+                tenant_id,
+                database_id,
+                collection,
+                &field_name,
+                CONTEXT,
+            )
+            .await?;
+        }
     } else {
         crate::control::server::shared::ddl::engine_apply::apply_in_engine(
             state,

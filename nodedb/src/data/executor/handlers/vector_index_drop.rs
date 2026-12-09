@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::vector_index_resolve::TargetVectorIndexKey;
 use crate::data::executor::task::ExecutionTask;
 
 impl CoreLoop {
@@ -33,14 +34,25 @@ impl CoreLoop {
         field_name: &str,
     ) -> Response {
         let database_id = task.request.database_id;
-        let index_key =
-            CoreLoop::vector_index_key(database_id.as_u64(), tid, collection, field_name);
+        let TargetVectorIndexKey {
+            config_key: index_key,
+            effective_field,
+            store_key,
+        } = self.resolve_target_store_key(database_id.as_u64(), tid, collection, field_name);
         let (db, tenant, collection_key) = index_key.clone();
 
-        let had_index = self.vector_collections.remove(&index_key).is_some();
+        let mut had_index = self.vector_collections.remove(&index_key).is_some();
         self.vector_params.remove(&index_key);
         self.index_configs.remove(&index_key);
         self.declared_dims.remove(&index_key);
+
+        let drop_store_key = store_key != index_key
+            && !self.index_configs.contains_key(&store_key)
+            && !self.vector_params.contains_key(&store_key);
+        if drop_store_key {
+            had_index |= self.vector_collections.remove(&store_key).is_some();
+            self.declared_dims.remove(&store_key);
+        }
 
         // The sparse inverted index is keyed by (collection, field) rather
         // than by the joined collection key, and a sparse index declares no
@@ -52,33 +64,42 @@ impl CoreLoop {
 
         // Reverse doc→vector-id map, keyed by (db, tenant, collection, field, doc).
         self.vector_doc_map.retain(|(d, t, c, f, _), _| {
-            !(*d == db && *t == tenant && c == collection && f == field_name)
+            !(*d == db
+                && *t == tenant
+                && c == collection
+                && (f == field_name || (drop_store_key && f == &effective_field)))
         });
 
         // Unlink this index's checkpoint so a restart does not restore it.
         // A failure here is fatal to the drop: the index would come back on
         // the next boot with the user having been told it was gone.
-        if let Err(e) = super::reclaim::vector::reclaim_vector_index_checkpoint(
-            &self.data_dir,
-            self.core_id,
-            db.as_u64(),
-            tenant.as_u64(),
-            collection,
-            field_name,
-        ) {
-            warn!(
-                core = self.core_id,
-                %collection,
-                field = field_name,
-                error = %e,
-                "DropIndex: vector checkpoint unlink failed"
-            );
-            return self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: format!("vector index checkpoint reclaim failed: {e}"),
-                },
-            );
+        let mut checkpoints = vec![field_name];
+        if drop_store_key && effective_field != field_name {
+            checkpoints.push(effective_field.as_str());
+        }
+        for ckpt_field in checkpoints {
+            if let Err(e) = super::reclaim::vector::reclaim_vector_index_checkpoint(
+                &self.data_dir,
+                self.core_id,
+                db.as_u64(),
+                tenant.as_u64(),
+                collection,
+                ckpt_field,
+            ) {
+                warn!(
+                    core = self.core_id,
+                    %collection,
+                    field = ckpt_field,
+                    error = %e,
+                    "DropIndex: vector checkpoint unlink failed"
+                );
+                return self.response_error(
+                    task,
+                    ErrorCode::Internal {
+                        detail: format!("vector index checkpoint reclaim failed: {e}"),
+                    },
+                );
+            }
         }
 
         info!(
