@@ -7,7 +7,7 @@
 use crate::data::executor::core_loop::CoreLoop;
 
 /// The field a collection-level vector index (no field name) covers.
-pub(super) const DEFAULT_VECTOR_FIELD: &str = "embedding";
+pub(in crate::data::executor::handlers) const DEFAULT_VECTOR_FIELD: &str = "embedding";
 
 impl CoreLoop {
     /// Strict-schema `Vector(dim)` column names + dims declared on

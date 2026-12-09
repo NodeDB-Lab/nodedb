@@ -17,7 +17,7 @@ mod prepared;
 pub(in crate::data::executor::handlers::point) mod sparse;
 pub(in crate::data::executor) mod stored_body;
 pub(in crate::data::executor::handlers::point) mod types;
-pub(in crate::data::executor::handlers::point) mod vector;
+pub(in crate::data::executor::handlers) mod vector;
 
 pub(in crate::data::executor) use enforce::PutEnforcement;
 pub(in crate::data::executor) use frozen_body::{

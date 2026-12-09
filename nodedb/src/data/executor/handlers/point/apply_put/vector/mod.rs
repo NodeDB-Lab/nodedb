@@ -5,7 +5,7 @@
 //! declared schemaless `VECTOR(n)` columns, and soft-delete a document's prior
 //! vector nodes.
 
-mod fields;
+pub(in crate::data::executor::handlers) mod fields;
 mod put;
 mod remove;
 mod types;

@@ -8,7 +8,14 @@ use serde::{Deserialize, Serialize};
 
 /// HNSW index parameters shared between Origin and Lite.
 #[derive(
-    Debug, Clone, Serialize, Deserialize, zerompk::ToMessagePack, zerompk::FromMessagePack,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
 )]
 pub struct HnswParams {
     /// Max bidirectional connections per node at layers > 0.

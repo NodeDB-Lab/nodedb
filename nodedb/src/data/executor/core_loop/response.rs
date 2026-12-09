@@ -184,6 +184,12 @@ impl CoreLoop {
             return Ok(index_key);
         }
         if field_name.is_empty() {
+            let store_key = self
+                .resolve_target_store_key(database_id, tenant_id, collection, "")
+                .store_key;
+            if self.vector_collections.contains_key(&store_key) {
+                return Ok(store_key);
+            }
             let mut field_keys = self.field_index_keys(&index_key, collection);
             return match field_keys.len() {
                 0 => Ok(index_key),

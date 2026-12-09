@@ -44,6 +44,8 @@ impl IndexType {
 #[derive(
     Debug,
     Clone,
+    PartialEq,
+    Eq,
     serde::Serialize,
     serde::Deserialize,
     zerompk::ToMessagePack,
