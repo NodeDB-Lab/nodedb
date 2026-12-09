@@ -83,10 +83,27 @@ pub(super) fn apply_ntile(rows: &mut [(String, Value)], indices: &[usize], spec:
     if total == 0 {
         return;
     }
-    for (pos, &i) in indices.iter().enumerate() {
-        // Integer division distributes rows as evenly as possible (PostgreSQL semantics).
-        let bucket = (pos * n / total) + 1;
-        set_window_col(&mut rows[i].1, &spec.alias, count_value(bucket));
+    for pos in 0..total {
+        let bucket = ntile_bucket(pos, total, n);
+        set_window_col(&mut rows[indices[pos]].1, &spec.alias, count_value(bucket));
+    }
+}
+
+/// The 1-based bucket of the row at `pos` among `total` rows split into `n`
+/// buckets, as PostgreSQL splits them: the first `total % n` buckets take one
+/// row more than the rest, and with more buckets than rows each row has its
+/// own.
+pub(super) fn ntile_bucket(pos: usize, total: usize, n: usize) -> usize {
+    let size = total / n;
+    if size == 0 {
+        return pos + 1;
+    }
+    let larger = total % n;
+    let in_larger = larger * (size + 1);
+    if pos < in_larger {
+        pos / (size + 1) + 1
+    } else {
+        larger + (pos - in_larger) / size + 1
     }
 }
 
@@ -158,4 +175,32 @@ pub(super) fn apply_cume_dist(
         group_start = group_end;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ntile_bucket;
+
+    fn buckets(total: usize, n: usize) -> Vec<usize> {
+        (0..total).map(|pos| ntile_bucket(pos, total, n)).collect()
+    }
+
+    #[test]
+    fn the_larger_buckets_come_first() {
+        assert_eq!(buckets(6, 4), [1, 1, 2, 2, 3, 4]);
+        assert_eq!(buckets(7, 3), [1, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(buckets(10, 4), [1, 1, 1, 2, 2, 2, 3, 3, 4, 4]);
+    }
+
+    #[test]
+    fn an_even_split_and_a_single_bucket() {
+        assert_eq!(buckets(6, 3), [1, 1, 2, 2, 3, 3]);
+        assert_eq!(buckets(4, 1), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn more_buckets_than_rows_give_each_row_its_own() {
+        assert_eq!(buckets(3, 10), [1, 2, 3]);
+        assert_eq!(buckets(2, usize::MAX), [1, 2]);
+    }
 }
