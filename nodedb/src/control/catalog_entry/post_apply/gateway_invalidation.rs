@@ -149,7 +149,7 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         CatalogEntry::RevokeApiKey { .. } => {
             // no-op: same as PutApiKey.
         }
-        CatalogEntry::PutAuthUser(_) => {
+        CatalogEntry::PutAuthUser(_) | CatalogEntry::DeleteAuthUser { .. } => {
             // no-op: account status is re-read from the auth-user store on
             // every request by the admission gate, never baked into a plan.
         }

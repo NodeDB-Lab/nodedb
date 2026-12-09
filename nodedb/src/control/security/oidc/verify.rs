@@ -185,6 +185,7 @@ async fn verify_catalog_token(
         ExternalClaims {
             user_id: verified_claims.user_id,
             subject: &verified_claims.sub,
+            provider: &verified_claims.iss,
             role_names: &mapping.roles,
             asserted_superuser: false,
         },

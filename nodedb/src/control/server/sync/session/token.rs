@@ -106,7 +106,7 @@ impl SyncSession {
                 {
                     binding.set_token_expiry_ms(expiry_ms);
                 }
-                self.identity = Some(new_identity);
+                self.identity = Some(*new_identity);
                 info!(
                     session = %self.session_id,
                     "JWT token refreshed successfully"

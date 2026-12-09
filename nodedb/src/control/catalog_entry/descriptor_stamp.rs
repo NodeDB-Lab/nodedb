@@ -246,6 +246,7 @@ pub fn stamp(
         | CatalogEntry::PutApiKey(_)
         | CatalogEntry::RevokeApiKey { .. }
         | CatalogEntry::PutAuthUser(_)
+        | CatalogEntry::DeleteAuthUser { .. }
         | CatalogEntry::PutTenant(_)
         | CatalogEntry::PutTenantWithAdmin { .. }
         | CatalogEntry::DeleteTenant { .. }

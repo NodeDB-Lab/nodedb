@@ -39,6 +39,7 @@ impl CatalogEntry {
             | Self::PutApiKey(_)
             | Self::RevokeApiKey { .. }
             | Self::PutAuthUser(_)
+            | Self::DeleteAuthUser { .. }
             | Self::PutOidcProvider(_)
             | Self::DeleteOidcProvider { .. } => true,
             Self::PutTenant(_) | Self::PutTenantWithAdmin { .. } | Self::DeleteTenant { .. } => {

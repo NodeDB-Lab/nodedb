@@ -21,8 +21,11 @@ use tracing::warn;
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::auth_context::AuthStatus;
+use crate::control::security::blacklist::store::user_entry_id;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::security::jit::auth_user::EscalationVerdict;
+use crate::control::security::jit::auth_user::{
+    EscalationVerdict, LOCAL_PROVIDER, namespaced_auth_user_key,
+};
 use crate::control::state::SharedState;
 use crate::types::TenantId;
 
@@ -98,6 +101,7 @@ pub fn record_auth_violation(state: &SharedState, violation: AuthViolation<'_>) 
         user_id: subject.user_id,
         username: subject.username,
         tenant_id: subject.tenant_id,
+        provider: subject.provider,
         status: escalation.status,
         suspensions: escalation.suspensions,
     };
@@ -171,6 +175,7 @@ struct EscalationTarget {
     user_id: String,
     username: String,
     tenant_id: TenantId,
+    provider: String,
     /// Copy of `user_id` retained for logging after the fields are moved into
     /// the verdict.
     log_id: String,
@@ -184,22 +189,29 @@ fn resolve(state: &SharedState, subject: &ViolationSubject<'_>) -> Option<Escala
             if identity.is_internal_service() {
                 return None;
             }
-            let user_id = identity.user_id.to_string();
+            let provider = identity.auth_user_provider().to_string();
+            let subject_id = user_entry_id(identity.user_id, &identity.username);
+            let user_id =
+                namespaced_auth_user_key(identity.tenant_id.as_u64(), &provider, &subject_id);
             Some(EscalationTarget {
                 log_id: user_id.clone(),
                 user_id,
                 username: identity.username.clone(),
                 tenant_id: identity.tenant_id,
+                provider,
             })
         }
         ViolationSubject::Username(username) => {
             let user = state.credentials.get_user(username)?;
-            let user_id = user.user_id.to_string();
+            let provider = LOCAL_PROVIDER.to_string();
+            let subject_id = user.user_id.to_string();
+            let user_id = namespaced_auth_user_key(user.tenant_id.as_u64(), &provider, &subject_id);
             Some(EscalationTarget {
                 log_id: user_id.clone(),
                 user_id,
                 username: user.username,
                 tenant_id: user.tenant_id,
+                provider,
             })
         }
         ViolationSubject::AuditOnly => None,
@@ -284,15 +296,18 @@ mod tests {
 
         violate(&state, &identity);
         violate(&state, &identity);
-        assert_eq!(state.auth_users.get_status("7"), None);
+        assert_eq!(
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "7"),
+            None
+        );
 
         violate(&state, &identity);
         assert_eq!(
-            state.auth_users.get_status("7"),
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "7"),
             Some(AuthStatus::Suspended),
             "the verdict must land on the auth-user record the admission gate reads"
         );
-        assert!(!state.auth_users.is_active("7"));
+        assert!(!state.auth_users.is_active_for(1, LOCAL_PROVIDER, "7"));
     }
 
     #[test]
@@ -303,7 +318,7 @@ mod tests {
         violate(&state, &identity);
         violate(&state, &identity);
         assert_eq!(
-            state.auth_users.get_status("8"),
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "8"),
             Some(AuthStatus::Suspended)
         );
 
@@ -311,11 +326,17 @@ mod tests {
         // suspension, which is the ban threshold.
         state
             .auth_users
-            .set_status("8", AuthStatus::Active)
+            .set_status(
+                &namespaced_auth_user_key(1, LOCAL_PROVIDER, "8"),
+                AuthStatus::Active,
+            )
             .expect("restore the account");
         violate(&state, &identity);
         violate(&state, &identity);
-        assert_eq!(state.auth_users.get_status("8"), Some(AuthStatus::Banned));
+        assert_eq!(
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "8"),
+            Some(AuthStatus::Banned)
+        );
     }
 
     #[test]
@@ -325,7 +346,7 @@ mod tests {
 
         violate(&state, &identity);
         assert_eq!(
-            state.auth_users.get_status("9"),
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "9"),
             Some(AuthStatus::Suspended)
         );
 
@@ -335,7 +356,7 @@ mod tests {
             violate(&state, &identity);
         }
         assert_eq!(
-            state.auth_users.get_status("9"),
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "9"),
             Some(AuthStatus::Suspended)
         );
     }
@@ -349,7 +370,10 @@ mod tests {
             violate(&state, &identity);
         }
 
-        assert_eq!(state.auth_users.get_status("99"), None);
+        assert_eq!(
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "99"),
+            None
+        );
         assert_eq!(state.escalation.tracked_users(), 0);
     }
 
@@ -385,7 +409,55 @@ mod tests {
             violate(&state, &identity);
         }
 
-        assert_eq!(state.auth_users.get_status("11"), None);
+        assert_eq!(
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "11"),
+            None
+        );
         assert_eq!(state.escalation.tracked_users(), 0);
+    }
+
+    #[test]
+    fn escalation_is_isolated_by_tenant_and_provider() {
+        let (state, _dir) = escalating_state(enabled(1, 3));
+        let local_t1 = regular(7);
+        let oidc_t1 = AuthenticatedIdentity::new_regular(
+            7,
+            "violator",
+            TenantId::new(1),
+            AuthMethod::OidcBearer,
+            vec![Role::ReadWrite],
+            None,
+            DatabaseSet::Some(smallvec::smallvec![nodedb_types::id::DatabaseId::DEFAULT]),
+        )
+        .with_auth_provider("https://idp.example.com");
+
+        violate(&state, &local_t1);
+
+        assert_eq!(
+            state.auth_users.get_status_for(1, LOCAL_PROVIDER, "7"),
+            Some(AuthStatus::Suspended)
+        );
+        assert_eq!(
+            state.auth_users.get_status_for(2, LOCAL_PROVIDER, "7"),
+            None
+        );
+        assert_eq!(
+            state
+                .auth_users
+                .get_status_for(1, "https://idp.example.com", "7"),
+            None
+        );
+
+        violate(&state, &oidc_t1);
+        assert_eq!(
+            state
+                .auth_users
+                .get_status_for(1, "https://idp.example.com", "7"),
+            Some(AuthStatus::Suspended)
+        );
+        assert_eq!(
+            state.auth_users.get_status_for(2, LOCAL_PROVIDER, "7"),
+            None
+        );
     }
 }

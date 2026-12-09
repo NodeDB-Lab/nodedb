@@ -178,7 +178,7 @@ impl SyncSession {
         )
         .await
         {
-            UpgradeAuthResult::Authenticated { identity, .. } => identity,
+            UpgradeAuthResult::Authenticated { identity, .. } => *identity,
             UpgradeAuthResult::Rejected { reason } => {
                 warn!(
                     session = %self.session_id,

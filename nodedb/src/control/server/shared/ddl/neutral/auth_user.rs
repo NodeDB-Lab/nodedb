@@ -38,7 +38,7 @@ fn status(command: impl Into<String>) -> Vec<DdlResult> {
 }
 
 /// Handle ALTER AUTH USER or DEACTIVATE AUTH USER commands.
-pub fn handle_auth_user(
+pub async fn handle_auth_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -47,10 +47,10 @@ pub fn handle_auth_user(
         return Err(err("42501", "permission denied: requires superuser"));
     }
 
-    let upper0 = parts.first().map(|s| s.to_uppercase()).unwrap_or_default();
+    let upper0 = parts.first().map_or_else(String::new, |s| s.to_uppercase());
     match upper0.as_str() {
-        "DEACTIVATE" => deactivate_auth_user(state, identity, parts),
-        "ALTER" => alter_auth_user_status(state, identity, parts),
+        "DEACTIVATE" => deactivate_auth_user(state, identity, parts).await,
+        "ALTER" => alter_auth_user_status(state, identity, parts).await,
         _ => Err(err(
             "42601",
             "expected ALTER AUTH USER or DEACTIVATE AUTH USER",
@@ -59,7 +59,7 @@ pub fn handle_auth_user(
 }
 
 /// DEACTIVATE AUTH USER '<user_id>'
-fn deactivate_auth_user(
+async fn deactivate_auth_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -71,27 +71,30 @@ fn deactivate_auth_user(
 
     let user_id = parts[3].trim_matches('\'');
 
-    let found = state
+    let Some(stored) = state
         .auth_users
-        .deactivate(user_id)
-        .map_err(|e| DdlError::from_error(&e))?;
-
-    if !found {
+        .prepare_deactivate(user_id)
+        .map_err(|e| DdlError::from_error(&e))?
+    else {
         return Err(err("42704", format!("auth user '{user_id}' not found")));
-    }
+    };
+
+    let target_id = stored.id.clone();
+    let entry = crate::control::catalog_entry::CatalogEntry::PutAuthUser(Box::new(stored));
+    super::replicate::propose_and_apply_async(state, &entry).await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
         Some(identity.tenant_id),
         &identity.username,
-        &format!("deactivated auth user '{user_id}'"),
+        &format!("deactivated auth user '{target_id}'"),
     );
 
     Ok(status("DEACTIVATE"))
 }
 
 /// ALTER AUTH USER '<user_id>' SET STATUS <status>
-fn alter_auth_user_status(
+async fn alter_auth_user_status(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -108,6 +111,14 @@ fn alter_auth_user_status(
     let status_str = parts[6].to_lowercase();
     let status_val: AuthStatus = status_str.parse().map_err(|e: String| err("42601", e))?;
 
+    let Some(stored) = state
+        .auth_users
+        .prepare_set_status(user_id, status_val)
+        .map_err(|e| DdlError::from_error(&e))?
+    else {
+        return Err(err("42704", format!("auth user '{user_id}' not found")));
+    };
+
     // A status that restores access needs its record first.
     // A status that removes access runs even when the audit log is down.
     if status_val == AuthStatus::Active {
@@ -118,20 +129,16 @@ fn alter_auth_user_status(
             &format!("ALTER AUTH USER '{user_id}' SET STATUS {status_str}"),
         )?;
     }
-    let found = state
-        .auth_users
-        .set_status(user_id, status_val)
-        .map_err(|e| DdlError::from_error(&e))?;
 
-    if !found {
-        return Err(err("42704", format!("auth user '{user_id}' not found")));
-    }
+    let target_id = stored.id.clone();
+    let entry = crate::control::catalog_entry::CatalogEntry::PutAuthUser(Box::new(stored));
+    super::replicate::propose_and_apply_async(state, &entry).await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
         Some(identity.tenant_id),
         &identity.username,
-        &format!("auth user '{user_id}' status set to {status_val}"),
+        &format!("auth user '{target_id}' status set to {status_val}"),
     );
 
     Ok(status("ALTER AUTH USER"))
@@ -140,7 +147,7 @@ fn alter_auth_user_status(
 /// PURGE AUTH USERS INACTIVE FOR <duration>
 ///
 /// Duration format: `90d` (days), `24h` (hours).
-pub fn purge_auth_users(
+pub async fn purge_auth_users(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -177,10 +184,13 @@ pub fn purge_auth_users(
         Some(identity.tenant_id),
         &format!("PURGE AUTH USERS INACTIVE FOR {duration_str}"),
     )?;
-    let purged = state
-        .auth_users
-        .purge_inactive(cutoff)
-        .map_err(|e| DdlError::from_error(&e))?;
+
+    let candidates = state.auth_users.purge_candidates(cutoff);
+    let purged = candidates.len();
+    for id in candidates {
+        let entry = crate::control::catalog_entry::CatalogEntry::DeleteAuthUser { id };
+        super::replicate::propose_and_apply_async(state, &entry).await?;
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -273,5 +283,151 @@ fn parse_duration_secs(s: &str) -> Option<u64> {
         n.parse().ok()
     } else {
         s.parse().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::control::security::identity::{DatabaseSet, Role};
+    use crate::control::security::jit::auth_user::{AuthUserRecord, namespaced_auth_user_key};
+    use crate::types::TenantId;
+
+    fn superuser() -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new_internal_service(
+            1,
+            "root",
+            TenantId::new(1),
+            vec![Role::Superuser],
+            true,
+            None,
+            DatabaseSet::All,
+        )
+    }
+
+    fn seed_user(
+        state: &SharedState,
+        tenant_id: u64,
+        provider: &str,
+        subj: &str,
+        last_seen: u64,
+    ) -> String {
+        let id = namespaced_auth_user_key(tenant_id, provider, subj);
+        state
+            .auth_users
+            .upsert(AuthUserRecord {
+                id: id.clone(),
+                username: subj.to_string(),
+                email: format!("{subj}@example.com"),
+                tenant_id,
+                provider: provider.to_string(),
+                first_seen: last_seen,
+                last_seen,
+                is_active: true,
+                status: AuthStatus::Active,
+                is_external: true,
+                synced_claims: HashMap::new(),
+                escalation_suspensions: 0,
+            })
+            .expect("seed auth user");
+        id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alter_deactivate_and_purge_replicate_through_metadata_raft() {
+        let cluster = crate::control::cluster::test_one_node::boot().await;
+        let su = superuser();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let key_t1 = seed_user(
+            &cluster.state,
+            1,
+            "idp-a",
+            "alice",
+            now.saturating_sub(200_000),
+        );
+        let key_t2 = seed_user(&cluster.state, 2, "idp-b", "alice", now);
+
+        // Bare ambiguous subject fails before touching Raft or local state.
+        let ambiguous = handle_auth_user(
+            &cluster.state,
+            &su,
+            &["DEACTIVATE", "AUTH", "USER", "'alice'"],
+        )
+        .await;
+        assert!(ambiguous.is_err());
+
+        // ALTER status to read_only replicates to both cache and redb catalog.
+        handle_auth_user(
+            &cluster.state,
+            &su,
+            &[
+                "ALTER",
+                "AUTH",
+                "USER",
+                &key_t1,
+                "SET",
+                "STATUS",
+                "read_only",
+            ],
+        )
+        .await
+        .expect("alter auth user status");
+        assert_eq!(
+            cluster.state.auth_users.get_status(&key_t1),
+            Some(AuthStatus::ReadOnly)
+        );
+        let stored_t1 = cluster
+            .state
+            .credentials
+            .catalog()
+            .get_auth_user(&key_t1)
+            .expect("read catalog")
+            .expect("replicated into redb");
+        assert_eq!(stored_t1.status, "read_only");
+
+        // DEACTIVATE replicates Suspended and leaves tenant 2 untouched.
+        handle_auth_user(
+            &cluster.state,
+            &su,
+            &["DEACTIVATE", "AUTH", "USER", &key_t1],
+        )
+        .await
+        .expect("deactivate auth user");
+        assert_eq!(
+            cluster.state.auth_users.get_status(&key_t1),
+            Some(AuthStatus::Suspended)
+        );
+        assert_eq!(
+            cluster.state.auth_users.get_status(&key_t2),
+            Some(AuthStatus::Active)
+        );
+
+        // PURGE replicates DeleteAuthUser to both cache and redb catalog.
+        purge_auth_users(
+            &cluster.state,
+            &su,
+            &["PURGE", "AUTH", "USERS", "INACTIVE", "FOR", "1d"],
+        )
+        .await
+        .expect("purge auth users");
+        assert!(cluster.state.auth_users.get(&key_t1).is_none());
+        assert!(
+            cluster
+                .state
+                .credentials
+                .catalog()
+                .get_auth_user(&key_t1)
+                .expect("read catalog")
+                .is_none()
+        );
+        assert!(cluster.state.auth_users.get(&key_t2).is_some());
+
+        cluster.shutdown().await;
     }
 }

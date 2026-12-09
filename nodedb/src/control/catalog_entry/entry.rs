@@ -221,12 +221,14 @@ pub enum CatalogEntry {
 
     // ── Auth user ──────────────────────────────────────────────────
     /// Externally-authenticated (`_system.auth_users`) record, proposed by
-    /// auto-escalation on a `Suspended` / `Banned` verdict.
+    /// auto-escalation on a `Suspended` / `Banned` verdict or auth-user DDL.
     ///
-    /// The proposer has already written and installed the record: an
-    /// enforcement decision must hold even if replication is unavailable.
     /// Apply is an idempotent upsert on every node, proposer included.
     PutAuthUser(Box<StoredAuthUser>),
+    /// Delete an `_system.auth_users` record by canonical ID (`PURGE AUTH USERS`).
+    DeleteAuthUser {
+        id: String,
+    },
 
     // ── Materialized View ──────────────────────────────────────────
     /// The Data Plane refresh loop picks up the definition on its next tick.

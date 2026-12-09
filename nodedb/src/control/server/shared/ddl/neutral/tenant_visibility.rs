@@ -16,6 +16,19 @@ pub(super) fn auth_user_tenant(state: &SharedState, id: &str) -> Option<u64> {
     if let Some(user) = state.auth_users.get(id) {
         return Some(user.tenant_id);
     }
+    let subject_matches: Vec<u64> = state
+        .auth_users
+        .list(false)
+        .into_iter()
+        .filter(|user| {
+            crate::control::security::jit::auth_user::parse_namespaced_key(&user.id)
+                .is_some_and(|(_, _, subj)| subj == id)
+        })
+        .map(|user| user.tenant_id)
+        .collect();
+    if let [tenant_id] = subject_matches.as_slice() {
+        return Some(*tenant_id);
+    }
     state
         .credentials
         .list_all_user_details()

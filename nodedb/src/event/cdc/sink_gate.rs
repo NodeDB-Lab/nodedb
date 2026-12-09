@@ -151,9 +151,15 @@ fn creator_still_authorized(state: &SharedState, def: &ChangeStreamDef, event: &
     };
 
     let entry_id = user_entry_id(user.user_id, &user.username);
+    let scoped_key = crate::control::security::jit::auth_user::namespaced_auth_user_key(
+        user.tenant_id.as_u64(),
+        crate::control::security::jit::auth_user::LOCAL_PROVIDER,
+        &entry_id,
+    );
     if state.blacklist.check_user(&entry_id).is_some()
+        || state.blacklist.check_user(&scoped_key).is_some()
         || matches!(
-            state.auth_users.get_status(&entry_id),
+            state.auth_users.get_status(&scoped_key),
             Some(AuthStatus::Suspended | AuthStatus::Banned)
         )
         || state

@@ -203,6 +203,7 @@ fn classify(entry: &CatalogEntry) -> VariantClass {
         CatalogEntry::PutApiKey(_) => VariantClass::Exempt,
         CatalogEntry::RevokeApiKey { .. } => VariantClass::Exempt,
         CatalogEntry::PutAuthUser(_) => VariantClass::Exempt,
+        CatalogEntry::DeleteAuthUser { .. } => VariantClass::Exempt,
         CatalogEntry::PutPermission(_) => VariantClass::Exempt,
         CatalogEntry::DeletePermission { .. } => VariantClass::Exempt,
         // Scope grants are their own row keyed by (scope, grantee); no
