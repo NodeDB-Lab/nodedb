@@ -3,7 +3,7 @@
 //! Phase 3 validation gate tests.
 
 use nodedb_cluster::ghost::{GhostStub, GhostTable, SweepVerdict};
-use nodedb_cluster::migration::{MigrationPhase, MigrationState};
+use nodedb_cluster::migration::{MigrationPhase, MigrationState, WalCatchupProgress};
 use nodedb_cluster::routing::RoutingTable;
 use nodedb_cluster::topology::{ClusterTopology, NodeInfo, NodeState};
 
@@ -55,10 +55,16 @@ fn migration_under_concurrent_writes() {
     assert!(matches!(state.phase(), MigrationPhase::WalCatchUp { .. }));
 
     // Concurrent writes advance source LSN.
-    state.update_wal_catchup(108, 115);
+    state.update_wal_catchup(WalCatchupProgress {
+        target_lsn: 108,
+        leader_lsn: 115,
+    });
     // Lag = 7, still catching up.
 
-    state.update_wal_catchup(114, 115);
+    state.update_wal_catchup(WalCatchupProgress {
+        target_lsn: 114,
+        leader_lsn: 115,
+    });
     // Lag = 1, ready for catch-up.
     assert!(state.is_catchup_ready());
 
