@@ -88,10 +88,9 @@ fn per_row_aggregate(
 
     let results: Vec<Value> = (0..len)
         .map(|pos| {
-            let (start_idx, end_idx) =
-                evaluate_frame_bounds(&spec.frame, pos, len, &order_values, &peer_groups);
+            let bounds = evaluate_frame_bounds(&spec.frame, pos, len, &order_values, &peer_groups);
 
-            aggregate_slice(arg_values, spec, start_idx, end_idx)
+            aggregate_slice(arg_values, spec, len, bounds)
         })
         .collect::<Result<_, _>>()?;
 
@@ -120,9 +119,17 @@ fn frame_sum(arg_values: &ArgValues, start_idx: usize, end_idx: usize) -> ExactS
 fn aggregate_slice(
     arg_values: &ArgValues,
     spec: &WindowFuncSpec,
-    start_idx: usize,
-    end_idx: usize,
+    partition_len: usize,
+    bounds: Option<(usize, usize)>,
 ) -> Result<Value, crate::expr::EvalError> {
+    let Some((start_idx, end_idx)) = bounds.filter(|&(s, e)| s <= e && e < partition_len) else {
+        return Ok(if spec.func_name == "count" {
+            Value::from_u64(0)
+        } else {
+            Value::Null
+        });
+    };
+
     Ok(match spec.func_name.as_str() {
         "sum" => frame_sum(arg_values, start_idx, end_idx).sum()?,
         // `COUNT(*)` counts frame rows; `COUNT(expr)` counts the rows whose
@@ -131,7 +138,9 @@ fn aggregate_slice(
         "count" => match arg_values {
             None => Value::from_u64((end_idx - start_idx + 1) as u64),
             Some(values) => Value::from_u64(
-                values[start_idx..=end_idx]
+                values
+                    .get(start_idx..=end_idx)
+                    .unwrap_or(&[])
                     .iter()
                     .filter(|v| !v.is_null())
                     .count() as u64,
@@ -616,5 +625,78 @@ mod tests {
         apply_aggregate_window(&mut rows, &indices, &make_spec("max", "v", whole()), &crs())
             .unwrap();
         assert_eq!(res(&rows[0]), Value::String("zebra".into()));
+    }
+
+    #[test]
+    fn groups_inverted_and_u64_max_following_frames() {
+        let vals = [Value::Integer(10), Value::Integer(10), Value::Integer(20)];
+        let indices: Vec<usize> = (0..3).collect();
+
+        // Inverted GROUPS frame returns empty-frame aggregates (0 for count, Null otherwise).
+        let inverted = groups_frame(FrameBound::Following(1), FrameBound::CurrentRow);
+        for (func, field, expected) in [
+            ("count", "*", Value::Integer(0)),
+            ("count", "v", Value::Integer(0)),
+            ("sum", "v", Value::Null),
+            ("avg", "v", Value::Null),
+            ("min", "v", Value::Null),
+            ("max", "v", Value::Null),
+            ("first_value", "v", Value::Null),
+            ("last_value", "v", Value::Null),
+        ] {
+            let mut rows = keyed(&vals);
+            apply_aggregate_window(
+                &mut rows,
+                &indices,
+                &make_spec(func, field, inverted.clone()),
+                &crs(),
+            )
+            .unwrap();
+            assert!(
+                results(&rows).into_iter().all(|v| v == expected),
+                "inverted GROUPS {func}({field}) must return {expected:?}"
+            );
+        }
+
+        // `u64::MAX FOLLOWING` end bound saturates to partition end without overflow.
+        // With distinct order keys (`n` = 1, 2, 3), each row is its own peer group.
+        let mut rows = keyed(&vals);
+        apply_aggregate_window(
+            &mut rows,
+            &indices,
+            &make_spec(
+                "sum",
+                "v",
+                groups_frame(FrameBound::CurrentRow, FrameBound::Following(u64::MAX)),
+            ),
+            &crs(),
+        )
+        .unwrap();
+        assert_eq!(
+            results(&rows),
+            vec![Value::Integer(40), Value::Integer(30), Value::Integer(20)]
+        );
+
+        // With tied order keys (`n` = 10, 10, 20), peers share group 0 (`40`).
+        let mut tied = vec![
+            ("a".into(), v(json!({"n": 10i64}))),
+            ("b".into(), v(json!({"n": 10i64}))),
+            ("c".into(), v(json!({"n": 20i64}))),
+        ];
+        apply_aggregate_window(
+            &mut tied,
+            &indices,
+            &make_spec(
+                "sum",
+                "n",
+                groups_frame(FrameBound::CurrentRow, FrameBound::Following(u64::MAX)),
+            ),
+            &crs(),
+        )
+        .unwrap();
+        assert_eq!(
+            results(&tied),
+            vec![Value::Integer(40), Value::Integer(40), Value::Integer(20)]
+        );
     }
 }

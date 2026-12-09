@@ -91,22 +91,19 @@ fn apply_v_running_aggregate(
             || !order_keys_equal_v(rows, i, indices[pos + 1], column_index, crs, &spec.order_by)?;
 
         if is_last_in_group {
-            let first_val = match rows.get(indices[0]) {
-                Some(row) => eval_arg(spec, row, column_index, crs)?,
-                None => Value::Null,
-            };
-            let last_val = match rows.get(indices[pos]) {
-                Some(row) => eval_arg(spec, row, column_index, crs)?,
-                None => Value::Null,
-            };
-
             let result = match spec.func_name.as_str() {
                 "sum" => running_sum.sum()?,
                 "count" => Value::Integer(running_count as i64),
                 "avg" => running_sum.avg_value()?,
                 "min" | "max" => running_extreme.clone().unwrap_or(Value::Null),
-                "first_value" => first_val,
-                "last_value" => last_val,
+                "first_value" => match rows.get(indices[0]) {
+                    Some(row) => eval_arg(spec, row, column_index, crs)?,
+                    None => Value::Null,
+                },
+                "last_value" => match rows.get(indices[pos]) {
+                    Some(row) => eval_arg(spec, row, column_index, crs)?,
+                    None => Value::Null,
+                },
                 _ => Value::Null,
             };
 
@@ -156,9 +153,9 @@ fn apply_v_per_row_aggregate(
         .collect::<Result<Vec<_>, WindowError>>()?;
     let results: Vec<Value> = (0..len)
         .map(|pos| {
-            let (start_idx, end_idx) =
+            let bounds =
                 evaluate_v_frame_bounds(&spec.frame, pos, len, &order_values, &peer_groups);
-            aggregate_v_slice(&arg_vals, spec, start_idx, end_idx)
+            aggregate_v_slice(&arg_vals, spec, bounds)
         })
         .collect::<Result<_, _>>()?;
 
@@ -173,17 +170,27 @@ fn is_window_number(v: &Value) -> bool {
     matches!(v, Value::Integer(_) | Value::Float(_) | Value::Decimal(_))
 }
 
-/// Aggregate the evaluated argument over the frame slice
-/// `[start_idx, end_idx]` (partition positions). `arg_vals` holds the
-/// argument per partition position.
+/// Aggregate the evaluated argument over the resolved frame slice
+/// `[start_idx, end_idx]` (partition positions). `None` represents an empty frame.
 fn aggregate_v_slice(
     arg_vals: &[Value],
     spec: &WindowFuncSpec,
-    start_idx: usize,
-    end_idx: usize,
+    bounds: Option<(usize, usize)>,
 ) -> Result<Value, WindowError> {
-    let frame_values = arg_vals.get(start_idx..=end_idx).unwrap_or(&[]);
-    let slice_count = end_idx - start_idx + 1;
+    let empty_value = || {
+        if spec.func_name == "count" {
+            Value::Integer(0)
+        } else {
+            Value::Null
+        }
+    };
+    let Some((start_idx, end_idx)) = bounds else {
+        return Ok(empty_value());
+    };
+    let Some(frame_values) = arg_vals.get(start_idx..=end_idx) else {
+        return Ok(empty_value());
+    };
+    let slice_count = frame_values.len();
     let frame_sum = || {
         let mut acc = ExactSum::new();
         for v in frame_values {
@@ -215,8 +222,8 @@ fn aggregate_v_slice(
             }
             best.cloned().unwrap_or(Value::Null)
         }
-        "first_value" => arg_vals.get(start_idx).cloned().unwrap_or(Value::Null),
-        "last_value" => arg_vals.get(end_idx).cloned().unwrap_or(Value::Null),
+        "first_value" => frame_values.first().cloned().unwrap_or(Value::Null),
+        "last_value" => frame_values.last().cloned().unwrap_or(Value::Null),
         _ => Value::Null,
     })
 }
@@ -244,28 +251,15 @@ pub(super) fn evaluate_v_frame_bounds(
     len: usize,
     order_values: &[Value],
     peer_groups: &[usize],
-) -> (usize, usize) {
-    match frame.mode.as_str() {
-        "rows" => v_rows_bounds(&frame.start, &frame.end, pos, len),
-        "range" => v_range_bounds(&frame.start, &frame.end, pos, len, order_values),
-        "groups" => v_groups_bounds(&frame.start, &frame.end, pos, len, peer_groups),
-        _ => (0, len.saturating_sub(1)),
+) -> Option<(usize, usize)> {
+    if len == 0 || pos >= len {
+        return None;
     }
-}
-
-fn v_rows_bounds(start: &FrameBound, end: &FrameBound, pos: usize, len: usize) -> (usize, usize) {
-    let s = v_rows_bound_to_idx(start, pos, len);
-    let e = v_rows_bound_to_idx(end, pos, len);
-    (s.min(e), s.max(e))
-}
-
-fn v_rows_bound_to_idx(bound: &FrameBound, pos: usize, len: usize) -> usize {
-    match bound {
-        FrameBound::UnboundedPreceding => 0,
-        FrameBound::Preceding(n) => pos.saturating_sub(*n as usize),
-        FrameBound::CurrentRow => pos,
-        FrameBound::Following(n) => (pos + *n as usize).min(len.saturating_sub(1)),
-        FrameBound::UnboundedFollowing => len.saturating_sub(1),
+    match frame.mode.as_str() {
+        "rows" => super::frame::rows_bounds(&frame.start, &frame.end, pos, len),
+        "range" => v_range_bounds(&frame.start, &frame.end, pos, len, order_values),
+        "groups" => super::frame::groups_bounds(&frame.start, &frame.end, pos, len, peer_groups),
+        _ => Some((0, len - 1)),
     }
 }
 
@@ -275,11 +269,14 @@ fn v_range_bounds(
     pos: usize,
     len: usize,
     order_values: &[Value],
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
+    if len == 0 || pos >= len {
+        return None;
+    }
     let current_val = order_values.get(pos).and_then(|v| v.as_f64());
     let s = v_range_bound_to_idx(start, pos, len, order_values, current_val, true);
     let e = v_range_bound_to_idx(end, pos, len, order_values, current_val, false);
-    (s.min(e), s.max(e))
+    (s <= e).then_some((s, e))
 }
 
 fn v_range_bound_to_idx(
@@ -353,38 +350,6 @@ fn v_range_bound_to_idx(
             }
             idx.min(len.saturating_sub(1))
         }
-    }
-}
-
-fn v_groups_bounds(
-    start: &FrameBound,
-    end: &FrameBound,
-    pos: usize,
-    len: usize,
-    peer_groups: &[usize],
-) -> (usize, usize) {
-    let current_group = peer_groups.get(pos).copied().unwrap_or(0);
-    let max_group = peer_groups.last().copied().unwrap_or(0);
-    let start_group = v_groups_bound_to_group(start, current_group, max_group);
-    let end_group = v_groups_bound_to_group(end, current_group, max_group);
-    let start_idx = peer_groups
-        .iter()
-        .position(|&g| g == start_group)
-        .unwrap_or(0);
-    let end_idx = peer_groups
-        .iter()
-        .rposition(|&g| g == end_group)
-        .unwrap_or(len.saturating_sub(1));
-    (start_idx, end_idx)
-}
-
-fn v_groups_bound_to_group(bound: &FrameBound, current_group: usize, max_group: usize) -> usize {
-    match bound {
-        FrameBound::UnboundedPreceding => 0,
-        FrameBound::UnboundedFollowing => max_group,
-        FrameBound::CurrentRow => current_group,
-        FrameBound::Preceding(n) => current_group.saturating_sub(*n as usize),
-        FrameBound::Following(n) => (current_group + *n as usize).min(max_group),
     }
 }
 
@@ -894,11 +859,20 @@ mod tests {
         let groups = vec![];
         let f = frame("rows", FrameBound::Preceding(1), FrameBound::Following(1));
         // Middle of a 5-row partition → window [pos-1, pos+1].
-        assert_eq!(evaluate_v_frame_bounds(&f, 2, 5, &order, &groups), (1, 3));
+        assert_eq!(
+            evaluate_v_frame_bounds(&f, 2, 5, &order, &groups),
+            Some((1, 3))
+        );
         // First row clamps the preceding bound to 0.
-        assert_eq!(evaluate_v_frame_bounds(&f, 0, 5, &order, &groups), (0, 1));
+        assert_eq!(
+            evaluate_v_frame_bounds(&f, 0, 5, &order, &groups),
+            Some((0, 1))
+        );
         // Last row clamps the following bound to len-1.
-        assert_eq!(evaluate_v_frame_bounds(&f, 4, 5, &order, &groups), (3, 4));
+        assert_eq!(
+            evaluate_v_frame_bounds(&f, 4, 5, &order, &groups),
+            Some((3, 4))
+        );
     }
 
     #[test]
@@ -911,15 +885,15 @@ mod tests {
             FrameBound::CurrentRow,
         );
         // pos 0 (key 10) → end extends across both 10s.
-        assert_eq!(evaluate_v_frame_bounds(&f, 0, 3, &order, &[]), (0, 1));
+        assert_eq!(evaluate_v_frame_bounds(&f, 0, 3, &order, &[]), Some((0, 1)));
         // pos 2 (key 20) → spans everything up to and including itself.
-        assert_eq!(evaluate_v_frame_bounds(&f, 2, 3, &order, &[]), (0, 2));
+        assert_eq!(evaluate_v_frame_bounds(&f, 2, 3, &order, &[]), Some((0, 2)));
     }
 
     #[test]
     fn groups_bounds_resolution() {
         // Peer groups: [g0, g0, g1, g2]. GROUPS 1 PRECEDING → CURRENT ROW at
-        // pos 2 (group 1) covers groups 0..=1 → indices 0..=1.
+        // pos 2 (group 1) covers groups 0..=1 → indices 0..=2.
         let peer_groups = vec![0usize, 0, 1, 2];
         let order = vec![
             Value::Integer(1),
@@ -930,7 +904,178 @@ mod tests {
         let f = frame("groups", FrameBound::Preceding(1), FrameBound::CurrentRow);
         assert_eq!(
             evaluate_v_frame_bounds(&f, 2, 4, &order, &peer_groups),
-            (0, 2)
+            Some((0, 2))
         );
+    }
+
+    #[test]
+    fn inverted_groups_frames_return_empty_without_underflow() {
+        let peer_groups = vec![0usize, 0, 1, 2];
+        let order = vec![
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Integer(2),
+            Value::Integer(3),
+        ];
+        for (f, pos) in [
+            (
+                frame("groups", FrameBound::Following(1), FrameBound::CurrentRow),
+                0,
+            ),
+            (
+                frame("groups", FrameBound::Following(2), FrameBound::Following(1)),
+                0,
+            ),
+            (
+                frame("groups", FrameBound::CurrentRow, FrameBound::Preceding(1)),
+                2,
+            ),
+            (
+                frame("groups", FrameBound::Preceding(2), FrameBound::Preceding(1)),
+                0,
+            ),
+            (
+                frame("groups", FrameBound::Following(2), FrameBound::Following(3)),
+                2,
+            ),
+        ] {
+            assert_eq!(
+                evaluate_v_frame_bounds(&f, pos, 4, &order, &peer_groups),
+                None
+            );
+        }
+
+        let cols = ci(&["v"]);
+        let inverted = frame("groups", FrameBound::Following(1), FrameBound::CurrentRow);
+        for (func, with_arg, expected) in [
+            ("count", false, Value::Integer(0)),
+            ("count", true, Value::Integer(0)),
+            ("sum", true, Value::Null),
+            ("avg", true, Value::Null),
+            ("min", true, Value::Null),
+            ("max", true, Value::Null),
+            ("first_value", true, Value::Null),
+            ("last_value", true, Value::Null),
+        ] {
+            let mut rows = rows_v(&[1, 1, 2, 3]);
+            let mut spec = agg_spec(func, inverted.clone(), vec![(col("v"), true)]);
+            if !with_arg {
+                spec.args.clear();
+            }
+            run_agg(&mut rows, &cols, &spec);
+            assert!(
+                rows.iter().all(|r| r[1] == expected),
+                "inverted GROUPS {func} must yield {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn u64_max_following_bounds_saturate_without_overflow() {
+        let peer_groups = vec![0usize, 0, 1, 2];
+        let order = vec![
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Integer(2),
+            Value::Integer(3),
+        ];
+
+        assert_eq!(
+            evaluate_v_frame_bounds(
+                &frame(
+                    "rows",
+                    FrameBound::CurrentRow,
+                    FrameBound::Following(u64::MAX)
+                ),
+                1,
+                4,
+                &order,
+                &[],
+            ),
+            Some((1, 3))
+        );
+        assert_eq!(
+            evaluate_v_frame_bounds(
+                &frame(
+                    "rows",
+                    FrameBound::Following(u64::MAX),
+                    FrameBound::Following(u64::MAX),
+                ),
+                1,
+                4,
+                &order,
+                &[],
+            ),
+            None
+        );
+
+        assert_eq!(
+            evaluate_v_frame_bounds(
+                &frame(
+                    "groups",
+                    FrameBound::CurrentRow,
+                    FrameBound::Following(u64::MAX),
+                ),
+                0,
+                4,
+                &order,
+                &peer_groups,
+            ),
+            Some((0, 3))
+        );
+        assert_eq!(
+            evaluate_v_frame_bounds(
+                &frame(
+                    "groups",
+                    FrameBound::Following(u64::MAX),
+                    FrameBound::Following(u64::MAX),
+                ),
+                0,
+                4,
+                &order,
+                &peer_groups,
+            ),
+            None
+        );
+
+        let cols = ci(&["v"]);
+        let mut rows = rows_v(&[10, 10, 20, 30]);
+        run_agg(
+            &mut rows,
+            &cols,
+            &agg_spec(
+                "sum",
+                frame(
+                    "groups",
+                    FrameBound::CurrentRow,
+                    FrameBound::Following(u64::MAX),
+                ),
+                vec![(col("v"), true)],
+            ),
+        );
+        let sums: Vec<i64> = rows
+            .iter()
+            .map(|r| match r[1] {
+                Value::Integer(n) => n,
+                ref other => panic!("expected integer sum, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(sums, vec![70, 70, 50, 30]);
+
+        let mut rows = rows_v(&[10, 10, 20, 30]);
+        run_agg(
+            &mut rows,
+            &cols,
+            &agg_spec(
+                "count",
+                frame(
+                    "rows",
+                    FrameBound::Following(u64::MAX),
+                    FrameBound::Following(u64::MAX),
+                ),
+                vec![(col("v"), true)],
+            ),
+        );
+        assert!(rows.iter().all(|r| r[1] == Value::Integer(0)));
     }
 }
