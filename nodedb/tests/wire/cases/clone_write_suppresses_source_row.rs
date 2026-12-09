@@ -175,8 +175,9 @@ async fn document_delete_in_clone_returns_no_rows() {
     );
 }
 
-/// Document engine: INSERT into the clone of a key the source also holds.
-/// The clone's own row wins and the source row must be suppressed.
+/// Document engine: plain INSERT into the clone of a key the source also holds
+/// refuses with duplicate-key `23505`, while UPSERT supersedes the source row
+/// so the clone returns one row.
 #[tokio::test]
 async fn document_insert_of_source_key_returns_one_row() {
     let server = TestServer::start().await;
@@ -215,19 +216,32 @@ async fn document_insert_of_source_key_returns_one_row() {
         .simple_query("USE DATABASE cws_ins_clone")
         .await
         .expect("USE cws_ins_clone");
-    client
+    let err = client
         .simple_query("INSERT INTO notes (id, body) VALUES ('n1', 'from-clone')")
         .await
-        .expect("INSERT n1 in clone");
+        .expect_err("plain INSERT of existing source key in clone must refuse");
+    let db_err = err.as_db_error().expect("expected DbError");
+    assert_eq!(
+        db_err.code().code(),
+        "23505",
+        "expected SQLSTATE 23505, got {}: {}",
+        db_err.code().code(),
+        db_err.message()
+    );
+
+    client
+        .simple_query("UPSERT INTO notes (id, body) VALUES ('n1', 'from-clone')")
+        .await
+        .expect("UPSERT n1 in clone");
 
     let msgs = client
         .simple_query("SELECT body FROM notes WHERE id = 'n1'")
         .await
-        .expect("SELECT in clone after insert");
+        .expect("SELECT in clone after upsert");
     assert_eq!(
         row_count(&msgs),
         1,
-        "clone must return one row for a key it inserted over a source row"
+        "clone must return one row for a key it upserted over a source row"
     );
     assert_eq!(
         first_value(&msgs).as_deref(),

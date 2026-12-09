@@ -20,6 +20,7 @@ use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan};
 use nodedb_physical::physical_task::PhysicalTask;
 
 use super::copy_source::{clone_source_view, copy_source_row};
+use super::doc_insert::{DocInsertCtx, DocInsertPlan, intercept_doc_insert};
 use super::entry::CloneWriteOutcome;
 use super::policy::target_write_predicate;
 use super::probes::{ProbeTarget, fetch_source_row, probe_row_in_target};
@@ -334,24 +335,30 @@ async fn intercept_unpoliced(
 ) -> crate::Result<CloneWriteOutcome> {
     let db_id = target.db_id;
     match kind {
-        DocWriteKind::Insert { rows, .. } => {
-            for (document_id, _) in rows {
-                let Some(surrogate) =
-                    source_surrogate(state, tenant_id, clone, &document_id).await?
-                else {
-                    continue;
-                };
-                perform_clone_tombstone(TombstoneParams {
-                    tenant_id,
+        DocWriteKind::Insert {
+            mode,
+            has_returning,
+            rows,
+        } => {
+            intercept_doc_insert(
+                DocInsertCtx {
                     state,
-                    target_db_id: db_id,
-                    target_collection: &clone.coll_name,
-                    source_surrogate: surrogate,
-                })
-                .await
-                .map_err(|e| write_err(format!("clone insert tombstone: {e}")))?;
-            }
-            Ok(CloneWriteOutcome::Passthrough)
+                    task,
+                    identity,
+                    tenant_id,
+                    clone,
+                    hidden,
+                    view,
+                    target,
+                    predicate: None,
+                },
+                DocInsertPlan {
+                    mode,
+                    has_returning,
+                    rows,
+                },
+            )
+            .await
         }
         DocWriteKind::Delete {
             document_id,

@@ -12,6 +12,7 @@
 //! only sound where copy-up/tombstone maintains that invariant.
 
 mod copy_source;
+mod doc_insert;
 mod doc_policed;
 mod document;
 mod entry;
