@@ -11,8 +11,7 @@
 //! same-transaction `GetTtl` (`kv/ttl.rs::execute_kv_get_ttl`) consults this
 //! same map keyed by the same [`super::stage_kv::kv_row_identity`].
 //!
-//! Both handlers reuse [`CoreLoop::kv_atomic_stage_ctx`] (the same
-//! surrogate-resolution `Incr` / `Cas` / `GetSet` use) to bind a stable
+//! Both handlers reuse [`CoreLoop::kv_stage_ctx_resolved`] to bind a stable
 //! collection-local overlay slot for a key that carries no planner-assigned
 //! surrogate, and [`CoreLoop::stage_kv_pk_present`] to decide found vs.
 //! not-found under BASE ∪ OVERLAY, matching the base `execute_kv_expire` /
@@ -37,7 +36,7 @@ use crate::types::TxnId;
 /// The staging twin of `handlers::kv::ttl::KvTtlTarget`, and deliberately not
 /// the same type: staging addresses a row by the transaction whose overlay
 /// holds it, so it carries `txn_id` and no `database_id` — the latter is
-/// resolved from `task` by [`CoreLoop::kv_atomic_stage_ctx`]. Sharing one
+/// resolved from `task` by [`CoreLoop::kv_stage_ctx_resolved`]. Sharing one
 /// struct would mean carrying a field that is meaningless on one of the two
 /// sides.
 ///
@@ -69,7 +68,7 @@ impl CoreLoop {
             key,
             rls_write_check,
         } = target;
-        let ctx = match self.kv_atomic_stage_ctx(task, tid, txn_id, collection, key) {
+        let ctx = match self.kv_stage_ctx_resolved(task, tid, txn_id, collection, key, None) {
             Ok(ctx) => ctx,
             Err(e) => return self.response_error(task, e),
         };
@@ -111,7 +110,7 @@ impl CoreLoop {
             key,
             rls_write_check,
         } = target;
-        let ctx = match self.kv_atomic_stage_ctx(task, tid, txn_id, collection, key) {
+        let ctx = match self.kv_stage_ctx_resolved(task, tid, txn_id, collection, key, None) {
             Ok(ctx) => ctx,
             Err(e) => return self.response_error(task, e),
         };

@@ -115,17 +115,16 @@ pub(super) fn serialize_kv_collection(
                     Some(StagedTtl::ExpireAt(ms)) => Some(ms),
                     Some(StagedTtl::Persist) | None => None,
                 };
-                // The overlay keys every staged row by surrogate and holds the
-                // doc-id → surrogate map, so the redo record carries the same
-                // identity the live write bound: the binding this entry was
-                // read through.
+                let wal_surrogate = overlay.wal_surrogate(coll_key, surrogate)?;
+                // Preserve the planner surrogate bound at stage time even when
+                // the staging slot was collision-remapped in the overlay.
                 let payload = encode_kv_put(
                     collection,
                     &key,
                     value,
                     RESOLVE_TTL_MS,
                     expire_at_ms,
-                    surrogate,
+                    wal_surrogate,
                     // Staging fitted the value under the plan's columns.
                     &[],
                 )?;

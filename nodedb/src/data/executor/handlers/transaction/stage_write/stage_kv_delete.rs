@@ -6,14 +6,14 @@
 //! budget, the same way `stage_kv_atomic.rs` / `stage_kv_transfer.rs` /
 //! `stage_kv_ttl.rs` were.
 //!
-//! A staged delete does two things a staged put does not: it resolves the
-//! surrogate of the row it is tombstoning (via
-//! [`CoreLoop::resolve_kv_stage_surrogate`], so the tombstone lands on the
-//! same row the COMMIT-time replay will remove), and it decides that row
-//! against the compiled RLS write predicate. The row being removed is the only image a
-//! delete has, and it is resolved under BASE ∪ OVERLAY so a row this
-//! transaction already changed is judged as it now stands rather than as it was
-//! before the transaction began.
+//! A staged delete does two things a staged put does not: it resolves a
+//! collision-free overlay slot for the row it is tombstoning (via
+//! [`CoreLoop::resolve_kv_stage_slot`], so two distinct keys sharing a base
+//! or zero surrogate never overwrite each other in the overlay), and it decides
+//! that row against the compiled RLS write predicate. The row being removed is
+//! the only image a delete has, and it is resolved under BASE ∪ OVERLAY so a row
+//! this transaction already changed is judged as it now stands rather than as
+//! it was before the transaction began.
 
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
@@ -48,8 +48,8 @@ impl CoreLoop {
             // An absent key (never present, already staged-deleted, or hidden
             // by a staged TRUNCATE) matches PostgreSQL/Document DELETE
             // semantics for a missing key: DELETE 0, not an error.
-            let surrogate = match self.resolve_kv_stage_surrogate(txn_id, &coll_key, key) {
-                Ok(Some(surrogate)) => surrogate,
+            let (surrogate, _) = match self.resolve_kv_stage_slot(txn_id, &coll_key, key) {
+                Ok(Some(slot)) => slot,
                 Ok(None) => continue,
                 Err(e) => return self.response_error(task, e),
             };
