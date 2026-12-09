@@ -17,11 +17,11 @@
 //! incoming `Ack`/`Nack` datagrams from the runner's recv loop.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nodedb_types::NodeId;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::swim::error::SwimError;
@@ -54,8 +54,15 @@ impl InflightProbes {
         &self,
         probe_id: ProbeId,
     ) -> Result<oneshot::Receiver<SwimMessage>, SwimError> {
+        self.register_sync(probe_id)
+    }
+
+    fn register_sync(
+        &self,
+        probe_id: ProbeId,
+    ) -> Result<oneshot::Receiver<SwimMessage>, SwimError> {
         let (tx, rx) = oneshot::channel();
-        let mut guard = self.map.lock().await;
+        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
         if guard.len() >= MAX_INFLIGHT {
             return Err(SwimError::ProbeInflightOverflow);
         }
@@ -63,18 +70,86 @@ impl InflightProbes {
         Ok(rx)
     }
 
-    /// Drop a probe id without firing its receiver (timeouts).
+    /// Register a probe id together with an RAII guard that forgets it on drop.
+    pub(super) fn register_guarded(
+        &self,
+        probe_id: ProbeId,
+    ) -> Result<(oneshot::Receiver<SwimMessage>, InflightGuard<'_>), SwimError> {
+        let rx = self.register_sync(probe_id)?;
+        Ok((
+            rx,
+            InflightGuard {
+                inflight: self,
+                probe_id,
+            },
+        ))
+    }
+
+    /// Drop a probe id without firing its receiver (timeouts / errors).
     pub async fn forget(&self, probe_id: ProbeId) {
-        self.map.lock().await.remove(&probe_id);
+        self.forget_sync(probe_id);
+    }
+
+    fn forget_sync(&self, probe_id: ProbeId) {
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&probe_id);
     }
 
     /// Route an incoming `Ack`/`Nack` to the probe that registered
     /// `probe_id`. Does nothing if no match is found — late responses
     /// are discarded silently.
     pub async fn resolve(&self, probe_id: ProbeId, msg: SwimMessage) {
-        if let Some(tx) = self.map.lock().await.remove(&probe_id) {
+        let tx = self
+            .map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&probe_id);
+        if let Some(tx) = tx {
             let _ = tx.send(msg);
         }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.map.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// RAII guard that removes an inflight probe registration on drop (error,
+/// early return, timeout, or future cancellation).
+pub(super) struct InflightGuard<'a> {
+    inflight: &'a InflightProbes,
+    probe_id: ProbeId,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight.forget_sync(self.probe_id);
+    }
+}
+
+/// Owned RAII guard for spawned relay tasks.
+pub(super) struct OwnedInflightGuard {
+    inflight: Arc<InflightProbes>,
+    probe_id: ProbeId,
+}
+
+impl OwnedInflightGuard {
+    pub(super) fn new(inflight: Arc<InflightProbes>, probe_id: ProbeId) -> Self {
+        Self { inflight, probe_id }
+    }
+}
+
+impl Drop for OwnedInflightGuard {
+    fn drop(&mut self) {
+        self.inflight.forget_sync(self.probe_id);
     }
 }
 
@@ -136,7 +211,7 @@ impl<'a, F: Fn() -> ProbeId> ProbeRound<'a, F> {
 
         // ── Direct probe ────────────────────────────────────────────────
         let direct_id = next_probe_id();
-        let direct_rx = inflight.register(direct_id).await?;
+        let (direct_rx, direct_guard) = inflight.register_guarded(direct_id)?;
         let local = membership.local_node_id().clone();
         transport
             .send(
@@ -150,16 +225,13 @@ impl<'a, F: Fn() -> ProbeId> ProbeRound<'a, F> {
             )
             .await?;
 
-        match timeout(probe_timeout, direct_rx).await {
-            Ok(Ok(SwimMessage::Ack(ack))) => {
-                return Ok(ProbeOutcome::Acked {
-                    target: target_id,
-                    incarnation: ack.incarnation,
-                });
-            }
-            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
-                inflight.forget(direct_id).await;
-            }
+        let direct_outcome = timeout(probe_timeout, direct_rx).await;
+        drop(direct_guard);
+        if let Ok(Ok(SwimMessage::Ack(ack))) = direct_outcome {
+            return Ok(ProbeOutcome::Acked {
+                target: target_id,
+                incarnation: ack.incarnation,
+            });
         }
 
         // ── Indirect probes ─────────────────────────────────────────────
@@ -168,10 +240,13 @@ impl<'a, F: Fn() -> ProbeId> ProbeRound<'a, F> {
             return Ok(ProbeOutcome::Suspect { target: target_id });
         }
 
-        let mut indirect_rxs: Vec<(ProbeId, oneshot::Receiver<SwimMessage>)> = Vec::new();
+        let mut indirect_guards = Vec::with_capacity(helpers.len());
+        let mut indirect_rxs: Vec<(ProbeId, oneshot::Receiver<SwimMessage>)> =
+            Vec::with_capacity(helpers.len());
         for (_, helper_addr) in &helpers {
             let pid = next_probe_id();
-            let rx = inflight.register(pid).await?;
+            let (rx, guard) = inflight.register_guarded(pid)?;
+            indirect_guards.push(guard);
             indirect_rxs.push((pid, rx));
             transport
                 .send(
@@ -187,11 +262,8 @@ impl<'a, F: Fn() -> ProbeId> ProbeRound<'a, F> {
                 .await?;
         }
 
-        let indirect_ids: Vec<ProbeId> = indirect_rxs.iter().map(|(id, _)| *id).collect();
         let any_ack = wait_for_any_ack(indirect_rxs, probe_timeout).await;
-        for id in indirect_ids {
-            inflight.forget(id).await;
-        }
+        drop(indirect_guards);
 
         if let Some(ack_inc) = any_ack {
             Ok(ProbeOutcome::Acked {
@@ -534,5 +606,185 @@ mod tests {
             .await
             .expect_err("full");
         assert!(matches!(err, SwimError::ProbeInflightOverflow));
+    }
+
+    struct ToggleFailTransport {
+        inner: Arc<dyn Transport>,
+        fail_ping: std::sync::atomic::AtomicBool,
+        fail_ping_req_after: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for ToggleFailTransport {
+        async fn send(&self, to: SocketAddr, msg: SwimMessage) -> Result<(), SwimError> {
+            match msg {
+                SwimMessage::Ping(_)
+                    if self.fail_ping.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    return Err(SwimError::Encode {
+                        detail: "injected ping send failure".into(),
+                    });
+                }
+                SwimMessage::PingReq(_) => {
+                    let rem = self
+                        .fail_ping_req_after
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if rem == 0 {
+                        return Err(SwimError::Encode {
+                            detail: "injected ping_req send failure".into(),
+                        });
+                    }
+                    if rem != usize::MAX {
+                        self.fail_ping_req_after
+                            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                _ => {}
+            }
+            self.inner.send(to, msg).await
+        }
+
+        async fn recv(&self) -> Result<(SocketAddr, SwimMessage), SwimError> {
+            self.inner.recv().await
+        }
+
+        fn local_addr(&self) -> SocketAddr {
+            self.inner.local_addr()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_send_failures_never_wedge_inflight_probes() {
+        let fab = TransportFabric::new();
+        let raw_local = Arc::new(fab.bind(addr(7000)).await) as Arc<dyn Transport>;
+        let target = fab.bind(addr(7001)).await;
+        let transport_impl = Arc::new(ToggleFailTransport {
+            inner: raw_local,
+            fail_ping: std::sync::atomic::AtomicBool::new(true),
+            fail_ping_req_after: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        });
+        let local: Arc<dyn Transport> = transport_impl.clone();
+
+        let list = membership_with_peers("local", 7000, &[("n1", 7001, MemberState::Alive)]).await;
+        let mut sched = ProbeScheduler::with_seed(1);
+        let inflight = Arc::new(InflightProbes::new());
+        let dissemination = Arc::new(DisseminationQueue::new());
+        let next_id = pid_gen(1);
+
+        // Fail strictly more than MAX_INFLIGHT times; none may leak.
+        for _ in 0..(MAX_INFLIGHT + 50) {
+            let res = ProbeRound {
+                scheduler: &mut sched,
+                membership: &list,
+                transport: &local,
+                inflight: &inflight,
+                dissemination: &dissemination,
+                probe_timeout: cfg().probe_timeout,
+                k_indirect: 2,
+                max_piggyback: 6,
+                fanout_lambda: 3,
+                next_probe_id: &next_id,
+                local_incarnation: Incarnation::ZERO,
+            }
+            .execute()
+            .await;
+            assert!(matches!(res, Err(SwimError::Encode { .. })));
+            assert_eq!(inflight.len(), 0);
+        }
+
+        // Once transport recovers, probing must succeed immediately.
+        transport_impl
+            .fail_ping
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let inflight_responder = Arc::clone(&inflight);
+        let responder = tokio::spawn(async move {
+            let (_from, msg) = target.recv().await.expect("recv");
+            if let SwimMessage::Ping(p) = msg {
+                inflight_responder
+                    .resolve(
+                        p.probe_id,
+                        SwimMessage::Ack(Ack {
+                            probe_id: p.probe_id,
+                            from: NodeId::try_new("n1").expect("test fixture"),
+                            incarnation: Incarnation::new(2),
+                            piggyback: vec![],
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let outcome = ProbeRound {
+            scheduler: &mut sched,
+            membership: &list,
+            transport: &local,
+            inflight: &inflight,
+            dissemination: &dissemination,
+            probe_timeout: cfg().probe_timeout,
+            k_indirect: 2,
+            max_piggyback: 6,
+            fanout_lambda: 3,
+            next_probe_id: &next_id,
+            local_incarnation: Incarnation::ZERO,
+        }
+        .execute()
+        .await
+        .expect("probe round must recover without ProbeInflightOverflow");
+        responder.await.expect("responder");
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Acked {
+                target: NodeId::try_new("n1").expect("test fixture"),
+                incarnation: Incarnation::new(2),
+            }
+        );
+        assert_eq!(inflight.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn indirect_send_failure_cleans_up_earlier_registered_helpers() {
+        let fab = TransportFabric::new();
+        let raw_local = Arc::new(fab.bind(addr(7000)).await) as Arc<dyn Transport>;
+        let _t1 = fab.bind(addr(7001)).await;
+        let _h1 = fab.bind(addr(7002)).await;
+        let _h2 = fab.bind(addr(7003)).await;
+
+        let local: Arc<dyn Transport> = Arc::new(ToggleFailTransport {
+            inner: raw_local,
+            fail_ping: std::sync::atomic::AtomicBool::new(false),
+            // Allow first PingReq send to succeed, fail on the second.
+            fail_ping_req_after: std::sync::atomic::AtomicUsize::new(1),
+        });
+        let list = membership_with_peers(
+            "local",
+            7000,
+            &[
+                ("n1", 7001, MemberState::Alive),
+                ("n2", 7002, MemberState::Alive),
+                ("n3", 7003, MemberState::Alive),
+            ],
+        )
+        .await;
+        let mut sched = ProbeScheduler::with_seed(1);
+        let inflight = Arc::new(InflightProbes::new());
+        let dissemination = Arc::new(DisseminationQueue::new());
+
+        let res = ProbeRound {
+            scheduler: &mut sched,
+            membership: &list,
+            transport: &local,
+            inflight: &inflight,
+            dissemination: &dissemination,
+            probe_timeout: cfg().probe_timeout,
+            k_indirect: 2,
+            max_piggyback: 6,
+            fanout_lambda: 3,
+            next_probe_id: pid_gen(1),
+            local_incarnation: Incarnation::ZERO,
+        }
+        .execute()
+        .await;
+        assert!(matches!(res, Err(SwimError::Encode { .. })));
+        assert_eq!(inflight.len(), 0);
     }
 }
