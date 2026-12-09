@@ -80,8 +80,14 @@ impl MetadataCache {
             );
             return;
         }
-        self.applied_index = index;
+        if index > self.applied_index {
+            self.applied_index = index;
+        }
 
+        self.apply_inner(entry);
+    }
+
+    fn apply_inner(&mut self, entry: &MetadataEntry) {
         match entry {
             MetadataEntry::CatalogDdl { payload: _ } | MetadataEntry::CatalogDdlAudited { .. } => {
                 // Opaque to the cluster crate. The host-side applier
@@ -195,7 +201,7 @@ impl MetadataCache {
             }
             MetadataEntry::Batch { entries } => {
                 for sub in entries {
-                    self.apply(index, sub);
+                    self.apply_inner(sub);
                 }
             }
             // Migration checkpoint/abort upserts are handled by the
@@ -321,4 +327,47 @@ fn apply_compensation(
         "compensation applied"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_applies_all_sub_entries_at_nonzero_index() {
+        let mut cache = MetadataCache::new();
+        let batch = MetadataEntry::Batch {
+            entries: vec![
+                MetadataEntry::CatalogDdl {
+                    payload: vec![1, 2, 3],
+                },
+                MetadataEntry::ClusterVersionBump { from: 0, to: 4 },
+                MetadataEntry::TopologyChange(TopologyChange::PromoteToVoter { node_id: 7 }),
+                MetadataEntry::Batch {
+                    entries: vec![
+                        MetadataEntry::CatalogDdl { payload: vec![4] },
+                        MetadataEntry::RoutingChange(RoutingChange::LeadershipTransfer {
+                            group_id: 2,
+                            new_leader_node_id: 7,
+                        }),
+                    ],
+                },
+            ],
+        };
+
+        cache.apply(5, &batch);
+
+        assert_eq!(cache.applied_index, 5);
+        assert_eq!(cache.catalog_entries_applied, 2);
+        assert_eq!(cache.cluster_version, 4);
+        assert_eq!(cache.topology_log.len(), 1);
+        assert_eq!(cache.routing_log.len(), 1);
+
+        // Re-delivery at the same or lower index remains idempotent.
+        cache.apply(5, &batch);
+        cache.apply(3, &batch);
+        assert_eq!(cache.catalog_entries_applied, 2);
+        assert_eq!(cache.topology_log.len(), 1);
+        assert_eq!(cache.routing_log.len(), 1);
+    }
 }
