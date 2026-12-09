@@ -374,16 +374,19 @@ mod tests {
         );
 
         // Owner, explicit Admin grantee, TenantAdmin, and Superuser succeed.
-        for allowed in [&alice, &carol, &ta, &su] {
+        for (role_label, allowed) in [
+            ("owner", &alice),
+            ("admin grantee", &carol),
+            ("tenant_admin", &ta),
+            ("superuser", &su),
+        ] {
             assert!(
                 show_permissions(&state, allowed, db, Some("secrets"), None).is_ok(),
-                "{} must see collection permissions",
-                allowed.username
+                "{role_label} must see collection permissions"
             );
             assert!(
                 show_permissions(&state, allowed, db, Some("secrets"), Some("bob")).is_ok(),
-                "{} must see collection permissions for bob",
-                allowed.username
+                "{role_label} must see collection permissions for bob"
             );
         }
 

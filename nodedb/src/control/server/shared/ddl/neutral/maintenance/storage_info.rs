@@ -282,12 +282,16 @@ mod tests {
         }
 
         // Monitor, ReadOnly, owner, TenantAdmin, and explicit Read/Monitor grantees succeed.
-        for caller in [&monitor, &reader, &owner, &ta] {
+        for (role_label, caller) in [
+            ("monitor", &monitor),
+            ("readonly", &reader),
+            ("owner", &owner),
+            ("tenant_admin", &ta),
+        ] {
             assert!(
                 handle_show_storage(&state, caller, &["SHOW", "STORAGE", "FOR", "events"], db)
                     .is_ok(),
-                "{} must be allowed to SHOW STORAGE",
-                caller.username
+                "{role_label} must be allowed to SHOW STORAGE"
             );
         }
 

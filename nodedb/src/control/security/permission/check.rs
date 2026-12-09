@@ -1076,7 +1076,7 @@ mod tests {
         assert!(store.check_function(&editor, db_a, "f", &roles, NOOP));
         assert!(store.check_function(&reader, db_a, "f", &roles, NOOP));
 
-        for caller in [&owner, &editor, &reader] {
+        for (role_label, caller) in [("owner", &owner), ("editor", &editor), ("reader", &reader)] {
             for perm in [
                 Permission::Read,
                 Permission::Write,
@@ -1090,13 +1090,11 @@ mod tests {
             ] {
                 assert!(
                     !store.check(caller, perm, db_b, "c", &roles, NOOP),
-                    "{} must not hold {perm:?} in db_b",
-                    caller.username
+                    "{role_label} must not hold {perm:?} in db_b"
                 );
                 assert!(
                     !store.check_tenant(caller, perm, TenantId::new(1), &roles, NOOP),
-                    "{} must not pass check_tenant for {perm:?}",
-                    caller.username
+                    "{role_label} must not pass check_tenant for {perm:?}"
                 );
             }
             assert!(!store.check(caller, Permission::Backup, db_a, "c", &roles, NOOP));
