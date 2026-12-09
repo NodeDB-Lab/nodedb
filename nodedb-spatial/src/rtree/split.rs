@@ -7,8 +7,12 @@ use nodedb_types::BboxSpace;
 use super::node::{ChildRef, MIN_FILL_INTERNAL, MIN_FILL_LEAF, Node, NodeKind, RTreeEntry};
 use super::tree::RTree;
 
-/// Split an overflowing node using the R*-tree axis split strategy.
-pub(crate) fn split_node(tree: &mut RTree, node_idx: usize) {
+/// Split an overflowing node at the end of `path` using the R*-tree axis split
+/// strategy, propagating updated bounding boxes to the root.
+pub(crate) fn split_node(tree: &mut RTree, path: &[usize]) {
+    let Some(&node_idx) = path.last() else {
+        return;
+    };
     let is_root = node_idx == tree.root;
     let level = tree.nodes[node_idx].level;
     let space = tree.space;
@@ -70,8 +74,8 @@ pub(crate) fn split_node(tree: &mut RTree, node_idx: usize) {
         tree.nodes.push(new_root);
         tree.root = new_root_idx;
     } else {
-        let parent_idx = tree.find_parent(tree.root, node_idx);
-        if let Some(pidx) = parent_idx {
+        let ancestors = &path[..path.len() - 1];
+        if let Some(&pidx) = ancestors.last() {
             let updated_bbox = tree.nodes[node_idx].bbox;
             if let NodeKind::Internal { children } = &mut tree.nodes[pidx].kind {
                 children.push(ChildRef {
@@ -87,7 +91,9 @@ pub(crate) fn split_node(tree: &mut RTree, node_idx: usize) {
             }
             tree.nodes[pidx].recompute_bbox(space);
             if tree.nodes[pidx].is_overflow() {
-                split_node(tree, pidx);
+                split_node(tree, ancestors);
+            } else {
+                super::insert::propagate_bbox(tree, ancestors);
             }
         }
     }
