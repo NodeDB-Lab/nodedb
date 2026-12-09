@@ -8,12 +8,29 @@ use std::sync::OnceLock;
 
 use super::packing::unpack_hot;
 
+/// Unpack both hot-packed slices bounded by their 4-trits-per-byte capacity and `dim`.
+fn unpack_pair(a_hot: &[u8], b_hot: &[u8], dim: usize) -> (Vec<i8>, Vec<i8>) {
+    // Cap `dim` by each slice's packed trit capacity before allocating so a
+    // short or mismatched slice cannot trigger oversized allocations or OOB reads.
+    let bounded_dim = dim
+        .min(a_hot.len().saturating_mul(4))
+        .min(b_hot.len().saturating_mul(4));
+    if bounded_dim == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    (
+        unpack_hot(a_hot, bounded_dim),
+        unpack_hot(b_hot, bounded_dim),
+    )
+}
+
 /// Scalar fallback ternary dot product.
 fn ternary_dot_scalar(a_hot: &[u8], b_hot: &[u8], dim: usize) -> i32 {
-    let a = unpack_hot(a_hot, dim);
-    let b = unpack_hot(b_hot, dim);
-    a.iter()
-        .zip(b.iter())
+    let (a, b) = unpack_pair(a_hot, b_hot, dim);
+    let len = a.len().min(b.len());
+    a[..len]
+        .iter()
+        .zip(&b[..len])
         .map(|(&x, &y)| x as i32 * y as i32)
         .sum()
 }
@@ -23,10 +40,9 @@ fn ternary_dot_scalar(a_hot: &[u8], b_hot: &[u8], dim: usize) -> i32 {
 unsafe fn ternary_dot_avx512(a_hot: &[u8], b_hot: &[u8], dim: usize) -> i32 {
     use std::arch::x86_64::*;
 
-    let a_trits = unpack_hot(a_hot, dim);
-    let b_trits = unpack_hot(b_hot, dim);
+    let (a_trits, b_trits) = unpack_pair(a_hot, b_hot, dim);
 
-    let len = a_trits.len();
+    let len = a_trits.len().min(b_trits.len());
     let chunks = len / 64;
     let mut sum = _mm512_setzero_si512();
 
@@ -48,8 +64,11 @@ unsafe fn ternary_dot_avx512(a_hot: &[u8], b_hot: &[u8], dim: usize) -> i32 {
     }
 
     let mut acc = _mm512_reduce_add_epi32(sum);
-    for i in (chunks * 64)..len {
-        acc += a_trits[i] as i32 * b_trits[i] as i32;
+    for (&a, &b) in a_trits[chunks * 64..len]
+        .iter()
+        .zip(&b_trits[chunks * 64..len])
+    {
+        acc += a as i32 * b as i32;
     }
     acc
 }
@@ -58,10 +77,9 @@ unsafe fn ternary_dot_avx512(a_hot: &[u8], b_hot: &[u8], dim: usize) -> i32 {
 fn ternary_dot_neon(a_hot: &[u8], b_hot: &[u8], dim: usize) -> i32 {
     use std::arch::aarch64::*;
 
-    let a_trits = unpack_hot(a_hot, dim);
-    let b_trits = unpack_hot(b_hot, dim);
+    let (a_trits, b_trits) = unpack_pair(a_hot, b_hot, dim);
 
-    let len = a_trits.len();
+    let len = a_trits.len().min(b_trits.len());
     let chunks = len / 16;
     let mut acc: i32;
 
@@ -88,8 +106,11 @@ fn ternary_dot_neon(a_hot: &[u8], b_hot: &[u8], dim: usize) -> i32 {
             );
         }
         acc = vaddvq_s32(sum);
-        for i in (chunks * 16)..len {
-            acc += a_trits[i] as i32 * b_trits[i] as i32;
+        for (&a, &b) in a_trits[chunks * 16..len]
+            .iter()
+            .zip(&b_trits[chunks * 16..len])
+        {
+            acc += a as i32 * b as i32;
         }
     }
     acc
@@ -151,5 +172,59 @@ mod tests {
             .sum();
         assert_eq!(scalar, expected);
         assert_eq!(scalar, dispatched);
+    }
+
+    fn make_trits(len: usize, seed: usize) -> Vec<i8> {
+        (0..len)
+            .map(|i| match (i + seed) % 3 {
+                0 => 1,
+                1 => -1,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shorter_b_across_simd_and_tail_lengths() {
+        let dim = 140;
+        let trits_a = make_trits(dim, 0);
+        let hot_a = pack_hot(&trits_a);
+
+        // Multiples of 4 have exact byte packing (no trailing zero-padded slots).
+        for b_len in [0, 4, 12, 16, 20, 64, 68, 76, 128, 136] {
+            let trits_b = make_trits(b_len, 1);
+            let hot_b = pack_hot(&trits_b);
+            let expected: i32 = trits_a
+                .iter()
+                .zip(trits_b.iter())
+                .map(|(&a, &b)| a as i32 * b as i32)
+                .sum();
+
+            assert_eq!(ternary_dot_scalar(&hot_a, &hot_b, dim), expected);
+            assert_eq!(ternary_dot(&hot_a, &hot_b, dim), expected);
+            // Reverse roles so shorter `a_hot` is exercised as well.
+            assert_eq!(ternary_dot_scalar(&hot_b, &hot_a, dim), expected);
+            assert_eq!(ternary_dot(&hot_b, &hot_a, dim), expected);
+
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
+            {
+                assert_eq!(unsafe { ternary_dot_avx512(&hot_a, &hot_b, dim) }, expected);
+                assert_eq!(unsafe { ternary_dot_avx512(&hot_b, &hot_a, dim) }, expected);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                assert_eq!(ternary_dot_neon(&hot_a, &hot_b, dim), expected);
+                assert_eq!(ternary_dot_neon(&hot_b, &hot_a, dim), expected);
+            }
+        }
+
+        // Unaligned trit lengths and oversized `dim` must agree without OOM or OOB reads.
+        for b_len in [3, 17, 65, 67, 131] {
+            let trits_b = make_trits(b_len, 2);
+            let hot_b = pack_hot(&trits_b);
+            let scalar = ternary_dot_scalar(&hot_a, &hot_b, usize::MAX);
+            assert_eq!(ternary_dot(&hot_a, &hot_b, usize::MAX), scalar);
+        }
     }
 }
