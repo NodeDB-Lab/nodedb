@@ -74,6 +74,7 @@ impl CatalogEntry {
 
             Self::DeactivateCollection { database_id, .. }
             | Self::PurgeCollection { database_id, .. }
+            | Self::AdoptDeactivationTime { database_id, .. }
             | Self::DeleteSequence { database_id, .. }
             | Self::DeleteSynonymGroup { database_id, .. }
             | Self::DeleteCustomType { database_id, .. }
@@ -153,7 +154,9 @@ impl CatalogEntry {
             Self::PutMirrorCutState { .. } => UNSCOPED,
 
             // The mirror's own status: the applier's, the monitor's or PROMOTE's.
-            Self::StepMirrorStatus { .. } | Self::ClaimMirrorDatabase(_) => UNSCOPED,
+            Self::StepMirrorStatus { .. }
+            | Self::ClaimMirrorDatabase(_)
+            | Self::RebootstrapMirror { .. } => UNSCOPED,
 
             // A link's hold on this cluster's logs: the source's own row.
             Self::PutMirrorPin(_) | Self::DeleteMirrorPin { .. } => UNSCOPED,

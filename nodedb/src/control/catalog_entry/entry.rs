@@ -738,4 +738,21 @@ pub enum CatalogEntry {
         tenant_id: u64,
         name: String,
     },
+    /// Atomically tear down mirror objects and transition `Failed -> Bootstrapping`.
+    /// Refuses at apply when the mirror has already left `MirrorStatus::Failed`.
+    RebootstrapMirror {
+        database_id: u64,
+        entries: Vec<CatalogEntry>,
+    },
+    /// Patch `deactivated_at_ns` on an inactive collection whose timestamp is `0`,
+    /// refusing at apply if active, already timestamped, or a newer incarnation.
+    AdoptDeactivationTime {
+        database_id: u64,
+        tenant_id: u64,
+        name: String,
+        target_incarnation: nodedb_types::Hlc,
+        target_descriptor_version: u64,
+        target_hlc: nodedb_types::Hlc,
+        deactivated_at_ns: u64,
+    },
 }

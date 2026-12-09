@@ -328,6 +328,11 @@ pub async fn run_post_apply_async_side_effects(
             )
             .await?;
         }
+        CatalogEntry::RebootstrapMirror { entries, .. } => {
+            for sub in entries {
+                Box::pin(run_post_apply_async_side_effects(sub, Arc::clone(&shared))).await?;
+            }
+        }
         // ── Variants with no async side effect today ─────────────────────────
         // Listed explicitly (no `_ => {}`) so the compiler forces a decision
         // when a new variant is added. Note: `DeleteTrigger` and
@@ -448,7 +453,9 @@ pub async fn run_post_apply_async_side_effects(
         // Clone source drain claims are read only from the catalog by the
         // singleton worker's recovery.
         | CatalogEntry::PutCloneSourceDrain(_)
-        | CatalogEntry::DeleteCloneSourceDrain { .. } => {
+        | CatalogEntry::DeleteCloneSourceDrain { .. }
+        // Deactivation-time adoption only patches redb; no Data Plane side effect.
+        | CatalogEntry::AdoptDeactivationTime { .. } => {
             let _ = shared;
         }
     }

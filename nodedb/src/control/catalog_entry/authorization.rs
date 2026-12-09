@@ -61,7 +61,8 @@ impl CatalogEntry {
             | Self::DeleteDatabaseGrant { .. }
             | Self::CloneDatabase { .. }
             | Self::StepMirrorStatus { .. }
-            | Self::ClaimMirrorDatabase(_) => true,
+            | Self::ClaimMirrorDatabase(_)
+            | Self::RebootstrapMirror { .. } => true,
             Self::PutSequence(_)
             | Self::DeleteSequence { .. }
             | Self::PutSequenceState(_)
@@ -128,7 +129,8 @@ impl CatalogEntry {
             | Self::PutSpatialRefSys(_)
             | Self::DropSpatialRefSys { .. }
             | Self::PutCredential(_)
-            | Self::DropCredential { .. } => false,
+            | Self::DropCredential { .. }
+            | Self::AdoptDeactivationTime { .. } => false,
         }
     }
 }
