@@ -105,7 +105,7 @@ impl HnswIndex {
             .unwrap_or(0);
 
         self.nodes = new_nodes;
-        self.tombstones = 0;
+        self.tombstones = self.nodes.iter().filter(|n| n.deleted).count();
         self.connect_unreachable();
         (tombstone_count, id_map)
     }
@@ -231,5 +231,33 @@ mod tests {
                 assert!(list.len() <= if layer == 0 { m0 } else { m });
             }
         }
+    }
+
+    #[test]
+    fn compact_retaining_preserves_tombstone_count_and_allows_undelete() {
+        let mut idx = HnswIndex::with_seed(2, params(4, 8), 11);
+        for i in 0..5 {
+            idx.insert(vec![i as f32, 0.0]).unwrap();
+        }
+        assert!(idx.delete(1));
+        assert!(idx.delete(3));
+        assert_eq!(idx.tombstone_count(), 2);
+        assert_eq!(idx.live_count(), 3);
+
+        let mut retain = roaring::RoaringBitmap::new();
+        retain.insert(1);
+        let (removed, id_map) = idx.compact_with_map_retaining(&retain);
+        assert_eq!(removed, 1);
+        assert_eq!(idx.len(), 4);
+        assert_ne!(id_map[1], u32::MAX);
+        assert_eq!(id_map[3], u32::MAX);
+        assert!(idx.is_deleted(id_map[1]));
+        assert_eq!(idx.tombstone_count(), 1);
+        assert_eq!(idx.live_count(), 3);
+
+        assert!(idx.undelete(id_map[1]));
+        assert!(!idx.is_deleted(id_map[1]));
+        assert_eq!(idx.tombstone_count(), 0);
+        assert_eq!(idx.live_count(), 4);
     }
 }
