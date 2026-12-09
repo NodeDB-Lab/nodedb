@@ -169,7 +169,7 @@ pub(super) async fn reissue_database(
         .chain(documents.iter().flat_map(|rows| rows.carried()))
         .collect();
     check_carried_binds(state, tenant_id, target.dest, carried.clone()).await?;
-    rebind::rebind_surrogates(state, target, &surrogate_binds)?;
+    rebind::rebind_surrogates(state, tenant_id, target, &surrogate_binds)?;
 
     // Vector-index configuration, as `VectorOp::SetParams`, before any row.
     // A document re-issue indexes the vector fields its collection's params

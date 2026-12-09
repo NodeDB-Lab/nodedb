@@ -18,18 +18,8 @@ use crate::types::{SurrogateBindEntry, TenantDataSnapshot, TenantId};
 
 use super::super::target::DatabaseTarget;
 
-/// Bind every PK→surrogate identity the backup carries for one database on
-/// this node, before any re-issue, so a re-issued row keeps the surrogate it
-/// was stored under. Each bind names the bare collection, keyed in the
-/// destination database.
-///
-/// Binding is first-wins: a key this node already binds keeps its surrogate,
-/// and the re-issue writes that row over it. Each bind also raises this
-/// node's surrogate high-water mark past the backup's surrogate, so no later
-/// allocation here reuses it. Every replica binds the identities a re-issued
-/// write carries as it applies the write. Any bind error is fatal.
-pub(super) fn rebind_surrogates(
-    state: &SharedState,
+fn validate_bind_scope(
+    tenant_id: u64,
     target: DatabaseTarget,
     binds: &[SurrogateBindEntry],
 ) -> Result<(), Error> {
@@ -45,18 +35,47 @@ pub(super) fn rebind_surrogates(
                 ),
             });
         }
-    }
-    // One catalog transaction per (tenant, collection) the backup binds.
-    let mut groups: Vec<(u64, &str)> = Vec::new();
-    for e in binds {
-        if !groups.contains(&(e.tenant_id, e.collection.as_str())) {
-            groups.push((e.tenant_id, e.collection.as_str()));
+        if e.tenant_id != tenant_id {
+            return Err(Error::Internal {
+                detail: format!(
+                    "invalid backup format: a surrogate bind of '{}' belongs to tenant {}, not \
+                     tenant {tenant_id}",
+                    e.collection, e.tenant_id
+                ),
+            });
         }
     }
-    for (tenant_id, collection) in groups {
+    Ok(())
+}
+
+/// Bind every PK→surrogate identity the backup carries for one database on
+/// this node, before any re-issue, so a re-issued row keeps the surrogate it
+/// was stored under. Each bind names the bare collection, keyed in the
+/// destination database.
+///
+/// Binding is first-wins: a key this node already binds keeps its surrogate,
+/// and the re-issue writes that row over it. Each bind also raises this
+/// node's surrogate high-water mark past the backup's surrogate, so no later
+/// allocation here reuses it. Every replica binds the identities a re-issued
+/// write carries as it applies the write. Any bind error is fatal.
+pub(super) fn rebind_surrogates(
+    state: &SharedState,
+    tenant_id: u64,
+    target: DatabaseTarget,
+    binds: &[SurrogateBindEntry],
+) -> Result<(), Error> {
+    validate_bind_scope(tenant_id, target, binds)?;
+    // One catalog transaction per collection the backup binds.
+    let mut collections: Vec<&str> = Vec::new();
+    for e in binds {
+        if !collections.contains(&e.collection.as_str()) {
+            collections.push(e.collection.as_str());
+        }
+    }
+    for collection in collections {
         let rows: Vec<(&[u8], Surrogate)> = binds
             .iter()
-            .filter(|e| e.tenant_id == tenant_id && e.collection == collection)
+            .filter(|e| e.collection == collection)
             .map(|e| (e.pk.as_slice(), Surrogate::new(e.surrogate)))
             .collect();
         state.surrogate_assigner.bind_many(
@@ -238,5 +257,19 @@ mod collection_name_tests {
             ..Default::default()
         };
         assert!(restored_collection_names(7, DEFAULT_TARGET, &snap).is_empty());
+    }
+
+    #[test]
+    fn rebind_scope_refuses_foreign_tenant_bind() {
+        let foreign = SurrogateBindEntry {
+            database_id: 0,
+            tenant_id: 8,
+            collection: "users".into(),
+            pk: b"k1".to_vec(),
+            surrogate: 1,
+        };
+        let err = validate_bind_scope(7, DEFAULT_TARGET, &[foreign])
+            .expect_err("foreign tenant surrogate bind must fail");
+        assert!(err.to_string().contains("not tenant 7"), "{err}");
     }
 }
