@@ -6,12 +6,11 @@
 //! registry entry, and the hysteresis state on every node. The `_alert_rules`
 //! CRDT-sync tombstone is edge-to-cloud sync, so it stays in the handler.
 //!
-//! Syntax: `DROP ALERT <name>`
+//! Syntax: `DROP ALERT [IF EXISTS] <name>`
 
 use nodedb_types::DatabaseId;
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -25,44 +24,33 @@ fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
 }
 
-/// Existence check used by the `DROP ALERT IF EXISTS` short-circuit in the
-/// neutral router.
-pub fn alert_exists(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: DatabaseId,
-    name: &str,
-) -> bool {
-    let tid = identity.tenant_id.as_u64();
-    state
-        .alert_registry
-        .get(database_id.as_u64(), tid, name)
-        .is_some()
-}
-
+/// `DROP ALERT [IF EXISTS] <name>`. `name` is the parsed alert name.
+///
+/// The tenant-admin gate runs first, so the answer for a missing alert is the
+/// same refusal an existing one gets for a caller who may not drop alerts.
 pub async fn drop_alert(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
-    parts: &[&str],
+    name: &str,
+    if_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "drop alerts")?;
 
-    if parts.len() < 3 {
-        return Err(err("42601", "syntax: DROP ALERT <name>".to_string()));
-    }
-    let name = parse_ident_token(parts[2])?;
     let tenant_id = identity.tenant_id.as_u64();
 
     if state
         .alert_registry
-        .get(database_id.as_u64(), tenant_id, &name)
+        .get(database_id.as_u64(), tenant_id, name)
         .is_none()
     {
+        if if_exists {
+            return Ok(status("DROP ALERT"));
+        }
         return Err(err("42704", format!("alert '{name}' does not exist")));
     }
 
-    super::replicate::propose_delete(state, database_id.as_u64(), tenant_id, &name).await?;
+    super::replicate::propose_delete(state, database_id.as_u64(), tenant_id, name).await?;
 
     // Removal notice for the tenant admins' Lite sessions. Handler-scoped:
     // the apply path runs on every node, so emitting there duplicates it.
@@ -71,7 +59,7 @@ pub async fn drop_alert(
         database_id,
         tenant_id,
         collection: ALERT_RULES_CRDT_COLLECTION,
-        document_id: name.clone(),
+        document_id: name.to_string(),
     }
     .delete();
 

@@ -191,19 +191,7 @@ pub(super) async fn try_typed(
         }
 
         NodedbStatement::Automation(AutomationStmt::DropAlert { name, if_exists }) => {
-            // IF EXISTS short-circuit: a DROP of a
-            // non-existing alert returns the tag before the token handler runs
-            // (and before the tenant-admin gate). The `if_exists: false` case and
-            // the existing-alert case fall through to `drop_alert`, which
-            // re-derives the name from `parts[2]`.
-            if *if_exists && !alert::alert_exists(state, identity, database_id, name) {
-                return Some(Ok(vec![DdlResult::Status {
-                    command: "DROP ALERT".to_string(),
-                    rows_affected: None,
-                }]));
-            }
-            let parts: Vec<&str> = sql.split_whitespace().collect();
-            Some(alert::drop_alert(state, identity, database_id, &parts).await)
+            Some(alert::drop_alert(state, identity, database_id, name, *if_exists).await)
         }
 
         _ => None,
