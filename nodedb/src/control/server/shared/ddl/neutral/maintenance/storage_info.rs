@@ -6,14 +6,18 @@
 //! [`ShapedRows`] carries `DdlColType::Text` per column and each cell as its
 //! `String` form.
 
+use std::sync::Arc;
+
 use nodedb_types::DatabaseId;
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::audit::{ArcAuditEmitter, NoopAuditEmitter};
+use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::server::response_shape::types::ShapedRows;
+use crate::control::server::shared::authorization::authorize_collection;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 
@@ -41,6 +45,7 @@ pub fn handle_show_storage(
             .get(3)
             .ok_or_else(|| ddl_err("42601", "syntax: SHOW STORAGE FOR <collection>"))?,
     )?;
+    authorize_storage_read(state, identity, database_id, &collection)?;
 
     let tenant_id = identity.tenant_id.as_u64();
 
@@ -69,7 +74,7 @@ pub fn handle_show_storage(
 
     let columns = ColumnSpec::names(SHOW_STORAGE_COLUMNS);
 
-    let row_count = stats.first().map(|s| s.row_count).unwrap_or(0);
+    let row_count = stats.first().map_or(0, |s| s.row_count);
     let last_analyzed = stats
         .first()
         .map(|s| {
@@ -138,9 +143,167 @@ pub fn handle_show_compaction_status(
     ))])
 }
 
+/// Require `Permission::Read` or `Permission::Monitor` on `collection` before
+/// revealing collection existence or reading storage metadata.
+fn authorize_storage_read(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    collection: &str,
+) -> Result<(), DdlError> {
+    if authorize_collection(
+        identity,
+        database_id,
+        collection,
+        Permission::Read,
+        &state.permissions,
+        &state.roles,
+        &NoopAuditEmitter,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    let audit = ArcAuditEmitter(Arc::clone(&state.audit));
+    authorize_collection(
+        identity,
+        database_id,
+        collection,
+        Permission::Monitor,
+        &state.permissions,
+        &state.roles,
+        &audit,
+    )
+    .map_err(|error| ddl_err("42501", format!("permission denied: {}", error.resource())))
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::catalog::StoredCollection;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::control::security::permission::collection_target;
+    use crate::types::TenantId;
+    use crate::wal::WalManager;
+
+    fn test_state() -> (tempfile::TempDir, Arc<SharedState>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("storage-info.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 16);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        (dir, state)
+    }
+
+    fn user(id: u64, name: &str, roles: Vec<Role>, dbs: DatabaseSet) -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new_regular(
+            id,
+            name,
+            TenantId::new(1),
+            AuthMethod::Trust,
+            roles,
+            None,
+            dbs,
+        )
+    }
+
+    #[test]
+    fn show_storage_requires_read_or_monitor_before_existence_check() {
+        let (_dir, state) = test_state();
+        let db = DatabaseId::DEFAULT;
+        let other_db = DatabaseId::new(2);
+        let tenant = TenantId::new(1);
+
+        let coll = StoredCollection::stamped_for_test(tenant.as_u64(), "events", "alice");
+        state
+            .credentials
+            .catalog()
+            .put_collection(db, &coll)
+            .expect("seed collection");
+        state
+            .permissions
+            .set_owner("collection", db.as_u64(), tenant, "events", "alice", None)
+            .expect("set owner");
+
+        let db_set = DatabaseSet::Some(smallvec::smallvec![db]);
+        let stranger = user(
+            10,
+            "eve",
+            vec![Role::Custom("nobody".into())],
+            db_set.clone(),
+        );
+        let ca = user(11, "ca", vec![Role::ClusterAdmin], db_set.clone());
+        let wrong_db = user(
+            12,
+            "dbo_other",
+            vec![Role::DatabaseReader(other_db)],
+            db_set.clone(),
+        );
+        let monitor = user(13, "mon", vec![Role::Monitor], db_set.clone());
+        let reader = user(14, "ro", vec![Role::ReadOnly], db_set.clone());
+        let owner = user(15, "alice", vec![], db_set.clone());
+        let ta = user(16, "ta", vec![Role::TenantAdmin], db_set);
+        let monitor_no_db = user(
+            17,
+            "mon_nodb",
+            vec![Role::Monitor],
+            DatabaseSet::Some(smallvec::smallvec![other_db]),
+        );
+
+        // Unauthorized callers get identical 42501 on existing and missing collections.
+        for caller in [&stranger, &ca, &wrong_db, &monitor_no_db] {
+            for target in ["events", "nonexistent"] {
+                let parts = ["SHOW", "STORAGE", "FOR", target];
+                let err = handle_show_storage(&state, caller, &parts, db)
+                    .expect_err("unauthorized caller must be refused");
+                assert_eq!(err.sqlstate, "42501");
+            }
+        }
+
+        // Monitor must still be denied on _system collections.
+        for sys_target in ["_system_audit", "\"_system.users\""] {
+            let sys_err = handle_show_storage(
+                &state,
+                &monitor,
+                &["SHOW", "STORAGE", "FOR", sys_target],
+                db,
+            )
+            .expect_err("monitor cannot inspect _system collection");
+            assert_eq!(sys_err.sqlstate, "42501", "target={sys_target}");
+        }
+
+        // Monitor, ReadOnly, owner, TenantAdmin, and explicit Read/Monitor grantees succeed.
+        for caller in [&monitor, &reader, &owner, &ta] {
+            assert!(
+                handle_show_storage(&state, caller, &["SHOW", "STORAGE", "FOR", "events"], db)
+                    .is_ok(),
+                "{} must be allowed to SHOW STORAGE",
+                caller.username
+            );
+        }
+
+        state
+            .permissions
+            .grant(
+                &collection_target(db, tenant, "events"),
+                "user:eve",
+                Permission::Monitor,
+                "alice",
+                None,
+            )
+            .expect("grant monitor");
+        assert!(
+            handle_show_storage(&state, &stranger, &["SHOW", "STORAGE", "FOR", "events"], db)
+                .is_ok()
+        );
+    }
 }
