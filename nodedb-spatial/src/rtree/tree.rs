@@ -187,21 +187,6 @@ impl RTree {
         result
     }
 
-    /// Find parent of a node by traversal from root.
-    pub(crate) fn find_parent(&self, current: usize, target: usize) -> Option<usize> {
-        if let NodeKind::Internal { children } = &self.nodes[current].kind {
-            for child in children {
-                if child.node_idx == target {
-                    return Some(current);
-                }
-                if let Some(p) = self.find_parent(child.node_idx, target) {
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
-
     /// Condense root: if root is internal with 1 child, collapse.
     pub(crate) fn condense_root(&mut self) {
         if let NodeKind::Internal { children } = &self.nodes[self.root].kind
