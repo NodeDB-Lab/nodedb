@@ -4,6 +4,7 @@
 //! non-zero `ttl_ms` on `Incr` or `BatchPut` stages.
 
 use nodedb_physical::physical_plan::{DeclaredColumn, KvBatchIntent};
+use nodedb_types::Surrogate;
 
 use super::context::StageCtx;
 use crate::bridge::envelope::Response;
@@ -13,7 +14,7 @@ use crate::data::executor::handlers::kv::rls::admit_kv_batch_rows;
 use crate::data::executor::handlers::transaction::overlay::StagedTtl;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::types::TxnId;
+use crate::types::{TenantId, TxnId};
 
 /// A `KvOp::BatchPut` a transaction stages.
 pub(super) struct StageKvBatch<'a> {
@@ -21,6 +22,7 @@ pub(super) struct StageKvBatch<'a> {
     pub(super) txn_id: TxnId,
     pub(super) collection: &'a str,
     pub(super) entries: &'a [(Vec<u8>, Vec<u8>)],
+    pub(super) surrogates: &'a [Surrogate],
     pub(super) ttl_ms: u64,
     pub(super) intent: &'a KvBatchIntent,
     pub(super) rls_write_check: &'a nodedb_types::RlsWriteCheck,
@@ -42,12 +44,18 @@ impl CoreLoop {
             txn_id,
             collection,
             entries,
+            surrogates,
             ttl_ms,
             intent,
             rls_write_check,
             declared,
         } = batch;
         let did = task.request.database_id.as_u64();
+        let coll_key = (
+            task.request.database_id,
+            TenantId::new(tid),
+            collection.to_string(),
+        );
         // Every key is read under BASE ∪ OVERLAY, so a row this transaction
         // staged earlier counts as stored.
         let rows = match plan_kv_batch(
@@ -56,10 +64,7 @@ impl CoreLoop {
             intent,
             declared,
             &self.crs_context(),
-            |key| {
-                let ctx = self.kv_atomic_stage_ctx(task, tid, txn_id, collection, key)?;
-                self.resolve_kv_current(&ctx, key)
-            },
+            |key| self.kv_resolve_current_by_id(txn_id, &coll_key, key),
         ) {
             Ok(rows) => rows,
             Err(e) => return self.response_error(task, e),
@@ -89,8 +94,9 @@ impl CoreLoop {
             }
         }
         for row in &rows {
+            let planner_surrogate = surrogates.get(row.index).copied();
             let staged = self
-                .kv_atomic_stage_ctx(task, tid, txn_id, collection, row.key)
+                .kv_stage_ctx_resolved(task, tid, txn_id, collection, row.key, planner_surrogate)
                 .and_then(|ctx| {
                     self.stage_kv_ttl_side_effect(&ctx, ttl_ms)?;
                     self.stage_put(&ctx, row.stored.to_vec())

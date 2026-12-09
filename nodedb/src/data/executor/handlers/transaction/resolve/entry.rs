@@ -698,10 +698,14 @@ mod tests {
         assert_eq!(redo.ops.len(), 1, "one staged KV row -> one sub-record");
         assert_eq!(redo.ops[0].record_type, RecordType::Put as u32);
 
-        let (collection, key, value, _ttl, _expire, _surrogate) =
+        let (collection, key, value, _ttl, _expire, surrogate) =
             decode_kv_put(&redo.ops[0].payload);
         assert_eq!(collection, "counters");
         assert_eq!(key, b"c");
+        assert_eq!(
+            surrogate, 3,
+            "resolve must preserve the Incr op's planner-assigned surrogate"
+        );
         // The emitted value is the overlay's absolute post-image, and it decodes
         // to 42 — not the last delta (2) nor the first (40).
         assert_eq!(value, overlay_bytes);

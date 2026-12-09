@@ -7,17 +7,16 @@
 //! the read-merge paths.
 
 use nodedb_physical::physical_plan::KvOp;
-use nodedb_types::{RowIdentity, Surrogate};
+use nodedb_types::RowIdentity;
 
 use super::context::StageCtx;
 use super::stage_kv_predicate::{StageKvPredicateDeleteParams, StageKvPredicateUpdateParams};
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::rls::admit_kv_row;
-use crate::data::executor::handlers::transaction::overlay::Staged;
 use crate::data::executor::handlers::write_match_cut::write_match_cut;
 use crate::data::executor::task::ExecutionTask;
-use crate::types::{DatabaseId, TenantId, TxnId};
+use crate::types::TxnId;
 
 /// Lowercase-hex encode a raw KV key. [`unhex_key`] is the inverse.
 fn hex_key(key: &[u8]) -> String {
@@ -70,7 +69,17 @@ impl CoreLoop {
                 rls_write_check,
                 ..
             } => {
-                let ctx = self.kv_stage_ctx(task, tid, txn_id, collection.as_str(), key, *surrogate);
+                let ctx = match self.kv_stage_ctx_resolved(
+                    task,
+                    tid,
+                    txn_id,
+                    collection.as_str(),
+                    key,
+                    Some(*surrogate),
+                ) {
+                    Ok(ctx) => ctx,
+                    Err(e) => return self.response_error(task, e),
+                };
                 self.stage_kv_put(&ctx, key, value, *ttl_ms, rls_write_check)
             }
             KvOp::Insert {
@@ -82,7 +91,17 @@ impl CoreLoop {
                 rls_write_check,
                 ..
             } => {
-                let ctx = self.kv_stage_ctx(task, tid, txn_id, collection.as_str(), key, *surrogate);
+                let ctx = match self.kv_stage_ctx_resolved(
+                    task,
+                    tid,
+                    txn_id,
+                    collection.as_str(),
+                    key,
+                    Some(*surrogate),
+                ) {
+                    Ok(ctx) => ctx,
+                    Err(e) => return self.response_error(task, e),
+                };
                 self.stage_kv_insert(&ctx, key, value, *ttl_ms, rls_write_check)
             }
             KvOp::InsertIfAbsent {
@@ -93,7 +112,17 @@ impl CoreLoop {
                 surrogate,
                 ..
             } => {
-                let ctx = self.kv_stage_ctx(task, tid, txn_id, collection.as_str(), key, *surrogate);
+                let ctx = match self.kv_stage_ctx_resolved(
+                    task,
+                    tid,
+                    txn_id,
+                    collection.as_str(),
+                    key,
+                    Some(*surrogate),
+                ) {
+                    Ok(ctx) => ctx,
+                    Err(e) => return self.response_error(task, e),
+                };
                 self.stage_kv_insert_if_absent(&ctx, key, value, *ttl_ms)
             }
             KvOp::InsertOnConflictUpdate {
@@ -112,7 +141,17 @@ impl CoreLoop {
                     Ok(declared) => declared,
                     Err(refusal) => return refusal,
                 };
-                let ctx = self.kv_stage_ctx(task, tid, txn_id, collection.as_str(), key, *surrogate);
+                let ctx = match self.kv_stage_ctx_resolved(
+                    task,
+                    tid,
+                    txn_id,
+                    collection.as_str(),
+                    key,
+                    Some(*surrogate),
+                ) {
+                    Ok(ctx) => ctx,
+                    Err(e) => return self.response_error(task, e),
+                };
                 self.stage_kv_insert_on_conflict_update(
                     &ctx,
                     key,
@@ -253,27 +292,6 @@ impl CoreLoop {
             | KvOp::ResolveWrite(_)
             | KvOp::ResolvedWrite { .. } => self.stage_not_point_write(task),
         }
-    }
-
-    /// Build the shared [`StageCtx`] routing bundle for a KV write, keyed by
-    /// [`kv_row_identity`] rather than a document primary key.
-    fn kv_stage_ctx<'a>(
-        &self,
-        task: &'a ExecutionTask,
-        tid: u64,
-        txn_id: TxnId,
-        collection: &'a str,
-        key: &[u8],
-        surrogate: Surrogate,
-    ) -> StageCtx<'a> {
-        StageCtx::new(
-            task,
-            tid,
-            txn_id,
-            collection,
-            kv_row_identity(key),
-            surrogate,
-        )
     }
 
     // ── Put: upsert, checks incoming and replaced row under RLS ─────────────
@@ -438,47 +456,6 @@ impl CoreLoop {
         })
     }
 
-    /// The surrogate a staged write on `key` lands on, or `None` when the
-    /// row is absent under BASE ∪ OVERLAY. A row this transaction staged a
-    /// put for resolves through the overlay's own doc-id binding; a staged
-    /// tombstone or a staged TRUNCATE hides it; otherwise the base engine's
-    /// key -> surrogate map decides. Shared by the keyed and predicate
-    /// deletes and the predicate update so every KV tombstone or post-image
-    /// binds to the row the COMMIT replay will touch.
-    pub(super) fn resolve_kv_stage_surrogate(
-        &self,
-        txn_id: TxnId,
-        coll_key: &(DatabaseId, TenantId, String),
-        key: &[u8],
-    ) -> crate::Result<Option<Surrogate>> {
-        let doc_id = kv_row_identity(key);
-        let overlay = self.txn_overlays.get(&txn_id);
-        // A staged row is found through its doc-id binding, so a staged put
-        // resolves to the surrogate that binding names.
-        let mut staged = None;
-        if let Some(o) = overlay
-            && let Some(surrogate) = o.surrogate_for_doc_id(coll_key, &doc_id)?
-            && let Some(value) = o.get(coll_key, surrogate)?
-        {
-            staged = Some((surrogate, value.into_owned()));
-        }
-        Ok(match staged {
-            Some((surrogate, Staged::Put(_))) => Some(Surrogate::new(surrogate)),
-            Some((_, Staged::Tombstone)) => None,
-            None if !overlay.is_none_or(|o| o.base_visible(coll_key)) => None,
-            None => self
-                .kv_engine
-                .get_with_surrogate(
-                    coll_key.0.as_u64(),
-                    coll_key.1.as_u64(),
-                    coll_key.2.as_str(),
-                    key,
-                    self.kv_read_now_ms(),
-                )
-                .map(|(_, s)| s),
-        })
-    }
-
     /// Resolve the current value for `key` under base ∪ overlay, preferring
     /// a staged put/tombstone over the base KV engine. `pub(super)` so
     /// `stage_kv_atomic.rs` reuses this instead of re-deriving it.
@@ -487,22 +464,7 @@ impl CoreLoop {
         ctx: &StageCtx<'_>,
         key: &[u8],
     ) -> crate::Result<Option<Vec<u8>>> {
-        let staged = match self.txn_overlays.get(&ctx.txn_id) {
-            Some(o) => o
-                .get_by_doc_id(&ctx.coll_key, &ctx.document_id)?
-                .map(std::borrow::Cow::into_owned),
-            None => None,
-        };
-        Ok(match staged {
-            Some(Staged::Put(body)) => Some(body),
-            Some(Staged::Tombstone) => None,
-            None if !self.stage_base_visible(ctx.txn_id, &ctx.coll_key) => None,
-            None => {
-                let now_ms = self.kv_read_now_ms();
-                self.kv_engine
-                    .get(ctx.database_id, ctx.tid, ctx.collection, key, now_ms)
-            }
-        })
+        self.kv_resolve_current_by_id(ctx.txn_id, &ctx.coll_key, key)
     }
 }
 
@@ -511,6 +473,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use nodedb_physical::physical_plan::DocumentOp;
+    use nodedb_types::Surrogate;
 
     use super::*;
     use crate::bridge::envelope::{
@@ -521,6 +484,19 @@ mod tests {
     use crate::data::executor::handlers::transaction::overlay::StagedTtl;
     use crate::data::executor::task::ExecutionTask;
     use crate::types::*;
+
+    fn test_ctx<'a>(
+        core: &mut CoreLoop,
+        task: &'a ExecutionTask,
+        tid: u64,
+        txn_id: TxnId,
+        collection: &'a str,
+        key: &[u8],
+        surrogate: Surrogate,
+    ) -> StageCtx<'a> {
+        core.kv_stage_ctx_resolved(task, tid, txn_id, collection, key, Some(surrogate))
+            .expect("kv stage ctx")
+    }
 
     /// A minimal read-only `ExecutionTask`; KV staging routes entirely on
     /// the explicit `tid`/`txn_id`/`collection`/`key` args, not `task.plan`.
@@ -575,7 +551,15 @@ mod tests {
 
         let task = make_task(None);
         let txn_id = TxnId::new(1);
-        let ctx = core.kv_stage_ctx(&task, 1, txn_id, "cache", b"k1", Surrogate::new(5));
+        let ctx = test_ctx(
+            &mut core,
+            &task,
+            1,
+            txn_id,
+            "cache",
+            b"k1",
+            Surrogate::new(5),
+        );
 
         let resp = core.stage_kv_put(
             &ctx,
@@ -603,7 +587,15 @@ mod tests {
 
         let task = make_task(None);
         let txn_id = TxnId::new(1);
-        let ctx = core.kv_stage_ctx(&task, 1, txn_id, "cache", b"k1", Surrogate::new(5));
+        let ctx = test_ctx(
+            &mut core,
+            &task,
+            1,
+            txn_id,
+            "cache",
+            b"k1",
+            Surrogate::new(5),
+        );
 
         let resp = core.stage_kv_put(
             &ctx,
@@ -636,7 +628,15 @@ mod tests {
 
         let txn_id = TxnId::new(1);
         let stage_task = make_task(None);
-        let ctx = core.kv_stage_ctx(&stage_task, 1, txn_id, "cache", b"k1", Surrogate::new(5));
+        let ctx = test_ctx(
+            &mut core,
+            &stage_task,
+            1,
+            txn_id,
+            "cache",
+            b"k1",
+            Surrogate::new(5),
+        );
         let put_resp = core.stage_kv_put(
             &ctx,
             b"k1",
@@ -681,7 +681,15 @@ mod tests {
 
         let txn_id = TxnId::new(1);
         let stage_task = make_task(None);
-        let ctx = core.kv_stage_ctx(&stage_task, 1, txn_id, "cache", b"k1", Surrogate::new(5));
+        let ctx = test_ctx(
+            &mut core,
+            &stage_task,
+            1,
+            txn_id,
+            "cache",
+            b"k1",
+            Surrogate::new(5),
+        );
         let put_resp = core.stage_kv_put(
             &ctx,
             b"k1",
@@ -749,7 +757,8 @@ mod tests {
         let txn_id = TxnId::new(9);
         let stage_task = make_task(None);
         let hijack_body = row("bob", "hijacked");
-        let ctx_alice = core.kv_stage_ctx(
+        let ctx_alice = test_ctx(
+            &mut core,
             &stage_task,
             1,
             txn_id,
@@ -765,13 +774,21 @@ mod tests {
         ));
 
         // Own key stages and updates cleanly under the same write policy.
-        let ctx_bob =
-            core.kv_stage_ctx(&stage_task, 1, txn_id, "cache", b"k_bob", Surrogate::new(2));
+        let ctx_bob = test_ctx(
+            &mut core,
+            &stage_task,
+            1,
+            txn_id,
+            "cache",
+            b"k_bob",
+            Surrogate::new(2),
+        );
         let ok = core.stage_kv_put(&ctx_bob, b"k_bob", &hijack_body, 0, &bob_check);
         assert_eq!(ok.status, Status::Ok);
 
         // A staged row owned by alice also refuses takeover in the same transaction.
-        let ctx_staged_alice = core.kv_stage_ctx(
+        let ctx_staged_alice = test_ctx(
+            &mut core,
             &stage_task,
             1,
             txn_id,

@@ -66,11 +66,13 @@ pub(in crate::data::executor) struct StageKvPredicateDeleteParams<'a> {
 }
 
 /// One matched row under BASE ∪ OVERLAY: its key, its overlay identity, the
-/// surrogate the staged entry binds to, and the current body.
+/// overlay slot the staged entry lands on, an optional remapped WAL surrogate,
+/// and the current body.
 struct KvStageMatch {
     key: Vec<u8>,
     doc_id: RowIdentity,
     surrogate: u32,
+    wal_surrogate: Option<u32>,
     body: Vec<u8>,
 }
 
@@ -147,13 +149,23 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
-            if let Err(e) = self.stage_bulk_put(
-                txn_id,
-                &coll_key,
-                row.surrogate,
-                &row.doc_id,
-                computed.new_value,
-            ) {
+            let staged_res = match row.wal_surrogate {
+                Some(wal) => self.txn_overlay_mut(txn_id).insert_put_with_wal_surrogate(
+                    coll_key.clone(),
+                    row.surrogate,
+                    &row.doc_id,
+                    computed.new_value,
+                    wal,
+                ),
+                None => self.stage_bulk_put(
+                    txn_id,
+                    &coll_key,
+                    row.surrogate,
+                    &row.doc_id,
+                    computed.new_value,
+                ),
+            };
+            if let Err(e) = staged_res {
                 return self.response_error(task, e);
             }
             affected += 1;
@@ -232,7 +244,7 @@ impl CoreLoop {
     /// the live handler's own scan read at `system_as_of`: the block's
     /// snapshot, or the current rows.
     fn stage_kv_predicate_rows(
-        &self,
+        &mut self,
         task: &ExecutionTask,
         txn_id: TxnId,
         coll_key: &(DatabaseId, TenantId, String),
@@ -283,20 +295,32 @@ impl CoreLoop {
             .map_err(|e| self.response_error(task, e))?;
 
         let mut matched = Vec::with_capacity(rows.len());
+        let mut claimed = std::collections::HashSet::with_capacity(rows.len());
         for (key, body) in rows {
             // Every row the merge kept is present under BASE ∪ OVERLAY, so a
             // `None` here can only be a row that expired between the scan and
             // this lookup: it is no longer a match.
-            let Some(surrogate) = self
-                .resolve_kv_stage_surrogate(txn_id, coll_key, &key)
+            let Some((mut surrogate, mut wal_surrogate)) = self
+                .resolve_kv_stage_slot(txn_id, coll_key, &key)
                 .map_err(|e| self.response_error(task, e))?
             else {
                 continue;
             };
+            if !claimed.insert(surrogate.0) {
+                let fresh = self
+                    .txn_overlay_mut(txn_id)
+                    .allocate_slot(coll_key)
+                    .map_err(|e| self.response_error(task, e))?;
+                wal_surrogate =
+                    wal_surrogate.or_else(|| (surrogate.as_u32() != 0).then_some(surrogate.0));
+                surrogate = nodedb_types::Surrogate::new(fresh);
+                claimed.insert(fresh);
+            }
             matched.push(KvStageMatch {
                 doc_id: kv_row_identity(&key),
                 key,
                 surrogate: surrogate.as_u32(),
+                wal_surrogate,
                 body,
             });
         }

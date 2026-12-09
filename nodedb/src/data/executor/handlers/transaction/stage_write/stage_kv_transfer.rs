@@ -9,20 +9,11 @@
 //! [`CoreLoop::resolve_kv_current`] and computes the new body with the SAME
 //! pure function the autocommit `CoreLoop` handlers call
 //! (`kv::field_compute::merge_field_updates`, `kv::transfer_compute::
-//! compute_transfer`), so a staged value and its COMMIT-time durable replay
-//! are never derived from different code paths -- mirrors `stage_kv_atomic.rs`'s
-//! reuse of `nodedb_physical::kv_atomic::compute`.
-//!
-//! Like `Incr` / `IncrFloat` / `Cas` / `GetSet`, these three ops carry a
-//! planner-assigned cross-engine surrogate on their plan. That surrogate binds
-//! the durable identity at COMMIT-time replay (`execute_kv_field_set` /
-//! `execute_kv_transfer` / `execute_kv_transfer_item`); the statement-time
-//! staging overlay does not persist and keys its own slots, so
-//! [`CoreLoop::kv_atomic_stage_ctx`] (shared with `stage_kv_atomic.rs`)
-//! resolves a stable overlay slot per key and the plan surrogate is ignored
-//! here.
+//! compute_transfer`), and threads planner surrogates into the overlay via
+//! [`CoreLoop::kv_stage_ctx_resolved`].
 
 use nodedb_physical::physical_plan::{DeclaredColumn, KvOp, UpdateValue};
+use nodedb_types::Surrogate;
 
 use super::context::StageCtx;
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -53,6 +44,8 @@ struct StageTransfer<'a> {
     field: &'a str,
     /// The amount, typed by the field it moves.
     amount: nodedb_physical::physical_plan::TransferAmount,
+    debit_surrogate: Surrogate,
+    credit_surrogate: Surrogate,
     /// Compiled RLS write predicate for the collection both rows live in.
     rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// The declared columns the plan carries.
@@ -67,6 +60,7 @@ struct StageTransferItem<'a> {
     dest_collection: &'a str,
     item_key: &'a [u8],
     dest_key: &'a [u8],
+    dest_surrogate: Surrogate,
     source_rls_write_check: &'a nodedb_types::RlsWriteCheck,
     dest_rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// The destination's declared columns the plan carries.
@@ -92,9 +86,7 @@ impl CoreLoop {
                 declared_columns,
                 key,
                 updates,
-                // Durable identity binds at COMMIT-time replay; the overlay
-                // keys its own slots (see module doc) and ignores it.
-                surrogate: _,
+                surrogate,
                 if_present,
                 rls_write_check,
                 // The Control Plane refuses `RETURNING` inside a transaction
@@ -107,7 +99,14 @@ impl CoreLoop {
                     Ok(declared) => declared,
                     Err(refusal) => return refusal,
                 };
-                match self.kv_atomic_stage_ctx(task, tid, txn_id, collection.as_str(), key) {
+                match self.kv_stage_ctx_resolved(
+                    task,
+                    tid,
+                    txn_id,
+                    collection.as_str(),
+                    key,
+                    Some(*surrogate),
+                ) {
                     Ok(ctx) => self.stage_kv_field_set(
                         &ctx,
                         key,
@@ -125,8 +124,8 @@ impl CoreLoop {
                 dest_key,
                 field,
                 amount,
-                debit_surrogate: _,
-                credit_surrogate: _,
+                debit_surrogate,
+                credit_surrogate,
                 rls_write_check,
             } => {
                 let declared = match self.kv_op_columns(task, declared_columns, collection.as_str())
@@ -142,6 +141,8 @@ impl CoreLoop {
                         dest_key,
                         field,
                         amount: *amount,
+                        debit_surrogate: *debit_surrogate,
+                        credit_surrogate: *credit_surrogate,
                         rls_write_check,
                         declared,
                     },
@@ -153,7 +154,7 @@ impl CoreLoop {
                 declared_columns,
                 item_key,
                 dest_key,
-                surrogate: _,
+                surrogate,
                 source_rls_write_check,
                 dest_rls_write_check,
             } => {
@@ -169,6 +170,7 @@ impl CoreLoop {
                         dest_collection: dest_collection.as_str(),
                         item_key,
                         dest_key,
+                        dest_surrogate: *surrogate,
                         source_rls_write_check,
                         dest_rls_write_check,
                         declared,
@@ -260,25 +262,48 @@ impl CoreLoop {
             dest_key,
             field,
             amount,
+            debit_surrogate,
+            credit_surrogate,
             rls_write_check,
             declared,
         } = params;
         let task = cx.task;
-        let source_ctx =
-            match self.kv_atomic_stage_ctx(task, cx.tid, cx.txn_id, collection, source_key) {
-                Ok(ctx) => ctx,
-                Err(e) => return self.response_error(task, e),
-            };
+        let source_ctx = match self.kv_stage_ctx_resolved(
+            task,
+            cx.tid,
+            cx.txn_id,
+            collection,
+            source_key,
+            Some(debit_surrogate),
+        ) {
+            Ok(ctx) => ctx,
+            Err(e) => return self.response_error(task, e),
+        };
         let source_bytes = match self.resolve_kv_current(&source_ctx, source_key) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return self.response_error(task, ErrorCode::NotFound),
             Err(e) => return self.response_error(task, e),
         };
-        let dest_ctx = match self.kv_atomic_stage_ctx(task, cx.tid, cx.txn_id, collection, dest_key)
-        {
+        let mut dest_ctx = match self.kv_stage_ctx_resolved(
+            task,
+            cx.tid,
+            cx.txn_id,
+            collection,
+            dest_key,
+            Some(credit_surrogate),
+        ) {
             Ok(ctx) => ctx,
             Err(e) => return self.response_error(task, e),
         };
+        if let Err(e) = self.disambiguate_dest_kv_ctx(
+            &source_ctx,
+            source_key,
+            &mut dest_ctx,
+            dest_key,
+            credit_surrogate,
+        ) {
+            return self.response_error(task, e);
+        }
         let dest_bytes = match self.resolve_kv_current(&dest_ctx, dest_key) {
             Ok(bytes) => bytes,
             Err(e) => return self.response_error(task, e),
@@ -313,32 +338,15 @@ impl CoreLoop {
             }
         };
 
-        // Both post-images are decided before either is staged: a transfer is
-        // one write, so a policy that rejects the credit must not leave the
-        // debit staged behind it.
-        if let Err(e) =
-            self.stage_admit_kv_image(&source_ctx, &computed.new_source, rls_write_check)
-        {
-            return self.response_error(task, e);
-        }
-        if let Err(e) = self.stage_admit_kv_image(&dest_ctx, &computed.new_dest, rls_write_check) {
-            return self.response_error(task, e);
-        }
-        for (k, v) in [
-            (source_key, &computed.new_source),
-            (dest_key, &computed.new_dest),
+        // Decide both post-images (policy, CHECK constraints, row limit)
+        // before either stages, so a rejected credit never stages the debit.
+        for (ctx, key, value) in [
+            (&source_ctx, source_key, computed.new_source.as_slice()),
+            (&dest_ctx, dest_key, computed.new_dest.as_slice()),
         ] {
-            if let Err(e) =
-                self.check_kv_constraints(source_ctx.database_id, cx.tid, collection, v, k)
-            {
+            if let Err(e) = self.stage_admit_and_check_kv_image(ctx, key, value, rls_write_check) {
                 return self.response_error(task, e);
             }
-        }
-        // Both rows are held to the row limit before either stages.
-        for (key, value) in [
-            (source_key, computed.new_source.as_slice()),
-            (dest_key, computed.new_dest.as_slice()),
-        ] {
             if let Err(e) = crate::engine::kv::KvRowTooLarge::check(collection, key, value) {
                 return self.response_error(task, e);
             }
@@ -378,26 +386,48 @@ impl CoreLoop {
             dest_collection,
             item_key,
             dest_key,
+            dest_surrogate,
             source_rls_write_check,
             dest_rls_write_check,
             declared,
         } = params;
         let task = cx.task;
-        let source_ctx =
-            match self.kv_atomic_stage_ctx(task, cx.tid, cx.txn_id, source_collection, item_key) {
-                Ok(ctx) => ctx,
-                Err(e) => return self.response_error(task, e),
-            };
+        let source_ctx = match self.kv_stage_ctx_resolved(
+            task,
+            cx.tid,
+            cx.txn_id,
+            source_collection,
+            item_key,
+            None,
+        ) {
+            Ok(ctx) => ctx,
+            Err(e) => return self.response_error(task, e),
+        };
         let item_bytes = match self.resolve_kv_current(&source_ctx, item_key) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return self.response_error(task, ErrorCode::NotFound),
             Err(e) => return self.response_error(task, e),
         };
-        let dest_ctx =
-            match self.kv_atomic_stage_ctx(task, cx.tid, cx.txn_id, dest_collection, dest_key) {
-                Ok(ctx) => ctx,
-                Err(e) => return self.response_error(task, e),
-            };
+        let mut dest_ctx = match self.kv_stage_ctx_resolved(
+            task,
+            cx.tid,
+            cx.txn_id,
+            dest_collection,
+            dest_key,
+            Some(dest_surrogate),
+        ) {
+            Ok(ctx) => ctx,
+            Err(e) => return self.response_error(task, e),
+        };
+        if let Err(e) = self.disambiguate_dest_kv_ctx(
+            &source_ctx,
+            item_key,
+            &mut dest_ctx,
+            dest_key,
+            dest_surrogate,
+        ) {
+            return self.response_error(task, e);
+        }
         // The row arriving at the destination meets the destination's
         // declared numeric columns.
         let fitted = match fit_kv_image(&item_bytes, declared) {

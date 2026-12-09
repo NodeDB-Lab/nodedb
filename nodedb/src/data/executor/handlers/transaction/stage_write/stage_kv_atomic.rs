@@ -21,27 +21,17 @@
 //! `execute_kv_incr` / `execute_kv_batch_put` path unchanged -- the overlay
 //! TTL delta only affects in-transaction reads.
 //!
-//! `Incr` / `IncrFloat` / `Cas` / `GetSet` carry a planner-assigned surrogate
-//! on their plan (content-addressed on the key, same as `Put`/`Insert`) so the
-//! durable COMMIT-time replay through `execute_kv_incr` writes each row with
-//! its stable cross-engine identity. The statement-time staging overlay,
-//! however, does not persist and keys its per-collection `by_surrogate` map by
-//! its own `u32` slot, so it ignores the plan surrogate here. Distinct
-//! keys need distinct overlay slots or a second key's staged Put would
-//! silently clobber a first key's slot. [`kv_atomic_stage_ctx`] resolves a
-//! stable slot: the overlay's own doc_id → surrogate binding when this key
-//! was already staged earlier in the same transaction (so an `Incr` chain on
-//! one key keeps landing on the same slot), otherwise a deterministic hash
-//! of the raw key bytes — unique per key within the collection for any
-//! realistic transaction, and never persisted (COMMIT replay uses the real
-//! `KvEngine` atomic path, which ignores the overlay's surrogate entirely).
+//! `Incr` / `IncrFloat` / `Cas` / `GetSet` / `BatchPut` carry
+//! planner-assigned surrogates on their plans. Staging resolves a stable,
+//! collision-free overlay slot via [`CoreLoop::kv_stage_ctx_resolved`] (never
+//! discarding the planner surrogate: any remapped slot keeps the durable
+//! planner surrogate in the overlay so COMMIT resolve writes the exact
+//! planned identity into the WAL).
 
 use nodedb_physical::kv_atomic::compute as atomic_compute;
 use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvOp};
-use nodedb_types::Surrogate;
 
 use super::context::StageCtx;
-use super::stage_kv::kv_row_identity;
 use super::stage_kv_batch::StageKvBatch;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
@@ -51,21 +41,6 @@ use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::kv::fitted_counter_f64;
 use crate::types::TxnId;
-
-/// FNV-1a 32-bit hash, used only to derive a stable, collection-local overlay
-/// slot for a KV key that has no planner-assigned surrogate. Not a security
-/// boundary and never persisted — see the module doc for why collisions are
-/// immaterial (COMMIT replay never reads it).
-fn synthetic_kv_surrogate(key: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for &b in key {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    // `Surrogate::ZERO` names no row; remap the vanishingly unlikely zero
-    // hash away from it.
-    if hash == 0 { 1 } else { hash }
-}
 
 /// The rules a staged atomic image meets: the write policy, and the declared
 /// columns the plan carries.
@@ -95,10 +70,7 @@ impl CoreLoop {
                 key,
                 delta,
                 ttl_ms,
-                // The plan's cross-engine surrogate is applied by the durable
-                // COMMIT-time replay through `execute_kv_incr`; the staging
-                // overlay keys its own slots (see module doc) and ignores it.
-                surrogate: _,
+                surrogate,
                 rls_write_check,
                 shape,
             } => {
@@ -108,7 +80,14 @@ impl CoreLoop {
                     Err(refusal) => return refusal,
                 };
                 let ctx = match self
-                    .kv_atomic_stage_ctx(task, tid, txn_id, collection.as_str(), key)
+                    .kv_stage_ctx_resolved(
+                        task,
+                        tid,
+                        txn_id,
+                        collection.as_str(),
+                        key,
+                        Some(*surrogate),
+                    )
                     .and_then(|ctx| self.stage_kv_ttl_side_effect(&ctx, *ttl_ms).map(|()| ctx))
                 {
                     Ok(ctx) => ctx,
@@ -121,7 +100,7 @@ impl CoreLoop {
                 declared_columns,
                 key,
                 delta,
-                surrogate: _,
+                surrogate,
                 rls_write_check,
                 shape,
             } => {
@@ -130,7 +109,14 @@ impl CoreLoop {
                     Ok(declared) => declared,
                     Err(refusal) => return refusal,
                 };
-                match self.kv_atomic_stage_ctx(task, tid, txn_id, collection.as_str(), key) {
+                match self.kv_stage_ctx_resolved(
+                    task,
+                    tid,
+                    txn_id,
+                    collection.as_str(),
+                    key,
+                    Some(*surrogate),
+                ) {
                     Ok(ctx) => self.stage_kv_incr_float(
                         &ctx,
                         key,
@@ -147,7 +133,7 @@ impl CoreLoop {
                 key,
                 expected,
                 new_value,
-                surrogate: _,
+                surrogate,
                 rls_write_check,
             } => {
                 let declared = match self.kv_op_columns(task, declared_columns, collection.as_str())
@@ -155,7 +141,14 @@ impl CoreLoop {
                     Ok(declared) => declared,
                     Err(refusal) => return refusal,
                 };
-                match self.kv_atomic_stage_ctx(task, tid, txn_id, collection.as_str(), key) {
+                match self.kv_stage_ctx_resolved(
+                    task,
+                    tid,
+                    txn_id,
+                    collection.as_str(),
+                    key,
+                    Some(*surrogate),
+                ) {
                     Ok(ctx) => self.stage_kv_cas(
                         &ctx,
                         key,
@@ -171,7 +164,7 @@ impl CoreLoop {
                 declared_columns,
                 key,
                 new_value,
-                surrogate: _,
+                surrogate,
                 rls_filters,
                 rls_write_check,
             } => {
@@ -180,7 +173,14 @@ impl CoreLoop {
                     Ok(declared) => declared,
                     Err(refusal) => return refusal,
                 };
-                match self.kv_atomic_stage_ctx(task, tid, txn_id, collection.as_str(), key) {
+                match self.kv_stage_ctx_resolved(
+                    task,
+                    tid,
+                    txn_id,
+                    collection.as_str(),
+                    key,
+                    Some(*surrogate),
+                ) {
                     Ok(ctx) => self.stage_kv_getset(
                         &ctx,
                         key,
@@ -191,22 +191,15 @@ impl CoreLoop {
                     Err(e) => self.response_error(task, e),
                 }
             }
-            // Three slots are deliberately elided. The plan's per-entry
-            // cross-engine surrogates are applied by the durable COMMIT-time
-            // replay through `execute_kv_batch_put`; the staging overlay keys
-            // its own slots (see module doc) and ignores them here, same as
-            // `Incr`/`Cas`/`GetSet` above. `returning` and its `rls_filters`
-            // read gate are ignored because a staged write answers no client:
-            // it reports a count now and the rows, if any, would only exist at
-            // COMMIT — which is why a row-returning write inside a transaction
-            // is refused by the dispatch loop rather than reaching here with a
-            // projection it could honour.
+            // `returning` and its `rls_filters` are ignored inside transactions
+            // because row-returning writes are refused before staging.
             KvOp::BatchPut {
                 collection,
                 declared_columns,
                 entries,
                 ttl_ms,
                 intent,
+                surrogates,
                 rls_write_check,
                 ..
             } => {
@@ -222,6 +215,7 @@ impl CoreLoop {
                         txn_id,
                         collection: collection.as_str(),
                         entries,
+                        surrogates,
                         ttl_ms: *ttl_ms,
                         intent,
                         rls_write_check,
@@ -234,41 +228,6 @@ impl CoreLoop {
                  caller invariant broken: {other:?}"
             ),
         }
-    }
-
-    /// Build the [`StageCtx`] for a KV atomic op, resolving a stable
-    /// collection-local overlay surrogate slot (see module doc).
-    ///
-    /// `pub(super)` so the sibling `stage_kv_transfer.rs` module reuses the
-    /// exact same surrogate-resolution logic for `FieldSet` / `Transfer` /
-    /// `TransferItem`, which carry no surrogate on their plan either.
-    pub(super) fn kv_atomic_stage_ctx<'a>(
-        &self,
-        task: &'a ExecutionTask,
-        tid: u64,
-        txn_id: TxnId,
-        collection: &'a str,
-        key: &[u8],
-    ) -> crate::Result<StageCtx<'a>> {
-        let doc_id = kv_row_identity(key);
-        let coll_key = (
-            task.request.database_id,
-            crate::types::TenantId::new(tid),
-            collection.to_string(),
-        );
-        let bound = match self.txn_overlays.get(&txn_id) {
-            Some(o) => o.surrogate_for_doc_id(&coll_key, &doc_id)?,
-            None => None,
-        };
-        let surrogate = bound.unwrap_or_else(|| synthetic_kv_surrogate(key));
-        Ok(StageCtx::new(
-            task,
-            tid,
-            txn_id,
-            collection,
-            doc_id,
-            Surrogate::new(surrogate),
-        ))
     }
 
     // ── Incr / IncrFloat: read-modify-write, computed via the shared engine
@@ -286,7 +245,10 @@ impl CoreLoop {
             Ok(current) => current,
             Err(e) => return self.response_error(ctx.task, e),
         };
-        match atomic_compute::incr(current.as_deref(), delta, shape) {
+        let pk_column = self
+            .kv_row_shape_of(ctx.database_id, ctx.tid, ctx.collection)
+            .declared_pk;
+        match atomic_compute::incr_with_pk(current.as_deref(), delta, shape, pk_column.as_deref()) {
             Ok((new_i64, computed)) => {
                 let new_bytes = match stage_fit_kv_image(computed, declared) {
                     Ok(bytes) => bytes,
@@ -323,7 +285,15 @@ impl CoreLoop {
             Ok(current) => current,
             Err(e) => return self.response_error(ctx.task, e),
         };
-        match atomic_compute::incr_float(current.as_deref(), delta, shape) {
+        let pk_column = self
+            .kv_row_shape_of(ctx.database_id, ctx.tid, ctx.collection)
+            .declared_pk;
+        match atomic_compute::incr_float_with_pk(
+            current.as_deref(),
+            delta,
+            shape,
+            pk_column.as_deref(),
+        ) {
             Ok((computed_f64, computed)) => {
                 let (new_f64, new_bytes) = match fit_kv_image(&computed, declared) {
                     Ok(None) => (computed_f64, computed),
@@ -401,11 +371,18 @@ impl CoreLoop {
             Ok(current) => current,
             Err(e) => return self.response_error(ctx.task, e),
         };
-        let (matches, write_bytes) =
-            match atomic_compute::cas(current.as_deref(), expected, new_value) {
-                Ok(outcome) => outcome,
-                Err(e) => return self.response_atomic_error(ctx.task, ctx.collection, e.into()),
-            };
+        let pk_column = self
+            .kv_row_shape_of(ctx.database_id, ctx.tid, ctx.collection)
+            .declared_pk;
+        let (matches, write_bytes) = match atomic_compute::cas_with_pk(
+            current.as_deref(),
+            expected,
+            new_value,
+            pk_column.as_deref(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => return self.response_atomic_error(ctx.task, ctx.collection, e.into()),
+        };
 
         if matches {
             let write_bytes = match stage_fit_kv_image(write_bytes, declared) {
@@ -453,7 +430,14 @@ impl CoreLoop {
             Ok(current) => current,
             Err(e) => return self.response_error(ctx.task, e),
         };
-        let write_bytes = match atomic_compute::getset(current.as_deref(), new_value) {
+        let pk_column = self
+            .kv_row_shape_of(ctx.database_id, ctx.tid, ctx.collection)
+            .declared_pk;
+        let write_bytes = match atomic_compute::getset_with_pk(
+            current.as_deref(),
+            new_value,
+            pk_column.as_deref(),
+        ) {
             Ok(bytes) => bytes,
             Err(e) => return self.response_atomic_error(ctx.task, ctx.collection, e.into()),
         };
