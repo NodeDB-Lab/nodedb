@@ -43,10 +43,10 @@ pub struct CommitResult {
     /// The reply from `MultiRaft::handle_install_snapshot`, carrying the Raft
     /// term back to the leader.
     pub response: InstallSnapshotResponse,
-    /// Whether this node's state machine holds the state through the
-    /// snapshot index: the host applied the snapshot, or the node had already
-    /// applied past it. False when the boundary moved on an empty stub with no
-    /// host state to restore.
+    /// Whether this commit installed a non-empty snapshot on the host state
+    /// machine. `false` when the install was skipped (`!snapshot_install_needed`,
+    /// e.g. stale term or already applied) or when the boundary moved on an
+    /// empty bootstrap stub with no host state to restore.
     pub state_installed: bool,
 }
 
@@ -135,7 +135,7 @@ pub async fn commit(
         mr.persist_group_hard_state(group_id)?;
         return Ok(CommitResult {
             response,
-            state_installed: true,
+            state_installed: false,
         });
     }
 
@@ -399,12 +399,50 @@ mod tests {
             .unwrap();
 
         let state = partial_state(dir.path(), b"old-snapshot", 42);
-        commit(state, &mr, Some(&applier)).await.unwrap();
+        let res = commit(state, &mr, Some(&applier)).await.unwrap();
 
+        assert!(!res.state_installed);
         assert!(inner.applied.lock().unwrap().is_empty());
         assert!(!dir.path().join("7.partial").exists());
         assert!(list_staged(dir.path()).unwrap().is_empty());
         let mut guard = mr.lock().unwrap();
         assert_eq!(guard.groups_mut().get(&7).unwrap().log_snapshot_index(), 50);
+    }
+
+    /// A snapshot from a stale term must be discarded without applying host
+    /// state and must report `state_installed: false` so watchers do not advance.
+    #[tokio::test]
+    async fn stale_term_snapshot_is_not_applied_and_reports_state_installed_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(RecordingApplier::default());
+        let applier: Arc<dyn SnapshotApplier> = inner.clone();
+        let (mr, _keep) = multi_raft();
+
+        // Advance the local group's term to 5 while applied remains 0.
+        // `transfer: true` bypasses the fresh-node leader-lease vote refusal.
+        let vote_resp = mr
+            .lock()
+            .unwrap()
+            .handle_request_vote(&nodedb_raft::RequestVoteRequest {
+                term: 5,
+                candidate_id: 2,
+                last_log_index: 0,
+                last_log_term: 0,
+                group_id: 7,
+                transfer: true,
+            })
+            .unwrap();
+        assert_eq!(vote_resp.term, 5);
+
+        let state = partial_state(dir.path(), b"stale-term-snapshot", 42);
+        let res = commit(state, &mr, Some(&applier)).await.unwrap();
+
+        assert!(!res.state_installed);
+        assert_eq!(res.response.term, 5);
+        assert!(inner.applied.lock().unwrap().is_empty());
+        assert!(!dir.path().join("7.partial").exists());
+        assert!(list_staged(dir.path()).unwrap().is_empty());
+        let mut guard = mr.lock().unwrap();
+        assert_eq!(guard.groups_mut().get(&7).unwrap().log_snapshot_index(), 0);
     }
 }
