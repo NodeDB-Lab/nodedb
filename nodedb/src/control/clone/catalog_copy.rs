@@ -318,6 +318,7 @@ fn copy_collection_policies(
             for mut policy in
                 catalog.list_rls_policies_for_collection(*tenant_id, source_name.as_str())?
             {
+                policy.database_id = target.as_u64();
                 policy.collection = target_name.as_str().to_string();
                 catalog
                     .put_rls_policy(&policy)
@@ -862,5 +863,60 @@ mod tests {
                 .expect("read stats")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cloned_rls_policy_gets_target_database_id_and_survives_source_teardown() {
+        use crate::control::catalog_entry::CatalogEntry;
+        use crate::control::security::catalog::StoredRlsPolicy;
+        use crate::control::server::shared::ddl::neutral::database::teardown::plan_database_teardown;
+
+        let (_dir, catalog) = open();
+        seed_source(&catalog);
+
+        let src_qual = QualifiedCollection::new(SOURCE, "chunks")
+            .as_str()
+            .to_string();
+        let tgt_qual = QualifiedCollection::new(TARGET, "chunks")
+            .as_str()
+            .to_string();
+        catalog
+            .put_rls_policy(&StoredRlsPolicy {
+                tenant_id: TENANT,
+                database_id: SOURCE.as_u64(),
+                collection: src_qual.clone(),
+                display_collection: "chunks".into(),
+                name: "owner_only".into(),
+                policy_type_tag: 0,
+                predicate_text: String::new(),
+                mode_tag: 0,
+                on_deny_json: sonic_rs::to_string(
+                    &crate::control::security::deny::DenyMode::default(),
+                )
+                .expect("ser deny mode"),
+                enabled: true,
+                created_by: "cloner".into(),
+                created_at: 1,
+            })
+            .expect("seed source rls policy");
+
+        copy_database_metadata(&catalog, SOURCE, TARGET).expect("copy metadata");
+
+        let copied = catalog
+            .get_rls_policy(TENANT, &tgt_qual, "owner_only")
+            .expect("read target rls policy")
+            .expect("target rls policy must exist");
+        assert_eq!(copied.database_id, TARGET.as_u64());
+        assert_eq!(copied.collection, tgt_qual);
+
+        let plan = plan_database_teardown(&catalog, SOURCE).expect("plan source teardown");
+        let deleted_rls_collections: Vec<String> = plan
+            .into_iter()
+            .filter_map(|entry| match entry {
+                CatalogEntry::DeleteRlsPolicy { collection, .. } => Some(collection),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted_rls_collections, vec![src_qual]);
     }
 }
