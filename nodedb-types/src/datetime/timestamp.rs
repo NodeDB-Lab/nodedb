@@ -159,16 +159,31 @@ impl NdbDateTime {
             Some((t, f)) => (t, Some(f)),
             None => (time_part, None),
         };
-        let time_parts: Vec<&str> = time_main.split(':').collect();
-        if time_parts.len() < 2 || time_parts.len() > 3 {
+        let mut time_parts = time_main.split(':');
+        let (Some(hour_str), Some(minute_str), second_opt, None) = (
+            time_parts.next(),
+            time_parts.next(),
+            time_parts.next(),
+            time_parts.next(),
+        ) else {
+            return None;
+        };
+        let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if !is_digits(hour_str)
+            || !is_digits(minute_str)
+            || second_opt.is_some_and(|part| !is_digits(part))
+        {
             return None;
         }
-        let hour: u32 = time_parts[0].parse().ok()?;
-        let minute: u32 = time_parts[1].parse().ok()?;
-        let second: u32 = match time_parts.get(2) {
+        let hour: u32 = hour_str.parse().ok()?;
+        let minute: u32 = minute_str.parse().ok()?;
+        let second: u32 = match second_opt {
             Some(text) => text.parse().ok()?,
             None => 0,
         };
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
 
         // Fractional seconds: one to nine digits, read to microseconds.
         let micros: u32 = match frac {
@@ -206,10 +221,17 @@ impl NdbDateTime {
         second: u32,
         micros: u32,
     ) -> Option<Self> {
+        if !is_valid_civil(year, month, day, hour, minute, second) || micros > 999_999 {
+            return None;
+        }
         // Inverse of the Hinnant algorithm.
-        let y = if month <= 2 { year - 1 } else { year };
+        let y = if month <= 2 {
+            year.checked_sub(1)?
+        } else {
+            year
+        };
         let m = if month <= 2 { month + 9 } else { month - 3 };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let era = if y >= 0 { y } else { y.checked_sub(399)? } / 400;
         let yoe = (y - era * 400) as u32;
         let doy = (153 * m + 2) / 5 + day - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
@@ -315,17 +337,52 @@ fn split_utc_offset(s: &str) -> Option<(&str, i64)> {
     Some((&s[..sign_at], sign * (hours * 3600 + minutes * 60)))
 }
 
-/// Parse `YYYY-MM-DD` into its three components.
+const fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+const fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn is_valid_civil(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> bool {
+    (1..=12).contains(&month)
+        && (1..=days_in_month(year, month)).contains(&day)
+        && hour <= 23
+        && minute <= 59
+        && second <= 59
+}
+
+/// Parse `YYYY-MM-DD` into its three validated components.
 fn parse_civil_date(s: &str) -> Option<(i32, u32, u32)> {
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 3 {
+    let mut parts = s.split('-');
+    let (Some(year_str), Some(month_str), Some(day_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !is_digits(year_str) || !is_digits(month_str) || !is_digits(day_str) {
         return None;
     }
-    Some((
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ))
+    let year: i32 = year_str.parse().ok()?;
+    let month: u32 = month_str.parse().ok()?;
+    let day: u32 = day_str.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
 }
 
 impl std::fmt::Display for NdbDateTime {
@@ -521,5 +578,45 @@ mod tests {
         // Sanity: current time is after epoch.
         let dt = NdbDateTime::now();
         assert!(dt.micros > 0, "now() returned non-positive: {}", dt.micros);
+    }
+
+    #[test]
+    fn datetime_parse_rejects_out_of_range_calendar_and_time() {
+        for invalid in [
+            "2024-03-00",
+            "2024-03-00T00:00:00Z",
+            "2023-02-29",
+            "2023-02-29T12:00:00Z",
+            "1900-02-29",
+            "2024-13-01",
+            "2024-13-01T00:00:00Z",
+            "2024-00-15",
+            "2024-01-32",
+            "2024-01-32T00:00:00Z",
+            "2024-04-31",
+            "2024-03-15T25:00:00Z",
+            "2024-03-15T24:00:00Z",
+            "25:00:00",
+            "2024-03-15T12:60:00Z",
+            "2024-03-15T12:00:60Z",
+            "12:60:00",
+            "2024-+3-15T10:00:00Z",
+            "2024-03-15T+10:00:00Z",
+        ] {
+            assert!(
+                NdbDateTime::parse(invalid).is_none(),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn datetime_parse_accepts_valid_leap_days() {
+        for valid in ["2024-02-29", "2024-02-29T23:59:59Z", "2000-02-29T00:00:00Z"] {
+            let dt = NdbDateTime::parse(valid).unwrap();
+            let c = dt.components();
+            assert_eq!(c.month, 2);
+            assert_eq!(c.day, 29);
+        }
     }
 }
