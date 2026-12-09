@@ -116,7 +116,8 @@ pub(super) fn try_extract_sort_search(
         return Ok(None);
     };
     let name = function_call_name(expr).unwrap_or_default();
-    match functions.search_trigger(&name) {
+    let trigger = functions.search_trigger(&name);
+    match trigger {
         // ORDER BY bm25_score(column, q): the plan carries the score column
         // and the rows sort by it.
         SearchTrigger::TextSearch => {
@@ -150,22 +151,56 @@ pub(super) fn try_extract_sort_search(
         }
         _ => {}
     }
-    let (collection, array_prefilter) = match plan {
-        SqlPlan::Scan { collection, .. } => (collection.clone(), None),
-        SqlPlan::Join { left, right, .. } => match extract_vector_join_target(left, right) {
-            Some(t) => (t.vector_collection, t.array_prefilter),
-            None => return Ok(None),
+    let (collection, filters, array_prefilter, top_k_default) = match trigger {
+        SearchTrigger::VectorSearch => match plan {
+            SqlPlan::Scan {
+                collection,
+                filters,
+                limit,
+                ..
+            } => (
+                collection.clone(),
+                filters.clone(),
+                None,
+                limit.unwrap_or(10),
+            ),
+            SqlPlan::Join { limit, .. } => match extract_vector_join_target(plan) {
+                Some(t) => (
+                    t.vector_collection,
+                    t.filters,
+                    t.array_prefilter,
+                    limit.unwrap_or(10),
+                ),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        },
+        // SparseSearch carries no `array_prefilter`, so only plain Scan plans
+        // can fuse into it; a Join with ARRAY_SLICE must not silently drop the
+        // array prefilter or join filters.
+        SearchTrigger::SparseSearch => match plan {
+            SqlPlan::Scan {
+                collection,
+                filters,
+                limit,
+                ..
+            } => (
+                collection.clone(),
+                filters.clone(),
+                None,
+                limit.unwrap_or(10),
+            ),
+            _ => return Ok(None),
         },
         _ => return Ok(None),
     };
-    let collection_for_scope = collection.clone();
     let args = extract_func_args(func)?;
     let raw_func_args: &[FunctionArg] = match &func.args {
         FunctionArguments::List(list) => &list.args,
         _ => &[],
     };
 
-    match functions.search_trigger(&name) {
+    match trigger {
         SearchTrigger::VectorSearch => {
             let (field, query_arg) = match args.as_slice() {
                 [] => return Ok(None),
@@ -193,17 +228,12 @@ pub(super) fn try_extract_sort_search(
             };
             let vector = extract_float_array(query_arg)?;
             let ann_options = parse_ann_options(raw_func_args)?;
-            let limit = match plan {
-                SqlPlan::Scan { limit, .. } => limit.unwrap_or(10),
-                // A no-LIMIT join (`None`) falls back to the same default
-                // top-k as a no-LIMIT scan; an explicit `LIMIT n` is honored.
-                SqlPlan::Join { limit, .. } => limit.unwrap_or(10),
-                _ => 10,
-            };
+            let limit = top_k_default;
             let ef_search = ann_options
                 .ef_search_override
                 .unwrap_or(limit * DEFAULT_EF_SEARCH_MULTIPLIER);
             let metric = metric_from_func_name(&name);
+            let temporal = search_temporal(plan, &collection);
             Ok(Some(SortSearch::Ranked(SqlPlan::VectorSearch {
                 collection,
                 field,
@@ -211,10 +241,7 @@ pub(super) fn try_extract_sort_search(
                 top_k: limit,
                 ef_search,
                 metric,
-                filters: match plan {
-                    SqlPlan::Scan { filters, .. } => filters.clone(),
-                    _ => Vec::new(),
-                },
+                filters,
                 array_prefilter,
                 index_prefilter: None,
                 ann_options,
@@ -225,7 +252,7 @@ pub(super) fn try_extract_sort_search(
                 payload_filters: Vec::new(),
                 pk_prefilter: None,
                 projection: source_projection(plan),
-                temporal: search_temporal(plan, &collection_for_scope),
+                temporal,
             })))
         }
         SearchTrigger::SparseSearch => {
@@ -244,23 +271,16 @@ pub(super) fn try_extract_sort_search(
                 })?
                 .entries()
                 .to_vec();
-            let top_k = match plan {
-                SqlPlan::Scan { limit, .. } => limit.unwrap_or(10),
-                SqlPlan::Join { limit, .. } => limit.unwrap_or(10),
-                _ => 10,
-            };
+            let temporal = search_temporal(plan, &collection);
             Ok(Some(SortSearch::Ranked(SqlPlan::SparseSearch {
                 collection,
                 field,
                 query_entries,
-                top_k,
+                top_k: top_k_default,
                 // The scan's WHERE narrows the candidates before the cut.
-                filters: match plan {
-                    SqlPlan::Scan { filters, .. } => filters.clone(),
-                    _ => Vec::new(),
-                },
+                filters,
                 projection: source_projection(plan),
-                temporal: search_temporal(plan, &collection_for_scope),
+                temporal,
             })))
         }
         _ => Ok(None),
