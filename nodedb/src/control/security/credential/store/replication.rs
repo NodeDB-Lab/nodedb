@@ -142,8 +142,9 @@ impl CredentialStore {
         // Bump next_user_id to stay ahead of replicated ids.
         {
             let mut next = write_lock(&self.next_user_id);
-            if stored.user_id + 1 > *next {
-                *next = stored.user_id + 1;
+            let min_next = stored.user_id.saturating_add(1);
+            if min_next > *next {
+                *next = min_next;
             }
         }
 
@@ -377,5 +378,49 @@ mod tests {
         assert!(after.scram_salted_password.is_empty());
         assert_user_unchanged(&before, &after);
         assert_eq!(store.current_version(user_id), version);
+    }
+
+    #[test]
+    fn replicated_user_next_id_survives_restart_without_id_reuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("system.redb");
+
+        let leader_user = CredentialStore::new()
+            .expect("leader store")
+            .prepare_user(
+                "replicated-bob",
+                &uuid::Uuid::new_v4().to_string(),
+                TenantId::new(1),
+                vec![Role::ReadOnly],
+            )
+            .expect("prepare leader user");
+        let mut high_replicated = leader_user;
+        high_replicated.user_id = 42;
+
+        {
+            let follower = CredentialStore::open(&path).expect("open follower");
+            crate::control::catalog_entry::apply::user::put(&high_replicated, follower.catalog())
+                .expect("apply replicated user");
+            follower.install_replicated_user(&high_replicated, None);
+            assert_eq!(
+                follower
+                    .catalog()
+                    .load_next_user_id()
+                    .expect("redb next_user_id"),
+                43
+            );
+        }
+
+        let restarted = CredentialStore::open(&path).expect("reopen after restart");
+        assert_eq!(*restarted.next_user_id.read(), 43);
+        let allocated_id = restarted
+            .create_user(
+                "local-after-restart",
+                &uuid::Uuid::new_v4().to_string(),
+                TenantId::new(1),
+                vec![Role::ReadOnly],
+            )
+            .expect("create user after restart");
+        assert_eq!(allocated_id, 43);
     }
 }

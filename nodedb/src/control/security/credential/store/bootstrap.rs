@@ -76,7 +76,7 @@ impl CredentialStore {
             users.insert(username.to_string(), candidate);
         } else {
             let mut next_user_id = write_lock(&self.next_user_id);
-            let user_id = *next_user_id;
+            let user_id = (*next_user_id).max(self.catalog.load_next_user_id()?);
             let following_user_id = user_id.checked_add(1).ok_or_else(|| crate::Error::Config {
                 detail: "user ID space exhausted".into(),
             })?;
@@ -177,7 +177,7 @@ impl CredentialStore {
         }
 
         let mut next_user_id = write_lock(&self.next_user_id);
-        let user_id = *next_user_id;
+        let user_id = (*next_user_id).max(self.catalog.load_next_user_id()?);
         let following_user_id = user_id.checked_add(1).ok_or_else(|| crate::Error::Config {
             detail: "user ID space exhausted".into(),
         })?;

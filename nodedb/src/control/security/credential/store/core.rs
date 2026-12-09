@@ -139,12 +139,13 @@ impl CredentialStore {
         let catalog = SystemCatalog::open(path)?;
 
         let stored_users = catalog.load_all_users()?;
-        let next_id = catalog.load_next_user_id()?;
+        let mut next_id = catalog.load_next_user_id()?;
         let argon2_config = Argon2Config::default();
 
         let mut users = HashMap::with_capacity(stored_users.len());
         for stored in stored_users {
             validate_stored_user_credentials(&stored, &argon2_config)?;
+            next_id = next_id.max(stored.user_id.saturating_add(1));
             let record = UserRecord::from_stored(stored);
             users.insert(record.username.clone(), record);
         }
@@ -194,15 +195,6 @@ impl CredentialStore {
             .put_user_with_next_user_id(&record.to_stored(), next_user_id)
     }
 
-    /// Persist the next_user_id counter (if persistent).
-    pub(in crate::control::security::credential) fn persist_next_id(
-        &self,
-        id: u64,
-    ) -> crate::Result<()> {
-        self.catalog.save_next_user_id(id)?;
-        Ok(())
-    }
-
     /// Compute password expiry timestamp from current config.
     pub(in crate::control::security::credential) fn compute_expiry(&self) -> u64 {
         if self.password_expiry_secs > 0 {
@@ -214,9 +206,8 @@ impl CredentialStore {
 
     pub(in crate::control::security::credential) fn alloc_user_id(&self) -> crate::Result<u64> {
         let mut next = write_lock(&self.next_user_id);
-        let id = *next;
-        *next += 1;
-        self.persist_next_id(*next)?;
+        let (id, new_next) = self.catalog.allocate_next_user_id(*next)?;
+        *next = new_next;
         Ok(id)
     }
 
