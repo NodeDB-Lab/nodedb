@@ -198,10 +198,15 @@ impl CoreLoop {
         // UPDATE that mutated rows without raising the floor would sit above
         // a checkpoint stamp that already contains it, and replay would
         // duplicate the row.
-        if affected > 0
-            && let Err(e) = self.note_collection_write(task, collection)
-        {
-            return self.response_error(task, e);
+        if affected > 0 {
+            self.invalidate_aggregate_cache_for_collection(
+                task.request.database_id.as_u64(),
+                task.request.tenant_id.as_u64(),
+                collection,
+            );
+            if let Err(e) = self.note_collection_write(task, collection) {
+                return self.response_error(task, e);
+            }
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar resolved update complete");
@@ -316,10 +321,15 @@ impl CoreLoop {
             log.push(outcome.undo_entry(key));
         }
 
-        if affected > 0
-            && let Err(e) = self.note_collection_write(task, collection)
-        {
-            return self.response_error(task, e);
+        if affected > 0 {
+            self.invalidate_aggregate_cache_for_collection(
+                task.request.database_id.as_u64(),
+                task.request.tenant_id.as_u64(),
+                collection,
+            );
+            if let Err(e) = self.note_collection_write(task, collection) {
+                return self.response_error(task, e);
+            }
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar resolved delete complete");
@@ -869,5 +879,141 @@ mod tests {
         assert_eq!(del_payload.rows.len(), 1);
         assert_eq!(del_payload.rows[0][0].0, Value::Integer(2));
         assert_eq!(del_payload.rows[0][1].0, Value::Integer(20));
+    }
+
+    fn query_count_and_sum(core: &mut CoreLoop, task: &ExecutionTask) -> (i64, Option<i64>) {
+        use crate::data::executor::handlers::aggregate::exec::AggregateExecInputs;
+        use crate::data::executor::response_codec::{RowContext, decode_row_payload_value};
+        use nodedb_physical::physical_plan::AggregateSpec;
+
+        let aggs = vec![
+            AggregateSpec {
+                function: "count".to_string(),
+                alias: "cnt".to_string(),
+                user_alias: Some("cnt".to_string()),
+                field: "*".to_string(),
+                expr: None,
+                param: None,
+            },
+            AggregateSpec {
+                function: "sum".to_string(),
+                alias: "total".to_string(),
+                user_alias: Some("total".to_string()),
+                field: "v".to_string(),
+                expr: None,
+                param: None,
+            },
+        ];
+        let resp = core.execute_aggregate(AggregateExecInputs {
+            task,
+            tid: TID,
+            collection: COLLECTION,
+            input: None,
+            system_time: nodedb_types::SystemTimeScope::Current,
+            group_by: &[],
+            aggregates: &aggs,
+            filters: &[],
+            rls_filters: &[],
+            having: &[],
+            limit: usize::MAX,
+            sub_group_by: &[],
+            sub_aggregates: &[],
+            grouping_sets: &[],
+            sort_keys: &[],
+        });
+        assert_eq!(resp.status, crate::bridge::envelope::Status::Ok);
+        let decoded =
+            decode_row_payload_value(resp.payload.as_bytes(), RowContext::Flat).expect("decode");
+        let Value::Array(rows) = decoded else {
+            panic!("expected array payload, got {decoded:?}");
+        };
+        let Value::Object(map) = &rows[0] else {
+            panic!("expected row object, got {:?}", rows[0]);
+        };
+        let cnt = match map.get("cnt") {
+            Some(Value::Integer(n)) => *n,
+            other => panic!("unexpected cnt: {other:?}"),
+        };
+        let total = match map.get("total") {
+            Some(Value::Integer(n)) => Some(*n),
+            Some(Value::Null) => None,
+            other => panic!("unexpected total: {other:?}"),
+        };
+        (cnt, total)
+    }
+
+    #[test]
+    fn resolved_update_and_delete_invalidate_aggregate_cache() {
+        let mut h = make_core();
+        let task = task_for(&h);
+        insert_rows(&mut h.core, &task, vec![row(1, 10), row(2, 20), row(3, 30)]);
+
+        assert_eq!(query_count_and_sum(&mut h.core, &task), (3, Some(60)));
+        assert_eq!(h.core.aggregate_cache.len(), 1);
+
+        // No-op resolved write (affected == 0) must keep existing cache entry intact.
+        let noop_upd = h.core.execute_columnar_resolved_update(
+            &task,
+            ColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &[],
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
+            },
+            None,
+        );
+        assert_eq!(noop_upd.status, crate::bridge::envelope::Status::Ok);
+        assert_eq!(h.core.aggregate_cache.len(), 1);
+
+        // Unrelated collection entry must remain cached after mutating `COLLECTION`.
+        let unrelated_key = (
+            DatabaseId::DEFAULT,
+            TenantId::new(TID),
+            "other_col\0entry".to_string(),
+        );
+        h.core.aggregate_cache.insert(
+            unrelated_key.clone(),
+            crate::data::executor::handlers::aggregate::AggregateCacheEntry {
+                kv_epoch: 0,
+                payload: Vec::new(),
+            },
+        );
+
+        let rows = vec![(Value::Integer(1), resolved_row(&h.core, 1, 100))];
+        let upd = h.core.execute_columnar_resolved_update(
+            &task,
+            ColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &rows,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
+            },
+            None,
+        );
+        assert_eq!(upd.status, crate::bridge::envelope::Status::Ok);
+        assert_eq!(h.core.aggregate_cache.len(), 1);
+        assert!(h.core.aggregate_cache.contains_key(&unrelated_key));
+        assert_eq!(query_count_and_sum(&mut h.core, &task), (3, Some(150)));
+        assert_eq!(h.core.aggregate_cache.len(), 2);
+
+        let del = h.core.execute_columnar_resolved_delete(
+            &task,
+            ColumnarResolvedDelete {
+                collection: COLLECTION,
+                pks: &[Value::Integer(2)],
+                system_from: None,
+                returning: None,
+                rls_filters: &[],
+            },
+            None,
+        );
+        assert_eq!(del.status, crate::bridge::envelope::Status::Ok);
+        assert_eq!(h.core.aggregate_cache.len(), 1);
+        assert!(h.core.aggregate_cache.contains_key(&unrelated_key));
+        assert_eq!(query_count_and_sum(&mut h.core, &task), (2, Some(130)));
     }
 }

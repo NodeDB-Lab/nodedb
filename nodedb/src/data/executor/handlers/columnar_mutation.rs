@@ -170,10 +170,15 @@ impl CoreLoop {
         // predicate that matched nothing wrote nothing, so it owes no floor, and
         // re-executing it against the identical restored state matches nothing
         // again.
-        if affected > 0
-            && let Err(e) = self.note_collection_write(task, collection)
-        {
-            return self.response_error(task, e);
+        if affected > 0 {
+            self.invalidate_aggregate_cache_for_collection(
+                task.request.database_id.as_u64(),
+                task.request.tenant_id.as_u64(),
+                collection,
+            );
+            if let Err(e) = self.note_collection_write(task, collection) {
+                return self.response_error(task, e);
+            }
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar update complete");
@@ -271,11 +276,10 @@ impl CoreLoop {
             Ok(rows) => rows,
             Err(e) => return self.response_error(task, e),
         };
-        let pk_values: Vec<Value> = matched.iter().map(|(pk, _)| pk.clone()).collect();
-        let pre_images: Vec<Vec<Value>> = if returning.is_some() {
-            matched.into_iter().map(|(_, row)| row).collect()
+        let (pk_values, pre_images): (Vec<Value>, Vec<Vec<Value>>) = if returning.is_some() {
+            matched.into_iter().unzip()
         } else {
-            Vec::new()
+            (matched.into_iter().map(|(pk, _)| pk).collect(), Vec::new())
         };
 
         // Undo capture (only on the durable COMMIT-replay path): the location
@@ -304,10 +308,15 @@ impl CoreLoop {
         // across all columnar records, and a delete left unstamped understates
         // it, needlessly holding WAL segments and denying a concurrent
         // transaction the conflict it should see against the rows this removed.
-        if affected > 0
-            && let Err(e) = self.note_collection_write(task, collection)
-        {
-            return self.response_error(task, e);
+        if affected > 0 {
+            self.invalidate_aggregate_cache_for_collection(
+                task.request.database_id.as_u64(),
+                task.request.tenant_id.as_u64(),
+                collection,
+            );
+            if let Err(e) = self.note_collection_write(task, collection) {
+                return self.response_error(task, e);
+            }
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar delete complete");
@@ -522,5 +531,137 @@ mod tests {
         let rows: RowsPayload = zerompk::from_msgpack(resp.payload.as_bytes()).expect("rows");
         assert_eq!(rows.columns, vec!["id"]);
         assert!(rows.rows.is_empty());
+    }
+
+    fn query_count_and_sum(core: &mut CoreLoop, task: &ExecutionTask) -> (i64, Option<i64>) {
+        use crate::data::executor::handlers::aggregate::exec::AggregateExecInputs;
+        use crate::data::executor::response_codec::{RowContext, decode_row_payload_value};
+        use nodedb_physical::physical_plan::AggregateSpec;
+
+        let aggs = vec![
+            AggregateSpec {
+                function: "count".to_string(),
+                alias: "cnt".to_string(),
+                user_alias: Some("cnt".to_string()),
+                field: "*".to_string(),
+                expr: None,
+                param: None,
+            },
+            AggregateSpec {
+                function: "sum".to_string(),
+                alias: "total".to_string(),
+                user_alias: Some("total".to_string()),
+                field: "v".to_string(),
+                expr: None,
+                param: None,
+            },
+        ];
+        let resp = core.execute_aggregate(AggregateExecInputs {
+            task,
+            tid: task.request.tenant_id.as_u64(),
+            collection: COLLECTION,
+            input: None,
+            system_time: nodedb_types::SystemTimeScope::Current,
+            group_by: &[],
+            aggregates: &aggs,
+            filters: &[],
+            rls_filters: &[],
+            having: &[],
+            limit: usize::MAX,
+            sub_group_by: &[],
+            sub_aggregates: &[],
+            grouping_sets: &[],
+            sort_keys: &[],
+        });
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        let decoded =
+            decode_row_payload_value(resp.payload.as_bytes(), RowContext::Flat).expect("decode");
+        let Value::Array(rows) = decoded else {
+            panic!("expected array payload, got {decoded:?}");
+        };
+        let Value::Object(map) = &rows[0] else {
+            panic!("expected row object, got {:?}", rows[0]);
+        };
+        let cnt = match map.get("cnt") {
+            Some(Value::Integer(n)) => *n,
+            other => panic!("unexpected cnt: {other:?}"),
+        };
+        let total = match map.get("total") {
+            Some(Value::Integer(n)) => Some(*n),
+            Some(Value::Null) => None,
+            other => panic!("unexpected total: {other:?}"),
+        };
+        (cnt, total)
+    }
+
+    #[test]
+    fn update_and_delete_invalidate_aggregate_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        seed(&mut core, &task, &[(1, 10), (2, 20), (3, 30)]);
+
+        assert_eq!(query_count_and_sum(&mut core, &task), (3, Some(60)));
+        assert_eq!(core.aggregate_cache.len(), 1);
+
+        let check = RlsWriteCheck::NoPolicyApplies;
+        let updates = vec![(
+            "v".to_string(),
+            UpdateValue::Literal(nodedb_types::value_to_msgpack(&Value::Integer(100)).expect("v")),
+        )];
+
+        // Unmatched filter (affected == 0) keeps cached result intact.
+        let miss_filter = eq_filter("id", Value::Integer(999));
+        let miss_upd = core.execute_columnar_update(
+            &task,
+            ColumnarDml {
+                collection: COLLECTION,
+                filter_bytes: &miss_filter,
+                system_from: None,
+                rls_write_check: &check,
+                returning: None,
+                rls_filters: &[],
+            },
+            &updates,
+            None,
+        );
+        assert_eq!(miss_upd.status, Status::Ok, "{:?}", miss_upd.error_code);
+        assert_eq!(core.aggregate_cache.len(), 1);
+
+        let hit_filter = eq_filter("id", Value::Integer(1));
+        let hit_upd = core.execute_columnar_update(
+            &task,
+            ColumnarDml {
+                collection: COLLECTION,
+                filter_bytes: &hit_filter,
+                system_from: None,
+                rls_write_check: &check,
+                returning: None,
+                rls_filters: &[],
+            },
+            &updates,
+            None,
+        );
+        assert_eq!(hit_upd.status, Status::Ok, "{:?}", hit_upd.error_code);
+        assert!(core.aggregate_cache.is_empty());
+        assert_eq!(query_count_and_sum(&mut core, &task), (3, Some(150)));
+        assert_eq!(core.aggregate_cache.len(), 1);
+
+        let del_filter = eq_filter("id", Value::Integer(2));
+        let hit_del = core.execute_columnar_delete(
+            &task,
+            ColumnarDml {
+                collection: COLLECTION,
+                filter_bytes: &del_filter,
+                system_from: None,
+                rls_write_check: &check,
+                returning: None,
+                rls_filters: &[],
+            },
+            None,
+        );
+        assert_eq!(hit_del.status, Status::Ok, "{:?}", hit_del.error_code);
+        assert!(core.aggregate_cache.is_empty());
+        assert_eq!(query_count_and_sum(&mut core, &task), (2, Some(130)));
     }
 }
