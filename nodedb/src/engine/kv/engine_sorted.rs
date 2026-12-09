@@ -366,6 +366,7 @@ mod tests {
             0,
             &nodedb_physical::physical_plan::KvCounterShape::Raw,
             &admit_any,
+            None,
         );
         assert_eq!(
             updated.ok().map(|result| result.value),

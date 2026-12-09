@@ -22,8 +22,12 @@ use super::error::AtomicComputeError;
 use super::float_text;
 use crate::physical_plan::KvCounterShape;
 
-/// The field of a typed row an atomic never targets.
+/// The field of a typed row an atomic never targets by default.
 const KEY_FIELD: &str = "key";
+
+fn is_excluded_key_field(name: &str, pk_column: Option<&str>) -> bool {
+    name == KEY_FIELD || pk_column.is_some_and(|pk| name == pk)
+}
 
 /// The typed columns of a typed body and the shape it is stored in: a plain
 /// map or a native row.
@@ -65,18 +69,19 @@ fn encode_map(
 }
 
 /// The column an atomic reads and writes in a typed row: the first column
-/// in key order that `pick` accepts, never the `key` column.
+/// in key order that `pick` accepts, never `key` or `pk_column`.
 ///
 /// Key order is the order the row is stored in. A `HashMap` iterates in a
 /// per-process random order, so choosing by iteration order lets two
 /// replicas move two different columns.
 fn target_field<T>(
     map: &HashMap<String, Value>,
+    pk_column: Option<&str>,
     pick: impl Fn(&Value) -> Option<T>,
 ) -> Option<(String, T)> {
     let mut chosen: Option<(&String, T)> = None;
     for (name, value) in map {
-        if name == KEY_FIELD {
+        if is_excluded_key_field(name, pk_column) {
             continue;
         }
         if chosen.as_ref().is_some_and(|(best, _)| *best <= name) {
@@ -87,6 +92,19 @@ fn target_field<T>(
         }
     }
     chosen.map(|(name, picked)| (name.clone(), picked))
+}
+
+/// Target a declared schema column directly in a typed row, refusing `key`
+/// and `pk_column`.
+fn declared_target<T>(
+    map: &HashMap<String, Value>,
+    column: Option<&str>,
+    pk_column: Option<&str>,
+    pick: impl Fn(&Value) -> Option<T>,
+) -> Option<(String, T)> {
+    let col = column.filter(|c| !is_excluded_key_field(c, pk_column))?;
+    let value = map.get(col)?;
+    pick(value).map(|picked| (col.to_string(), picked))
 }
 
 /// The i64 an `INCR` reads from a typed column.
@@ -169,8 +187,12 @@ fn fresh_typed_row(
     template: &[u8],
     value: Value,
     missing_column: AtomicComputeError,
+    pk_column: Option<&str>,
 ) -> Result<Vec<u8>, AtomicComputeError> {
-    let column = column.as_ref().ok_or(missing_column)?;
+    let column = column
+        .as_ref()
+        .filter(|c| !is_excluded_key_field(c, pk_column))
+        .ok_or(missing_column)?;
     let (mut map, shape) = typed_row_shaped(template)?.ok_or(AtomicComputeError::TypeMismatch {
         detail: "fresh row template is not a typed row".into(),
     })?;
@@ -181,13 +203,25 @@ fn fresh_typed_row(
 /// Compute the new value for `INCR`, given the current body (if any).
 /// Returns `(new_i64, new_bytes)`.
 ///
-/// A typed row keeps its shape: the integer column [`target_field`] picks
-/// moves, and every other column stays. A raw body is decimal text in and
-/// decimal text out. An absent key starts at 0 and takes `shape`.
+/// A typed row keeps its shape: [`KvCounterShape::Typed`] targets its declared
+/// column while [`KvCounterShape::Raw`] picks the first integer column via
+/// [`target_field`]. A raw body is decimal text in and decimal text out. An
+/// absent key starts at 0 and takes `shape`.
 pub fn incr(
     current: Option<&[u8]>,
     delta: i64,
     shape: &KvCounterShape,
+) -> Result<(i64, Vec<u8>), AtomicComputeError> {
+    incr_with_pk(current, delta, shape, None)
+}
+
+/// Compute the new value for `INCR`, excluding `pk_column` (and `"key"`) when
+/// targeting a typed row column.
+pub fn incr_with_pk(
+    current: Option<&[u8]>,
+    delta: i64,
+    shape: &KvCounterShape,
+    pk_column: Option<&str>,
 ) -> Result<(i64, Vec<u8>), AtomicComputeError> {
     let overflow = AtomicComputeError::Counter(CounterFault::IntegerOverflow);
     let Some(bytes) = current else {
@@ -198,15 +232,22 @@ pub fn incr(
                 template,
                 Value::Integer(delta),
                 not_an_integer_column(),
+                pk_column,
             )?,
         };
         return Ok((delta, written));
     };
-    if let Some((mut map, shape)) = typed_row_shaped(bytes)? {
-        let (field, old_i64) = target_field(&map, column_i64).ok_or(not_an_integer_column())?;
+    if let Some((mut map, body_shape)) = typed_row_shaped(bytes)? {
+        let (field, old_i64) = match shape {
+            KvCounterShape::Raw => target_field(&map, pk_column, column_i64),
+            KvCounterShape::Typed { column, .. } => {
+                declared_target(&map, column.as_deref(), pk_column, column_i64)
+            }
+        }
+        .ok_or_else(not_an_integer_column)?;
         let new_i64 = old_i64.checked_add(delta).ok_or(overflow)?;
         map.insert(field, Value::Integer(new_i64));
-        return Ok((new_i64, encode_map(map, shape)?));
+        return Ok((new_i64, encode_map(map, body_shape)?));
     }
     let new_i64 = parse_raw_i64(bytes)?.checked_add(delta).ok_or(overflow)?;
     Ok((new_i64, raw_decimal(new_i64)))
@@ -215,14 +256,26 @@ pub fn incr(
 /// Compute the new value for `INCR_FLOAT`. `delta` is the client's decimal
 /// text. Returns `(new_f64, new_bytes)`.
 ///
-/// A typed row keeps its shape, as in [`incr`], and its column adds in
-/// `f64`. A raw body is decimal text in and decimal text out, added exactly
-/// by the Redis rules (see `float_text`). An absent key starts at 0 and takes
-/// `shape`.
+/// A typed row keeps its shape, targeting `shape.column` for
+/// [`KvCounterShape::Typed`] or the first numeric column for
+/// [`KvCounterShape::Raw`], adding in `f64`. A raw body is decimal text in and
+/// decimal text out, added exactly by the Redis rules (see `float_text`). An
+/// absent key starts at 0 and takes `shape`.
 pub fn incr_float(
     current: Option<&[u8]>,
     delta: &str,
     shape: &KvCounterShape,
+) -> Result<(f64, Vec<u8>), AtomicComputeError> {
+    incr_float_with_pk(current, delta, shape, None)
+}
+
+/// Compute the new value for `INCR_FLOAT`, excluding `pk_column` (and `"key"`)
+/// when targeting a typed row column.
+pub fn incr_float_with_pk(
+    current: Option<&[u8]>,
+    delta: &str,
+    shape: &KvCounterShape,
+    pk_column: Option<&str>,
 ) -> Result<(f64, Vec<u8>), AtomicComputeError> {
     let Some(bytes) = current else {
         return match shape {
@@ -234,22 +287,29 @@ pub fn incr_float(
                     template,
                     Value::Float(value),
                     not_a_numeric_column(),
+                    pk_column,
                 )?;
                 Ok((value, written))
             }
         };
     };
-    let Some((mut map, shape)) = typed_row_shaped(bytes)? else {
+    let Some((mut map, body_shape)) = typed_row_shaped(bytes)? else {
         return float_text::add(bytes, delta);
     };
     let delta = float_text::delta_to_f64(delta)?;
-    let (field, old_f64) = target_field(&map, column_f64).ok_or(not_a_numeric_column())?;
+    let (field, old_f64) = match shape {
+        KvCounterShape::Raw => target_field(&map, pk_column, column_f64),
+        KvCounterShape::Typed { column, .. } => {
+            declared_target(&map, column.as_deref(), pk_column, column_f64)
+        }
+    }
+    .ok_or_else(not_a_numeric_column)?;
     let new_f64 = old_f64 + delta;
     if !new_f64.is_finite() {
         return Err(AtomicComputeError::Counter(CounterFault::NonFinite));
     }
     map.insert(field, Value::Float(new_f64));
-    Ok((new_f64, encode_map(map, shape)?))
+    Ok((new_f64, encode_map(map, body_shape)?))
 }
 
 /// Write `new_value` into the string column of the typed row `row` and
@@ -268,9 +328,12 @@ fn swap_string_column(
 
 /// A typed row and its string column, when `current` is a typed row with
 /// one. [`cas`] and [`getset`] address the same column.
-fn string_column(current: Option<&[u8]>) -> Option<(TypedRow, String, String)> {
+fn string_column(
+    current: Option<&[u8]>,
+    pk_column: Option<&str>,
+) -> Option<(TypedRow, String, String)> {
     let (row, shape) = typed_row_shaped(current?).ok().flatten()?;
-    let (column, text) = target_field(&row, column_string)?;
+    let (column, text) = target_field(&row, pk_column, column_string)?;
     Some(((row, shape), column, text))
 }
 
@@ -285,6 +348,17 @@ pub fn cas(
     expected: &[u8],
     new_value: &[u8],
 ) -> Result<(bool, Vec<u8>), AtomicComputeError> {
+    cas_with_pk(current, expected, new_value, None)
+}
+
+/// Compute the CAS outcome, excluding `pk_column` (and `"key"`) when
+/// targeting a typed row string column.
+pub fn cas_with_pk(
+    current: Option<&[u8]>,
+    expected: &[u8],
+    new_value: &[u8],
+    pk_column: Option<&str>,
+) -> Result<(bool, Vec<u8>), AtomicComputeError> {
     let Some(cur) = current else {
         return Ok(if expected.is_empty() {
             (true, new_value.to_vec())
@@ -292,7 +366,7 @@ pub fn cas(
             (false, Vec::new())
         });
     };
-    let typed = string_column(current);
+    let typed = string_column(current, pk_column);
     let column_matches = typed
         .as_ref()
         .is_some_and(|(_, _, text)| *text == String::from_utf8_lossy(expected));
@@ -309,7 +383,17 @@ pub fn cas(
 /// Compute the bytes to write for `GETSET`: the string column of a typed
 /// row swapped in place, or a plain overwrite.
 pub fn getset(current: Option<&[u8]>, new_value: &[u8]) -> Result<Vec<u8>, AtomicComputeError> {
-    match string_column(current) {
+    getset_with_pk(current, new_value, None)
+}
+
+/// Compute the bytes to write for `GETSET`, excluding `pk_column` (and `"key"`)
+/// when targeting a typed row string column.
+pub fn getset_with_pk(
+    current: Option<&[u8]>,
+    new_value: &[u8],
+    pk_column: Option<&str>,
+) -> Result<Vec<u8>, AtomicComputeError> {
+    match string_column(current, pk_column) {
         Some((row, column, _)) => swap_string_column(row, column, new_value),
         None => Ok(new_value.to_vec()),
     }
@@ -563,5 +647,79 @@ mod tests {
             Some(&Value::String("new".into()))
         );
         assert_eq!(getset(None, b"raw").expect("getset"), b"raw".to_vec());
+    }
+
+    #[test]
+    fn incr_and_incr_float_with_typed_shape_target_declared_column_directly() {
+        let current = row(&[("a", Value::Float(1.0)), ("b", Value::Integer(5))]);
+        let shape_b = typed_shape(Some("b"), &[("a", Value::Float(1.0))]);
+        let (new_i64, bytes) = incr(Some(&current), 3, &shape_b).expect("incr");
+        assert_eq!(new_i64, 8);
+        let cols = columns(&bytes);
+        assert_eq!(cols.get("a"), Some(&Value::Float(1.0)));
+        assert_eq!(cols.get("b"), Some(&Value::Integer(8)));
+
+        let no_int_shape = typed_shape(None, &[("a", Value::Float(1.0))]);
+        assert!(matches!(
+            incr(Some(&current), 1, &no_int_shape),
+            Err(AtomicComputeError::TypeMismatch { .. })
+        ));
+
+        let row_int_then_float = row(&[("a", Value::Integer(1)), ("b", Value::Float(2.5))]);
+        let float_shape_b = typed_shape(Some("b"), &[("a", Value::Integer(1))]);
+        let (new_f64, bytes) =
+            incr_float(Some(&row_int_then_float), "0.5", &float_shape_b).expect("incr_float");
+        assert_eq!(new_f64, 3.0);
+        let cols = columns(&bytes);
+        assert_eq!(cols.get("a"), Some(&Value::Integer(1)));
+        assert_eq!(cols.get("b"), Some(&Value::Float(3.0)));
+
+        assert!(matches!(
+            incr_float(Some(&row_int_then_float), "1.0", &no_int_shape),
+            Err(AtomicComputeError::TypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn atomics_exclude_named_primary_key_column() {
+        let num_row = row(&[("id", Value::Integer(1)), ("z_cnt", Value::Integer(10))]);
+        let (val, bytes) = incr_with_pk(Some(&num_row), 2, &RAW, Some("id")).expect("incr_with_pk");
+        assert_eq!(val, 12);
+        let cols = columns(&bytes);
+        assert_eq!(cols.get("id"), Some(&Value::Integer(1)));
+        assert_eq!(cols.get("z_cnt"), Some(&Value::Integer(12)));
+
+        let flt_row = row(&[("id", Value::Integer(1)), ("z_score", Value::Float(2.5))]);
+        let (fval, bytes) = incr_float_with_pk(Some(&flt_row), "1.5", &RAW, Some("id"))
+            .expect("incr_float_with_pk");
+        assert_eq!(fval, 4.0);
+        let cols = columns(&bytes);
+        assert_eq!(cols.get("id"), Some(&Value::Integer(1)));
+        assert_eq!(cols.get("z_score"), Some(&Value::Float(4.0)));
+
+        let str_row = row(&[
+            ("acct_id", Value::String("a1".into())),
+            ("state", Value::String("idle".into())),
+        ]);
+        let (pk_match, _) =
+            cas_with_pk(Some(&str_row), b"a1", b"hack", Some("acct_id")).expect("cas");
+        assert!(!pk_match);
+        let (matched, bytes) =
+            cas_with_pk(Some(&str_row), b"idle", b"busy", Some("acct_id")).expect("cas");
+        assert!(matched);
+        let cols = columns(&bytes);
+        assert_eq!(cols.get("acct_id"), Some(&Value::String("a1".into())));
+        assert_eq!(cols.get("state"), Some(&Value::String("busy".into())));
+
+        let bytes = getset_with_pk(Some(&str_row), b"done", Some("acct_id")).expect("getset");
+        let cols = columns(&bytes);
+        assert_eq!(cols.get("acct_id"), Some(&Value::String("a1".into())));
+        assert_eq!(cols.get("state"), Some(&Value::String("done".into())));
+
+        let pk_typed_shape = typed_shape(Some("id"), &[("z_cnt", Value::Integer(10))]);
+        assert!(matches!(
+            incr_with_pk(Some(&num_row), 1, &pk_typed_shape, Some("id")),
+            Err(AtomicComputeError::TypeMismatch { .. })
+        ));
     }
 }

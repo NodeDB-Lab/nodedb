@@ -84,6 +84,9 @@ impl CoreLoop {
         // columns the live write used, which the record holds.
         let gate = |image: &[u8]| fit_replayed_kv_image(image, &declared);
         let admit: crate::engine::kv::AtomicImageGate<'_> = &gate;
+        let pk_column = self
+            .kv_row_shape_of(database_id, tenant_id, &collection)
+            .declared_pk;
         let result = match expire_at_ms {
             Some(expire_at_ms) => self.kv_engine.incr_with_absolute_expiry(
                 ctx,
@@ -94,8 +97,11 @@ impl CoreLoop {
                 },
                 expire_at_ms,
                 admit,
+                pk_column.as_deref(),
             ),
-            None => self.kv_engine.incr(ctx, delta, ttl_ms, &shape, admit),
+            None => self
+                .kv_engine
+                .incr(ctx, delta, ttl_ms, &shape, admit, pk_column.as_deref()),
         };
         let applied = self.log_kv_incr_result(&collection, &key, delta, record_lsn, result);
         if applied > 0 {

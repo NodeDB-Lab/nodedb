@@ -10,6 +10,7 @@ use super::declared_body::fit_and_admit_kv_image;
 use super::search_index::KvSearchTarget;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::kv::current_ms;
@@ -69,24 +70,25 @@ pub(in crate::data::executor) fn incr_float_reply(value: f64, written: &[u8]) ->
     }
 }
 
-impl CoreLoop {
-    /// Snapshot a KV collection's compiled `CHECK` constraints and identity
-    /// column before mutably borrowing `self.kv_engine`.
-    fn kv_check_spec(
-        &self,
-        did: u64,
-        tid: u64,
-        collection: &str,
-    ) -> (
+/// Collection-scoped enforcement metadata captured before mutably borrowing `kv_engine`.
+struct KvAtomicSpec {
+    check_constraints:
         Vec<crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint>,
-        String,
-    ) {
+    id_col: String,
+    pk_column: Option<String>,
+}
+
+impl CoreLoop {
+    /// Snapshot a KV collection's compiled `CHECK` constraints, identity
+    /// column, and declared PK column before mutably borrowing `self.kv_engine`.
+    fn kv_check_spec(&self, did: u64, tid: u64, collection: &str) -> KvAtomicSpec {
         let config_key = (
             crate::types::DatabaseId::new(did),
             crate::types::TenantId::new(tid),
             collection.to_string(),
         );
-        match self.judged_doc_config(&config_key) {
+        let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
+        let (check_constraints, id_col) = match self.judged_doc_config(&config_key) {
             Some(config) if !config.check_constraints.is_empty() => (
                 config.check_constraints.clone(),
                 config
@@ -98,6 +100,51 @@ impl CoreLoop {
                 Vec::new(),
                 nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string(),
             ),
+        };
+        KvAtomicSpec {
+            check_constraints,
+            id_col,
+            pk_column,
+        }
+    }
+
+    /// Sync search indexes, record metrics, emit the write event, and track the
+    /// write on the core after a successful KV atomic mutation.
+    fn finish_kv_atomic_write(
+        &mut self,
+        task: &ExecutionTask,
+        search_target: KvSearchTarget<'_>,
+        key: &[u8],
+        undo: Vec<UndoEntry>,
+        images: (&[u8], Option<&[u8]>),
+    ) -> Result<(), Response> {
+        let (written, old) = images;
+        self.sync_kv_key_search_or_rollback(task, search_target, key, undo)?;
+        if let Some(ref m) = self.metrics {
+            m.record_kv_put();
+        }
+        self.emit_kv_write_event(
+            task,
+            search_target.collection,
+            crate::event::WriteOp::Update,
+            key,
+            Some(written),
+            old,
+        );
+        self.note_kv_write(
+            task,
+            search_target.database_id,
+            search_target.tid,
+            search_target.collection,
+            key,
+        )
+        .map_err(|e| self.response_error(task, e))
+    }
+
+    fn encode_kv_atomic_reply(&self, task: &ExecutionTask, body: &serde_json::Value) -> Response {
+        match response_codec::encode_json_as_msgpack(body) {
+            Ok(payload) => self.response_with_payload(task, payload),
+            Err(e) => self.response_error(task, ErrorCode::from(e)),
         }
     }
 
@@ -134,14 +181,14 @@ impl CoreLoop {
         // applied to the computed bytes rather than to a duplicate of the
         // increment arithmetic out here.
         let crs = self.crs_context();
-        let (check_constraints, id_col) = self.kv_check_spec(did, tid, collection);
+        let spec = self.kv_check_spec(did, tid, collection);
         let admit = |image: &[u8]| {
             fit_and_admit_kv_image(
                 image,
                 declared,
                 rls_write_check,
-                &check_constraints,
-                &id_col,
+                &spec.check_constraints,
+                &spec.id_col,
                 key,
                 tid,
                 collection,
@@ -163,34 +210,17 @@ impl CoreLoop {
             ttl_ms,
             shape,
             &admit,
+            spec.pk_column.as_deref(),
         ) {
             Ok(Incremented { value, written }) => {
-                if let Err(response) =
-                    self.sync_kv_key_search_or_rollback(task, search_target, key, undo)
-                {
-                    return response;
-                }
-                if let Some(ref m) = self.metrics {
-                    m.record_kv_put();
-                }
                 // The event carries the bytes the engine stored: the whole row
                 // for a typed row, the decimal text for a raw body.
-                self.emit_kv_write_event(
-                    task,
-                    collection,
-                    crate::event::WriteOp::Update,
-                    key,
-                    Some(written.as_slice()),
-                    None,
-                );
-                if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
-                    return self.response_error(task, e);
-                }
-                match response_codec::encode_json_as_msgpack(&serde_json::json!({ "value": value }))
+                if let Err(resp) =
+                    self.finish_kv_atomic_write(task, search_target, key, undo, (&written, None))
                 {
-                    Ok(payload) => self.response_with_payload(task, payload),
-                    Err(e) => self.response_error(task, ErrorCode::from(e)),
+                    return resp;
                 }
+                self.encode_kv_atomic_reply(task, &serde_json::json!({ "value": value }))
             }
             Err(error) => self.response_atomic_error(task, collection, error),
         }
@@ -218,20 +248,17 @@ impl CoreLoop {
             return self.response_error(task, ErrorCode::ResourcesExhausted);
         }
 
-        let now_ms: u64 = self
-            .epoch_system_ms
-            .map(|ms| ms as u64)
-            .unwrap_or_else(current_ms);
+        let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);
         // Same engine-internal compute-and-persist as `Incr` — see there.
         let crs = self.crs_context();
-        let (check_constraints, id_col) = self.kv_check_spec(did, tid, collection);
+        let spec = self.kv_check_spec(did, tid, collection);
         let admit = |image: &[u8]| {
             fit_and_admit_kv_image(
                 image,
                 declared,
                 rls_write_check,
-                &check_constraints,
-                &id_col,
+                &spec.check_constraints,
+                &spec.id_col,
                 key,
                 tid,
                 collection,
@@ -252,33 +279,17 @@ impl CoreLoop {
             delta,
             shape,
             &admit,
+            spec.pk_column.as_deref(),
         ) {
             Ok(Incremented { value, written }) => {
-                if let Err(response) =
-                    self.sync_kv_key_search_or_rollback(task, search_target, key, undo)
-                {
-                    return response;
-                }
-                if let Some(ref m) = self.metrics {
-                    m.record_kv_put();
-                }
                 // The event carries the bytes the engine stored: the whole row
                 // for a typed row, the decimal text for a raw body.
-                self.emit_kv_write_event(
-                    task,
-                    collection,
-                    crate::event::WriteOp::Update,
-                    key,
-                    Some(written.as_slice()),
-                    None,
-                );
-                if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
-                    return self.response_error(task, e);
+                if let Err(resp) =
+                    self.finish_kv_atomic_write(task, search_target, key, undo, (&written, None))
+                {
+                    return resp;
                 }
-                match response_codec::encode_json_as_msgpack(&incr_float_reply(value, &written)) {
-                    Ok(payload) => self.response_with_payload(task, payload),
-                    Err(e) => self.response_error(task, ErrorCode::from(e)),
-                }
+                self.encode_kv_atomic_reply(task, &incr_float_reply(value, &written))
             }
             Err(error) => self.response_atomic_error(task, collection, error),
         }
@@ -306,22 +317,19 @@ impl CoreLoop {
             return self.response_error(task, ErrorCode::ResourcesExhausted);
         }
 
-        let now_ms: u64 = self
-            .epoch_system_ms
-            .map(|ms| ms as u64)
-            .unwrap_or_else(current_ms);
+        let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);
         // A swap into a typed row stores the row with one column replaced, not
         // `new_value` itself, so the declared rule and the policy apply to the
         // image the engine computes — see `Incr`.
         let crs = self.crs_context();
-        let (check_constraints, id_col) = self.kv_check_spec(did, tid, collection);
+        let spec = self.kv_check_spec(did, tid, collection);
         let admit = |image: &[u8]| {
             fit_and_admit_kv_image(
                 image,
                 declared,
                 rls_write_check,
-                &check_constraints,
-                &id_col,
+                &spec.check_constraints,
+                &spec.id_col,
                 key,
                 tid,
                 collection,
@@ -342,44 +350,30 @@ impl CoreLoop {
             expected,
             new_value,
             &admit,
+            spec.pk_column.as_deref(),
         ) {
             Ok(result) => result,
             Err(error) => return self.response_atomic_error(task, collection, error),
         };
 
-        if let Some(written) = &result.written {
-            if let Err(response) =
-                self.sync_kv_key_search_or_rollback(task, search_target, key, undo)
-            {
-                return response;
-            }
-            if let Some(ref m) = self.metrics {
-                m.record_kv_put();
-            }
-            self.emit_kv_write_event(
-                task,
-                collection,
-                crate::event::WriteOp::Update,
-                key,
-                Some(written.as_slice()),
-                None,
-            );
-            if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
-                return self.response_error(task, e);
-            }
+        if let Some(written) = &result.written
+            && let Err(resp) =
+                self.finish_kv_atomic_write(task, search_target, key, undo, (written, None))
+        {
+            return resp;
         }
 
         let current_b64 = result
             .current_value
             .as_ref()
             .map(|v| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, v));
-        match response_codec::encode_json_as_msgpack(&serde_json::json!({
-            "success": result.success(),
-            "current_value": current_b64,
-        })) {
-            Ok(payload) => self.response_with_payload(task, payload),
-            Err(e) => self.response_error(task, ErrorCode::from(e)),
-        }
+        self.encode_kv_atomic_reply(
+            task,
+            &serde_json::json!({
+                "success": result.success(),
+                "current_value": current_b64,
+            }),
+        )
     }
 
     /// `rls_filters` decides the OLD value handed back: `GETSET` is a read as
@@ -408,22 +402,19 @@ impl CoreLoop {
             return self.response_error(task, ErrorCode::ResourcesExhausted);
         }
 
-        let now_ms: u64 = self
-            .epoch_system_ms
-            .map(|ms| ms as u64)
-            .unwrap_or_else(current_ms);
+        let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);
         // A write into a typed row stores the row with one column replaced, so
         // the declared rule and the policy apply to the image the engine
         // computes — see `Incr`.
         let crs = self.crs_context();
-        let (check_constraints, id_col) = self.kv_check_spec(did, tid, collection);
+        let spec = self.kv_check_spec(did, tid, collection);
         let admit = |image: &[u8]| {
             fit_and_admit_kv_image(
                 image,
                 declared,
                 rls_write_check,
-                &check_constraints,
-                &id_col,
+                &spec.check_constraints,
+                &spec.id_col,
                 key,
                 tid,
                 collection,
@@ -443,27 +434,16 @@ impl CoreLoop {
             },
             new_value,
             &admit,
+            spec.pk_column.as_deref(),
         ) {
             Ok(result) => result,
             Err(error) => return self.response_atomic_error(task, collection, error),
         };
 
-        if let Err(response) = self.sync_kv_key_search_or_rollback(task, search_target, key, undo) {
-            return response;
-        }
-        if let Some(ref m) = self.metrics {
-            m.record_kv_put();
-        }
-        self.emit_kv_write_event(
-            task,
-            collection,
-            crate::event::WriteOp::Update,
-            key,
-            Some(written.as_slice()),
-            old.as_deref(),
-        );
-        if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
-            return self.response_error(task, e);
+        if let Err(resp) =
+            self.finish_kv_atomic_write(task, search_target, key, undo, (&written, old.as_deref()))
+        {
+            return resp;
         }
 
         // A row the read policy excludes is reported exactly as an absent row,
@@ -484,10 +464,7 @@ impl CoreLoop {
 
         let old_b64 = disclosable_old
             .map(|v| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, v));
-        match response_codec::encode_json_as_msgpack(&serde_json::json!({ "old_value": old_b64 })) {
-            Ok(payload) => self.response_with_payload(task, payload),
-            Err(e) => self.response_error(task, ErrorCode::from(e)),
-        }
+        self.encode_kv_atomic_reply(task, &serde_json::json!({ "old_value": old_b64 }))
     }
 
     /// The error response for an atomic that computed or stored no value.
@@ -936,5 +913,91 @@ mod tests {
             h.events.try_recv().is_none(),
             "an absent key removes no row and emits no event"
         );
+    }
+
+    #[test]
+    fn atomic_ops_skip_declared_strict_pk_column() {
+        use nodedb_physical::physical_plan::StorageMode;
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+        use crate::engine::document::store::CollectionConfig;
+
+        let register_strict = |core: &mut CoreLoop,
+                               pk_col: (&str, ColumnType),
+                               val_col: (&str, ColumnType)| {
+            let schema = StrictSchema::new(vec![
+                ColumnDef::required(pk_col.0, pk_col.1).with_primary_key(),
+                ColumnDef::required(val_col.0, val_col.1),
+            ])
+            .expect("schema");
+            core.doc_configs.insert(
+                (DatabaseId::DEFAULT, TenantId::new(TID), COLLECTION.into()),
+                CollectionConfig::new(COLLECTION).with_storage_mode(StorageMode::Strict { schema }),
+            );
+        };
+
+        let mut h = make_core();
+        register_strict(
+            &mut h.core,
+            ("acct_id", ColumnType::Int64),
+            ("balance", ColumnType::Int64),
+        );
+        seed(
+            &mut h.core,
+            b"a1",
+            &typed_row(&[
+                ("acct_id", Value::Integer(1)),
+                ("balance", Value::Integer(10)),
+            ]),
+        );
+
+        let t = task();
+        let check = RlsWriteCheck::already_decided_elsewhere();
+        let resp = h
+            .core
+            .execute_kv_incr(ctx(&t, b"a1", &check), 5, 0, &KvCounterShape::Raw);
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        let row = columns(&stored(&h.core, b"a1"));
+        assert_eq!(row.get("acct_id"), Some(&Value::Integer(1)));
+        assert_eq!(row.get("balance"), Some(&Value::Integer(15)));
+
+        let resp =
+            h.core
+                .execute_kv_incr_float(ctx(&t, b"a1", &check), "2.5", &KvCounterShape::Raw);
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        let row = columns(&stored(&h.core, b"a1"));
+        assert_eq!(row.get("acct_id"), Some(&Value::Integer(1)));
+        assert_eq!(row.get("balance"), Some(&Value::Float(17.5)));
+
+        let mut h2 = make_core();
+        register_strict(
+            &mut h2.core,
+            ("acct_code", ColumnType::String),
+            ("state", ColumnType::String),
+        );
+        seed(
+            &mut h2.core,
+            b"s1",
+            &typed_row(&[
+                ("acct_code", Value::String("pk-1".into())),
+                ("state", Value::String("idle".into())),
+            ]),
+        );
+
+        let resp = h2
+            .core
+            .execute_kv_cas(ctx(&t, b"s1", &check), b"idle", b"running");
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        let row = columns(&stored(&h2.core, b"s1"));
+        assert_eq!(row.get("acct_code"), Some(&Value::String("pk-1".into())));
+        assert_eq!(row.get("state"), Some(&Value::String("running".into())));
+
+        let resp = h2
+            .core
+            .execute_kv_getset(ctx(&t, b"s1", &check), b"done", &[]);
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        let row = columns(&stored(&h2.core, b"s1"));
+        assert_eq!(row.get("acct_code"), Some(&Value::String("pk-1".into())));
+        assert_eq!(row.get("state"), Some(&Value::String("done".into())));
     }
 }

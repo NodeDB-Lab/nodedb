@@ -44,6 +44,7 @@ impl KvEngine {
         ttl_ms: u64,
         shape: &KvCounterShape,
         admit: AtomicImageGate<'_>,
+        pk_column: Option<&str>,
     ) -> Result<Incremented<i64>, AtomicError> {
         self.incr_resolved(
             ctx,
@@ -54,6 +55,7 @@ impl KvEngine {
             },
             None,
             admit,
+            pk_column,
         )
     }
 
@@ -75,8 +77,9 @@ impl KvEngine {
         step: IncrStep<'_>,
         expire_at_ms: u64,
         admit: AtomicImageGate<'_>,
+        pk_column: Option<&str>,
     ) -> Result<Incremented<i64>, AtomicError> {
-        self.incr_resolved(ctx, step, Some(expire_at_ms), admit)
+        self.incr_resolved(ctx, step, Some(expire_at_ms), admit, pk_column)
     }
 
     /// Shared INCR body: computes the new value, then installs it via
@@ -88,6 +91,7 @@ impl KvEngine {
         step: IncrStep<'_>,
         expire_override: Option<u64>,
         admit: AtomicImageGate<'_>,
+        pk_column: Option<&str>,
     ) -> Result<Incremented<i64>, AtomicError> {
         let IncrStep {
             delta,
@@ -99,7 +103,7 @@ impl KvEngine {
         let table = self.ensure_table(tkey, &ctx)?;
 
         let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
-        let (value, computed) = compute::incr(current.as_deref(), delta, shape)?;
+        let (value, computed) = compute::incr_with_pk(current.as_deref(), delta, shape, pk_column)?;
         // Decided before `atomic_put`, so a refused image is never durable and
         // never reaches the expiry wheel or the secondary indexes. A declared
         // rule never changes an integer it accepts, so `value` stands.
@@ -138,13 +142,15 @@ impl KvEngine {
         delta: &str,
         shape: &KvCounterShape,
         admit: AtomicImageGate<'_>,
+        pk_column: Option<&str>,
     ) -> Result<Incremented<f64>, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
         let table = self.ensure_table(tkey, &ctx)?;
 
         let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
-        let (value, computed) = compute::incr_float(current.as_deref(), delta, shape)?;
+        let (value, computed) =
+            compute::incr_float_with_pk(current.as_deref(), delta, shape, pk_column)?;
         // Decided before the value is installed — see `incr_resolved`.
         let (value, written) = match admit(&computed)? {
             None => (value, computed),
@@ -169,6 +175,7 @@ impl KvEngine {
         expected: &[u8],
         new_value: &[u8],
         admit: AtomicImageGate<'_>,
+        pk_column: Option<&str>,
     ) -> Result<CasResult, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
@@ -176,7 +183,8 @@ impl KvEngine {
 
         let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
 
-        let (matches, write_bytes) = compute::cas(current.as_deref(), expected, new_value)?;
+        let (matches, write_bytes) =
+            compute::cas_with_pk(current.as_deref(), expected, new_value, pk_column)?;
         if !matches {
             return Ok(CasResult {
                 written: None,
@@ -203,12 +211,13 @@ impl KvEngine {
         ctx: AtomicKeyCtx<'_>,
         new_value: &[u8],
         admit: AtomicImageGate<'_>,
+        pk_column: Option<&str>,
     ) -> Result<GetSetResult, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
         let table = self.ensure_table(tkey, &ctx)?;
         let old = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
-        let write_bytes = compute::getset(old.as_deref(), new_value)?;
+        let write_bytes = compute::getset_with_pk(old.as_deref(), new_value, pk_column)?;
         // Decided before the value is installed — see `incr_resolved`.
         let write_bytes = gated(admit, write_bytes)?;
 

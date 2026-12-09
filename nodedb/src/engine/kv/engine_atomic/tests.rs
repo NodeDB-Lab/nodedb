@@ -45,7 +45,7 @@ fn an_unbound_atomic_is_refused_and_writes_nothing() {
         surrogate: Surrogate::ZERO,
         ..ctx("counters", b"hits")
     };
-    let result = engine.incr(unbound, 1, 0, &RAW, &admit_any);
+    let result = engine.incr(unbound, 1, 0, &RAW, &admit_any, None);
     assert!(matches!(result, Err(AtomicError::Unbound(_))));
     assert!(engine.get(0, 1, "counters", b"hits", 1000).is_none());
 }
@@ -54,7 +54,7 @@ fn an_unbound_atomic_is_refused_and_writes_nothing() {
 fn incr_new_key() {
     let mut engine = make_engine();
     let result = engine
-        .incr(ctx("counters", b"hits"), 10, 0, &RAW, &admit_any)
+        .incr(ctx("counters", b"hits"), 10, 0, &RAW, &admit_any, None)
         .expect("incr");
     assert_eq!(result.value, 10);
     assert_eq!(result.written, b"10".to_vec());
@@ -69,9 +69,9 @@ fn incr_new_key() {
 fn incr_existing_key() {
     let mut engine = make_engine();
     engine
-        .incr(ctx("counters", b"hits"), 10, 0, &RAW, &admit_any)
+        .incr(ctx("counters", b"hits"), 10, 0, &RAW, &admit_any, None)
         .unwrap();
-    let result = engine.incr(ctx("counters", b"hits"), 5, 0, &RAW, &admit_any);
+    let result = engine.incr(ctx("counters", b"hits"), 5, 0, &RAW, &admit_any, None);
     assert_eq!(result.expect("incr").value, 15);
 }
 
@@ -79,9 +79,9 @@ fn incr_existing_key() {
 fn incr_negative_delta() {
     let mut engine = make_engine();
     engine
-        .incr(ctx("counters", b"gold"), 100, 0, &RAW, &admit_any)
+        .incr(ctx("counters", b"gold"), 100, 0, &RAW, &admit_any, None)
         .unwrap();
-    let result = engine.incr(ctx("counters", b"gold"), -30, 0, &RAW, &admit_any);
+    let result = engine.incr(ctx("counters", b"gold"), -30, 0, &RAW, &admit_any, None);
     assert_eq!(result.expect("incr").value, 70);
 }
 
@@ -92,7 +92,7 @@ fn incr_negative_delta() {
 fn a_refused_increment_writes_nothing() {
     let mut engine = make_engine();
     engine
-        .incr(ctx("counters", b"hits"), 7, 0, &RAW, &admit_any)
+        .incr(ctx("counters", b"hits"), 7, 0, &RAW, &admit_any, None)
         .unwrap();
 
     let deny = |_: &[u8]| -> Result<Option<Vec<u8>>, AtomicError> {
@@ -103,7 +103,7 @@ fn a_refused_increment_writes_nothing() {
             },
         )))
     };
-    let result = engine.incr(ctx("counters", b"hits"), 5, 0, &RAW, &deny);
+    let result = engine.incr(ctx("counters", b"hits"), 5, 0, &RAW, &deny, None);
     assert!(matches!(result, Err(AtomicError::Rejected(_))));
 
     let stored = engine
@@ -123,7 +123,7 @@ fn a_fitted_image_is_stored_and_reported() {
     let mut engine = make_engine();
     let round = |_: &[u8]| -> Result<Option<Vec<u8>>, AtomicError> { Ok(Some(b"1.01".to_vec())) };
     let result = engine
-        .incr_float(ctx("scores", b"price"), "1.005", &RAW, &round)
+        .incr_float(ctx("scores", b"price"), "1.005", &RAW, &round, None)
         .expect("fitted");
     assert_eq!(result.written, b"1.01".to_vec());
     assert_eq!(result.value, 1.01);
@@ -138,7 +138,7 @@ fn a_fitted_image_is_stored_and_reported() {
 fn a_declared_refusal_writes_nothing() {
     let mut engine = make_engine();
     engine
-        .incr(ctx("counters", b"hits"), 7, 0, &RAW, &admit_any)
+        .incr(ctx("counters", b"hits"), 7, 0, &RAW, &admit_any, None)
         .expect("seed");
     let refuse = |_: &[u8]| -> Result<Option<Vec<u8>>, AtomicError> {
         Err(AtomicError::Declared(Box::new(
@@ -148,19 +148,19 @@ fn a_declared_refusal_writes_nothing() {
         )))
     };
     assert!(matches!(
-        engine.incr(ctx("counters", b"hits"), 1, 0, &RAW, &refuse),
+        engine.incr(ctx("counters", b"hits"), 1, 0, &RAW, &refuse, None),
         Err(AtomicError::Declared(_))
     ));
     assert!(matches!(
-        engine.incr_float(ctx("counters", b"hits"), "1", &RAW, &refuse),
+        engine.incr_float(ctx("counters", b"hits"), "1", &RAW, &refuse, None),
         Err(AtomicError::Declared(_))
     ));
     assert!(matches!(
-        engine.cas(ctx("counters", b"hits"), b"7", b"9", &refuse),
+        engine.cas(ctx("counters", b"hits"), b"7", b"9", &refuse, None),
         Err(AtomicError::Declared(_))
     ));
     assert!(matches!(
-        engine.getset(ctx("counters", b"hits"), b"9", &refuse),
+        engine.getset(ctx("counters", b"hits"), b"9", &refuse, None),
         Err(AtomicError::Declared(_))
     ));
     assert_eq!(
@@ -186,7 +186,7 @@ fn incr_overflow() {
             surrogate: row_surrogate(b"seeded"),
         })
         .expect("a bound row writes");
-    let result = engine.incr(ctx("counters", b"max"), 1, 0, &RAW, &admit_any);
+    let result = engine.incr(ctx("counters", b"max"), 1, 0, &RAW, &admit_any, None);
     assert!(matches!(
         result,
         Err(AtomicError::Counter(CounterFault::IntegerOverflow))
@@ -209,7 +209,7 @@ fn incr_on_raw_text_that_is_not_an_integer_is_refused() {
             surrogate: row_surrogate(b"seeded"),
         })
         .expect("a bound row writes");
-    let result = engine.incr(ctx("counters", b"str"), 1, 0, &RAW, &admit_any);
+    let result = engine.incr(ctx("counters", b"str"), 1, 0, &RAW, &admit_any, None);
     assert!(matches!(
         result,
         Err(AtomicError::Counter(CounterFault::NotAnInteger))
@@ -220,7 +220,14 @@ fn incr_on_raw_text_that_is_not_an_integer_is_refused() {
 fn incr_with_ttl_new_key() {
     let mut engine = make_engine();
     engine
-        .incr(ctx("counters", b"daily"), 1, 86_400_000, &RAW, &admit_any)
+        .incr(
+            ctx("counters", b"daily"),
+            1,
+            86_400_000,
+            &RAW,
+            &admit_any,
+            None,
+        )
         .unwrap();
     let ttl = engine.get_ttl_ms(0, 1, "counters", b"daily", 1000);
     assert!(ttl.is_some());
@@ -246,7 +253,7 @@ fn incr_preserves_ttl_when_zero() {
         .expect("a bound row writes");
     // Incr with ttl_ms=0 should preserve existing TTL.
     engine
-        .incr(ctx("counters", b"temp"), 10, 0, &RAW, &admit_any)
+        .incr(ctx("counters", b"temp"), 10, 0, &RAW, &admit_any, None)
         .unwrap();
     let ttl = engine.get_ttl_ms(0, 1, "counters", b"temp", 1000);
     assert!(ttl.is_some());
@@ -265,6 +272,7 @@ fn incr_with_absolute_expiry_installs_recorded_instant_not_now_plus_ttl() {
             step(1, 5_000),
             1_000_000,
             &admit_any,
+            None,
         )
         .unwrap();
     let ttl = engine.get_ttl_ms(0, 1, "counters", b"daily", 1000);
@@ -301,6 +309,7 @@ fn incr_with_absolute_expiry_and_zero_ttl_still_preserves_existing_expiry() {
             step(10, 0),
             999_999_999,
             &admit_any,
+            None,
         )
         .unwrap();
     let ttl_after = engine.get_ttl_ms(0, 1, "counters", b"temp", 1000);
@@ -314,7 +323,7 @@ fn incr_with_absolute_expiry_and_zero_ttl_still_preserves_existing_expiry() {
 fn incr_float_new_key() {
     let mut engine = make_engine();
     let result = engine
-        .incr_float(ctx("scores", b"dmg"), "3.125", &RAW, &admit_any)
+        .incr_float(ctx("scores", b"dmg"), "3.125", &RAW, &admit_any, None)
         .expect("incr_float");
     assert!((result.value - 3.125).abs() < f64::EPSILON);
     assert_eq!(result.written, b"3.125".to_vec());
@@ -324,10 +333,10 @@ fn incr_float_new_key() {
 fn incr_float_existing() {
     let mut engine = make_engine();
     engine
-        .incr_float(ctx("scores", b"dmg"), "3.0", &RAW, &admit_any)
+        .incr_float(ctx("scores", b"dmg"), "3.0", &RAW, &admit_any, None)
         .unwrap();
     let result = engine
-        .incr_float(ctx("scores", b"dmg"), "1.5", &RAW, &admit_any)
+        .incr_float(ctx("scores", b"dmg"), "1.5", &RAW, &admit_any, None)
         .expect("incr_float");
     assert!((result.value - 4.5).abs() < f64::EPSILON);
     assert_eq!(result.written, b"4.5".to_vec());
@@ -350,7 +359,7 @@ fn incr_float_infinity_rejected() {
             surrogate: row_surrogate(b"seeded"),
         })
         .expect("a bound row writes");
-    let result = engine.incr_float(ctx("scores", b"big"), &bytes_text, &RAW, &admit_any);
+    let result = engine.incr_float(ctx("scores", b"big"), &bytes_text, &RAW, &admit_any, None);
     assert!(matches!(
         result,
         Err(AtomicError::Counter(CounterFault::NonFinite))
@@ -361,7 +370,7 @@ fn incr_float_infinity_rejected() {
 fn cas_create_if_not_exists() {
     let mut engine = make_engine();
     let result = engine
-        .cas(ctx("state", b"player1"), b"", b"idle", &admit_any)
+        .cas(ctx("state", b"player1"), b"", b"idle", &admit_any, None)
         .expect("cas");
     assert!(result.success());
     assert!(result.current_value.is_none());
@@ -386,7 +395,7 @@ fn cas_success() {
         })
         .expect("a bound row writes");
     let result = engine
-        .cas(ctx("state", b"p1"), b"idle", b"in_match", &admit_any)
+        .cas(ctx("state", b"p1"), b"idle", b"in_match", &admit_any, None)
         .expect("cas");
     assert!(result.success());
     assert_eq!(result.current_value.as_deref(), Some(b"idle".as_slice()));
@@ -410,7 +419,7 @@ fn cas_failure() {
         })
         .expect("a bound row writes");
     let result = engine
-        .cas(ctx("state", b"p1"), b"idle", b"in_match", &admit_any)
+        .cas(ctx("state", b"p1"), b"idle", b"in_match", &admit_any, None)
         .expect("cas");
     assert!(!result.success());
     assert_eq!(
@@ -426,7 +435,7 @@ fn cas_failure() {
 fn getset_new_key() {
     let mut engine = make_engine();
     let old = engine
-        .getset(ctx("session", b"tok"), b"new-token", &admit_any)
+        .getset(ctx("session", b"tok"), b"new-token", &admit_any, None)
         .expect("getset")
         .old;
     assert!(old.is_none());
@@ -450,7 +459,7 @@ fn getset_existing_key() {
         })
         .expect("a bound row writes");
     let old = engine
-        .getset(ctx("session", b"tok"), b"new-token", &admit_any)
+        .getset(ctx("session", b"tok"), b"new-token", &admit_any, None)
         .expect("getset")
         .old;
     assert_eq!(old.as_deref(), Some(b"old-token".as_slice()));
@@ -471,23 +480,139 @@ fn atomic_ops_propagate_kv_identity_conflict() {
         surrogate: row_surrogate(b"k"),
     };
     assert!(matches!(
-        engine.incr(conflict_ctx, 1, 0, &RAW, &admit_any),
+        engine.incr(conflict_ctx, 1, 0, &RAW, &admit_any, None),
         Err(AtomicError::Identity(_))
     ));
     assert!(matches!(
-        engine.incr_with_absolute_expiry(conflict_ctx, step(1, 5_000), 9_000, &admit_any),
+        engine.incr_with_absolute_expiry(conflict_ctx, step(1, 5_000), 9_000, &admit_any, None,),
         Err(AtomicError::Identity(_))
     ));
     assert!(matches!(
-        engine.incr_float(conflict_ctx, "1.5", &RAW, &admit_any),
+        engine.incr_float(conflict_ctx, "1.5", &RAW, &admit_any, None),
         Err(AtomicError::Identity(_))
     ));
     assert!(matches!(
-        engine.cas(conflict_ctx, b"", b"v", &admit_any),
+        engine.cas(conflict_ctx, b"", b"v", &admit_any, None),
         Err(AtomicError::Identity(_))
     ));
     assert!(matches!(
-        engine.getset(conflict_ctx, b"v", &admit_any),
+        engine.getset(conflict_ctx, b"v", &admit_any, None),
         Err(AtomicError::Identity(_))
     ));
+}
+
+#[test]
+fn pk_column_excludes_declared_primary_key_across_kv_atomics() {
+    use std::collections::HashMap;
+
+    use nodedb_types::{Value, value_from_msgpack, value_to_msgpack};
+
+    let encode_row = |fields: &[(&str, Value)]| -> Vec<u8> {
+        let map: HashMap<String, Value> = fields
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        value_to_msgpack(&Value::Object(map)).expect("encode row")
+    };
+    let decode_row = |bytes: &[u8]| -> HashMap<String, Value> {
+        match value_from_msgpack(bytes).expect("decode row") {
+            Value::Object(map) => map,
+            other => panic!("expected typed row, got {other:?}"),
+        }
+    };
+
+    let mut engine = make_engine();
+    let initial = encode_row(&[
+        ("acct_id", Value::Integer(1)),
+        ("balance", Value::Integer(10)),
+        ("acct_code", Value::String("pk-text".into())),
+        ("status", Value::String("idle".into())),
+    ]);
+    engine
+        .put(KvPutParams {
+            database_id: 0,
+            tenant_id: 1,
+            collection: "accounts",
+            key: b"a1",
+            value: &initial,
+            ttl_ms: 0,
+            now_ms: 1000,
+            surrogate: row_surrogate(b"a1"),
+        })
+        .expect("seed");
+
+    let inc = engine
+        .incr(
+            ctx("accounts", b"a1"),
+            5,
+            0,
+            &RAW,
+            &admit_any,
+            Some("acct_id"),
+        )
+        .expect("incr skips acct_id");
+    assert_eq!(inc.value, 15);
+    let cols = decode_row(&inc.written);
+    assert_eq!(cols.get("acct_id"), Some(&Value::Integer(1)));
+    assert_eq!(cols.get("balance"), Some(&Value::Integer(15)));
+
+    let inc_abs = engine
+        .incr_with_absolute_expiry(
+            ctx("accounts", b"a1"),
+            step(5, 0),
+            9_000,
+            &admit_any,
+            Some("acct_id"),
+        )
+        .expect("incr_with_absolute_expiry skips acct_id");
+    assert_eq!(inc_abs.value, 20);
+    let cols = decode_row(&inc_abs.written);
+    assert_eq!(cols.get("acct_id"), Some(&Value::Integer(1)));
+    assert_eq!(cols.get("balance"), Some(&Value::Integer(20)));
+
+    let inc_f = engine
+        .incr_float(
+            ctx("accounts", b"a1"),
+            "2.5",
+            &RAW,
+            &admit_any,
+            Some("acct_id"),
+        )
+        .expect("incr_float skips acct_id");
+    assert!((inc_f.value - 22.5).abs() < f64::EPSILON);
+    let cols = decode_row(&inc_f.written);
+    assert_eq!(cols.get("acct_id"), Some(&Value::Integer(1)));
+    assert_eq!(cols.get("balance"), Some(&Value::Float(22.5)));
+
+    let cas_res = engine
+        .cas(
+            ctx("accounts", b"a1"),
+            b"idle",
+            b"active",
+            &admit_any,
+            Some("acct_code"),
+        )
+        .expect("cas skips acct_code");
+    assert!(cas_res.success());
+    let cols = decode_row(&cas_res.written.expect("cas wrote"));
+    assert_eq!(
+        cols.get("acct_code"),
+        Some(&Value::String("pk-text".into()))
+    );
+    assert_eq!(cols.get("status"), Some(&Value::String("active".into())));
+
+    let gs_res = engine
+        .getset(
+            ctx("accounts", b"a1"),
+            b"closed",
+            &admit_any,
+            Some("acct_code"),
+        )
+        .expect("getset skips acct_code");
+    let cols = decode_row(&gs_res.written);
+    assert_eq!(
+        cols.get("acct_code"),
+        Some(&Value::String("pk-text".into()))
+    );
+    assert_eq!(cols.get("status"), Some(&Value::String("closed".into())));
 }

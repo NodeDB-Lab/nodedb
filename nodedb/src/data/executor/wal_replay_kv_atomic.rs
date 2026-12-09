@@ -108,6 +108,9 @@ impl CoreLoop {
         // first accepted. The declared column rule is part of the computation:
         // it runs under the columns the live write used, which the record holds.
         let gate = |image: &[u8]| fit_replayed_kv_image(image, &declared);
+        let pk_column = self
+            .kv_row_shape_of(database_id, tenant_id, &collection)
+            .declared_pk;
         let result = self.kv_engine.cas(
             AtomicKeyCtx {
                 database_id,
@@ -120,6 +123,7 @@ impl CoreLoop {
             &expected,
             &new_value,
             &gate,
+            pk_column.as_deref(),
         );
         let swapped = match result {
             Ok(result) => result.success(),
@@ -183,6 +187,9 @@ impl CoreLoop {
         // rule is part of the computation, so it runs again under the
         // record's columns.
         let gate = |image: &[u8]| fit_replayed_kv_image(image, &declared);
+        let pk_column = self
+            .kv_row_shape_of(database_id, tenant_id, &collection)
+            .declared_pk;
         match self.kv_engine.incr_float(
             AtomicKeyCtx {
                 database_id,
@@ -195,6 +202,7 @@ impl CoreLoop {
             &delta,
             &shape,
             &gate,
+            pk_column.as_deref(),
         ) {
             Ok(_) => {
                 self.sync_kv_key_search_replay(
@@ -335,6 +343,9 @@ impl CoreLoop {
         // first accepted. The declared column rule is part of the computation,
         // under the record's columns.
         let gate = |image: &[u8]| fit_replayed_kv_image(image, &declared);
+        let pk_column = self
+            .kv_row_shape_of(database_id, tenant_id, &collection)
+            .declared_pk;
         let result = self.kv_engine.getset(
             AtomicKeyCtx {
                 database_id,
@@ -346,6 +357,7 @@ impl CoreLoop {
             },
             &new_value,
             &gate,
+            pk_column.as_deref(),
         );
         if let Err(error) = result {
             self.replay_swap_error("getset", &collection, &key, record_lsn, error);

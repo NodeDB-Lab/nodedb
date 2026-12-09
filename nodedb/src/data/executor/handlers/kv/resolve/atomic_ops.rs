@@ -51,8 +51,10 @@ impl CoreLoop {
         }
         let now_ms = self.kv_ttl_now_ms(task);
         let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
-        let (new_value, computed) = compute::incr(current.as_deref(), delta, shape)
-            .map_err(|e| atomic_error_code(e.into(), collection))?;
+        let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
+        let (new_value, computed) =
+            compute::incr_with_pk(current.as_deref(), delta, shape, pk_column.as_deref())
+                .map_err(|e| atomic_error_code(e.into(), collection))?;
         // The declared column rule fits the computed row, as the live engine
         // gate does. It never changes an integer it accepts.
         let new_bytes = fit_kv_image(&computed, declared)?.unwrap_or(computed);
@@ -113,8 +115,10 @@ impl CoreLoop {
         }
         let now_ms = self.kv_read_now_ms();
         let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
-        let (computed_value, computed) = compute::incr_float(current.as_deref(), delta, shape)
-            .map_err(|e| atomic_error_code(e.into(), collection))?;
+        let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
+        let (computed_value, computed) =
+            compute::incr_float_with_pk(current.as_deref(), delta, shape, pk_column.as_deref())
+                .map_err(|e| atomic_error_code(e.into(), collection))?;
         // The declared column rule fits the computed row, as the live engine
         // gate does, and the reply carries the value the fitted row stores.
         let (new_value, new_bytes) = match fit_kv_image(&computed, declared)? {
@@ -177,8 +181,14 @@ impl CoreLoop {
         }
         let now_ms = self.kv_read_now_ms();
         let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
-        let (matches, computed) = compute::cas(current.as_deref(), expected, new_value)
-            .map_err(|e| atomic_error_code(e.into(), collection))?;
+        let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
+        let (matches, computed) = compute::cas_with_pk(
+            current.as_deref(),
+            expected,
+            new_value,
+            pk_column.as_deref(),
+        )
+        .map_err(|e| atomic_error_code(e.into(), collection))?;
         // Fitted and decided on the image the swap stores, same as
         // `execute_kv_cas`: a swap into a typed row stores the row, not
         // `new_value` itself.
@@ -249,7 +259,8 @@ impl CoreLoop {
         }
         let now_ms = self.kv_read_now_ms();
         let old = self.kv_resolve_read(did, tid, collection, key, now_ms);
-        let computed = compute::getset(old.as_deref(), new_value)
+        let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
+        let computed = compute::getset_with_pk(old.as_deref(), new_value, pk_column.as_deref())
             .map_err(|e| atomic_error_code(e.into(), collection))?;
         // Fitted and decided on the image the write stores, same as
         // `execute_kv_getset`.
