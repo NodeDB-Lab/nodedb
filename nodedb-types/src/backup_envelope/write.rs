@@ -79,10 +79,21 @@ pub(super) fn write_header(
     section_count: u16,
     version: u8,
 ) {
+    write_header_with_flags(out, meta, section_count, version, 0);
+}
+
+pub(super) fn write_header_with_flags(
+    out: &mut Vec<u8>,
+    meta: &EnvelopeMeta,
+    section_count: u16,
+    version: u8,
+    flags: u8,
+) {
     let start = out.len();
     out.extend_from_slice(MAGIC); // [0..4]
     out.push(version); // [4]
-    out.extend_from_slice(&[0u8; 3]); // [5..8]  _reserved
+    out.push(flags); // [5] format/auth flags
+    out.extend_from_slice(&[0u8; 2]); // [6..8]  _reserved
     out.extend_from_slice(&meta.tenant_id.to_le_bytes()); // [8..16] tenant_id (u64)
     out.extend_from_slice(&meta.source_vshard_count.to_le_bytes()); // [16..18]
     out.extend_from_slice(&[0u8; 6]); // [18..24] _reserved
