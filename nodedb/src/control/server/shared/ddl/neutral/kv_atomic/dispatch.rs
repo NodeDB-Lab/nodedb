@@ -448,8 +448,7 @@ pub(crate) fn parse_optional_ttl(args: &[String]) -> Result<u64, DdlError> {
                 return parse_ttl_seconds(val_str);
             }
             // Look at next arg(s) for the value.
-            let remaining: Vec<&str> = args[i + 1..].iter().map(|s| s.trim()).collect();
-            for r in &remaining {
+            for r in &args[i + 1..] {
                 let cleaned = r
                     .trim()
                     .trim_start_matches("=>")
@@ -473,7 +472,12 @@ fn parse_ttl_seconds(s: &str) -> Result<u64, DdlError> {
             format!("TTL must be a positive integer (seconds), got '{s}'"),
         )
     })?;
-    Ok(secs * 1000)
+    secs.checked_mul(1000).ok_or_else(|| {
+        ddl_err(
+            "22003",
+            format!("TTL seconds value '{s}' overflows millisecond range"),
+        )
+    })
 }
 
 /// Build a [`DdlError`] from an ANSI SQLSTATE code and a message.
