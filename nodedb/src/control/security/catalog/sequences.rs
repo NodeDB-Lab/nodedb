@@ -201,6 +201,24 @@ impl SystemCatalog {
         }
     }
 
+    /// Write raw bytes straight to `_system.sequence_state` for corruption tests.
+    #[cfg(test)]
+    pub(crate) fn put_corrupt_sequence_state_for_test(
+        &self,
+        database_id: u64,
+        tenant_id: u64,
+        name: &str,
+        raw: &[u8],
+    ) {
+        let key = sequence_key(database_id, tenant_id, name);
+        let write_txn = self.db.begin_write().expect("write txn");
+        {
+            let mut table = write_txn.open_table(SEQUENCE_STATE).expect("open table");
+            table.insert(key.as_str(), raw).expect("insert raw state");
+        }
+        write_txn.commit().expect("commit");
+    }
+
     /// Decode every sequence definition in one key range.
     fn range_sequences(&self, lower: &str, upper: &str) -> crate::Result<Vec<StoredSequence>> {
         let read_txn = self

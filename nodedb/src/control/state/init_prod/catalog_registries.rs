@@ -43,8 +43,8 @@ pub(super) struct CatalogRegistries<'a> {
 
 impl CatalogRegistries<'_> {
     /// Load every registry from `catalog`. The security stores, the RLS store,
-    /// and the topic registry fail boot on a read error. Every other registry
-    /// logs it and starts empty.
+    /// the topic registry, and the sequence registry fail boot on a read error.
+    /// Every other registry logs it and starts empty.
     pub(super) fn load(&self, catalog: &SystemCatalog) -> crate::Result<()> {
         self.api_keys.load_from(catalog)?;
         self.roles.load_from(catalog)?;
@@ -69,7 +69,7 @@ impl CatalogRegistries<'_> {
         self.alert_registry.load_from_catalog(catalog);
         self.ep_topic_registry.load_from_catalog(catalog)?;
         self.mv_registry.load_from_catalog(catalog);
-        self.sequence_registry.load_from_catalog(catalog);
+        self.sequence_registry.load_from_catalog(catalog)?;
         self.load_rls(catalog)?;
         self.load_redaction(catalog);
         Ok(())
