@@ -111,6 +111,26 @@ impl SystemCatalog {
         write_txn.commit().map_err(|e| catalog_err("commit", e))
     }
 
+    /// Write a replicated user record and monotonically advance redb
+    /// `next_user_id` to at least `user.user_id + 1` in the same transaction.
+    pub fn put_user_advancing_next_user_id(&self, user: &StoredUser) -> crate::Result<()> {
+        let bytes = zerompk::to_msgpack_vec(user).map_err(|e| catalog_err("serialize user", e))?;
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| catalog_err("write txn", e))?;
+        {
+            let mut users = write_txn
+                .open_table(USERS)
+                .map_err(|e| catalog_err("open users", e))?;
+            users
+                .insert(user.username.as_str(), bytes.as_slice())
+                .map_err(|e| catalog_err("insert user", e))?;
+        }
+        super::metadata::advance_next_user_id_in_txn(&write_txn, user.user_id.saturating_add(1))?;
+        write_txn.commit().map_err(|e| catalog_err("commit", e))
+    }
+
     /// Delete a user record from the catalog.
     pub fn delete_user(&self, username: &str) -> crate::Result<()> {
         let write_txn = self

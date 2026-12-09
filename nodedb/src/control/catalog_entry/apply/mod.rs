@@ -51,4 +51,4 @@ pub mod vector;
 pub mod wal_tombstone;
 
 pub use dispatch::apply_to;
-pub use outcome::ApplyOutcome;
+pub use outcome::{ApplyOutcome, ApplyRefusal};

@@ -26,7 +26,7 @@ pub fn put(stored: &StoredRole, catalog: &SystemCatalog) -> crate::Result<ApplyO
                 %refusal,
                 "catalog_entry: role entry refused; its parent is undefined"
             );
-            return Ok(ApplyOutcome::Refused(refusal));
+            return Ok(ApplyOutcome::Refused(refusal.into()));
         }
     }
     catalog
@@ -45,7 +45,7 @@ pub fn delete(name: &str, catalog: &SystemCatalog) -> crate::Result<ApplyOutcome
             %refusal,
             "catalog_entry: role drop refused; users or roles still depend on it"
         );
-        return Ok(ApplyOutcome::Refused(refusal));
+        return Ok(ApplyOutcome::Refused(refusal.into()));
     }
     catalog
         .delete_role(name)

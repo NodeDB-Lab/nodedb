@@ -20,11 +20,11 @@ pub fn put(stored: &StoredUser, catalog: &SystemCatalog) -> crate::Result<ApplyO
                 %refusal,
                 "catalog_entry: user entry refused; it names an undefined role"
             );
-            return Ok(ApplyOutcome::Refused(refusal));
+            return Ok(ApplyOutcome::Refused(refusal.into()));
         }
     }
     catalog
-        .put_user(stored)
+        .put_user_advancing_next_user_id(stored)
         .map_err(|e| catalog_err(&format!("put_user '{}'", stored.username), e))?;
     Ok(ApplyOutcome::Applied)
 }
@@ -35,4 +35,59 @@ pub fn delete(username: &str, catalog: &SystemCatalog) -> crate::Result<()> {
     catalog
         .delete_user(username)
         .map_err(|e| catalog_err(&format!("delete_user '{username}'"), e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replicated_user(user_id: u64, username: &str) -> StoredUser {
+        StoredUser {
+            user_id,
+            username: username.to_string(),
+            tenant_id: 1,
+            password_hash: String::new(),
+            scram_salt: Vec::new(),
+            scram_salted_password: Vec::new(),
+            roles: vec!["readonly".to_string()],
+            is_superuser: false,
+            is_active: true,
+            is_service_account: true,
+            created_at: 1,
+            updated_at: 1,
+            password_expires_at: 0,
+            must_change_password: false,
+            password_changed_at: 1,
+            default_database_id: 0,
+            accessible_databases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn replicated_put_user_persists_monotonic_next_user_id_in_redb() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("system.redb");
+
+        {
+            let catalog = SystemCatalog::open(&path).expect("open catalog");
+            assert_eq!(catalog.load_next_user_id().expect("initial counter"), 1);
+
+            let outcome = put(&replicated_user(19, "replica_high"), &catalog).expect("apply user");
+            assert_eq!(outcome, ApplyOutcome::Applied);
+            assert_eq!(catalog.load_next_user_id().expect("advanced counter"), 20);
+
+            // An out-of-order / lower user ID replay must not move next_user_id backward.
+            let outcome = put(&replicated_user(4, "replica_low"), &catalog).expect("apply user");
+            assert_eq!(outcome, ApplyOutcome::Applied);
+            assert_eq!(catalog.load_next_user_id().expect("monotonic counter"), 20);
+        }
+
+        let reopened = SystemCatalog::open(&path).expect("reopen catalog");
+        assert_eq!(
+            reopened
+                .load_next_user_id()
+                .expect("counter persists across reopen"),
+            20
+        );
+    }
 }
