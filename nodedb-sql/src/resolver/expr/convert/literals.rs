@@ -60,12 +60,20 @@ pub(super) fn convert_cast(
     depth: &mut usize,
     scope: &ColumnScope<'_>,
 ) -> Result<SqlExpr> {
-    // `::tsvector` and `::tsquery` casts are PG surface notation; the
-    // inner expression is the actual text value.  Elide the cast and
+    // `::tsvector`, `::tsquery`, and `::regconfig` casts are PG surface notation;
+    // the inner expression is the actual text value. Elide the cast and
     // return the inner expression directly — no runtime type change is
     // needed since we operate on plain strings internally.
     let type_str = format!("{data_type}").to_ascii_lowercase();
-    if type_str == "tsvector" || type_str == "tsquery" {
+    if matches!(
+        type_str.as_str(),
+        "tsvector"
+            | "pg_catalog.tsvector"
+            | "tsquery"
+            | "pg_catalog.tsquery"
+            | "regconfig"
+            | "pg_catalog.regconfig"
+    ) {
         return convert_expr_depth(expr, depth, scope);
     }
     let inner = convert_expr_depth(expr, depth, scope)?;
@@ -278,5 +286,19 @@ mod tests {
             matches!(expr, SqlExpr::Literal(SqlValue::String(ref s)) if s == "rust"),
             "expected Literal(\"rust\"), got {expr:?}"
         );
+    }
+
+    #[test]
+    fn regconfig_cast_elided() {
+        for sql in [
+            "SELECT 'english'::regconfig FROM t",
+            "SELECT 'english'::pg_catalog.regconfig FROM t",
+        ] {
+            let expr = select_expr_lowered(sql);
+            assert!(
+                matches!(expr, SqlExpr::Literal(SqlValue::String(ref s)) if s == "english"),
+                "expected Literal(\"english\") for `{sql}`, got {expr:?}"
+            );
+        }
     }
 }
