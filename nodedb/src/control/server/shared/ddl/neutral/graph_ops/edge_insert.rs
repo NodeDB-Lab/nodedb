@@ -21,6 +21,7 @@ use crate::types::{DatabaseId, RecordHomes};
 use super::super::super::result::{DdlError, DdlResult};
 use super::edge_parse::{
     properties_and_weight_to_msgpack, validate_edge_id_clause, validate_edge_label,
+    validate_node_id_clause,
 };
 use super::edge_unit::{
     EdgeWriteKind, PreparedEdge, admit_edge_write, bound_surrogate, endpoint_surrogates,
@@ -30,6 +31,7 @@ use super::support::ddl_err;
 
 /// One edge to insert, its `PROPERTIES` already encoded as the native tagged
 /// object the edge store holds. Empty bytes store no properties.
+#[derive(Debug)]
 pub struct EdgeInsert {
     pub src: String,
     pub dst: String,
@@ -45,6 +47,8 @@ pub fn edge_inserts_from_specs(specs: Vec<GraphEdgeSpec>) -> Result<Vec<EdgeInse
     specs
         .into_iter()
         .map(|spec| {
+            validate_node_id_clause("FROM", &spec.src)?;
+            validate_node_id_clause("TO", &spec.dst)?;
             let edge_id = match spec.id {
                 GraphEdgeId::Default => String::new(),
                 GraphEdgeId::Explicit(id) => {
@@ -73,6 +77,8 @@ pub fn edge_inserts_from_writes(writes: Vec<EdgeWrite>) -> Result<Vec<EdgeInsert
     writes
         .into_iter()
         .map(|write| {
+            validate_node_id_clause("FROM", write.src.as_str())?;
+            validate_node_id_clause("TO", write.dst.as_str())?;
             validate_edge_id_clause(&write.edge_id)?;
             let properties = nodedb_graph::encode_edge_properties(write.properties)
                 .map_err(|e| DdlError::internal(format!("edge properties encode error: {e}")))?;
@@ -111,6 +117,8 @@ pub async fn insert_edges(
         if edge.src.is_empty() || edge.dst.is_empty() {
             return Err(ddl_err("42601", "GRAPH INSERT EDGE requires FROM and TO"));
         }
+        validate_node_id_clause("FROM", &edge.src)?;
+        validate_node_id_clause("TO", &edge.dst)?;
         validate_edge_label(&edge.label)?;
         validate_edge_id_clause(&edge.edge_id)?;
         check_valid_interval(&collection, edge)?;
@@ -222,4 +230,47 @@ fn prepare_edge(
         },
     )?;
     Ok(PreparedEdge { op, homes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_sql::ddl_ast::GraphProperties;
+    use nodedb_types::NodeId;
+
+    fn spec(src: &str, dst: &str) -> GraphEdgeSpec {
+        GraphEdgeSpec {
+            src: src.to_string(),
+            label: "KNOWS".to_string(),
+            dst: dst.to_string(),
+            id: GraphEdgeId::Default,
+            properties: GraphProperties::None,
+            weight: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+        }
+    }
+
+    #[test]
+    fn edge_inserts_reject_nul_bytes_in_endpoints() {
+        let err = edge_inserts_from_specs(vec![spec("a\0b", "c")])
+            .expect_err("src NUL byte must be rejected");
+        assert_eq!(err.sqlstate, "42601");
+
+        let err = edge_inserts_from_specs(vec![spec("a", "b\0c")])
+            .expect_err("dst NUL byte must be rejected");
+        assert_eq!(err.sqlstate, "42601");
+
+        let err = edge_inserts_from_writes(vec![EdgeWrite {
+            src: NodeId::from_validated("a\0x".to_string()),
+            label: "KNOWS".to_string(),
+            dst: NodeId::from_validated("y".to_string()),
+            edge_id: String::new(),
+            properties: std::collections::HashMap::new(),
+            valid_from_ms: None,
+            valid_until_ms: None,
+        }])
+        .expect_err("native EdgeWrite src NUL byte must be rejected");
+        assert_eq!(err.sqlstate, "42601");
+    }
 }
