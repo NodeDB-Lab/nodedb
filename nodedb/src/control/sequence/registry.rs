@@ -96,25 +96,20 @@ impl SequenceRegistry {
     }
 
     /// Load all sequences from the catalog on startup.
-    pub fn load_from_catalog(&self, catalog: &SystemCatalog) {
-        let all_defs = match catalog.load_all_sequences() {
-            Ok(defs) => defs,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to load sequences from catalog");
-                return;
-            }
-        };
+    pub fn load_from_catalog(&self, catalog: &SystemCatalog) -> crate::Result<()> {
+        let all_defs = catalog.load_all_sequences()?;
+        let mut loaded = Vec::with_capacity(all_defs.len());
+        for def in all_defs {
+            let state = catalog.get_sequence_state(def.database_id, def.tenant_id, &def.name)?;
+            loaded.push((def, state));
+        }
 
         let mut map = self.sequences.write().unwrap_or_else(|p| p.into_inner());
-        for def in all_defs {
+        for (def, state) in loaded {
             let key = registry_key(def.database_id, def.tenant_id, &def.name);
-            // Load persisted state if available.
-            let state = catalog
-                .get_sequence_state(def.database_id, def.tenant_id, &def.name)
-                .ok()
-                .flatten();
             map.insert(key, SequenceHandle::new(def, state));
         }
+        Ok(())
     }
 
     /// Create a new sequence. Returns error if it already exists.
@@ -569,5 +564,43 @@ mod tests {
             ));
         })
         .await;
+    }
+
+    #[test]
+    fn load_from_catalog_propagates_state_read_error_instead_of_resetting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = SystemCatalog::open(&dir.path().join("seq-load.redb")).expect("catalog");
+        let def = StoredSequence::new(0, 1, "invoice_seq".into(), "alice".into());
+        catalog.put_sequence(&def).expect("put sequence");
+        catalog
+            .put_sequence_state(&SequenceState {
+                database_id: 0,
+                tenant_id: 1,
+                name: "invoice_seq".into(),
+                current_value: 42,
+                is_called: true,
+                epoch: 1,
+                period_key: String::new(),
+                reservation: None,
+            })
+            .expect("put sequence state");
+
+        let ok_registry = SequenceRegistry::new();
+        ok_registry
+            .load_from_catalog(&catalog)
+            .expect("valid sequence state loads");
+        assert_eq!(ok_registry.nextval(0, 1, "invoice_seq").unwrap(), 43);
+
+        catalog.put_corrupt_sequence_state_for_test(0, 1, "invoice_seq", &[0xFF, 0x00, 0xFE]);
+
+        let failing_registry = SequenceRegistry::new();
+        let err = failing_registry
+            .load_from_catalog(&catalog)
+            .expect_err("corrupt sequence state must return error instead of resetting to start");
+        assert!(matches!(err, crate::Error::Storage { .. }), "{err:?}");
+        assert!(
+            !failing_registry.exists(0, 1, "invoice_seq"),
+            "failed catalog load must not install a reset sequence counter"
+        );
     }
 }
