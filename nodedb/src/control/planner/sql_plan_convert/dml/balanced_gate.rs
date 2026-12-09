@@ -51,6 +51,29 @@ pub(in crate::control::planner::sql_plan_convert) struct WriteGates {
     pub generated: Vec<String>,
 }
 
+impl WriteGates {
+    /// Refuse writes into a collection combining `crdt=true` with `BALANCED ON (...)`.
+    ///
+    /// CRDT writes converge row by row, which cannot preserve the multi-row
+    /// `BALANCED` invariant.
+    pub(in crate::control::planner::sql_plan_convert) fn refuse_balanced_crdt(
+        &self,
+        verb: &str,
+        collection: &str,
+    ) -> crate::Result<()> {
+        if self.crdt && self.balanced {
+            return Err(crate::Error::FeatureNotSupported {
+                detail: format!(
+                    "{verb} into BALANCED collection '{collection}' with crdt=true is not \
+                     supported; CRDT row-by-row convergence cannot preserve the multi-row \
+                     BALANCED invariant"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Read the INSERT routing gates and write checks from the collection's
 /// catalog row.
 ///
@@ -77,12 +100,11 @@ pub(in crate::control::planner::sql_plan_convert) fn document_collection_write_g
     let catalog = credentials.catalog();
     Ok(catalog
         .get_collection(key.database_id(), ctx.tenant_id.as_u64(), key.name())?
-        .map(|c| WriteGates {
+        .map_or_else(WriteGates::default, |c| WriteGates {
             crdt: c.crdt,
             balanced: c.balanced.is_some(),
             generated: c.generated_columns(),
-        })
-        .unwrap_or_default())
+        }))
 }
 
 /// The single `BatchInsert` task carrying every row of one INSERT statement:
@@ -123,5 +145,32 @@ pub(in crate::control::planner::sql_plan_convert::dml) fn balanced_batch_task(
         }),
         post_set_op: PostSetOp::None,
         txn_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WriteGates;
+
+    #[test]
+    fn refuse_balanced_crdt_returns_feature_not_supported() {
+        let gates = WriteGates {
+            crdt: true,
+            balanced: true,
+            generated: Vec::new(),
+        };
+        let err = gates
+            .refuse_balanced_crdt("UPSERT", "ledger")
+            .expect_err("BALANCED + crdt=true must be refused");
+        assert!(matches!(err, crate::Error::FeatureNotSupported { .. }));
+
+        let ok_gates = WriteGates {
+            crdt: true,
+            balanced: false,
+            generated: Vec::new(),
+        };
+        ok_gates
+            .refuse_balanced_crdt("UPSERT", "plain_crdt")
+            .expect("CRDT without BALANCED must pass");
     }
 }

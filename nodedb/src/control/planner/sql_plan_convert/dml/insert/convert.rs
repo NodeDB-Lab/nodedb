@@ -73,6 +73,7 @@ pub(in super::super::super) fn convert_insert(
     super::super::write_checks::refuse_generated_cells(user_collection, &gates.generated, rows)?;
     super::super::write_checks::check_not_null_rows(ctx, user_collection, rows)?;
     let is_crdt = gates.crdt;
+    gates.refuse_balanced_crdt("INSERT", user_collection)?;
     let row_valid_times = match route {
         WriteRoute::Document => {
             super::super::valid_time::document_row_bounds(user_collection, rows.len(), valid_time)?
@@ -99,8 +100,9 @@ pub(in super::super::super) fn convert_insert(
     }
 
     // A balanced collection's rows are judged as a set, so the statement lowers
-    // to ONE page whatever its row count — see `balanced_gate`.
-    let is_balanced = gates.balanced && !is_crdt;
+    // to ONE page whatever its row count — see `balanced_gate`. Balanced
+    // collections with `crdt=true` are refused above so the check is never skipped.
+    let is_balanced = gates.balanced;
     // `ON CONFLICT DO NOTHING` skips rows whose key already exists, and which
     // rows those are is decided per row at apply time. A journal that silently
     // loses one leg that way is exactly the unbalanced state the constraint
@@ -327,6 +329,19 @@ mod tests {
             catalog
                 .put_collection(crate::types::DatabaseId::DEFAULT, &crdt_coll)
                 .expect("put crdt collection");
+            let mut balanced_crdt = StoredCollection::stamped_for_test(0, "balanced_crdt", "owner");
+            balanced_crdt.crdt = true;
+            balanced_crdt.balanced =
+                Some(crate::control::security::catalog::BalancedConstraintDef {
+                    group_key_column: "txn_id".into(),
+                    debit_value: "DEBIT".into(),
+                    credit_value: "CREDIT".into(),
+                    amount_column: "amount".into(),
+                    entry_type_column: "side".into(),
+                });
+            catalog
+                .put_collection(crate::types::DatabaseId::DEFAULT, &balanced_crdt)
+                .expect("put balanced crdt collection");
         }
 
         let ctx = ConvertContext {
@@ -597,5 +612,32 @@ mod tests {
             }
             other => panic!("expected one BatchInsert page, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn insert_into_balanced_crdt_collection_returns_unsupported() {
+        let (ctx, _dir) = ctx_with_catalog();
+        let rows = vec![vec![
+            ("id".to_string(), SqlValue::String("j1".into())),
+            ("txn_id".to_string(), SqlValue::String("t1".into())),
+            ("side".to_string(), SqlValue::String("DEBIT".into())),
+            ("amount".to_string(), SqlValue::Int(100)),
+        ]];
+        let err = convert_insert(ConvertInsertArgs {
+            collection: "balanced_crdt",
+            route: WriteRoute::Document,
+            rows: &rows,
+            valid_time: &[None],
+            column_schema: &[],
+            if_absent: false,
+            primary_key: "id",
+            tenant_id: TenantId::new(0),
+            ctx: &ctx,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for BALANCED + crdt=true, got {err:?}"
+        );
     }
 }
