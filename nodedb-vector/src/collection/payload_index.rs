@@ -64,11 +64,9 @@ impl PayloadKey {
             Value::Null => Some(PayloadKey::Null),
             Value::Bool(b) => Some(PayloadKey::Bool(*b)),
             Value::Integer(i) => Some(PayloadKey::Integer(*i)),
-            Value::Float(f) => {
-                // Canonical NaN: map every NaN to the same sentinel.
-                let bits = if f.is_nan() { u64::MAX } else { f.to_bits() };
-                Some(PayloadKey::Float(bits))
-            }
+            Value::Float(f) => Some(PayloadKey::Float(
+                super::payload_float::encode_total_order_f64(*f),
+            )),
             Value::String(s) => Some(PayloadKey::String(s.clone())),
             Value::Bytes(b) => Some(PayloadKey::Bytes(b.clone())),
             Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => Some(PayloadKey::Uuid(s.clone())),
@@ -283,14 +281,14 @@ impl PayloadIndex {
             }
         }
         use std::ops::Bound;
-        let low_bound = match (&low_key, low_inclusive) {
-            (Some(k), true) => Bound::Included(k.clone()),
-            (Some(k), false) => Bound::Excluded(k.clone()),
+        let low_bound = match (low_key, low_inclusive) {
+            (Some(k), true) => Bound::Included(k),
+            (Some(k), false) => Bound::Excluded(k),
             (None, _) => Bound::Unbounded,
         };
-        let high_bound = match (&high_key, high_inclusive) {
-            (Some(k), true) => Bound::Included(k.clone()),
-            (Some(k), false) => Bound::Excluded(k.clone()),
+        let high_bound = match (high_key, high_inclusive) {
+            (Some(k), true) => Bound::Included(k),
+            (Some(k), false) => Bound::Excluded(k),
             (None, _) => Bound::Unbounded,
         };
         let mut acc = RoaringBitmap::new();
@@ -448,6 +446,10 @@ impl PayloadIndexSet {
 
     pub(super) fn indexes_map(&self) -> &HashMap<String, PayloadIndex> {
         &self.indexes
+    }
+
+    pub(super) fn indexes_map_mut(&mut self) -> &mut HashMap<String, PayloadIndex> {
+        &mut self.indexes
     }
 
     pub(super) fn from_indexes(indexes: HashMap<String, PayloadIndex>) -> Self {
@@ -842,5 +844,85 @@ mod tests {
         };
         let bm = restored.pre_filter(&pred).unwrap();
         assert_eq!(bm.len(), 3);
+    }
+
+    #[test]
+    fn float_total_order_roundtrips_and_orders_like_total_cmp() {
+        use super::super::payload_float::{decode_total_order_f64, encode_total_order_f64};
+
+        let samples = [
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -100.5,
+            -2.5,
+            -1e-12,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1e-12,
+            2.5,
+            100.5,
+            f64::MAX,
+            f64::INFINITY,
+        ];
+        for (i, &a) in samples.iter().enumerate() {
+            let ea = encode_total_order_f64(a);
+            let decoded = decode_total_order_f64(ea);
+            assert_eq!(decoded, a);
+            if a == 0.0 {
+                assert_eq!(decoded.to_bits(), 0.0_f64.to_bits());
+            } else {
+                assert_eq!(decoded.to_bits(), a.to_bits());
+            }
+            for &b in &samples[i + 1..] {
+                let eb = encode_total_order_f64(b);
+                if a == 0.0 && b == 0.0 {
+                    assert_eq!(ea, eb);
+                } else {
+                    assert_eq!(ea.cmp(&eb), a.total_cmp(&b), "a={a}, b={b}");
+                }
+            }
+        }
+        let nan_enc = encode_total_order_f64(f64::NAN);
+        assert_eq!(nan_enc, u64::MAX);
+        assert!(decode_total_order_f64(nan_enc).is_nan());
+        assert!(encode_total_order_f64(f64::INFINITY) < nan_enc);
+    }
+
+    #[test]
+    fn float_range_queries_negative_cross_zero_and_positive() {
+        let mut idx = PayloadIndex::new("temp", PayloadIndexKind::Range);
+        let vals = [-10.0, -5.0, -2.0, -0.5, 0.0, 0.5, 2.0, 5.0, 10.0];
+        for (id, &v) in vals.iter().enumerate() {
+            idx.insert(id as u32, &Value::Float(v));
+        }
+
+        let ids = |lo: Option<f64>, li: bool, hi: Option<f64>, hi_inc: bool| -> Vec<u32> {
+            let lo_v = lo.map(Value::Float);
+            let hi_v = hi.map(Value::Float);
+            idx.range(lo_v.as_ref(), li, hi_v.as_ref(), hi_inc)
+                .unwrap()
+                .iter()
+                .collect()
+        };
+
+        // Negative-to-negative
+        assert_eq!(ids(Some(-10.0), true, Some(-2.0), true), vec![0, 1, 2]);
+        assert_eq!(ids(Some(-10.0), false, Some(-2.0), false), vec![1]);
+
+        // Cross-zero (negative to positive, including -0.0 normalization)
+        assert_eq!(ids(Some(-2.0), true, Some(2.0), true), vec![2, 3, 4, 5, 6]);
+        assert_eq!(ids(Some(-2.0), true, Some(-0.0), false), vec![2, 3]);
+        assert_eq!(ids(Some(-0.0), true, Some(2.0), true), vec![4, 5, 6]);
+        assert_eq!(ids(Some(-0.0), false, Some(2.0), false), vec![5]);
+
+        // Positive-to-positive
+        assert_eq!(ids(Some(0.5), true, Some(5.0), true), vec![5, 6, 7]);
+        assert_eq!(ids(Some(2.0), false, Some(10.0), false), vec![7]);
+
+        // Open bounds
+        assert_eq!(ids(None, false, Some(-2.0), true), vec![0, 1, 2]);
+        assert_eq!(ids(Some(5.0), false, None, false), vec![8]);
     }
 }
