@@ -418,3 +418,147 @@ fn exists_handles_correlated_and_uncorrelated_bounds() {
     );
     assert!(corr_offset.contains("OFFSET"), "{corr_offset}");
 }
+
+#[test]
+fn uncorrelated_exists_over_ungrouped_aggregate_keeps_aggregate_and_having() {
+    // Plain ungrouped aggregate must keep Aggregate (not Scan *) so an empty
+    // table still produces 1 row and EXISTS returns true.
+    let plan = plan_select_sql("SELECT id FROM users WHERE EXISTS (SELECT count(*) FROM orders)");
+    let (join_type, on, _, right) = root_join(&plan);
+    assert_eq!(join_type, JoinType::Semi);
+    assert!(on.is_empty());
+    assert!(
+        matches!(
+            right,
+            SqlPlan::Aggregate {
+                group_by,
+                aggregates,
+                having,
+                ..
+            } if group_by.is_empty() && aggregates.len() == 1 && having.is_empty()
+        ),
+        "expected ungrouped Aggregate for EXISTS (SELECT count(*)), got {right:?}"
+    );
+
+    // Uncorrelated HAVING count(*) > 0 keeps HAVING so empty input produces 0 rows.
+    let filtered = plan_select_sql(
+        "SELECT id FROM users WHERE EXISTS (SELECT count(*) FROM orders HAVING count(*) > 0)",
+    );
+    let (join_type, _, _, right) = root_join(&filtered);
+    assert_eq!(join_type, JoinType::Semi);
+    assert!(
+        matches!(
+            right,
+            SqlPlan::Aggregate {
+                group_by,
+                aggregates,
+                having,
+                ..
+            } if group_by.is_empty() && aggregates.len() == 1 && !having.is_empty()
+        ),
+        "expected ungrouped Aggregate with HAVING, got {right:?}"
+    );
+
+    // SELECT 1 HAVING count(*) = 0 must keep SELECT 1 rather than overwriting to * (42803).
+    let hidden_agg = plan_select_sql(
+        "SELECT id FROM users WHERE EXISTS (SELECT 1 FROM orders HAVING count(*) = 0)",
+    );
+    let (join_type, _, _, right) = root_join(&hidden_agg);
+    assert_eq!(join_type, JoinType::Semi);
+    let agg = match right {
+        SqlPlan::Subquery { input, .. } => input.as_ref(),
+        other => other,
+    };
+    assert!(
+        matches!(
+            agg,
+            SqlPlan::Aggregate {
+                group_by,
+                aggregates,
+                having,
+                ..
+            } if group_by.is_empty() && aggregates.len() == 1 && !having.is_empty()
+        ),
+        "expected ungrouped Aggregate with hidden aggregate in HAVING, got {right:?}"
+    );
+}
+
+#[test]
+fn correlated_exists_over_ungrouped_aggregate_handles_empty_group_semantics() {
+    // Correlated EXISTS over ungrouped aggregate with no HAVING: empty group
+    // produces 1 row, so EXISTS is true for every outer row (Anti join with HAVING FALSE).
+    let always_true = plan_select_sql(
+        "SELECT u.id FROM users u WHERE EXISTS \
+         (SELECT count(*) FROM orders o WHERE o.cust_id = u.id)",
+    );
+    let (join_type, on, _, right) = root_join(&always_true);
+    assert_eq!(join_type, JoinType::Anti);
+    assert_eq!(on, [pair("id", CORR_0)]);
+    assert!(
+        matches!(right, SqlPlan::Aggregate { having, .. } if !having.is_empty()),
+        "expected Aggregate with FALSE having for Anti complement, got {right:?}"
+    );
+
+    // NOT EXISTS flips to Semi with HAVING FALSE -> false for every outer row.
+    let always_false = plan_select_sql(
+        "SELECT u.id FROM users u WHERE NOT EXISTS \
+         (SELECT count(*) FROM orders o WHERE o.cust_id = u.id)",
+    );
+    let (join_type, on, _, _) = root_join(&always_false);
+    assert_eq!(join_type, JoinType::Semi);
+    assert_eq!(on, [pair("id", CORR_0)]);
+
+    // HAVING count(*) > 0 fails on empty group (0 > 0 is false): Semi join
+    // grouped by correlation key with HAVING intact.
+    let having_gt = plan_select_sql(
+        "SELECT u.id FROM users u WHERE EXISTS \
+         (SELECT count(*) FROM orders o WHERE o.cust_id = u.id HAVING count(*) > 0)",
+    );
+    let (join_type, on, _, right) = root_join(&having_gt);
+    assert_eq!(join_type, JoinType::Semi);
+    assert_eq!(on, [pair("id", CORR_0)]);
+    assert!(
+        matches!(right, SqlPlan::Aggregate { group_by, aggregates, having, .. }
+            if !group_by.is_empty() && !aggregates.is_empty() && !having.is_empty()),
+        "{right:?}"
+    );
+
+    // HAVING count(*) = 0 (or alias `HAVING cnt = 0`) is TRUE on empty group:
+    // flips to Anti join with complemented HAVING.
+    let having_zero = plan_select_sql(
+        "SELECT u.id FROM users u WHERE EXISTS \
+         (SELECT count(*) AS cnt FROM orders o WHERE o.cust_id = u.id HAVING cnt = 0)",
+    );
+    let (join_type, on, _, right) = root_join(&having_zero);
+    assert_eq!(join_type, JoinType::Anti);
+    assert_eq!(on, [pair("id", CORR_0)]);
+    assert!(
+        matches!(right, SqlPlan::Aggregate { group_by, aggregates, having, .. }
+            if !group_by.is_empty() && !aggregates.is_empty() && !having.is_empty()),
+        "{right:?}"
+    );
+
+    // LIMIT 0 overrides empty-group row emission: keeps Semi join and LIMIT 0.
+    let limit_zero = plan_select_sql(
+        "SELECT u.id FROM users u WHERE EXISTS \
+         (SELECT count(*) FROM orders o WHERE o.cust_id = u.id LIMIT 0)",
+    );
+    let (join_type, on, _, right) = root_join(&limit_zero);
+    assert_eq!(join_type, JoinType::Semi);
+    assert_eq!(on, [pair("id", CORR_0)]);
+    assert!(
+        matches!(right, SqlPlan::Aggregate { limit: 0, .. }),
+        "{right:?}"
+    );
+
+    // Illegal ungrouped column alongside aggregate inside correlated EXISTS is rejected.
+    let bad_ungrouped = try_plan_select_sql(
+        "SELECT u.id FROM users u WHERE EXISTS \
+         (SELECT o.amount, count(*) FROM orders o WHERE o.cust_id = u.id)",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(bad_ungrouped, SqlError::UngroupedColumn { ref column } if column == "o.amount"),
+        "expected UngroupedColumn for o.amount, got {bad_ungrouped:?}"
+    );
+}

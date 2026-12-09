@@ -64,7 +64,7 @@ pub fn bind_aggregate_calls(
 /// that does not exist yet when the clause runs. Replacing it with the
 /// underlying expression lets the aggregate binding below address the column
 /// that does exist.
-fn resolve_select_aliases(
+pub(crate) fn resolve_select_aliases(
     expr: &ast::Expr,
     projection: &[ast::SelectItem],
     functions: &FunctionRegistry,
