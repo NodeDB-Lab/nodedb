@@ -57,10 +57,12 @@ impl CoreLoop {
             if let Err(e) = decode_scan_filters(filters, "columnar DML filter") {
                 return self.response_error(task, e);
             }
+            // Encode a flat per-row array so multi-core `merge_msgpack_arrays`
+            // concatenates per-core payloads cleanly.
             let encoded = if is_update {
-                response_codec::encode(&(Vec::<(Value, Vec<Value>)>::new(), Vec::<i64>::new()))
+                response_codec::encode(&Vec::<(Value, Vec<Value>, i64)>::new())
             } else {
-                response_codec::encode(&(Vec::<Value>::new(), Vec::<i64>::new()))
+                response_codec::encode(&Vec::<(Value, i64)>::new())
             };
             return match encoded {
                 Ok(bytes) => self.response_with_payload(task, bytes),
@@ -78,38 +80,45 @@ impl CoreLoop {
         };
 
         let tid = task.request.tenant_id.as_u64();
-        let payload = if is_update {
-            let resolved = match self.resolve_columnar_update_rows_with_versions(
-                ResolveVersionedUpdateParams {
-                    database_id: task.request.database_id,
-                    tid,
-                    collection,
-                    schema: &schema,
-                    filter_predicates: &filter_predicates,
-                    updates,
-                    rls_write_check,
-                },
-            ) {
-                Ok(resolved) => resolved,
-                Err(e) => return self.response_error(task, e),
+        // Encode a flat per-row array so multi-core `merge_msgpack_arrays`
+        // concatenates per-core payloads cleanly.
+        let payload =
+            if is_update {
+                let (rows, expected_versions) = match self
+                    .resolve_columnar_update_rows_with_versions(ResolveVersionedUpdateParams {
+                        database_id: task.request.database_id,
+                        tid,
+                        collection,
+                        schema: &schema,
+                        filter_predicates: &filter_predicates,
+                        updates,
+                        rls_write_check,
+                    }) {
+                    Ok(resolved) => resolved,
+                    Err(e) => return self.response_error(task, e),
+                };
+                let entries: Vec<(Value, Vec<Value>, i64)> = rows
+                    .into_iter()
+                    .zip(expected_versions)
+                    .map(|((pk, values), expected_version)| (pk, values, expected_version))
+                    .collect();
+                response_codec::encode(&entries)
+            } else {
+                let (pks, expected_versions) = match self
+                    .resolve_columnar_delete_rows_with_versions(ResolveVersionedDeleteParams {
+                        database_id: task.request.database_id,
+                        tid,
+                        collection,
+                        schema: &schema,
+                        filter_predicates: &filter_predicates,
+                        rls_write_check,
+                    }) {
+                    Ok(resolved) => resolved,
+                    Err(e) => return self.response_error(task, e),
+                };
+                let entries: Vec<(Value, i64)> = pks.into_iter().zip(expected_versions).collect();
+                response_codec::encode(&entries)
             };
-            response_codec::encode(&resolved)
-        } else {
-            let resolved = match self.resolve_columnar_delete_rows_with_versions(
-                ResolveVersionedDeleteParams {
-                    database_id: task.request.database_id,
-                    tid,
-                    collection,
-                    schema: &schema,
-                    filter_predicates: &filter_predicates,
-                    rls_write_check,
-                },
-            ) {
-                Ok(resolved) => resolved,
-                Err(e) => return self.response_error(task, e),
-            };
-            response_codec::encode(&resolved)
-        };
 
         match payload {
             Ok(bytes) => self.response_with_payload(task, bytes),
