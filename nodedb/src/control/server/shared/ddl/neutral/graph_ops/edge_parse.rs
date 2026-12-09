@@ -22,6 +22,17 @@ pub(super) fn validate_edge_id_clause(edge_id: &str) -> Result<(), DdlError> {
         .map_err(|e| ddl_err("42601", format!("edge ID is invalid: {e}")))
 }
 
+/// Reject NUL bytes in a graph edge endpoint (`FROM` or `TO`) node identifier.
+pub(super) fn validate_node_id_clause(endpoint: &str, node_id: &str) -> Result<(), DdlError> {
+    if node_id.contains('\0') {
+        return Err(ddl_err(
+            "42601",
+            format!("edge {endpoint} node ID must not contain NUL bytes"),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a user-supplied edge label. Rejects empty, overlong, and
 /// labels containing ASCII control characters (0x00..=0x1F, 0x7F).
 ///
@@ -220,5 +231,8 @@ mod tests {
         assert!(validate_edge_id_clause("").is_ok());
         assert!(validate_edge_id_clause("purchase-001").is_ok());
         assert!(validate_edge_id_clause("bad\0id").is_err());
+        assert!(validate_node_id_clause("FROM", "node-1").is_ok());
+        assert!(validate_node_id_clause("FROM", "bad\0src").is_err());
+        assert!(validate_node_id_clause("TO", "bad\0dst").is_err());
     }
 }
