@@ -8,6 +8,7 @@
 pub mod auth_error;
 pub mod exporter;
 pub mod grpc;
+mod ilp;
 pub mod proto;
 pub mod receiver;
 
