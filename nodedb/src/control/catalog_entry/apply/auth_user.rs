@@ -12,3 +12,10 @@ pub fn put(stored: &StoredAuthUser, catalog: &SystemCatalog) -> crate::Result<()
         )
     })
 }
+
+pub fn delete(id: &str, catalog: &SystemCatalog) -> crate::Result<()> {
+    catalog
+        .delete_auth_user(id)
+        .map(|_| ())
+        .map_err(|e| catalog_err(&format!("delete_auth_user {id}"), e))
+}

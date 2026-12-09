@@ -3,14 +3,25 @@
 //! Post-identity authorization guards: blacklist, transport security, risk,
 //! and rate-limit checks.
 
-use crate::control::security::auth_context::AuthContext;
+use crate::control::security::auth_context::{AuthContext, AuthStatus};
 use crate::control::security::blacklist::store::user_entry_id;
 use crate::control::security::escalation::{
     AuthViolation, ViolationSubject, record_auth_violation,
 };
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::jit::auth_user::namespaced_auth_user_key;
 use crate::control::security::tls_policy::TransportSecurity;
 use crate::control::state::SharedState;
+
+pub(super) fn scoped_auth_user_key(identity: &AuthenticatedIdentity) -> (String, String) {
+    let user_id = user_entry_id(identity.user_id, &identity.username);
+    let scoped_key = namespaced_auth_user_key(
+        identity.tenant_id.as_u64(),
+        identity.auth_user_provider(),
+        &user_id,
+    );
+    (user_id, scoped_key)
+}
 
 /// Check if a user is blacklisted. Returns `Err` if blocked.
 ///
@@ -20,9 +31,13 @@ pub fn check_blacklist(
     identity: &AuthenticatedIdentity,
     peer_addr: &str,
 ) -> crate::Result<()> {
-    // Check user blacklist.
-    let user_id = user_entry_id(identity.user_id, &identity.username);
-    if let Some(entry) = state.blacklist.check_user(&user_id) {
+    // Check user blacklist (raw subject/user_id or canonical namespaced key).
+    let (user_id, scoped_key) = scoped_auth_user_key(identity);
+    if let Some(entry) = state
+        .blacklist
+        .check_user(&user_id)
+        .or_else(|| state.blacklist.check_user(&scoped_key))
+    {
         record_auth_violation(
             state,
             AuthViolation {
@@ -58,34 +73,29 @@ pub fn check_blacklist(
         });
     }
 
-    // Check auth user status (JIT-provisioned users).
-    if let Some(status) = state.auth_users.get_status(&user_id) {
-        let ctx_status = status;
-        if matches!(
-            ctx_status,
-            crate::control::security::auth_context::AuthStatus::Suspended
-                | crate::control::security::auth_context::AuthStatus::Banned
-        ) {
-            // Audit only: this rejection *is* the standing verdict being
-            // enforced, so counting it would let a retry loop advance the
-            // ladder from its own refusals.
-            record_auth_violation(
-                state,
-                AuthViolation {
-                    subject: ViolationSubject::AuditOnly,
-                    tenant_id: Some(identity.tenant_id),
-                    source: peer_addr,
-                    detail: &format!(
-                        "auth user '{}' denied: account {}",
-                        identity.username, ctx_status
-                    ),
-                },
-            );
-            return Err(crate::Error::RejectedAuthz {
-                tenant_id: identity.tenant_id,
-                resource: format!("account {ctx_status}"),
-            });
-        }
+    // Check auth user status (namespaced by tenant and provider/local).
+    if let Some(ctx_status) = state.auth_users.get_status(&scoped_key)
+        && matches!(ctx_status, AuthStatus::Suspended | AuthStatus::Banned)
+    {
+        // Audit only: this rejection *is* the standing verdict being
+        // enforced, so counting it would let a retry loop advance the
+        // ladder from its own refusals.
+        record_auth_violation(
+            state,
+            AuthViolation {
+                subject: ViolationSubject::AuditOnly,
+                tenant_id: Some(identity.tenant_id),
+                source: peer_addr,
+                detail: &format!(
+                    "auth user '{}' denied: account {}",
+                    identity.username, ctx_status
+                ),
+            },
+        );
+        return Err(crate::Error::RejectedAuthz {
+            tenant_id: identity.tenant_id,
+            resource: format!("account {ctx_status}"),
+        });
     }
 
     // Check org status overrides member status.
@@ -344,6 +354,76 @@ mod tests {
         assert!(check_blacklist(&state, &oidc(0, "sub-b"), peer).is_ok());
         // A subject never stands in for a number the identity carries.
         assert!(check_blacklist(&state, &oidc(78, "sub-a"), peer).is_ok());
+    }
+
+    #[test]
+    fn check_blacklist_isolates_auth_user_suspension_by_tenant_and_provider() {
+        use crate::control::security::jit::auth_user::{AuthUserRecord, LOCAL_PROVIDER};
+        use std::collections::HashMap;
+
+        let (state, _dir) = test_state(tls_policy_config(false, "1.2", false));
+        let key_t1_idp_a = namespaced_auth_user_key(1, "https://idp-a.example", "42");
+        state
+            .auth_users
+            .upsert(AuthUserRecord {
+                id: key_t1_idp_a,
+                username: "alice".into(),
+                email: String::new(),
+                tenant_id: 1,
+                provider: "https://idp-a.example".into(),
+                first_seen: 0,
+                last_seen: 0,
+                is_active: false,
+                status: AuthStatus::Suspended,
+                is_external: true,
+                synced_claims: HashMap::new(),
+                escalation_suspensions: 0,
+            })
+            .expect("upsert suspended user");
+
+        let make_id = |tenant_id: u64, method: AuthMethod, provider: Option<&str>| {
+            let mut id = AuthenticatedIdentity::new_regular(
+                42,
+                "alice",
+                TenantId::new(tenant_id),
+                method,
+                vec![Role::ReadWrite],
+                None,
+                DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT]),
+            );
+            if let Some(p) = provider {
+                id = id.with_auth_provider(p);
+            }
+            id
+        };
+
+        assert!(
+            check_blacklist(
+                &state,
+                &make_id(1, AuthMethod::OidcBearer, Some("https://idp-a.example")),
+                "10.0.0.1:1"
+            )
+            .is_err()
+        );
+        assert!(
+            check_blacklist(
+                &state,
+                &make_id(1, AuthMethod::OidcBearer, Some("https://idp-b.example")),
+                "10.0.0.1:1"
+            )
+            .is_ok()
+        );
+        assert!(
+            check_blacklist(
+                &state,
+                &make_id(2, AuthMethod::OidcBearer, Some("https://idp-a.example")),
+                "10.0.0.1:1"
+            )
+            .is_ok()
+        );
+        let local = make_id(1, AuthMethod::ScramSha256, None);
+        assert_eq!(local.auth_user_provider(), LOCAL_PROVIDER);
+        assert!(check_blacklist(&state, &local, "10.0.0.1:1").is_ok());
     }
 
     fn tls_policy_config(enabled: bool, min: &str, reject_cleartext: bool) -> TlsPolicyConfig {

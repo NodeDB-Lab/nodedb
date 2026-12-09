@@ -57,11 +57,18 @@ pub fn current_delivery_identity(
     }
 
     let entry_id = user_entry_id(identity.user_id, &identity.username);
-    if state.blacklist.check_user(&entry_id).is_some() {
+    let scoped_key = crate::control::security::jit::auth_user::namespaced_auth_user_key(
+        identity.tenant_id.as_u64(),
+        identity.auth_user_provider(),
+        &entry_id,
+    );
+    if state.blacklist.check_user(&entry_id).is_some()
+        || state.blacklist.check_user(&scoped_key).is_some()
+    {
         return None;
     }
     if matches!(
-        state.auth_users.get_status(&entry_id),
+        state.auth_users.get_status(&scoped_key),
         Some(AuthStatus::Suspended | AuthStatus::Banned)
     ) {
         return None;

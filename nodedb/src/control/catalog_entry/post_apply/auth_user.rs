@@ -16,3 +16,7 @@ pub fn put(stored: StoredAuthUser, shared: Arc<SharedState>) {
         .escalation
         .hydrate_suspensions(&stored.id, stored.escalation_suspensions);
 }
+
+pub fn delete(id: String, shared: Arc<SharedState>) {
+    shared.auth_users.remove_replicated(&id);
+}

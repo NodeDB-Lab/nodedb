@@ -50,6 +50,13 @@ pub struct AuthenticatedIdentity {
     /// The API key this identity authenticated with. Revoking the key ends the
     /// sessions it opened, and a session rebuilds its identity through the key.
     pub api_key_id: Option<String>,
+    /// Optional permission scope ceiling attached by a scoped API key.
+    /// `None` inherits all owner permissions; `Some(scopes)` caps checks to
+    /// matching `(permission, collection)` pairs even for owners or superusers.
+    pub api_key_scopes: Option<Vec<crate::control::security::apikey::KeyScope>>,
+    /// External identity provider/issuer when authenticated via OIDC bearer.
+    /// `None` represents a local credential or API key account.
+    pub auth_provider: Option<String>,
     /// When a bearer token's session ends, in milliseconds since the epoch, or
     /// `None` for an identity no token bounds. The value is the first instant the
     /// per-request expiry check refuses the token, clock skew included.
@@ -122,6 +129,8 @@ impl AuthenticatedIdentity {
             default_database,
             accessible_databases,
             api_key_id: None,
+            api_key_scopes: None,
+            auth_provider: None,
             token_expiry_ms: None,
         }
     }
@@ -129,6 +138,24 @@ impl AuthenticatedIdentity {
     /// Name the API key this identity authenticated with.
     pub(crate) fn with_api_key_id(mut self, key_id: String) -> Self {
         self.api_key_id = Some(key_id);
+        self
+    }
+
+    /// Attach a permission scope ceiling carried by an API key.
+    pub(crate) fn with_api_key_scopes(
+        mut self,
+        scopes: Vec<crate::control::security::apikey::KeyScope>,
+    ) -> Self {
+        self.api_key_scopes = Some(scopes);
+        self
+    }
+
+    /// Record the verified external provider or issuer for auth-user namespacing.
+    pub(crate) fn with_auth_provider(mut self, provider: impl Into<String>) -> Self {
+        let provider = provider.into();
+        if !provider.is_empty() {
+            self.auth_provider = Some(provider);
+        }
         self
     }
 
@@ -153,6 +180,8 @@ impl AuthenticatedIdentity {
             default_database: principal.default_database,
             accessible_databases: principal.accessible_databases,
             api_key_id: None,
+            api_key_scopes: None,
+            auth_provider: None,
             token_expiry_ms: None,
         }
     }
@@ -183,6 +212,8 @@ impl AuthenticatedIdentity {
             default_database,
             accessible_databases,
             api_key_id: None,
+            api_key_scopes: None,
+            auth_provider: None,
             token_expiry_ms: None,
         }
     }
@@ -244,6 +275,51 @@ impl AuthenticatedIdentity {
         self.authority.is_superuser || self.accessible_databases.contains(db)
     }
 
+    /// Returns `true` if the API key scope ceiling allows `permission` on `collection`.
+    ///
+    /// Returns `true` when no API key scope ceiling is attached (`api_key_scopes == None`).
+    /// When `Some(scopes)` is present, at least one entry must match both the requested
+    /// permission and collection (with `"*"` wildcard support).
+    pub fn allows_api_key_scope(
+        &self,
+        permission: super::Permission,
+        collection: Option<&str>,
+    ) -> bool {
+        let Some(scopes) = &self.api_key_scopes else {
+            return true;
+        };
+        let perm_name = permission_name(permission);
+        scopes.iter().any(|scope| {
+            let perm_ok =
+                scope.permission == "*" || scope.permission.eq_ignore_ascii_case(perm_name);
+            if !perm_ok {
+                return false;
+            }
+            match collection {
+                None => true,
+                Some(target) => {
+                    scope.collection == "*"
+                        || scope.collection == target
+                        || (target.starts_with("tenant:") && scope.collection == "tenant:*")
+                }
+            }
+        })
+    }
+
+    /// Canonical provider namespace for `_system.auth_users` records belonging to this identity.
+    pub fn auth_user_provider(&self) -> &str {
+        if let Some(ref provider) = self.auth_provider
+            && !provider.is_empty()
+        {
+            return provider.as_str();
+        }
+        if matches!(self.auth_method, AuthMethod::OidcBearer) {
+            "external"
+        } else {
+            crate::control::security::jit::auth_user::LOCAL_PROVIDER
+        }
+    }
+
     /// Derive the appropriate `DatabaseSet` for a superuser identity.
     ///
     /// Superusers receive `DatabaseSet::All`; regular users start with
@@ -254,6 +330,20 @@ impl AuthenticatedIdentity {
         } else {
             DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT])
         }
+    }
+}
+
+fn permission_name(permission: super::Permission) -> &'static str {
+    match permission {
+        super::Permission::Read => "read",
+        super::Permission::Write => "write",
+        super::Permission::Create => "create",
+        super::Permission::Drop => "drop",
+        super::Permission::Alter => "alter",
+        super::Permission::Admin => "admin",
+        super::Permission::Monitor => "monitor",
+        super::Permission::Execute => "execute",
+        super::Permission::Backup => "backup",
     }
 }
 
@@ -317,5 +407,37 @@ mod tests {
         let id = test_identity(vec![Role::ReadOnly], false);
         assert!(id.can_access_database(DatabaseId::DEFAULT));
         assert!(!id.can_access_database(DatabaseId::new(99)));
+    }
+
+    #[test]
+    fn api_key_scope_ceiling_restricts_superuser_and_owner_permissions() {
+        use crate::control::security::apikey::KeyScope;
+
+        let unrestricted = test_identity(vec![], true);
+        assert!(unrestricted.allows_api_key_scope(super::super::Permission::Write, Some("users")));
+
+        let restricted = test_identity(vec![], true).with_api_key_scopes(vec![
+            KeyScope {
+                permission: "read".into(),
+                collection: "users".into(),
+            },
+            KeyScope {
+                permission: "backup".into(),
+                collection: "tenant:1".into(),
+            },
+        ]);
+        assert!(restricted.allows_api_key_scope(super::super::Permission::Read, Some("users")));
+        assert!(restricted.allows_api_key_scope(super::super::Permission::Read, None));
+        assert!(!restricted.allows_api_key_scope(super::super::Permission::Read, Some("orders")));
+        assert!(!restricted.allows_api_key_scope(super::super::Permission::Write, Some("users")));
+        assert!(
+            restricted.allows_api_key_scope(super::super::Permission::Backup, Some("tenant:1"))
+        );
+        assert!(
+            !restricted.allows_api_key_scope(super::super::Permission::Backup, Some("tenant:2"))
+        );
+
+        let empty_ceiling = test_identity(vec![], true).with_api_key_scopes(Vec::new());
+        assert!(!empty_ceiling.allows_api_key_scope(super::super::Permission::Read, None));
     }
 }

@@ -33,6 +33,9 @@ pub(super) enum SecurityEntry<'a> {
         key_id: &'a str,
     },
     PutAuthUser(&'a StoredAuthUser),
+    DeleteAuthUser {
+        id: &'a str,
+    },
     PutRlsPolicy(&'a StoredRlsPolicy),
     DeleteRlsPolicy {
         tenant_id: u64,
@@ -93,6 +96,9 @@ pub(super) fn apply_security_sync(entry: SecurityEntry<'_>, shared: &Arc<SharedS
             api_key::revoke(key_id.to_owned(), Arc::clone(shared));
         }
         SecurityEntry::PutAuthUser(stored) => auth_user::put(stored.clone(), Arc::clone(shared)),
+        SecurityEntry::DeleteAuthUser { id } => {
+            auth_user::delete(id.to_owned(), Arc::clone(shared));
+        }
         SecurityEntry::PutRlsPolicy(stored) => rls::put(stored.clone(), Arc::clone(shared)),
         SecurityEntry::DeleteRlsPolicy {
             tenant_id,

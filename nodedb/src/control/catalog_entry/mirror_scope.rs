@@ -117,7 +117,7 @@ impl CatalogEntry {
             | Self::DeleteRole { .. }
             | Self::PutApiKey(_)
             | Self::RevokeApiKey { .. }
-            | Self::PutAuthUser(_)
+            | Self::PutAuthUser(_) | Self::DeleteAuthUser { .. }
             | Self::PutTenant(_)
             | Self::PutTenantWithAdmin { .. }
             | Self::DeleteTenant { .. }

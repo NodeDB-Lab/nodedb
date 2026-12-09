@@ -38,6 +38,7 @@ impl CatalogEntry {
             Self::PutApiKey(_) => "put_api_key",
             Self::RevokeApiKey { .. } => "revoke_api_key",
             Self::PutAuthUser(_) => "put_auth_user",
+            Self::DeleteAuthUser { .. } => "delete_auth_user",
             Self::PutMaterializedView(_) => "put_materialized_view",
             Self::DeleteMaterializedView { .. } => "delete_materialized_view",
             Self::PutStreamingMaterializedView(_) => "put_streaming_materialized_view",

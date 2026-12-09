@@ -44,7 +44,7 @@ const INVALID_BEARER_TOKEN: &str = "invalid bearer token";
 pub enum UpgradeAuthResult {
     /// Authentication succeeded; session may proceed.
     Authenticated {
-        identity: AuthenticatedIdentity,
+        identity: Box<AuthenticatedIdentity>,
         /// Seconds until token expires (for refresh scheduling).
         expires_in_secs: u64,
     },
@@ -70,7 +70,7 @@ pub async fn validate_upgrade_token(
             expires_in_secs: identity
                 .token_expiry_ms
                 .map_or(0, |expiry_ms| remaining_secs(expiry_ms, now_epoch_ms())),
-            identity,
+            identity: Box::new(identity),
         },
         None => UpgradeAuthResult::Rejected {
             reason: INVALID_BEARER_TOKEN,

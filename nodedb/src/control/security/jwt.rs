@@ -295,6 +295,7 @@ impl JwtValidator {
             ExternalClaims {
                 user_id: claims.user_id,
                 subject: &claims.sub,
+                provider: &claims.iss,
                 role_names: &claims.roles,
                 asserted_superuser: claims.is_superuser,
             },

@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, info};
 
-use super::auth_user::{AuthUserRecord, AuthUserStore};
+use super::auth_user::{AuthUserRecord, AuthUserStore, namespaced_auth_user_key};
 use crate::control::security::auth_context::AuthStatus;
 use crate::control::security::jwt::JwtClaims;
 
@@ -55,31 +55,38 @@ pub fn provision_from_jwt(
     config: &JitConfig,
     org_store: Option<&crate::control::security::org::store::OrgStore>,
 ) -> crate::Result<AuthStatus> {
-    let user_id = if claims.user_id != 0 {
+    let subject_id = if claims.user_id != 0 {
         claims.user_id.to_string()
     } else {
         claims.sub.clone()
     };
 
-    if user_id.is_empty() {
+    if subject_id.is_empty() {
         return Err(crate::Error::BadRequest {
             detail: "JWT has no user identifier (sub or user_id claim)".into(),
         });
     }
 
-    // Check if user already exists.
-    if let Some(existing) = store.get(&user_id) {
+    let provider = if provider_name.is_empty() {
+        "external"
+    } else {
+        provider_name
+    };
+    let scoped_id = namespaced_auth_user_key(tenant_id.as_u64(), provider, &subject_id);
+
+    // Check if user already exists for this (tenant, provider, subject).
+    if let Some(existing) = store.get(&scoped_id) {
         // User exists — check if active.
         if !existing.is_active {
             return Ok(existing.status); // Deactivated → caller denies.
         }
 
         // Update last_seen.
-        store.touch(&user_id)?;
+        store.touch(&scoped_id)?;
 
         // Sync claims if enabled.
         if config.sync_claims {
-            sync_claims(store, &user_id, claims)?;
+            sync_claims(store, &scoped_id, claims)?;
         }
 
         return Ok(existing.status);
@@ -112,11 +119,11 @@ pub fn provision_from_jwt(
         .to_string();
 
     let record = AuthUserRecord {
-        id: user_id.clone(),
+        id: scoped_id.clone(),
         username,
         email,
         tenant_id: tenant_id.as_u64(),
-        provider: provider_name.into(),
+        provider: provider.into(),
         first_seen: now,
         last_seen: now,
         is_active: true,
@@ -128,8 +135,9 @@ pub fn provision_from_jwt(
 
     store.upsert(record)?;
     info!(
-        user_id = %user_id,
-        provider = %provider_name,
+        user_id = %scoped_id,
+        subject_id = %subject_id,
+        provider = %provider,
         tenant_id = tenant_id.as_u64(),
         "JIT user provisioned"
     );
@@ -151,11 +159,11 @@ pub fn provision_from_jwt(
             // JIT create org if needed.
             org_store.ensure_org(org_id, tenant_id.as_u64())?;
             // Add membership (idempotent — upsert pattern).
-            let _ = org_store.add_member(org_id, &user_id, "member");
+            let _ = org_store.add_member(org_id, &subject_id, "member");
         }
 
         if !org_ids.is_empty() {
-            debug!(user_id = %user_id, orgs = ?org_ids, "JIT org memberships populated");
+            debug!(user_id = %subject_id, orgs = ?org_ids, "JIT org memberships populated");
         }
     }
 
@@ -260,9 +268,9 @@ mod tests {
         let status =
             provision_from_jwt(&store, &claims, "test", TenantId::new(1), &config, None).unwrap();
         assert_eq!(status, AuthStatus::Active);
-        assert!(store.is_active("42"));
+        assert!(store.is_active_for(1, "test", "42"));
 
-        let user = store.get("42").unwrap();
+        let user = store.get_for(1, "test", "42").unwrap();
         assert_eq!(user.username, "alice");
         assert_eq!(user.email, "test@example.com");
         assert_eq!(user.provider, "test");
@@ -280,7 +288,7 @@ mod tests {
         let status =
             provision_from_jwt(&store, &claims, "test", TenantId::new(1), &config, None).unwrap();
         assert_eq!(status, AuthStatus::Active);
-        assert!(store.get("99").is_none()); // Not created.
+        assert!(store.get_for(1, "test", "99").is_none()); // Not created.
     }
 
     #[test]
@@ -296,7 +304,9 @@ mod tests {
         provision_from_jwt(&store, &claims, "test", TenantId::new(1), &config, None).unwrap();
 
         // Deactivate.
-        store.deactivate("42").unwrap();
+        store
+            .deactivate(&namespaced_auth_user_key(1, "test", "42"))
+            .unwrap();
 
         // Second auth → returns Suspended status.
         let status =
@@ -314,7 +324,10 @@ mod tests {
 
         let claims1 = test_claims("alice", 42);
         provision_from_jwt(&store, &claims1, "test", TenantId::new(1), &config, None).unwrap();
-        assert_eq!(store.get("42").unwrap().email, "test@example.com");
+        assert_eq!(
+            store.get_for(1, "test", "42").unwrap().email,
+            "test@example.com"
+        );
 
         // Second auth with changed email.
         let mut claims2 = test_claims("alice", 42);
@@ -322,6 +335,42 @@ mod tests {
             .extra
             .insert("email".into(), serde_json::json!("alice@new.com"));
         provision_from_jwt(&store, &claims2, "test", TenantId::new(1), &config, None).unwrap();
-        assert_eq!(store.get("42").unwrap().email, "alice@new.com");
+        assert_eq!(
+            store.get_for(1, "test", "42").unwrap().email,
+            "alice@new.com"
+        );
+    }
+
+    #[test]
+    fn same_subject_across_tenants_and_providers_never_collides() {
+        let store = AuthUserStore::new();
+        let config = JitConfig {
+            enabled: true,
+            sync_claims: true,
+        };
+
+        let claims = test_claims("shared-sub", 0);
+        provision_from_jwt(&store, &claims, "idp-a", TenantId::new(1), &config, None).unwrap();
+        provision_from_jwt(&store, &claims, "idp-b", TenantId::new(1), &config, None).unwrap();
+        provision_from_jwt(&store, &claims, "idp-a", TenantId::new(2), &config, None).unwrap();
+
+        assert_eq!(store.count(), 3);
+
+        // Deactivating (tenant 1, idp-a, shared-sub) does not block tenant 2 or idp-b.
+        store
+            .deactivate(&namespaced_auth_user_key(1, "idp-a", "shared-sub"))
+            .unwrap();
+        assert_eq!(
+            provision_from_jwt(&store, &claims, "idp-a", TenantId::new(1), &config, None).unwrap(),
+            AuthStatus::Suspended
+        );
+        assert_eq!(
+            provision_from_jwt(&store, &claims, "idp-b", TenantId::new(1), &config, None).unwrap(),
+            AuthStatus::Active
+        );
+        assert_eq!(
+            provision_from_jwt(&store, &claims, "idp-a", TenantId::new(2), &config, None).unwrap(),
+            AuthStatus::Active
+        );
     }
 }

@@ -16,6 +16,7 @@ static EXTERNAL_SUPERUSER_WARNING: Once = Once::new();
 pub(crate) struct ExternalClaims<'a> {
     pub(crate) user_id: u64,
     pub(crate) subject: &'a str,
+    pub(crate) provider: &'a str,
     pub(crate) role_names: &'a [String],
     pub(crate) asserted_superuser: bool,
 }
@@ -67,6 +68,11 @@ pub(crate) fn identity_from_external_claims(
     } else {
         claims.subject.to_owned()
     };
+    let provider = if claims.provider.is_empty() {
+        "external"
+    } else {
+        claims.provider
+    };
     AuthenticatedIdentity::new_regular(
         claims.user_id,
         username,
@@ -76,6 +82,7 @@ pub(crate) fn identity_from_external_claims(
         binding.default_database,
         binding.accessible_databases,
     )
+    .with_auth_provider(provider)
 }
 
 /// Parse externally supplied role names while enforcing NodeDB's privilege ceiling.
@@ -125,6 +132,7 @@ mod tests {
             ExternalClaims {
                 user_id: 7,
                 subject: "external",
+                provider: "https://idp.example.com",
                 role_names: &roles,
                 asserted_superuser: true,
             },
@@ -132,6 +140,10 @@ mod tests {
         );
 
         assert_eq!(identity.tenant_id, TenantId::new(42));
+        assert_eq!(
+            identity.auth_provider.as_deref(),
+            Some("https://idp.example.com")
+        );
         assert!(!identity.is_superuser());
         assert!(!identity.roles.contains(&Role::Superuser));
         assert!(identity.roles.contains(&Role::ReadWrite));
@@ -162,6 +174,7 @@ mod tests {
                 ExternalClaims {
                     user_id: 7,
                     subject: &subject,
+                    provider: "https://idp.example.com",
                     role_names: &role_names,
                     asserted_superuser,
                 },

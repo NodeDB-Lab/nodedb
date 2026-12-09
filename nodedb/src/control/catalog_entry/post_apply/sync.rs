@@ -155,6 +155,7 @@ pub fn apply_post_apply_side_effects_sync(entry: &CatalogEntry, shared: &Arc<Sha
         CatalogEntry::PutApiKey(stored) => security(S::PutApiKey(stored), shared),
         CatalogEntry::RevokeApiKey { key_id } => security(S::RevokeApiKey { key_id }, shared),
         CatalogEntry::PutAuthUser(stored) => security(S::PutAuthUser(stored), shared),
+        CatalogEntry::DeleteAuthUser { id } => security(S::DeleteAuthUser { id }, shared),
         CatalogEntry::PutRlsPolicy(stored) => security(S::PutRlsPolicy(stored), shared),
         CatalogEntry::DeleteRlsPolicy {
             tenant_id,

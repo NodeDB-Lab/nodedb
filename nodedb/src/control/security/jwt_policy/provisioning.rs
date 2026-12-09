@@ -60,6 +60,7 @@ pub fn provision_and_check_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::security::jit::auth_user::namespaced_auth_user_key;
 
     fn claims_with_email(email: &str) -> JwtClaims {
         let mut extra = std::collections::HashMap::new();
@@ -101,7 +102,8 @@ mod tests {
         )
         .expect("a verified token must not be refused when JIT is off");
 
-        assert!(store.get("42").is_none());
+        assert!(store.get_for(1, "https://idp.example.com", "42").is_none());
+        assert_eq!(store.count(), 0);
     }
 
     #[test]
@@ -116,7 +118,9 @@ mod tests {
         )
         .expect("first sight of a verified subject must provision it");
 
-        let user = store.get("42").expect("record provisioned");
+        let user = store
+            .get_for(1, "https://idp.example.com", "42")
+            .expect("record provisioned");
         assert_eq!(user.email, "alice@example.com");
         assert_eq!(user.provider, "https://idp.example.com");
         assert_eq!(user.tenant_id, 1);
@@ -145,7 +149,10 @@ mod tests {
         .expect("second request");
 
         assert_eq!(
-            store.get("42").expect("record").email,
+            store
+                .get_for(1, "https://idp.example.com", "42")
+                .expect("record")
+                .email,
             "alice@new.example.com"
         );
     }
@@ -173,7 +180,13 @@ mod tests {
         )
         .expect("second request");
 
-        assert_eq!(store.get("42").expect("record").email, "alice@example.com");
+        assert_eq!(
+            store
+                .get_for(1, "https://idp.example.com", "42")
+                .expect("record")
+                .email,
+            "alice@example.com"
+        );
     }
 
     #[test]
@@ -188,7 +201,13 @@ mod tests {
             TenantId::new(1),
         )
         .expect("provision");
-        store.deactivate("42").expect("deactivate");
+        store
+            .deactivate(&namespaced_auth_user_key(
+                1,
+                "https://idp.example.com",
+                "42",
+            ))
+            .expect("deactivate");
 
         assert!(
             provision_and_check_status(
@@ -199,6 +218,17 @@ mod tests {
                 TenantId::new(1),
             )
             .is_err()
+        );
+        // Same subject on another tenant remains independent.
+        assert!(
+            provision_and_check_status(
+                &store,
+                None,
+                &cfg,
+                &claims_with_email("alice@example.com"),
+                TenantId::new(2),
+            )
+            .is_ok()
         );
     }
 }

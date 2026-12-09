@@ -172,6 +172,7 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
         CatalogEntry::PutApiKey(stored) => api_key::put(stored, catalog),
         CatalogEntry::RevokeApiKey { key_id } => api_key::revoke(key_id, catalog),
         CatalogEntry::PutAuthUser(stored) => auth_user::put(stored, catalog),
+        CatalogEntry::DeleteAuthUser { id } => auth_user::delete(id, catalog),
         CatalogEntry::PutMaterializedView(stored) => materialized_view::put(stored, catalog),
         CatalogEntry::DeleteMaterializedView {
             database_id,

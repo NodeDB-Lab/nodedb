@@ -358,6 +358,7 @@ pub async fn run_post_apply_async_side_effects(
         | CatalogEntry::RevokeApiKey { .. }
         // The auth-user cache install is synchronous, in `sync.rs`.
         | CatalogEntry::PutAuthUser(_)
+        | CatalogEntry::DeleteAuthUser { .. }
         | CatalogEntry::PutMaterializedView(_)
         | CatalogEntry::PutStreamingMaterializedView(_)
         | CatalogEntry::DeleteStreamingMaterializedView { .. }
