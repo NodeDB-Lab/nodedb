@@ -27,7 +27,7 @@ use crate::swim::membership::{MembershipList, MergeOutcome};
 use crate::swim::subscriber::MembershipSubscriber;
 use crate::swim::wire::{Ack, Ping, PingReq, ProbeId, SwimMessage};
 
-use super::probe_round::{InflightProbes, ProbeOutcome, ProbeRound};
+use super::probe_round::{InflightProbes, OwnedInflightGuard, ProbeOutcome, ProbeRound};
 use super::round_slot::RoundSlot;
 use super::scheduler::ProbeScheduler;
 use super::suspicion::SuspicionTimer;
@@ -305,7 +305,9 @@ impl FailureDetector {
                     );
                 }
             }
-            Err(_) => {}
+            Err(e) => {
+                tracing::debug!(error = %e, "swim probe round failed");
+            }
         }
     }
 
@@ -423,11 +425,11 @@ impl FailureDetector {
         let Ok(forward_rx) = self.inflight.register(forward_id).await else {
             return;
         };
+        let forward_guard = OwnedInflightGuard::new(Arc::clone(&self.inflight), forward_id);
 
         let local_node = self.membership.local_node_id().clone();
         let local_inc = *self.local_incarnation.lock().await;
         let transport = Arc::clone(&self.transport);
-        let inflight = Arc::clone(&self.inflight);
         let dissemination = Arc::clone(&self.dissemination);
         let timeout_dur = self.cfg.probe_timeout;
         let max_piggyback = self.cfg.max_piggyback;
@@ -436,6 +438,7 @@ impl FailureDetector {
         let original_probe_id = req.probe_id;
 
         tokio::spawn(async move {
+            let _guard = forward_guard;
             // Merge echoed refutations into the forwarded ping piggyback.
             let mut fwd_piggyback = dissemination.take_for_message(max_piggyback, fanout);
             for r in refutations {
@@ -457,22 +460,18 @@ impl FailureDetector {
                 )
                 .await;
             if send_res.is_err() {
-                inflight.forget(forward_id).await;
                 return;
             }
-            match tokio::time::timeout(timeout_dur, forward_rx).await {
-                Ok(Ok(SwimMessage::Ack(ack))) => {
-                    let relay = SwimMessage::Ack(Ack {
-                        probe_id: original_probe_id,
-                        from: ack.from,
-                        incarnation: ack.incarnation,
-                        piggyback: dissemination.take_for_message(max_piggyback, fanout),
-                    });
-                    let _ = transport.send(requester_addr, relay).await;
-                }
-                _ => {
-                    inflight.forget(forward_id).await;
-                }
+            if let Ok(Ok(SwimMessage::Ack(ack))) =
+                tokio::time::timeout(timeout_dur, forward_rx).await
+            {
+                let relay = SwimMessage::Ack(Ack {
+                    probe_id: original_probe_id,
+                    from: ack.from,
+                    incarnation: ack.incarnation,
+                    piggyback: dissemination.take_for_message(max_piggyback, fanout),
+                });
+                let _ = transport.send(requester_addr, relay).await;
             }
         });
     }
