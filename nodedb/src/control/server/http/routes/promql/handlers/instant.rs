@@ -68,6 +68,7 @@ pub async fn instant_query(
         series: series.into(),
         timestamp_ms: ts_ms,
         lookback_ms,
+        max_points_per_series: tuning.max_points_per_series,
     };
     match promql::evaluate_instant(&ctx, &expr) {
         Ok(value) => (rl, prom_success(value)).into_response(),

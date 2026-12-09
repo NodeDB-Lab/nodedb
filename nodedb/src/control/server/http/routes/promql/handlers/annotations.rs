@@ -43,12 +43,8 @@ pub async fn annotations(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let now = now_ms();
-    let from_ms = match range_bound(&body, "/range/from", 0) {
-        Ok(ms) => ms,
-        Err(e) => return promql_error(&e).into_response(),
-    };
-    let to_ms = match range_bound(&body, "/range/to", now) {
-        Ok(ms) => ms,
+    let (from_ms, to_ms) = match parse_annotation_range(&body, now) {
+        Ok(bounds) => bounds,
         Err(e) => return promql_error(&e).into_response(),
     };
 
@@ -72,6 +68,9 @@ pub async fn annotations(
     };
 
     let tuning = &state.shared.tuning.promql;
+    if let Err(e) = validate_annotation_steps(from_ms, to_ms, tuning.max_points_per_series) {
+        return promql_error(&e).into_response();
+    }
     let lookback_ms = tuning.lookback_delta_ms;
     let scope = ReadScope::new(&state.shared, &identity.0, database_id);
     let mut budget = SampleBudget::new(tuning.max_samples);
@@ -84,6 +83,7 @@ pub async fn annotations(
         series: series.into(),
         timestamp_ms: to_ms,
         lookback_ms,
+        max_points_per_series: tuning.max_points_per_series,
     };
     let matrix = match promql::evaluate_range(&ctx, &expr, from_ms, to_ms, ANNOTATION_STEP_MS) {
         Ok(promql::Value::Matrix(matrix)) => matrix,
@@ -96,8 +96,7 @@ pub async fn annotations(
         let title = rs
             .labels
             .get("__name__")
-            .cloned()
-            .unwrap_or_else(|| "annotation".into());
+            .map_or("annotation", String::as_str);
         let tags: Vec<String> = rs
             .labels
             .iter()
@@ -124,6 +123,28 @@ pub async fn annotations(
         )
         .into_response(),
     }
+}
+
+/// Parse `/range/from` and `/range/to` and enforce `from_ms <= to_ms`.
+fn parse_annotation_range(body: &serde_json::Value, now: i64) -> Result<(i64, i64), PromqlError> {
+    let from_ms = range_bound(body, "/range/from", 0)?;
+    let to_ms = range_bound(body, "/range/to", now)?;
+    if from_ms > to_ms {
+        return Err(PromqlError::BadParameter {
+            param: "range.to".to_owned(),
+            detail: "range.to must not be before range.from".to_owned(),
+        });
+    }
+    Ok((from_ms, to_ms))
+}
+
+/// Enforce `max_points_per_series` for annotation range evaluation.
+fn validate_annotation_steps(
+    from_ms: i64,
+    to_ms: i64,
+    max_points_per_series: usize,
+) -> Result<usize, PromqlError> {
+    promql::check_range_points(from_ms, to_ms, ANNOTATION_STEP_MS, max_points_per_series)
 }
 
 /// A range bound of the annotation request: epoch milliseconds, Unix
@@ -173,5 +194,30 @@ mod tests {
         assert_eq!(range_bound(&body, "/range/missing", 7).unwrap(), 7);
         let bad = serde_json::json!({ "range": { "from": "yesterday" } });
         assert!(range_bound(&bad, "/range/from", 0).is_err());
+    }
+
+    #[test]
+    fn annotation_range_rejects_reversed_bounds_and_excess_steps() {
+        let reversed = serde_json::json!({
+            "range": { "from": "5000", "to": "1000" }
+        });
+        assert!(matches!(
+            parse_annotation_range(&reversed, 10_000),
+            Err(PromqlError::BadParameter { .. })
+        ));
+
+        let ordered = serde_json::json!({
+            "range": { "from": "0", "to": "180000" }
+        });
+        let (from_ms, to_ms) = parse_annotation_range(&ordered, 0).unwrap();
+        assert_eq!(validate_annotation_steps(from_ms, to_ms, 4).unwrap(), 4);
+        assert!(matches!(
+            validate_annotation_steps(from_ms, to_ms, 3),
+            Err(PromqlError::TooManyPoints { limit: 3 })
+        ));
+        assert!(matches!(
+            validate_annotation_steps(i64::MIN, i64::MAX, 100),
+            Err(PromqlError::TooManyPoints { limit: 100 })
+        ));
     }
 }
