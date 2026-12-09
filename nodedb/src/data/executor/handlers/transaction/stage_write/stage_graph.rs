@@ -15,7 +15,7 @@ use nodedb_physical::physical_plan::{BatchEdge, GraphOp};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::transaction::overlay::{GraphCollKey, GraphTxnOverlay};
+use crate::data::executor::handlers::transaction::overlay::GraphCollKey;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 use nodedb_types::RowIdentity;
@@ -110,33 +110,35 @@ impl CoreLoop {
                 valid_from_ms,
                 valid_until_ms,
             } => {
-                if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(edge_id) {
-                    return self.response_error(task, e);
-                }
-                if let Err(e) = crate::data::executor::row_image_limit::check_edge(
-                    collection.as_str(),
-                    src_id,
-                    label,
-                    dst_id,
-                    properties,
-                ) {
+                if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(edge_id)
+                    .or_else(|_| {
+                        crate::data::executor::row_image_limit::check_edge(
+                            collection.as_str(),
+                            src_id,
+                            label,
+                            dst_id,
+                            properties,
+                        )
+                    })
+                {
                     return self.response_error(task, e);
                 }
                 let coll_key = graph_coll_key(task, tid, collection.as_str());
+                let valid = crate::data::executor::handlers::transaction::overlay::EdgeValidTime {
+                    valid_from_ms: *valid_from_ms,
+                    valid_until_ms: *valid_until_ms,
+                };
                 let staged = self
                     .tag_staged_edge(txn_id, &coll_key, src_id, label, dst_id, edge_id)
                     .and_then(|()| {
                         self.graph_txn_overlay_mut(txn_id)
                             .stage_edge_put_bound_with_id(
-                            coll_key,
-                            (src_id, label, dst_id, edge_id),
-                            (*src_surrogate, *dst_surrogate),
-                            properties.clone(),
-                            crate::data::executor::handlers::transaction::overlay::EdgeValidTime {
-                                valid_from_ms: *valid_from_ms,
-                                valid_until_ms: *valid_until_ms,
-                            },
-                        )
+                                coll_key,
+                                (src_id, label, dst_id, edge_id),
+                                (*src_surrogate, *dst_surrogate),
+                                properties.clone(),
+                                valid,
+                            )
                     });
                 match staged {
                     Ok(()) => self.stage_count_response(task, 1),
@@ -150,6 +152,7 @@ impl CoreLoop {
                 label,
                 dst_id,
                 edge_id,
+                rls_write_check,
                 ..
             } => {
                 if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(edge_id) {
@@ -162,6 +165,7 @@ impl CoreLoop {
                     txn_id,
                     coll_key,
                     (collection.as_str(), src_id, label, dst_id, edge_id),
+                    rls_write_check,
                 ) {
                     Ok(existed) => self.stage_count_response(task, usize::from(existed)),
                     Err(e) => self.response_error(task, e),
@@ -294,6 +298,10 @@ impl CoreLoop {
         }
         for edge in edges {
             let coll_key = graph_coll_key(task, tid, edge.collection.as_str());
+            let valid = crate::data::executor::handlers::transaction::overlay::EdgeValidTime {
+                valid_from_ms: edge.valid_from_ms,
+                valid_until_ms: edge.valid_until_ms,
+            };
             let staged = self
                 .tag_staged_edge(
                     txn_id,
@@ -304,17 +312,14 @@ impl CoreLoop {
                     &edge.edge_id,
                 )
                 .and_then(|()| {
-                    let overlay: &mut GraphTxnOverlay = self.graph_txn_overlay_mut(txn_id);
-                    overlay.stage_edge_put_bound_with_id(
-                        coll_key,
-                        (&edge.src_id, &edge.label, &edge.dst_id, &edge.edge_id),
-                        (edge.src_surrogate, edge.dst_surrogate),
-                        edge.properties.clone(),
-                        crate::data::executor::handlers::transaction::overlay::EdgeValidTime {
-                            valid_from_ms: edge.valid_from_ms,
-                            valid_until_ms: edge.valid_until_ms,
-                        },
-                    )
+                    self.graph_txn_overlay_mut(txn_id)
+                        .stage_edge_put_bound_with_id(
+                            coll_key,
+                            (&edge.src_id, &edge.label, &edge.dst_id, &edge.edge_id),
+                            (edge.src_surrogate, edge.dst_surrogate),
+                            edge.properties.clone(),
+                            valid,
+                        )
                 });
             if let Err(e) = staged {
                 return self.response_error(task, e);
@@ -335,6 +340,7 @@ impl CoreLoop {
                 return self.response_error(task, e);
             }
         }
+        let batch_check = nodedb_types::RlsWriteCheck::decided_earlier_in_request();
         let mut removed: usize = 0;
         for edge in edges {
             let coll_key = graph_coll_key(task, tid, edge.collection.as_str());
@@ -350,6 +356,7 @@ impl CoreLoop {
                     &edge.dst_id,
                     &edge.edge_id,
                 ),
+                &batch_check,
             ) {
                 Ok(true) => removed += 1,
                 Ok(false) => {}
@@ -359,10 +366,8 @@ impl CoreLoop {
         self.stage_count_response(task, removed)
     }
 
-    /// Stage one edge delete. Returns whether the edge existed: this
-    /// transaction's own overlay wins when it has already touched the edge,
-    /// otherwise the durable edge store answers, exactly like every other
-    /// stage handler's real affected-count computation.
+    /// Stage one edge delete after enforcing `rls_write_check` against the
+    /// visible pre-image (`overlay` if staged, else `edge_store`).
     fn stage_one_edge_delete(
         &mut self,
         task: &ExecutionTask,
@@ -370,27 +375,44 @@ impl CoreLoop {
         txn_id: TxnId,
         coll_key: GraphCollKey,
         (collection, src, label, dst, edge_id): (&str, &str, &str, &str, &str),
+        rls_write_check: &nodedb_types::RlsWriteCheck,
     ) -> crate::Result<bool> {
+        let (staged_presence, pre_image) = match self.graph_txn_overlays.get(&txn_id) {
+            Some(overlay) => {
+                let presence =
+                    overlay.staged_edge_presence_with_id(&coll_key, src, label, dst, edge_id)?;
+                let props = match presence {
+                    Some(true) => overlay
+                        .staged_edge_properties_with_id(&coll_key, src, label, dst, edge_id)?,
+                    Some(false) | None => None,
+                };
+                (presence, props)
+            }
+            None => (None, None),
+        };
+        let pre_image = match staged_presence {
+            Some(_) => pre_image,
+            None => self.edge_store.get_edge_with_id(
+                task.request.database_id.as_u64(),
+                TenantId::new(tid),
+                collection,
+                src,
+                label,
+                dst,
+                edge_id,
+            )?,
+        };
+        crate::data::executor::handlers::rls_write_gate::admit_edge_properties(
+            rls_write_check,
+            pre_image.as_deref(),
+            tid,
+            collection,
+            &self.crs_context(),
+        )?;
         self.tag_staged_edge(txn_id, &coll_key, src, label, dst, edge_id)?;
-        let overlay: &mut GraphTxnOverlay = self.graph_txn_overlay_mut(txn_id);
-        let staged_presence =
-            overlay.staged_edge_presence_with_id(&coll_key, src, label, dst, edge_id)?;
-        overlay.stage_edge_delete_with_id(coll_key, src, label, dst, edge_id)?;
-        match staged_presence {
-            Some(existed) => Ok(existed),
-            None => Ok(self
-                .edge_store
-                .get_edge_with_id(
-                    task.request.database_id.as_u64(),
-                    TenantId::new(tid),
-                    collection,
-                    src,
-                    label,
-                    dst,
-                    edge_id,
-                )?
-                .is_some()),
-        }
+        self.graph_txn_overlay_mut(txn_id)
+            .stage_edge_delete_with_id(coll_key, src, label, dst, edge_id)?;
+        Ok(pre_image.is_some())
     }
 
     /// Stage a node-label remove. Returns whether the node existed: it
@@ -711,6 +733,160 @@ mod tests {
                 label: "Over".into(),
                 limit: NODE_LABEL_LIMIT,
             })
+        );
+    }
+
+    fn owner_predicate(owner: &str) -> nodedb_types::RlsWriteCheck {
+        let filter = crate::bridge::scan_filter::ScanFilter {
+            field: "owner".into(),
+            op: crate::bridge::scan_filter::FilterOp::Eq,
+            value: nodedb_types::Value::String(owner.into()),
+            clauses: Vec::new(),
+            expr: None,
+        };
+        nodedb_types::RlsWriteCheck::from_injected(
+            zerompk::to_msgpack_vec(&vec![filter]).expect("encode filter"),
+        )
+    }
+
+    fn owner_edge_props(owner: &str) -> Vec<u8> {
+        nodedb_types::json_msgpack::json_to_msgpack(&serde_json::json!({ "owner": owner }))
+            .expect("encode edge props")
+    }
+
+    fn edge_delete_plan(dst: &str, rls_write_check: nodedb_types::RlsWriteCheck) -> PhysicalPlan {
+        PhysicalPlan::Graph(GraphOp::EdgeDelete {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "social"),
+            src_id: "a".into(),
+            label: "KNOWS".into(),
+            dst_id: dst.into(),
+            edge_id: String::new(),
+            src_surrogate: Surrogate::new(1),
+            dst_surrogate: Surrogate::new(2),
+            rls_write_check,
+        })
+    }
+
+    #[test]
+    fn staged_edge_delete_enforces_rls_against_durable_and_staged_pre_images() {
+        use crate::engine::graph::edge_store::EdgeRef;
+
+        let (mut core, _dir) = make_core();
+        core.edge_store
+            .put_edge_versioned(
+                EdgeRef::new(
+                    DatabaseId::DEFAULT,
+                    TenantId::new(1),
+                    "social",
+                    "a",
+                    "KNOWS",
+                    "bob_durable",
+                ),
+                &owner_edge_props("bob"),
+                1,
+                0,
+                i64::MAX,
+            )
+            .expect("seed bob edge");
+        core.edge_store
+            .put_edge_versioned(
+                EdgeRef::new(
+                    DatabaseId::DEFAULT,
+                    TenantId::new(1),
+                    "social",
+                    "a",
+                    "KNOWS",
+                    "alice_durable",
+                ),
+                &owner_edge_props("alice"),
+                2,
+                0,
+                i64::MAX,
+            )
+            .expect("seed alice edge");
+
+        let txn = TxnId::new(12);
+        let check = owner_predicate("alice");
+        let denied = edge_delete_plan("bob_durable", check.clone());
+        let resp =
+            core.execute_stage_write(&stage_task(&denied, EventSource::User, txn), 1, &denied);
+        assert_eq!(resp.status, Status::Error);
+        assert!(matches!(
+            resp.error_code.as_deref(),
+            Some(ErrorCode::RejectedAuthz { .. })
+        ));
+        assert!(
+            core.graph_txn_overlays.get(&txn).is_none_or(|o| o
+                .staged_edge_presence_with_id(
+                    &graph_coll_key(&stage_task(&denied, EventSource::User, txn), 1, "social"),
+                    "a",
+                    "KNOWS",
+                    "bob_durable",
+                    "",
+                )
+                .expect("presence")
+                .is_none()),
+            "denied delete must not stage a tombstone"
+        );
+
+        let uninjected = edge_delete_plan(
+            "alice_durable",
+            nodedb_types::RlsWriteCheck::pending_injection(),
+        );
+        let resp_uninjected = core.execute_stage_write(
+            &stage_task(&uninjected, EventSource::User, txn),
+            1,
+            &uninjected,
+        );
+        assert_eq!(resp_uninjected.status, Status::Error);
+
+        let allowed = edge_delete_plan("alice_durable", check.clone());
+        stage(&mut core, allowed, EventSource::User, txn);
+
+        // Same-txn staged put with unauthorized properties is denied, authorized succeeds.
+        let put_bob = PhysicalPlan::Graph(GraphOp::EdgePut {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "social"),
+            src_id: "a".into(),
+            label: "KNOWS".into(),
+            dst_id: "staged_bob".into(),
+            edge_id: String::new(),
+            properties: owner_edge_props("bob"),
+            src_surrogate: Surrogate::new(1),
+            dst_surrogate: Surrogate::new(3),
+            valid_from_ms: None,
+            valid_until_ms: None,
+        });
+        stage(&mut core, put_bob, EventSource::User, txn);
+        let del_staged_bob = edge_delete_plan("staged_bob", check.clone());
+        let resp_staged = core.execute_stage_write(
+            &stage_task(&del_staged_bob, EventSource::User, txn),
+            1,
+            &del_staged_bob,
+        );
+        assert_eq!(resp_staged.status, Status::Error);
+        assert!(matches!(
+            resp_staged.error_code.as_deref(),
+            Some(ErrorCode::RejectedAuthz { .. })
+        ));
+
+        let put_alice = PhysicalPlan::Graph(GraphOp::EdgePut {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "social"),
+            src_id: "a".into(),
+            label: "KNOWS".into(),
+            dst_id: "staged_alice".into(),
+            edge_id: String::new(),
+            properties: owner_edge_props("alice"),
+            src_surrogate: Surrogate::new(1),
+            dst_surrogate: Surrogate::new(4),
+            valid_from_ms: None,
+            valid_until_ms: None,
+        });
+        stage(&mut core, put_alice, EventSource::User, txn);
+        stage(
+            &mut core,
+            edge_delete_plan("staged_alice", check),
+            EventSource::User,
+            txn,
         );
     }
 }

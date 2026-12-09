@@ -27,23 +27,65 @@ use super::sink::OpSink;
 /// collection into one map before calling this serializer per collection.
 pub(super) type EdgeIdentityKey = (String, String, String, String, String);
 
+/// Per-edge state collected across a transaction's graph ops for resolve.
+#[derive(Debug, Clone, Default)]
+pub(super) struct EdgeResolveState {
+    pub(super) surrogates: Option<(u32, u32)>,
+    staged_properties: Option<Option<Vec<u8>>>,
+    delete_checks: Vec<(nodedb_types::RlsWriteCheck, Option<Option<Vec<u8>>>)>,
+}
+
+impl EdgeResolveState {
+    fn record_put(
+        &mut self,
+        src: nodedb_types::Surrogate,
+        dst: nodedb_types::Surrogate,
+        props: &[u8],
+    ) {
+        self.surrogates = Some((src.as_u32(), dst.as_u32()));
+        self.staged_properties = Some(Some(props.to_vec()));
+    }
+
+    fn record_delete(
+        &mut self,
+        src: nodedb_types::Surrogate,
+        dst: nodedb_types::Surrogate,
+        check: nodedb_types::RlsWriteCheck,
+    ) {
+        self.surrogates = Some((src.as_u32(), dst.as_u32()));
+        let pre_image_override = self.staged_properties.clone();
+        self.delete_checks.push((check, pre_image_override));
+        self.staged_properties = Some(None);
+    }
+}
+
+fn edge_identity_key(coll: &str, src: &str, label: &str, dst: &str, id: &str) -> EdgeIdentityKey {
+    (
+        coll.to_string(),
+        src.to_string(),
+        label.to_string(),
+        dst.to_string(),
+        id.to_string(),
+    )
+}
+
 /// Append the redo sub-records for every graph edge post-image staged in
 /// `overlay` for `coll_key` to `ops`: every put, then every delete, each in
-/// the overlay's encoded edge-key order. `edge_surrogates` maps identity to
-/// the `(src, dst)` surrogate pair `entry.rs` collected from the plan nodes —
-/// the overlay carries none. A staged edge with no bound pair is refused.
-/// `ordinals` names each version's system-time ordinal. Each pass streams
-/// the overlay and holds no edge it has passed.
+/// the overlay's encoded edge-key order. `edge_states` carries endpoint
+/// surrogates and staged/pending delete policy checks collected from plan nodes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn serialize_graph_collection(
     overlay: &GraphTxnOverlay,
     coll_key: &GraphCollKey,
     collection: &str,
-    edge_surrogates: &BTreeMap<EdgeIdentityKey, (u32, u32)>,
+    edge_states: &BTreeMap<EdgeIdentityKey, EdgeResolveState>,
+    edge_store: &crate::engine::graph::edge_store::EdgeStore,
+    crs: &nodedb_crs::CrsContext<'_>,
     ordinals: &EdgeOrdinals<'_>,
     ops: &mut dyn OpSink,
 ) -> crate::Result<()> {
     for edge in overlay.iter_staged_edges(coll_key) {
-        let StagedEdge::Put {
+        if let StagedEdge::Put {
             src,
             label,
             dst,
@@ -51,34 +93,111 @@ pub(super) fn serialize_graph_collection(
             properties,
             valid,
         } = edge?
-        else {
-            continue;
-        };
-        ops.push(edge_put_record(
-            collection,
-            (src, label, dst, edge_id),
-            properties,
-            valid,
-            edge_surrogates,
-            ordinals,
-        )?);
+        {
+            let key = edge_identity_key(collection, &src, &label, &dst, &edge_id);
+            admit_edge_delete_checks(
+                coll_key,
+                collection,
+                &key,
+                edge_states,
+                edge_store,
+                crs,
+                false,
+            )?;
+            ops.push(edge_put_record(
+                collection,
+                (src, label, dst, edge_id),
+                properties,
+                valid,
+                edge_states,
+                ordinals,
+            )?);
+        }
     }
     for edge in overlay.iter_staged_edges(coll_key) {
-        let StagedEdge::Tombstone {
+        if let StagedEdge::Tombstone {
             src,
             label,
             dst,
             edge_id,
         } = edge?
-        else {
-            continue;
+        {
+            let key = edge_identity_key(collection, &src, &label, &dst, &edge_id);
+            admit_edge_delete_checks(
+                coll_key,
+                collection,
+                &key,
+                edge_states,
+                edge_store,
+                crs,
+                true,
+            )?;
+            ops.push(edge_delete_record(
+                collection,
+                (src, label, dst, edge_id),
+                edge_states,
+                ordinals,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn admit_edge_delete_checks(
+    coll_key: &GraphCollKey,
+    collection: &str,
+    key: &EdgeIdentityKey,
+    edge_states: &BTreeMap<EdgeIdentityKey, EdgeResolveState>,
+    edge_store: &crate::engine::graph::edge_store::EdgeStore,
+    crs: &nodedb_crs::CrsContext<'_>,
+    require_check: bool,
+) -> crate::Result<()> {
+    let checks = edge_states
+        .get(key)
+        .map_or(&[][..], |s| s.delete_checks.as_slice());
+    if checks.is_empty() {
+        if require_check {
+            return Err(crate::Error::Internal {
+                detail: format!(
+                    "graph resolve: staged edge delete '{collection}'/'{}'-'{}'->'{}' (id='{}') carries no write policy check",
+                    key.1, key.2, key.3, key.4
+                ),
+            });
+        }
+        return Ok(());
+    }
+    let mut durable: Option<Option<Vec<u8>>> = None;
+    for (check, staged_override) in checks {
+        let props = match staged_override {
+            Some(overridden) => overridden.as_deref(),
+            None if matches!(
+                check.decision(),
+                nodedb_types::WriteGateDecision::Evaluate(_)
+            ) =>
+            {
+                let stored = match &durable {
+                    Some(cached) => cached,
+                    None => durable.insert(edge_store.get_edge_with_id(
+                        coll_key.0.as_u64(),
+                        coll_key.1,
+                        collection,
+                        &key.1,
+                        &key.2,
+                        &key.3,
+                        &key.4,
+                    )?),
+                };
+                stored.as_deref()
+            }
+            None => None,
         };
-        ops.push(edge_delete_record(
+        crate::data::executor::handlers::rls_write_gate::admit_edge_properties(
+            check,
+            props,
+            coll_key.1.as_u64(),
             collection,
-            (src, label, dst, edge_id),
-            edge_surrogates,
-            ordinals,
-        )?);
+            crs,
+        )?;
     }
     Ok(())
 }
@@ -89,17 +208,11 @@ fn edge_put_record(
     (src, label, dst, edge_id): (String, String, String, String),
     properties: Vec<u8>,
     valid: EdgeValidTime,
-    edge_surrogates: &BTreeMap<EdgeIdentityKey, (u32, u32)>,
+    edge_states: &BTreeMap<EdgeIdentityKey, EdgeResolveState>,
     ordinals: &EdgeOrdinals<'_>,
 ) -> crate::Result<RedoSubRecord> {
-    let identity_key = (
-        collection.to_string(),
-        src.clone(),
-        label.clone(),
-        dst.clone(),
-        edge_id.clone(),
-    );
-    let (src_surrogate, dst_surrogate) = bound_endpoints(edge_surrogates, &identity_key, "put")?;
+    let identity_key = edge_identity_key(collection, &src, &label, &dst, &edge_id);
+    let (src_surrogate, dst_surrogate) = bound_endpoints(edge_states, &identity_key, "put")?;
     let stamp = ordinals.for_edge(collection, &src, &label, &dst, &edge_id)?;
     let payload = zerompk::to_msgpack_vec(&crate::wal::EdgePutRedo {
         collection: collection.to_string(),
@@ -129,17 +242,11 @@ fn edge_put_record(
 fn edge_delete_record(
     collection: &str,
     (src, label, dst, edge_id): (String, String, String, String),
-    edge_surrogates: &BTreeMap<EdgeIdentityKey, (u32, u32)>,
+    edge_states: &BTreeMap<EdgeIdentityKey, EdgeResolveState>,
     ordinals: &EdgeOrdinals<'_>,
 ) -> crate::Result<RedoSubRecord> {
-    let identity_key = (
-        collection.to_string(),
-        src.clone(),
-        label.clone(),
-        dst.clone(),
-        edge_id.clone(),
-    );
-    let (src_surrogate, dst_surrogate) = bound_endpoints(edge_surrogates, &identity_key, "delete")?;
+    let identity_key = edge_identity_key(collection, &src, &label, &dst, &edge_id);
+    let (src_surrogate, dst_surrogate) = bound_endpoints(edge_states, &identity_key, "delete")?;
     let stamp = ordinals.for_edge(collection, &src, &label, &dst, &edge_id)?;
     let payload = zerompk::to_msgpack_vec(&crate::wal::EdgeDeleteRedo {
         collection: collection.to_string(),
@@ -165,7 +272,7 @@ fn edge_delete_record(
 /// The bound `(src, dst)` surrogate pair of a staged edge. Refuses an edge the
 /// plan nodes named no pair for, and a pair holding `Surrogate::ZERO`.
 fn bound_endpoints(
-    edge_surrogates: &BTreeMap<EdgeIdentityKey, (u32, u32)>,
+    edge_states: &BTreeMap<EdgeIdentityKey, EdgeResolveState>,
     identity_key: &EdgeIdentityKey,
     verb: &str,
 ) -> crate::Result<(u32, u32)> {
@@ -178,9 +285,9 @@ fn bound_endpoints(
             ),
         }
     };
-    let (src, dst) = edge_surrogates
+    let (src, dst) = edge_states
         .get(identity_key)
-        .copied()
+        .and_then(|s| s.surrogates)
         .ok_or_else(unbound)?;
     let zero = nodedb_types::Surrogate::ZERO.as_u32();
     if src == zero || dst == zero {
@@ -256,61 +363,53 @@ fn sorted_labels(labels: &std::collections::HashSet<String>) -> Vec<String> {
 }
 
 /// Classify a Graph op for transaction resolve: collect a staged edge
-/// write's collection, collect edge-put endpoint surrogates into
-/// `edge_surrogates`, skip read-only ops, and skip node-label ops — their
-/// deltas live under a fixed sentinel key, serialized unconditionally by
-/// `resolve_txn_ops`.
+/// write's collection, collect edge-put/delete endpoint surrogates, staged
+/// properties, and delete write-policy checks into `edge_states`, skip
+/// read-only ops, and skip node-label ops.
 pub(super) fn classify_graph_op(
     op: &GraphOp,
     collections: &mut BTreeSet<String>,
-    edge_surrogates: &mut BTreeMap<EdgeIdentityKey, (u32, u32)>,
+    edge_states: &mut BTreeMap<EdgeIdentityKey, EdgeResolveState>,
 ) -> crate::Result<()> {
     match op {
-        // Edge put: the overlay holds the resolved post-image (identity +
-        // properties); the endpoint surrogates are resolved once at
-        // construction time and only live here on the plan node.
         GraphOp::EdgePut {
             collection,
             src_id,
             label,
             dst_id,
             edge_id,
+            properties,
             src_surrogate,
             dst_surrogate,
             ..
         } => {
             collections.insert(collection.to_string());
-            edge_surrogates.insert(
-                (
-                    collection.to_string(),
-                    src_id.clone(),
-                    label.clone(),
-                    dst_id.clone(),
-                    edge_id.clone(),
-                ),
-                (src_surrogate.as_u32(), dst_surrogate.as_u32()),
+            let key = edge_identity_key(collection.as_str(), src_id, label, dst_id, edge_id);
+            edge_states.entry(key).or_default().record_put(
+                *src_surrogate,
+                *dst_surrogate,
+                properties,
             );
             Ok(())
         }
         GraphOp::EdgePutBatch { edges } => {
             for edge in edges {
                 collections.insert(edge.collection.to_string());
-                edge_surrogates.insert(
-                    (
-                        edge.collection.to_string(),
-                        edge.src_id.clone(),
-                        edge.label.clone(),
-                        edge.dst_id.clone(),
-                        edge.edge_id.clone(),
-                    ),
-                    (edge.src_surrogate.as_u32(), edge.dst_surrogate.as_u32()),
+                let key = edge_identity_key(
+                    edge.collection.as_str(),
+                    &edge.src_id,
+                    &edge.label,
+                    &edge.dst_id,
+                    &edge.edge_id,
+                );
+                edge_states.entry(key).or_default().record_put(
+                    edge.src_surrogate,
+                    edge.dst_surrogate,
+                    &edge.properties,
                 );
             }
             Ok(())
         }
-
-        // Edge delete: the redo delete carries both endpoint surrogates like
-        // a put, so they are collected from the plan node the same way.
         GraphOp::EdgeDelete {
             collection,
             src_id,
@@ -319,33 +418,32 @@ pub(super) fn classify_graph_op(
             edge_id,
             src_surrogate,
             dst_surrogate,
-            ..
+            rls_write_check,
         } => {
             collections.insert(collection.to_string());
-            edge_surrogates.insert(
-                (
-                    collection.to_string(),
-                    src_id.clone(),
-                    label.clone(),
-                    dst_id.clone(),
-                    edge_id.clone(),
-                ),
-                (src_surrogate.as_u32(), dst_surrogate.as_u32()),
+            let key = edge_identity_key(collection.as_str(), src_id, label, dst_id, edge_id);
+            edge_states.entry(key).or_default().record_delete(
+                *src_surrogate,
+                *dst_surrogate,
+                rls_write_check.clone(),
             );
             Ok(())
         }
         GraphOp::EdgeDeleteBatch { edges } => {
+            let batch_check = nodedb_types::RlsWriteCheck::decided_earlier_in_request();
             for edge in edges {
                 collections.insert(edge.collection.to_string());
-                edge_surrogates.insert(
-                    (
-                        edge.collection.to_string(),
-                        edge.src_id.clone(),
-                        edge.label.clone(),
-                        edge.dst_id.clone(),
-                        edge.edge_id.clone(),
-                    ),
-                    (edge.src_surrogate.as_u32(), edge.dst_surrogate.as_u32()),
+                let key = edge_identity_key(
+                    edge.collection.as_str(),
+                    &edge.src_id,
+                    &edge.label,
+                    &edge.dst_id,
+                    &edge.edge_id,
+                );
+                edge_states.entry(key).or_default().record_delete(
+                    edge.src_surrogate,
+                    edge.dst_surrogate,
+                    batch_check.clone(),
                 );
             }
             Ok(())
@@ -448,7 +546,9 @@ pub(super) fn is_label_write(plan: &PhysicalPlan) -> bool {
 mod tests {
     use super::*;
 
+    use crate::engine::graph::edge_store::{EdgeRef, EdgeStore};
     use crate::types::{DatabaseId, TenantId};
+    use nodedb_types::Surrogate;
 
     const DB: u64 = 0;
     const TID: u64 = 1;
@@ -457,23 +557,45 @@ mod tests {
         (DatabaseId::new(DB), TenantId::new(TID), coll.to_string())
     }
 
+    fn test_edge_store() -> (EdgeStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = EdgeStore::open(&dir.path().join("edges")).expect("edge store");
+        (store, dir)
+    }
+
+    fn put_state(src: u32, dst: u32) -> EdgeResolveState {
+        EdgeResolveState {
+            surrogates: Some((src, dst)),
+            ..Default::default()
+        }
+    }
+
+    fn delete_state(
+        src: u32,
+        dst: u32,
+        check: nodedb_types::RlsWriteCheck,
+        staged_override: Option<Option<Vec<u8>>>,
+    ) -> EdgeResolveState {
+        EdgeResolveState {
+            surrogates: Some((src, dst)),
+            staged_properties: Some(None),
+            delete_checks: vec![(check, staged_override)],
+        }
+    }
+
     #[test]
     fn edge_put_emits_timestamped_tuple_with_surrogates() {
+        let (store, _dir) = test_edge_store();
+        let crs = nodedb_crs::CrsContext::builtin_only();
         let mut overlay = GraphTxnOverlay::new();
         overlay
             .stage_edge_put(coll_key("g"), "a", "knows", "b", vec![1, 2, 3])
             .unwrap();
 
-        let mut surrogates = BTreeMap::new();
-        surrogates.insert(
-            (
-                "g".to_string(),
-                "a".to_string(),
-                "knows".to_string(),
-                "b".to_string(),
-                String::new(),
-            ),
-            (10u32, 20u32),
+        let mut states = BTreeMap::new();
+        states.insert(
+            edge_identity_key("g", "a", "knows", "b", ""),
+            put_state(10, 20),
         );
 
         let mut ops: Vec<crate::wal::RedoSubRecord> = Vec::new();
@@ -481,7 +603,9 @@ mod tests {
             &overlay,
             &coll_key("g"),
             "g",
-            &surrogates,
+            &states,
+            &store,
+            &crs,
             &EdgeOrdinals::fixed(123),
             &mut ops,
         )
@@ -503,18 +627,22 @@ mod tests {
 
     #[test]
     fn edge_put_without_bound_surrogates_is_typed_error() {
+        let (store, _dir) = test_edge_store();
+        let crs = nodedb_crs::CrsContext::builtin_only();
         let mut overlay = GraphTxnOverlay::new();
         overlay
             .stage_edge_put(coll_key("g"), "a", "knows", "b", vec![])
             .unwrap();
 
-        let surrogates = BTreeMap::new();
+        let states = BTreeMap::new();
         let mut ops: Vec<crate::wal::RedoSubRecord> = Vec::new();
         let result = serialize_graph_collection(
             &overlay,
             &coll_key("g"),
             "g",
-            &surrogates,
+            &states,
+            &store,
+            &crs,
             &EdgeOrdinals::fixed(123),
             &mut ops,
         );
@@ -526,28 +654,26 @@ mod tests {
 
     #[test]
     fn edge_delete_emits_timestamped_redo() {
+        let (store, _dir) = test_edge_store();
+        let crs = nodedb_crs::CrsContext::builtin_only();
         let mut overlay = GraphTxnOverlay::new();
         overlay
             .stage_edge_delete(coll_key("g"), "a", "knows", "b")
             .unwrap();
 
-        let mut surrogates = BTreeMap::new();
-        surrogates.insert(
-            (
-                "g".to_string(),
-                "a".to_string(),
-                "knows".to_string(),
-                "b".to_string(),
-                String::new(),
-            ),
-            (10u32, 20u32),
+        let mut states = BTreeMap::new();
+        states.insert(
+            edge_identity_key("g", "a", "knows", "b", ""),
+            delete_state(10, 20, nodedb_types::RlsWriteCheck::NoPolicyApplies, None),
         );
         let mut ops: Vec<crate::wal::RedoSubRecord> = Vec::new();
         serialize_graph_collection(
             &overlay,
             &coll_key("g"),
             "g",
-            &surrogates,
+            &states,
+            &store,
+            &crs,
             &EdgeOrdinals::fixed(123),
             &mut ops,
         )
@@ -573,27 +699,31 @@ mod tests {
     /// A staged delete whose plan named no pair, or an unbound one, is refused.
     #[test]
     fn edge_delete_without_bound_surrogates_is_typed_error() {
+        let (store, _dir) = test_edge_store();
+        let crs = nodedb_crs::CrsContext::builtin_only();
         let mut overlay = GraphTxnOverlay::new();
         overlay
             .stage_edge_delete(coll_key("g"), "a", "knows", "b")
             .unwrap();
-        let key = (
-            "g".to_string(),
-            "a".to_string(),
-            "knows".to_string(),
-            "b".to_string(),
-            String::new(),
-        );
-        for surrogates in [
-            BTreeMap::new(),
-            BTreeMap::from([(key.clone(), (10u32, 0u32))]),
+        let key = edge_identity_key("g", "a", "knows", "b", "");
+        for states in [
+            BTreeMap::from([(
+                key.clone(),
+                delete_state(0, 20, nodedb_types::RlsWriteCheck::NoPolicyApplies, None),
+            )]),
+            BTreeMap::from([(
+                key,
+                delete_state(10, 0, nodedb_types::RlsWriteCheck::NoPolicyApplies, None),
+            )]),
         ] {
             let mut ops: Vec<crate::wal::RedoSubRecord> = Vec::new();
             let result = serialize_graph_collection(
                 &overlay,
                 &coll_key("g"),
                 "g",
-                &surrogates,
+                &states,
+                &store,
+                &crs,
                 &EdgeOrdinals::fixed(123),
                 &mut ops,
             );
@@ -603,6 +733,8 @@ mod tests {
 
     #[test]
     fn entries_emit_in_deterministic_edge_identity_order() {
+        let (store, _dir) = test_edge_store();
+        let crs = nodedb_crs::CrsContext::builtin_only();
         let mut overlay = GraphTxnOverlay::new();
         overlay
             .stage_edge_put(coll_key("g"), "c", "l", "z", vec![])
@@ -614,18 +746,9 @@ mod tests {
             .stage_edge_put(coll_key("g"), "b", "l", "y", vec![])
             .unwrap();
 
-        let mut surrogates = BTreeMap::new();
+        let mut states = BTreeMap::new();
         for (s, d) in [("a", "x"), ("b", "y"), ("c", "z")] {
-            surrogates.insert(
-                (
-                    "g".to_string(),
-                    s.to_string(),
-                    "l".to_string(),
-                    d.to_string(),
-                    String::new(),
-                ),
-                (1u32, 2u32),
-            );
+            states.insert(edge_identity_key("g", s, "l", d, ""), put_state(1, 2));
         }
 
         let mut ops: Vec<crate::wal::RedoSubRecord> = Vec::new();
@@ -633,7 +756,9 @@ mod tests {
             &overlay,
             &coll_key("g"),
             "g",
-            &surrogates,
+            &states,
+            &store,
+            &crs,
             &EdgeOrdinals::fixed(123),
             &mut ops,
         )
@@ -647,6 +772,186 @@ mod tests {
             })
             .collect();
         assert_eq!(srcs, vec!["a", "b", "c"], "src-id ascending order");
+    }
+
+    fn owner_check(owner: &str) -> nodedb_types::RlsWriteCheck {
+        let filter = crate::bridge::scan_filter::ScanFilter {
+            field: "owner".into(),
+            op: crate::bridge::scan_filter::FilterOp::Eq,
+            value: nodedb_types::Value::String(owner.into()),
+            clauses: Vec::new(),
+            expr: None,
+        };
+        nodedb_types::RlsWriteCheck::from_injected(
+            zerompk::to_msgpack_vec(&vec![filter]).expect("encode filter"),
+        )
+    }
+
+    fn edge_props(owner: &str) -> Vec<u8> {
+        nodedb_types::json_msgpack::json_to_msgpack(&serde_json::json!({ "owner": owner }))
+            .expect("encode edge props")
+    }
+
+    #[test]
+    fn commit_resolve_enforces_edge_delete_rls_and_fails_closed() {
+        let (store, _dir) = test_edge_store();
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        store
+            .put_edge_versioned(
+                EdgeRef::new(
+                    DatabaseId::new(DB),
+                    TenantId::new(TID),
+                    "g",
+                    "a",
+                    "knows",
+                    "b",
+                ),
+                &edge_props("bob"),
+                1,
+                0,
+                i64::MAX,
+            )
+            .expect("seed bob durable edge");
+
+        let mut overlay = GraphTxnOverlay::new();
+        overlay
+            .stage_edge_delete(coll_key("g"), "a", "knows", "b")
+            .unwrap();
+
+        // Wrong owner in durable edge_store must refuse at commit resolve.
+        let mut states = BTreeMap::new();
+        let mut colls = BTreeSet::new();
+        classify_graph_op(
+            &GraphOp::EdgeDelete {
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::new(DB), "g"),
+                src_id: "a".into(),
+                label: "knows".into(),
+                dst_id: "b".into(),
+                edge_id: String::new(),
+                src_surrogate: Surrogate::new(10),
+                dst_surrogate: Surrogate::new(20),
+                rls_write_check: owner_check("alice"),
+            },
+            &mut colls,
+            &mut states,
+        )
+        .expect("classify");
+        let mut ops: Vec<crate::wal::RedoSubRecord> = Vec::new();
+        let denied = serialize_graph_collection(
+            &overlay,
+            &coll_key("g"),
+            "g",
+            &states,
+            &store,
+            &crs,
+            &EdgeOrdinals::fixed(123),
+            &mut ops,
+        );
+        assert!(
+            matches!(denied, Err(crate::Error::RejectedAuthz { .. })),
+            "{denied:?}"
+        );
+        assert!(ops.is_empty());
+
+        // Tombstone with no recorded delete check must fail closed.
+        let no_check_states = BTreeMap::from([(
+            edge_identity_key("g", "a", "knows", "b", ""),
+            put_state(10, 20),
+        )]);
+        let missing = serialize_graph_collection(
+            &overlay,
+            &coll_key("g"),
+            "g",
+            &no_check_states,
+            &store,
+            &crs,
+            &EdgeOrdinals::fixed(123),
+            &mut ops,
+        );
+        assert!(
+            matches!(missing, Err(crate::Error::Internal { .. })),
+            "{missing:?}"
+        );
+
+        // PendingInjection must fail closed.
+        let mut pending_states = BTreeMap::new();
+        classify_graph_op(
+            &GraphOp::EdgeDelete {
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::new(DB), "g"),
+                src_id: "a".into(),
+                label: "knows".into(),
+                dst_id: "b".into(),
+                edge_id: String::new(),
+                src_surrogate: Surrogate::new(10),
+                dst_surrogate: Surrogate::new(20),
+                rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            },
+            &mut colls,
+            &mut pending_states,
+        )
+        .expect("classify");
+        assert!(matches!(
+            serialize_graph_collection(
+                &overlay,
+                &coll_key("g"),
+                "g",
+                &pending_states,
+                &store,
+                &crs,
+                &EdgeOrdinals::fixed(123),
+                &mut ops,
+            ),
+            Err(crate::Error::Internal { .. })
+        ));
+
+        // Put(alice) then Delete(alice) in same txn succeeds using staged properties.
+        let mut staged_states = BTreeMap::new();
+        let coll = nodedb_types::QualifiedCollection::new(DatabaseId::new(DB), "g");
+        classify_graph_op(
+            &GraphOp::EdgePut {
+                collection: coll.clone(),
+                src_id: "a".into(),
+                label: "knows".into(),
+                dst_id: "b".into(),
+                edge_id: String::new(),
+                properties: edge_props("alice"),
+                src_surrogate: Surrogate::new(10),
+                dst_surrogate: Surrogate::new(20),
+                valid_from_ms: None,
+                valid_until_ms: None,
+            },
+            &mut colls,
+            &mut staged_states,
+        )
+        .expect("classify put");
+        classify_graph_op(
+            &GraphOp::EdgeDelete {
+                collection: coll,
+                src_id: "a".into(),
+                label: "knows".into(),
+                dst_id: "b".into(),
+                edge_id: String::new(),
+                src_surrogate: Surrogate::new(10),
+                dst_surrogate: Surrogate::new(20),
+                rls_write_check: owner_check("alice"),
+            },
+            &mut colls,
+            &mut staged_states,
+        )
+        .expect("classify del");
+        ops.clear();
+        serialize_graph_collection(
+            &overlay,
+            &coll_key("g"),
+            "g",
+            &staged_states,
+            &store,
+            &crs,
+            &EdgeOrdinals::fixed(123),
+            &mut ops,
+        )
+        .expect("staged alice delete must commit");
+        assert_eq!(ops.len(), 1);
     }
 
     #[test]

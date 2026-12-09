@@ -88,7 +88,8 @@ impl CoreLoop {
         let mut kv_collections: BTreeSet<String> = BTreeSet::new();
         let mut doc_collections: BTreeSet<String> = BTreeSet::new();
         let mut graph_collections: BTreeSet<String> = BTreeSet::new();
-        let mut edge_surrogates: BTreeMap<EdgeIdentityKey, (u32, u32)> = BTreeMap::new();
+        let mut edge_surrogates: BTreeMap<EdgeIdentityKey, graph::EdgeResolveState> =
+            BTreeMap::new();
         let mut columnar_collections: ColumnarCollections = BTreeMap::new();
         let mut vector_primary_collections: VectorPrimaryCollections = BTreeMap::new();
         let mut truncate_primary_keys: BTreeMap<String, Option<String>> = BTreeMap::new();
