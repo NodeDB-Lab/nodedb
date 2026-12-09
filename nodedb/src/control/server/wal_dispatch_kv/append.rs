@@ -28,15 +28,29 @@ pub struct KvAppendOutcome {
     pub resolved_now_ms: Option<u64>,
 }
 
+fn checked_expire_at(now_ms: u64, ttl_ms: u64) -> crate::Result<u64> {
+    now_ms
+        .checked_add(ttl_ms)
+        .ok_or_else(|| crate::Error::NumericValueOutOfRange {
+            detail: format!(
+                "kv expiry overflow: now_ms={now_ms} + ttl_ms={ttl_ms} exceeds u64::MAX"
+            ),
+        })
+}
+
 /// Resolve `now_ms` and the absolute expiry for a TTL-bearing write, once.
 /// Both `None` when `ttl_ms == 0`. `now_override` supplies the instant when
 /// decided elsewhere — see [`wal_append_kv_op`].
-fn resolve_expiry(ttl_ms: u64, now_override: Option<u64>) -> (Option<u64>, Option<u64>) {
+fn resolve_expiry(
+    ttl_ms: u64,
+    now_override: Option<u64>,
+) -> crate::Result<(Option<u64>, Option<u64>)> {
     if ttl_ms == 0 {
-        (None, None)
+        Ok((None, None))
     } else {
         let now_ms = now_override.unwrap_or_else(crate::engine::kv::current_ms);
-        (Some(now_ms), Some(now_ms + ttl_ms))
+        let expire_at_ms = checked_expire_at(now_ms, ttl_ms)?;
+        Ok((Some(now_ms), Some(expire_at_ms)))
     }
 }
 
@@ -103,7 +117,7 @@ pub fn wal_append_kv_op(
             if let Some(prov) = provenance {
                 append_sync_mark(wal, prov)?;
             }
-            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override);
+            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override)?;
             resolved_now_ms = now_ms;
             let entry = encode_kv_put(
                 collection.as_str(),
@@ -138,7 +152,7 @@ pub fn wal_append_kv_op(
             ..
         } => {
             check_kv_row(collection.as_str(), key, value)?;
-            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override);
+            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override)?;
             resolved_now_ms = now_ms;
             let entry = encode_kv_put(
                 collection.as_str(),
@@ -165,7 +179,7 @@ pub fn wal_append_kv_op(
             returning: _,
             rls_filters: _,
         } => {
-            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override);
+            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override)?;
             resolved_now_ms = now_ms;
             let entry = encode_kv_insert_on_conflict_update(KvInsertOnConflictRecord {
                 collection: collection.as_str(),
@@ -203,7 +217,7 @@ pub fn wal_append_kv_op(
                 check_kv_row(collection.as_str(), key, value)?;
             }
             let declared = declared_columns.columns(collection.as_str())?;
-            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override);
+            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override)?;
             resolved_now_ms = now_ms;
             let raw: Vec<u32> = surrogates.iter().map(|s| s.as_u32()).collect();
             let entry = encode_kv_batch_put(
@@ -225,7 +239,7 @@ pub fn wal_append_kv_op(
             // `Expire` has no "no TTL" sentinel for `ttl_ms == 0`, so it deliberately
             // skips `resolve_expiry` (which returns `None` for the Put family).
             let now_ms = now_override.unwrap_or_else(crate::engine::kv::current_ms);
-            let expire_at_ms = now_ms + *ttl_ms;
+            let expire_at_ms = checked_expire_at(now_ms, *ttl_ms)?;
             resolved_now_ms = Some(now_ms);
             let entry = encode_kv_expire(collection.as_str(), key, *ttl_ms, expire_at_ms)?;
             Some(wal.append_put(tenant_id, vshard_id, database_id, &entry)?)
@@ -280,7 +294,7 @@ pub fn wal_append_kv_op(
             ..
         } => {
             let declared = declared_columns.columns(collection.as_str())?;
-            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override);
+            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override)?;
             resolved_now_ms = now_ms;
             let entry = encode_kv_incr(KvIncrRecord {
                 collection: collection.as_str(),
@@ -472,4 +486,123 @@ pub fn wal_append_kv_op(
         lsn,
         resolved_now_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::manager::{NO_APPLY_KEY, WalManager};
+    use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate};
+
+    #[test]
+    fn resolve_expiry_guards_against_overflow() {
+        assert_eq!(resolve_expiry(0, Some(u64::MAX)).unwrap(), (None, None));
+        assert_eq!(
+            resolve_expiry(10, Some(u64::MAX - 10)).unwrap(),
+            (Some(u64::MAX - 10), Some(u64::MAX))
+        );
+        assert!(matches!(
+            resolve_expiry(1, Some(u64::MAX)),
+            Err(crate::Error::NumericValueOutOfRange { .. })
+        ));
+        assert!(matches!(
+            resolve_expiry(u64::MAX, None),
+            Err(crate::Error::NumericValueOutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn wal_append_kv_op_rejects_ttl_overflow_before_appending() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = WalManager::open_for_testing(&dir.path().join("kv.wal")).expect("open wal");
+        let appender = wal
+            .appender(NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User);
+        let col = QualifiedCollection::new(DatabaseId::DEFAULT, "cache");
+        let tid = TenantId::new(1);
+        let vs = VShardId::new(0);
+        let db = DatabaseId::DEFAULT;
+
+        let put_op = KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: col.clone(),
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            ttl_ms: i64::MAX as u64,
+            surrogate: Surrogate::new(1),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+            provenance: None,
+        };
+        let err = wal_append_kv_op(appender, tid, vs, db, &put_op, Some(i64::MAX as u64 + 2))
+            .expect_err("overflowing Put TTL must be rejected");
+        assert!(matches!(err, crate::Error::NumericValueOutOfRange { .. }));
+
+        let put_u64_max = KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: col.clone(),
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            ttl_ms: u64::MAX,
+            surrogate: Surrogate::new(2),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+            provenance: None,
+        };
+        let appender = wal
+            .appender(NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User);
+        assert!(matches!(
+            wal_append_kv_op(appender, tid, vs, db, &put_u64_max, None),
+            Err(crate::Error::NumericValueOutOfRange { .. })
+        ));
+
+        let expire_op = KvOp::Expire {
+            collection: col,
+            key: b"k".to_vec(),
+            ttl_ms: 1,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        };
+        let appender = wal
+            .appender(NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User);
+        assert!(matches!(
+            wal_append_kv_op(appender, tid, vs, db, &expire_op, Some(u64::MAX)),
+            Err(crate::Error::NumericValueOutOfRange { .. })
+        ));
+
+        let expire_u64_max = KvOp::Expire {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
+            key: b"k".to_vec(),
+            ttl_ms: u64::MAX,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        };
+        let appender = wal
+            .appender(NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User);
+        assert!(matches!(
+            wal_append_kv_op(appender, tid, vs, db, &expire_u64_max, None),
+            Err(crate::Error::NumericValueOutOfRange { .. })
+        ));
+
+        wal.sync().expect("sync");
+        assert!(wal.replay().expect("replay").is_empty());
+
+        let appender = wal
+            .appender(NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User);
+        let expire_boundary = KvOp::Expire {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
+            key: b"k".to_vec(),
+            ttl_ms: 10,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        };
+        let outcome =
+            wal_append_kv_op(appender, tid, vs, db, &expire_boundary, Some(u64::MAX - 10))
+                .expect("exact u64::MAX boundary succeeds");
+        assert_eq!(outcome.resolved_now_ms, Some(u64::MAX - 10));
+        assert!(outcome.lsn.is_some());
+    }
 }

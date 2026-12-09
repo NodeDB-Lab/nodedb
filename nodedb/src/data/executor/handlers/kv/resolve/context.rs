@@ -131,7 +131,11 @@ pub(super) fn delete_mutation(
 /// Absolute expiry for a write that installs `ttl_ms` from `now_ms`, matching
 /// `KvEngine::put`: a zero TTL means no expiry at all, not "expire now".
 pub(super) fn expiry_from_ttl(ttl_ms: u64, now_ms: u64) -> u64 {
-    if ttl_ms == 0 { 0 } else { now_ms + ttl_ms }
+    if ttl_ms == 0 {
+        0
+    } else {
+        now_ms.saturating_add(ttl_ms)
+    }
 }
 
 /// The outcome of a resolver that decided exactly one mutation.
