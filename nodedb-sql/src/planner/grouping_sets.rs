@@ -75,7 +75,7 @@ pub fn expand_group_by(
                             .into(),
                     });
                 }
-                extension_sets = Some(expand_cube(groups));
+                extension_sets = Some(expand_cube(groups)?);
             }
             ast::Expr::GroupingSets(sets) => {
                 if extension_sets.is_some() {
@@ -169,11 +169,29 @@ fn expand_rollup(groups: &[Vec<ast::Expr>]) -> Vec<Vec<&ast::Expr>> {
     (0..=n).rev().map(|len| atoms[..len].to_vec()).collect()
 }
 
+/// Maximum number of columns in a `CUBE(...)` clause (`2^12 = 4096` grouping
+/// sets, matching PostgreSQL's 4096 grouping sets limit).
+const MAX_CUBE_COLUMNS: usize = 12;
+
 /// Expand `CUBE(a, b)` → all 2^N subsets.
-fn expand_cube(groups: &[Vec<ast::Expr>]) -> Vec<Vec<&ast::Expr>> {
+fn expand_cube(groups: &[Vec<ast::Expr>]) -> Result<Vec<Vec<&ast::Expr>>> {
     let atoms: Vec<&ast::Expr> = groups.iter().flat_map(|g| g.iter()).collect();
     let n = atoms.len();
-    let count = 1usize << n;
+    if n > MAX_CUBE_COLUMNS {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "CUBE with {n} columns exceeds maximum of {MAX_CUBE_COLUMNS} columns (4096 grouping sets)"
+            ),
+        });
+    }
+    let shift = u32::try_from(n).map_err(|_| SqlError::Unsupported {
+        detail: format!("CUBE with {n} columns exceeds maximum of {MAX_CUBE_COLUMNS} columns"),
+    })?;
+    let count = 1usize
+        .checked_shl(shift)
+        .ok_or_else(|| SqlError::Unsupported {
+            detail: format!("CUBE with {n} columns overflows grouping set count"),
+        })?;
     let mut sets: Vec<Vec<&ast::Expr>> = Vec::with_capacity(count);
     // Enumerate all bitmasks from (all-present) down to 0 (empty).
     for mask in (0..count).rev() {
@@ -183,7 +201,7 @@ fn expand_cube(groups: &[Vec<ast::Expr>]) -> Vec<Vec<&ast::Expr>> {
             .collect();
         sets.push(set);
     }
-    sets
+    Ok(sets)
 }
 
 /// The canonical key index a `GROUPING(col)` argument names.
@@ -305,5 +323,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.grouping_sets.len(), 4); // (a,b,c),(a,b),(a),()
+    }
+
+    #[test]
+    fn cube_enforces_max_columns_and_rejects_shift_overflow() {
+        let cols_12: Vec<String> = (0..MAX_CUBE_COLUMNS).map(|i| format!("c{i}")).collect();
+        let sql_12 = format!(
+            "SELECT SUM(x) FROM t GROUP BY CUBE ({})",
+            cols_12.join(", ")
+        );
+        let gb_12 = parse_group_by(&sql_12);
+        let result_12 = expand_group_by(&gb_12, &open_scope("orders"))
+            .expect("12-column CUBE must succeed")
+            .expect("expansion present");
+        assert_eq!(result_12.grouping_sets.len(), 1usize << MAX_CUBE_COLUMNS);
+
+        let cols_13: Vec<String> = (0..=MAX_CUBE_COLUMNS).map(|i| format!("c{i}")).collect();
+        let sql_13 = format!(
+            "SELECT SUM(x) FROM t GROUP BY CUBE ({})",
+            cols_13.join(", ")
+        );
+        let gb_13 = parse_group_by(&sql_13);
+        let err_13 =
+            expand_group_by(&gb_13, &open_scope("orders")).expect_err("13-column CUBE must fail");
+        assert!(matches!(err_13, SqlError::Unsupported { .. }), "{err_13:?}");
+
+        let cols_70: Vec<String> = (0..70).map(|i| format!("c{i}")).collect();
+        let sql_70 = format!(
+            "SELECT SUM(x) FROM t GROUP BY CUBE ({})",
+            cols_70.join(", ")
+        );
+        let gb_70 = parse_group_by(&sql_70);
+        let err_70 = expand_group_by(&gb_70, &open_scope("orders"))
+            .expect_err("70-column CUBE must return an error without shift overflow");
+        assert!(matches!(err_70, SqlError::Unsupported { .. }), "{err_70:?}");
     }
 }
