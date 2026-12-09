@@ -407,3 +407,99 @@ fn every_right_or_full_lateral_reference_is_refused() {
         );
     }
 }
+
+#[test]
+fn outer_to_outer_predicate_in_lateral_becomes_residual_loop_filter() {
+    // Regression: `u.id = g.user_id` pairs two outer relations and must not
+    // synthesize a fake inner correlation key `"user_id"`. It stays in the
+    // inner scan's residual filters inside a LateralLoop so the executor
+    // binds both outer operands per outer row.
+    let plan = plan_select_sql(
+        "SELECT u.id, x.amount FROM users u JOIN tags g ON g.user_id = u.id \
+         JOIN LATERAL (SELECT o.amount FROM orders o WHERE u.id = g.user_id LIMIT 1) x ON true",
+    );
+    let SqlPlan::LateralLoop(lateral_loop) = &plan else {
+        panic!("expected LateralLoop, got {plan:?}");
+    };
+    assert!(
+        lateral_loop.correlation_predicates.is_empty(),
+        "outer-to-outer equality must not become a correlation key: {lateral_loop:?}"
+    );
+    let SqlPlan::Scan { filters, .. } = lateral_loop.inner.as_ref() else {
+        panic!("expected inner Scan, got {lateral_loop:?}");
+    };
+    assert_eq!(
+        filters.len(),
+        1,
+        "outer-to-outer filter must remain on inner scan"
+    );
+    assert!(
+        matches!(
+            &filters[0].expr,
+            FilterExpr::Expr(SqlExpr::BinaryOp {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            }) if matches!(
+                left.as_ref(),
+                SqlExpr::Column { table: Some(lt), name: ln }
+                    if *lt == outer_column("u") && ln == "id"
+            ) && matches!(
+                right.as_ref(),
+                SqlExpr::Column { table: Some(rt), name: rn }
+                    if *rt == outer_column("g") && rn == "user_id"
+            )
+        ),
+        "expected outer-to-outer filter over u.id = g.user_id, got {filters:?}"
+    );
+
+    // Same for mixed equi-correlation + outer-to-outer predicate.
+    let mixed = plan_select_sql(
+        "SELECT u.id, x.amount FROM users u JOIN tags g ON g.user_id = u.id \
+         JOIN LATERAL (SELECT o.amount FROM orders o \
+         WHERE o.cust_id = u.id AND u.id = g.user_id LIMIT 1) x ON true",
+    );
+    let SqlPlan::LateralLoop(mixed_loop) = &mixed else {
+        panic!("expected LateralLoop for mixed outer filter, got {mixed:?}");
+    };
+    assert_eq!(
+        mixed_loop.correlation_predicates,
+        vec![("cust_id".to_string(), "u.id".to_string())]
+    );
+    let SqlPlan::Scan { filters, .. } = mixed_loop.inner.as_ref() else {
+        panic!("expected inner Scan, got {mixed_loop:?}");
+    };
+    assert_eq!(filters.len(), 1);
+    assert!(
+        matches!(
+            &filters[0].expr,
+            FilterExpr::Expr(SqlExpr::BinaryOp {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            }) if matches!(
+                left.as_ref(),
+                SqlExpr::Column { table: Some(lt), name: ln }
+                    if *lt == outer_column("u") && ln == "id"
+            ) && matches!(
+                right.as_ref(),
+                SqlExpr::Column { table: Some(rt), name: rn }
+                    if *rt == outer_column("g") && rn == "user_id"
+            )
+        ),
+        "expected outer-to-outer filter over u.id = g.user_id, got {filters:?}"
+    );
+}
+
+#[test]
+fn strict_inner_unknown_column_in_lateral_correlation_is_rejected() {
+    let err = try_plan_select_sql(
+        "SELECT u.id, x.views FROM users u JOIN LATERAL \
+         (SELECT a.views FROM articles a WHERE a.nonexistent = u.id LIMIT 1) x ON true",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, crate::error::SqlError::UnknownColumn { ref column, .. } if column == "nonexistent"),
+        "expected UnknownColumn for a.nonexistent, got {err:?}"
+    );
+}
