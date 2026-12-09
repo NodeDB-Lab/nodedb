@@ -248,6 +248,7 @@ mod tests {
         let mut resolved_update = PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
             collection: coll.clone(),
             rows: Vec::new(),
+            expected_versions: Vec::new(),
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
             returning: None,
@@ -269,6 +270,7 @@ mod tests {
         let mut resolved_delete = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
             collection: coll.clone(),
             pks: vec![nodedb_types::Value::Integer(1)],
+            expected_versions: Vec::new(),
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             provenance: None,
