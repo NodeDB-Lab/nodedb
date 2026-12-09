@@ -273,10 +273,10 @@ pub static PG_TS_RANK_ARGS: &[ArgTypeSpec] = &[
 ];
 
 pub static PG_TS_HEADLINE_ARGS: &[ArgTypeSpec] = &[
-    typed("config", TEXT),
     any("document"),
     any("tsquery"),
     typed("options", TEXT),
+    typed("config", TEXT),
 ];
 
 // ── Array engine ──────────────────────────────────────────────────────────────

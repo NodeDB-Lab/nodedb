@@ -165,11 +165,13 @@ fn intercept_fts_function(
         "ts_rank_cd" => Err(SqlError::Unsupported {
             detail: "ts_rank_cd is not supported; use ts_rank or bm25_score instead".into(),
         }),
-        "ts_headline" => Ok(Some(SqlExpr::Function {
-            name: "pg_ts_headline".into(),
-            args,
-            distinct: false,
-        })),
+        "ts_headline" => {
+            let raw_args = match &func.args {
+                ast::FunctionArguments::List(list) => list.args.as_slice(),
+                _ => &[],
+            };
+            Ok(Some(pg_fts_funcs::lower_pg_ts_headline(raw_args, args)))
+        }
         _ => Ok(None),
     }
 }
@@ -373,5 +375,71 @@ mod tests {
         let err = convert_function_depth(&func, &mut depth, &ColumnScope::Relations(&nested))
             .unwrap_err();
         assert!(matches!(err, SqlError::SequencePerRowUnsupported { .. }));
+    }
+
+    #[test]
+    fn ts_headline_normalizes_all_four_overloads_to_canonical_order() {
+        let resolve = |sql: &str| {
+            let func = function_ast(sql);
+            let mut d = 0;
+            match convert_function_depth(&func, &mut d, &ColumnScope::Unchecked).expect(sql) {
+                SqlExpr::Function { name, args, .. } => {
+                    assert_eq!(name, "pg_ts_headline", "{sql}");
+                    args
+                }
+                other => panic!("expected SqlExpr::Function for `{sql}`, got {other:?}"),
+            }
+        };
+
+        // 2 args: (doc, query)
+        let args = resolve("SELECT ts_headline('The quick fox', 'fox')");
+        assert_eq!(args.len(), 2);
+        assert!(matches!(&args[0], SqlExpr::Literal(SqlValue::String(v)) if v == "The quick fox"));
+        assert!(matches!(&args[1], SqlExpr::Literal(SqlValue::String(v)) if v == "fox"));
+
+        // 4 args: (config, doc, query, options) -> (doc, query, options, config)
+        let args = resolve(
+            "SELECT ts_headline('english', 'The quick fox', to_tsquery('fox'), 'StartSel=<<')",
+        );
+        assert_eq!(args.len(), 4);
+        assert!(matches!(&args[0], SqlExpr::Literal(SqlValue::String(v)) if v == "The quick fox"));
+        assert!(matches!(&args[1], SqlExpr::Function { name, .. } if name == "pg_to_tsquery"));
+        assert!(matches!(&args[2], SqlExpr::Literal(SqlValue::String(v)) if v == "StartSel=<<"));
+        assert!(matches!(&args[3], SqlExpr::Literal(SqlValue::String(v)) if v == "english"));
+
+        // 3 args config-first (known config, ::regconfig, ::tsquery / to_tsquery)
+        for sql in [
+            "SELECT ts_headline('english', 'The quick fox', 'fox')",
+            "SELECT ts_headline('pg_catalog.simple', 'The quick fox', 'fox')",
+            "SELECT ts_headline('bogus_cfg'::regconfig, 'The quick fox', 'fox')",
+            "SELECT ts_headline('bogus_cfg', 'The quick fox', to_tsquery('fox'))",
+            "SELECT ts_headline('english', 'The quick fox', 'fox'::tsquery)",
+        ] {
+            let args = resolve(sql);
+            assert_eq!(args.len(), 4, "{sql}");
+            assert!(
+                matches!(&args[0], SqlExpr::Literal(SqlValue::String(v)) if v == "The quick fox"),
+                "{sql}: {args:?}"
+            );
+            assert!(
+                matches!(&args[2], SqlExpr::Literal(SqlValue::String(v)) if v.is_empty()),
+                "omitted options must normalize to empty string for `{sql}`"
+            );
+        }
+
+        // 3 args doc-first (doc, query, options)
+        for sql in [
+            "SELECT ts_headline('The quick fox', to_tsquery('fox'), 'StartSel=<<')",
+            "SELECT ts_headline('The quick fox', 'fox', 'StartSel=<<, StopSel=>>')",
+            "SELECT ts_headline('english', 'english text', 'StartSel=<<')",
+            "SELECT ts_headline('The quick fox', 'fox', NULL)",
+        ] {
+            let args = resolve(sql);
+            assert_eq!(args.len(), 3, "{sql}");
+            assert!(
+                matches!(&args[0], SqlExpr::Literal(SqlValue::String(_))),
+                "{sql}: {args:?}"
+            );
+        }
     }
 }

@@ -135,67 +135,11 @@ fn eval_tsquery_passthrough(function: &'static str, args: &[Value]) -> Result<Va
     req_text_arg(args, 0, function).map(|opt| opt.map_or(Value::Null, Value::String))
 }
 
-/// `pg_ts_headline(document, query[, options])` → String.
+/// `pg_ts_headline(document, query[, options[, config]])` → String.
 ///
-/// Returns a snippet of the document with matched query terms marked.
-/// Uses simple term highlighting: matches are wrapped in `<b>…</b>`.
+/// Delegates to [`super::headline::eval_pg_ts_headline`].
 fn eval_pg_ts_headline(args: &[Value]) -> Result<Value, EvalError> {
-    let Some(doc) = req_text_arg(args, 0, "pg_ts_headline")? else {
-        return Ok(Value::Null);
-    };
-    let Some(query) = req_text_arg(args, 1, "pg_ts_headline")? else {
-        return Ok(Value::Null);
-    };
-    if args.len() >= 3 && req_text_arg(args, 2, "pg_ts_headline")?.is_none() {
-        return Ok(Value::Null);
-    }
-    let terms = extract_terms(&query);
-    if terms.is_empty() {
-        return Ok(Value::String(doc));
-    }
-
-    // Build a simple highlight: find first sentence/window that contains a
-    // matched term and wrap occurrences in <b>…</b>.
-    let lower_doc = doc.to_ascii_lowercase();
-    let mut result = doc.clone();
-    // Apply replacements in reverse order of byte offset to preserve positions.
-    let mut replacements: Vec<(usize, usize)> = Vec::new();
-    for term in &terms {
-        let mut search_from = 0;
-        while let Some(pos) = lower_doc[search_from..].find(term.as_str()) {
-            let abs_pos = search_from + pos;
-            replacements.push((abs_pos, abs_pos + term.len()));
-            search_from = abs_pos + term.len();
-        }
-    }
-    // Merge overlapping or adjacent byte ranges, then replace in reverse order
-    // so earlier byte offsets remain valid across insertions.
-    let merged = merge_ranges(replacements);
-    for (start, end) in merged.into_iter().rev() {
-        if let Some(matched) = result.get(start..end).map(str::to_owned) {
-            result.replace_range(start..end, &format!("<b>{matched}</b>"));
-        }
-    }
-    Ok(Value::String(result))
-}
-
-fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    if ranges.is_empty() {
-        return ranges;
-    }
-    ranges.sort_unstable();
-    let mut merged = Vec::with_capacity(ranges.len());
-    let mut current = ranges[0];
-    for (start, end) in ranges.into_iter().skip(1) {
-        if start <= current.1 {
-            current.1 = current.1.max(end);
-        } else {
-            merged.push(current);
-            current = (start, end);
-        }
-    }
-    merged.push(current);
-    merged
+    super::headline::eval_pg_ts_headline(args)
 }
 
 #[cfg(test)]
