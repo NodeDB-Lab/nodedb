@@ -159,6 +159,7 @@ async fn fetch_document_row(
         plan,
     )
     .await?;
+    crate::control::local_dispatch::reject_data_plane_error(&resp)?;
     if resp.payload.is_empty() || resp.status != Status::Ok {
         return Ok(None);
     }
@@ -264,6 +265,7 @@ async fn fetch_kv_row(
         plan,
     )
     .await?;
+    crate::control::local_dispatch::reject_data_plane_error(&resp)?;
     if resp.payload.is_empty() || resp.status != Status::Ok {
         return Ok(None);
     }
@@ -559,5 +561,107 @@ mod tests {
             behind,
             crate::Error::AuthorizationStateBehind { .. }
         ));
+    }
+
+    fn probe_state_with_side() -> (
+        Arc<SharedState>,
+        crate::bridge::dispatch::CoreChannelDataSide,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("clone-probes-err.wal")).expect("wal"),
+        );
+        let (dispatcher, mut sides) = Dispatcher::new(1, 16);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let side = sides.pop().expect("core side");
+        (state, side, dir)
+    }
+
+    fn spawn_probe_responder(
+        state: Arc<SharedState>,
+        mut side: crate::bridge::dispatch::CoreChannelDataSide,
+        status: Status,
+        error_code: Option<crate::bridge::envelope::ErrorCode>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                while let Ok(req) = side.request_rx.try_pop() {
+                    side.response_tx
+                        .try_push(crate::bridge::dispatch::BridgeResponse {
+                            inner: Response {
+                                request_id: req.inner.request_id,
+                                status,
+                                attempt: 1,
+                                partial: false,
+                                payload: crate::bridge::envelope::Payload::empty(),
+                                watermark_lsn: crate::types::Lsn::ZERO,
+                                error_code: error_code.clone().map(Box::new),
+                                stage_vote: None,
+                                read_vshards: crate::types::ReadShards::new(),
+                                write_set: Vec::new(),
+                            },
+                        })
+                        .expect("response queue capacity");
+                }
+                state.poll_and_route_responses();
+                tokio::task::yield_now().await;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn fetch_document_and_kv_rows_propagate_data_plane_errors_instead_of_none() {
+        let tenant = TenantId::new(1);
+        let db = DatabaseId::new(7);
+        let identity = probe_identity(tenant, db);
+        let target = ProbeTarget {
+            tenant_id: tenant,
+            db_id: db,
+            collection_qualified: "7/docs",
+            txn_id: None,
+        };
+
+        let (state, side, _dir) = probe_state_with_side();
+        let responder = spawn_probe_responder(
+            Arc::clone(&state),
+            side,
+            Status::Error,
+            Some(crate::bridge::envelope::ErrorCode::Internal {
+                detail: "disk io error".into(),
+            }),
+        );
+        let doc_err = fetch_target_row(&state, &identity, target, "d1", Some(Surrogate::new(1)))
+            .await
+            .expect_err("document probe must propagate storage error");
+        assert!(matches!(doc_err, crate::Error::DataPlane(_)), "{doc_err:?}");
+
+        let kv_err = fetch_kv_target_value(&state, &identity, target, b"k1")
+            .await
+            .expect_err("kv probe must propagate storage error");
+        assert!(matches!(kv_err, crate::Error::DataPlane(_)), "{kv_err:?}");
+        responder.abort();
+
+        // Legitimate `NotFound` remains `Ok(None)`.
+        let (state_nf, side_nf, _dir_nf) = probe_state_with_side();
+        let responder_nf = spawn_probe_responder(
+            Arc::clone(&state_nf),
+            side_nf,
+            Status::Error,
+            Some(crate::bridge::envelope::ErrorCode::NotFound),
+        );
+        assert_eq!(
+            fetch_target_row(&state_nf, &identity, target, "d1", Some(Surrogate::new(1)))
+                .await
+                .expect("NotFound maps to None"),
+            None
+        );
+        assert_eq!(
+            fetch_kv_target_value(&state_nf, &identity, target, b"k1")
+                .await
+                .expect("kv NotFound maps to None"),
+            None
+        );
+        responder_nf.abort();
     }
 }
