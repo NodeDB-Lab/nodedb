@@ -119,7 +119,7 @@ pub use lease_liveness::{
 };
 pub use lifecycle_state::{ClusterLifecycleState, ClusterLifecycleTracker};
 pub use loop_metrics::{LoopMetrics, LoopMetricsRegistry};
-pub use migration::{MigrationPhase, MigrationState};
+pub use migration::{MigrationPhase, MigrationState, WalCatchupProgress};
 pub use migration_executor::{
     MigrationExecutor, MigrationRequest, MigrationResult, MigrationSnapshot, MigrationTracker,
 };

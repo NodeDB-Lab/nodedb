@@ -9,7 +9,7 @@ use crate::error::{ClusterError, Result};
 use crate::ghost::GhostStub;
 use crate::metadata_group::migration_state::{MigrationCheckpointPayload, MigrationId};
 use crate::metadata_group::{MetadataEntry as Entry, RoutingChange};
-use crate::migration::MigrationState;
+use crate::migration::{MigrationState, WalCatchupProgress};
 
 use super::executor::{MigrationExecutor, MigrationRequest};
 
@@ -25,8 +25,7 @@ pub(super) async fn phase1_base_copy(
         mr.group_statuses()
             .iter()
             .find(|s| s.group_id == group_id)
-            .map(|s| s.commit_index)
-            .unwrap_or(0)
+            .map_or(0, |s| s.commit_index)
     };
     state.start_base_copy(committed);
 
@@ -62,8 +61,7 @@ pub(super) async fn phase1_base_copy(
         mr.group_statuses()
             .iter()
             .find(|s| s.group_id == group_id)
-            .map(|s| s.commit_index)
-            .unwrap_or(committed)
+            .map_or(committed, |s| s.commit_index)
     };
 
     if let Some(node_info) = {
@@ -100,15 +98,17 @@ pub(super) async fn phase2_wal_catchup(
     req: &MigrationRequest,
     migration_id: MigrationId,
 ) -> Result<()> {
-    let leader_commit = {
+    let (leader_commit, initial_target_match) = {
         let mr = ex.multi_raft.lock().unwrap_or_else(|p| p.into_inner());
-        mr.group_statuses()
+        let commit = mr
+            .group_statuses()
             .iter()
             .find(|s| s.group_id == group_id)
-            .map(|s| s.commit_index)
-            .unwrap_or(0)
+            .map_or(0, |s| s.commit_index);
+        let target_match = mr.match_index_for(group_id, req.target_node).unwrap_or(0);
+        (commit, target_match)
     };
-    state.start_wal_catchup(leader_commit, leader_commit);
+    state.start_wal_catchup(initial_target_match, leader_commit);
 
     info!(
         vshard = req.vshard_id,
@@ -152,8 +152,8 @@ pub(super) async fn phase2_wal_catchup(
 
         {
             let topo = ex.topology.read().unwrap_or_else(|p| p.into_inner());
-            let current_addr = topo.get_node(req.target_node).map(|n| n.addr.clone());
-            if current_addr != initial_target_addr {
+            let current_addr = topo.get_node(req.target_node).map(|n| n.addr.as_str());
+            if current_addr != initial_target_addr.as_deref() {
                 let reason = format!(
                     "target node {} address changed: {:?} -> {:?}",
                     req.target_node, initial_target_addr, current_addr
@@ -169,12 +169,14 @@ pub(super) async fn phase2_wal_catchup(
             let commit = statuses
                 .iter()
                 .find(|s| s.group_id == group_id)
-                .map(|s| s.commit_index)
-                .unwrap_or(0);
+                .map_or(0, |s| s.commit_index);
             let target_match = mr.match_index_for(group_id, req.target_node).unwrap_or(0);
             (commit, target_match)
         };
-        state.update_wal_catchup(leader_commit, target_match);
+        state.update_wal_catchup(WalCatchupProgress {
+            target_lsn: target_match,
+            leader_lsn: leader_commit,
+        });
 
         if state.is_catchup_ready() {
             let promote = ConfChange {

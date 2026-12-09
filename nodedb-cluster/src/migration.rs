@@ -45,6 +45,15 @@ pub enum MigrationPhase {
     Failed { reason: String },
 }
 
+/// WAL catch-up progress reported during Phase 2 of a vShard migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCatchupProgress {
+    /// Target learner's current matched/replicated LSN.
+    pub target_lsn: u64,
+    /// Source leader's latest committed LSN.
+    pub leader_lsn: u64,
+}
+
 /// Full state of a vShard migration.
 #[derive(Debug, Clone)]
 pub struct MigrationState {
@@ -124,18 +133,18 @@ impl MigrationState {
             vshard = self.vshard_id,
             start_lsn,
             source_lsn,
-            lag = source_lsn - start_lsn,
+            lag = source_lsn.saturating_sub(start_lsn),
             "starting wal catch-up"
         );
     }
 
     /// Update WAL catch-up progress.
-    pub fn update_wal_catchup(&mut self, current_lsn: u64, source_lsn: u64) {
+    pub fn update_wal_catchup(&mut self, progress: WalCatchupProgress) {
         if let MigrationPhase::WalCatchUp { start_lsn, .. } = self.phase {
             self.phase = MigrationPhase::WalCatchUp {
                 start_lsn,
-                current_lsn,
-                source_lsn,
+                current_lsn: progress.target_lsn,
+                source_lsn: progress.leader_lsn,
             };
         }
     }
@@ -254,7 +263,10 @@ mod tests {
         // Phase 2.
         m.start_wal_catchup(100, 200);
         assert!(!m.is_catchup_ready());
-        m.update_wal_catchup(195, 200);
+        m.update_wal_catchup(WalCatchupProgress {
+            target_lsn: 195,
+            leader_lsn: 200,
+        });
         assert!(m.is_catchup_ready());
 
         // Phase 3.
@@ -277,7 +289,10 @@ mod tests {
         let mut m = test_migration();
         m.start_base_copy(100);
         m.start_wal_catchup(0, 5);
-        m.update_wal_catchup(5, 5);
+        m.update_wal_catchup(WalCatchupProgress {
+            target_lsn: 5,
+            leader_lsn: 5,
+        });
 
         // Budget is 1000µs, estimated is 2000µs.
         let err = m.start_cutover(2000).unwrap_err();
@@ -303,11 +318,30 @@ mod tests {
         m.start_wal_catchup(0, 100);
 
         // Still 90 behind.
-        m.update_wal_catchup(10, 100);
+        m.update_wal_catchup(WalCatchupProgress {
+            target_lsn: 10,
+            leader_lsn: 100,
+        });
         assert!(!m.is_catchup_ready());
 
         // Within 10.
-        m.update_wal_catchup(95, 100);
+        m.update_wal_catchup(WalCatchupProgress {
+            target_lsn: 95,
+            leader_lsn: 100,
+        });
         assert!(m.is_catchup_ready());
+    }
+
+    #[test]
+    fn zero_target_lsn_behind_leader_is_not_catchup_ready() {
+        let mut m = test_migration();
+        m.start_base_copy(100);
+        m.start_wal_catchup(100, 100);
+
+        m.update_wal_catchup(WalCatchupProgress {
+            target_lsn: 0,
+            leader_lsn: 100,
+        });
+        assert!(!m.is_catchup_ready());
     }
 }
