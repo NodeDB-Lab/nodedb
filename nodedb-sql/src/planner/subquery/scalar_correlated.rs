@@ -57,7 +57,7 @@ pub(super) struct CorrelatedScalar<'a> {
 }
 
 /// How the inner query computes its value per correlation key.
-enum Shape {
+pub(super) enum Shape {
     /// An aggregate with no GROUP BY: one value per key, and an empty-input
     /// value for a key with no rows.
     Aggregate,
@@ -186,7 +186,7 @@ pub(super) fn try_plan_correlated(
 
 /// The shape of the correlated scalar `query`, or a refusal for a row bound
 /// no shape keeps per outer row.
-fn shape_of(
+pub(super) fn shape_of(
     query: &ast::Query,
     select: &ast::Select,
     functions: &FunctionRegistry,
@@ -216,7 +216,7 @@ fn shape_of(
 /// subquery's own keys. A key naming the value by its alias or by position
 /// 1 orders by the value expression, since the value item takes a working
 /// alias.
-fn first_row_order(
+pub(super) fn first_row_order(
     query: &ast::Query,
     body: &CorrelatedBody,
     value: &ast::Expr,
@@ -282,7 +282,7 @@ fn case_when(condition: ast::Expr, value: ast::Expr) -> ast::Expr {
 
 /// `CASE WHEN <present> IS NULL THEN <default> ELSE <value> END`: the value
 /// a scalar reads, with `default` for an outer row that matched no group.
-fn absent_reads(present: ast::Expr, default: ast::Expr, value: ast::Expr) -> ast::Expr {
+pub(super) fn absent_reads(present: ast::Expr, default: ast::Expr, value: ast::Expr) -> ast::Expr {
     ast::Expr::Case {
         case_token: ast::helpers::attached_token::AttachedToken::empty(),
         end_token: ast::helpers::attached_token::AttachedToken::empty(),
@@ -297,7 +297,7 @@ fn absent_reads(present: ast::Expr, default: ast::Expr, value: ast::Expr) -> ast
 
 /// `count(*)`, the presence marker of an aggregate side. It is at least 1
 /// in every group.
-fn count_star() -> ast::Expr {
+pub(super) fn count_star() -> ast::Expr {
     ast::Expr::Function(ast::Function {
         name: ast::ObjectName::from(vec![ast::Ident::new("count")]),
         uses_odbc_syntax: false,
@@ -314,7 +314,7 @@ fn count_star() -> ast::Expr {
     })
 }
 
-fn unspellable(value: &SqlValue) -> SqlError {
+pub(super) fn unspellable(value: &SqlValue) -> SqlError {
     SqlError::FeatureNotSupported {
         detail: format!(
             "a correlated scalar subquery whose value over no rows is {value:?} is not \
@@ -373,6 +373,7 @@ mod tests {
                         partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                         open_schema: false,
                         text_indexes: None,
+                        vector_indexes: None,
                     }),
                     _ => None,
                 })

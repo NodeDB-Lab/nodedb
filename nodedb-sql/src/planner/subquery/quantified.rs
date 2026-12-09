@@ -129,7 +129,7 @@ pub(super) enum QuantifiedPlan {
 
 /// Unwrap parenthesized wrappers around `Expr::Subquery`, returning `None` for
 /// any non-subquery operand (`ARRAY[...]`, parameter, text literal, etc.).
-fn unwrap_subquery(mut expr: &Expr) -> Option<&ast::Query> {
+pub(super) fn unwrap_subquery(mut expr: &Expr) -> Option<&ast::Query> {
     while let Expr::Nested(inner) = expr {
         expr = inner;
     }
@@ -239,6 +239,16 @@ pub(super) fn plan_quantified_subquery(
             ),
         });
     }
+
+    super::quantified_type_guard::reject_scalar_over_array_or_vector(
+        quantified.left,
+        quantified.form,
+        quantified.subquery,
+        outer,
+        catalog,
+        functions,
+        temporal,
+    )?;
 
     if let Some(comparison) = scalar_comparison_for(
         quantified.left,
@@ -457,6 +467,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: CollectionInfo::open_schema_for(engine),
             text_indexes: None,
+            vector_indexes: None,
         }
     }
 

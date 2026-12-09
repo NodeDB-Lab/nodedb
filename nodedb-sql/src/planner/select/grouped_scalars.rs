@@ -25,14 +25,21 @@ use crate::planner::join::distinct_on::{FirstRowPerGroup, SelectDistinct, first_
 use crate::planner::sort::{sort_ascending, sort_nulls_first};
 use crate::planner::subquery::{SelectListScalars, SubqueryJoin};
 use crate::resolver::columns::TableScope;
-use crate::types::{AggregateExpr, Projection, SortKey, SqlExpr, SqlPlan, TimeseriesAggOutput};
+use crate::types::{
+    AggregateExpr, Filter, FilterExpr, Projection, SortKey, SqlExpr, SqlPlan, TimeseriesAggOutput,
+};
 
-/// A grouped query whose SELECT list holds scalar subqueries.
+/// A grouped query whose SELECT list or HAVING clause holds scalar/quantified
+/// subqueries evaluated per finalized group row.
 pub(crate) struct GroupedScalars<'a> {
     /// The grouped plan: an `Aggregate`, or an aggregating timeseries scan.
     /// It plans its groups from the SELECT list with NULL for each scalar.
     pub grouped: SqlPlan,
     pub scalars: SelectListScalars,
+    /// Post-aggregate subquery joins split out from `HAVING`.
+    pub having_joins: Vec<SubqueryJoin>,
+    /// Post-aggregate `HAVING` predicates evaluated after `having_joins`.
+    pub having_filters: Vec<Filter>,
     /// The query's ORDER BY. The tail sorts the group rows by it.
     pub order_by: Option<&'a ast::OrderBy>,
     pub distinct: SelectDistinct<'a>,
@@ -51,6 +58,8 @@ pub(crate) fn plan_grouped_scalars(args: GroupedScalars<'_>) -> Result<SqlPlan> 
     let GroupedScalars {
         mut grouped,
         scalars,
+        having_joins,
+        having_filters,
         order_by,
         distinct,
         functions,
@@ -72,12 +81,21 @@ pub(crate) fn plan_grouped_scalars(args: GroupedScalars<'_>) -> Result<SqlPlan> 
         SelectDistinct::None | SelectDistinct::All => None,
     };
     keys.write_back(&mut grouped)?;
-    let joins = scalars
+    let having_joins = having_joins
+        .into_iter()
+        .map(|join| keyed_on_group_rows(join, &grouped))
+        .collect::<Result<Vec<_>>>()?;
+    let having_filters = having_filters
+        .into_iter()
+        .map(|filter| filter_over_group_rows(&grouped, filter))
+        .collect::<Result<Vec<_>>>()?;
+    let select_joins = scalars
         .joins
         .into_iter()
         .map(|join| keyed_on_group_rows(join, &grouped))
         .collect::<Result<Vec<_>>>()?;
-    let joined = wrap_subquery_joins_filtered(grouped, joins, Vec::new());
+    let after_having = wrap_subquery_joins_filtered(grouped, having_joins, having_filters);
+    let joined = wrap_subquery_joins_filtered(after_having, select_joins, Vec::new());
     match on_keys {
         Some(on_keys) => first_joined_group_rows(joined, projection, on_keys, sort_keys),
         None => Ok(SqlPlan::Subquery {
@@ -198,6 +216,62 @@ fn keyed_on_group_rows(join: SubqueryJoin, grouped: &SqlPlan) -> Result<Subquery
         join_type,
         condition,
     })
+}
+
+/// Rename any aliased or computed GROUP BY column referenced by a post-aggregate
+/// `HAVING` filter to the field name the finalized group rows actually carry.
+fn filter_over_group_rows(grouped: &SqlPlan, filter: Filter) -> Result<Filter> {
+    let rename_field = |field: String| -> Result<String> {
+        match group_row_expr(
+            grouped,
+            SqlExpr::Column {
+                table: None,
+                name: field,
+            },
+        )? {
+            SqlExpr::Column { name, .. } => Ok(name),
+            other => Ok(format!("{other:?}")),
+        }
+    };
+    let expr = match filter.expr {
+        FilterExpr::Comparison { field, op, value } => FilterExpr::Comparison {
+            field: rename_field(field)?,
+            op,
+            value,
+        },
+        FilterExpr::InList { field, values } => FilterExpr::InList {
+            field: rename_field(field)?,
+            values,
+        },
+        FilterExpr::Between { field, low, high } => FilterExpr::Between {
+            field: rename_field(field)?,
+            low,
+            high,
+        },
+        FilterExpr::IsNull { field } => FilterExpr::IsNull {
+            field: rename_field(field)?,
+        },
+        FilterExpr::IsNotNull { field } => FilterExpr::IsNotNull {
+            field: rename_field(field)?,
+        },
+        FilterExpr::And(parts) => FilterExpr::And(
+            parts
+                .into_iter()
+                .map(|part| filter_over_group_rows(grouped, part))
+                .collect::<Result<_>>()?,
+        ),
+        FilterExpr::Or(parts) => FilterExpr::Or(
+            parts
+                .into_iter()
+                .map(|part| filter_over_group_rows(grouped, part))
+                .collect::<Result<_>>()?,
+        ),
+        FilterExpr::Not(inner) => {
+            FilterExpr::Not(Box::new(filter_over_group_rows(grouped, *inner)?))
+        }
+        FilterExpr::Expr(sql_expr) => FilterExpr::Expr(group_row_expr(grouped, sql_expr)?),
+    };
+    Ok(Filter { expr })
 }
 
 /// ORDER BY and DISTINCT ON keys over the joined group rows.

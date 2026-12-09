@@ -274,7 +274,11 @@ fn schema_column_info(column: &nodedb_types::columnar::ColumnDef) -> ColumnInfo 
         nullable: column.nullable,
         is_primary_key: column.primary_key,
         default: column.default.clone(),
-        raw_type: None,
+        raw_type: matches!(
+            column.column_type,
+            nodedb_types::columnar::ColumnType::Array
+        )
+        .then(|| "ARRAY".to_string()),
         int_width: column.int_width,
         float_width: column.float_width,
     }

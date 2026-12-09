@@ -14,7 +14,7 @@ use nodedb_sql::SqlError;
 use nodedb_sql::catalog::SqlCatalog;
 use nodedb_sql::types::query::Projection;
 use nodedb_sql::types::{
-    DocumentIndexLookupPlan, LateralLoopPlan, LateralTopKPlan, RangeScanPlan, SqlPlan,
+    DocumentIndexLookupPlan, JoinType, LateralLoopPlan, LateralTopKPlan, RangeScanPlan, SqlPlan,
     TimeseriesScanPlan,
 };
 
@@ -85,6 +85,11 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
     } = plan
         && projection.is_empty()
     {
+        if matches!(join_type, JoinType::ScalarCross | JoinType::ScalarLeft)
+            && let Some(agg_schema) = scalar_outer_aggregate_schema(left, catalog, database_id)?
+        {
+            return Ok(Some(agg_schema));
+        }
         let types = super::super::join_types::join_column_types(left, right, catalog, database_id)?;
         let sides = super::super::join_types::join_star_sides(
             left,
@@ -168,4 +173,48 @@ pub(super) fn collection_star<C: SqlCatalog + ?Sized>(
         declared_key: declared_key_for(catalog, database_id, collection)?,
         ..schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
     })
+}
+
+/// Output schema of a scalar-joined aggregate body so stacked `HAVING` and
+/// `SELECT`-list scalar joins above an `Aggregate` or grouped `TimeseriesScan`
+/// preserve column types when projected through an outer `Subquery` tail.
+fn scalar_outer_aggregate_schema<C: SqlCatalog + ?Sized>(
+    plan: &SqlPlan,
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<Option<OutputSchema>, SqlError> {
+    match plan {
+        SqlPlan::Join {
+            left,
+            join_type: JoinType::ScalarCross | JoinType::ScalarLeft,
+            projection,
+            ..
+        } if projection.is_empty() => scalar_outer_aggregate_schema(left, catalog, database_id),
+        SqlPlan::Aggregate {
+            input,
+            group_by,
+            group_by_aliases,
+            aggregates,
+            ..
+        } => super::aggregate::aggregate_schema(
+            catalog,
+            database_id,
+            super::aggregate::AggregateShape {
+                input,
+                group_by,
+                group_by_aliases,
+                output_order: &[],
+                aggregates,
+            },
+        )
+        .map(Some),
+        SqlPlan::TimeseriesScan(scan)
+            if !scan.group_by.is_empty()
+                || !scan.aggregates.is_empty()
+                || scan.bucket_interval_ms > 0 =>
+        {
+            super::aggregate::timeseries_group_schema(catalog, database_id, scan).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
