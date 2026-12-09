@@ -15,6 +15,18 @@ fn ttl_arrow_with_spaces_parses_as_seconds() {
     assert_eq!(parse_optional_ttl(&a(&["TTL", "=>", "7"])).unwrap(), 7_000);
 }
 
+#[test]
+fn ttl_seconds_overflow_returns_out_of_range_error() {
+    let a = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    assert_eq!(
+        parse_optional_ttl(&a(&["TTL => 18446744073709551"])).expect("max valid seconds"),
+        18_446_744_073_709_551_000
+    );
+    let err = parse_optional_ttl(&a(&["TTL => 18446744073709552"]))
+        .expect_err("overflow seconds must error");
+    assert_eq!(err.sqlstate, "22003");
+}
+
 /// A string literal names the object verbatim. A bare name lowercases
 /// and a double-quoted name keeps its case.
 #[test]
