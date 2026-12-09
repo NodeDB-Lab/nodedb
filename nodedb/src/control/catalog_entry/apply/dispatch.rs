@@ -36,12 +36,32 @@ pub fn apply_to(
         CatalogEntry::ClaimMirrorDatabase(descriptor) => {
             mirror_cut::claim_mirror(descriptor, catalog)?
         }
+        CatalogEntry::RebootstrapMirror {
+            database_id,
+            entries,
+        } => mirror_cut::rebootstrap(*database_id, entries, catalog)?,
+        CatalogEntry::AdoptDeactivationTime {
+            database_id,
+            tenant_id,
+            name,
+            target_incarnation,
+            target_descriptor_version,
+            target_hlc,
+            deactivated_at_ns,
+        } => collection::adopt_deactivation_time(
+            *database_id,
+            *tenant_id,
+            name,
+            collection::AdoptDeactivationTarget {
+                incarnation: *target_incarnation,
+                descriptor_version: *target_descriptor_version,
+                hlc: *target_hlc,
+            },
+            *deactivated_at_ns,
+            catalog,
+        )?,
         CatalogEntry::PutTenantWithAdmin { tenant, admin } => {
-            if tenant::put_with_admin(tenant, admin, catalog)? {
-                ApplyOutcome::Applied
-            } else {
-                ApplyOutcome::Unchanged
-            }
+            tenant::put_with_admin(tenant, admin, catalog)?
         }
         CatalogEntry::PutUser(stored) => user::put(stored, catalog)?,
         CatalogEntry::PutRole(stored) => role::put(stored, catalog)?,
@@ -442,6 +462,10 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
         CatalogEntry::PutCredential(row) => credential::put(row, catalog),
         CatalogEntry::DropCredential { tenant_id, name } => {
             credential::remove(*tenant_id, name, catalog)
+        }
+        // Applied by `apply_to`, which reports Unchanged or Refused outcomes.
+        CatalogEntry::RebootstrapMirror { .. } | CatalogEntry::AdoptDeactivationTime { .. } => {
+            Ok(())
         }
     }
 }

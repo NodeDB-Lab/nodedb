@@ -388,5 +388,11 @@ pub(crate) fn describe_entry(e: &catalog_entry::CatalogEntry) -> (String, u64, S
         E::DeleteIndexRecord { name, .. } => (name.clone(), 0, String::new()),
         E::PutOidcProvider(p) => (p.provider_name.clone(), 0, String::new()),
         E::DeleteOidcProvider { name } => (name.clone(), 0, String::new()),
+        E::RebootstrapMirror { database_id, .. } => (
+            format!("rebootstrap_mirror:{database_id}"),
+            0,
+            String::new(),
+        ),
+        E::AdoptDeactivationTime { name, .. } => (name.clone(), 0, String::new()),
     }
 }

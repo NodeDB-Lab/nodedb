@@ -334,5 +334,7 @@ fn classify(entry: &CatalogEntry) -> VariantClass {
         // per-object owner row required.
         CatalogEntry::PutOidcProvider(_) => VariantClass::Exempt,
         CatalogEntry::DeleteOidcProvider { .. } => VariantClass::Exempt,
+        CatalogEntry::RebootstrapMirror { .. } => VariantClass::Exempt,
+        CatalogEntry::AdoptDeactivationTime { .. } => VariantClass::Exempt,
     }
 }

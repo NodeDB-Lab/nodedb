@@ -4,7 +4,7 @@
 
 use nodedb_types::{DatabaseId, MirrorCutState, MirrorStatus, MirrorStatusStep};
 
-use super::outcome::ApplyOutcome;
+use super::outcome::{ApplyOutcome, ApplyRefusal};
 use crate::control::security::catalog::database_types::{DatabaseDescriptor, DatabaseStatus};
 use crate::control::security::catalog::{SystemCatalog, catalog_err};
 
@@ -131,6 +131,50 @@ pub fn step_status(
         .map_err(|e| catalog_err(&format!("put_database (database {database_id})"), e))
 }
 
+/// Atomically tear down a failed mirror's objects and transition it to
+/// `Bootstrapping`. Refuses if the mirror left `MirrorStatus::Failed` (such
+/// as a concurrent `RESUME` or `PROMOTE`), and reports `Unchanged` when an
+/// earlier delivery already moved it into `Bootstrapping`.
+pub fn rebootstrap(
+    database_id: u64,
+    entries: &[crate::control::catalog_entry::CatalogEntry],
+    catalog: &SystemCatalog,
+) -> crate::Result<ApplyOutcome> {
+    let id = DatabaseId::new(database_id);
+    let descriptor = catalog
+        .get_database(id)
+        .map_err(|e| catalog_err(&format!("get_database (database {database_id})"), e))?;
+    let status = descriptor
+        .as_ref()
+        .and_then(|d| d.mirror_origin.as_ref())
+        .map(|origin| &origin.status);
+    match status {
+        Some(MirrorStatus::Failed { .. }) => {}
+        Some(MirrorStatus::Bootstrapping { .. }) => return Ok(ApplyOutcome::Unchanged),
+        Some(other) => {
+            return Ok(ApplyOutcome::Refused(ApplyRefusal::CatalogConflict {
+                detail: format!("mirror database {database_id} is {other:?}, not Failed"),
+            }));
+        }
+        None => {
+            return Ok(ApplyOutcome::Refused(ApplyRefusal::CatalogConflict {
+                detail: format!("database {database_id} is missing or not a mirror"),
+            }));
+        }
+    }
+
+    for sub in entries {
+        if matches!(
+            super::super::descriptor_validate::validate(sub, catalog)?,
+            super::super::descriptor_validate::ValidationOutcome::Apply
+        ) {
+            super::apply_to(sub, catalog)?;
+        }
+    }
+    step_status(database_id, &MirrorStatusStep::Rebootstrap, catalog)?;
+    Ok(ApplyOutcome::Applied)
+}
+
 #[cfg(test)]
 mod tests {
     use nodedb_types::{MirrorMode, MirrorOrigin};
@@ -228,5 +272,98 @@ mod tests {
             apply_to(&entry(3), &catalog).expect("apply");
             assert_eq!(cut_state(&catalog), None);
         }
+    }
+
+    #[test]
+    fn rebootstrap_applies_only_when_failed_and_refuses_moved_mirror() {
+        use nodedb_types::HlcClock;
+
+        use crate::control::catalog_entry::descriptor_stamp::stamp;
+        use crate::control::security::catalog::StoredCollection;
+
+        let rebootstrap_for = |catalog: &SystemCatalog| {
+            stamp(
+                CatalogEntry::RebootstrapMirror {
+                    database_id: DB,
+                    entries: vec![CatalogEntry::PurgeCollection {
+                        database_id: DB,
+                        tenant_id: 1,
+                        name: "docs".to_string(),
+                        target_descriptor_version: 0,
+                        target_hlc: nodedb_types::Hlc::ZERO,
+                    }],
+                },
+                &HlcClock::new(),
+                catalog,
+            )
+            .expect("stamp rebootstrap")
+        };
+
+        for non_failed in [MirrorStatus::Following, MirrorStatus::Promoted] {
+            let catalog = SystemCatalog::open_in_memory().expect("catalog");
+            catalog
+                .put_database(&descriptor(Some(non_failed.clone())))
+                .expect("put db");
+            catalog
+                .raise_mirror_cut_state(DatabaseId::new(DB), &state(5))
+                .expect("put cut");
+            let mut coll = StoredCollection::stamped_for_test(1, "docs", "admin");
+            coll.database_id = DatabaseId::new(DB);
+            apply_to(&CatalogEntry::PutCollection(Box::new(coll)), &catalog).expect("put coll");
+
+            let rebootstrap_entry = rebootstrap_for(&catalog);
+            let outcome = apply_to(&rebootstrap_entry, &catalog).expect("refuse cleanly");
+            assert!(matches!(outcome, ApplyOutcome::Refused(_)), "{outcome:?}");
+            assert!(
+                catalog
+                    .get_collection(DatabaseId::new(DB), 1, "docs")
+                    .expect("read coll")
+                    .expect("coll intact")
+                    .is_active,
+                "refused rebootstrap must not deactivate mirror objects"
+            );
+            assert_eq!(cut_state(&catalog), Some(state(5)));
+        }
+
+        let catalog = SystemCatalog::open_in_memory().expect("catalog");
+        catalog
+            .put_database(&descriptor(Some(MirrorStatus::Failed {
+                failure: nodedb_types::MirrorFailure::SourceDropped,
+            })))
+            .expect("put failed db");
+        catalog
+            .raise_mirror_cut_state(DatabaseId::new(DB), &state(5))
+            .expect("put cut");
+        let mut coll = StoredCollection::stamped_for_test(1, "docs", "admin");
+        coll.database_id = DatabaseId::new(DB);
+        apply_to(&CatalogEntry::PutCollection(Box::new(coll)), &catalog).expect("put coll");
+
+        let rebootstrap_entry = rebootstrap_for(&catalog);
+        assert_eq!(
+            apply_to(&rebootstrap_entry, &catalog).expect("apply failed rebootstrap"),
+            ApplyOutcome::Applied
+        );
+        assert!(
+            !catalog
+                .get_collection(DatabaseId::new(DB), 1, "docs")
+                .expect("read coll")
+                .expect("coll marked inactive")
+                .is_active
+        );
+        assert_eq!(cut_state(&catalog), Some(MirrorCutState::default()));
+        assert!(matches!(
+            catalog
+                .get_database(DatabaseId::new(DB))
+                .expect("get db")
+                .expect("db exists")
+                .mirror_origin
+                .expect("origin")
+                .status,
+            MirrorStatus::Bootstrapping { .. }
+        ));
+        assert_eq!(
+            apply_to(&rebootstrap_entry, &catalog).expect("replay bootstrapping"),
+            ApplyOutcome::Unchanged
+        );
     }
 }

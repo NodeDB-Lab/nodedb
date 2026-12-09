@@ -195,6 +195,23 @@ pub fn validate(
             source_db_id,
             ..
         } => check_clone_once(target_descriptor.id, *source_db_id, catalog),
+        CatalogEntry::RebootstrapMirror {
+            database_id,
+            entries,
+        } => {
+            let still_failed = catalog
+                .get_database(nodedb_types::DatabaseId::new(*database_id))?
+                .and_then(|d| d.mirror_origin)
+                .is_some_and(|origin| {
+                    matches!(origin.status, nodedb_types::MirrorStatus::Failed { .. })
+                });
+            if still_failed {
+                for sub in entries {
+                    validate(sub, catalog)?;
+                }
+            }
+            Ok(ValidationOutcome::Apply)
+        }
         _ => Ok(ValidationOutcome::Apply),
     }
 }

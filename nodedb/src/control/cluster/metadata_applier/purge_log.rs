@@ -75,6 +75,13 @@ pub(super) fn purged_by(
                 },
             })
             .collect(),
+        CatalogEntry::RebootstrapMirror { entries, .. } => {
+            let mut purges = Vec::new();
+            for sub in entries {
+                purges.extend(purged_by(sub, raft_index, purged_at_ms, catalog)?);
+            }
+            purges
+        }
         _ => Vec::new(),
     })
 }
@@ -183,5 +190,27 @@ mod tests {
             .map(|p| (p.database_id, p.name.as_str()))
             .collect();
         assert_eq!(names, vec![(5, "a"), (5, "b")]);
+    }
+
+    #[test]
+    fn a_mirror_rebootstrap_collects_purges_from_its_sub_entries() {
+        let catalog = SystemCatalog::open_in_memory().unwrap();
+        let stored = StoredCollection::stamped_for_test(1, "orders", "admin");
+        catalog.put_collection(DatabaseId::new(8), &stored).unwrap();
+        let entry = CatalogEntry::RebootstrapMirror {
+            database_id: 8,
+            entries: vec![CatalogEntry::PurgeCollection {
+                database_id: 8,
+                tenant_id: 1,
+                name: "orders".to_string(),
+                target_descriptor_version: 0,
+                target_hlc: Hlc::ZERO,
+            }],
+        };
+        let purges = purged_by(&entry, 55, 9, &catalog).unwrap();
+        assert_eq!(purges.len(), 1);
+        assert_eq!(purges[0].database_id, 8);
+        assert_eq!(purges[0].name, "orders");
+        assert_eq!(purges[0].purge_index, 55);
     }
 }

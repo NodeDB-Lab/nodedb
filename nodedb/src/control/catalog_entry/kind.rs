@@ -114,6 +114,8 @@ impl CatalogEntry {
             Self::DropSpatialRefSys { .. } => "drop_spatial_ref_sys",
             Self::PutCredential(_) => "put_credential",
             Self::DropCredential { .. } => "drop_credential",
+            Self::RebootstrapMirror { .. } => "rebootstrap_mirror",
+            Self::AdoptDeactivationTime { .. } => "adopt_deactivation_time",
         }
     }
 }

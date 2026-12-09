@@ -474,6 +474,21 @@ pub fn apply_post_apply_side_effects_sync(entry: &CatalogEntry, shared: &Arc<Sha
         CatalogEntry::StepMirrorStatus { database_id, step } => {
             database::follow_mirror_status(*database_id, step, shared);
         }
+        CatalogEntry::RebootstrapMirror {
+            database_id,
+            entries,
+        } => {
+            for sub in entries {
+                apply_post_apply_side_effects_sync(sub, shared);
+            }
+            database::follow_mirror_status(
+                *database_id,
+                &nodedb_types::MirrorStatusStep::Rebootstrap,
+                shared,
+            );
+        }
+        // Retention timestamp repair on an already-inactive collection needs no cache update.
+        CatalogEntry::AdoptDeactivationTime { .. } => {}
         // Apply swapped the catalog's in-memory set. The cores receive it in
         // the async post-apply.
         CatalogEntry::PutSpatialRefSys(_) | CatalogEntry::DropSpatialRefSys { .. } => {}

@@ -354,6 +354,14 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         CatalogEntry::StepMirrorStatus { .. } | CatalogEntry::ClaimMirrorDatabase(_) => {
             // no-op: every gate reads the fence or the row when a statement runs.
         }
+        CatalogEntry::RebootstrapMirror { entries, .. } => {
+            for sub in entries {
+                invalidate_gateway_cache_for_entry(sub, shared);
+            }
+        }
+        CatalogEntry::AdoptDeactivationTime { .. } => {
+            // no-op: inactive collection retention clock updates do not alter plan shape.
+        }
         CatalogEntry::PutMirrorPin(_) | CatalogEntry::DeleteMirrorPin { .. } => {
             // no-op: a retention pin never enters a query plan.
         }
