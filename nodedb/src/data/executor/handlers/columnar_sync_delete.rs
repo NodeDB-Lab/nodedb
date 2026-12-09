@@ -22,7 +22,7 @@ use nodedb_types::sync::violation::ViolationType;
 use nodedb_types::sync::wire::{AckStatus, SyncProvenance};
 use tracing::debug;
 
-use crate::bridge::envelope::{Response, Status};
+use crate::bridge::envelope::{ErrorCode, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_truncate::TruncateHistory;
 use crate::data::executor::sync_gate::{SyncAdmit, ack_status_from_admit};
@@ -54,6 +54,37 @@ impl CoreLoop {
         if let Some(response) = self.sync_gate_refusal(task, provenance) {
             return response;
         }
+        let rls_write_check = match &task.request.plan {
+            crate::bridge::envelope::PhysicalPlan::Columnar(
+                nodedb_physical::physical_plan::ColumnarOp::ResolvedDelete {
+                    rls_write_check, ..
+                },
+            ) => rls_write_check,
+            other => {
+                return self.response_error(
+                    task,
+                    ErrorCode::Internal {
+                        detail: format!(
+                            "columnar sync delete expected ResolvedDelete plan for '{collection}', got {other:?}"
+                        ),
+                    },
+                );
+            }
+        };
+        if matches!(
+            rls_write_check.decision(),
+            nodedb_types::WriteGateDecision::DenyNotInjected
+        ) {
+            return self.response_error(
+                task,
+                ErrorCode::Internal {
+                    detail: format!(
+                        "write plan for '{collection}' reached columnar sync delete before RLS \
+                         injection ran; this is an internal invariant break, not a policy rejection"
+                    ),
+                },
+            );
+        }
 
         let present = match self.present_columnar_keys(task, collection, pks) {
             Ok(present) => present,
@@ -77,6 +108,16 @@ impl CoreLoop {
         );
 
         if !present.is_empty() {
+            if let Err(e) =
+                self.admit_columnar_sync_delete_rows(task, collection, &present, rls_write_check)
+            {
+                return self.sync_or_error_response(
+                    task,
+                    ErrorCode::from(e),
+                    collection,
+                    Some(provenance),
+                );
+            }
             let response = self.execute_columnar_resolved_delete(
                 task,
                 crate::data::executor::handlers::columnar_resolved_mutation::ColumnarResolvedDelete {
@@ -93,6 +134,61 @@ impl CoreLoop {
             }
         }
         self.sync_applied_response(task, provenance)
+    }
+
+    fn admit_columnar_sync_delete_rows(
+        &self,
+        task: &ExecutionTask,
+        collection: &str,
+        present: &[Value],
+        rls_write_check: &nodedb_types::RlsWriteCheck,
+    ) -> crate::Result<()> {
+        if !matches!(
+            rls_write_check.decision(),
+            nodedb_types::WriteGateDecision::Evaluate(_)
+        ) {
+            return Ok(());
+        }
+        let key = (
+            task.request.database_id,
+            task.request.tenant_id,
+            collection.to_string(),
+        );
+        let engine = self
+            .columnar_engines
+            .get(&key)
+            .ok_or_else(|| crate::Error::Internal {
+                detail: format!("columnar engine missing for collection '{collection}'"),
+            })?;
+        let schema = engine.schema().clone();
+        let crs = self.crs_context();
+        let tid = task.request.tenant_id.as_u64();
+        for pk in present {
+            let pk_bytes = engine
+                .encode_key(pk)
+                .map_err(|source| crate::Error::Internal {
+                    detail: format!(
+                        "columnar sync delete pre-image key encode on '{collection}': {source}"
+                    ),
+                })?;
+            let row = self
+                .read_columnar_row_by_pk(&key, &pk_bytes)?
+                .ok_or_else(|| crate::Error::RejectedAuthz {
+                    tenant_id: crate::types::TenantId::new(tid),
+                    resource: format!(
+                        "RLS write policy on '{collection}': target row pre-image missing, failing closed"
+                    ),
+                })?;
+            crate::data::executor::handlers::rls_write_gate::admit_columnar_row(
+                rls_write_check,
+                &row,
+                &schema,
+                tid,
+                collection,
+                &crs,
+            )?;
+        }
+        Ok(())
     }
 
     /// Apply a sync truncate of the collection.
@@ -275,14 +371,38 @@ mod tests {
             .map_or(0, |engine| engine.live_row_count())
     }
 
+    fn sync_delete_with_check(
+        core: &mut CoreLoop,
+        collection: &str,
+        pks: &[Value],
+        p: &SyncProvenance,
+        rls_write_check: RlsWriteCheck,
+    ) -> Response {
+        let mut task = make_default_task();
+        task.request.plan = crate::bridge::envelope::PhysicalPlan::Columnar(
+            nodedb_physical::physical_plan::ColumnarOp::ResolvedDelete {
+                collection: nodedb_types::QualifiedCollection::new(
+                    task.request.database_id,
+                    collection,
+                ),
+                pks: pks.to_vec(),
+                system_from: None,
+                rls_write_check,
+                provenance: Some(p.clone()),
+                returning: None,
+                rls_filters: Vec::new(),
+            },
+        );
+        core.execute_columnar_sync_delete(&task, collection, pks, None, p)
+    }
+
     fn sync_delete(
         core: &mut CoreLoop,
         collection: &str,
         pks: &[Value],
         p: &SyncProvenance,
     ) -> Response {
-        let task = make_default_task();
-        core.execute_columnar_sync_delete(&task, collection, pks, None, p)
+        sync_delete_with_check(core, collection, pks, p, RlsWriteCheck::NoPolicyApplies)
     }
 
     fn sync_truncate(core: &mut CoreLoop, collection: &str, p: &SyncProvenance) -> Response {
@@ -608,5 +728,92 @@ mod tests {
             Some(&ErrorCode::OllpRetryRequired),
             "the SQL path keeps its drift check"
         );
+    }
+
+    fn owner_schema() -> Vec<u8> {
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::required("owner", ColumnType::String),
+        ])
+        .expect("schema");
+        zerompk::to_msgpack_vec(&schema).expect("encode schema")
+    }
+
+    fn owner_row(id: i64, owner: &str) -> Value {
+        Value::Object(HashMap::from([
+            ("id".to_string(), Value::Integer(id)),
+            ("owner".to_string(), Value::String(owner.to_string())),
+        ]))
+    }
+
+    fn owner_write_check(owner: &str) -> RlsWriteCheck {
+        let filter = crate::bridge::scan_filter::ScanFilter {
+            field: "owner".into(),
+            op: nodedb_query::scan_filter::FilterOp::Eq,
+            value: Value::String(owner.into()),
+            clauses: Vec::new(),
+            expr: None,
+        };
+        RlsWriteCheck::from_injected(zerompk::to_msgpack_vec(&vec![filter]).expect("encode filter"))
+    }
+
+    #[test]
+    fn sync_delete_enforces_rls_pre_image_per_row_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        seed(
+            &mut core,
+            SINGLE,
+            &owner_schema(),
+            vec![owner_row(1, "alice"), owner_row(2, "bob")],
+        );
+
+        let check = owner_write_check("alice");
+
+        // Uninjected check must fail closed before deleting.
+        let pending = sync_delete_with_check(
+            &mut core,
+            SINGLE,
+            &[Value::Integer(1)],
+            &prov(1, 1),
+            RlsWriteCheck::pending_injection(),
+        );
+        assert_eq!(pending.status, Status::Error);
+        assert!(matches!(
+            pending.error_code.as_deref(),
+            Some(ErrorCode::Internal { .. })
+        ));
+        assert_eq!(live_rows(&core, SINGLE), 2);
+
+        // Mixed batch containing a row owned by 'bob' must reject the entire frame without deleting 'alice'.
+        let rejected = sync_delete_with_check(
+            &mut core,
+            SINGLE,
+            &[Value::Integer(1), Value::Integer(2)],
+            &prov(1, 1),
+            check.clone(),
+        );
+        assert_eq!(rejected.status, Status::Error);
+        assert!(matches!(
+            rejected.error_code.as_deref(),
+            Some(ErrorCode::SyncRejected {
+                applied_seq: 1,
+                violation: ViolationType::RlsPolicyViolation { .. },
+                ..
+            })
+        ));
+        assert_eq!(
+            live_rows(&core, SINGLE),
+            2,
+            "rejected sync delete batch must leave every row intact"
+        );
+
+        // Next seq targeting only 'alice' succeeds.
+        let ok =
+            sync_delete_with_check(&mut core, SINGLE, &[Value::Integer(1)], &prov(1, 2), check);
+        let res = ack(&ok);
+        assert_eq!(res.outcome, SyncOutcome::Ack(AckStatus::Applied));
+        assert_eq!(res.applied_seq, 2);
+        assert_eq!(live_rows(&core, SINGLE), 1);
     }
 }

@@ -100,7 +100,7 @@ impl ColumnarDeleteDispatcher for SharedStateColumnarDeleteDispatcher<'_> {
             database_id,
             self.peer_addr,
         )?;
-        crate::control::server::session_auth::check_blacklist_and_status(self.shared, &request)?;
+        crate::control::server::session_auth::check_write_admission(self.shared, &request)?;
 
         let qualified = QualifiedCollection::new(database_id, &collection);
         let op = match write {
@@ -108,10 +108,10 @@ impl ColumnarDeleteDispatcher for SharedStateColumnarDeleteDispatcher<'_> {
                 collection: qualified,
                 pks,
                 system_from: None,
-                // The writing device decided its rows against its own policy
-                // when it deleted them. Its session is not present here to
-                // resolve `$auth.*` against.
-                rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+                // Inject Origin's write RLS + permission tree against the
+                // sync session's auth before dispatch so the Data Plane sync
+                // gate checks every target row's pre-image before deletion.
+                rls_write_check: RlsWriteCheck::pending_injection(),
                 provenance: Some(provenance),
                 returning: None,
                 rls_filters: Vec::new(),
