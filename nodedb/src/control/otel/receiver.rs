@@ -20,6 +20,7 @@ use prost::Message;
 use tracing::info;
 
 use super::auth_error::OtelAuthError;
+use super::ilp::{log_to_ilp, metric_to_ilp, span_to_ilp};
 use super::proto;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::tls_policy::TransportSecurity;
@@ -86,17 +87,16 @@ pub async fn receive_metrics(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let identity = match authenticate_otel(&headers, &state, &peer.to_string()).await {
+    let peer_addr = peer.to_string();
+    let identity = match authenticate_otel(&headers, &state, &peer_addr).await {
         Ok(identity) => identity,
         Err(error) => return (StatusCode::UNAUTHORIZED, error.to_string()),
     };
-    let data = decompress_body(&headers, &body);
-    let req = match proto::ExportMetricsServiceRequest::decode(&data[..]) {
+    let req: proto::ExportMetricsServiceRequest = match decode_http_otlp(&headers, &body) {
         Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_REQUEST, format!("decode error: {e}")),
+        Err(e) => return e,
     };
 
-    let peer_addr = peer.to_string();
     let mut accepted = 0u64;
     let mut rejected = 0u64;
 
@@ -140,17 +140,17 @@ pub async fn receive_traces(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let identity = match authenticate_otel(&headers, &state, &peer.to_string()).await {
+    let peer_addr = peer.to_string();
+    let identity = match authenticate_otel(&headers, &state, &peer_addr).await {
         Ok(identity) => identity,
         Err(error) => return (StatusCode::UNAUTHORIZED, error.to_string()),
     };
-    let data = decompress_body(&headers, &body);
-    let req = match proto::ExportTraceServiceRequest::decode(&data[..]) {
+    let req: proto::ExportTraceServiceRequest = match decode_http_otlp(&headers, &body) {
         Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_REQUEST, format!("decode error: {e}")),
+        Err(e) => return e,
     };
 
-    match ingest_traces(&state, &identity, &peer.to_string(), &req).await {
+    match ingest_traces(&state, &identity, &peer_addr, &req).await {
         Ok(span_count) => (StatusCode::OK, format!("{{\"spans\":{span_count}}}")),
         Err(error) => (StatusCode::FORBIDDEN, error.to_string()),
     }
@@ -165,17 +165,17 @@ pub async fn receive_logs(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let identity = match authenticate_otel(&headers, &state, &peer.to_string()).await {
+    let peer_addr = peer.to_string();
+    let identity = match authenticate_otel(&headers, &state, &peer_addr).await {
         Ok(identity) => identity,
         Err(error) => return (StatusCode::UNAUTHORIZED, error.to_string()),
     };
-    let data = decompress_body(&headers, &body);
-    let req = match proto::ExportLogsServiceRequest::decode(&data[..]) {
+    let req: proto::ExportLogsServiceRequest = match decode_http_otlp(&headers, &body) {
         Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_REQUEST, format!("decode error: {e}")),
+        Err(e) => return e,
     };
 
-    match ingest_logs(&state, &identity, &peer.to_string(), &req).await {
+    match ingest_logs(&state, &identity, &peer_addr, &req).await {
         Ok(log_count) => (StatusCode::OK, format!("{{\"logs\":{log_count}}}")),
         Err(error) => (StatusCode::FORBIDDEN, error.to_string()),
     }
@@ -238,160 +238,6 @@ pub async fn ingest_logs(
         }
     }
     ingest_ilp(shared, identity, peer_addr, &lines.join("\n")).await
-}
-
-// ── Conversion helpers ───────────────────────────────────────────────────
-
-/// Convert an OTLP metric to ILP lines.
-fn metric_to_ilp(metric: &proto::Metric, resource_tags: &[(String, String)]) -> Vec<String> {
-    let name = &metric.name;
-    let mut lines = Vec::new();
-    let base_tags = format_tags(resource_tags);
-
-    match &metric.data {
-        Some(proto::metric::Data::Gauge(g)) => {
-            for dp in &g.data_points {
-                let dp_tags = format_dp_tags(&dp.attributes);
-                let all_tags = merge_tags(&base_tags, &dp_tags);
-                let ts_ns = dp.time_unix_nano;
-                lines.push(format!("{name}{all_tags} value={} {ts_ns}", dp.as_f64()));
-            }
-        }
-        Some(proto::metric::Data::Sum(s)) => {
-            for dp in &s.data_points {
-                let dp_tags = format_dp_tags(&dp.attributes);
-                let all_tags = merge_tags(&base_tags, &dp_tags);
-                let ts_ns = dp.time_unix_nano;
-                lines.push(format!("{name}{all_tags} value={} {ts_ns}", dp.as_f64()));
-            }
-        }
-        Some(proto::metric::Data::Histogram(h)) => {
-            for dp in &h.data_points {
-                let dp_tags = format_dp_tags(&dp.attributes);
-                let ts_ns = dp.time_unix_nano;
-                // Emit one line per bucket + sum + count.
-                for (i, &count) in dp.bucket_counts.iter().enumerate() {
-                    let le = dp.explicit_bounds.get(i).copied().unwrap_or(f64::INFINITY);
-                    let bucket_tags = merge_tags(&base_tags, &dp_tags);
-                    lines.push(format!(
-                        "{name}_bucket{bucket_tags},le={le} value={count} {ts_ns}"
-                    ));
-                }
-                let sum_tags = merge_tags(&base_tags, &dp_tags);
-                if let Some(sum) = dp.sum {
-                    lines.push(format!("{name}_sum{sum_tags} value={sum} {ts_ns}"));
-                }
-                lines.push(format!("{name}_count{sum_tags} value={} {ts_ns}", dp.count));
-            }
-        }
-        Some(proto::metric::Data::ExponentialHistogram(eh)) => {
-            for dp in &eh.data_points {
-                let dp_tags = format_dp_tags(&dp.attributes);
-                let all_tags = merge_tags(&base_tags, &dp_tags);
-                let ts_ns = dp.time_unix_nano;
-                if let Some(sum) = dp.sum {
-                    lines.push(format!("{name}_sum{all_tags} value={sum} {ts_ns}"));
-                }
-                lines.push(format!("{name}_count{all_tags} value={} {ts_ns}", dp.count));
-            }
-        }
-        Some(proto::metric::Data::Summary(s)) => {
-            for dp in &s.data_points {
-                let dp_tags = format_dp_tags(&dp.attributes);
-                let all_tags = merge_tags(&base_tags, &dp_tags);
-                let ts_ns = dp.time_unix_nano;
-                lines.push(format!("{name}_sum{all_tags} value={} {ts_ns}", dp.sum));
-                lines.push(format!("{name}_count{all_tags} value={} {ts_ns}", dp.count));
-            }
-        }
-        None => {}
-    }
-
-    lines
-}
-
-/// Convert an OTLP span to a single ILP line.
-fn span_to_ilp(span: &proto::Span, resource_tags: &[(String, String)]) -> String {
-    let base_tags = format_tags(resource_tags);
-    let span_tags = format_dp_tags(&span.attributes);
-    let all_tags = merge_tags(&base_tags, &span_tags);
-    let trace_id = hex::encode(&span.trace_id);
-    let span_id = hex::encode(&span.span_id);
-    let duration_ns = span
-        .end_time_unix_nano
-        .saturating_sub(span.start_time_unix_nano);
-
-    format!(
-        "otel_traces{all_tags},trace_id={trace_id},span_id={span_id} \
-         name=\"{}\",duration_ns={duration_ns}i,kind={}i {}",
-        escape_ilp_string(&span.name),
-        span.kind,
-        span.start_time_unix_nano
-    )
-}
-
-/// Convert an OTLP log record to a single ILP line.
-fn log_to_ilp(record: &proto::LogRecord, resource_tags: &[(String, String)]) -> String {
-    let base_tags = format_tags(resource_tags);
-    let log_tags = format_dp_tags(&record.attributes);
-    let all_tags = merge_tags(&base_tags, &log_tags);
-    let trace_id = hex::encode(&record.trace_id);
-    let body = record
-        .body
-        .as_ref()
-        .and_then(|v| match &v.value {
-            Some(proto::any_value::Value::StringValue(s)) => Some(s.as_str()),
-            _ => None,
-        })
-        .unwrap_or("");
-
-    format!(
-        "otel_logs{all_tags},trace_id={trace_id},severity={} \
-         body=\"{}\",severity_number={}i {}",
-        escape_ilp_string(&record.severity_text),
-        escape_ilp_string(body),
-        record.severity_number,
-        record.time_unix_nano
-    )
-}
-
-fn format_tags(tags: &[(String, String)]) -> String {
-    if tags.is_empty() {
-        return String::new();
-    }
-    let pairs: Vec<String> = tags
-        .iter()
-        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
-    if pairs.is_empty() {
-        String::new()
-    } else {
-        format!(",{}", pairs.join(","))
-    }
-}
-
-fn format_dp_tags(attrs: &[proto::KeyValue]) -> String {
-    let pairs: Vec<String> = attrs
-        .iter()
-        .filter(|kv| !kv.key.is_empty())
-        .map(|kv| format!("{}={}", kv.key, kv.string_value()))
-        .collect();
-    if pairs.is_empty() {
-        String::new()
-    } else {
-        format!(",{}", pairs.join(","))
-    }
-}
-
-fn merge_tags(a: &str, b: &str) -> String {
-    format!("{a}{b}")
-}
-
-fn escape_ilp_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
 }
 
 /// Neither OTLP receiver terminates TLS: [`run`] and the sibling gRPC
@@ -473,20 +319,128 @@ async fn ingest_ilp(
     .await
 }
 
-fn decompress_body(headers: &HeaderMap, body: &Bytes) -> Vec<u8> {
-    let encoding = headers
+/// Maximum accepted OTLP/HTTP request or decompressed body size (16 MiB).
+const MAX_BODY: usize = 16 * 1024 * 1024;
+
+fn decode_http_otlp<M: Message + Default>(
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<M, (StatusCode, String)> {
+    let data = decompress_body(headers, body)?;
+    M::decode(&data[..]).map_err(|e| (StatusCode::BAD_REQUEST, format!("decode error: {e}")))
+}
+
+fn decompress_body(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, (StatusCode, String)> {
+    let is_gzip = headers
         .get("content-encoding")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if encoding.contains("gzip") {
-        use std::io::Read;
-        let mut decoder = flate2::read::GzDecoder::new(&body[..]);
-        let mut decompressed = Vec::new();
-        if decoder.read_to_end(&mut decompressed).is_ok() {
-            return decompressed;
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+    if !is_gzip {
+        if body.len() > MAX_BODY {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body exceeds {MAX_BODY} bytes"),
+            ));
         }
+        return Ok(body.to_vec());
     }
 
-    body.to_vec()
+    use std::io::Read;
+    let mut limited = flate2::read::GzDecoder::new(&body[..]).take((MAX_BODY + 1) as u64);
+    let mut decompressed = Vec::new();
+    limited
+        .read_to_end(&mut decompressed)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("gzip decode error: {e}")))?;
+    if decompressed.len() > MAX_BODY {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("decompressed body exceeds {MAX_BODY} bytes"),
+        ));
+    }
+    Ok(decompressed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    fn gzip_bytes(raw: &[u8]) -> Bytes {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(raw).unwrap();
+        Bytes::from(encoder.finish().unwrap())
+    }
+
+    fn gzip_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("content-encoding", "gzip".parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn decompress_body_accepts_valid_gzip_up_to_limit() {
+        let payload = b"hello otlp";
+        let gz = gzip_bytes(payload);
+        let out = decompress_body(&gzip_headers(), &gz).expect("valid gzip");
+        assert_eq!(out, payload);
+
+        let exact = vec![0u8; MAX_BODY];
+        let gz_exact = gzip_bytes(&exact);
+        let out_exact = decompress_body(&gzip_headers(), &gz_exact).expect("exact MAX_BODY");
+        assert_eq!(out_exact.len(), MAX_BODY);
+    }
+
+    #[test]
+    fn decompress_body_rejects_gzip_bomb_with_payload_too_large() {
+        let oversized = vec![0u8; MAX_BODY + 1024];
+        let bomb = gzip_bytes(&oversized);
+        assert!(
+            bomb.len() < MAX_BODY / 10,
+            "test payload must compress small"
+        );
+
+        let (status, _) = decompress_body(&gzip_headers(), &bomb).expect_err("must reject bomb");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn decompress_body_rejects_corrupt_gzip_without_raw_fallback() {
+        let raw_proto = Bytes::from_static(b"not-valid-gzip-bytes");
+        let (status, _) =
+            decompress_body(&gzip_headers(), &raw_proto).expect_err("corrupt gzip must fail");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (empty_status, _) =
+            decompress_body(&gzip_headers(), &Bytes::new()).expect_err("empty gzip must fail");
+        assert_eq!(empty_status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn decompress_body_bounds_uncompressed_payloads() {
+        let headers = HeaderMap::new();
+        let ok = Bytes::from(vec![1u8; 16]);
+        assert_eq!(decompress_body(&headers, &ok).unwrap(), ok.as_ref());
+
+        let too_big = Bytes::from(vec![0u8; MAX_BODY + 1]);
+        let (status, _) = decompress_body(&headers, &too_big).expect_err("oversized raw body");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn decode_http_otlp_propagates_413_and_400() {
+        let bomb = gzip_bytes(&vec![0u8; MAX_BODY + 1]);
+        let (status, _) =
+            decode_http_otlp::<proto::ExportMetricsServiceRequest>(&gzip_headers(), &bomb)
+                .expect_err("gzip bomb");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let raw_msg = proto::ExportMetricsServiceRequest::default().encode_to_vec();
+        let (status, _) = decode_http_otlp::<proto::ExportMetricsServiceRequest>(
+            &gzip_headers(),
+            &Bytes::from(raw_msg),
+        )
+        .expect_err("raw bytes with gzip header must not fall back");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }
