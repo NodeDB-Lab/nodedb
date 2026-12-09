@@ -191,17 +191,6 @@ pub(super) async fn try_typed(
             ) {
                 return Some(Err(err));
             }
-            // IF NOT EXISTS on a non-existing sequence falls through to the
-            // planner (no create arm matches `if_not_exists: true`), so this
-            // returns None.
-            let tenant_id = identity.tenant_id.as_u64();
-            if *if_not_exists
-                && !state
-                    .sequence_registry
-                    .exists(database_id.as_u64(), tenant_id, name)
-            {
-                return None;
-            }
             Some(
                 sequence::create_sequence(
                     state,

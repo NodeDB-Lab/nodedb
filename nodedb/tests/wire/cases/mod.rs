@@ -127,6 +127,7 @@ mod database_oracle_and_backup_isolation;
 mod database_scoped_ddl_introspection;
 mod ddl_authorization_modes;
 mod ddl_float_width_aliases_strict_kv;
+mod ddl_if_exists_forms;
 mod ddl_int_width_aliases_strict_kv;
 mod ddl_mv_and_constraint_auth;
 mod ddl_numeric_width_schemaless;
