@@ -175,6 +175,21 @@ pub fn eval_call(ctx: &EvalContext, func: &str, args: &[Expr]) -> Result<Value, 
     }
 }
 
+fn eval_scalar_arg(
+    ctx: &EvalContext,
+    arg: &Expr,
+    context: &str,
+    detail: &str,
+) -> Result<f64, PromqlError> {
+    match eval(ctx, arg)? {
+        Value::Scalar(v, _) => Ok(v),
+        _ => Err(PromqlError::TypeError {
+            context: context.to_string(),
+            detail: detail.to_string(),
+        }),
+    }
+}
+
 fn eval_clamp(ctx: &EvalContext, args: &[Expr]) -> Result<Value, PromqlError> {
     if args.len() < 3 {
         return Err(PromqlError::WrongArgCount {
@@ -184,18 +199,20 @@ fn eval_clamp(ctx: &EvalContext, args: &[Expr]) -> Result<Value, PromqlError> {
         });
     }
     let val = eval(ctx, &args[0])?;
-    let Value::Scalar(min_val, _) = eval(ctx, &args[1])? else {
+    let min_val = eval_scalar_arg(ctx, &args[1], "clamp", "min must be scalar")?;
+    let max_val = eval_scalar_arg(ctx, &args[2], "clamp", "max must be scalar")?;
+    if !matches!(val, Value::Scalar(..) | Value::Vector(_)) {
         return Err(PromqlError::TypeError {
             context: "clamp".to_string(),
-            detail: "min must be scalar".to_string(),
+            detail: "expected scalar or instant vector".to_string(),
         });
-    };
-    let Value::Scalar(max_val, _) = eval(ctx, &args[2])? else {
-        return Err(PromqlError::TypeError {
-            context: "clamp".to_string(),
-            detail: "max must be scalar".to_string(),
-        });
-    };
+    }
+    if min_val > max_val {
+        return Ok(Value::Vector(Vec::new()));
+    }
+    if min_val.is_nan() || max_val.is_nan() {
+        return apply_to_vector(val, ctx.timestamp_ms, |_| f64::NAN);
+    }
     apply_to_vector(val, ctx.timestamp_ms, |v| v.clamp(min_val, max_val))
 }
 
@@ -208,12 +225,7 @@ fn eval_clamp_min(ctx: &EvalContext, args: &[Expr]) -> Result<Value, PromqlError
         });
     }
     let val = eval(ctx, &args[0])?;
-    let Value::Scalar(min_val, _) = eval(ctx, &args[1])? else {
-        return Err(PromqlError::TypeError {
-            context: "clamp_min".to_string(),
-            detail: "min must be scalar".to_string(),
-        });
-    };
+    let min_val = eval_scalar_arg(ctx, &args[1], "clamp_min", "min must be scalar")?;
     apply_to_vector(val, ctx.timestamp_ms, |v| v.max(min_val))
 }
 
@@ -226,12 +238,7 @@ fn eval_clamp_max(ctx: &EvalContext, args: &[Expr]) -> Result<Value, PromqlError
         });
     }
     let val = eval(ctx, &args[0])?;
-    let Value::Scalar(max_val, _) = eval(ctx, &args[1])? else {
-        return Err(PromqlError::TypeError {
-            context: "clamp_max".to_string(),
-            detail: "max must be scalar".to_string(),
-        });
-    };
+    let max_val = eval_scalar_arg(ctx, &args[1], "clamp_max", "max must be scalar")?;
     apply_to_vector(val, ctx.timestamp_ms, |v| v.min(max_val))
 }
 
@@ -353,12 +360,12 @@ fn eval_histogram_quantile(ctx: &EvalContext, args: &[Expr]) -> Result<Value, Pr
             got: args.len(),
         });
     }
-    let Value::Scalar(phi, _) = eval(ctx, &args[0])? else {
-        return Err(PromqlError::TypeError {
-            context: "histogram_quantile".to_string(),
-            detail: "first arg must be scalar".to_string(),
-        });
-    };
+    let phi = eval_scalar_arg(
+        ctx,
+        &args[0],
+        "histogram_quantile",
+        "first arg must be scalar",
+    )?;
     let val = eval(ctx, &args[1])?;
     let Value::Vector(samples) = val else {
         return Err(PromqlError::TypeError {
@@ -374,8 +381,10 @@ fn eval_histogram_quantile(ctx: &EvalContext, args: &[Expr]) -> Result<Value, Pr
         std::collections::BTreeMap::new();
 
     for s in &samples {
-        let le_str = s.labels.get("le").cloned().unwrap_or_default();
-        let le: f64 = le_str.parse().unwrap_or(f64::INFINITY);
+        let le: f64 = s
+            .labels
+            .get("le")
+            .map_or(f64::INFINITY, |v| v.parse().unwrap_or(f64::INFINITY));
         let mut key_labels = s.labels.clone();
         key_labels.remove("le");
         key_labels.remove("__name__");
@@ -388,9 +397,9 @@ fn eval_histogram_quantile(ctx: &EvalContext, args: &[Expr]) -> Result<Value, Pr
     for (key, mut buckets) in groups {
         buckets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let quantile_val = histogram_quantile_from_buckets(phi, &buckets);
-        if let Some(labels) = group_labels_map.get(&key) {
+        if let Some(labels) = group_labels_map.remove(&key) {
             result.push(InstantSample {
-                labels: labels.clone(),
+                labels,
                 value: quantile_val,
                 timestamp_ms: ctx.timestamp_ms,
             });
@@ -468,32 +477,98 @@ fn unary_scalar_fn(
     ctx: &EvalContext,
     args: &[Expr],
     f: fn(f64) -> f64,
-) -> Result<Value, super::super::PromqlError> {
+) -> Result<Value, PromqlError> {
     let val = eval(
         ctx,
-        args.first()
-            .ok_or(super::super::PromqlError::WrongArgCount {
-                func: "unary_scalar_fn".to_string(),
-                expected: 1,
-                got: 0,
-            })?,
+        args.first().ok_or(PromqlError::WrongArgCount {
+            func: "unary_scalar_fn".to_string(),
+            expected: 1,
+            got: 0,
+        })?,
     )?;
-    match val {
-        Value::Scalar(v, ts) => Ok(Value::Scalar(f(v), ts)),
-        Value::Vector(samples) => {
-            let mapped: Vec<InstantSample> = samples
-                .into_iter()
-                .map(|s| InstantSample {
-                    labels: s.labels,
-                    value: f(s.value),
-                    timestamp_ms: s.timestamp_ms,
-                })
-                .collect();
-            Ok(Value::Vector(mapped))
+    apply_to_vector(val, ctx.timestamp_ms, f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::promql::ast::Duration;
+
+    fn sample_vec(values: &[f64]) -> Expr {
+        let _ = values;
+        Expr::VectorSelector {
+            name: Some("m".to_string()),
+            matchers: vec![],
+            offset: None,
         }
-        _ => Err(super::super::PromqlError::TypeError {
-            context: "unary_scalar_fn".to_string(),
-            detail: "argument must be scalar or instant vector".to_string(),
-        }),
+    }
+
+    fn ctx_with(values: &[f64]) -> EvalContext {
+        let mut labels = Labels::new();
+        labels.insert("__name__".to_string(), "m".to_string());
+        let series = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let mut l = labels.clone();
+                l.insert("i".to_string(), i.to_string());
+                Series {
+                    labels: l,
+                    samples: vec![Sample {
+                        timestamp_ms: 1000,
+                        value: v,
+                    }],
+                }
+            })
+            .collect::<Vec<_>>();
+        EvalContext {
+            series: series.into(),
+            timestamp_ms: 1000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clamp_handles_inverted_and_nan_bounds_without_panicking() {
+        let ctx = ctx_with(&[-5.0, 5.0, 15.0]);
+        let inverted = eval_clamp(
+            &ctx,
+            &[sample_vec(&[]), Expr::Scalar(10.0), Expr::Scalar(0.0)],
+        )
+        .expect("min > max must not panic");
+        assert!(matches!(inverted, Value::Vector(v) if v.is_empty()));
+
+        for (lo, hi) in [(f64::NAN, 10.0), (0.0, f64::NAN), (f64::NAN, f64::NAN)] {
+            let res = eval_clamp(&ctx, &[sample_vec(&[]), Expr::Scalar(lo), Expr::Scalar(hi)])
+                .expect("NaN bound must not panic");
+            let Value::Vector(samples) = res else {
+                panic!("expected vector");
+            };
+            assert!(samples.iter().all(|s| s.value.is_nan()));
+        }
+
+        let normal = eval_clamp(
+            &ctx,
+            &[sample_vec(&[]), Expr::Scalar(0.0), Expr::Scalar(10.0)],
+        )
+        .expect("normal clamp");
+        let Value::Vector(samples) = normal else {
+            panic!("expected vector");
+        };
+        let vals: Vec<f64> = samples.iter().map(|s| s.value).collect();
+        assert_eq!(vals, vec![0.0, 5.0, 10.0]);
+
+        let matrix_err = eval_clamp(
+            &ctx,
+            &[
+                Expr::MatrixSelector {
+                    selector: Box::new(sample_vec(&[])),
+                    range: Duration(5000),
+                },
+                Expr::Scalar(10.0),
+                Expr::Scalar(0.0),
+            ],
+        );
+        assert!(matches!(matrix_err, Err(PromqlError::TypeError { .. })));
     }
 }
