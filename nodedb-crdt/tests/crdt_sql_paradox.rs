@@ -78,7 +78,7 @@ fn split_brain_unique_violation_with_compensation() {
         .unwrap();
 
     // Agent A (was offline) comes back and tries the same email.
-    let agent_a_change = ProposedChange {
+    let mut agent_a_change = ProposedChange {
         collection: "users".into(),
         row_id: "user-a".into(),
         surrogate: nodedb_types::Surrogate::ZERO,
@@ -96,7 +96,7 @@ fn split_brain_unique_violation_with_compensation() {
         &leader_state,
         1, // Agent A's peer ID
         nodedb_crdt::CrdtAuthContext::default(),
-        &agent_a_change,
+        &mut agent_a_change,
         b"agent-a-delta".to_vec(),
         &nodedb_crs::CrsContext::builtin_only(),
     );
@@ -157,7 +157,7 @@ fn offline_agent_references_deleted_user() {
     let mut validator = Validator::new_with_policies(user_schema(), 100, policies, 100);
 
     // Agent creates a post referencing user "u1" — but "u1" was deleted while offline.
-    let change = ProposedChange {
+    let mut change = ProposedChange {
         collection: "posts".into(),
         row_id: "post-1".into(),
         surrogate: nodedb_types::Surrogate::ZERO,
@@ -168,7 +168,7 @@ fn offline_agent_references_deleted_user() {
         &leader_state,
         42,
         nodedb_crdt::CrdtAuthContext::default(),
-        &change,
+        &mut change,
         b"post-delta".to_vec(),
         &nodedb_crs::CrsContext::builtin_only(),
     );

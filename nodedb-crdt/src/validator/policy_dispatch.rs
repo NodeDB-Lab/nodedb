@@ -13,6 +13,212 @@ use super::incoming::IncomingDelta;
 use super::types::{ProposedChange, ValidationOutcome, Violation};
 
 impl Validator {
+    fn resolve_constraint(&self, collection: &str, constraint_name: &str) -> Constraint {
+        self.constraints
+            .all()
+            .iter()
+            .find(|c| c.collection == collection && c.name == constraint_name)
+            .or_else(|| {
+                self.constraints
+                    .all()
+                    .iter()
+                    .find(|c| c.name == constraint_name)
+            })
+            .cloned()
+            .unwrap_or_else(|| Constraint {
+                name: constraint_name.to_string(),
+                collection: collection.to_string(),
+                field: String::new(),
+                kind: ConstraintKind::NotNull,
+            })
+    }
+
+    fn resolve_rejected_violations(
+        &mut self,
+        change: &ProposedChange,
+        incoming: IncomingDelta,
+        violations: Vec<Violation>,
+    ) -> Result<PolicyResolution> {
+        let IncomingDelta {
+            peer_id,
+            auth,
+            delta_bytes,
+            hlc_timestamp,
+        } = incoming;
+        let policy = self.policies.get_owned(&change.collection);
+        let classified: Vec<(Violation, Constraint, ConflictPolicy)> = violations
+            .into_iter()
+            .map(|v| {
+                let constraint = self.resolve_constraint(&change.collection, &v.constraint_name);
+                let kind_policy = policy.for_kind(&constraint.kind).clone();
+                (v, constraint, kind_policy)
+            })
+            .collect();
+
+        // Fail-closed precedence before mutating suffix_counter or queues:
+        // EscalateToDlq > Custom (webhook) > CascadeDefer > AutoResolved.
+        if let Some((first_esc_v, first_esc_constraint, _)) = classified
+            .iter()
+            .find(|(_, _, p)| matches!(p, ConflictPolicy::EscalateToDlq))
+        {
+            self.dlq
+                .enqueue(crate::dead_letter::EnqueueDeadLetterArgs {
+                    peer_id,
+                    user_id: auth.user_id,
+                    tenant_id: auth.tenant_id,
+                    delta: delta_bytes,
+                    constraint: first_esc_constraint,
+                    reason: first_esc_v.reason.clone(),
+                    hint: first_esc_v.hint.clone(),
+                })?;
+
+            tracing::info!(
+                constraint = %first_esc_v.constraint_name,
+                collection = %change.collection,
+                "escalated to DLQ"
+            );
+
+            let ordered =
+                order_violations(classified, |p| matches!(p, ConflictPolicy::EscalateToDlq));
+            return Ok(PolicyResolution::Escalate {
+                violations: ordered,
+            });
+        }
+
+        let webhook_timeout = classified
+            .iter()
+            .filter_map(|(v, _, p)| match p {
+                ConflictPolicy::Custom {
+                    webhook_url,
+                    timeout_secs,
+                } => Some((
+                    v.constraint_name.as_str(),
+                    webhook_url.as_str(),
+                    *timeout_secs,
+                )),
+                _ => None,
+            })
+            .fold(
+                None::<(String, String, u64)>,
+                |acc, (name, url, timeout)| match acc {
+                    None => Some((name.to_string(), url.to_string(), timeout)),
+                    Some((first_name, first_url, min_t)) => {
+                        Some((first_name, first_url, min_t.min(timeout)))
+                    }
+                },
+            );
+        if let Some((first_name, webhook_url, timeout_secs)) = webhook_timeout {
+            tracing::info!(
+                constraint = %first_name,
+                webhook_url = %webhook_url,
+                "escalated to webhook"
+            );
+            let ordered =
+                order_violations(classified, |p| matches!(p, ConflictPolicy::Custom { .. }));
+            return Ok(PolicyResolution::WebhookRequired {
+                webhook_url,
+                timeout_secs,
+                violations: ordered,
+            });
+        }
+
+        let defer_cfg = classified
+            .iter()
+            .filter_map(|(v, c, p)| match p {
+                ConflictPolicy::CascadeDefer {
+                    max_retries,
+                    ttl_secs,
+                } => Some((v, c, *max_retries, *ttl_secs)),
+                _ => None,
+            })
+            .fold(
+                None::<(&Violation, &Constraint, u32, u64)>,
+                |acc, cur| match acc {
+                    None => Some(cur),
+                    Some((v0, c0, mr0, ttl0)) => Some((v0, c0, mr0.min(cur.2), ttl0.min(cur.3))),
+                },
+            );
+        if let Some((first_v, first_c, max_retries, ttl_secs)) = defer_cfg {
+            let now_ms = nodedb_types::wall_now_ns() / nodedb_types::NANOS_PER_MS as u64;
+            let first_retry_after_ms = 500u64;
+            let id = self.deferred.enqueue(crate::deferred::EnqueueDeferredArgs {
+                peer_id,
+                user_id: auth.user_id,
+                tenant_id: auth.tenant_id,
+                delta: delta_bytes,
+                collection: change.collection.clone(),
+                constraint_name: first_c.name.clone(),
+                attempt: 0,
+                max_retries,
+                now_ms,
+                first_retry_after_ms,
+                ttl_secs,
+            });
+            tracing::info!(
+                constraint = %first_v.constraint_name,
+                deferred_id = id,
+                reason = %first_v.reason,
+                "resolved via CASCADE_DEFER (queued for retry)"
+            );
+            let ordered = order_violations(classified, |p| {
+                matches!(p, ConflictPolicy::CascadeDefer { .. })
+            });
+            return Ok(PolicyResolution::Deferred {
+                retry_after_ms: first_retry_after_ms,
+                attempt: 0,
+                violations: ordered,
+            });
+        }
+
+        let mut renames = Vec::new();
+        for (v, constraint, kind_policy) in classified {
+            match kind_policy {
+                ConflictPolicy::LastWriterWins => {
+                    tracing::info!(
+                        constraint = %v.constraint_name,
+                        collection = %change.collection,
+                        timestamp = hlc_timestamp,
+                        reason = %v.reason,
+                        "resolved via LAST_WRITER_WINS"
+                    );
+                }
+                ConflictPolicy::RenameSuffix => {
+                    let counter_key = (change.collection.clone(), constraint.field.clone());
+                    let suffix = self.suffix_counter.entry(counter_key).or_insert(0);
+                    *suffix += 1;
+                    let base = change
+                        .fields
+                        .iter()
+                        .find(|(f, _)| f == &constraint.field)
+                        .map_or_else(|| "unknown".to_string(), |(_, val)| format_rename_base(val));
+                    let new_value = format!("{base}_{suffix}");
+
+                    tracing::info!(
+                        constraint = %v.constraint_name,
+                        field = %constraint.field,
+                        new_value = %new_value,
+                        "resolved via RENAME_APPEND_SUFFIX"
+                    );
+
+                    renames.push(ResolvedAction::RenamedField {
+                        field: constraint.field,
+                        new_value,
+                    });
+                }
+                ConflictPolicy::CascadeDefer { .. }
+                | ConflictPolicy::Custom { .. }
+                | ConflictPolicy::EscalateToDlq => {}
+            }
+        }
+
+        let action = match renames.len() {
+            0 => ResolvedAction::OverwriteExisting,
+            1 => renames.swap_remove(0),
+            _ => ResolvedAction::Multiple(renames),
+        };
+        Ok(PolicyResolution::AutoResolved(action))
+    }
+
     /// Validate with declarative policy resolution.
     ///
     /// This is the new core validation method. It attempts to resolve violations
@@ -26,7 +232,7 @@ impl Validator {
     /// * `crs` — coordinate reference system context
     ///
     /// Returns:
-    /// - `Ok(PolicyResolution::AutoResolved(_))` if the policy auto-fixed the violation
+    /// - `Ok(PolicyResolution::AutoResolved(_))` if all violations auto-fixed by policy
     /// - `Ok(PolicyResolution::Deferred { .. })` if deferred for retry (entry already enqueued)
     /// - `Ok(PolicyResolution::WebhookRequired { .. })` if webhook call needed (caller's responsibility)
     /// - `Ok(PolicyResolution::Escalate)` if escalating to DLQ (entry already enqueued)
@@ -38,12 +244,6 @@ impl Validator {
         incoming: IncomingDelta,
         crs: &nodedb_crs::CrsContext<'_>,
     ) -> Result<PolicyResolution> {
-        let IncomingDelta {
-            peer_id,
-            auth,
-            delta_bytes,
-            hlc_timestamp,
-        } = incoming;
         // A reserved-field write is refused outright. No conflict policy
         // resolves it.
         crate::reserved_fields::refuse_reserved_fields(
@@ -58,150 +258,7 @@ impl Validator {
                 ))
             }
             ValidationOutcome::Rejected(violations) => {
-                // Exactly one violation per constraint (current design).
-                let Some(v) = violations.first() else {
-                    // Safety net: Rejected is only constructed when violations is non-empty.
-                    return Ok(PolicyResolution::AutoResolved(
-                        ResolvedAction::OverwriteExisting,
-                    ));
-                };
-                let constraint = self
-                    .constraints
-                    .all()
-                    .iter()
-                    .find(|c| c.name == v.constraint_name)
-                    .cloned()
-                    .unwrap_or_else(|| Constraint {
-                        name: v.constraint_name.clone(),
-                        collection: change.collection.clone(),
-                        field: String::new(),
-                        kind: ConstraintKind::NotNull,
-                    });
-
-                let policy = self.policies.get_owned(&change.collection);
-                let policy_for_kind = policy.for_kind(&constraint.kind);
-
-                // Attempt policy resolution
-                match policy_for_kind {
-                    ConflictPolicy::LastWriterWins => {
-                        tracing::info!(
-                            constraint = %v.constraint_name,
-                            collection = %change.collection,
-                            timestamp = hlc_timestamp,
-                            reason = %v.reason,
-                            "resolved via LAST_WRITER_WINS"
-                        );
-                        Ok(PolicyResolution::AutoResolved(
-                            ResolvedAction::OverwriteExisting,
-                        ))
-                    }
-
-                    ConflictPolicy::RenameSuffix => {
-                        let counter_key = (change.collection.clone(), constraint.field.clone());
-                        let suffix = self.suffix_counter.entry(counter_key).or_insert(0);
-                        *suffix += 1;
-                        let new_value = format!(
-                            "{}_{}",
-                            change
-                                .fields
-                                .iter()
-                                .find(|(f, _)| f == &constraint.field)
-                                .map(|(_, v)| format!("{:?}", v))
-                                .unwrap_or_else(|| "unknown".to_string()),
-                            suffix
-                        );
-
-                        tracing::info!(
-                            constraint = %v.constraint_name,
-                            field = %constraint.field,
-                            new_value = %new_value,
-                            "resolved via RENAME_APPEND_SUFFIX"
-                        );
-
-                        Ok(PolicyResolution::AutoResolved(
-                            ResolvedAction::RenamedField {
-                                field: constraint.field.clone(),
-                                new_value,
-                            },
-                        ))
-                    }
-
-                    ConflictPolicy::CascadeDefer {
-                        max_retries,
-                        ttl_secs,
-                    } => {
-                        let now_ms =
-                            nodedb_types::wall_now_ns() / nodedb_types::NANOS_PER_MS as u64;
-
-                        let base_ms = 500u64;
-                        let first_retry_after_ms = base_ms;
-
-                        let id = self.deferred.enqueue(crate::deferred::EnqueueDeferredArgs {
-                            peer_id,
-                            user_id: auth.user_id,
-                            tenant_id: auth.tenant_id,
-                            delta: delta_bytes,
-                            collection: change.collection.clone(),
-                            constraint_name: constraint.name.clone(),
-                            attempt: 0,
-                            max_retries: *max_retries,
-                            now_ms,
-                            first_retry_after_ms,
-                            ttl_secs: *ttl_secs,
-                        });
-
-                        tracing::info!(
-                            constraint = %v.constraint_name,
-                            deferred_id = id,
-                            reason = %v.reason,
-                            "resolved via CASCADE_DEFER (queued for retry)"
-                        );
-
-                        Ok(PolicyResolution::Deferred {
-                            retry_after_ms: first_retry_after_ms,
-                            attempt: 0,
-                            violations,
-                        })
-                    }
-
-                    ConflictPolicy::Custom {
-                        webhook_url,
-                        timeout_secs,
-                    } => {
-                        tracing::info!(
-                            constraint = %v.constraint_name,
-                            webhook_url = %webhook_url,
-                            "escalated to webhook"
-                        );
-
-                        Ok(PolicyResolution::WebhookRequired {
-                            webhook_url: webhook_url.clone(),
-                            timeout_secs: *timeout_secs,
-                            violations,
-                        })
-                    }
-
-                    ConflictPolicy::EscalateToDlq => {
-                        self.dlq
-                            .enqueue(crate::dead_letter::EnqueueDeadLetterArgs {
-                                peer_id,
-                                user_id: auth.user_id,
-                                tenant_id: auth.tenant_id,
-                                delta: delta_bytes,
-                                constraint: &constraint,
-                                reason: v.reason.clone(),
-                                hint: v.hint.clone(),
-                            })?;
-
-                        tracing::info!(
-                            constraint = %v.constraint_name,
-                            collection = %change.collection,
-                            "escalated to DLQ"
-                        );
-
-                        Ok(PolicyResolution::Escalate { violations })
-                    }
-                }
+                self.resolve_rejected_violations(change, incoming, violations)
             }
             ValidationOutcome::EvalError {
                 constraint_name,
@@ -213,18 +270,13 @@ impl Validator {
                 // the server cannot actually evaluate. Escalate straight to the
                 // DLQ (fails closed) regardless of the collection's configured
                 // policy, mirroring `EscalateToDlq` but for an eval error.
-                let constraint = self
-                    .constraints
-                    .all()
-                    .iter()
-                    .find(|c| c.name == constraint_name)
-                    .cloned()
-                    .unwrap_or_else(|| Constraint {
-                        name: constraint_name.clone(),
-                        collection: change.collection.clone(),
-                        field: String::new(),
-                        kind: ConstraintKind::NotNull,
-                    });
+                let IncomingDelta {
+                    peer_id,
+                    auth,
+                    delta_bytes,
+                    ..
+                } = incoming;
+                let constraint = self.resolve_constraint(&change.collection, &constraint_name);
                 let reason = format!("CHECK `{constraint_name}` failed to evaluate: {error}");
                 let hint = CompensationHint::ManualIntervention {
                     reason: reason.clone(),
@@ -254,6 +306,33 @@ impl Validator {
                 })
             }
         }
+    }
+}
+
+fn order_violations(
+    classified: Vec<(Violation, Constraint, ConflictPolicy)>,
+    primary: impl Fn(&ConflictPolicy) -> bool,
+) -> Vec<Violation> {
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    for (v, _, p) in classified {
+        if primary(&p) {
+            head.push(v);
+        } else {
+            tail.push(v);
+        }
+    }
+    head.extend(tail);
+    head
+}
+
+fn format_rename_base(value: &loro::LoroValue) -> String {
+    match value {
+        loro::LoroValue::String(s) => s.to_string(),
+        loro::LoroValue::I64(n) => n.to_string(),
+        loro::LoroValue::Double(f) => f.to_string(),
+        loro::LoroValue::Bool(b) => b.to_string(),
+        other => format!("{other:?}"),
     }
 }
 
@@ -473,5 +552,201 @@ mod tests {
 
         assert!(matches!(resolution, PolicyResolution::Escalate { .. }));
         assert_eq!(validator.dlq().len(), 1);
+    }
+
+    #[test]
+    fn validate_with_policy_evaluates_all_violations_escalates_on_second() {
+        let mut cs = ConstraintSet::new();
+        cs.add_unique("users_email_unique", "users", "email");
+        cs.add_not_null("users_name_nn", "users", "name");
+        let state = CrdtState::new(1).unwrap();
+        state
+            .upsert(
+                "users",
+                "u1",
+                &[
+                    ("name", LoroValue::String("Alice".into())),
+                    ("email", LoroValue::String("alice@example.com".into())),
+                ],
+            )
+            .unwrap();
+
+        let mut policies = crate::policy::PolicyRegistry::new();
+        let mut policy = crate::policy::CollectionPolicy::ephemeral();
+        policy.unique = ConflictPolicy::RenameSuffix;
+        policy.not_null = ConflictPolicy::EscalateToDlq;
+        policies.set("users", policy);
+
+        let mut validator = Validator::new_with_policies(cs, 100, policies, 100);
+        // First violation (users_email_unique) would auto-resolve via RenameSuffix;
+        // second violation (users_name_nn) escalates to DLQ.
+        let change = ProposedChange {
+            collection: "users".into(),
+            row_id: "u2".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![(
+                "email".into(),
+                LoroValue::String("alice@example.com".into()),
+            )],
+        };
+
+        let resolution = validator
+            .validate_with_policy(
+                &state,
+                &change,
+                IncomingDelta {
+                    peer_id: 7,
+                    auth: CrdtAuthContext::default(),
+                    delta_bytes: b"delta".to_vec(),
+                    hlc_timestamp: 10,
+                },
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .unwrap();
+
+        match resolution {
+            PolicyResolution::Escalate { violations } => {
+                assert_eq!(violations.len(), 2);
+                assert_eq!(violations[0].constraint_name, "users_name_nn");
+                assert_eq!(violations[1].constraint_name, "users_email_unique");
+            }
+            other => panic!("expected Escalate resolution, got {other:?}"),
+        }
+        assert_eq!(validator.dlq().len(), 1);
+        assert_eq!(
+            validator.dlq().peek().unwrap().violated_constraint,
+            "users_name_nn"
+        );
+        assert_eq!(validator.deferred().len(), 0);
+    }
+
+    #[test]
+    fn validate_with_policy_evaluates_all_violations_defers_on_second() {
+        let mut cs = ConstraintSet::new();
+        cs.add_unique("posts_slug_unique", "posts", "slug");
+        cs.add_foreign_key("posts_author_fk", "posts", "author_id", "users", "id");
+        let state = CrdtState::new(1).unwrap();
+        state
+            .upsert(
+                "posts",
+                "p1",
+                &[
+                    ("slug", LoroValue::String("hello".into())),
+                    ("author_id", LoroValue::String("u1".into())),
+                ],
+            )
+            .unwrap();
+
+        let mut policies = crate::policy::PolicyRegistry::new();
+        let mut policy = crate::policy::CollectionPolicy::ephemeral();
+        policy.unique = ConflictPolicy::RenameSuffix;
+        policy.foreign_key = ConflictPolicy::CascadeDefer {
+            max_retries: 2,
+            ttl_secs: 30,
+        };
+        policies.set("posts", policy);
+
+        let mut validator = Validator::new_with_policies(cs, 100, policies, 100);
+        let change = ProposedChange {
+            collection: "posts".into(),
+            row_id: "p2".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![
+                ("slug".into(), LoroValue::String("hello".into())),
+                ("author_id".into(), LoroValue::String("missing-u".into())),
+            ],
+        };
+
+        let resolution = validator
+            .validate_with_policy(
+                &state,
+                &change,
+                IncomingDelta {
+                    peer_id: 9,
+                    auth: CrdtAuthContext::default(),
+                    delta_bytes: b"delta".to_vec(),
+                    hlc_timestamp: 20,
+                },
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .unwrap();
+
+        match resolution {
+            PolicyResolution::Deferred { violations, .. } => {
+                assert_eq!(violations.len(), 2);
+                assert_eq!(violations[0].constraint_name, "posts_author_fk");
+                assert_eq!(violations[1].constraint_name, "posts_slug_unique");
+            }
+            other => panic!("expected Deferred resolution, got {other:?}"),
+        }
+        assert_eq!(validator.deferred().len(), 1);
+    }
+
+    #[test]
+    fn validate_with_policy_multiple_renames_collects_all_actions() {
+        let mut cs = ConstraintSet::new();
+        cs.add_unique("users_email_unique", "users", "email");
+        cs.add_unique("users_handle_unique", "users", "handle");
+        let state = CrdtState::new(1).unwrap();
+        state
+            .upsert(
+                "users",
+                "u1",
+                &[
+                    ("email", LoroValue::String("alice@example.com".into())),
+                    ("handle", LoroValue::String("alice".into())),
+                ],
+            )
+            .unwrap();
+
+        let mut policies = crate::policy::PolicyRegistry::new();
+        let mut policy = crate::policy::CollectionPolicy::ephemeral();
+        policy.unique = ConflictPolicy::RenameSuffix;
+        policies.set("users", policy);
+
+        let mut validator = Validator::new_with_policies(cs, 100, policies, 100);
+        let change = ProposedChange {
+            collection: "users".into(),
+            row_id: "u2".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![
+                (
+                    "email".into(),
+                    LoroValue::String("alice@example.com".into()),
+                ),
+                ("handle".into(), LoroValue::String("alice".into())),
+            ],
+        };
+
+        let resolution = validator
+            .validate_with_policy(
+                &state,
+                &change,
+                IncomingDelta {
+                    peer_id: 11,
+                    auth: CrdtAuthContext::default(),
+                    delta_bytes: b"delta".to_vec(),
+                    hlc_timestamp: 30,
+                },
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .unwrap();
+
+        match resolution {
+            PolicyResolution::AutoResolved(ResolvedAction::Multiple(actions)) => {
+                assert_eq!(actions.len(), 2);
+                assert!(matches!(
+                    &actions[0],
+                    ResolvedAction::RenamedField { field, new_value }
+                    if field == "email" && new_value == "alice@example.com_1"
+                ));
+                assert!(matches!(
+                    &actions[1],
+                    ResolvedAction::RenamedField { field, new_value }
+                    if field == "handle" && new_value == "alice_1"
+                ));
+            }
+            other => panic!("expected AutoResolved(Multiple), got {other:?}"),
+        }
     }
 }
