@@ -168,17 +168,34 @@ fn eval_pg_ts_headline(args: &[Value]) -> Result<Value, EvalError> {
             search_from = abs_pos + term.len();
         }
     }
-    // Deduplicate overlapping ranges and sort descending so insertions don't
-    // shift earlier positions.
-    replacements.sort_by_key(|r| std::cmp::Reverse(r.0));
-    replacements.dedup_by(|a, b| a.0 >= b.0 && a.0 < b.1);
-    for (start, end) in &replacements {
-        if *end <= result.len() {
-            let matched = result[*start..*end].to_string();
-            result.replace_range(*start..*end, &format!("<b>{matched}</b>"));
+    // Merge overlapping or adjacent byte ranges, then replace in reverse order
+    // so earlier byte offsets remain valid across insertions.
+    let merged = merge_ranges(replacements);
+    for (start, end) in merged.into_iter().rev() {
+        if let Some(matched) = result.get(start..end).map(str::to_owned) {
+            result.replace_range(start..end, &format!("<b>{matched}</b>"));
         }
     }
     Ok(Value::String(result))
+}
+
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged = Vec::with_capacity(ranges.len());
+    let mut current = ranges[0];
+    for (start, end) in ranges.into_iter().skip(1) {
+        if start <= current.1 {
+            current.1 = current.1.max(end);
+        } else {
+            merged.push(current);
+            current = (start, end);
+        }
+    }
+    merged.push(current);
+    merged
 }
 
 #[cfg(test)]
@@ -239,5 +256,37 @@ mod tests {
             }
             other => panic!("expected String, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ts_headline_merges_overlapping_and_adjacent_utf8_matches() {
+        // Overlapping prefix + suffix across multi-byte UTF-8 characters.
+        assert_eq!(
+            eval_pg_ts_headline(&[s("xαβ"), s("xαβ & αβ")]).unwrap(),
+            s("<b>xαβ</b>")
+        );
+        assert_eq!(
+            eval_pg_ts_headline(&[s("αβγ"), s("αβ & βγ")]).unwrap(),
+            s("<b>αβγ</b>")
+        );
+        assert_eq!(
+            eval_pg_ts_headline(&[s("éa"), s("éa & a")]).unwrap(),
+            s("<b>éa</b>")
+        );
+        // Nested range where shorter term appears first.
+        assert_eq!(
+            eval_pg_ts_headline(&[s("αβγ"), s("α & αβγ")]).unwrap(),
+            s("<b>αβγ</b>")
+        );
+        // Adjacent multi-byte ranges collapse cleanly without malformed tags.
+        assert_eq!(
+            eval_pg_ts_headline(&[s("αβ"), s("α & β")]).unwrap(),
+            s("<b>αβ</b>")
+        );
+        // Mixed ASCII case + disjoint and overlapping multi-byte matches.
+        assert_eq!(
+            eval_pg_ts_headline(&[s("Alpha αβγ and βγδ end"), s("alpha & αβ & βγ & δ")]).unwrap(),
+            s("<b>Alpha</b> <b>αβγ</b> and <b>βγδ</b> end")
+        );
     }
 }
