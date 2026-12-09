@@ -26,48 +26,66 @@ pub(super) fn apply_columnar(ctx: &PermCtx<'_>, op: &mut ColumnarOp) -> crate::R
              no subtree filter",
         ),
 
-        // Filter (write level, blanket): the insert carries an encoded row
-        // batch rather than a predicate, so there is nothing to narrow.
-        ColumnarOp::Insert { collection, .. } => ctx.authorize(collection, PermTreeLevel::Write),
+        // Enforce per-row subtree membership through `rls_write_check` in Data Plane.
+        ColumnarOp::Insert {
+            collection,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check),
 
-        // Filter (write level): the update selects its rows through `filters`,
-        // so the subtree narrows what is rewritten.
+        // Write level: `filters` narrows existing rows and `rls_write_check` guards post-images.
         ColumnarOp::Update {
             collection,
             filters,
+            rls_write_check,
             ..
         } => {
-            ctx.authorize(collection, PermTreeLevel::Write)?;
+            ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check)?;
             ctx.filter_into(collection, PermTreeLevel::Write, filters)
         }
 
-        // Filter (delete level): the delete selects its rows through
-        // `filters`, so the subtree narrows what is removed.
+        // Delete level: `filters` and `rls_write_check` both narrow to the delete subtree.
         ColumnarOp::Delete {
             collection,
             filters,
+            rls_write_check,
             ..
         } => {
-            ctx.authorize(collection, PermTreeLevel::Delete)?;
+            ctx.merge_write_check(collection, PermTreeLevel::Delete, rls_write_check)?;
             ctx.filter_into(collection, PermTreeLevel::Delete, filters)
         }
 
-        // Authorize (blanket): already resolved against the write policy,
-        // no predicate left to narrow. Still gates write/delete access.
-        ColumnarOp::ResolvedUpdate { collection, .. } => {
-            ctx.authorize(collection, PermTreeLevel::Write)
-        }
-        // Delete level, blanket: a truncate removes rows it never
-        // enumerates, so there is no predicate to narrow.
-        ColumnarOp::ResolvedDelete { collection, .. } | ColumnarOp::Truncate { collection, .. } => {
-            ctx.authorize(collection, PermTreeLevel::Delete)
-        }
+        ColumnarOp::ResolvedUpdate {
+            collection,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check),
 
-        // Authorize (blanket): constructed internally from an already-
-        // authorized plan, dispatched straight to the Data Plane.
-        ColumnarOp::ResolveDml { collection, .. } => {
-            ctx.authorize(collection, PermTreeLevel::Write)
-        }
+        ColumnarOp::ResolvedDelete {
+            collection,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(collection, PermTreeLevel::Delete, rls_write_check),
+
+        ColumnarOp::Truncate { collection, .. } => ctx.refuse_if_tree(
+            collection,
+            "a truncate removes every row without reading one, so no row is checked against the subtree",
+        ),
+
+        ColumnarOp::ResolveDml {
+            collection,
+            is_update,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(
+            collection,
+            if *is_update {
+                PermTreeLevel::Write
+            } else {
+                PermTreeLevel::Delete
+            },
+            rls_write_check,
+        ),
     }
 }
 
@@ -82,19 +100,21 @@ pub(super) fn apply_timeseries(ctx: &PermCtx<'_>, op: &mut TimeseriesOp) -> crat
             ..
         } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
-        // Filter (write level, blanket): ingest carries an encoded batch of
-        // samples rather than a predicate.
-        TimeseriesOp::Ingest { collection, .. } => ctx.authorize(collection, PermTreeLevel::Write),
+        // Enforce per-row subtree membership through `rls_write_check` after normalization.
+        TimeseriesOp::Ingest {
+            collection,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check),
 
         // Recurse: the resolve pass stands in for the ingest it wraps, so it
         // needs the same write level on the same collection.
         TimeseriesOp::ResolveIngest(inner) => apply_timeseries(ctx, &mut inner.ingest),
 
-        // Delete level, blanket: a truncate removes rows it never
-        // enumerates, so there is no predicate to narrow.
-        TimeseriesOp::Truncate { collection, .. } => {
-            ctx.authorize(collection, PermTreeLevel::Delete)
-        }
+        TimeseriesOp::Truncate { collection, .. } => ctx.refuse_if_tree(
+            collection,
+            "a truncate removes every row without reading one, so no row is checked against the subtree",
+        ),
 
         // Read level, blanket: a refresh folds every row of the collection
         // into an aggregate, so there is no predicate to narrow.
@@ -177,5 +197,136 @@ mod tests {
             }
             other => panic!("plan shape changed: {other:?}"),
         }
+    }
+
+    fn write_predicate_bytes(check: &nodedb_types::RlsWriteCheck) -> &[u8] {
+        match check {
+            nodedb_types::RlsWriteCheck::Predicate(bytes) => bytes.as_slice(),
+            other => panic!("expected Predicate check, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn columnar_and_timeseries_writes_inject_subtree_write_check_and_truncate_refuses() {
+        use nodedb_physical::physical_plan::{ColumnarInsertIntent, ColumnarOp};
+
+        use super::super::plan::test_support::{apply_as, assert_refused, superuser_auth};
+
+        let cache = cache_with_tree("events");
+        let coll =
+            nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, "events");
+
+        let mut insert = PhysicalPlan::Columnar(ColumnarOp::Insert {
+            collection: coll.clone(),
+            payload: Vec::new(),
+            format: "msgpack".into(),
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: Vec::new(),
+            surrogates: Vec::new(),
+            schema_bytes: Vec::new(),
+            provenance: None,
+            wal_lsn: None,
+            system_from: None,
+            restored_versions: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(apply(&mut insert, &cache).is_ok());
+        match &insert {
+            PhysicalPlan::Columnar(ColumnarOp::Insert {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let mut resolved_update = PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+            collection: coll.clone(),
+            rows: Vec::new(),
+            system_from: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(apply(&mut resolved_update, &cache).is_ok());
+        match &resolved_update {
+            PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let mut resolved_delete = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+            collection: coll.clone(),
+            pks: vec![nodedb_types::Value::Integer(1)],
+            system_from: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            provenance: None,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(apply(&mut resolved_delete, &cache).is_ok());
+        match &resolved_delete {
+            PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let mut col_trunc = PhysicalPlan::Columnar(ColumnarOp::Truncate {
+            collection: coll.clone(),
+            restart_identity: false,
+            system_from: None,
+            erase_history: false,
+            provenance: None,
+        });
+        assert_refused(apply(&mut col_trunc, &cache), "events");
+        assert!(apply_as(&mut col_trunc, &cache, &superuser_auth()).is_ok());
+
+        let mut ts_ingest = PhysicalPlan::Timeseries(TimeseriesOp::Ingest {
+            collection: coll.clone(),
+            payload: Vec::new(),
+            format: "msgpack".into(),
+            wal_lsn: None,
+            surrogates: Vec::new(),
+            provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(apply(&mut ts_ingest, &cache).is_ok());
+        match &ts_ingest {
+            PhysicalPlan::Timeseries(TimeseriesOp::Ingest {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let mut ts_trunc = PhysicalPlan::Timeseries(TimeseriesOp::Truncate {
+            collection: coll,
+            restart_identity: false,
+        });
+        assert_refused(apply(&mut ts_trunc, &cache), "events");
+        assert!(apply_as(&mut ts_trunc, &cache, &superuser_auth()).is_ok());
     }
 }
