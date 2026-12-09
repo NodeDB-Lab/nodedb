@@ -42,9 +42,9 @@ pub(super) struct CatalogRegistries<'a> {
 }
 
 impl CatalogRegistries<'_> {
-    /// Load every registry from `catalog`. The security stores and the topic
-    /// registry fail boot on a read error. Every other registry logs it and
-    /// starts empty.
+    /// Load every registry from `catalog`. The security stores, the RLS store,
+    /// and the topic registry fail boot on a read error. Every other registry
+    /// logs it and starts empty.
     pub(super) fn load(&self, catalog: &SystemCatalog) -> crate::Result<()> {
         self.api_keys.load_from(catalog)?;
         self.roles.load_from(catalog)?;
@@ -70,30 +70,28 @@ impl CatalogRegistries<'_> {
         self.ep_topic_registry.load_from_catalog(catalog)?;
         self.mv_registry.load_from_catalog(catalog);
         self.sequence_registry.load_from_catalog(catalog);
-        self.load_rls(catalog);
+        self.load_rls(catalog)?;
         self.load_redaction(catalog);
         Ok(())
     }
 
     /// Install every stored RLS policy. A row that cannot be compiled against
     /// its collection installs as a restrictive deny-all
-    /// (`StoredRlsPolicy::rehydrate`) and is never skipped.
-    fn load_rls(&self, catalog: &SystemCatalog) {
-        match catalog.load_all_rls_policies() {
-            Ok(stored) => {
-                for s in &stored {
-                    self.rls_store
-                        .install_replicated_policy(s.rehydrate(catalog));
-                }
-                if !stored.is_empty() {
-                    tracing::info!(
-                        rls_policies = stored.len(),
-                        "loaded RLS policies from catalog"
-                    );
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to load RLS policies"),
+    /// (`StoredRlsPolicy::rehydrate`) and is never skipped. Fails boot if reading
+    /// the catalog's RLS policies fails so restrictions cannot silently drop.
+    fn load_rls(&self, catalog: &SystemCatalog) -> crate::Result<()> {
+        let stored = catalog.load_all_rls_policies()?;
+        for s in &stored {
+            self.rls_store
+                .install_replicated_policy(s.rehydrate(catalog));
         }
+        if !stored.is_empty() {
+            tracing::info!(
+                rls_policies = stored.len(),
+                "loaded RLS policies from catalog"
+            );
+        }
+        Ok(())
     }
 
     /// Install every stored redaction policy that converts to a runtime
@@ -204,6 +202,45 @@ pub(super) fn load_catalog_caches(state: &SharedState, catalog: &SystemCatalog) 
         tracing::warn!(
             error = %e,
             "boot: failed to populate idle_timeout_cache from catalog"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::state::SharedState;
+    use crate::storage::RedbBacked;
+    use crate::wal::WalManager;
+
+    #[test]
+    fn corrupt_rls_catalog_fails_boot_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("rls-boot-test.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 16);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let catalog = state.credentials.catalog();
+
+        let table: redb::TableDefinition<&str, &[u8]> =
+            redb::TableDefinition::new("_system.rls_policies");
+        let write_txn = catalog.redb_database().begin_write().expect("begin write");
+        {
+            let mut rows = write_txn.open_table(table).expect("open rls table");
+            rows.insert("1:secret_docs:deny_other", &[0xc1u8][..])
+                .expect("insert corrupt row");
+        }
+        write_txn.commit().expect("commit corrupt row");
+
+        let err = state
+            .load_catalog_host_state()
+            .expect_err("corrupt RLS catalog entry must fail boot load");
+        assert!(
+            matches!(err, crate::Error::Storage { .. }),
+            "expected catalog storage error, got {err:?}"
         );
     }
 }
