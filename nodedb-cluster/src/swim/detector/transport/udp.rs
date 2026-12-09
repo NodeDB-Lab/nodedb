@@ -17,7 +17,7 @@
 //! maximum). The envelope adds 53 bytes of overhead over the bare
 //! zerompk-encoded message.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 use super::Transport;
 use crate::rpc_codec::MacKey;
 use crate::swim::error::SwimError;
+use crate::swim::wire::authenticated::resolve_egress_ip;
 use crate::swim::wire::{SwimAuth, SwimMessage, unwrap, wrap};
 
 /// IPv4 UDP maximum datagram size. Authenticated SWIM messages with a
@@ -60,14 +61,15 @@ impl UdpTransport {
             addr,
             detail: e.to_string(),
         })?;
-        let local_addr = socket.local_addr().map_err(|e| SwimError::Bind {
+        let bound_addr = socket.local_addr().map_err(|e| SwimError::Bind {
             addr,
             detail: format!("local_addr: {e}"),
         })?;
+        let local_addr = resolve_advertised_addr(bound_addr);
         Ok(Self {
             socket: Arc::new(socket),
             local_addr,
-            auth: SwimAuth::new(mac_key, local_addr),
+            auth: SwimAuth::new(mac_key, bound_addr),
             recv_buf: Mutex::new(vec![0u8; RECV_BUF_BYTES]),
         })
     }
@@ -78,6 +80,26 @@ impl UdpTransport {
     pub fn enter_boot_epoch(&self, epoch: u64) {
         self.auth.enter_boot_epoch(epoch);
     }
+}
+
+/// Resolve a non-unspecified local address to advertise in topology/membership
+/// when the socket bound to `0.0.0.0:port` or `[::]:port`.
+fn resolve_advertised_addr(bound_addr: SocketAddr) -> SocketAddr {
+    if !bound_addr.ip().is_unspecified() {
+        return bound_addr;
+    }
+    let probed = match bound_addr {
+        SocketAddr::V4(_) => {
+            resolve_egress_ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80))
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        }
+        SocketAddr::V6(_) => resolve_egress_ip(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+            80,
+        ))
+        .unwrap_or(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    };
+    SocketAddr::new(probed, bound_addr.port())
 }
 
 #[async_trait]
@@ -249,5 +271,47 @@ mod tests {
             .expect("recv timed out")
             .expect_err("receiver must reject wrong-key MAC");
         assert!(err.to_string().contains("MAC verification failed"));
+    }
+
+    #[tokio::test]
+    async fn wildcard_bind_passes_origin_verification_on_peer() {
+        let wildcard = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let a = UdpTransport::bind(wildcard, shared_key())
+            .await
+            .expect("bind wildcard a");
+        let b = UdpTransport::bind(any_loopback(), shared_key())
+            .await
+            .expect("bind loopback b");
+
+        assert!(!a.local_addr().ip().is_unspecified());
+        assert_ne!(a.local_addr().port(), 0);
+
+        let ping = SwimMessage::Ping(Ping {
+            probe_id: ProbeId::new(11),
+            from: NodeId::try_new("wildcard-a").expect("test fixture"),
+            incarnation: Incarnation::new(1),
+            piggyback: vec![],
+        });
+        a.send(b.local_addr(), ping.clone()).await.expect("send");
+        let (from, msg) = tokio::time::timeout(Duration::from_secs(1), b.recv())
+            .await
+            .expect("recv timed out")
+            .expect("peer must accept datagram from wildcard-bound sender");
+        assert_eq!(from.port(), a.local_addr().port());
+        assert_eq!(msg, ping);
+
+        let ack = SwimMessage::Ack(Ack {
+            probe_id: ProbeId::new(11),
+            from: NodeId::try_new("loopback-b").expect("test fixture"),
+            incarnation: Incarnation::new(2),
+            piggyback: vec![],
+        });
+        b.send(from, ack.clone()).await.expect("reply");
+        let (ack_from, ack_msg) = tokio::time::timeout(Duration::from_secs(1), a.recv())
+            .await
+            .expect("ack recv timed out")
+            .expect("wildcard-bound receiver must accept peer reply");
+        assert_eq!(ack_from, b.local_addr());
+        assert_eq!(ack_msg, ack);
     }
 }

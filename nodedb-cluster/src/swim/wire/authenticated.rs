@@ -37,7 +37,7 @@
 //! verification will succeed, but the inner bytes are in different
 //! formats so deserialisation in the target handler will fail.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use sha2::{Digest, Sha256};
 
@@ -47,6 +47,32 @@ use crate::swim::error::SwimError;
 
 use super::{codec, message::SwimMessage};
 
+/// Normalize IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]:port`) to their
+/// IPv4 form so dual-stack sockets and IPv4 peers compute identical hashes.
+fn canonical_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// Ask the kernel route table which local source IP will be stamped onto a UDP
+/// datagram destined for `target`. Performs no network I/O.
+pub(crate) fn resolve_egress_ip(target: SocketAddr) -> Option<IpAddr> {
+    let target = canonical_addr(target);
+    let bind_ip = match target {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let sock = std::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0)).ok()?;
+    sock.connect(target).ok()?;
+    let local = canonical_addr(sock.local_addr().ok()?);
+    (!local.ip().is_unspecified()).then_some(local.ip())
+}
+
 /// Deterministic hash of a `SocketAddr` into a `u64`.
 ///
 /// Uses SHA-256 truncated to the first 8 bytes. Deterministic across
@@ -55,10 +81,13 @@ use super::{codec, message::SwimMessage};
 /// hash exists only as a binding between the envelope's claimed origin
 /// and the packet's observed source address.
 pub fn addr_hash(addr: SocketAddr) -> u64 {
+    let canonical = canonical_addr(addr);
     let mut h = Sha256::new();
-    h.update(addr.to_string().as_bytes());
-    let digest = h.finalize();
-    u64::from_le_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
+    h.update(canonical.to_string().as_bytes());
+    let digest: [u8; 32] = h.finalize().into();
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 /// Per-transport auth state: MAC key, per-peer outbound counters, and a
@@ -67,6 +96,7 @@ pub fn addr_hash(addr: SocketAddr) -> u64 {
 #[derive(Debug)]
 pub struct SwimAuth {
     mac_key: MacKey,
+    local_addr: SocketAddr,
     local_addr_hash: u64,
     seq_out: PeerSeqSender,
     seq_in: PeerSeqWindow,
@@ -79,8 +109,10 @@ impl SwimAuth {
     /// stays identical so mixed-mode misconfiguration fails loudly
     /// instead of succeeding by accident.
     pub fn new(mac_key: MacKey, local_addr: SocketAddr) -> Self {
+        let local_addr = canonical_addr(local_addr);
         Self {
             mac_key,
+            local_addr,
             local_addr_hash: addr_hash(local_addr),
             seq_out: PeerSeqSender::new(),
             seq_in: PeerSeqWindow::new(),
@@ -94,26 +126,40 @@ impl SwimAuth {
     }
 
     /// Hash of the local bound address — used as the envelope's
-    /// `from_node_id` on every outbound datagram.
+    /// `from_node_id` on every outbound datagram when bound to a specific IP.
     pub fn local_addr_hash(&self) -> u64 {
         self.local_addr_hash
+    }
+
+    /// Origin `addr_hash` to stamp onto an outbound datagram sent to `to`.
+    /// When bound to a wildcard address (`0.0.0.0` / `::`), resolves the
+    /// egress IP the kernel selects for `to` so peers verifying
+    /// `addr_hash(observed_from)` accept the packet.
+    fn origin_hash_for(&self, to: SocketAddr) -> u64 {
+        if !self.local_addr.ip().is_unspecified() {
+            return self.local_addr_hash;
+        }
+        let target = canonical_addr(to);
+        let egress_ip = resolve_egress_ip(target).unwrap_or(match target {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        });
+        addr_hash(SocketAddr::new(egress_ip, self.local_addr.port()))
     }
 }
 
 /// Encode `msg` and wrap it in an authenticated envelope destined for
 /// `to`. Returns the bytes to hand to `UdpSocket::send_to`.
-///
-/// `to` is retained in the signature as documentation (callers pass the
-/// destination they are about to `send_to`), but the outbound seq is a
-/// single sender-global counter — see `PeerSeqSender`.
-pub fn wrap(auth: &SwimAuth, _to: SocketAddr, msg: &SwimMessage) -> Result<Vec<u8>, SwimError> {
+pub fn wrap(auth: &SwimAuth, to: SocketAddr, msg: &SwimMessage) -> Result<Vec<u8>, SwimError> {
     let inner = codec::encode(msg)?;
     let seq = auth.seq_out.next();
+    let origin_hash = auth.origin_hash_for(to);
     let mut out = Vec::with_capacity(auth_envelope::ENVELOPE_OVERHEAD + inner.len());
-    auth_envelope::write_envelope(auth.local_addr_hash, seq, &inner, &auth.mac_key, &mut out)
-        .map_err(|e| SwimError::Encode {
+    auth_envelope::write_envelope(origin_hash, seq, &inner, &auth.mac_key, &mut out).map_err(
+        |e| SwimError::Encode {
             detail: format!("swim envelope: {e}"),
-        })?;
+        },
+    )?;
     Ok(out)
 }
 
@@ -235,5 +281,20 @@ mod tests {
         let bytes = wrap(&sender, addr(7002), &sample_msg()).unwrap();
         let err = unwrap(&receiver, addr(7001), &bytes).unwrap_err();
         assert!(err.to_string().contains("MAC verification failed"));
+    }
+
+    #[test]
+    fn wildcard_local_addr_binds_origin_to_egress_ip() {
+        let key = MacKey::from_bytes([0x22u8; 32]);
+        let wildcard = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7001);
+        let sender = SwimAuth::new(key.clone(), wildcard);
+        let receiver = SwimAuth::new(key, addr(7002));
+
+        let bytes = wrap(&sender, addr(7002), &sample_msg()).unwrap();
+        let msg = unwrap(&receiver, addr(7001), &bytes).unwrap();
+        assert_eq!(msg, sample_msg());
+
+        let err = unwrap(&receiver, addr(9999), &bytes).unwrap_err();
+        assert!(err.to_string().contains("addr_hash"));
     }
 }
