@@ -28,16 +28,20 @@ pub(super) fn parse_where(text: &str) -> crate::Result<Vec<WherePredicate>> {
         return Err(bad("MATCH: WHERE needs a predicate"));
     }
     check_balanced_delimiters(trimmed)?;
-    split_top_level_keyword(trimmed, "AND")
-        .into_iter()
-        .map(|part| {
-            let part = part.trim();
-            if part.is_empty() {
-                return Err(bad("MATCH: empty predicate next to AND in WHERE"));
+    let mut conjuncts = Vec::new();
+    flatten_top_level_and(parse_or(trimmed)?, &mut conjuncts);
+    Ok(conjuncts)
+}
+
+fn flatten_top_level_and(pred: WherePredicate, out: &mut Vec<WherePredicate>) {
+    match pred {
+        WherePredicate::And(parts) => {
+            for part in parts {
+                flatten_top_level_and(part, out);
             }
-            parse_or(part)
-        })
-        .collect()
+        }
+        other => out.push(other),
+    }
 }
 
 fn check_balanced_delimiters(text: &str) -> crate::Result<()> {

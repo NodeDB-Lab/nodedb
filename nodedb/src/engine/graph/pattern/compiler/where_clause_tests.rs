@@ -170,3 +170,67 @@ fn parses_id_predicates_inside_boolean_and_3vl_forms() {
         "{varlen_not}"
     );
 }
+
+#[test]
+fn and_binds_tighter_than_or_in_where() {
+    let q = parse("MATCH (a)-[r:K]->(b) WHERE a.x = 1 OR b.y = 2 AND r.z = 3 RETURN a").unwrap();
+    assert_eq!(q.where_predicates.len(), 1);
+    assert!(matches!(
+        &q.where_predicates[0],
+        WherePredicate::Or(branches)
+            if matches!(
+                branches.as_slice(),
+                [
+                    WherePredicate::Equals {
+                        binding: b1,
+                        field: f1,
+                        value: v1,
+                    },
+                    WherePredicate::And(conjuncts),
+                ] if b1 == "a"
+                    && f1 == "x"
+                    && v1 == "1"
+                    && matches!(
+                        conjuncts.as_slice(),
+                        [
+                            WherePredicate::Equals {
+                                binding: b2,
+                                field: f2,
+                                value: v2,
+                            },
+                            WherePredicate::Equals {
+                                binding: b3,
+                                field: f3,
+                                value: v3,
+                            },
+                        ] if b2 == "b"
+                            && f2 == "y"
+                            && v2 == "2"
+                            && b3 == "r"
+                            && f3 == "z"
+                            && v3 == "3"
+                    )
+            )
+    ));
+
+    let q_both =
+        parse("MATCH (a)-[r:K]->(b) WHERE a.x = 1 AND b.y = 2 OR r.z = 3 AND a.w = 4 RETURN a")
+            .unwrap();
+    assert!(matches!(
+        q_both.where_predicates.as_slice(),
+        [WherePredicate::Or(branches)]
+            if branches.len() == 2
+                && matches!(&branches[0], WherePredicate::And(l) if l.len() == 2)
+                && matches!(&branches[1], WherePredicate::And(r) if r.len() == 2)
+    ));
+
+    let q_paren =
+        parse("MATCH (a)-[r:K]->(b) WHERE (a.x = 1 OR b.y = 2) AND r.z = 3 RETURN a").unwrap();
+    assert!(matches!(
+        q_paren.where_predicates.as_slice(),
+        [
+            WherePredicate::Or(branches),
+            WherePredicate::Equals { binding, field, value },
+        ] if branches.len() == 2 && binding == "r" && field == "z" && value == "3"
+    ));
+}
