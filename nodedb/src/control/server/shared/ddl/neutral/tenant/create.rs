@@ -10,10 +10,11 @@
 //! the protocol-neutral [`DdlResult`].
 
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredTenant;
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 use crate::types::TenantId;
 
@@ -66,6 +67,18 @@ pub(super) fn default_admin_username(tenant_name: &str) -> String {
     format!("{tenant_name}_admin")
 }
 
+/// Generate a unique initial password for an auto-provisioned tenant admin.
+fn generated_admin_password(name: &str, tenant_id: TenantId) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(name.as_bytes());
+    hasher.update(tenant_id.as_u64().to_le_bytes());
+    hasher.update(uuid::Uuid::new_v4().as_bytes());
+    let hash = hasher.finalize();
+    format!("ndb_{}", hex::encode(&hash[..12]))
+}
+
 /// `CREATE TENANT [IF NOT EXISTS] <name> [ID <id>] [WITH ADMIN <user>]`
 ///
 /// Creates a tenant with default quotas. Only superuser can create tenants.
@@ -91,93 +104,115 @@ pub async fn create_tenant(
             "syntax: CREATE TENANT [IF NOT EXISTS] <name> [ID <id>] [WITH ADMIN <user>]",
         ));
     }
+    if ddl_buffer::is_active() {
+        return Err(ddl_err(
+            "0A000",
+            "CREATE TENANT is not allowed inside an explicit transaction",
+        ));
+    }
 
     let name = parts[2];
     let opts = parse_tenant_options(&parts[3..])?;
-
-    // Tenant names are unique. A duplicate is a no-op success under
-    // `IF NOT EXISTS` and an error otherwise — never a second tenant id
-    // sharing the name, which makes the name ambiguous for every
-    // by-name lookup (ownership fallback, admin provisioning, DROP TENANT)
-    // and silently strand the older tenant's objects.
-    if state
-        .credentials
-        .catalog()
-        .find_tenant_by_name(name)
-        .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?
-        .is_some()
-    {
-        if if_not_exists {
-            return Ok(status("CREATE TENANT"));
-        }
-        return Err(ddl_err("42710", format!("tenant '{name}' already exists")));
-    }
-
-    // Pick the tenant id. An explicit `ID <n>` is honored verbatim;
-    // otherwise allocate a fresh id from the durable, monotonic
-    // high-water-mark so two `CREATE TENANT`s never collide and a
-    // dropped id is never reused. The catalog counter is authoritative
-    // when wired up; the in-memory mirror covers the no-catalog path.
-    let tenant_id = match opts.explicit_id {
-        Some(id) => TenantId::new(id),
-        None => {
-            let catalog = state.credentials.catalog();
-            TenantId::new(
-                catalog
-                    .allocate_tenant_id()
-                    .map_err(|e| DdlError::from_error_in_context("tenant id alloc", &e))?,
-            )
-        }
-    };
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     let admin_name = opts
         .admin_override
-        .map(str::to_string)
-        .unwrap_or_else(|| default_admin_username(name));
-    let stored = StoredTenant {
-        tenant_id: tenant_id.as_u64(),
-        name: name.to_string(),
-        created_at: now,
-        is_active: true,
-        admin_username: admin_name.clone(),
-    };
+        .map_or_else(|| default_admin_username(name), str::to_string);
 
-    let admin_password = {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(name.as_bytes());
-        hasher.update(tenant_id.as_u64().to_le_bytes());
-        hasher.update(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .to_le_bytes(),
-        );
-        let hash = hasher.finalize();
-        format!("ndb_{}", hex::encode(&hash[..12]))
-    };
-    let admin = state
-        .credentials
-        .prepare_user(
+    let mut deferred_err: Option<DdlError> = None;
+    let mut if_not_exists_noop = false;
+    let mut planned: Option<(
+        TenantId,
+        StoredTenant,
+        crate::control::security::catalog::StoredUser,
+    )> = None;
+
+    // Run uniqueness checks, ID allocation, admin preparation, and proposal
+    // under the serialized DDL preparation lock and cluster lease so concurrent
+    // CREATE TENANT requests cannot collide on duplicate IDs or names.
+    propose_catalog_batch_async(state, |catalog| {
+        if catalog.find_tenant_by_name(name)?.is_some() {
+            if if_not_exists {
+                if_not_exists_noop = true;
+            } else {
+                deferred_err = Some(ddl_err("42710", format!("tenant '{name}' already exists")));
+            }
+            return Ok(Vec::new());
+        }
+
+        if let Some(explicit_id) = opts.explicit_id
+            && catalog
+                .load_all_tenants()?
+                .iter()
+                .any(|existing| existing.tenant_id == explicit_id)
+        {
+            deferred_err = Some(ddl_err(
+                "42710",
+                format!("tenant id '{explicit_id}' already exists"),
+            ));
+            return Ok(Vec::new());
+        }
+
+        if catalog.get_user(&admin_name)?.is_some()
+            || state.credentials.get_user(&admin_name).is_some()
+        {
+            deferred_err = Some(ddl_err(
+                "42710",
+                format!("user '{admin_name}' already exists"),
+            ));
+            return Ok(Vec::new());
+        }
+
+        let tenant_id = match opts.explicit_id {
+            Some(id) => TenantId::new(id),
+            None => TenantId::new(catalog.allocate_tenant_id()?),
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let stored = StoredTenant {
+            tenant_id: tenant_id.as_u64(),
+            name: name.to_string(),
+            created_at: now,
+            is_active: true,
+            admin_username: admin_name.clone(),
+        };
+
+        let admin_password = generated_admin_password(name, tenant_id);
+        let admin = match state.credentials.prepare_user(
             &admin_name,
             &admin_password,
             tenant_id,
             vec![Role::TenantAdmin],
-        )
-        .map_err(|e| ddl_err("42710", format!("create tenant admin: {e}")))?;
+        ) {
+            Ok(admin) => admin,
+            Err(err) => {
+                deferred_err = Some(ddl_err("42710", format!("create tenant admin: {err}")));
+                return Ok(Vec::new());
+            }
+        };
 
-    let entry = CatalogEntry::PutTenantWithAdmin {
-        tenant: Box::new(stored.clone()),
-        admin: Box::new(admin.clone()),
+        let entry = CatalogEntry::PutTenantWithAdmin {
+            tenant: Box::new(stored.clone()),
+            admin: Box::new(admin.clone()),
+        };
+        planned = Some((tenant_id, stored, admin));
+        Ok(vec![entry])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+
+    if if_not_exists_noop {
+        return Ok(status("CREATE TENANT"));
+    }
+    if let Some(err) = deferred_err {
+        return Err(err);
+    }
+    let Some((tenant_id, stored, admin)) = planned else {
+        return Err(DdlError::internal(
+            "CREATE TENANT planned no catalog entry without an error",
+        ));
     };
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
 
     let catalog = state.credentials.catalog();
     let tenant_applied = catalog
@@ -190,6 +225,14 @@ pub async fn create_tenant(
         .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?
         .is_some_and(|persisted| persisted == admin);
     if !tenant_applied || !admin_applied {
+        if if_not_exists
+            && catalog
+                .find_tenant_by_name(name)
+                .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?
+                .is_some()
+        {
+            return Ok(status("CREATE TENANT"));
+        }
         return Err(ddl_err(
             "42710",
             "tenant or administrator identity already exists",
@@ -205,4 +248,69 @@ pub async fn create_tenant(
     );
 
     Ok(status("CREATE TENANT"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::control::cluster::test_one_node::boot;
+    use crate::control::security::identity::{AuthenticatedIdentity, DatabaseSet, Role};
+    use crate::types::TenantId;
+
+    use super::*;
+
+    fn superuser() -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new_internal_service(
+            1,
+            "nodedb",
+            TenantId::new(1),
+            vec![Role::Superuser],
+            true,
+            None,
+            DatabaseSet::All,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_create_tenant_same_name_serializes_without_wasting_ids() {
+        let cluster = boot().await;
+        let state = Arc::clone(&cluster.state);
+        let id_a = superuser();
+        let id_b = superuser();
+        let state_a = Arc::clone(&state);
+        let state_b = Arc::clone(&state);
+
+        let (res_a, res_b) = tokio::join!(
+            create_tenant(&state_a, &id_a, &["CREATE", "TENANT", "acme"]),
+            create_tenant(&state_b, &id_b, &["CREATE", "TENANT", "acme"]),
+        );
+
+        let ok_count = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "exactly one caller wins: {res_a:?} / {res_b:?}"
+        );
+        let err = res_a.err().or_else(|| res_b.err()).expect("loser error");
+        assert_eq!(err.sqlstate, "42710");
+
+        let catalog = state.credentials.catalog();
+        let acme = catalog
+            .find_tenant_by_name("acme")
+            .expect("read tenant")
+            .expect("acme created");
+        // No leaked tenant ID from the losing request.
+        assert_eq!(
+            acme.tenant_id,
+            crate::control::security::catalog::tenant_id_hwm::FIRST_USER_TENANT_ID
+        );
+        assert_eq!(
+            catalog
+                .allocate_tenant_id()
+                .expect("next tenant id allocation"),
+            acme.tenant_id + 1
+        );
+
+        cluster.shutdown().await;
+    }
 }

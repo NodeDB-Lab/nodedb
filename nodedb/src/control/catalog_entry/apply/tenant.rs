@@ -2,7 +2,9 @@
 
 //! Apply tenant catalog entries to `SystemCatalog` redb.
 
+use super::outcome::{ApplyOutcome, ApplyRefusal};
 use crate::control::security::catalog::auth_types::object_type;
+use crate::control::security::catalog::metadata::TenantAdminWrite;
 use crate::control::security::catalog::{
     StoredCollection, StoredTenant, StoredUser, SystemCatalog, catalog_err,
 };
@@ -19,22 +21,40 @@ pub fn put(stored: &StoredTenant, catalog: &SystemCatalog) -> crate::Result<()> 
 
 /// Apply a `PutTenantWithAdmin` entry.
 ///
-/// Reports `false` only when both rows already exist unchanged, which ends the
-/// DDL without post-apply. A write error raises so the applier wedges.
+/// Reports `ApplyOutcome::Unchanged` when both rows already exist unchanged,
+/// and `ApplyOutcome::Refused` when another tenant/user already holds the ID,
+/// name, or admin username so metadata apply never halts.
 pub fn put_with_admin(
     tenant: &StoredTenant,
     admin: &StoredUser,
     catalog: &SystemCatalog,
-) -> crate::Result<bool> {
-    catalog.put_tenant_with_admin(tenant, admin).map_err(|e| {
-        catalog_err(
-            &format!(
-                "put_tenant_with_admin '{}' (tenant {}, admin '{}')",
-                tenant.name, tenant.tenant_id, admin.username
-            ),
-            e,
-        )
-    })
+) -> crate::Result<ApplyOutcome> {
+    match catalog
+        .try_put_tenant_with_admin(tenant, admin)
+        .map_err(|e| {
+            catalog_err(
+                &format!(
+                    "put_tenant_with_admin '{}' (tenant {}, admin '{}')",
+                    tenant.name, tenant.tenant_id, admin.username
+                ),
+                e,
+            )
+        })? {
+        TenantAdminWrite::Written => Ok(ApplyOutcome::Applied),
+        TenantAdminWrite::Unchanged => Ok(ApplyOutcome::Unchanged),
+        TenantAdminWrite::Conflict { detail } => {
+            tracing::warn!(
+                tenant = %tenant.name,
+                tenant_id = tenant.tenant_id,
+                admin = %admin.username,
+                %detail,
+                "catalog_entry: tenant entry refused at log position"
+            );
+            Ok(ApplyOutcome::Refused(ApplyRefusal::CatalogConflict {
+                detail,
+            }))
+        }
+    }
 }
 
 /// Apply a `DeleteTenant` entry — remove the tenant row and its quota
@@ -180,24 +200,69 @@ mod tests {
         assert!(catalog.find_tenant_by_name("acme").unwrap().is_none());
     }
 
-    /// The `false` report is reserved for an idempotent replay of rows that
-    /// already exist byte-for-byte.
+    /// The `Unchanged` report is reserved for an idempotent replay of rows that
+    /// already exist byte-for-byte; conflicting rows are refused cleanly instead
+    /// of raising and halting metadata apply.
     #[test]
-    fn put_with_admin_reports_false_only_for_an_existing_row() {
+    fn put_with_admin_reports_outcome_cleanly() {
         let (credentials, _tmp) = open_catalog();
         let catalog = credentials.catalog();
         let stored = tenant(12, "globex", "globex_admin");
         let admin = admin_user(42, "globex_admin", 12);
 
-        assert!(
+        assert_eq!(
             put_with_admin(&stored, &admin, catalog).expect("first write"),
+            ApplyOutcome::Applied,
             "the first write applies the entry"
         );
-        assert!(
-            !put_with_admin(&stored, &admin, catalog).expect("idempotent replay"),
+        assert_eq!(
+            put_with_admin(&stored, &admin, catalog).expect("idempotent replay"),
+            ApplyOutcome::Unchanged,
             "a replay of identical rows wrote nothing"
         );
         assert!(catalog.find_tenant_by_name("globex").unwrap().is_some());
+
+        // Duplicate name with a different tenant ID and admin refuses instead of erroring.
+        let dup_name_tenant = tenant(13, "globex", "globex_admin_2");
+        let dup_name_admin = admin_user(43, "globex_admin_2", 13);
+        let outcome = put_with_admin(&dup_name_tenant, &dup_name_admin, catalog)
+            .expect("duplicate tenant name must be refused, not error");
+        assert!(matches!(outcome, ApplyOutcome::Refused(_)), "{outcome:?}");
+
+        // Duplicate name via `apply_to` refuses cleanly without halting apply.
+        let outcome = apply_to(
+            &CatalogEntry::PutTenantWithAdmin {
+                tenant: Box::new(dup_name_tenant.clone()),
+                admin: Box::new(dup_name_admin.clone()),
+            },
+            catalog,
+        )
+        .expect("apply_to must return Refused, not Err");
+        assert!(matches!(outcome, ApplyOutcome::Refused(_)), "{outcome:?}");
+
+        // Duplicate tenant ID with a different name and admin refuses cleanly.
+        let dup_id_tenant = tenant(12, "globex_other", "globex_admin_3");
+        let dup_id_admin = admin_user(44, "globex_admin_3", 12);
+        let outcome = put_with_admin(&dup_id_tenant, &dup_id_admin, catalog)
+            .expect("duplicate tenant id must be refused, not error");
+        assert!(matches!(outcome, ApplyOutcome::Refused(_)), "{outcome:?}");
+
+        // Duplicate admin username refuses cleanly.
+        let dup_admin_tenant = tenant(14, "initech", "globex_admin");
+        let dup_admin_user = admin_user(45, "globex_admin", 14);
+        let outcome = put_with_admin(&dup_admin_tenant, &dup_admin_user, catalog)
+            .expect("duplicate admin user must be refused, not error");
+        assert!(matches!(outcome, ApplyOutcome::Refused(_)), "{outcome:?}");
+
+        assert!(catalog.find_tenant_by_name("initech").unwrap().is_none());
+        assert_eq!(
+            catalog
+                .find_tenant_by_name("globex")
+                .unwrap()
+                .unwrap()
+                .tenant_id,
+            12
+        );
     }
 
     /// A failed cutover leaves the tenant split across two databases, so the
