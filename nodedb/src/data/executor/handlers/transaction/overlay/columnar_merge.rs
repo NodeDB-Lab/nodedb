@@ -20,8 +20,9 @@
 //! re-evaluated on the staged body exactly like
 //! [`super::merge::merge_overlay_into_scan`] does for Document.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use nodedb_columnar::pk_index::encode_pk;
 use nodedb_types::Surrogate;
 use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
@@ -31,6 +32,7 @@ use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_read::convert::row_to_projected_value;
 use crate::data::executor::handlers::columnar_read::filter::row_matches_filters_and_policy;
+use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
 use crate::data::executor::handlers::transaction::overlay::Staged;
 use crate::types::{DatabaseId, TenantId, TxnId};
 
@@ -104,88 +106,176 @@ impl CoreLoop {
             row_matches_filters_and_policy(row, schema, filter_predicates, rls_predicates, &crs)
         };
 
-        // Surrogates already represented in the base result. Additions
-        // consult this to avoid re-adding a row base already carries (or
-        // that the retain pass below has just superseded in place).
-        let mut seen: HashSet<u32> = matched
-            .iter()
-            .filter_map(|(surrogate, _, _)| surrogate.map(|s| s.0))
-            .collect();
-
-        // Base-minus-superseded: a tombstoned row is dropped; a staged put
-        // replaces the row's decoded values + object and is re-checked against
-        // the scan predicate (an update may have moved the row out of the
-        // result). A row with no recorded surrogate has no overlay identity
-        // to resolve and is left untouched, matching the base scan's own
-        // "no prefilter possible" treatment of unrecorded surrogates.
-        //
-        // `Vec::retain_mut`'s closure must return `bool`, so a
-        // division/modulo-by-zero hit while projecting a computed column
-        // can't `?` out of it directly; it's captured in `first_err` and
-        // checked once the retain pass finishes, aborting the merge before
-        // the overlay-addition pass below runs.
-        let mut first_err: Option<crate::Error> = None;
         let base_visible = overlay.base_visible(coll_key);
-        matched.retain_mut(|(surrogate, row, obj)| {
-            if first_err.is_some() {
-                return true;
+        let key_cols = if schema.columns.iter().any(|c| c.primary_key) {
+            Some(ColumnarKeyColumns::require(schema, "scan")?)
+        } else {
+            None
+        };
+
+        // When the schema declares a primary key, match base rows and staged
+        // rows by encoded PK so committed surrogate sharing or PK-moving
+        // updates never clobber or drop distinct sibling rows. Track `seen_slots`
+        // for overlay slots already rendered into `matched`.
+        let mut seen_slots: HashSet<u32> = HashSet::new();
+        let mut first_err: Option<crate::Error> = None;
+
+        if let Some(key_cols) = key_cols {
+            let mut displaced_pks: HashSet<Vec<u8>> = HashSet::new();
+            let mut superseding_puts_by_pk: HashMap<Vec<u8>, (u32, Vec<Value>)> = HashMap::new();
+            for item in overlay.iter_for_collection(coll_key) {
+                let (slot, staged) = item?;
+                let base_pk_opt =
+                    if base_visible {
+                        match overlay.base_pk(coll_key, slot)? {
+                            Some(prior_msgpack) if !prior_msgpack.is_empty() => {
+                                let prior = nodedb_types::value_from_msgpack(&prior_msgpack)
+                                    .map_err(|e| crate::Error::Serialization {
+                                        format: "msgpack".into(),
+                                        detail: format!(
+                                            "columnar base key of '{}': {e}",
+                                            coll_key.2
+                                        ),
+                                    })?;
+                                let encoded = encode_pk(&prior);
+                                displaced_pks.insert(encoded.clone());
+                                Some(encoded)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                if let Staged::Put(body) = &*staged
+                    && let Some(new_row) = decode_staged_row(body)
+                {
+                    let pk = key_cols.key_of(&new_row, &coll_key.2)?;
+                    let put_pk = encode_pk(&pk);
+                    // A put supersedes a base row at `put_pk` only when it has
+                    // no differing `base_pk` (an insert/upsert or same-PK
+                    // update). A PK-moving update (`base_pk != put_pk`) only
+                    // removes its own `base_pk` and leaves any distinct
+                    // untouched base row holding `put_pk` visible.
+                    if base_pk_opt.as_ref().is_none_or(|bpk| bpk == &put_pk) {
+                        superseding_puts_by_pk.insert(put_pk, (slot, new_row));
+                    }
+                }
             }
-            let Some(s) = surrogate else {
-                return base_visible;
-            };
-            let staged = match overlay.get(coll_key, s.0) {
-                Ok(staged) => staged,
-                Err(e) => {
-                    first_err = Some(e);
+
+            matched.retain_mut(|(surrogate, row, obj)| {
+                if first_err.is_some() {
                     return true;
                 }
-            };
-            match staged.as_deref() {
-                Some(Staged::Tombstone) => false,
-                Some(Staged::Put(body)) => match decode_staged_row(body) {
-                    Some(new_row) => {
-                        match predicate(&new_row) {
-                            Ok(true) => {}
-                            Ok(false) => return false,
-                            Err(e) => {
-                                first_err = Some(crate::Error::from(e));
-                                return true;
-                            }
-                        }
-                        match row_to_projected_value(
-                            &new_row,
-                            schema,
-                            projection,
-                            computed_cols,
-                            all_versions,
-                            &crs,
-                        ) {
-                            Ok(v) => *obj = v,
-                            Err(e) => {
-                                first_err = Some(e);
-                                return true;
-                            }
-                        }
-                        *row = new_row;
-                        true
+                if !base_visible {
+                    return false;
+                }
+                let base_pk = match key_cols.key_of(row, &coll_key.2) {
+                    Ok(pk) => encode_pk(&pk),
+                    Err(e) => {
+                        first_err = Some(e);
+                        return true;
                     }
-                    // A staged body that fails to decode carries no usable
-                    // row: drop it rather than surface stale base data.
-                    None => false,
-                },
-                None => base_visible,
-            }
-        });
+                };
+                if let Some((slot, new_row)) = superseding_puts_by_pk.get(&base_pk) {
+                    seen_slots.insert(*slot);
+                    match predicate(new_row) {
+                        Ok(true) => {}
+                        Ok(false) => return false,
+                        Err(e) => {
+                            first_err = Some(crate::Error::from(e));
+                            return true;
+                        }
+                    }
+                    match row_to_projected_value(
+                        new_row,
+                        schema,
+                        projection,
+                        computed_cols,
+                        all_versions,
+                        &crs,
+                    ) {
+                        Ok(v) => *obj = v,
+                        Err(e) => {
+                            first_err = Some(e);
+                            return true;
+                        }
+                    }
+                    *surrogate = Some(Surrogate::new(*slot));
+                    *row = new_row.clone();
+                    true
+                } else {
+                    !displaced_pks.contains(&base_pk)
+                }
+            });
+        } else {
+            // Keyless fallback: match by surrogate when no PK is declared.
+            let mut base_surrogates: HashSet<u32> = HashSet::new();
+            matched.retain_mut(|(surrogate, row, obj)| {
+                if first_err.is_some() {
+                    return true;
+                }
+                let Some(s) = surrogate else {
+                    return base_visible;
+                };
+                base_surrogates.insert(s.0);
+                let staged = match overlay.get(coll_key, s.0) {
+                    Ok(staged) => staged,
+                    Err(e) => {
+                        first_err = Some(e);
+                        return true;
+                    }
+                };
+                match staged.as_deref() {
+                    Some(Staged::Tombstone) => {
+                        seen_slots.insert(s.0);
+                        false
+                    }
+                    Some(Staged::Put(body)) => {
+                        seen_slots.insert(s.0);
+                        match decode_staged_row(body) {
+                            Some(new_row) => {
+                                match predicate(&new_row) {
+                                    Ok(true) => {}
+                                    Ok(false) => return false,
+                                    Err(e) => {
+                                        first_err = Some(crate::Error::from(e));
+                                        return true;
+                                    }
+                                }
+                                match row_to_projected_value(
+                                    &new_row,
+                                    schema,
+                                    projection,
+                                    computed_cols,
+                                    all_versions,
+                                    &crs,
+                                ) {
+                                    Ok(v) => *obj = v,
+                                    Err(e) => {
+                                        first_err = Some(e);
+                                        return true;
+                                    }
+                                }
+                                *row = new_row;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    None => base_visible,
+                }
+            });
+            seen_slots.extend(base_surrogates);
+        }
         if let Some(e) = first_err {
             return Err(e);
         }
 
-        // Overlay additions: staged puts for surrogates the base scan did
-        // not return, appended when the decoded row satisfies the scan's
-        // WHERE predicate — this is what makes a staged INSERT visible.
+        // Overlay additions: staged puts not yet emitted in the retain pass
+        // above, appended when the decoded row satisfies the scan's predicate.
         for item in overlay.iter_for_collection(coll_key) {
-            let (surrogate, staged) = item?;
-            if seen.contains(&surrogate) {
+            let (slot, staged) = item?;
+            if seen_slots.contains(&slot) {
                 continue;
             }
             let Staged::Put(body) = &*staged else {
@@ -205,8 +295,8 @@ impl CoreLoop {
                 all_versions,
                 &crs,
             )?;
-            matched.push((Some(Surrogate::new(surrogate)), new_row, obj));
-            seen.insert(surrogate);
+            matched.push((Some(Surrogate::new(slot)), new_row, obj));
+            seen_slots.insert(slot);
         }
         Ok(())
     }

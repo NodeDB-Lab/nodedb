@@ -200,26 +200,25 @@ pub(super) fn emit_whole_collection(
     let collection = params.coll_key.2.as_str();
     let mut writer = ColumnarChunkWriter::new(collection, params.schema_bytes, None)?;
     for item in params.overlay.iter_for_collection(params.coll_key) {
-        let (surrogate, staged) = item?;
+        let (slot, staged) = item?;
+        let wal_surrogate = params.overlay.wal_surrogate(params.coll_key, slot)?;
         let prior_pk_msgpack = if truncated {
             Vec::new()
         } else {
             params
                 .overlay
-                .base_pk(params.coll_key, surrogate)?
+                .base_pk(params.coll_key, slot)?
                 .unwrap_or_default()
         };
-        let system_from = params.stamps.and_then(|s| s.get(&surrogate).copied());
+        let system_from = params.stamps.and_then(|s| s.get(&slot).copied());
         let image_msgpack = match &*staged {
-            Staged::Put(body) => {
-                staged_image(collection, params.schema, surrogate, body, system_from)?
-            }
+            Staged::Put(body) => staged_image(collection, params.schema, slot, body, system_from)?,
             Staged::Tombstone if prior_pk_msgpack.is_empty() => continue,
             Staged::Tombstone => Vec::new(),
         };
         writer.push(
             ColumnarImageWalRow {
-                surrogate,
+                surrogate: wal_surrogate,
                 prior_pk_msgpack,
                 image_msgpack,
                 system_from,
@@ -242,33 +241,27 @@ pub(super) fn emit_bounded_removals(
     let mut has_puts = false;
     let mut removals = ColumnarChunkWriter::new(collection, &[], Some(max_bytes))?;
     for item in params.overlay.iter_for_collection(params.coll_key) {
-        let (surrogate, staged) = item?;
+        let (slot, staged) = item?;
         if matches!(&*staged, Staged::Put(_)) {
             has_puts = true;
         }
-        let Some(prior_pk_msgpack) = params.overlay.base_pk(params.coll_key, surrogate)? else {
+        let Some(prior_pk_msgpack) = params.overlay.base_pk(params.coll_key, slot)? else {
             continue;
         };
         if prior_pk_msgpack.is_empty() {
             continue;
         }
         if bitemporal && let Staged::Put(body) = &*staged {
-            let (schema_ref, values) =
-                decode_staged_values(collection, params.schema, surrogate, body)?;
-            if pks_equal(
-                collection,
-                schema_ref,
-                surrogate,
-                &prior_pk_msgpack,
-                &values,
-            )? {
+            let (schema_ref, values) = decode_staged_values(collection, params.schema, slot, body)?;
+            if pks_equal(collection, schema_ref, slot, &prior_pk_msgpack, &values)? {
                 continue;
             }
         }
-        let system_from = params.stamps.and_then(|s| s.get(&surrogate).copied());
+        let wal_surrogate = params.overlay.wal_surrogate(params.coll_key, slot)?;
+        let system_from = params.stamps.and_then(|s| s.get(&slot).copied());
         removals.push(
             ColumnarImageWalRow {
-                surrogate,
+                surrogate: wal_surrogate,
                 prior_pk_msgpack,
                 image_msgpack: Vec::new(),
                 system_from,
@@ -280,7 +273,7 @@ pub(super) fn emit_bounded_removals(
     Ok(has_puts)
 }
 
-/// Emit `Staged::Put` post-image chunks in ascending surrogate order.
+/// Emit `Staged::Put` post-image chunks in ascending slot order.
 pub(super) fn emit_bounded_inserts(
     params: &ColumnarCollectionImages<'_>,
     check_same_bitemporal_pk: bool,
@@ -290,29 +283,30 @@ pub(super) fn emit_bounded_inserts(
     let collection = params.coll_key.2.as_str();
     let mut inserts = ColumnarChunkWriter::new(collection, params.schema_bytes, Some(max_bytes))?;
     for item in params.overlay.iter_for_collection(params.coll_key) {
-        let (surrogate, staged) = item?;
+        let (slot, staged) = item?;
         let Staged::Put(body) = &*staged else {
             continue;
         };
-        let system_from = params.stamps.and_then(|s| s.get(&surrogate).copied());
+        let wal_surrogate = params.overlay.wal_surrogate(params.coll_key, slot)?;
+        let system_from = params.stamps.and_then(|s| s.get(&slot).copied());
         let (prior_pk_msgpack, image_msgpack) = if check_same_bitemporal_pk
-            && let Some(prior) = params.overlay.base_pk(params.coll_key, surrogate)?
+            && let Some(prior) = params.overlay.base_pk(params.coll_key, slot)?
             && !prior.is_empty()
         {
             let (schema_ref, mut values) =
-                decode_staged_values(collection, params.schema, surrogate, body)?;
-            let keep_prior = pks_equal(collection, schema_ref, surrogate, &prior, &values)?;
+                decode_staged_values(collection, params.schema, slot, body)?;
+            let keep_prior = pks_equal(collection, schema_ref, slot, &prior, &values)?;
             let image = values_to_image_msgpack(collection, schema_ref, &mut values, system_from)?;
             (if keep_prior { prior } else { Vec::new() }, image)
         } else {
             (
                 Vec::new(),
-                staged_image(collection, params.schema, surrogate, body, system_from)?,
+                staged_image(collection, params.schema, slot, body, system_from)?,
             )
         };
         inserts.push(
             ColumnarImageWalRow {
-                surrogate,
+                surrogate: wal_surrogate,
                 prior_pk_msgpack,
                 image_msgpack,
                 system_from,

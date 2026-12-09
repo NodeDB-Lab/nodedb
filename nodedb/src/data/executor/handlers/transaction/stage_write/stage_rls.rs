@@ -15,7 +15,6 @@
 //! overlay, so a refusal leaves the overlay exactly as it was.
 
 use nodedb_physical::physical_plan::UpdateValue;
-use nodedb_types::Surrogate;
 use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
 
@@ -23,7 +22,6 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_write::{ndb_field_to_value, row_values_to_object};
 use crate::data::executor::handlers::rls_write_gate::admit_columnar_row;
-use crate::data::executor::handlers::transaction::overlay::{Staged, decode_staged_row};
 use crate::data::executor::handlers::upsert::apply_on_conflict_updates;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
@@ -61,25 +59,21 @@ impl CoreLoop {
         Ok(())
     }
 
-    /// Read any live prior row for `pk_bytes` under `BASE ∪ OVERLAY`.
+    /// Read any live prior row for `pk_bytes` under `BASE ∪ OVERLAY`, keyed
+    /// by encoded primary key rather than overlay surrogate slot.
     pub(super) fn staged_columnar_prior_row(
         &self,
         txn_id: TxnId,
         engine_key: &(nodedb_types::DatabaseId, TenantId, String),
-        surrogate: Surrogate,
+        schema: &ColumnarSchema,
         pk_bytes: &[u8],
     ) -> Result<Option<Vec<Value>>, ErrorCode> {
-        let staged = self
-            .staged_row(txn_id, engine_key, surrogate.0)
+        let index = self
+            .columnar_overlay_index(txn_id, engine_key, schema)
             .map_err(ErrorCode::from)?;
-        match staged {
-            Some(Staged::Tombstone) => Ok(None),
-            Some(Staged::Put(body)) => Ok(decode_staged_row(&body)),
-            None if !self.stage_base_visible(txn_id, engine_key) => Ok(None),
-            None => self
-                .read_columnar_row_by_pk(engine_key, pk_bytes)
-                .map_err(ErrorCode::from),
-        }
+        index
+            .prior_row(self, txn_id, engine_key, pk_bytes)
+            .map_err(ErrorCode::from)
     }
 
     /// Merge incoming `values` with `prior` under `on_conflict_updates`.

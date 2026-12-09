@@ -35,12 +35,13 @@
 //! primary key recorded as the base row it replaces
 //! (`stage_columnar_base_key`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_columnar::pk_index::encode_pk;
 use nodedb_types::value::Value;
 use nodedb_types::{RowIdentity, Surrogate, value_to_pk_string};
 
+use super::stage_columnar_overlay::ColumnarSlotTarget;
 use super::stage_returning::StageReturning;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::ScanFilter;
@@ -165,24 +166,21 @@ impl CoreLoop {
             }
             by_pk.insert(key, *surrogate);
         }
-        let mut resolved: Vec<(u32, RowIdentity, Vec<Value>)> = Vec::with_capacity(rows.len());
+        let mut resolved: Vec<(u32, Value, Vec<u8>, Vec<Value>)> = Vec::with_capacity(rows.len());
         for (pk, new_row) in rows {
-            let Some(surrogate) = by_pk.get(&encode_pk(pk)).copied() else {
+            let pk_bytes = encode_pk(pk);
+            let Some(matched_surrogate) = by_pk.get(&pk_bytes).copied() else {
                 return self.response_error(task, ErrorCode::OllpRetryRequired);
             };
-            let identity = match resolved_pk_identity(collection, pk, surrogate) {
-                Ok(identity) => identity,
-                Err(e) => return self.response_error(task, e),
-            };
-            resolved.push((surrogate, identity, new_row.clone()));
+            resolved.push((matched_surrogate, pk.clone(), pk_bytes, new_row.clone()));
         }
 
         // A bitemporal row's new version takes the statement's system time,
         // raised above the version it supersedes, never the shipped image's.
         if let Some(ts_idx) = schema.ts_system_idx() {
             let base = self.columnar_system_ordinal(None, 0);
-            for ((_, _, new_row), (pk, _)) in resolved.iter_mut().zip(rows) {
-                let current = current_stamps.get(&encode_pk(pk)).copied();
+            for (_, _, pk_bytes, new_row) in &mut resolved {
+                let current = current_stamps.get(pk_bytes).copied();
                 let stamp = raised_above(base, current);
                 self.observe_bitemporal_ordinal(stamp);
                 if let Some(cell) = new_row.get_mut(ts_idx) {
@@ -194,14 +192,14 @@ impl CoreLoop {
         // Every shipped post-image meets the declared column rule before the
         // policy decides it and before the first put stages, as the durable
         // apply does.
-        for (_, _, new_row) in &mut resolved {
+        for (_, _, _, new_row) in &mut resolved {
             if let Err(e) = coerce_columnar_row(&schema, new_row) {
                 return self.response_error(task, e);
             }
         }
 
         // Every row is held to the row image limit before the first stages.
-        for (_, _, row) in &resolved {
+        for (_, _, _, row) in &resolved {
             if let Err(e) = crate::data::executor::row_image_native::check_columnar_row(
                 collection, &schema, row,
             ) {
@@ -213,14 +211,14 @@ impl CoreLoop {
         if let Err(response) = self.stage_admit_columnar_rows(
             task,
             rls_write_check,
-            resolved.iter().map(|(_, _, row)| row.as_slice()),
+            resolved.iter().map(|(_, _, _, row)| row.as_slice()),
             &schema,
             tid,
             collection,
         ) {
             return response;
         }
-        for (_, _, row) in &resolved {
+        for (_, _, _, row) in &resolved {
             if let Err(e) = self.check_columnar_constraints(
                 task.request.database_id.as_u64(),
                 tid,
@@ -233,17 +231,35 @@ impl CoreLoop {
         }
 
         let affected = resolved.len();
-        for ((surrogate, _, _), (pk, _)) in resolved.iter().zip(rows) {
-            if let Err(e) = self.stage_note_columnar_base_pk(txn_id, &coll_key, *surrogate, pk) {
-                return self.response_error(task, e);
-            }
-        }
+        let mut overlay_idx = match self.columnar_overlay_index(txn_id, &coll_key, &schema) {
+            Ok(idx) => idx,
+            Err(e) => return self.response_error(task, e),
+        };
+        let mut claimed = HashSet::with_capacity(affected);
         let post_images: Vec<Vec<Value>> = if returning.is_some() {
-            resolved.iter().map(|(_, _, r)| r.clone()).collect()
+            resolved.iter().map(|(_, _, _, r)| r.clone()).collect()
         } else {
             Vec::new()
         };
-        for (surrogate, identity, new_row) in resolved {
+        for (matched_surrogate, pk, pk_bytes, new_row) in resolved {
+            let (slot, wal_surrogate) = match self.resolve_and_note_columnar_slot(
+                txn_id,
+                &coll_key,
+                &mut overlay_idx,
+                &mut claimed,
+                ColumnarSlotTarget {
+                    pk: &pk,
+                    pk_bytes: &pk_bytes,
+                    candidate_surrogate: matched_surrogate,
+                },
+            ) {
+                Ok(res) => res,
+                Err(e) => return self.response_error(task, e),
+            };
+            let identity = match resolved_pk_identity(collection, &pk, slot) {
+                Ok(identity) => identity,
+                Err(e) => return self.response_error(task, e),
+            };
             let body = match nodedb_types::value_to_msgpack(&Value::Array(new_row)) {
                 Ok(b) => b,
                 Err(e) => {
@@ -255,7 +271,14 @@ impl CoreLoop {
                     );
                 }
             };
-            if let Err(e) = self.stage_bulk_put(txn_id, &coll_key, surrogate, &identity, body) {
+            if let Err(e) = self.stage_columnar_put_resolved(
+                txn_id,
+                &coll_key,
+                slot,
+                wal_surrogate,
+                &identity,
+                body,
+            ) {
                 return self.response_error(task, e);
             }
         }
@@ -326,36 +349,53 @@ impl CoreLoop {
 
         // Drift check BEFORE tombstoning anything: every shipped PK must
         // resolve to a surrogate in the current in-transaction view.
-        let mut surrogates: Vec<(u32, RowIdentity)> = Vec::with_capacity(pks.len());
+        let mut resolved: Vec<(u32, Value, Vec<u8>)> = Vec::with_capacity(pks.len());
         let mut pre_images: Vec<Vec<Value>> = if returning.is_some() {
             Vec::with_capacity(pks.len())
         } else {
             Vec::new()
         };
         for pk in pks {
-            let Some((surrogate, row)) = by_pk.remove(&encode_pk(pk)) else {
+            let pk_bytes = encode_pk(pk);
+            let Some((matched_surrogate, row)) = by_pk.remove(&pk_bytes) else {
                 return self.response_error(task, ErrorCode::OllpRetryRequired);
             };
-            let identity = match resolved_pk_identity(collection, pk, surrogate) {
-                Ok(identity) => identity,
-                Err(e) => return self.response_error(task, e),
-            };
-            surrogates.push((surrogate, identity));
+            resolved.push((matched_surrogate, pk.clone(), pk_bytes));
             if returning.is_some() {
                 pre_images.push(row);
             }
         }
 
-        let affected = surrogates.len();
-        for ((surrogate, _), pk) in surrogates.iter().zip(pks) {
-            if let Err(e) = self.stage_note_columnar_base_pk(txn_id, &coll_key, *surrogate, pk) {
-                return self.response_error(task, e);
-            }
-        }
-        for (surrogate, identity) in surrogates {
-            if let Err(e) = self.txn_overlay_mut(txn_id).insert_tombstone(
-                coll_key.clone(),
-                surrogate,
+        let affected = resolved.len();
+        let mut overlay_idx = match self.columnar_overlay_index(txn_id, &coll_key, &schema) {
+            Ok(idx) => idx,
+            Err(e) => return self.response_error(task, e),
+        };
+        let mut claimed = HashSet::with_capacity(affected);
+        for (matched_surrogate, pk, pk_bytes) in resolved {
+            let (slot, wal_surrogate) = match self.resolve_and_note_columnar_slot(
+                txn_id,
+                &coll_key,
+                &mut overlay_idx,
+                &mut claimed,
+                ColumnarSlotTarget {
+                    pk: &pk,
+                    pk_bytes: &pk_bytes,
+                    candidate_surrogate: matched_surrogate,
+                },
+            ) {
+                Ok(res) => res,
+                Err(e) => return self.response_error(task, e),
+            };
+            let identity = match resolved_pk_identity(collection, &pk, slot) {
+                Ok(identity) => identity,
+                Err(e) => return self.response_error(task, e),
+            };
+            if let Err(e) = self.stage_columnar_tombstone_resolved(
+                txn_id,
+                &coll_key,
+                slot,
+                wal_surrogate,
                 &identity,
             ) {
                 return self.response_error(task, e);
