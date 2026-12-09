@@ -62,6 +62,20 @@ pub enum PermissionTarget {
     SystemCatalog,
 }
 
+fn owner_grants_permission(permission: Permission) -> bool {
+    match permission {
+        Permission::Read
+        | Permission::Write
+        | Permission::Create
+        | Permission::Drop
+        | Permission::Alter
+        | Permission::Admin
+        | Permission::Monitor
+        | Permission::Execute => true,
+        Permission::Backup => false,
+    }
+}
+
 /// Check if a role implicitly grants a permission on a target.
 ///
 /// Superuser is checked before this function is called.
@@ -81,15 +95,52 @@ pub fn role_grants_permission(role: &Role, permission: Permission) -> bool {
         // `Permission::Read`, which contradicted its own definition and let a
         // monitoring principal read collection data.
         Role::Monitor => matches!(permission, Permission::Monitor),
-        // Database-scoped roles grant permissions within their database.
-        // The database match is enforced at the call site via PermissionTarget.
-        Role::DatabaseOwner(_) => true,
+        // Database-scoped roles grant non-backup permissions within their database.
+        // Prefer `role_grants_permission_in_database` when evaluating database or
+        // tenant targets directly.
+        Role::DatabaseOwner(_) => owner_grants_permission(permission),
         Role::DatabaseEditor(_) => matches!(
             permission,
             Permission::Read | Permission::Write | Permission::Create | Permission::Execute
         ),
         Role::DatabaseReader(_) => matches!(permission, Permission::Read | Permission::Execute),
         Role::Custom(_) => false, // Custom roles need explicit grants
+    }
+}
+
+/// Check if `role` implicitly grants `permission` in `target_db`.
+///
+/// Database-scoped roles (`DatabaseOwner(db)`, `DatabaseEditor(db)`,
+/// `DatabaseReader(db)`) grant permissions only when `target_db == Some(db)`
+/// and never confer tenant-wide permissions (`target_db == None`) or
+/// `Permission::Backup`.
+pub fn role_grants_permission_in_database(
+    role: &Role,
+    permission: Permission,
+    target_db: Option<DatabaseId>,
+) -> bool {
+    match role {
+        Role::Superuser => true,
+        Role::ClusterAdmin => false,
+        Role::TenantAdmin => true,
+        Role::ReadWrite => matches!(
+            permission,
+            Permission::Read | Permission::Write | Permission::Execute
+        ),
+        Role::ReadOnly => matches!(permission, Permission::Read | Permission::Execute),
+        Role::Monitor => matches!(permission, Permission::Monitor),
+        Role::DatabaseOwner(db) => target_db == Some(*db) && owner_grants_permission(permission),
+        Role::DatabaseEditor(db) => {
+            target_db == Some(*db)
+                && matches!(
+                    permission,
+                    Permission::Read | Permission::Write | Permission::Create | Permission::Execute
+                )
+        }
+        Role::DatabaseReader(db) => {
+            target_db == Some(*db) && matches!(permission, Permission::Read | Permission::Execute)
+        }
+        Role::Custom(_) => false,
     }
 }
 
@@ -159,5 +210,68 @@ mod tests {
                 "custom role unexpectedly granted {perm:?}"
             );
         }
+    }
+
+    #[test]
+    fn database_scoped_roles_require_matching_db_and_never_grant_backup_or_tenant_wide() {
+        let db_a = DatabaseId::new(7);
+        let db_b = DatabaseId::new(8);
+        let all_perms = [
+            Permission::Read,
+            Permission::Write,
+            Permission::Create,
+            Permission::Drop,
+            Permission::Alter,
+            Permission::Admin,
+            Permission::Monitor,
+            Permission::Execute,
+            Permission::Backup,
+        ];
+
+        for role in [
+            Role::DatabaseOwner(db_a),
+            Role::DatabaseEditor(db_a),
+            Role::DatabaseReader(db_a),
+        ] {
+            for perm in all_perms {
+                assert!(
+                    !role_grants_permission_in_database(&role, perm, Some(db_b)),
+                    "{role:?} must not grant {perm:?} in another database"
+                );
+                assert!(
+                    !role_grants_permission_in_database(&role, perm, None),
+                    "{role:?} must not grant tenant-wide {perm:?}"
+                );
+            }
+            assert!(
+                !role_grants_permission_in_database(&role, Permission::Backup, Some(db_a)),
+                "{role:?} must never grant Permission::Backup"
+            );
+            assert!(
+                !role_grants_permission(&role, Permission::Backup),
+                "{role:?} must never grant Permission::Backup"
+            );
+        }
+
+        assert!(role_grants_permission_in_database(
+            &Role::DatabaseOwner(db_a),
+            Permission::Admin,
+            Some(db_a)
+        ));
+        assert!(role_grants_permission_in_database(
+            &Role::DatabaseEditor(db_a),
+            Permission::Write,
+            Some(db_a)
+        ));
+        assert!(role_grants_permission_in_database(
+            &Role::DatabaseReader(db_a),
+            Permission::Read,
+            Some(db_a)
+        ));
+        assert!(role_grants_permission_in_database(
+            &Role::TenantAdmin,
+            Permission::Backup,
+            None
+        ));
     }
 }

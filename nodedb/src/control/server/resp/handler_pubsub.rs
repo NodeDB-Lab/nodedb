@@ -386,6 +386,15 @@ fn session_permitted(
     let Some(identity) = identity else {
         return false;
     };
+    if crate::control::server::shared::authorization::authorize_database(
+        identity,
+        DatabaseId::DEFAULT,
+        emitter,
+    )
+    .is_err()
+    {
+        return false;
+    }
     channels.iter().all(|channel| {
         permissions.check(
             identity,
@@ -604,5 +613,96 @@ mod tests {
             RespValue::err("ERR no such topic 'missing'")
         );
         cluster.shutdown().await;
+    }
+
+    #[test]
+    fn database_scoped_roles_must_match_default_db_and_have_default_db_access() {
+        use crate::control::security::audit::NoopAuditEmitter;
+        use crate::control::security::identity::Role;
+
+        let permissions = PermissionStore::new();
+        let roles = RoleStore::new();
+        let channels = ["topic:orders".to_string()];
+        let other_db = DatabaseId::new(9);
+        let default_access = DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT]);
+        let other_only_access = DatabaseSet::Some(smallvec::smallvec![other_db]);
+
+        for role in [
+            Role::DatabaseReader(other_db),
+            Role::DatabaseEditor(other_db),
+            Role::DatabaseOwner(other_db),
+        ] {
+            let caller = AuthenticatedIdentity::new_regular(
+                20,
+                "cross_db",
+                TenantId::new(1),
+                AuthMethod::CleartextPassword,
+                vec![role],
+                None,
+                default_access.clone(),
+            );
+            assert!(!session_permitted(
+                Some(&caller),
+                &channels,
+                Permission::Read,
+                &permissions,
+                &roles,
+                &NoopAuditEmitter,
+            ));
+            assert!(!session_permitted(
+                Some(&caller),
+                &channels,
+                Permission::Write,
+                &permissions,
+                &roles,
+                &NoopAuditEmitter,
+            ));
+        }
+
+        // ReadOnly without access to DEFAULT database must be rejected.
+        let no_default_db = AuthenticatedIdentity::new_regular(
+            21,
+            "no_default",
+            TenantId::new(1),
+            AuthMethod::CleartextPassword,
+            vec![Role::ReadOnly],
+            None,
+            other_only_access,
+        );
+        assert!(!session_permitted(
+            Some(&no_default_db),
+            &channels,
+            Permission::Read,
+            &permissions,
+            &roles,
+            &NoopAuditEmitter,
+        ));
+
+        // DatabaseReader(DEFAULT) with access to DEFAULT may read, not write.
+        let default_reader = AuthenticatedIdentity::new_regular(
+            22,
+            "def_reader",
+            TenantId::new(1),
+            AuthMethod::CleartextPassword,
+            vec![Role::DatabaseReader(DatabaseId::DEFAULT)],
+            None,
+            default_access,
+        );
+        assert!(session_permitted(
+            Some(&default_reader),
+            &channels,
+            Permission::Read,
+            &permissions,
+            &roles,
+            &NoopAuditEmitter,
+        ));
+        assert!(!session_permitted(
+            Some(&default_reader),
+            &channels,
+            Permission::Write,
+            &permissions,
+            &roles,
+            &NoopAuditEmitter,
+        ));
     }
 }

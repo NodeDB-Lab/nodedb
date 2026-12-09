@@ -81,14 +81,13 @@ pub fn explain_permission(
         "monitor" => super::identity::Permission::Monitor,
         _ => super::identity::Permission::Read,
     };
-    let role_ok = super::identity::role_grants_permission(
-        &identity
-            .roles
-            .first()
-            .cloned()
-            .unwrap_or(super::identity::Role::ReadOnly),
-        perm_enum,
-    );
+    let role_ok = identity.roles.iter().any(|role| {
+        super::identity::permission::role_grants_permission_in_database(
+            role,
+            perm_enum,
+            Some(database_id),
+        )
+    });
     steps.push(ExplainStep {
         check: "role_permission".into(),
         result: if role_ok { "PASS" } else { "DENY" }.into(),
