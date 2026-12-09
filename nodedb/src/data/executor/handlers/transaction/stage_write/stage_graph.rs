@@ -111,7 +111,7 @@ impl CoreLoop {
                 valid_until_ms,
             } => {
                 if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(edge_id)
-                    .or_else(|_| {
+                    .and_then(|()| {
                         crate::data::executor::row_image_limit::check_edge(
                             collection.as_str(),
                             src_id,
