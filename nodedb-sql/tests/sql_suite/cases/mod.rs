@@ -16,3 +16,4 @@ mod timeseries_aggregate_routing;
 mod timeseries_scan_tail;
 mod truncate_engine_routing;
 mod unbounded_defaults;
+mod vector_issues_planning;

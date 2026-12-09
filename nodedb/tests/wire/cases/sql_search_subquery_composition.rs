@@ -85,9 +85,9 @@ async fn relational_filter_applies_over_search_results() {
     let server = TestServer::start().await;
     create_vector_collection(&server, "vec_filtered").await;
 
-    // The predicate reaches the engine as a search filter, so the k-NN cut is
-    // taken over matching rows: k = 2 yields the two nearest rows tagged
-    // 'keep' (r0, r2), not the tagged subset of the two nearest (r0 alone).
+    // Issue #569: outer `WHERE` on a vector k-NN subquery must evaluate *after*
+    // the inner `k` cut: the two nearest rows to the query are `r0` (keep) and
+    // `r1` (drop), so filtering `s.tag = 'keep'` outside returns ONLY `r0`.
     let rows = server
         .query_text(
             "SELECT id FROM \
@@ -98,9 +98,32 @@ async fn relational_filter_applies_over_search_results() {
         .unwrap();
     assert_eq!(
         rows,
-        vec!["r0".to_string(), "r2".to_string()],
-        "the WHERE clause must run inside the engine, and k counts matching rows, got: {rows:?}"
+        vec!["r0".to_string()],
+        "outer WHERE must filter after the inner k-NN cut, got: {rows:?}"
     );
+
+    // Same post-cut semantics for an ORDER BY ... LIMIT k derived table.
+    let ordered_subquery = server
+        .query_text(
+            "SELECT id FROM \
+             (SELECT * FROM vec_filtered ORDER BY vector_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) LIMIT 2) s \
+             WHERE s.tag = 'keep'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(ordered_subquery, vec!["r0".to_string()]);
+
+    // Pre-cut filtering belongs inside the search query itself.
+    let pushed = server
+        .query_text(
+            "SELECT id FROM vec_filtered \
+             WHERE tag = 'keep' \
+             ORDER BY vector_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) \
+             LIMIT 2",
+        )
+        .await
+        .unwrap();
+    assert_eq!(pushed, vec!["r0".to_string(), "r2".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -312,23 +335,42 @@ async fn outer_order_by_vector_distance_without_index_stays_consistent() {
             .unwrap();
     }
 
-    // The sort-trigger rewrite does not consult the index, so the plan is the
-    // same `VectorSearch` a collection with an index gets — but the search
-    // itself serves no hits without one. The pinned outcome is an empty
-    // result: a declared `distance` cell is never NULL, and a row only ever
-    // appears with a value.
-    let rows = server
+    // Issue #572: `ORDER BY vector_distance(...)` on a collection with no vector
+    // index falls back to exact sequential scan rather than returning 0 rows.
+    let ids = server
         .query_text(
-            "SELECT s.distance FROM \
+            "SELECT s.id FROM \
              (SELECT * FROM vec_no_index \
               ORDER BY vector_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) LIMIT 2) s",
         )
         .await
-        .unwrap_or_else(|e| panic!("the rewrite serves distances without an index: {e}"));
-    assert!(
-        rows.is_empty(),
-        "no index serves no hits; a returned row would carry a numeric distance: {rows:?}"
+        .unwrap_or_else(|e| panic!("exact scan ORDER BY vector_distance must succeed: {e}"));
+    assert_eq!(
+        ids,
+        vec!["r0".to_string(), "r1".to_string()],
+        "unindexed ORDER BY vector_distance must return sorted rows, got: {ids:?}"
     );
+
+    let ordered = server
+        .query_rows(
+            "SELECT id, vector_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) AS dist \
+             FROM vec_no_index \
+             ORDER BY vector_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) LIMIT 2",
+        )
+        .await
+        .unwrap();
+    assert_eq!(ordered.len(), 2, "expected 2 exact rows, got: {ordered:?}");
+    let d0: f64 = ordered[0][1].parse().expect("numeric dist 0");
+    let d1: f64 = ordered[1][1].parse().expect("numeric dist 1");
+    assert!(d0 <= d1, "distances must be ascending: {d0} vs {d1}");
+
+    // Explicit `SEARCH ... USING VECTOR(...)` without an index errors cleanly.
+    server
+        .expect_error(
+            "SEARCH vec_no_index USING VECTOR(embedding, ARRAY[0.1, 0.2, 0.3, 0.4], 2)",
+            "",
+        )
+        .await;
 }
 
 /// The filed defect: a closed-schema source declares no `distance` column, so
