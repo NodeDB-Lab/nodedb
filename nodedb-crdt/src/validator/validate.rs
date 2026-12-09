@@ -126,14 +126,14 @@ impl Validator {
     ///
     /// For accepted changes, returns Ok(()).
     /// For violations, applies policy and:
-    /// - If AutoResolved: returns Ok(())
+    /// - If AutoResolved: mutates `change` in-place with resolved renames and returns Ok(())
     /// - If Deferred/Webhook/Escalate: returns appropriate error
     pub fn validate_or_reject(
         &mut self,
         state: &impl RowLookup,
         peer_id: u64,
         auth: CrdtAuthContext,
-        change: &ProposedChange,
+        change: &mut ProposedChange,
         delta_bytes: Vec<u8>,
         crs: &nodedb_crs::CrsContext<'_>,
     ) -> Result<()> {
@@ -164,7 +164,10 @@ impl Validator {
             },
             crs,
         )? {
-            PolicyResolution::AutoResolved(_) => Ok(()),
+            PolicyResolution::AutoResolved(action) => {
+                action.apply_to_change(change);
+                Ok(())
+            }
             PolicyResolution::Deferred { violations, .. } => {
                 // Violation was deferred for retry; return error to signal this.
                 // The deferred entry was already enqueued by validate_with_policy.
@@ -315,7 +318,7 @@ mod tests {
         let strict_policy = crate::policy::CollectionPolicy::strict();
         validator.policies_mut().set("users", strict_policy);
 
-        let change = ProposedChange {
+        let mut change = ProposedChange {
             collection: "users".into(),
             row_id: "u1".into(),
             surrogate: nodedb_types::Surrogate::ZERO,
@@ -327,7 +330,7 @@ mod tests {
                 &state,
                 42,
                 CrdtAuthContext::default(),
-                &change,
+                &mut change,
                 b"delta-bytes".to_vec(),
                 &nodedb_crs::CrsContext::builtin_only(),
             )
@@ -448,6 +451,57 @@ mod tests {
             other => panic!("expected ValidationOutcome::EvalError, got {other:?}"),
         }
     }
+    #[test]
+    fn validate_or_reject_applies_renamed_field_to_change() {
+        let (state, cs) = setup();
+        state
+            .upsert(
+                "users",
+                "u1",
+                &[
+                    ("name", LoroValue::String("Alice".into())),
+                    ("email", LoroValue::String("alice@example.com".into())),
+                ],
+            )
+            .unwrap();
+
+        let mut policies = crate::policy::PolicyRegistry::new();
+        let mut policy = crate::policy::CollectionPolicy::ephemeral();
+        policy.unique = crate::policy::ConflictPolicy::RenameSuffix;
+        policies.set("users", policy);
+        let mut validator = Validator::new_with_policies(cs, 100, policies, 100);
+
+        let mut change = ProposedChange {
+            collection: "users".into(),
+            row_id: "u2".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![
+                ("name".into(), LoroValue::String("Bob".into())),
+                (
+                    "email".into(),
+                    LoroValue::String("alice@example.com".into()),
+                ),
+            ],
+        };
+
+        validator
+            .validate_or_reject(
+                &state,
+                42,
+                CrdtAuthContext::default(),
+                &mut change,
+                b"delta".to_vec(),
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .unwrap();
+
+        let email = change
+            .fields
+            .iter()
+            .find(|(name, _)| name == "email")
+            .map(|(_, val)| val.clone());
+        assert_eq!(email, Some(LoroValue::String("alice@example.com_1".into())));
+    }
 }
 
 #[cfg(test)]
@@ -475,13 +529,14 @@ mod signing_tests {
             delta_signature: [7; 32],
             ..CrdtAuthContext::default()
         };
+        let mut ch = change();
 
         let error = validator
             .validate_or_reject(
                 &state,
                 2,
                 auth,
-                &change(),
+                &mut ch,
                 b"delta".to_vec(),
                 &nodedb_crs::CrsContext::builtin_only(),
             )

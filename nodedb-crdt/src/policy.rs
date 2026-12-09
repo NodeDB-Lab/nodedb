@@ -96,6 +96,31 @@ pub enum ResolvedAction {
 
     /// Auto-renamed field to resolve UNIQUE conflict.
     RenamedField { field: String, new_value: String },
+
+    /// Multiple auto-resolved actions when more than one violation required a mutation.
+    Multiple(Vec<ResolvedAction>),
+}
+
+impl ResolvedAction {
+    /// Apply this resolved action in-place to `change` before persistence.
+    pub fn apply_to_change(&self, change: &mut crate::validator::ProposedChange) {
+        match self {
+            Self::OverwriteExisting => {}
+            Self::RenamedField { field, new_value } => {
+                let renamed = loro::LoroValue::String(new_value.as_str().into());
+                if let Some((_, value)) = change.fields.iter_mut().find(|(name, _)| name == field) {
+                    *value = renamed;
+                } else {
+                    change.fields.push((field.clone(), renamed));
+                }
+            }
+            Self::Multiple(actions) => {
+                for action in actions {
+                    action.apply_to_change(change);
+                }
+            }
+        }
+    }
 }
 
 /// Per-collection conflict resolution policies, keyed by constraint kind.

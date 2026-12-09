@@ -54,6 +54,7 @@ impl TenantCrdtEngine {
         delta_bytes: Vec<u8>,
         crs: &nodedb_crs::CrsContext<'_>,
     ) -> crate::Result<()> {
+        let mut resolved = change.clone();
         // Tenant-wide view over all collections + array surrogates. The view
         // borrows `self.collections` / `self.array_surrogate_ids` immutably
         // while `self.validator` is borrowed mutably — disjoint fields, so both
@@ -64,19 +65,19 @@ impl TenantCrdtEngine {
                 array_surrogate_ids: &self.array_surrogate_ids,
             };
             self.validator
-                .validate_or_reject(&view, peer_id, auth, change, delta_bytes, crs)
+                .validate_or_reject(&view, peer_id, auth, &mut resolved, delta_bytes, crs)
                 .map_err(crate::Error::Crdt)?;
         }
 
-        let fields: Vec<(&str, LoroValue)> = change
+        let fields: Vec<(&str, LoroValue)> = resolved
             .fields
             .iter()
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect();
 
-        let root = loro_root(&change.collection);
-        self.state_mut(&change.collection)?
-            .upsert(root, &change.row_id, &fields)
+        let root = loro_root(&resolved.collection);
+        self.state_mut(&resolved.collection)?
+            .upsert(root, &resolved.row_id, &fields)
             .map_err(crate::Error::Crdt)
     }
 }
@@ -388,6 +389,94 @@ mod tests {
             result.is_err() || engine.row_exists("users", "later"),
             "a Raft-committed apply reported success while its operations stayed \
              causally pending — this replica has silently diverged from the log"
+        );
+    }
+
+    #[test]
+    fn unique_conflict_with_rename_suffix_upserts_renamed_value() {
+        let mut cs = ConstraintSet::new();
+        cs.add_unique("users_email_unique", "users", "email");
+        cs.add_unique("users_handle_unique", "users", "handle");
+        let mut engine = TenantCrdtEngine::new(TenantId::new(1), 0, cs).unwrap();
+        let mut policy = CollectionPolicy::ephemeral();
+        policy.unique = nodedb_crdt::policy::ConflictPolicy::RenameSuffix;
+        engine.set_collection_policy_typed("users", policy);
+
+        apply_change(
+            &mut engine,
+            "users",
+            "u1",
+            vec![
+                (
+                    "email".into(),
+                    LoroValue::String("alice@example.com".into()),
+                ),
+                ("handle".into(), LoroValue::String("alice".into())),
+            ],
+        )
+        .unwrap();
+
+        // Single-field conflict mutates only the conflicting unique field before upsert.
+        apply_change(
+            &mut engine,
+            "users",
+            "u2",
+            vec![
+                (
+                    "email".into(),
+                    LoroValue::String("alice@example.com".into()),
+                ),
+                ("handle".into(), LoroValue::String("bob".into())),
+            ],
+        )
+        .unwrap();
+
+        let u2 = engine.read_row("users", "u2").unwrap();
+        let LoroValue::Map(u2_map) = &u2 else {
+            panic!("expected row map for u2");
+        };
+        assert_eq!(
+            u2_map.get("email"),
+            Some(&LoroValue::String("alice@example.com_1".into()))
+        );
+        assert_eq!(u2_map.get("handle"), Some(&LoroValue::String("bob".into())));
+
+        // Original row keeps the winning original value.
+        let u1 = engine.read_row("users", "u1").unwrap();
+        let LoroValue::Map(u1_map) = &u1 else {
+            panic!("expected row map for u1");
+        };
+        assert_eq!(
+            u1_map.get("email"),
+            Some(&LoroValue::String("alice@example.com".into()))
+        );
+
+        // Two simultaneous UNIQUE conflicts rename both fields via ResolvedAction::Multiple.
+        apply_change(
+            &mut engine,
+            "users",
+            "u3",
+            vec![
+                (
+                    "email".into(),
+                    LoroValue::String("alice@example.com".into()),
+                ),
+                ("handle".into(), LoroValue::String("alice".into())),
+            ],
+        )
+        .unwrap();
+
+        let u3 = engine.read_row("users", "u3").unwrap();
+        let LoroValue::Map(u3_map) = &u3 else {
+            panic!("expected row map for u3");
+        };
+        assert_eq!(
+            u3_map.get("email"),
+            Some(&LoroValue::String("alice@example.com_2".into()))
+        );
+        assert_eq!(
+            u3_map.get("handle"),
+            Some(&LoroValue::String("alice_1".into()))
         );
     }
 }
