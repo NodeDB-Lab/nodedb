@@ -12,10 +12,18 @@ use nodedb_types::Value;
 /// Native `nodedb_types::Value` throughout — `Value::from(serde_json::Value)`
 /// is lossy for several types, so a JSON-roundtripped row is not the row.
 pub enum ResolvedRows {
-    /// `(primary key, full post-image)` for every row the policy admitted.
-    Update(Vec<(Value, Vec<Value>)>),
-    /// Primary key of every row the policy admitted for removal.
-    Delete(Vec<Value>),
+    /// `(primary key, full post-image)` for every row the policy admitted,
+    /// plus each matched row's live `sys_from` version ordinal.
+    Update {
+        rows: Vec<(Value, Vec<Value>)>,
+        expected_versions: Vec<i64>,
+    },
+    /// Primary key of every row the policy admitted for removal, plus each
+    /// matched row's live `sys_from` version ordinal.
+    Delete {
+        pks: Vec<Value>,
+        expected_versions: Vec<i64>,
+    },
     /// KV mutations plus the exact response payload — not row-set shaped, so
     /// e.g. a `CAS` miss owes a reply while writing nothing.
     Kv {

@@ -433,6 +433,7 @@ mod tests {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: collection.clone(),
                 rows: Vec::new(),
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 returning: None,
@@ -441,6 +442,7 @@ mod tests {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 collection: collection.clone(),
                 pks: Vec::new(),
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 provenance: None,

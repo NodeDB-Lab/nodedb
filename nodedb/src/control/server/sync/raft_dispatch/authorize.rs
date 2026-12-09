@@ -403,6 +403,7 @@ mod tests {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 collection: QualifiedCollection::new(DB, "pt_edit"),
                 pks: vec![Value::String("k1".into())],
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
                 provenance: None,
@@ -425,6 +426,7 @@ mod tests {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 collection: QualifiedCollection::new(DB, "pt_own"),
                 pks: vec![Value::String("k1".into())],
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
                 provenance: None,

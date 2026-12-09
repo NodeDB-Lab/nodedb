@@ -1214,4 +1214,17 @@ pub enum ReplicatedWrite {
         /// See `ReplicatedWrite::PointPut::rls_filters`.
         rls_filters: Vec<u8>,
     },
+    /// Version-checked form of [`ReplicatedWrite::ColumnarBulkDmlResolved`],
+    /// carrying each resolved row's live `sys_from` ordinal so every replica
+    /// detects concurrent PK or non-PK drift before mutating. Appended at the
+    /// end of `ReplicatedWrite` to preserve existing enum discriminators.
+    ColumnarBulkDmlResolvedChecked {
+        collection: String,
+        is_update: bool,
+        rows: Vec<ColumnarResolvedRow>,
+        expected_versions: Vec<i64>,
+        provenance: Option<Vec<u8>>,
+        returning: Option<Vec<u8>>,
+        rls_filters: Vec<u8>,
+    },
 }

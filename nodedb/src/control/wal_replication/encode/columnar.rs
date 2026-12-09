@@ -169,6 +169,37 @@ pub(super) fn bulk_update(
     }
 }
 
+fn build_resolved_write(
+    collection: &str,
+    is_update: bool,
+    rows: Vec<super::super::types::ColumnarResolvedRow>,
+    expected_versions: &[i64],
+    provenance: Option<Vec<u8>>,
+    returning: Option<Vec<u8>>,
+    rls_filters: &[u8],
+) -> ReplicatedWrite {
+    if expected_versions.is_empty() {
+        ReplicatedWrite::ColumnarBulkDmlResolved {
+            collection: collection.to_owned(),
+            is_update,
+            rows,
+            provenance,
+            returning,
+            rls_filters: rls_filters.to_vec(),
+        }
+    } else {
+        ReplicatedWrite::ColumnarBulkDmlResolvedChecked {
+            collection: collection.to_owned(),
+            is_update,
+            rows,
+            expected_versions: expected_versions.to_vec(),
+            provenance,
+            returning,
+            rls_filters: rls_filters.to_vec(),
+        }
+    }
+}
+
 /// Columnar resolved-row-set UPDATE (governed by an RLS write policy): the
 /// Control Plane already resolved the predicate to concrete rows and decided
 /// the policy against their exact post-images, so every replica applies
@@ -176,28 +207,31 @@ pub(super) fn bulk_update(
 pub(super) fn bulk_resolved_update(
     collection: &str,
     rows: &[(nodedb_types::Value, Vec<nodedb_types::Value>)],
+    expected_versions: &[i64],
     returning: Option<Vec<u8>>,
     rls_filters: &[u8],
 ) -> crate::Result<ReplicatedWrite> {
-    Ok(ReplicatedWrite::ColumnarBulkDmlResolved {
-        collection: collection.to_owned(),
-        is_update: true,
-        rows: rows
-            .iter()
-            .map(|(pk, new_row)| {
-                Ok(super::super::types::ColumnarResolvedRow {
-                    pk_msgpack: encode_resolved_value(collection, pk)?,
-                    new_row_msgpack: encode_resolved_value(
-                        collection,
-                        &nodedb_types::Value::Array(new_row.clone()),
-                    )?,
-                })
+    let encoded_rows = rows
+        .iter()
+        .map(|(pk, new_row)| {
+            Ok(super::super::types::ColumnarResolvedRow {
+                pk_msgpack: encode_resolved_value(collection, pk)?,
+                new_row_msgpack: encode_resolved_value(
+                    collection,
+                    &nodedb_types::Value::Array(new_row.clone()),
+                )?,
             })
-            .collect::<crate::Result<_>>()?,
-        provenance: None,
+        })
+        .collect::<crate::Result<_>>()?;
+    Ok(build_resolved_write(
+        collection,
+        true,
+        encoded_rows,
+        expected_versions,
+        None,
         returning,
-        rls_filters: rls_filters.to_vec(),
-    })
+        rls_filters,
+    ))
 }
 
 /// Columnar resolved-row-set DELETE: a governed SQL delete (see
@@ -206,26 +240,29 @@ pub(super) fn bulk_resolved_update(
 pub(super) fn bulk_resolved_delete(
     collection: &str,
     pks: &[nodedb_types::Value],
+    expected_versions: &[i64],
     provenance: Option<Vec<u8>>,
     returning: Option<Vec<u8>>,
     rls_filters: &[u8],
 ) -> crate::Result<ReplicatedWrite> {
-    Ok(ReplicatedWrite::ColumnarBulkDmlResolved {
-        collection: collection.to_owned(),
-        is_update: false,
-        rows: pks
-            .iter()
-            .map(|pk| {
-                Ok(super::super::types::ColumnarResolvedRow {
-                    pk_msgpack: encode_resolved_value(collection, pk)?,
-                    new_row_msgpack: Vec::new(),
-                })
+    let encoded_rows = pks
+        .iter()
+        .map(|pk| {
+            Ok(super::super::types::ColumnarResolvedRow {
+                pk_msgpack: encode_resolved_value(collection, pk)?,
+                new_row_msgpack: Vec::new(),
             })
-            .collect::<crate::Result<_>>()?,
+        })
+        .collect::<crate::Result<_>>()?;
+    Ok(build_resolved_write(
+        collection,
+        false,
+        encoded_rows,
+        expected_versions,
         provenance,
         returning,
-        rls_filters: rls_filters.to_vec(),
-    })
+        rls_filters,
+    ))
 }
 
 /// Encode a resolved row's `Value` for the wire. A failed encode refuses the

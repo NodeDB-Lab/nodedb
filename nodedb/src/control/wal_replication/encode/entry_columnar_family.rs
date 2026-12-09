@@ -103,6 +103,7 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
         ColumnarOp::ResolvedUpdate {
             collection,
             rows,
+            expected_versions,
             // Not on the wire, as for `Update` above.
             system_from: _,
             rls_write_check: _,
@@ -111,12 +112,14 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
         } => columnar::bulk_resolved_update(
             collection.as_str(),
             rows,
+            expected_versions,
             encode_returning(returning),
             rls_filters,
         )?,
         ColumnarOp::ResolvedDelete {
             collection,
             pks,
+            expected_versions,
             // Not on the wire, as for `Update` above.
             system_from: _,
             rls_write_check: _,
@@ -126,6 +129,7 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
         } => columnar::bulk_resolved_delete(
             collection.as_str(),
             pks,
+            expected_versions,
             encode_provenance(provenance),
             encode_returning(returning),
             rls_filters,

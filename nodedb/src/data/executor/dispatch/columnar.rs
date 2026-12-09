@@ -9,7 +9,8 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_mutation::ColumnarDml;
 use crate::data::executor::handlers::columnar_read::ColumnarScanParams;
 use crate::data::executor::handlers::columnar_resolved_mutation::{
-    ColumnarResolvedDelete, ColumnarResolvedUpdate,
+    CheckedColumnarResolvedDelete, CheckedColumnarResolvedUpdate, ColumnarResolvedDelete,
+    ColumnarResolvedUpdate,
 };
 use crate::data::executor::handlers::columnar_truncate::TruncateHistory;
 use crate::data::executor::handlers::write_match_cut::autocommit_match_cut;
@@ -165,6 +166,7 @@ impl CoreLoop {
             ColumnarOp::ResolvedUpdate {
                 collection,
                 rows,
+                expected_versions,
                 system_from,
                 rls_write_check,
                 returning,
@@ -176,23 +178,39 @@ impl CoreLoop {
                 {
                     return r;
                 }
-                self.execute_columnar_resolved_update(
-                    task,
-                    ColumnarResolvedUpdate {
-                        collection: collection.as_str(),
-                        rows,
-                        system_from: *system_from,
-                        rls_write_check,
-                        returning: returning.as_ref(),
-                        rls_filters,
-                    },
-                    None,
-                )
+                if !expected_versions.is_empty() {
+                    self.execute_columnar_resolved_update_checked(
+                        task,
+                        CheckedColumnarResolvedUpdate {
+                            collection: collection.as_str(),
+                            rows,
+                            expected_versions,
+                            system_from: *system_from,
+                            rls_write_check,
+                            returning: returning.as_ref(),
+                            rls_filters,
+                        },
+                    )
+                } else {
+                    self.execute_columnar_resolved_update(
+                        task,
+                        ColumnarResolvedUpdate {
+                            collection: collection.as_str(),
+                            rows,
+                            system_from: *system_from,
+                            rls_write_check,
+                            returning: returning.as_ref(),
+                            rls_filters,
+                        },
+                        None,
+                    )
+                }
             }
 
             ColumnarOp::ResolvedDelete {
                 collection,
                 pks,
+                expected_versions,
                 system_from,
                 rls_write_check: _,
                 provenance,
@@ -206,6 +224,18 @@ impl CoreLoop {
                     *system_from,
                     prov,
                 ),
+                None if !expected_versions.is_empty() => self
+                    .execute_columnar_resolved_delete_checked(
+                        task,
+                        CheckedColumnarResolvedDelete {
+                            collection: collection.as_str(),
+                            pks,
+                            expected_versions,
+                            system_from: *system_from,
+                            returning: returning.as_ref(),
+                            rls_filters,
+                        },
+                    ),
                 None => self.execute_columnar_resolved_delete(
                     task,
                     ColumnarResolvedDelete {

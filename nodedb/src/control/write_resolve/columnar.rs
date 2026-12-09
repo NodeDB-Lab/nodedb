@@ -150,39 +150,53 @@ impl EngineWriteResolver for ColumnarWriteResolver {
         }
 
         if self.is_update {
-            let rows: Vec<(Value, Vec<Value>)> =
+            let (rows, expected_versions): (Vec<(Value, Vec<Value>)>, Vec<i64>) =
                 zerompk::from_msgpack(&resp.payload).map_err(|e| crate::Error::Codec {
                     detail: format!(
                         "columnar predicate DML: could not decode resolved rows for \
                          '{collection}': {e}"
                     ),
                 })?;
-            Ok(ResolvedRows::Update(rows))
+            Ok(ResolvedRows::Update {
+                rows,
+                expected_versions,
+            })
         } else {
-            let pks: Vec<Value> =
+            let (pks, expected_versions): (Vec<Value>, Vec<i64>) =
                 zerompk::from_msgpack(&resp.payload).map_err(|e| crate::Error::Codec {
                     detail: format!(
                         "columnar predicate DML: could not decode resolved pks for \
                          '{collection}': {e}"
                     ),
                 })?;
-            Ok(ResolvedRows::Delete(pks))
+            Ok(ResolvedRows::Delete {
+                pks,
+                expected_versions,
+            })
         }
     }
 
     fn apply(&self, resolved: ResolvedRows) -> crate::Result<PhysicalPlan> {
         Ok(PhysicalPlan::Columnar(match resolved {
-            ResolvedRows::Update(rows) => ColumnarOp::ResolvedUpdate {
+            ResolvedRows::Update {
+                rows,
+                expected_versions,
+            } => ColumnarOp::ResolvedUpdate {
                 collection: self.collection.clone(),
                 rows,
+                expected_versions,
                 system_from: None,
                 rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
                 returning: self.returning.clone(),
                 rls_filters: self.rls_filters.clone(),
             },
-            ResolvedRows::Delete(pks) => ColumnarOp::ResolvedDelete {
+            ResolvedRows::Delete {
+                pks,
+                expected_versions,
+            } => ColumnarOp::ResolvedDelete {
                 collection: self.collection.clone(),
                 pks,
+                expected_versions,
                 system_from: None,
                 rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
                 provenance: None,
@@ -239,15 +253,20 @@ mod tests {
         };
         let resolver = resolver_for_columnar_op(&update_op).expect("update resolver");
         let resolved = resolver
-            .apply(ResolvedRows::Update(Vec::new()))
+            .apply(ResolvedRows::Update {
+                rows: Vec::new(),
+                expected_versions: vec![7],
+            })
             .expect("apply update");
         match resolved {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+                expected_versions,
                 returning,
                 rls_filters: filters,
                 rls_write_check,
                 ..
             }) => {
+                assert_eq!(expected_versions, vec![7]);
                 assert_eq!(returning, Some(spec.clone()));
                 assert_eq!(filters, rls_filters);
                 assert_eq!(rls_write_check, RlsWriteCheck::decided_earlier_in_request());
@@ -266,15 +285,20 @@ mod tests {
         };
         let resolver = resolver_for_columnar_op(&delete_op).expect("delete resolver");
         let resolved = resolver
-            .apply(ResolvedRows::Delete(Vec::new()))
+            .apply(ResolvedRows::Delete {
+                pks: Vec::new(),
+                expected_versions: vec![9],
+            })
             .expect("apply delete");
         match resolved {
             PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+                expected_versions,
                 returning,
                 rls_filters: filters,
                 rls_write_check,
                 ..
             }) => {
+                assert_eq!(expected_versions, vec![9]);
                 assert_eq!(returning, Some(spec));
                 assert_eq!(filters, rls_filters);
                 assert_eq!(rls_write_check, RlsWriteCheck::decided_earlier_in_request());

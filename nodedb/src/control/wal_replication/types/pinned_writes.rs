@@ -232,6 +232,7 @@ impl ReplicatedWrite {
             | ReplicatedWrite::CrdtApplyAuthenticated { .. }
             | ReplicatedWrite::DropVectorIndex { .. }
             | ReplicatedWrite::ColumnarBulkDmlResolved { .. }
+            | ReplicatedWrite::ColumnarBulkDmlResolvedChecked { .. }
             | ReplicatedWrite::ColumnarTruncate { .. }
             | ReplicatedWrite::TimeseriesTruncate { .. }
             | ReplicatedWrite::TimeseriesAggregateRefresh { .. }

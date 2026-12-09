@@ -207,6 +207,7 @@ fn to_physical_plan(
         | ReplicatedWrite::SpatialDelete { .. }
         | ReplicatedWrite::ColumnarBulkDml { .. }
         | ReplicatedWrite::ColumnarBulkDmlResolved { .. }
+        | ReplicatedWrite::ColumnarBulkDmlResolvedChecked { .. }
         | ReplicatedWrite::ColumnarTruncate { .. }
         | ReplicatedWrite::TimeseriesTruncate { .. }
         | ReplicatedWrite::TimeseriesAggregateRefresh { .. } => {

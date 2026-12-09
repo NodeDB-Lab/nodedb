@@ -25,9 +25,8 @@ use crate::bridge::envelope::Response;
 use crate::bridge::scan_filter::decode_scan_filters;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_resolve::{
-    ResolveDeleteRowsParams, ResolveUpdateRowsParams,
+    ResolveVersionedDeleteParams, ResolveVersionedUpdateParams,
 };
-use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 
@@ -59,9 +58,9 @@ impl CoreLoop {
                 return self.response_error(task, e);
             }
             let encoded = if is_update {
-                response_codec::encode(&Vec::<(Value, Vec<Value>)>::new())
+                response_codec::encode(&(Vec::<(Value, Vec<Value>)>::new(), Vec::<i64>::new()))
             } else {
-                response_codec::encode(&Vec::<Value>::new())
+                response_codec::encode(&(Vec::<Value>::new(), Vec::<i64>::new()))
             };
             return match encoded {
                 Ok(bytes) => self.response_with_payload(task, bytes),
@@ -70,11 +69,6 @@ impl CoreLoop {
         };
 
         let schema = engine.schema().clone();
-        let op_name = if is_update { "UPDATE" } else { "DELETE" };
-        let key_columns = match ColumnarKeyColumns::require(&schema, op_name) {
-            Ok(cols) => cols,
-            Err(e) => return self.response_error(task, e),
-        };
 
         // A filter that does not decode refuses the statement. Read as no
         // filter, it would resolve every row.
@@ -85,34 +79,36 @@ impl CoreLoop {
 
         let tid = task.request.tenant_id.as_u64();
         let payload = if is_update {
-            let rows = match self.resolve_columnar_update_rows(ResolveUpdateRowsParams {
-                key: &key,
-                schema: &schema,
-                key_columns: &key_columns,
-                filter_predicates: &filter_predicates,
-                updates,
-                rls_write_check,
-                tid,
-                collection,
-            }) {
-                Ok(rows) => rows,
+            let resolved = match self.resolve_columnar_update_rows_with_versions(
+                ResolveVersionedUpdateParams {
+                    database_id: task.request.database_id,
+                    tid,
+                    collection,
+                    schema: &schema,
+                    filter_predicates: &filter_predicates,
+                    updates,
+                    rls_write_check,
+                },
+            ) {
+                Ok(resolved) => resolved,
                 Err(e) => return self.response_error(task, e),
             };
-            response_codec::encode(&rows)
+            response_codec::encode(&resolved)
         } else {
-            let pks = match self.resolve_columnar_delete_rows(ResolveDeleteRowsParams {
-                key: &key,
-                schema: &schema,
-                key_columns: &key_columns,
-                filter_predicates: &filter_predicates,
-                rls_write_check,
-                tid,
-                collection,
-            }) {
-                Ok(pks) => pks,
+            let resolved = match self.resolve_columnar_delete_rows_with_versions(
+                ResolveVersionedDeleteParams {
+                    database_id: task.request.database_id,
+                    tid,
+                    collection,
+                    schema: &schema,
+                    filter_predicates: &filter_predicates,
+                    rls_write_check,
+                },
+            ) {
+                Ok(resolved) => resolved,
                 Err(e) => return self.response_error(task, e),
             };
-            response_codec::encode(&pks)
+            response_codec::encode(&resolved)
         };
 
         match payload {

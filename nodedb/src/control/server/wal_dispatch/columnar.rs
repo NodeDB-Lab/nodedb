@@ -119,6 +119,7 @@ pub(super) fn wal_append_columnar_op(
         ColumnarOp::ResolvedUpdate {
             collection,
             rows,
+            expected_versions: _,
             system_from,
             rls_write_check: _,
             returning: _,
@@ -141,6 +142,7 @@ pub(super) fn wal_append_columnar_op(
         ColumnarOp::ResolvedDelete {
             collection,
             pks,
+            expected_versions: _,
             system_from,
             rls_write_check: _,
             provenance,
