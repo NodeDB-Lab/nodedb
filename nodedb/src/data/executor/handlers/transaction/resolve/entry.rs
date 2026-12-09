@@ -139,7 +139,8 @@ impl CoreLoop {
         let mut kv_collections: BTreeSet<String> = BTreeSet::new();
         let mut doc_collections: BTreeSet<String> = BTreeSet::new();
         let mut graph_collections: BTreeSet<String> = BTreeSet::new();
-        let mut edge_surrogates: BTreeMap<EdgeIdentityKey, (u32, u32)> = BTreeMap::new();
+        let mut edge_surrogates: BTreeMap<EdgeIdentityKey, graph::EdgeResolveState> =
+            BTreeMap::new();
         let mut columnar_collections: ColumnarCollections = BTreeMap::new();
         let mut vector_primary_collections: VectorPrimaryCollections = BTreeMap::new();
 
@@ -388,6 +389,8 @@ impl CoreLoop {
                     &coll_key,
                     collection,
                     params.edge_surrogates,
+                    &self.edge_store,
+                    &self.crs_context(),
                     &ordinals,
                     ops,
                 )?;
@@ -507,7 +510,7 @@ pub(super) struct OverlayOpsParams<'a> {
     pub kv_collections: &'a BTreeSet<String>,
     pub doc_collections: &'a BTreeSet<String>,
     pub graph_collections: &'a BTreeSet<String>,
-    pub edge_surrogates: &'a BTreeMap<EdgeIdentityKey, (u32, u32)>,
+    pub edge_surrogates: &'a BTreeMap<EdgeIdentityKey, graph::EdgeResolveState>,
     pub columnar_collections: &'a ColumnarCollections,
     pub vector_primary_collections: &'a VectorPrimaryCollections,
     pub truncate_primary_keys: &'a BTreeMap<String, Option<String>>,
