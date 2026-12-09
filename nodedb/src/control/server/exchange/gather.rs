@@ -12,7 +12,7 @@
 
 use futures::future::join_all;
 
-use crate::bridge::envelope::{PhysicalPlan, Priority, Request, Response};
+use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Priority, Request, Response};
 use crate::control::arrow_convert;
 use crate::control::gateway::core::QueryContext;
 use crate::control::server::exchange::core_outcome::{
@@ -415,10 +415,11 @@ pub(crate) async fn gather_all_vshards(
     // The gateway already fails with a typed `crate::Error` — a shard's
     // `Error::DataPlane` code included. Re-wrapping it in `Dispatch` will
     // rewrite every such verdict as SQLSTATE XX000, so it passes through.
-    let (payloads, shard_watermarks, read_vshards) =
-        Box::pin(gateway.execute_internal_outcome(&ctx, plan))
-            .await?
-            .into_parts();
+    let outcome = Box::pin(gateway.execute_internal_outcome(&ctx, plan)).await?;
+    if outcome.not_found {
+        return Err(crate::Error::DataPlane(ErrorCode::NotFound));
+    }
+    let (payloads, shard_watermarks, read_vshards) = outcome.into_parts();
 
     // Fold the per-shard watermarks into a scalar fence the same way the local
     // `gather_all_cores` path does — max across participating shards — while
@@ -454,3 +455,7 @@ pub fn finalize_aggregate(merged_array: &[u8]) -> Vec<u8> {
     }
     merged_array.to_vec()
 }
+
+#[cfg(test)]
+#[path = "gather_tests.rs"]
+mod tests;
