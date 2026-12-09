@@ -196,24 +196,36 @@ fn parse_atom(tokens: &[String], pos: &mut usize) -> Result<RlsPredicate, Predic
     // Look ahead for CONTAINS / INTERSECTS / comparison operator
     let left_value = parse_value_ref(tokens, pos)?;
 
-    if *pos >= tokens.len() {
-        // Standalone value — treat as boolean (truthy).
-        return Ok(match &left_value {
-            PredicateValue::Field(f) => RlsPredicate::Compare {
+    if *pos >= tokens.len()
+        || tokens[*pos] == ")"
+        || tokens[*pos].eq_ignore_ascii_case("AND")
+        || tokens[*pos].eq_ignore_ascii_case("OR")
+    {
+        return match &left_value {
+            PredicateValue::Field(f) => Ok(RlsPredicate::Compare {
                 field: f.clone(),
                 op: CompareOp::IsNotNull,
                 value: left_value,
-            },
+            }),
             // A bare session value holds when the session has one.
             PredicateValue::AuthRef(_) | PredicateValue::AuthFunc { .. } => {
-                RlsPredicate::CompareValues {
+                Ok(RlsPredicate::CompareValues {
                     left: left_value,
                     op: CompareOp::IsNotNull,
                     right: PredicateValue::Literal(serde_json::Value::Null),
-                }
+                })
             }
-            PredicateValue::Literal(_) | PredicateValue::Instant { .. } => RlsPredicate::AlwaysTrue,
-        });
+            PredicateValue::Literal(serde_json::Value::Bool(true)) => Ok(RlsPredicate::AlwaysTrue),
+            PredicateValue::Literal(serde_json::Value::Bool(false) | serde_json::Value::Null) => {
+                Ok(RlsPredicate::AlwaysFalse)
+            }
+            PredicateValue::Literal(other) => {
+                Err(PredicateParseError::InvalidLiteral(other.to_string()))
+            }
+            PredicateValue::Instant { at, .. } => {
+                Err(PredicateParseError::InvalidLiteral(format!("{at:?}")))
+            }
+        };
     }
 
     let op_token = tokens[*pos].to_uppercase();
@@ -445,4 +457,75 @@ pub fn validate_auth_refs(predicate: &RlsPredicate) -> crate::Result<()> {
     }
 
     check(predicate, &known_fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_boolean_and_null_literals_fail_closed() {
+        for expr in ["true", "TRUE", "(true)"] {
+            assert!(
+                matches!(parse_predicate(expr), Ok(RlsPredicate::AlwaysTrue)),
+                "'{expr}' must parse to AlwaysTrue"
+            );
+        }
+        for expr in ["false", "FALSE", "(false)", "null", "NULL", "(null)"] {
+            assert!(
+                matches!(parse_predicate(expr), Ok(RlsPredicate::AlwaysFalse)),
+                "'{expr}' must parse to AlwaysFalse"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_boolean_and_null_literals_in_compound_expressions() {
+        assert!(matches!(
+            parse_predicate("NOT false"),
+            Ok(RlsPredicate::Not(inner)) if matches!(*inner, RlsPredicate::AlwaysFalse)
+        ));
+        assert!(matches!(
+            parse_predicate("false OR user_id = $auth.id"),
+            Ok(RlsPredicate::Or(children))
+                if matches!(children.as_slice(), [RlsPredicate::AlwaysFalse, RlsPredicate::Compare { .. }])
+        ));
+        assert!(matches!(
+            parse_predicate("user_id = $auth.id AND false"),
+            Ok(RlsPredicate::And(children))
+                if matches!(children.as_slice(), [RlsPredicate::Compare { .. }, RlsPredicate::AlwaysFalse])
+        ));
+        assert!(matches!(
+            parse_predicate("(user_id = $auth.id OR false) AND true"),
+            Ok(RlsPredicate::And(children))
+                if matches!(
+                    children.as_slice(),
+                    [RlsPredicate::Or(_), RlsPredicate::AlwaysTrue]
+                )
+        ));
+    }
+
+    #[test]
+    fn non_boolean_standalone_literals_are_rejected() {
+        for expr in ["0", "1", "-5", "'hello'", "NOT 0", "(0)"] {
+            assert!(
+                matches!(
+                    parse_predicate(expr),
+                    Err(PredicateParseError::InvalidLiteral(_))
+                ),
+                "'{expr}' must be rejected as an invalid standalone literal"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_comparison_still_parses() {
+        assert!(matches!(
+            parse_predicate("0 = 0").unwrap(),
+            RlsPredicate::CompareValues {
+                op: CompareOp::Eq,
+                ..
+            }
+        ));
+    }
 }
