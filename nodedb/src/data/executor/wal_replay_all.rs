@@ -49,6 +49,7 @@ impl CoreLoop {
     ) -> crate::Result<()> {
         self.load_install_cursors()?;
         if records.is_empty() {
+            self.forget_dropped_doc_configs();
             return self.finish_replayed_installs(records);
         }
         let core_id = self.core_id;
@@ -91,6 +92,7 @@ impl CoreLoop {
         // Replay is over: no arm applies a registered record again.
         self.record_stamps.clear();
         self.forget_replay_pins();
+        self.forget_dropped_doc_configs();
         if let Err(e) = replayed {
             error!(
                 core_id,

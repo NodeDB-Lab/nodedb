@@ -944,3 +944,128 @@ fn a_fold_pinned_at_an_older_schema_keeps_a_newer_stored_column() {
         );
     }
 }
+
+fn seed_strict_row_on_disk(
+    dir: &std::path::Path,
+    schema: StrictSchema,
+    fields: &[(&str, &str)],
+) -> crate::engine::document::store::CollectionConfig {
+    use nodedb_physical::physical_plan::{RegisteredIndex, RegisteredIndexState};
+
+    let mut wire = strict_wire(schema);
+    wire.index_paths = vec![RegisteredIndex {
+        name: "status".into(),
+        path: "status".into(),
+        unique: false,
+        case_insensitive: false,
+        state: RegisteredIndexState::Ready,
+        predicate: None,
+    }];
+    let key = (DatabaseId::DEFAULT, TenantId::new(TID), COLL.to_string());
+    let body: std::collections::HashMap<String, Value> = fields
+        .iter()
+        .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+        .collect();
+    let value = nodedb_types::value_to_msgpack(&Value::Object(body)).expect("encode body");
+    let (mut core, _req, _resp) = crate::data::executor::core_loop::tests::make_core_with_dir(dir);
+    register(&mut core, &wire, wire.digest().expect("digest"));
+    core.maintain_registered_paths_for_test();
+    let txn = core.sparse.begin_write().expect("begin write");
+    let applied = core.apply_point_put(
+        &txn,
+        crate::data::executor::handlers::point::apply_put::PointPutParams {
+            database_id: 0,
+            tid: TID,
+            collection: COLL,
+            storage_key: StorageKey::for_surrogate(Surrogate::new(1)),
+            surrogate: Surrogate::new(1),
+            value: &value,
+            index_text: false,
+            user_roles: &[],
+            enforce: false,
+            unique: crate::data::executor::enforcement::unique::UniqueJudge::Unit,
+            wal_lsn: None,
+            resolved_targets: &[],
+            guards: crate::data::executor::enforcement::typeguard::GuardScope::InjectOnly,
+            valid_time: Default::default(),
+        },
+    );
+    if let Err(err) = applied {
+        panic!("seed strict row: {err}");
+    }
+    txn.commit().expect("commit seed row");
+    assert!(super::is_binary_tuple(&stored(&core, 1)));
+    core.doc_configs
+        .get(&key)
+        .expect("registered config")
+        .clone()
+}
+
+/// Restart WAL replay of a `TransactionRedo` carrying `DocumentPutRedo` +
+/// `ConfigPin(Strict)` with empty `doc_configs` preserves Binary Tuple
+/// encoding over existing `NDST` bytes.
+#[test]
+fn restart_replay_of_dropped_strict_collection_stores_binary_tuple() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seeded = seed_strict_row_on_disk(dir.path(), strict_v1(), &[("status", "OPEN")]);
+    let key = (DatabaseId::DEFAULT, TenantId::new(TID), COLL.to_string());
+
+    let (mut core, _req, _resp) =
+        crate::data::executor::core_loop::tests::make_core_with_dir(dir.path());
+    assert!(core.doc_configs.is_empty());
+    core.maintained_indexes
+        .insert_for_test(key, seeded.index_paths);
+
+    let mut redo = record(vec![put(1, &[("status", "CLOSED")])]);
+    redo.pins = pinned(&strict_wire(strict_v1()));
+    let wal_record = redo_wal_record(LSN, &redo);
+    core.replay_all_wal(&[wal_record], 1, &TombstoneSet::new())
+        .expect("replay of dropped strict collection must succeed");
+
+    assert!(!core.is_fail_stopped());
+    assert!(core.doc_configs.is_empty());
+    assert!(super::is_binary_tuple(&stored(&core, 1)));
+    let row = tuple(&core, 1, &strict_v1());
+    assert_eq!(field(&row, "status"), Some(&Value::String("CLOSED".into())));
+}
+
+/// Restart WAL replay of a v1 `TransactionRedo` (`DocumentPutRedo` +
+/// `ConfigPin(Strict(v1))`) over an existing v2 `NDST` row (written after
+/// `ALTER ... ADD COLUMN`) succeeds when `doc_configs` is empty and
+/// `dropped_doc_configs` holds the dropped v2 catalog schema, and clears
+/// `dropped_doc_configs` when replay finishes.
+#[test]
+fn restart_replay_of_v1_strict_pin_over_v2_stored_row_after_soft_drop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let v2_schema = strict_v2("note");
+    let dropped_v2 = seed_strict_row_on_disk(
+        dir.path(),
+        v2_schema.clone(),
+        &[("status", "OPEN"), ("note", "v2-note")],
+    );
+    let key = (DatabaseId::DEFAULT, TenantId::new(TID), COLL.to_string());
+
+    let (mut core, _req, _resp) =
+        crate::data::executor::core_loop::tests::make_core_with_dir(dir.path());
+    assert!(core.doc_configs.is_empty());
+    core.maintained_indexes
+        .insert_for_test(key.clone(), dropped_v2.index_paths.clone());
+    core.seed_dropped_doc_configs(&[(key.clone(), dropped_v2)]);
+
+    let mut redo = record(vec![put(1, &[("status", "CLOSED")])]);
+    redo.pins = pinned(&strict_wire(strict_v1()));
+    let wal_record = redo_wal_record(LSN, &redo);
+    core.replay_all_wal(&[wal_record], 1, &TombstoneSet::new())
+        .expect("v1 pinned replay over v2 NDST row must succeed");
+
+    assert!(!core.is_fail_stopped());
+    assert!(core.doc_configs.is_empty());
+    assert!(
+        core.replay_dropped_doc_config(&key).is_none(),
+        "replay_all_wal clears dropped_doc_configs once done"
+    );
+    assert!(super::is_binary_tuple(&stored(&core, 1)));
+    assert_eq!(tuple_version(&core, 1, &v2_schema), 1);
+    let row = tuple(&core, 1, &v2_schema);
+    assert_eq!(field(&row, "status"), Some(&Value::String("CLOSED".into())));
+}

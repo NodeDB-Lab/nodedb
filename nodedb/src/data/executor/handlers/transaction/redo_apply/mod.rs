@@ -117,7 +117,7 @@ pub(in crate::data::executor) use batched::is_park_placeholder;
 pub(in crate::data::executor) use document::CommittedDocWrite;
 pub(in crate::data::executor) use entry::{CommittedRedo, RedoSnapshot};
 pub(in crate::data::executor) use fold_layout::{
-    RowLayout, assigns, fit_stored_rewrite, rewrite_keeps_field,
+    RowLayout, assigns, fit_stored_rewrite, is_binary_tuple, rewrite_keeps_field,
 };
 pub(in crate::data::executor) use judged_configs::JudgedConfigs;
 pub(in crate::data::executor) use judged_scope::{check_task_pinned, same_pin_set};

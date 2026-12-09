@@ -13,15 +13,17 @@ use crate::bridge::dispatch::{CoreChannelDataSide, Dispatcher};
 use crate::bridge::quiesce::CollectionQuiesce;
 use crate::control::array_catalog::ArrayCatalog;
 use crate::control::metrics::SystemMetrics;
-use crate::control::server::shared::ddl::neutral::collection::register::{
-    build_doc_config_from_stored, derive_auto_indexes, extend_with_catalog_indexes,
-};
-use crate::control::server::shared::ddl::neutral::collection::text_fields::text_field_sets_by_collection;
 use crate::data::eventfd::EventFdNotifier;
 use crate::data::runtime::{CoreCompactionConfig, SpawnCoreParams, spawn_core};
 use crate::event::EventProducer;
 use crate::storage::quarantine::QuarantineRegistry;
 use crate::types::{DatabaseId, TenantId};
+
+pub use crate::bootstrap::doc_config_seed::{
+    load_doc_config_registry, load_doc_config_registry_at, load_doc_config_registry_from,
+    load_dropped_doc_config_registry, load_dropped_doc_config_registry_at,
+    load_dropped_doc_config_registry_from,
+};
 
 /// Load the persisted ND-array catalog from redb into the shared in-memory handle.
 ///
@@ -51,89 +53,6 @@ fn load_array_catalog_at(
         .map_err(|source| CatalogSeedError::load(SEED, catalog_path, source))?;
     }
     Ok(Arc::new(std::sync::RwLock::new(array_catalog)))
-}
-
-/// Load every active collection's `CollectionConfig` from the durable
-/// catalog, keyed the same way `doc_configs` is keyed, so each Data Plane
-/// core can seed its schema registry synchronously before WAL redo replay
-/// runs.
-///
-/// WAL replay happens on the core's own thread before that core ever
-/// drains an SPSC request — including the `DocumentOp::Register`
-/// broadcasts that normally populate `doc_configs` post-boot via
-/// [`crate::bootstrap::schema_rehydrate::rehydrate_schema_registry`].
-/// Without this, strict (Binary Tuple) document collections replay
-/// through the schemaless fallback and get re-persisted as raw
-/// MessagePack, so a catalog that exists and does not read refuses boot.
-pub fn load_doc_config_registry(
-    config: &ServerConfig,
-) -> Result<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>, CatalogSeedError> {
-    load_doc_config_registry_at(&config.catalog_path())
-}
-
-/// [`load_doc_config_registry`] against an explicit catalog path.
-///
-/// Exists because the boot path and the integration-test harness reconstruct
-/// cores through different entry points but must reconstruct them the SAME way:
-/// the harness has the catalog path but no `ServerConfig`, and without this it
-/// silently spawned cores with no seed at all. A harness that skips the seed
-/// does not reproduce a restart — it reproduces a restart with the schema
-/// registry missing, which is a state production never reaches, and every
-/// restart test written against it is weaker than it appears.
-pub fn load_doc_config_registry_at(
-    catalog_path: &std::path::Path,
-) -> Result<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>, CatalogSeedError> {
-    const SEED: &str = "collection schemas";
-    let Some(catalog) = open_for_seed(SEED, catalog_path)? else {
-        return Ok(Vec::new());
-    };
-    load_doc_config_registry_from(&catalog)
-        .map_err(|source| CatalogSeedError::load(SEED, catalog_path, source))
-}
-
-/// [`load_doc_config_registry`] against an ALREADY-OPEN catalog.
-///
-/// The path-taking variants above open the catalog themselves, which only works
-/// for a caller that holds no handle to it yet. redb is single-writer: a second
-/// open while another handle is alive fails, and that failure refuses boot. So
-/// any caller that already has the catalog open must pass it here instead of
-/// handing over a path and re-opening behind its own lock.
-///
-/// `Err` when the catalog's collections or index records do not read.
-pub fn load_doc_config_registry_from<S>(
-    catalog: &S,
-) -> crate::Result<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>>
-where
-    S: crate::bootstrap::constraint_reconcile::CollectionSource + ?Sized,
-{
-    let all = crate::bootstrap::constraint_reconcile::load_collections(catalog)?;
-
-    // Each tenant's index records are read and grouped once, so the seed
-    // reads every record once however many collections the tenant holds.
-    let mut text_fields_by_tenant: std::collections::HashMap<
-        (DatabaseId, u64),
-        std::collections::HashMap<String, nodedb_physical::physical_plan::TextFieldSet>,
-    > = std::collections::HashMap::new();
-    all.into_iter()
-        .filter(|(_, coll)| coll.is_active)
-        .map(|(database_id, coll)| {
-            let tenant_id = TenantId::new(coll.tenant_id);
-            let mut indexes = derive_auto_indexes(coll.fields.iter().map(|(n, _)| n.as_str()));
-            extend_with_catalog_indexes(&mut indexes, &coll);
-            let tenant_fields = match text_fields_by_tenant.entry((database_id, coll.tenant_id)) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let records = catalog.index_records_for_tenant(database_id, coll.tenant_id)?;
-                    entry.insert(text_field_sets_by_collection(&records)?)
-                }
-            };
-            let text_fields = tenant_fields.remove(&coll.name).unwrap_or_default();
-            let config =
-                build_doc_config_from_stored(catalog, tenant_id, &coll, &indexes, text_fields)?;
-            let key = (database_id, tenant_id, config.name.clone());
-            Ok((key, config))
-        })
-        .collect()
 }
 
 /// Load every persisted `CREATE VECTOR INDEX`'s build parameters from the
@@ -293,7 +212,7 @@ pub enum CatalogSeedError {
 }
 
 impl CatalogSeedError {
-    fn load(seed: &'static str, path: &std::path::Path, source: crate::Error) -> Self {
+    pub(super) fn load(seed: &'static str, path: &std::path::Path, source: crate::Error) -> Self {
         Self::CatalogLoad {
             seed,
             path: path.to_path_buf(),
@@ -313,7 +232,7 @@ impl From<CatalogSeedError> for crate::Error {
 /// Open the catalog for one seed. `None` when no catalog file exists: a first
 /// boot, the one case with nothing to seed. A file that does not open is
 /// locked, corrupt, or unreadable, and an empty seed hides that.
-fn open_for_seed(
+pub(super) fn open_for_seed(
     seed: &'static str,
     catalog_path: &std::path::Path,
 ) -> Result<Option<CatalogForRead>, CatalogSeedError> {
@@ -378,6 +297,7 @@ pub struct CoreSharedResources {
     pub maintenance_budget: Arc<crate::control::maintenance::MaintenanceBudgetTracker>,
     pub spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
     pub doc_config_seed: Arc<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>>,
+    pub dropped_doc_config_seed: Arc<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>>,
     pub vector_index_param_seed: Arc<Vec<nodedb_types::StoredVectorIndexParams>>,
     pub columnar_schema_seed: Arc<
         Vec<(
@@ -427,6 +347,7 @@ pub fn spawn_data_plane_cores(
         maintenance_budget,
         spill_quota,
         doc_config_seed,
+        dropped_doc_config_seed,
         vector_index_param_seed,
         columnar_schema_seed,
         crs_set_seed,
@@ -478,6 +399,7 @@ pub fn spawn_data_plane_cores(
             maintenance_budget: Arc::clone(&maintenance_budget),
             spill_quota: Arc::clone(&spill_quota),
             doc_config_seed: Arc::clone(&doc_config_seed),
+            dropped_doc_config_seed: Arc::clone(&dropped_doc_config_seed),
             vector_index_param_seed: Arc::clone(&vector_index_param_seed),
             columnar_schema_seed: Arc::clone(&columnar_schema_seed),
             crs_set_seed: Arc::clone(&crs_set_seed),
@@ -509,6 +431,10 @@ mod tests {
             ("crs", load_crs_set_seed_at(path).map(|_| ())),
             ("array", load_array_catalog_at(path).map(|_| ())),
             ("doc", load_doc_config_registry_at(path).map(|_| ())),
+            (
+                "dropped_doc",
+                load_dropped_doc_config_registry_at(path).map(|_| ()),
+            ),
             ("vector", load_vector_index_param_seed_at(path).map(|_| ())),
             ("columnar", load_columnar_schema_seed_at(path).map(|_| ())),
         ]

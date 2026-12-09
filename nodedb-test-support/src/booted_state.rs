@@ -204,6 +204,11 @@ async fn boot_node(options: BootOptions) -> Result<Node, BootError> {
             state.credentials.catalog(),
         )
         .expect("the catalog's collections read"),
+        dropped_doc_config_seed:
+            nodedb::bootstrap::data_plane::load_dropped_doc_config_registry_from(
+                state.credentials.catalog(),
+            )
+            .expect("the catalog's dropped collections read"),
         crs_set_seed: state.credentials.catalog().custom_crs_set(),
         event_interest: crate::core_loop_runner::event_interest_for(&state),
         stop_rx: core_stop_rx,

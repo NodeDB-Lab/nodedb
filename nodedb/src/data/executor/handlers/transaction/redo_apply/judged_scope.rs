@@ -273,12 +273,16 @@ impl CoreLoop {
         tenant_id: TenantId,
         collection: &str,
     ) -> Result<Option<&CollectionConfig>, ConfigPinError> {
-        match self.apply_scope.judged.as_ref() {
+        let config = match self.apply_scope.judged.as_ref() {
             Some(view) => {
-                view.install_config(&self.doc_configs, database_id, tenant_id, collection)
+                view.install_config(&self.doc_configs, database_id, tenant_id, collection)?
             }
-            None => Ok(self.doc_config(database_id.as_u64(), tenant_id.as_u64(), collection)),
-        }
+            None => self.doc_config(database_id.as_u64(), tenant_id.as_u64(), collection),
+        };
+        Ok(
+            config
+                .or_else(|| self.replay_dropped_doc_config_of(database_id, tenant_id, collection)),
+        )
     }
 
     /// The declared columns a KV value of `collection` re-types under while

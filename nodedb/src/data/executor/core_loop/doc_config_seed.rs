@@ -17,17 +17,16 @@
 //! through its real schema and reproduces the same stored bytes a live
 //! write would.
 
+use crate::engine::document::store::CollectionConfig;
 use crate::types::{DatabaseId, TenantId};
 
+use super::doc_config_key::{DocConfigKey, DocConfigRef};
 use super::state::CoreLoop;
 
 /// Public so the integration-test harness can build the same seed production
 /// builds; it spawns cores through its own path and would otherwise have no way
 /// to reconstruct them faithfully.
-pub type DocConfigSeedEntry = (
-    (DatabaseId, TenantId, String),
-    crate::engine::document::store::CollectionConfig,
-);
+pub type DocConfigSeedEntry = (DocConfigKey, CollectionConfig);
 
 impl CoreLoop {
     /// Insert every `(database, tenant, collection) -> CollectionConfig` entry
@@ -38,25 +37,7 @@ impl CoreLoop {
     /// record that does not read keeps the catalog mode and files an error.
     pub fn seed_doc_configs(&mut self, entries: &[DocConfigSeedEntry]) {
         for (key, config) in entries {
-            let mut config = config.clone();
-            match self.resolve_storage_mode(
-                key.0,
-                key.1.as_u64(),
-                &key.2,
-                &config.storage_mode,
-                config.enforcement.storage_conversion.as_ref(),
-                config.incarnation,
-            ) {
-                Ok(mode) => config.storage_mode = mode,
-                Err(error) => {
-                    tracing::error!(
-                        core = self.core_id,
-                        collection = %key.2,
-                        %error,
-                        "boot seed: the collection's storage conversion record does not read"
-                    );
-                }
-            }
+            let config = self.resolve_seeded_config(key, config);
             // WAL replay tokenizes the collection's text with the analysis
             // its catalog records name, as a live write after a Register
             // does. A write error keeps the held analysis and files an error.
@@ -73,6 +54,71 @@ impl CoreLoop {
             }
             self.doc_configs.insert(key.clone(), config);
         }
+    }
+
+    /// Insert soft-dropped (`!is_active`) collection configs into the
+    /// replay-only fallback map. Cleared once WAL replay completes.
+    pub fn seed_dropped_doc_configs(&mut self, entries: &[DocConfigSeedEntry]) {
+        for (key, config) in entries {
+            let config = self.resolve_seeded_config(key, config);
+            self.redo_apply
+                .dropped_doc_configs
+                .insert(key.clone(), config);
+        }
+    }
+
+    /// Drop every soft-dropped collection config once WAL replay ends.
+    pub(crate) fn forget_dropped_doc_configs(&mut self) {
+        self.redo_apply.dropped_doc_configs.clear();
+    }
+
+    /// Look up a soft-dropped collection config held for WAL replay.
+    pub(in crate::data::executor) fn replay_dropped_doc_config(
+        &self,
+        key: &DocConfigKey,
+    ) -> Option<&CollectionConfig> {
+        self.redo_apply.dropped_doc_configs.get(key)
+    }
+
+    /// Borrowed zero-alloc lookup in [`Self::replay_dropped_doc_config`].
+    pub(in crate::data::executor) fn replay_dropped_doc_config_of(
+        &self,
+        database_id: DatabaseId,
+        tenant_id: TenantId,
+        collection: &str,
+    ) -> Option<&CollectionConfig> {
+        self.redo_apply.dropped_doc_configs.get(&DocConfigRef {
+            database_id,
+            tenant_id,
+            collection,
+        })
+    }
+
+    fn resolve_seeded_config(
+        &self,
+        key: &DocConfigKey,
+        config: &CollectionConfig,
+    ) -> CollectionConfig {
+        let mut config = config.clone();
+        match self.resolve_storage_mode(
+            key.0,
+            key.1.as_u64(),
+            &key.2,
+            &config.storage_mode,
+            config.enforcement.storage_conversion.as_ref(),
+            config.incarnation,
+        ) {
+            Ok(mode) => config.storage_mode = mode,
+            Err(error) => {
+                tracing::error!(
+                    core = self.core_id,
+                    collection = %key.2,
+                    %error,
+                    "boot seed: the collection's storage conversion record does not read"
+                );
+            }
+        }
+        config
     }
 }
 

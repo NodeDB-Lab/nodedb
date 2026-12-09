@@ -120,6 +120,9 @@ pub(crate) async fn bootstrap_data_plane(
     // before spawning cores, so each core can seed `doc_configs` ahead of
     // its own WAL redo replay (see `load_doc_config_registry` docs).
     let doc_config_seed = Arc::new(bootstrap::data_plane::load_doc_config_registry(config)?);
+    let dropped_doc_config_seed = Arc::new(
+        bootstrap::data_plane::load_dropped_doc_config_registry(config)?,
+    );
 
     // Load every persisted `CREATE VECTOR INDEX`'s build parameters once,
     // before spawning cores, so each core can seed its vector-index config and
@@ -175,6 +178,7 @@ pub(crate) async fn bootstrap_data_plane(
             maintenance_budget: Arc::clone(&maintenance_budget),
             spill_quota: Arc::clone(&spill_quota),
             doc_config_seed: Arc::clone(&doc_config_seed),
+            dropped_doc_config_seed: Arc::clone(&dropped_doc_config_seed),
             vector_index_param_seed: Arc::clone(&vector_index_param_seed),
             columnar_schema_seed: Arc::clone(&columnar_schema_seed),
             crs_set_seed: Arc::clone(&crs_set_seed),

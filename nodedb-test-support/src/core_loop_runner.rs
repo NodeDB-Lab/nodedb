@@ -116,6 +116,8 @@ pub struct CoreLoopSpawn {
     /// `timestamp`. That made every restart test here quietly weaker than it
     /// looked — none of them exercised the seeded path production always takes.
     pub doc_config_seed: Vec<nodedb::data::executor::core_loop::DocConfigSeedEntry>,
+    /// Soft-dropped collection configs consulted during WAL replay only.
+    pub dropped_doc_config_seed: Vec<nodedb::data::executor::core_loop::DocConfigSeedEntry>,
     /// The catalog's user-defined CRS set, installed BEFORE WAL replay exactly
     /// as production's `seed_catalog_state` does, so replay and every later
     /// request resolve user-defined SRIDs.
@@ -158,6 +160,7 @@ pub fn spawn_core_loop(spawn: CoreLoopSpawn) -> tokio::task::JoinHandle<()> {
         query_tuning,
         timeseries_tuning,
         doc_config_seed,
+        dropped_doc_config_seed,
         crs_set_seed,
         event_interest,
         stop_rx,
@@ -205,6 +208,7 @@ pub fn spawn_core_loop(spawn: CoreLoopSpawn) -> tokio::task::JoinHandle<()> {
                     num_cores: replay_num_cores,
                 }) = replay
                 {
+                    core.seed_dropped_doc_configs(&dropped_doc_config_seed);
                     core.replay_all_wal(&records, replay_num_cores, &tombstones)
                         .expect("WAL replay of the test core");
                 }

@@ -12,6 +12,7 @@ pub mod data_group_recovery;
 pub mod data_plane;
 pub mod data_plane_cores;
 pub mod diagnostics;
+pub mod doc_config_seed;
 pub mod jwks_registry;
 pub mod listeners;
 pub mod panic_hook;

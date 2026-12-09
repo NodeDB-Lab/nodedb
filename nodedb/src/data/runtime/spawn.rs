@@ -50,6 +50,7 @@ pub fn spawn_core(
         maintenance_budget,
         spill_quota,
         doc_config_seed,
+        dropped_doc_config_seed,
         vector_index_param_seed,
         columnar_schema_seed,
         crs_set_seed,
@@ -157,6 +158,7 @@ pub fn spawn_core(
             let seeded = seed_catalog_state(
                 &mut core,
                 &doc_config_seed,
+                &dropped_doc_config_seed,
                 &vector_index_param_seed,
                 &columnar_schema_seed,
                 &crs_set_seed,
@@ -293,6 +295,7 @@ mod tests {
                 crate::data::executor::handlers::spill::SpillQuotaTracker::new(0, None),
             ),
             doc_config_seed: Arc::new(Vec::new()),
+            dropped_doc_config_seed: Arc::new(Vec::new()),
             vector_index_param_seed: Arc::new(Vec::new()),
             columnar_schema_seed: Arc::new(Vec::new()),
             crs_set_seed: Arc::new(nodedb_crs::CustomCrsSet::new()),

@@ -70,7 +70,7 @@ pub(in crate::data::executor) fn assigns(updates: &[(String, UpdateValue)], fiel
 }
 
 /// Whether `stored` is a Binary Tuple: it opens with the tuple magic.
-fn is_binary_tuple(stored: &[u8]) -> bool {
+pub(in crate::data::executor) fn is_binary_tuple(stored: &[u8]) -> bool {
     matches!(stored, [a, b, c, d, ..] if u32::from_le_bytes([*a, *b, *c, *d]) == nodedb_strict::encode::MAGIC)
 }
 
@@ -222,6 +222,7 @@ impl CoreLoop {
         };
         let current = self
             .doc_config(key.0.as_u64(), key.1.as_u64(), &key.2)
+            .or_else(|| self.replay_dropped_doc_config(key))
             .map(|config| &config.storage_mode);
         let stored_layout = match current {
             Some(StorageMode::Strict { .. }) if !is_binary_tuple(stored) => {
@@ -260,5 +261,18 @@ impl CoreLoop {
         layout: Option<Rc<RowLayout>>,
     ) -> Option<Rc<RowLayout>> {
         self.apply_scope.row_layout.replace(layout)
+    }
+
+    /// The storage mode of the folded row's layout when it targets `key`.
+    pub(in crate::data::executor) fn row_layout_storage_mode(
+        &self,
+        key: &DocConfigKey,
+    ) -> Option<StorageMode> {
+        self.apply_scope
+            .row_layout
+            .borrow()
+            .as_ref()
+            .filter(|layout| layout.key == *key)
+            .map(|layout| layout.config.storage_mode.clone())
     }
 }

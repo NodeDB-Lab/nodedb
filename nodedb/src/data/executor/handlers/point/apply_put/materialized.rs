@@ -126,24 +126,9 @@ impl CoreLoop {
             .maintained_indexes
             .maintains_any(database_id, tid, collection);
         let old_doc_for_index: Option<serde_json::Value> = match old_value.as_ref() {
-            Some(b) if maintains_index => Some(match self.doc_configs.get(&config_key) {
-                Some(config) => self.decode_stored_document(config, b)?,
-                // No config: the collection is dropped, or this core has not
-                // registered it. The image's own schema reads the row.
-                None => {
-                    let schema = match &*installed.schema {
-                        StorageMode::Strict { schema } => {
-                            Some(super::installed_schema::layout(schema, b)?)
-                        }
-                        StorageMode::Schemaless => None,
-                    };
-                    crate::data::executor::doc_format::decode_document_or_binary_tuple(
-                        b,
-                        schema.as_deref(),
-                        "stored row body",
-                    )?
-                }
-            }),
+            Some(b) if maintains_index => {
+                Some(self.decode_prior_row_for_index(&config_key, &installed.schema, b)?)
+            }
             _ => None,
         };
 
@@ -307,6 +292,53 @@ impl CoreLoop {
             stats_prior,
             history: None,
         })
+    }
+
+    /// Decode prior stored bytes `bytes` for secondary-index maintenance.
+    /// Consults active `doc_configs`, then replay-only `dropped_doc_configs`,
+    /// then `installed_schema` when no catalog schema is present.
+    fn decode_prior_row_for_index(
+        &self,
+        config_key: &crate::data::executor::core_loop::doc_config_key::DocConfigKey,
+        installed_schema: &StorageMode,
+        bytes: &[u8],
+    ) -> crate::Result<serde_json::Value> {
+        if let Some(config) = self.doc_configs.get(config_key) {
+            return self.decode_stored_document(config, bytes);
+        }
+        let is_tuple =
+            crate::data::executor::handlers::transaction::redo_apply::is_binary_tuple(bytes);
+        if let Some(dropped) = self.replay_dropped_doc_config(config_key) {
+            match (&dropped.storage_mode, installed_schema) {
+                (StorageMode::Strict { schema }, _) if is_tuple => {
+                    return crate::data::executor::doc_format::decode_document_or_binary_tuple(
+                        bytes,
+                        Some(schema),
+                        "stored row body",
+                    );
+                }
+                (StorageMode::Schemaless, StorageMode::Schemaless) => {
+                    return self.decode_stored_document(dropped, bytes);
+                }
+                (StorageMode::Strict { .. }, StorageMode::Schemaless) if !is_tuple => {
+                    return crate::data::executor::doc_format::decode_document_or_binary_tuple(
+                        bytes,
+                        None,
+                        "stored row body",
+                    );
+                }
+                _ => {}
+            }
+        }
+        let schema = match installed_schema {
+            StorageMode::Strict { schema } => Some(super::installed_schema::layout(schema, bytes)?),
+            StorageMode::Schemaless => None,
+        };
+        crate::data::executor::doc_format::decode_document_or_binary_tuple(
+            bytes,
+            schema.as_deref(),
+            "stored row body",
+        )
     }
 
     /// Refuse `installed` when its accepted or stored body is over the row

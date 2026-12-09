@@ -10,7 +10,7 @@
 //! withheld, never handed on as raw bytes no reader can decode.
 
 use super::CoreLoop;
-use crate::data::executor::strict_format::strict_row_to_msgpack;
+use crate::data::executor::strict_format::{StrictImageFault, strict_row_to_msgpack};
 
 /// How a stored row reads as MessagePack.
 #[derive(Debug, PartialEq, Eq)]
@@ -108,7 +108,31 @@ impl CoreLoop {
                     )
                 }
                 nodedb_physical::physical_plan::StorageMode::Strict { schema } => {
-                    match strict_row_to_msgpack(prior, schema) {
+                    let config_key = (
+                        crate::types::DatabaseId::new(row.database_id),
+                        crate::types::TenantId::new(row.tid),
+                        row.collection.to_string(),
+                    );
+                    let decoded = match strict_row_to_msgpack(prior, schema) {
+                        Err(StrictImageFault::SchemaVersion) => {
+                            let newer = self
+                                .doc_configs
+                                .get(&config_key)
+                                .or_else(|| self.replay_dropped_doc_config(&config_key))
+                                .and_then(|c| match &c.storage_mode {
+                                    nodedb_physical::physical_plan::StorageMode::Strict {
+                                        schema: current,
+                                    } if current.version > schema.version => Some(current),
+                                    _ => None,
+                                });
+                            match newer {
+                                Some(current) => strict_row_to_msgpack(prior, current),
+                                None => Err(StrictImageFault::SchemaVersion),
+                            }
+                        }
+                        other => other,
+                    };
+                    match decoded {
                         Ok(Some(bytes)) => Ok(bytes),
                         Ok(None) => self.native_body_event_image(
                             row.database_id, row.tid, row.collection,
