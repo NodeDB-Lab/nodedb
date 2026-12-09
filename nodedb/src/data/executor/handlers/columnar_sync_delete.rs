@@ -386,6 +386,7 @@ mod tests {
                     collection,
                 ),
                 pks: pks.to_vec(),
+                expected_versions: Vec::new(),
                 system_from: None,
                 rls_write_check,
                 provenance: Some(p.clone()),

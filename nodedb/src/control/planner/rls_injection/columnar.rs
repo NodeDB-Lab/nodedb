@@ -616,6 +616,7 @@ mod tests {
                 "events",
             ),
             pks: vec![nodedb_types::Value::Integer(1)],
+            expected_versions: Vec::new(),
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             provenance: Some(nodedb_types::sync::wire::SyncProvenance {
@@ -636,6 +637,7 @@ mod tests {
                 "events",
             ),
             pks: vec![nodedb_types::Value::Integer(1)],
+            expected_versions: Vec::new(),
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
             provenance: None,
