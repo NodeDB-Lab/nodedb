@@ -100,7 +100,7 @@ impl KvPushDispatcher for SharedStateKvDispatcher<'_> {
             database_id,
             self.peer_addr,
         )?;
-        crate::control::server::session_auth::check_blacklist_and_status(self.shared, &request)?;
+        crate::control::server::session_auth::check_write_admission(self.shared, &request)?;
         self.shared.check_tenant_quota(tenant_id)?;
 
         let KvPushWrite {

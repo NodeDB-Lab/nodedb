@@ -155,7 +155,7 @@ impl ApiKeyStore {
         is_superuser: bool,
         accessible_databases: DatabaseSet,
     ) -> AuthenticatedIdentity {
-        AuthenticatedIdentity::from_catalog_principal(
+        let mut identity = AuthenticatedIdentity::from_catalog_principal(
             crate::control::security::identity::CatalogPrincipal {
                 user_id: record.user_id,
                 username: record.username.clone(),
@@ -167,7 +167,11 @@ impl ApiKeyStore {
                 accessible_databases,
             },
         )
-        .with_api_key_id(record.key_id.clone())
+        .with_api_key_id(record.key_id.clone());
+        if !record.scope.is_empty() {
+            identity = identity.with_api_key_scopes(record.scope.clone());
+        }
+        identity
     }
 
     /// Build a `StoredApiKey` ready for replication + return the
@@ -429,5 +433,31 @@ mod tests {
             .unwrap();
         let record = store.verify_key(&token).unwrap();
         assert_eq!(record.scope, scope);
+
+        let restricted_identity =
+            store.to_identity(&record, vec![Role::TenantAdmin], true, DatabaseSet::All);
+        assert_eq!(restricted_identity.api_key_scopes, Some(scope));
+        assert!(restricted_identity.allows_api_key_scope(
+            crate::control::security::identity::Permission::Read,
+            Some("users"),
+        ));
+        assert!(!restricted_identity.allows_api_key_scope(
+            crate::control::security::identity::Permission::Write,
+            Some("users"),
+        ));
+        assert!(!restricted_identity.allows_api_key_scope(
+            crate::control::security::identity::Permission::Read,
+            Some("secrets"),
+        ));
+
+        let unrestricted_token = store.create_key(empty_params("alice", 1), None).unwrap();
+        let unrestricted_record = store.verify_key(&unrestricted_token).unwrap();
+        let unrestricted_identity = store.to_identity(
+            &unrestricted_record,
+            vec![Role::ReadWrite],
+            false,
+            DatabaseSet::All,
+        );
+        assert!(unrestricted_identity.api_key_scopes.is_none());
     }
 }

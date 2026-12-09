@@ -56,6 +56,10 @@ pub(crate) fn admission_operation(op: OpCode) -> &'static str {
         | OpCode::DocumentRegister
         | OpCode::DocumentDropIndex
         | OpCode::DocumentBatchInsert
+        | OpCode::DocumentBulkUpdate
+        | OpCode::DocumentBulkDelete
+        | OpCode::DocumentTruncate
+        | OpCode::DocumentInsertSelect
         | OpCode::ColumnarInsert
         | OpCode::ArrayPutBatch
         | OpCode::EdgePutBatch
@@ -64,10 +68,6 @@ pub(crate) fn admission_operation(op: OpCode) -> &'static str {
         // Scans.
         OpCode::RangeScan
         | OpCode::DocumentScan
-        | OpCode::DocumentBulkUpdate
-        | OpCode::DocumentBulkDelete
-        | OpCode::DocumentTruncate
-        | OpCode::DocumentInsertSelect
         | OpCode::SpatialScan
         | OpCode::TimeseriesScan
         | OpCode::ColumnarScan

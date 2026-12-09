@@ -38,9 +38,11 @@ impl RiskScorer {
         self.config.enabled
     }
 
-    /// Score a request based on context signals.
+    /// Score a request based on context signals without mutating known-IP state.
     ///
-    /// Returns (score, decision, triggered_signals).
+    /// Returns `(score, decision, triggered_signals)`. Call
+    /// [`Self::record_admitted_ip`] only after the request clears every
+    /// admission gate.
     pub fn score(
         &self,
         user_id: &str,
@@ -83,10 +85,15 @@ impl RiskScorer {
             signals.push("device_not_trusted".into());
         }
 
-        // Record this IP as known for future requests.
-        self.record_ip(user_id, client_ip);
-
         (total, self.decide(total), signals)
+    }
+
+    /// Record `client_ip` as known for `user_id` after admission succeeds.
+    pub fn record_admitted_ip(&self, user_id: &str, client_ip: &str) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.record_ip(user_id, client_ip);
     }
 
     /// Map a score onto its decision band.
@@ -168,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn new_ip_triggers() {
+    fn new_ip_triggers_until_admitted_ip_recorded() {
         let scorer = RiskScorer::new(enabled_config());
         let auth = regular_context();
 
@@ -176,9 +183,16 @@ mod tests {
         assert!(signals1.contains(&"new_ip".into()));
         assert!(score1 > 0.0);
 
-        // Second request from same IP — not new anymore.
-        let (_, _, signals2) = scorer.score("u1", "10.0.0.1", &auth);
-        assert!(!signals2.contains(&"new_ip".into()));
+        // Scoring alone is read-only: a retry before admission still sees `new_ip`.
+        let (score2, _, signals2) = scorer.score("u1", "10.0.0.1", &auth);
+        assert!(signals2.contains(&"new_ip".into()));
+        assert_eq!(score2, score1);
+
+        // Once the admission gate accepts the request, subsequent scores drop `new_ip`.
+        scorer.record_admitted_ip("u1", "10.0.0.1");
+        let (score3, _, signals3) = scorer.score("u1", "10.0.0.1", &auth);
+        assert!(!signals3.contains(&"new_ip".into()));
+        assert!(score3 < score1);
     }
 
     #[test]
