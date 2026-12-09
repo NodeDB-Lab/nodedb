@@ -86,12 +86,13 @@ fn top_k_of(
     scores: &HashMap<u32, f32>,
     top_k: usize,
 ) -> Vec<SparseSearchResult> {
-    if scores.is_empty() {
+    if top_k == 0 || scores.is_empty() {
         return Vec::new();
     }
 
     // Top-K selection via min-heap bounded to K entries.
-    let mut heap: BinaryHeap<std::cmp::Reverse<HeapEntry>> = BinaryHeap::with_capacity(top_k + 1);
+    let mut heap: BinaryHeap<std::cmp::Reverse<HeapEntry>> =
+        BinaryHeap::with_capacity(top_k.min(scores.len()).saturating_add(1));
 
     for (doc_id, score) in scores {
         heap.push(std::cmp::Reverse(HeapEntry {

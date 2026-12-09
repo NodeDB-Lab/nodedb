@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use wasmtime::{Engine, Instance, Module, Store};
+use wasmtime::{Engine, Instance, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 /// Per-tenant WASM instance pool.
 ///
@@ -28,7 +28,7 @@ pub struct WasmInstancePool {
 ///
 /// Store carries fuel + memory limits and is reset between invocations.
 pub struct PooledInstance {
-    pub store: Store<()>,
+    pub store: Store<StoreLimits>,
     pub instance: Instance,
 }
 
@@ -105,9 +105,15 @@ impl WasmInstancePool {
         &self,
         module: &Module,
         fuel: u64,
-        _memory_bytes: usize,
+        memory_bytes: usize,
     ) -> crate::Result<PooledInstance> {
-        let mut store = Store::new(&self.engine, ());
+        let limits = if memory_bytes > 0 {
+            StoreLimitsBuilder::new().memory_size(memory_bytes).build()
+        } else {
+            StoreLimitsBuilder::new().build()
+        };
+        let mut store = Store::new(&self.engine, limits);
+        store.limiter(|lim| lim);
         store.set_fuel(fuel).map_err(|e| crate::Error::Internal {
             detail: format!("failed to set WASM fuel: {e}"),
         })?;

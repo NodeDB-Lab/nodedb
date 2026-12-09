@@ -112,8 +112,55 @@ impl zerompk::ToMessagePack for SqlExpr {
     }
 }
 
+const MAX_EXPR_CODEC_DEPTH: usize = 128;
+const MAX_EXPR_COLLECTION_LEN: usize = 4_096;
+
+std::thread_local! {
+    static EXPR_CODEC_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct ExprDepthGuard;
+
+impl ExprDepthGuard {
+    fn enter() -> zerompk::Result<Self> {
+        let depth = EXPR_CODEC_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur < MAX_EXPR_CODEC_DEPTH {
+                d.set(cur + 1);
+            }
+            cur
+        });
+        if depth >= MAX_EXPR_CODEC_DEPTH {
+            return Err(zerompk::Error::InvalidMarker(0xff));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ExprDepthGuard {
+    fn drop(&mut self) {
+        EXPR_CODEC_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn read_expr_vec<'a, R: zerompk::Read<'a>>(reader: &mut R) -> zerompk::Result<Vec<SqlExpr>> {
+    let len = reader.read_array_len()?;
+    if len > MAX_EXPR_COLLECTION_LEN {
+        return Err(zerompk::Error::ArrayLengthMismatch {
+            expected: MAX_EXPR_COLLECTION_LEN,
+            actual: len,
+        });
+    }
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(<SqlExpr as zerompk::FromMessagePack>::read(reader)?);
+    }
+    Ok(out)
+}
+
 impl<'a> zerompk::FromMessagePack<'a> for SqlExpr {
     fn read<R: zerompk::Read<'a>>(reader: &mut R) -> zerompk::Result<Self> {
+        let _guard = ExprDepthGuard::enter()?;
         let len = reader.read_array_len()?;
         if len == 0 {
             return Err(zerompk::Error::ArrayLengthMismatch {
@@ -144,7 +191,7 @@ impl<'a> zerompk::FromMessagePack<'a> for SqlExpr {
             }
             4 => {
                 let name = reader.read_string()?.into_owned();
-                let args = Vec::<SqlExpr>::read(reader)?;
+                let args = read_expr_vec(reader)?;
                 Ok(SqlExpr::Function { name, args })
             }
             5 => {
@@ -158,6 +205,12 @@ impl<'a> zerompk::FromMessagePack<'a> for SqlExpr {
             6 => {
                 let operand = Option::<Box<SqlExpr>>::read(reader)?;
                 let wt_len = reader.read_array_len()?;
+                if wt_len > MAX_EXPR_COLLECTION_LEN {
+                    return Err(zerompk::Error::ArrayLengthMismatch {
+                        expected: MAX_EXPR_COLLECTION_LEN,
+                        actual: wt_len,
+                    });
+                }
                 let mut when_thens = Vec::with_capacity(wt_len);
                 for _ in 0..wt_len {
                     let pair_len = reader.read_array_len()?;
@@ -179,7 +232,7 @@ impl<'a> zerompk::FromMessagePack<'a> for SqlExpr {
                 })
             }
             7 => {
-                let exprs = Vec::<SqlExpr>::read(reader)?;
+                let exprs = read_expr_vec(reader)?;
                 Ok(SqlExpr::Coalesce(exprs))
             }
             8 => {

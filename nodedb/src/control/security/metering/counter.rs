@@ -115,18 +115,30 @@ impl UsageCounter {
             operation: event.operation.clone(),
         };
 
+        const MAX_USAGE_BUCKETS: usize = 65_536;
         let mut buckets = self.buckets.write().unwrap_or_else(|p| p.into_inner());
-        let chain = buckets.entry(hash).or_default();
-        match chain.iter().find(|b| b.key == key) {
-            Some(bucket) => {
-                bucket.counter.fetch_add(event.tokens, Ordering::Relaxed);
+        let allow_new = buckets.len() < MAX_USAGE_BUCKETS;
+        if let Some(chain) = buckets.get_mut(&hash) {
+            match chain.iter().find(|b| b.key == key) {
+                Some(bucket) => {
+                    bucket.counter.fetch_add(event.tokens, Ordering::Relaxed);
+                }
+                None if allow_new => {
+                    chain.push(Bucket {
+                        key,
+                        counter: AtomicU64::new(event.tokens),
+                    });
+                }
+                None => {}
             }
-            None => {
-                chain.push(Bucket {
+        } else if allow_new {
+            buckets.insert(
+                hash,
+                vec![Bucket {
                     key,
                     counter: AtomicU64::new(event.tokens),
-                });
-            }
+                }],
+            );
         }
         self.total_tokens.fetch_add(event.tokens, Ordering::Relaxed);
     }

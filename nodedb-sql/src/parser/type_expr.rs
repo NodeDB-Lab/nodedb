@@ -113,9 +113,27 @@ pub fn parse_type_expr(s: &str) -> Result<TypeExpr, SqlError> {
 ///
 /// When `stop_at_gt` is true the parser stops before a `>` character (used
 /// when parsing inside `ARRAY<...>` / `SET<...>`).
+const MAX_TYPE_EXPR_DEPTH: usize = 64;
+
 fn parse_union(chars: &[char], pos: &mut usize, stop_at_gt: bool) -> Result<TypeExpr, SqlError> {
+    parse_union_depth(chars, pos, stop_at_gt, 0)
+}
+
+fn parse_union_depth(
+    chars: &[char],
+    pos: &mut usize,
+    stop_at_gt: bool,
+    depth: usize,
+) -> Result<TypeExpr, SqlError> {
+    if depth >= MAX_TYPE_EXPR_DEPTH {
+        return Err(SqlError::Parse {
+            detail: format!(
+                "type expression nesting exceeds maximum depth ({MAX_TYPE_EXPR_DEPTH})"
+            ),
+        });
+    }
     let mut variants: Vec<TypeExpr> = Vec::new();
-    variants.push(parse_single(chars, pos)?);
+    variants.push(parse_single_depth(chars, pos, depth)?);
 
     loop {
         skip_ws(chars, pos);
@@ -130,7 +148,7 @@ fn parse_union(chars: &[char], pos: &mut usize, stop_at_gt: bool) -> Result<Type
         }
         *pos += 1; // consume '|'
         skip_ws(chars, pos);
-        variants.push(parse_single(chars, pos)?);
+        variants.push(parse_single_depth(chars, pos, depth)?);
     }
 
     if variants.len() == 1 {
@@ -141,7 +159,7 @@ fn parse_union(chars: &[char], pos: &mut usize, stop_at_gt: bool) -> Result<Type
 }
 
 /// Parse a single type token: a keyword, `ARRAY<...>`, or `SET<...>`.
-fn parse_single(chars: &[char], pos: &mut usize) -> Result<TypeExpr, SqlError> {
+fn parse_single_depth(chars: &[char], pos: &mut usize, depth: usize) -> Result<TypeExpr, SqlError> {
     skip_ws(chars, pos);
     let keyword = read_keyword(chars, pos);
     if keyword.is_empty() {
@@ -169,7 +187,7 @@ fn parse_single(chars: &[char], pos: &mut usize) -> Result<TypeExpr, SqlError> {
             if *pos < chars.len() && chars[*pos] == '<' {
                 *pos += 1; // consume '<'
                 skip_ws(chars, pos);
-                let inner = Box::new(parse_union(chars, pos, true)?);
+                let inner = Box::new(parse_union_depth(chars, pos, true, depth + 1)?);
                 skip_ws(chars, pos);
                 if *pos >= chars.len() || chars[*pos] != '>' {
                     return Err(SqlError::Parse {

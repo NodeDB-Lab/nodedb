@@ -68,7 +68,7 @@ pub(super) fn windowed_top_k(idx: &SortedIndexRef<'_>, k: u32, now_ms: u64) -> V
         return Vec::new();
     }
 
-    let mut result = Vec::with_capacity(k as usize);
+    let mut result = Vec::with_capacity((k as usize).min(1024));
     let mut rank = 0u32;
 
     idx.tree.for_each_in_order(|sort_key, pk| {

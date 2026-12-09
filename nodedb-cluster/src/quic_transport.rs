@@ -120,6 +120,12 @@ impl QuicTransport {
             }
         });
 
+        const MAX_OUTBOUND_QUEUE: usize = 4_096;
+        if conn.outbound.len() >= MAX_OUTBOUND_QUEUE {
+            return Err(ClusterError::Transport {
+                detail: format!("peer {peer} outbound queue full ({MAX_OUTBOUND_QUEUE} messages)"),
+            });
+        }
         conn.outbound.push(bytes);
         self.bytes_sent
             .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);

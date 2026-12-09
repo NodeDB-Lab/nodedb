@@ -51,6 +51,11 @@ impl<B: FtsBackend> FtsIndex<B> {
             .unwrap_or_default();
 
         let idx = doc_id.0 as usize;
+        // Cap flat fieldnorm array at 64 MiB so sentinel/huge surrogates cannot OOM.
+        const MAX_FIELDNORM_BYTES: usize = 64 * 1024 * 1024;
+        if idx >= MAX_FIELDNORM_BYTES {
+            return Ok(());
+        }
         if idx >= data.len() {
             data.resize(idx + 1, 0);
         }

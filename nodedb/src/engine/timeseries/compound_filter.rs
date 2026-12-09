@@ -43,9 +43,14 @@ impl CompoundTagIndex {
     /// `columns` is `[(column_index, &[u32])]` — each entry is a symbol column
     /// with its schema index and the u32 symbol IDs for all rows.
     pub fn build(columns: &[(usize, &[u32])], row_count: usize) -> Self {
+        let safe_rows = columns
+            .iter()
+            .map(|(_, v)| v.len())
+            .min()
+            .map_or(0, |min_len| row_count.min(min_len));
         let mut index: HashMap<CompoundKey, Vec<u32>> = HashMap::new();
 
-        for row in 0..row_count {
+        for row in 0..safe_rows {
             let key: CompoundKey = columns
                 .iter()
                 .map(|&(col_idx, values)| (col_idx, values[row]))
@@ -56,7 +61,7 @@ impl CompoundTagIndex {
 
         Self {
             index,
-            row_count: row_count as u32,
+            row_count: safe_rows as u32,
             query_stats: HashMap::new(),
         }
     }
@@ -66,10 +71,12 @@ impl CompoundTagIndex {
     /// Returns `Some(row_indices)` if the compound key is indexed,
     /// `None` if not (caller should fall back to bitmap AND).
     pub fn lookup(&mut self, key: &CompoundKey) -> Option<&[u32]> {
-        self.query_stats
-            .entry(key.clone())
-            .and_modify(|c| *c += 1)
-            .or_insert(1);
+        const MAX_QUERY_STATS_ENTRIES: usize = 16_384;
+        if let Some(count) = self.query_stats.get_mut(key) {
+            *count += 1;
+        } else if self.query_stats.len() < MAX_QUERY_STATS_ENTRIES {
+            self.query_stats.insert(key.clone(), 1);
+        }
 
         self.index.get(key).map(|v| v.as_slice())
     }

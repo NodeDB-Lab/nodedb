@@ -212,18 +212,27 @@ fn compile_for(
         ProceduralError::compile("FOR loop end must be integer literal in function bodies")
     })?;
 
+    let (lo, hi) = if reverse {
+        (end_val, start_val)
+    } else {
+        (start_val, end_val)
+    };
+    let count: u128 = if hi >= lo {
+        (hi as i128 - lo as i128 + 1) as u128
+    } else {
+        0
+    };
+    if count > MAX_LOOP_UNROLL as u128 {
+        return Err(ProceduralError::compile(format!(
+            "FOR loop has {count} iterations, exceeds unrolling threshold ({MAX_LOOP_UNROLL})"
+        )));
+    }
+
     let iterations: Vec<i64> = if reverse {
         (end_val..=start_val).rev().collect()
     } else {
         (start_val..=end_val).collect()
     };
-
-    if iterations.len() as u64 > MAX_LOOP_UNROLL {
-        return Err(ProceduralError::compile(format!(
-            "FOR loop has {} iterations, exceeds unrolling threshold ({MAX_LOOP_UNROLL})",
-            iterations.len()
-        )));
-    }
 
     if iterations.is_empty() {
         return Ok("NULL".into());

@@ -80,6 +80,9 @@ impl JobHistoryStore {
                     if id > max_id {
                         max_id = id;
                     }
+                    if runs.len() >= MAX_TOTAL_HISTORY {
+                        runs.pop_front();
+                    }
                     runs.push_back(decode_job_run(value_guard.value())?);
                 }
             }
@@ -131,6 +134,19 @@ impl JobHistoryStore {
                     engine: "event_plane".into(),
                     detail: format!("insert: {e}"),
                 })?;
+            if let Some(cutoff) = id.checked_sub(MAX_TOTAL_HISTORY as u64) {
+                let stale: Vec<u64> = table
+                    .range(0u64..=cutoff)
+                    .map_err(|e| crate::Error::Storage {
+                        engine: "event_plane".into(),
+                        detail: format!("prune range: {e}"),
+                    })?
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for old_id in stale {
+                    let _ = table.remove(old_id);
+                }
+            }
         }
         txn.commit().map_err(|e| crate::Error::Storage {
             engine: "event_plane".into(),

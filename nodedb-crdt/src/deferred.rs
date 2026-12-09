@@ -120,6 +120,12 @@ impl DeferredQueue {
             ttl_deadline_ms: now_ms + (ttl_secs * 1000),
         };
 
+        if self.capacity == 0 {
+            return id;
+        }
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
         self.entries.push_back(entry);
         id
     }
@@ -174,6 +180,12 @@ impl DeferredQueue {
         entry.attempt += 1;
         entry.next_retry_ms = now_ms + backoff;
 
+        if self.capacity == 0 {
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
         self.entries.push_back(entry);
     }
 
@@ -408,7 +420,7 @@ mod tests {
 
         assert_eq!(queue.len(), 2);
 
-        // Capacity is 2, so this still works (no error checking in enqueue)
+        // Capacity is 2, so the oldest entry is evicted to keep len <= capacity.
         queue.enqueue(EnqueueDeferredArgs {
             peer_id: 3,
             user_id: 0,
@@ -422,7 +434,7 @@ mod tests {
             first_retry_after_ms: 500,
             ttl_secs: 60,
         });
-        assert_eq!(queue.len(), 3); // The queue doesn't enforce capacity strictly; it's advisory.
+        assert_eq!(queue.len(), 2);
     }
 
     #[test]

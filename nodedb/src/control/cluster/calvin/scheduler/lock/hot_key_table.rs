@@ -47,6 +47,15 @@ impl HotKeyTable {
     /// Record that a txn reading `key` aborted. `now` is passed in (caller
     /// reads the clock) so tests are deterministic.
     pub fn record_abort(&mut self, key: &LockKey, now: Instant) {
+        const MAX_HOT_KEY_ENTRIES: usize = 65_536;
+        if !self.counts.contains_key(key) && self.counts.len() >= MAX_HOT_KEY_ENTRIES {
+            let window = self.window;
+            self.counts
+                .retain(|_, e| now.duration_since(e.window_start) <= window);
+            if self.counts.len() >= MAX_HOT_KEY_ENTRIES {
+                return;
+            }
+        }
         let e = self.counts.entry(key.clone()).or_insert(AbortCounter {
             count: 0,
             window_start: now,

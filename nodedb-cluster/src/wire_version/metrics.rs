@@ -77,6 +77,10 @@ impl WireVersionMetrics {
             }
         }
 
+        const MAX_WIRE_VERSION_BUCKETS: usize = 4_096;
+        if guard.len() >= MAX_WIRE_VERSION_BUCKETS {
+            return;
+        }
         // First observation: create bucket and immediately record.
         let bucket = Arc::new(WireVersionCounter::new(peer_node_id, message_type, version));
         bucket.count.fetch_add(1, Ordering::Relaxed);

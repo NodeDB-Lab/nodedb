@@ -127,6 +127,13 @@ pub fn decompress_log(
             .try_into()
             .map_err(|_| LogCompressError::BlockTooSmall)?,
     ) as usize;
+    const MAX_LOG_RAW_LEN: usize = 16 * 1024 * 1024;
+    if raw_len > MAX_LOG_RAW_LEN {
+        return Err(LogCompressError::SizeMismatch {
+            expected: MAX_LOG_RAW_LEN,
+            actual: raw_len,
+        });
+    }
     let compressed = &block[BLOCK_HEADER_SIZE..];
 
     let decompressed = if dict_id == 0 {

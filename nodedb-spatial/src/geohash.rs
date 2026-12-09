@@ -267,7 +267,8 @@ pub fn geohash_cover(bbox: &BoundingBox, precision: u8, max_cells: usize) -> Vec
         vec![(bbox.min_lng, bbox.max_lng)]
     };
 
-    let mut seen = std::collections::HashSet::with_capacity(max_cells);
+    const MAX_GEOHASH_PREALLOC: usize = 65_536;
+    let mut seen = std::collections::HashSet::with_capacity(max_cells.min(MAX_GEOHASH_PREALLOC));
     let mut lat = bbox.min_lat;
     while lat <= bbox.max_lat && cells.len() < max_cells {
         for &(lng_start, lng_end) in &lng_ranges {

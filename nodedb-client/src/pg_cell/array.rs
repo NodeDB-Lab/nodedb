@@ -53,6 +53,16 @@ impl Parser<'_> {
 
     /// One `{...}` list, nested lists included.
     fn list(&mut self) -> Result<Value, DecodeReason> {
+        self.list_depth(0)
+    }
+
+    fn list_depth(&mut self, depth: usize) -> Result<Value, DecodeReason> {
+        const MAX_ARRAY_DEPTH: usize = 64;
+        if depth >= MAX_ARRAY_DEPTH {
+            return Err(DecodeReason::ArraySyntax(
+                "array nesting exceeds maximum depth",
+            ));
+        }
         self.skip_whitespace();
         if self.peek() != Some(b'{') {
             return Err(DecodeReason::ArraySyntax("a list must start with '{'"));
@@ -67,7 +77,7 @@ impl Parser<'_> {
         loop {
             self.skip_whitespace();
             let item = match self.peek() {
-                Some(b'{') => self.list()?,
+                Some(b'{') => self.list_depth(depth + 1)?,
                 Some(b'"') => {
                     let quoted = self.quoted()?;
                     self.decode(quoted)?

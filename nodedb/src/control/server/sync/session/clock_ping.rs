@@ -13,12 +13,14 @@ impl SyncSession {
     /// Update the server's view of the client's clock and return the
     /// server's current clock.
     pub fn handle_vector_clock_sync(&mut self, msg: &VectorClockSyncMsg) -> Option<SyncFrame> {
+        const MAX_SERVER_CLOCK_COLLECTIONS: usize = 10_000;
         self.last_activity = Instant::now();
         for (collection, lsn) in &msg.clocks {
-            self.server_clock
-                .entry(collection.clone())
-                .and_modify(|v| *v = (*v).max(*lsn))
-                .or_insert(*lsn);
+            if let Some(v) = self.server_clock.get_mut(collection) {
+                *v = (*v).max(*lsn);
+            } else if self.server_clock.len() < MAX_SERVER_CLOCK_COLLECTIONS {
+                self.server_clock.insert(collection.clone(), *lsn);
+            }
         }
         debug!(
             session = %self.session_id,

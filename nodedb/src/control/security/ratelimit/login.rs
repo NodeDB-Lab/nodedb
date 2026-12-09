@@ -217,6 +217,9 @@ impl LoginLimiter {
         if buckets.len() > MAX_TRACKED_BUCKETS {
             buckets.retain(|_, b| b.available() < b.capacity());
         }
+        if !buckets.contains_key(key) && buckets.len() >= MAX_TRACKED_BUCKETS {
+            return Some(1);
+        }
         let bucket = buckets
             .entry(key.to_string())
             .or_insert_with(|| TokenBucket::new(capacity, rate_per_sec));

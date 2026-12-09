@@ -227,6 +227,15 @@ impl PlanCache {
     /// two-phase lookup without re-planning.
     pub fn insert_version_set(&self, sql_key: SqlKey, version_set: GatewayVersionSet) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.capacity == 0 {
+            return;
+        }
+        if !inner.version_set_index.contains_key(&sql_key)
+            && inner.version_set_index.len() >= inner.capacity
+            && let Some(evict_key) = inner.version_set_index.keys().next().cloned()
+        {
+            inner.version_set_index.remove(&evict_key);
+        }
         inner.version_set_index.insert(sql_key, version_set);
     }
 

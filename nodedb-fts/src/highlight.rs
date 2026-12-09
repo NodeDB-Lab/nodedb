@@ -84,37 +84,39 @@ impl<'a> Iterator for WordBoundaryIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let bytes = self.text.as_bytes();
-        // Skip non-word characters.
         while self.pos < bytes.len() {
-            let c = self.text[self.pos..].chars().next()?;
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                break;
-            }
-            self.pos += c.len_utf8();
-        }
-        if self.pos >= bytes.len() {
-            return None;
-        }
-
-        let start = self.pos;
-        // Consume word characters.
-        while self.pos < bytes.len() {
-            let Some(c) = self.text[self.pos..].chars().next() else {
-                break;
-            };
-            if c.is_alphanumeric() || c == '-' || c == '_' {
+            // Skip non-word characters.
+            while self.pos < bytes.len() {
+                let c = self.text[self.pos..].chars().next()?;
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    break;
+                }
                 self.pos += c.len_utf8();
-            } else {
-                break;
+            }
+            if self.pos >= bytes.len() {
+                return None;
+            }
+
+            let start = self.pos;
+            // Consume word characters.
+            while self.pos < bytes.len() {
+                let Some(c) = self.text[self.pos..].chars().next() else {
+                    break;
+                };
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &self.text[start..self.pos];
+            let trimmed_start = start + word.len() - word.trim_start_matches(['-', '_']).len();
+            let trimmed_end = trimmed_start + word.trim_matches(['-', '_']).len();
+            if trimmed_start < trimmed_end {
+                return Some((trimmed_start, &self.text[trimmed_start..trimmed_end]));
             }
         }
-        let word = &self.text[start..self.pos];
-        let trimmed_start = start + word.len() - word.trim_start_matches(['-', '_']).len();
-        let trimmed_end = trimmed_start + word.trim_matches(['-', '_']).len();
-        if trimmed_start >= trimmed_end {
-            return self.next();
-        }
-        Some((trimmed_start, &self.text[trimmed_start..trimmed_end]))
+        None
     }
 }
 

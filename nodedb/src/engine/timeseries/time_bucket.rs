@@ -140,15 +140,19 @@ pub fn apply_fill(values: &mut [(i64, Option<f64>)], strategy: &FillStrategy) {
 ///
 /// Returns bucket start timestamps from `start_ms` to `end_ms` (inclusive of start).
 pub fn generate_buckets(start_ms: i64, end_ms: i64, interval_ms: i64) -> Vec<i64> {
-    if interval_ms <= 0 {
+    if interval_ms <= 0 || start_ms > end_ms {
         return Vec::new();
     }
+    const MAX_GENERATED_BUCKETS: usize = 1_000_000;
     let first = time_bucket(interval_ms, start_ms);
     let mut buckets = Vec::new();
     let mut ts = first;
-    while ts <= end_ms {
+    while ts <= end_ms && buckets.len() < MAX_GENERATED_BUCKETS {
         buckets.push(ts);
-        ts += interval_ms;
+        match ts.checked_add(interval_ms) {
+            Some(next) => ts = next,
+            None => break,
+        }
     }
     buckets
 }

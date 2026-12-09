@@ -61,10 +61,11 @@ pub fn gap_fill_buckets(
     let existing: std::collections::HashMap<i64, &AggResult> =
         buckets.iter().map(|(ts, agg)| (*ts, agg)).collect();
 
-    // Enumerate all expected bucket timestamps.
+    // Enumerate all expected bucket timestamps, capped to avoid OOM/infinite loops.
+    const MAX_GAP_FILL_BUCKETS: usize = 1_000_000;
     let mut result = Vec::new();
     let mut ts = align_bucket(start_ms, interval_ms);
-    while ts < end_ms {
+    while ts < end_ms && result.len() < MAX_GAP_FILL_BUCKETS {
         if let Some(agg) = existing.get(&ts) {
             result.push((ts, (*agg).clone()));
         } else {
@@ -77,7 +78,10 @@ pub fn gap_fill_buckets(
             };
             result.push((ts, filled));
         }
-        ts += interval_ms;
+        match ts.checked_add(interval_ms) {
+            Some(next) => ts = next,
+            None => break,
+        }
     }
 
     result

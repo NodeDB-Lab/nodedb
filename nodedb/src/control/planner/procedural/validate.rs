@@ -108,14 +108,23 @@ fn validate_statement(stmt: &Statement, loop_depth: usize) -> Result<(), Procedu
             ))
         }
         Statement::For {
-            body, start, end, ..
+            body,
+            start,
+            end,
+            reverse,
+            ..
         } => {
             // Check if bounds are numeric literals (statically known).
             let start_val = parse_integer_literal(&start.sql);
             let end_val = parse_integer_literal(&end.sql);
             if let (Some(s), Some(e)) = (start_val, end_val) {
-                let iterations = if e >= s { e - s + 1 } else { 0 };
-                if iterations > MAX_LOOP_UNROLL as i64 {
+                let (lo, hi) = if *reverse { (e, s) } else { (s, e) };
+                let iterations: u128 = if hi >= lo {
+                    (hi as i128 - lo as i128 + 1) as u128
+                } else {
+                    0
+                };
+                if iterations > MAX_LOOP_UNROLL as u128 {
                     return Err(ProceduralError::validate(format!(
                         "FOR loop has {iterations} iterations, exceeds unrolling \
                          threshold ({MAX_LOOP_UNROLL}). Reduce range or use \
@@ -225,6 +234,20 @@ mod tests {
             var: "i".into(),
             start: SqlExpr::new("1"),
             end: SqlExpr::new("100"),
+            reverse: false,
+            body: vec![Statement::Return {
+                expr: SqlExpr::new("i"),
+            }],
+        }]);
+        assert!(validate_function_block(&block).is_err());
+    }
+
+    #[test]
+    fn reject_for_full_i64_range_without_overflow() {
+        let block = make_block(vec![Statement::For {
+            var: "i".into(),
+            start: SqlExpr::new(i64::MIN.to_string()),
+            end: SqlExpr::new(i64::MAX.to_string()),
             reverse: false,
             body: vec![Statement::Return {
                 expr: SqlExpr::new("i"),

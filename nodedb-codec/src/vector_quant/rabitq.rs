@@ -172,7 +172,27 @@ impl RaBitQCodec {
 
     /// Deserialize a codec from a byte buffer produced by [`Self::to_bytes`].
     pub fn from_bytes(buf: &[u8]) -> Result<Self, CodecError> {
-        codec_envelope::decode(Self::ENVELOPE_MAGIC, Self::ENVELOPE_VERSION, buf)
+        const MAX_RABITQ_DIM: usize = 65_536;
+        let codec: Self =
+            codec_envelope::decode(Self::ENVELOPE_MAGIC, Self::ENVELOPE_VERSION, buf)?;
+        if codec.dim == 0 || codec.dim > MAX_RABITQ_DIM {
+            return Err(CodecError::Corrupt {
+                detail: format!(
+                    "RaBitQ dim {} out of valid range 1..={MAX_RABITQ_DIM}",
+                    codec.dim
+                ),
+            });
+        }
+        if codec.centroid.len() != codec.dim {
+            return Err(CodecError::Corrupt {
+                detail: format!(
+                    "RaBitQ centroid len {} does not match dim {}",
+                    codec.centroid.len(),
+                    codec.dim
+                ),
+            });
+        }
+        Ok(codec)
     }
 
     /// Apply the randomised WHT rotation to a residual vector.

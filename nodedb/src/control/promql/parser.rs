@@ -10,6 +10,9 @@ use super::error::PromqlError;
 use super::label::{LabelMatchOp, LabelMatcher};
 use super::lexer::Token;
 
+/// Maximum recursion depth for PromQL expressions.
+const MAX_PARSE_DEPTH: usize = 128;
+
 /// Parse a PromQL expression from a token stream.
 pub fn parse(tokens: &[Token]) -> Result<Expr, PromqlError> {
     let mut p = Parser::new(tokens);
@@ -26,11 +29,29 @@ pub fn parse(tokens: &[Token]) -> Result<Expr, PromqlError> {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), PromqlError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(PromqlError::BadParameter {
+                param: "query".to_string(),
+                detail: format!(
+                    "PromQL expression nesting exceeds maximum depth ({MAX_PARSE_DEPTH})"
+                ),
+            });
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn peek(&self) -> &Token {
@@ -61,45 +82,52 @@ impl<'a> Parser<'a> {
 
     /// Parse an expression with Pratt precedence.
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, PromqlError> {
-        let mut lhs = self.parse_unary()?;
+        self.enter_depth()?;
+        let res = (|| {
+            let mut lhs = self.parse_unary()?;
 
-        while let Some(op) = self.peek_binop() {
-            if op.precedence() < min_prec {
-                break;
+            while let Some(op) = self.peek_binop() {
+                if op.precedence() < min_prec {
+                    break;
+                }
+                self.advance();
+
+                let return_bool = op.is_comparison() && self.try_keyword("bool");
+                let matching = if op.is_set_op() {
+                    self.try_parse_set_matching()?
+                } else {
+                    self.try_parse_vector_matching()?
+                };
+
+                let next_prec = if matches!(op, BinOp::Pow) {
+                    op.precedence() // right-associative
+                } else {
+                    op.precedence() + 1
+                };
+                let rhs = self.parse_expr(next_prec)?;
+
+                lhs = Expr::BinaryOp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    return_bool,
+                    matching,
+                };
             }
-            self.advance();
 
-            let return_bool = op.is_comparison() && self.try_keyword("bool");
-            let matching = if op.is_set_op() {
-                self.try_parse_set_matching()?
-            } else {
-                self.try_parse_vector_matching()?
-            };
-
-            let next_prec = if matches!(op, BinOp::Pow) {
-                op.precedence() // right-associative
-            } else {
-                op.precedence() + 1
-            };
-            let rhs = self.parse_expr(next_prec)?;
-
-            lhs = Expr::BinaryOp {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                return_bool,
-                matching,
-            };
-        }
-
-        Ok(lhs)
+            Ok(lhs)
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_unary(&mut self) -> Result<Expr, PromqlError> {
         if matches!(self.peek(), Token::Sub) {
+            self.enter_depth()?;
             self.advance();
-            let expr = self.parse_unary()?;
-            return Ok(Expr::Negate(Box::new(expr)));
+            let res = self.parse_unary();
+            self.depth -= 1;
+            return Ok(Expr::Negate(Box::new(res?)));
         }
         self.parse_postfix()
     }
@@ -672,5 +700,13 @@ mod tests {
         } else {
             panic!("expected BinaryOp");
         }
+    }
+
+    #[test]
+    fn deeply_nested_parens_return_error() {
+        let depth = 200;
+        let input = format!("{}up{}", "(".repeat(depth), ")".repeat(depth));
+        let tokens = tokenize(&input).unwrap();
+        assert!(parse(&tokens).is_err());
     }
 }

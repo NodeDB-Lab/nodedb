@@ -55,8 +55,16 @@ impl AlignedBuf {
         );
         assert!(alignment > 0, "alignment must be > 0");
 
-        // Round capacity up to alignment boundary.
-        let capacity = round_up(min_capacity.max(alignment), alignment);
+        // Round capacity up to alignment boundary without overflowing usize.
+        let min_aligned = min_capacity.max(alignment);
+        let mask = alignment - 1;
+        let capacity = min_aligned.checked_add(mask).map(|n| n & !mask).ok_or(
+            WalError::AlignmentViolation {
+                context: "buffer allocation",
+                required: alignment,
+                actual: min_capacity,
+            },
+        )?;
 
         let layout = std::alloc::Layout::from_size_align(capacity, alignment).map_err(|_| {
             WalError::AlignmentViolation {
