@@ -438,12 +438,13 @@ impl OrderStatTree {
         let n = &self.nodes[idx as usize];
         let key = n.sort_key.as_slice();
 
-        // Pruning: left subtree is all < current node.
-        // Visit left if current > min (left might contain values in [min, current)).
-        let go_left = min.is_none_or(|m| key > m);
-        // Pruning: right subtree is all > current node.
-        // Visit right if current < max (right might contain values in (current, max]).
-        let go_right = max.is_none_or(|m| key < m);
+        // Pruning: the tree orders by (sort_key, primary_key), so the left
+        // subtree can hold entries with sort_key == current and a smaller
+        // primary_key. Visit left whenever current >= min.
+        let go_left = min.is_none_or(|m| key >= m);
+        // Likewise the right subtree can hold entries with sort_key == current
+        // and a larger primary_key. Visit right whenever current <= max.
+        let go_right = max.is_none_or(|m| key <= m);
 
         if go_left {
             self.range_collect(n.left, min, max, result);
@@ -654,5 +655,53 @@ mod tests {
         assert!(!tree.contains(b"bob"));
         assert_eq!(tree.get_sort_key(b"alice"), Some([42u8].as_slice()));
         assert_eq!(tree.get_sort_key(b"bob"), None);
+    }
+
+    #[test]
+    fn range_includes_duplicate_scores_at_min_and_max_boundaries() {
+        let mut tree = OrderStatTree::new();
+        // Insert enough duplicates at min (2) and max (5) plus interior/exterior
+        // keys so AVL rotations place equal-score entries in both subtrees.
+        for pk in ["a", "b", "c", "d", "e", "f"] {
+            tree.insert(vec![2], format!("min_{pk}").into_bytes());
+            tree.insert(vec![5], format!("max_{pk}").into_bytes());
+        }
+        tree.insert(vec![1], b"below".to_vec());
+        tree.insert(vec![3], b"mid_lo".to_vec());
+        tree.insert(vec![4], b"mid_hi".to_vec());
+        tree.insert(vec![6], b"above".to_vec());
+
+        let got: Vec<(&[u8], &[u8])> = tree.range(Some(&[2]), Some(&[5]));
+        let got_pks: Vec<&str> = got
+            .iter()
+            .map(|(_, pk)| std::str::from_utf8(pk).expect("utf-8 pk"))
+            .collect();
+        assert_eq!(
+            got_pks,
+            vec![
+                "min_a", "min_b", "min_c", "min_d", "min_e", "min_f", "mid_lo", "mid_hi", "max_a",
+                "max_b", "max_c", "max_d", "max_e", "max_f",
+            ]
+        );
+
+        let exact_min: Vec<&str> = tree
+            .range(Some(&[2]), Some(&[2]))
+            .iter()
+            .map(|(_, pk)| std::str::from_utf8(pk).expect("utf-8 pk"))
+            .collect();
+        assert_eq!(
+            exact_min,
+            vec!["min_a", "min_b", "min_c", "min_d", "min_e", "min_f"]
+        );
+
+        let exact_max: Vec<&str> = tree
+            .range(Some(&[5]), Some(&[5]))
+            .iter()
+            .map(|(_, pk)| std::str::from_utf8(pk).expect("utf-8 pk"))
+            .collect();
+        assert_eq!(
+            exact_max,
+            vec!["max_a", "max_b", "max_c", "max_d", "max_e", "max_f"]
+        );
     }
 }
