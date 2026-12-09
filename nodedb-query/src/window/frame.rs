@@ -15,9 +15,8 @@ use crate::value_ops::sort_peers;
 
 /// Resolve the frame for row at position `pos` in a partition of `len` rows.
 ///
-/// Returns `(start_idx, end_idx)` — both are inclusive indices into the
-/// sorted partition slice. Guaranteed: `start_idx <= end_idx`, both within
-/// `0..len`.
+/// Returns `Some((start_idx, end_idx))` with `start_idx <= end_idx < len`, or
+/// `None` when the frame is empty (for example, inverted or out-of-range bounds).
 ///
 /// Arguments:
 /// - `frame`: the `WindowFrame` from the spec.
@@ -35,14 +34,17 @@ pub(super) fn evaluate_frame_bounds(
     len: usize,
     order_values: &[Value],
     peer_groups: &[usize],
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
+    if len == 0 || pos >= len {
+        return None;
+    }
     match frame.mode.as_str() {
         "rows" => rows_bounds(&frame.start, &frame.end, pos, len),
         "range" => range_bounds(&frame.start, &frame.end, pos, len, order_values),
         "groups" => groups_bounds(&frame.start, &frame.end, pos, len, peer_groups),
         // Unrecognised mode treated as full-partition — the planner must have
         // validated the mode; reaching here with an unknown value is a bug.
-        _ => (0, len.saturating_sub(1)),
+        _ => Some((0, len - 1)),
     }
 }
 
@@ -63,22 +65,63 @@ pub(super) fn build_peer_groups(order_values: &[Value]) -> Vec<usize> {
     groups
 }
 
-// ── ROWS ─────────────────────────────────────────────────────────────────────
+/// Resolve `[start, end]` frame offsets within `0..=max` without overflow.
+fn resolve_window_bounds(
+    start: &FrameBound,
+    end: &FrameBound,
+    current: usize,
+    max: usize,
+) -> Option<(usize, usize)> {
+    let start_pos = match start {
+        FrameBound::UnboundedPreceding => 0,
+        FrameBound::Preceding(n) => {
+            let offset = usize::try_from(*n).unwrap_or(usize::MAX);
+            current.saturating_sub(offset)
+        }
+        FrameBound::CurrentRow => current,
+        FrameBound::Following(n) => {
+            let offset = usize::try_from(*n).ok()?;
+            let pos = current.saturating_add(offset);
+            if pos > max || offset > max.saturating_sub(current) {
+                return None;
+            }
+            pos
+        }
+        FrameBound::UnboundedFollowing => max,
+    };
 
-fn rows_bounds(start: &FrameBound, end: &FrameBound, pos: usize, len: usize) -> (usize, usize) {
-    let start_idx = rows_bound_to_idx(start, pos, len, true);
-    let end_idx = rows_bound_to_idx(end, pos, len, false);
-    (start_idx.min(end_idx), start_idx.max(end_idx))
+    let end_pos = match end {
+        FrameBound::UnboundedPreceding => 0,
+        FrameBound::Preceding(n) => {
+            let offset = usize::try_from(*n).ok()?;
+            if offset > current {
+                return None;
+            }
+            current - offset
+        }
+        FrameBound::CurrentRow => current,
+        FrameBound::Following(n) => {
+            let offset = usize::try_from(*n).unwrap_or(usize::MAX);
+            current.saturating_add(offset).min(max)
+        }
+        FrameBound::UnboundedFollowing => max,
+    };
+
+    (start_pos <= end_pos).then_some((start_pos, end_pos))
 }
 
-fn rows_bound_to_idx(bound: &FrameBound, pos: usize, len: usize, _is_start: bool) -> usize {
-    match bound {
-        FrameBound::UnboundedPreceding => 0,
-        FrameBound::Preceding(n) => pos.saturating_sub(*n as usize),
-        FrameBound::CurrentRow => pos,
-        FrameBound::Following(n) => (pos + *n as usize).min(len.saturating_sub(1)),
-        FrameBound::UnboundedFollowing => len.saturating_sub(1),
+// ── ROWS ─────────────────────────────────────────────────────────────────────
+
+pub(super) fn rows_bounds(
+    start: &FrameBound,
+    end: &FrameBound,
+    pos: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    if len == 0 || pos >= len {
+        return None;
     }
+    resolve_window_bounds(start, end, pos, len - 1)
 }
 
 // ── RANGE ─────────────────────────────────────────────────────────────────────
@@ -89,12 +132,15 @@ fn range_bounds(
     pos: usize,
     len: usize,
     order_values: &[Value],
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
+    if len == 0 || pos >= len {
+        return None;
+    }
     let current_val = order_values.get(pos).and_then(as_f64);
 
     let start_idx = range_bound_to_idx(start, pos, len, order_values, current_val, true);
     let end_idx = range_bound_to_idx(end, pos, len, order_values, current_val, false);
-    (start_idx.min(end_idx), start_idx.max(end_idx))
+    (start_idx <= end_idx).then_some((start_idx, end_idx))
 }
 
 fn range_bound_to_idx(
@@ -169,45 +215,26 @@ fn range_bound_to_idx(
 
 // ── GROUPS ────────────────────────────────────────────────────────────────────
 
-fn groups_bounds(
+pub(super) fn groups_bounds(
     start: &FrameBound,
     end: &FrameBound,
     pos: usize,
     len: usize,
     peer_groups: &[usize],
-) -> (usize, usize) {
-    let current_group = peer_groups.get(pos).copied().unwrap_or(0);
-    let max_group = peer_groups.last().copied().unwrap_or(0);
+) -> Option<(usize, usize)> {
+    if len == 0 || pos >= len || peer_groups.len() < len {
+        return None;
+    }
+    let slice = &peer_groups[..len];
+    let current_group = *slice.get(pos)?;
+    let max_group = *slice.last()?;
 
-    let start_group = groups_bound_to_group(start, current_group, max_group, true);
-    let end_group = groups_bound_to_group(end, current_group, max_group, false);
+    let (start_group, end_group) = resolve_window_bounds(start, end, current_group, max_group)?;
 
     // Convert group numbers to row indices.
-    let start_idx = peer_groups
-        .iter()
-        .position(|&g| g == start_group)
-        .unwrap_or(0);
-    let end_idx = peer_groups
-        .iter()
-        .rposition(|&g| g == end_group)
-        .unwrap_or(len.saturating_sub(1));
-
-    (start_idx, end_idx)
-}
-
-fn groups_bound_to_group(
-    bound: &FrameBound,
-    current_group: usize,
-    max_group: usize,
-    _is_start: bool,
-) -> usize {
-    match bound {
-        FrameBound::UnboundedPreceding => 0,
-        FrameBound::UnboundedFollowing => max_group,
-        FrameBound::CurrentRow => current_group,
-        FrameBound::Preceding(n) => current_group.saturating_sub(*n as usize),
-        FrameBound::Following(n) => (current_group + *n as usize).min(max_group),
-    }
+    let start_idx = slice.iter().position(|&g| g == start_group)?;
+    let end_idx = slice.iter().rposition(|&g| g == end_group)?;
+    (start_idx <= end_idx).then_some((start_idx, end_idx))
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -250,23 +277,23 @@ mod tests {
     #[test]
     fn rows_1_preceding_1_following() {
         let frame = rows_frame(FrameBound::Preceding(1), FrameBound::Following(1));
-        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), (0, 1));
-        assert_eq!(evaluate_frame_bounds(&frame, 2, 5, &[], &[]), (1, 3));
-        assert_eq!(evaluate_frame_bounds(&frame, 4, 5, &[], &[]), (3, 4));
+        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), Some((0, 1)));
+        assert_eq!(evaluate_frame_bounds(&frame, 2, 5, &[], &[]), Some((1, 3)));
+        assert_eq!(evaluate_frame_bounds(&frame, 4, 5, &[], &[]), Some((3, 4)));
     }
 
     #[test]
     fn rows_unbounded_preceding_current() {
         let frame = rows_frame(FrameBound::UnboundedPreceding, FrameBound::CurrentRow);
-        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), (0, 0));
-        assert_eq!(evaluate_frame_bounds(&frame, 3, 5, &[], &[]), (0, 3));
+        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), Some((0, 0)));
+        assert_eq!(evaluate_frame_bounds(&frame, 3, 5, &[], &[]), Some((0, 3)));
     }
 
     #[test]
     fn rows_current_unbounded_following() {
         let frame = rows_frame(FrameBound::CurrentRow, FrameBound::UnboundedFollowing);
-        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), (0, 4));
-        assert_eq!(evaluate_frame_bounds(&frame, 4, 5, &[], &[]), (4, 4));
+        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), Some((0, 4)));
+        assert_eq!(evaluate_frame_bounds(&frame, 4, 5, &[], &[]), Some((4, 4)));
     }
 
     // RANGE ──────────────────────────────────────────────────────────────────
@@ -277,11 +304,20 @@ mod tests {
         let vals = num_vals(&[1, 1, 2, 3]);
         let frame = range_frame(FrameBound::UnboundedPreceding, FrameBound::CurrentRow);
         // pos 0: start=0, end=last peer at val 1 = idx 1
-        assert_eq!(evaluate_frame_bounds(&frame, 0, 4, &vals, &[]), (0, 1));
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 0, 4, &vals, &[]),
+            Some((0, 1))
+        );
         // pos 1: same group
-        assert_eq!(evaluate_frame_bounds(&frame, 1, 4, &vals, &[]), (0, 1));
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 1, 4, &vals, &[]),
+            Some((0, 1))
+        );
         // pos 2: val 2, no peer
-        assert_eq!(evaluate_frame_bounds(&frame, 2, 4, &vals, &[]), (0, 2));
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 2, 4, &vals, &[]),
+            Some((0, 2))
+        );
     }
 
     #[test]
@@ -291,8 +327,10 @@ mod tests {
         // RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING
         let frame = range_frame(FrameBound::Preceding(10), FrameBound::Following(10));
         // pos=1 (val=20): includes vals in [10, 30] → indices 0..=2
-        let (s, e) = evaluate_frame_bounds(&frame, 1, 5, &vals, &[]);
-        assert!(s == 0 && e == 2, "got ({s},{e})");
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 1, 5, &vals, &[]),
+            Some((0, 2))
+        );
     }
 
     // GROUPS ─────────────────────────────────────────────────────────────────
@@ -313,15 +351,67 @@ mod tests {
 
         // pos=0 (group 0): frame spans groups max(0-1,0)=0 to min(0+1,2)=1
         //   → rows with group 0 or 1 → idx 0..=2
-        let (s, e) = evaluate_frame_bounds(&frame, 0, 5, &vals, &pg);
-        assert_eq!((s, e), (0, 2), "pos=0");
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 0, 5, &vals, &pg),
+            Some((0, 2)),
+            "pos=0"
+        );
 
         // pos=2 (group 1): frame spans groups 0 to 2 → idx 0..=4
-        let (s, e) = evaluate_frame_bounds(&frame, 2, 5, &vals, &pg);
-        assert_eq!((s, e), (0, 4), "pos=2");
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 2, 5, &vals, &pg),
+            Some((0, 4)),
+            "pos=2"
+        );
 
         // pos=4 (group 2): frame spans groups 1 to 2 → idx 2..=4
-        let (s, e) = evaluate_frame_bounds(&frame, 4, 5, &vals, &pg);
-        assert_eq!((s, e), (2, 4), "pos=4");
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 4, 5, &vals, &pg),
+            Some((2, 4)),
+            "pos=4"
+        );
+    }
+
+    #[test]
+    fn inverted_and_u64_max_following_bounds_do_not_overflow() {
+        let vals = num_vals(&[1, 1, 2, 3]);
+        let pg = build_peer_groups(&vals);
+
+        let inverted_groups = groups_frame(FrameBound::Following(1), FrameBound::CurrentRow);
+        assert_eq!(
+            evaluate_frame_bounds(&inverted_groups, 0, 4, &vals, &pg),
+            None
+        );
+
+        let rows_u64_max_end = rows_frame(FrameBound::CurrentRow, FrameBound::Following(u64::MAX));
+        assert_eq!(
+            evaluate_frame_bounds(&rows_u64_max_end, 1, 4, &[], &[]),
+            Some((1, 3))
+        );
+
+        let rows_u64_max_both = rows_frame(
+            FrameBound::Following(u64::MAX),
+            FrameBound::Following(u64::MAX),
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&rows_u64_max_both, 1, 4, &[], &[]),
+            None
+        );
+
+        let groups_u64_max_end =
+            groups_frame(FrameBound::CurrentRow, FrameBound::Following(u64::MAX));
+        assert_eq!(
+            evaluate_frame_bounds(&groups_u64_max_end, 2, 4, &vals, &pg),
+            Some((2, 3))
+        );
+
+        let groups_u64_max_both = groups_frame(
+            FrameBound::Following(u64::MAX),
+            FrameBound::Following(u64::MAX),
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&groups_u64_max_both, 0, 4, &vals, &pg),
+            None
+        );
     }
 }
