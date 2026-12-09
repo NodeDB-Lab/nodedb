@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Wire tests verifying `GRANT` and `REVOKE ... ON DATABASE` refuse foreign-tenant
-//! grantees (`42704`) and superuser targets (`42501`) for non-superusers.
+//! Wire tests verifying `GRANT` and `REVOKE ... ON DATABASE` require
+//! `DatabaseOwner(db)`, `ClusterAdmin`, or `Superuser`, and refuse
+//! foreign-tenant grantees (`42704`) and superuser targets (`42501`) for
+//! non-superusers.
 
 use crate::harness::TestServer;
 
@@ -55,6 +57,44 @@ async fn grant_and_revoke_on_database_refuse_other_tenant_and_superuser_for_tena
         .await
         .unwrap();
 
+    let (admin_a, h_admin) = server.connect_as("dbg_admin_a", &ta_cred).await.unwrap();
+
+    // Bare tenant_admin (not database_owner / cluster_admin) cannot grant on a database.
+    assert_eq!(
+        err_sqlstate(
+            &admin_a,
+            "GRANT ALL ON DATABASE dbg_scope_db TO dbg_local_a"
+        )
+        .await,
+        "42501"
+    );
+    drop(admin_a);
+    h_admin.abort();
+
+    // Database privilege grants (`GRANT ALL ON DATABASE`) grant database access,
+    // not ownership, so dbg_admin_a still cannot delegate grants to others.
+    server
+        .exec("GRANT ALL ON DATABASE dbg_scope_db TO dbg_admin_a")
+        .await
+        .unwrap();
+    let (admin_a, h_admin) = server.connect_as("dbg_admin_a", &ta_cred).await.unwrap();
+    assert_eq!(
+        err_sqlstate(
+            &admin_a,
+            "GRANT ALL ON DATABASE dbg_scope_db TO dbg_local_a"
+        )
+        .await,
+        "42501"
+    );
+    drop(admin_a);
+    h_admin.abort();
+
+    // Promote dbg_admin_a to cluster_admin (non-superuser, tenant 2) so
+    // require_database_owner_or_higher passes; reconnect to load the new role.
+    server
+        .exec("GRANT ROLE cluster_admin TO dbg_admin_a")
+        .await
+        .unwrap();
     let (admin_a, h_admin) = server.connect_as("dbg_admin_a", &ta_cred).await.unwrap();
 
     for sql in [

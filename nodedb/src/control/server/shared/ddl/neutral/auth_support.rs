@@ -6,6 +6,10 @@
 //!
 //! Errors are the protocol-neutral [`DdlError`].
 
+use nodedb_types::error::sqlstate;
+use nodedb_types::id::DatabaseId;
+
+use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredUser;
 use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity, Role};
 use crate::control::state::SharedState;
@@ -43,24 +47,72 @@ pub(super) fn is_superuser_role(role: &Role) -> bool {
         || matches!(role, Role::Custom(name) if name.eq_ignore_ascii_case("superuser"))
 }
 
+/// True when `role` names the built-in cluster_admin role (case-insensitive).
+pub(super) fn is_cluster_admin_role(role: &Role) -> bool {
+    matches!(role, Role::ClusterAdmin)
+        || matches!(role, Role::Custom(name) if name.eq_ignore_ascii_case("cluster_admin"))
+}
+
 /// True when `user` carries the superuser authority or role.
 pub(super) fn is_stored_superuser(user: &StoredUser) -> bool {
     user.is_superuser || user.roles.iter().any(|r| is_superuser_role(&parse_role(r)))
 }
 
-/// Refuse the superuser role unless the caller is superuser. Same rule as
-/// `GRANT superuser`. Returns SQLSTATE 42501.
+/// Refuse assigning or revoking the superuser or cluster_admin role unless the
+/// caller is superuser. Returns SQLSTATE 42501.
 pub(super) fn require_superuser_for_role(
     identity: &AuthenticatedIdentity,
     role: &Role,
 ) -> Result<(), DdlError> {
-    if is_superuser_role(role) && !identity.is_superuser {
-        return Err(DdlError::new(
-            "42501",
-            "permission denied: only superuser can assign the superuser role",
-        ));
+    if !identity.is_superuser {
+        if is_superuser_role(role) {
+            return Err(DdlError::new(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: only superuser can assign the superuser role",
+            ));
+        }
+        if is_cluster_admin_role(role) {
+            return Err(DdlError::new(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: only superuser can assign the cluster_admin role",
+            ));
+        }
     }
     Ok(())
+}
+
+/// Require `DatabaseOwner(db)`, `ClusterAdmin`, or `Superuser`.
+///
+/// Accepts `Option<DatabaseId>` so callers authorize before revealing whether
+/// the target database exists. Emits `AuditEvent::PermissionDenied` and returns
+/// SQLSTATE 42501 on denial.
+pub(super) fn require_database_owner_or_higher(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    db_id: Option<DatabaseId>,
+    action: &str,
+) -> Result<(), DdlError> {
+    let allowed = identity.is_superuser
+        || identity.has_cluster_admin()
+        || db_id.is_some_and(|id| identity.is_database_owner(id));
+    if allowed {
+        Ok(())
+    } else {
+        state.audit_record_with_db(
+            AuditEvent::PermissionDenied,
+            Some(identity.tenant_id),
+            db_id,
+            &identity.username,
+            action,
+        );
+        Err(DdlError::new(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            format!(
+                "permission denied: {action} requires database_owner of this database, \
+                 cluster_admin, or superuser"
+            ),
+        ))
+    }
 }
 
 /// Refuse managing or altering a superuser account unless the caller is superuser.
@@ -255,5 +307,124 @@ mod tests {
         );
         assert!(require_superuser_for_target(&ta, &regular, "alter").is_ok());
         assert!(require_superuser_for_target(&su, &su_by_flag, "alter").is_ok());
+    }
+
+    #[test]
+    fn require_superuser_for_role_blocks_cluster_admin_and_superuser() {
+        let ta = AuthenticatedIdentity::new_regular(
+            10,
+            "ta",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::TenantAdmin],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+        let ta_and_ca = AuthenticatedIdentity::new_regular(
+            11,
+            "ta_ca",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::TenantAdmin, Role::ClusterAdmin],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+        let su = AuthenticatedIdentity::new_internal_service(
+            1,
+            "nodedb",
+            TenantId::new(0),
+            vec![Role::Superuser],
+            true,
+            None,
+            AuthenticatedIdentity::default_database_set(true),
+        );
+
+        for name in ["superuser", "SUPERUSER", "cluster_admin", "CLUSTER_ADMIN"] {
+            let role = parse_role(name);
+            for caller in [&ta, &ta_and_ca] {
+                let err = require_superuser_for_role(caller, &role)
+                    .expect_err("non-superuser must not assign or revoke privileged role");
+                assert_eq!(err.sqlstate, "42501");
+            }
+            assert!(require_superuser_for_role(&su, &role).is_ok());
+        }
+        assert!(require_superuser_for_role(&ta, &parse_role("readwrite")).is_ok());
+    }
+
+    #[test]
+    fn require_database_owner_or_higher_enforces_database_scope() {
+        use crate::bridge::dispatch::Dispatcher;
+        use crate::wal::WalManager;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("auth-support.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 16);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+
+        let db2 = DatabaseId::new(2);
+        let db3 = DatabaseId::new(3);
+        let ta = AuthenticatedIdentity::new_regular(
+            10,
+            "ta",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::TenantAdmin],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+        let owner_db2 = AuthenticatedIdentity::new_regular(
+            11,
+            "owner2",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::DatabaseOwner(db2)],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+        let ca = AuthenticatedIdentity::new_regular(
+            12,
+            "ca",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::ClusterAdmin],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+        let su = AuthenticatedIdentity::new_internal_service(
+            1,
+            "su",
+            TenantId::new(0),
+            vec![Role::Superuser],
+            true,
+            None,
+            AuthenticatedIdentity::default_database_set(true),
+        );
+
+        assert_eq!(
+            require_database_owner_or_higher(&state, &ta, Some(db2), "grant on db")
+                .expect_err("bare tenant_admin denied")
+                .sqlstate,
+            "42501"
+        );
+        assert_eq!(
+            require_database_owner_or_higher(&state, &owner_db2, Some(db3), "grant on db")
+                .expect_err("owner of other db denied")
+                .sqlstate,
+            "42501"
+        );
+        assert_eq!(
+            require_database_owner_or_higher(&state, &owner_db2, None, "grant on db")
+                .expect_err("owner denied on unresolved db without leaking existence")
+                .sqlstate,
+            "42501"
+        );
+        assert!(
+            require_database_owner_or_higher(&state, &owner_db2, Some(db2), "grant on db").is_ok()
+        );
+        assert!(require_database_owner_or_higher(&state, &ca, Some(db2), "grant on db").is_ok());
+        assert!(require_database_owner_or_higher(&state, &su, Some(db2), "grant on db").is_ok());
     }
 }
