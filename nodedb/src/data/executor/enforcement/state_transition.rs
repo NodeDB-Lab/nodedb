@@ -26,22 +26,37 @@ pub fn check_state_transitions(
     let new_obj = new_doc.as_object();
 
     for constraint in constraints {
-        let old_val = old_obj
-            .and_then(|o| o.get(&constraint.column))
-            .and_then(|v| v.as_str());
-        let new_val = new_obj
-            .and_then(|o| o.get(&constraint.column))
-            .and_then(|v| v.as_str());
+        let old_raw = old_obj.and_then(|o| o.get(&constraint.column));
+        let new_raw = new_obj.and_then(|o| o.get(&constraint.column));
 
-        // If neither document has the constrained column, skip.
-        let (Some(old_str), Some(new_str)) = (old_val, new_val) else {
-            continue;
-        };
-
-        // If the value didn't change, no transition — skip.
-        if old_str == new_str {
+        // Untouched column (absent in both, identical value, or null -> null).
+        if old_raw == new_raw {
             continue;
         }
+
+        let Some(old_str) = old_raw.and_then(|v| v.as_str()) else {
+            return Err(ErrorCode::StateTransitionViolation {
+                collection: collection.to_string(),
+                detail: format!(
+                    "constraint '{}': cannot transition column '{}' from non-string or null state {}",
+                    constraint.name,
+                    constraint.column,
+                    format_raw_state(old_raw)
+                ),
+            });
+        };
+        let Some(new_str) = new_raw.and_then(|v| v.as_str()) else {
+            return Err(ErrorCode::StateTransitionViolation {
+                collection: collection.to_string(),
+                detail: format!(
+                    "constraint '{}': cannot transition column '{}' from '{}' to non-string or null state {}",
+                    constraint.name,
+                    constraint.column,
+                    old_str,
+                    format_raw_state(new_raw)
+                ),
+            });
+        };
 
         // Find a matching transition rule.
         let matching_rule = constraint
@@ -79,6 +94,10 @@ pub fn check_state_transitions(
     }
 
     Ok(())
+}
+
+fn format_raw_state(raw: Option<&serde_json::Value>) -> String {
+    raw.map_or_else(|| "<absent>".to_string(), ToString::to_string)
 }
 
 #[cfg(test)]
@@ -188,5 +207,65 @@ mod tests {
         let old = serde_json::json!({"status": "draft"});
         let new = serde_json::json!({"status": "anything"});
         assert!(check_state_transitions("invoices", &[], &old, &new, &[]).is_ok());
+    }
+
+    #[test]
+    fn untouched_null_column_passes_partial_update() {
+        let c = invoice_constraint();
+        let old = serde_json::json!({"status": null, "amount": 100});
+        let new = serde_json::json!({"status": null, "amount": 200});
+        assert!(check_state_transitions("invoices", &[c], &old, &new, &[]).is_ok());
+    }
+
+    #[test]
+    fn setting_null_or_removing_constrained_column_is_rejected() {
+        let c = invoice_constraint();
+        let old = serde_json::json!({"status": "submitted"});
+        let to_null = serde_json::json!({"status": null});
+        let to_absent = serde_json::json!({"amount": 200});
+
+        assert!(matches!(
+            check_state_transitions("invoices", std::slice::from_ref(&c), &old, &to_null, &[]),
+            Err(ErrorCode::StateTransitionViolation { .. })
+        ));
+        assert!(matches!(
+            check_state_transitions("invoices", &[c], &old, &to_absent, &[]),
+            Err(ErrorCode::StateTransitionViolation { .. })
+        ));
+    }
+
+    #[test]
+    fn transitioning_from_null_or_absent_or_non_string_is_rejected() {
+        let c = invoice_constraint();
+        for (old, new) in [
+            (
+                serde_json::json!({"status": null}),
+                serde_json::json!({"status": "submitted"}),
+            ),
+            (
+                serde_json::json!({"amount": 10}),
+                serde_json::json!({"status": "draft"}),
+            ),
+            (
+                serde_json::json!({"status": 1}),
+                serde_json::json!({"status": "submitted"}),
+            ),
+            (
+                serde_json::json!({"status": "draft"}),
+                serde_json::json!({"status": 2}),
+            ),
+            (
+                serde_json::json!({"status": true}),
+                serde_json::json!({"status": "cancelled"}),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    check_state_transitions("invoices", std::slice::from_ref(&c), &old, &new, &[]),
+                    Err(ErrorCode::StateTransitionViolation { .. })
+                ),
+                "transition from {old} to {new} must be rejected"
+            );
+        }
     }
 }
