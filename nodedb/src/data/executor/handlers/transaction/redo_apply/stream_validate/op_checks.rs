@@ -4,16 +4,16 @@
 //!
 //! In whole-record order these are: the stamp raise to the stream's floor,
 //! the clone-copy probe, the document row image, the collection checks, the
-//! KV row image and the snapshot writes. Each offers its error under its
-//! rank, and work whose rank cannot replace the kept error is skipped. The
-//! arms see the raised op with the rest of its batch.
+//! KV row image, KV `CHECK` constraints and the snapshot writes. Each offers
+//! its error under its rank, and work whose rank cannot replace the kept error
+//! is skipped. The arms see the raised op with the rest of its batch.
 //!
 //! The walk also keeps what the install reads of the op once its arms ran:
 //! the collection of a document op the install writes, the prior image of
 //! each KV key, a node-label delta, the load a timeseries op adds, and the
 //! cells an array op writes.
 
-use nodedb_physical::physical_plan::PinnedWrite;
+use nodedb_physical::physical_plan::{PinnedWrite, RedoOrigin};
 
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
@@ -23,7 +23,7 @@ use crate::wal::RedoSubRecord;
 use super::super::clone_copy::clone_probe_unreadable;
 use super::super::config_pins::check_written_pinned;
 use super::super::passes::final_refusal;
-use super::super::sub_ops::{RedoDocOp, document_op, kv_op, label_op};
+use super::super::sub_ops::{RedoDocOp, RedoKvOp, document_op, kv_op, label_op};
 use super::super::validate::check_kv_row_image;
 use super::collection::post_state_failed;
 use super::op_keys::add_sub_record_keys;
@@ -90,6 +90,23 @@ impl CoreLoop {
             {
                 walk.verdict
                     .offer(Rank::KvRowImage(op), ErrorCode::from(error));
+            }
+            if input.origin == RedoOrigin::Commit
+                && walk.verdict.admits(&Rank::KvCheck(op))
+                && let RedoKvOp::Put {
+                    collection,
+                    key,
+                    value,
+                } = &kv
+                && let Err(code) = self.check_kv_constraints(
+                    input.task.request.database_id.as_u64(),
+                    input.tid,
+                    collection,
+                    value,
+                    key,
+                )
+            {
+                walk.verdict.offer(Rank::KvCheck(op), code);
             }
             // Every image reads before any write of the install.
             let database_id = input.task.request.database_id.as_u64();
