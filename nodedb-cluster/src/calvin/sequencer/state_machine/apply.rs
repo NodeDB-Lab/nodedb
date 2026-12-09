@@ -152,13 +152,16 @@ impl SequencerStateMachine {
                 }),
             ),
             // The owning vShard's scheduler installs the SHARED lock.
-            SequencerEntry::ReserveRead { owner, vshard, key } => self.forward_reservation(
-                index,
-                vshard,
-                owner,
-                SchedulerInput::Reserve { owner, key },
-                "read reservation",
-            ),
+            SequencerEntry::ReserveRead { owner, vshard, key } => {
+                self.note_reservation(owner);
+                self.forward_reservation(
+                    index,
+                    vshard,
+                    owner,
+                    SchedulerInput::Reserve { owner, key },
+                    "read reservation",
+                );
+            }
             // The owning vShard's scheduler releases every shared lock of `owner`.
             SequencerEntry::ReleaseReservation {
                 owner,

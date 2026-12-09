@@ -77,12 +77,15 @@ pub struct SequencerService {
     /// and discards it so awaiting callers fall back to plain OCC.
     pub(super) reservation_receiver: ReservationInboxReceiver,
     /// The next position to mint in the reservation band for `reservation_epoch`.
-    /// Reset to [`RESERVATION_POSITION_BAND`] whenever the current epoch advances
-    /// so minted positions stay small and unique within each epoch.
-    pub(super) next_reservation_position: u32,
-    /// The epoch `next_reservation_position` is counting within. When it lags
-    /// the tick's epoch, the band counter is reset before the next mint.
-    pub(super) reservation_epoch: u64,
+    /// Seeded from committed `ReserveRead` history in [`SequencerStateMachine`]
+    /// on every leader/term seed and epoch transition so a leader change or
+    /// restart never re-mints an already-issued `(epoch, position)`. `None` once
+    /// the band for `reservation_epoch` is exhausted.
+    pub(super) next_reservation_position: Option<u32>,
+    /// The epoch `next_reservation_position` is counting within, or `None`
+    /// before the first reservation seed. When it lags the tick's epoch, the
+    /// band counter is re-seeded from the state machine before the next mint.
+    pub(super) reservation_epoch: Option<u64>,
     /// The next epoch to mint and the sequencer term it was seeded in, or
     /// `None` until the seed has been derived.
     ///
@@ -156,8 +159,8 @@ impl SequencerService {
             multi_raft,
             inbox_receiver: inbox,
             reservation_receiver: reservations,
-            next_reservation_position: RESERVATION_POSITION_BAND,
-            reservation_epoch: 0,
+            next_reservation_position: Some(RESERVATION_POSITION_BAND),
+            reservation_epoch: None,
             current_epoch: None,
             last_proposed_index: 0,
             last_minted_ms: None,
@@ -631,7 +634,7 @@ pub(super) mod tests {
         pub(in crate::calvin::sequencer::service) inbox: Inbox,
         /// Kept alive so the service's receiver stays open, and used directly by
         /// the tests that submit reservation requests to a leader tick.
-        reservations: ReservationInbox,
+        pub(in crate::calvin::sequencer::service) reservations: ReservationInbox,
         _verdict_tx: mpsc::Sender<(TxnId, VerdictOutcome)>,
         _dir: tempfile::TempDir,
     }

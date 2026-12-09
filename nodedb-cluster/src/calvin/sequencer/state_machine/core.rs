@@ -54,6 +54,11 @@ pub struct SequencerStateMachine {
     /// has been applied yet (using `u64::MAX` avoids a separate `Option` and
     /// makes the "nothing applied" state explicit).
     pub(super) last_applied_epoch: u64,
+    /// Highest `(epoch, position)` reservation owner observed in an applied
+    /// `ReserveRead` entry (or restored from a snapshot). Used to seed
+    /// `SequencerService`'s reservation band strictly above committed history
+    /// across leader changes and restarts.
+    pub(super) last_reservation: Option<(u64, u32)>,
     /// The highest `epoch_system_ms` of an epoch batch applied here, or
     /// `None` before the first one. Log replay rebuilds it, so a leader that
     /// seeds from it after a restart or a leader change never mints an epoch
@@ -146,6 +151,7 @@ impl SequencerStateMachine {
     ) -> Self {
         Self {
             last_applied_epoch: NOT_YET_APPLIED,
+            last_reservation: None,
             last_epoch_system_ms: None,
             last_committed_index: NOT_YET_APPLIED,
             vshard_senders,

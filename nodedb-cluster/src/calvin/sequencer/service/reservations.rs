@@ -8,7 +8,7 @@ use crate::calvin::sequencer::entry::SequencerEntry;
 use crate::calvin::sequencer::reservation_inbox::ReservationRequest;
 use crate::calvin::types::TxnIdWire;
 
-use super::core::{RESERVATION_POSITION_BAND, SequencerService};
+use super::core::SequencerService;
 
 impl SequencerService {
     /// Service every pending hot-key read-reservation request.
@@ -64,30 +64,33 @@ impl SequencerService {
                                 drop(reply);
                                 continue;
                             };
-                            // Reset the band counter when the epoch advances so
-                            // positions stay small and unique within each epoch.
-                            if self.reservation_epoch != epoch {
-                                self.reservation_epoch = epoch;
-                                self.next_reservation_position = RESERVATION_POSITION_BAND;
+                            // Sync the band counter from Raft-replicated state
+                            // whenever entering a new epoch so positions stay
+                            // strictly above any committed reservation even if
+                            // no EpochBatch advanced `last_applied_epoch`.
+                            if self.reservation_epoch != Some(epoch) {
+                                let sm_next = self
+                                    .state_machine
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .next_reservation_position(epoch);
+                                self.sync_reservation_seed(epoch, sm_next);
                             }
-                            let position = self.next_reservation_position;
-                            match self.next_reservation_position.checked_add(1) {
-                                Some(n) => self.next_reservation_position = n,
-                                None => {
-                                    // Band exhausted within one epoch (pathological:
-                                    // 2^31 reservations with no committed txn to
-                                    // advance the epoch). Refuse rather than wrap
-                                    // into the batch band; dropping `reply` degrades
-                                    // the caller to OCC.
-                                    warn!(
-                                        epoch,
-                                        "reservation band exhausted within epoch; \
-                                         refusing reservation, caller falls back to OCC"
-                                    );
-                                    drop(reply);
-                                    continue;
-                                }
-                            }
+                            let Some(position) = self.next_reservation_position else {
+                                // Band exhausted within one epoch (pathological:
+                                // 2^31 reservations with no committed txn to
+                                // advance the epoch). Refuse rather than wrap
+                                // into the batch band; dropping `reply` degrades
+                                // the caller to OCC.
+                                warn!(
+                                    epoch,
+                                    "reservation band exhausted within epoch; \
+                                     refusing reservation, caller falls back to OCC"
+                                );
+                                drop(reply);
+                                continue;
+                            };
+                            self.next_reservation_position = position.checked_add(1);
                             TxnIdWire { epoch, position }
                         }
                     };
@@ -121,5 +124,177 @@ impl SequencerService {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::core::RESERVATION_POSITION_BAND;
+    use super::super::core::tests::{Harness, elect, make_harness};
+    use crate::calvin::sequencer::config::SEQUENCER_GROUP_ID;
+    use crate::calvin::sequencer::entry::SequencerEntry;
+    use crate::calvin::types::{LockKeyWire, TxnIdWire};
+
+    fn sample_key(suffix: &[u8]) -> LockKeyWire {
+        LockKeyWire::Kv {
+            collection: "sessions".to_owned(),
+            key: suffix.to_vec(),
+        }
+    }
+
+    fn flush_raft_and_apply(harness: &Harness) -> Vec<(u64, Vec<u8>)> {
+        let mut applied_entries = Vec::new();
+        for _ in 0..2 {
+            let mut mr = harness.multi_raft.lock().unwrap_or_else(|p| p.into_inner());
+            mr.tick().expect("tick");
+            mr.wait_all_durable_blocking().expect("durable");
+            let ready = mr.tick().expect("tick after durable");
+            for (gid, group_ready) in ready.groups {
+                if gid != SEQUENCER_GROUP_ID {
+                    continue;
+                }
+                let mut sm = harness
+                    .state_machine
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                for entry in &group_ready.committed_entries {
+                    if !entry.data.is_empty() {
+                        sm.apply(entry.index, &entry.data);
+                        applied_entries.push((entry.index, entry.data.clone()));
+                    }
+                }
+                if let Some(last) = group_ready.committed_entries.last() {
+                    mr.advance_applied(gid, last.index)
+                        .expect("advance applied");
+                }
+            }
+        }
+        applied_entries
+    }
+
+    /// Two sessions must never receive the same reservation ID across a
+    /// leader change or restart even when no `EpochBatch` committed to advance
+    /// `last_applied_epoch`.
+    #[test]
+    fn reservation_ids_never_collide_across_leader_change_or_restart() {
+        let mut leader1 = make_harness();
+        elect(&leader1.multi_raft);
+        flush_raft_and_apply(&leader1);
+
+        let rx1 = leader1
+            .reservations
+            .submit_reserve(sample_key(b"k1"), 1, None)
+            .expect("enqueue r1");
+        leader1.service.tick();
+        let r1 = rx1.blocking_recv().expect("r1 minted");
+        assert_eq!(r1.epoch, 0);
+        assert_eq!(r1.position, RESERVATION_POSITION_BAND);
+        let committed = flush_raft_and_apply(&leader1);
+
+        // No EpochBatch committed, so `last_applied_epoch` is still None.
+        assert_eq!(
+            leader1
+                .state_machine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .last_applied_epoch(),
+            None
+        );
+
+        // Leader change / restart: a fresh SequencerService replays committed
+        // entries from the Raft log and must mint strictly above `r1`.
+        let mut leader2 = make_harness();
+        elect(&leader2.multi_raft);
+        flush_raft_and_apply(&leader2);
+        {
+            let mut sm = leader2
+                .state_machine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let base = sm.current_committed_index().unwrap_or(0);
+            for (offset, (_idx, bytes)) in committed.iter().enumerate() {
+                sm.apply(base + offset as u64 + 1, bytes);
+            }
+        }
+
+        let rx2 = leader2
+            .reservations
+            .submit_reserve(sample_key(b"k2"), 1, None)
+            .expect("enqueue r2");
+        leader2.service.tick();
+        let r2 = rx2.blocking_recv().expect("r2 minted");
+        assert_eq!(r2.epoch, r1.epoch);
+        assert_ne!(r1, r2);
+        assert!(r2.position > r1.position);
+
+        // Snapshot restore into a third restarted leader also advances past r2.
+        let snapshot = {
+            let mut sm = leader2
+                .state_machine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let next_idx = sm.current_committed_index().unwrap_or(0) + 1;
+            let bytes = zerompk::to_msgpack_vec(&SequencerEntry::ReserveRead {
+                owner: r2,
+                vshard: 1,
+                key: sample_key(b"k2"),
+            })
+            .expect("encode");
+            sm.apply(next_idx, &bytes);
+            sm.capture_snapshot(next_idx)
+        };
+        let mut leader3 = make_harness();
+        elect(&leader3.multi_raft);
+        flush_raft_and_apply(&leader3);
+        {
+            let mut sm = leader3
+                .state_machine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let bytes = snapshot.encode().expect("encode");
+            let decoded =
+                crate::calvin::sequencer::state_machine::SequencerSnapshot::decode(&bytes)
+                    .expect("decode");
+            sm.restore_snapshot(decoded);
+        }
+        let rx3 = leader3
+            .reservations
+            .submit_reserve(sample_key(b"k3"), 1, None)
+            .expect("enqueue r3");
+        leader3.service.tick();
+        let r3 = rx3.blocking_recv().expect("r3 minted");
+        assert_eq!(r3.epoch, r2.epoch);
+        assert!(r3.position > r2.position);
+    }
+
+    #[test]
+    fn exhausted_reservation_band_refuses_mint_and_degrades_to_occ() {
+        let mut harness = make_harness();
+        elect(&harness.multi_raft);
+        flush_raft_and_apply(&harness);
+        {
+            let mut sm = harness
+                .state_machine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let idx = sm.current_committed_index().unwrap_or(0) + 1;
+            let bytes = zerompk::to_msgpack_vec(&SequencerEntry::ReserveRead {
+                owner: TxnIdWire {
+                    epoch: 0,
+                    position: u32::MAX,
+                },
+                vshard: 1,
+                key: sample_key(b"max"),
+            })
+            .expect("encode");
+            sm.apply(idx, &bytes);
+        }
+
+        let rx = harness
+            .reservations
+            .submit_reserve(sample_key(b"overflow"), 1, None)
+            .expect("enqueue");
+        harness.service.tick();
+        assert!(rx.blocking_recv().is_err());
     }
 }

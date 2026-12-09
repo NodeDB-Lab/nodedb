@@ -64,9 +64,25 @@ impl SequencerService {
             return Some(cursor.next);
         }
         self.current_epoch = None;
-        let cursor = derive_epoch_seed(self.node_id, &self.multi_raft, &self.state_machine)?;
+        let (cursor, sm_next_resv) =
+            derive_epoch_seed(self.node_id, &self.multi_raft, &self.state_machine)?;
+        self.sync_reservation_seed(cursor.next, sm_next_resv);
         self.current_epoch = Some(cursor);
         Some(cursor.next)
+    }
+
+    /// Advance the reservation band counter for `epoch` to at least `sm_next`,
+    /// which comes from the replayed `SequencerStateMachine`.
+    pub(super) fn sync_reservation_seed(&mut self, epoch: u64, sm_next: Option<u32>) {
+        if self.reservation_epoch != Some(epoch) {
+            self.reservation_epoch = Some(epoch);
+            self.next_reservation_position = sm_next;
+        } else {
+            self.next_reservation_position = match (self.next_reservation_position, sm_next) {
+                (Some(local), Some(sm)) => Some(local.max(sm)),
+                (None, _) | (_, None) => None,
+            };
+        }
     }
 
     /// Record that `next` is the next epoch to mint in the cursor's term.
@@ -176,7 +192,7 @@ pub(super) fn derive_epoch_seed(
     node_id: u64,
     multi_raft: &Mutex<MultiRaft>,
     state_machine: &Mutex<SequencerStateMachine>,
-) -> Option<EpochCursor> {
+) -> Option<(EpochCursor, Option<u32>)> {
     // Read the Raft-side watermarks and release the lock before taking the
     // state machine's: the two are never held together anywhere, and this
     // is the only site that needs both.
@@ -218,6 +234,7 @@ pub(super) fn derive_epoch_seed(
         return None;
     }
     let epoch = state_machine.next_epoch();
+    let next_reservation_position = state_machine.next_reservation_position(epoch);
     drop(state_machine);
 
     info!(
@@ -228,7 +245,7 @@ pub(super) fn derive_epoch_seed(
         ?history,
         "sequencer epoch seed derived from the replayed sequencer log"
     );
-    Some(EpochCursor { term, next: epoch })
+    Some((EpochCursor { term, next: epoch }, next_reservation_position))
 }
 
 #[cfg(test)]
