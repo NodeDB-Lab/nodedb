@@ -146,6 +146,7 @@ impl VectorCollection {
                     Some(old)
                 }
             });
+            self.payload.remap(base_id, &id_map);
             let global_keys: Vec<u32> = self
                 .surrogate_map
                 .keys()
@@ -329,5 +330,120 @@ mod tests {
             "every multi-vector document is listed, the one-vector one included; \
              the single-vector row is not"
         );
+    }
+
+    #[test]
+    fn compact_remaps_payload_indexes_for_filtered_search() {
+        use super::super::payload_index::FilterPredicate;
+        use crate::distance::DistanceMetric;
+        use crate::test_support::{build_now, test_memory};
+
+        let params = HnswParams {
+            metric: DistanceMetric::L2,
+            ..HnswParams::default()
+        };
+        let mut coll = VectorCollection::with_seal_threshold(2, params, 4);
+        coll.payload.add_index("tag", PayloadIndexKind::Equality);
+        coll.payload.add_index("score", PayloadIndexKind::Range);
+
+        let sealed_rows = [
+            ([10.0_f32, 0.0], 101_u32, "drop_only", -5.0_f64),
+            ([0.1, 0.0], 102, "keep", -1.0),
+            ([5.0, 0.0], 103, "drop_shared", 2.0),
+            ([0.2, 0.0], 104, "keep", 3.0),
+        ];
+        for (vec, surr, tag, score) in sealed_rows {
+            let id = coll
+                .insert_with_surrogate(vec.to_vec(), Surrogate::new(surr))
+                .unwrap();
+            let fields = HashMap::from([
+                ("tag".to_string(), Value::String(tag.to_string())),
+                ("score".to_string(), Value::Float(score)),
+            ]);
+            coll.payload.insert_row(id, &fields);
+        }
+
+        let req = coll
+            .seal("k", test_memory())
+            .expect("seal threshold reached");
+        assert!(
+            coll.complete_build(req.segment_id, build_now(&req))
+                .installed()
+        );
+
+        // Growing segment vector (global id = 4) must remain unaffected by sealed remap.
+        let g_id = coll
+            .insert_with_surrogate(vec![0.3, 0.0], Surrogate::new(105))
+            .unwrap();
+        coll.payload.insert_row(
+            g_id,
+            &HashMap::from([
+                ("tag".to_string(), Value::String("keep".to_string())),
+                ("score".to_string(), Value::Float(4.0)),
+            ]),
+        );
+
+        // Delete sealed nodes 0 and 2 so surviving sealed nodes shift from local 1,3 -> 0,1.
+        assert!(coll.delete(0));
+        assert!(coll.delete(2));
+        assert_eq!(coll.compact(), 2);
+
+        // Deleted key with no remaining nodes was pruned.
+        let (dropped_hits, applied) = coll
+            .search_with_payload_filter(
+                &[0.0, 0.0],
+                10,
+                64,
+                &FilterPredicate::Eq {
+                    field: "tag".to_string(),
+                    value: Value::String("drop_only".to_string()),
+                },
+            )
+            .unwrap();
+        assert!(applied);
+        assert!(dropped_hits.is_empty());
+
+        // Equality filter finds remapped sealed nodes (102, 104) and untouched growing node (105).
+        let (keep_hits, applied) = coll
+            .search_with_payload_filter(
+                &[0.0, 0.0],
+                10,
+                64,
+                &FilterPredicate::Eq {
+                    field: "tag".to_string(),
+                    value: Value::String("keep".to_string()),
+                },
+            )
+            .unwrap();
+        assert!(applied);
+        let mut keep_surrogates: Vec<u32> = keep_hits
+            .iter()
+            .map(|r| coll.get_surrogate(r.id).unwrap().as_u32())
+            .collect();
+        keep_surrogates.sort_unstable();
+        assert_eq!(keep_surrogates, vec![102, 104, 105]);
+
+        // Cross-zero range filter [-2.0, 3.5] hits remapped sealed nodes (102 @ -1.0, 104 @ 3.0) only.
+        let (range_hits, applied) = coll
+            .search_with_payload_filter(
+                &[0.0, 0.0],
+                10,
+                64,
+                &FilterPredicate::Range {
+                    field: "score".to_string(),
+                    low: Some(Value::Float(-2.0)),
+                    low_inclusive: true,
+                    high: Some(Value::Float(3.5)),
+                    high_inclusive: true,
+                },
+            )
+            .unwrap();
+        assert!(applied);
+        let mut range_surrogates: Vec<u32> = range_hits
+            .iter()
+            .map(|r| coll.get_surrogate(r.id).unwrap().as_u32())
+            .collect();
+        range_surrogates.sort_unstable();
+        assert_eq!(range_surrogates, vec![102, 104]);
     }
 }
