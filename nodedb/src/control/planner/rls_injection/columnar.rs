@@ -63,10 +63,22 @@ pub(super) fn inject_columnar(ctx: &RlsCtx<'_>, op: &mut ColumnarOp) -> crate::R
             ctx.set_post_filters(collection, rls_filters)
         }
 
+        // Sync columnar deletes carry session provenance and an un-injected
+        // check slot; inject Origin's write policy so the Data Plane checks
+        // each target row's pre-image before deletion.
+        ColumnarOp::ResolvedDelete {
+            collection,
+            rls_write_check,
+            provenance: Some(_),
+            ..
+        } => ctx.set_write_check(collection, rls_write_check),
+
         // No injection: already decided while the writing identity was
         // live; the check slot already carries `DecidedEarlierInRequest`.
         ColumnarOp::ResolvedUpdate { .. }
-        | ColumnarOp::ResolvedDelete { .. }
+        | ColumnarOp::ResolvedDelete {
+            provenance: None, ..
+        }
         | ColumnarOp::ResolveDml { .. } => Ok(()),
 
         // Refuse: removes every row without reading one, so no image
@@ -285,6 +297,9 @@ mod tests {
                 rls_write_check, ..
             })
             | PhysicalPlan::Columnar(ColumnarOp::Delete {
+                rls_write_check, ..
+            })
+            | PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 rls_write_check, ..
             })
             | PhysicalPlan::Timeseries(TimeseriesOp::Ingest {
@@ -590,5 +605,45 @@ mod tests {
             provenance: None,
         });
         assert_write_refused(inject(&mut plan, &store), "places");
+    }
+
+    #[test]
+    fn sync_resolved_delete_receives_write_predicate_while_internal_delete_stays_untouched() {
+        let store = store_with_write_policy("events");
+        let mut sync_plan = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "events",
+            ),
+            pks: vec![nodedb_types::Value::Integer(1)],
+            system_from: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            provenance: Some(nodedb_types::sync::wire::SyncProvenance {
+                producer_id: 7,
+                epoch: 1,
+                stream_id: 2,
+                seq: 1,
+            }),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        inject(&mut sync_plan, &store).expect("sync resolved delete injection");
+        assert!(write_check(&sync_plan).has_predicate());
+
+        let mut internal_plan = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "events",
+            ),
+            pks: vec![nodedb_types::Value::Integer(1)],
+            system_from: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+            provenance: None,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let before = internal_plan.clone();
+        inject(&mut internal_plan, &store).expect("internal resolved delete untouched");
+        assert_eq!(internal_plan, before);
     }
 }
