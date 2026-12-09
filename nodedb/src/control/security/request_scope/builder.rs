@@ -676,6 +676,12 @@ mod tests {
             .risk_score
             .expect("an enabled scorer with a real peer address must stamp a score");
         assert!(score >= 0.0);
+        // Building/scoring the scope must stay read-only and must not record known_ips yet.
+        let second_scope = RequestAuthScope::builder(&identity, stores)
+            .build_for_client("10.0.0.1:5433")
+            .expect("build second client scope")
+            .into_resolved_scope();
+        assert_eq!(second_scope.auth().risk_score, Some(score));
         assert_eq!(
             scope.auth().resolve_variable("risk_score"),
             Some(serde_json::json!(score)),

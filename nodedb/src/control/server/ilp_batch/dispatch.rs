@@ -70,7 +70,7 @@ pub(crate) async fn flush_authenticated_ilp_batch(
     // being withheld.
     let request =
         ClientRequestScope::for_database(identity, state.auth_stores(), database_id, peer_addr)?;
-    crate::control::server::session_auth::check_blacklist_and_status(state, &request)?;
+    crate::control::server::session_auth::check_write_admission(state, &request)?;
 
     // Before the preflight, whose refusal carries no class. A mirror refuses
     // the batch whatever its lines hold, and creates no measurement.

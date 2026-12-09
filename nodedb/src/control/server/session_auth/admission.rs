@@ -14,45 +14,25 @@ use crate::control::security::request_scope::ClientRequestScope;
 use crate::control::state::SharedState;
 
 use super::guards::{check_blacklist, check_rate_limit, check_risk};
+use super::status_guards::{check_account_status_for_operation, check_api_key_scope_admission};
+
+fn record_admitted_peer(
+    state: &SharedState,
+    scope: &crate::control::security::request_scope::RequestAuthScope<'_>,
+    peer_addr: &str,
+) {
+    if let Some(client_ip) = crate::control::security::risk::client_ip_from_peer(peer_addr) {
+        state
+            .risk_scorer
+            .record_admitted_ip(&scope.auth().id, &client_ip);
+    }
+    state
+        .database_metrics
+        .record_tenant_qps(scope.database_id(), scope.identity().tenant_id.as_u64());
+}
 
 /// Run the full request-admission gate: internal-service exemption,
-/// blacklist, account status, then rate limit.
-///
-/// Returns `Ok(None)` when the request was exempt (server-owned work) and
-/// nothing further was checked, or `Ok(Some(result))` with the rate-limit
-/// outcome once every guard passed. HTTP uses the `Some` case to emit
-/// `X-RateLimit-*` / `Retry-After` headers; other transports may discard it.
-///
-/// Order matters:
-/// 1. `scope.identity().is_internal_service()` — server-owned work (triggers,
-///    Raft apply, CRDT sync, scheduler, replay) must never be blacklisted or
-///    rate-limited; doing so could stall replay. This is the cheapest check
-///    and short-circuits everything else.
-/// 2. [`check_blacklist`] — cheap, identity-shaped rejection before any
-///    heavier work.
-/// 3. [`AuthContext::check_status`](crate::control::security::auth_context::AuthContext::check_status)
-///    — account status (`Suspended` / `Banned`). This is *not* redundant with
-///    the blacklist's auth-user status check: the blacklist reads the
-///    persistent `state.auth_users` store — where auto-escalation lands its
-///    verdicts — whereas `AuthContext.status` carries the status the session
-///    was built with, on a possibly-pooled context. Both must be checked.
-/// 4. [`check_risk`] — the adaptive-auth risk decision for the score the
-///    scope was built with. Off unless the operator enabled `[auth.risk]`.
-///    It runs after the cheap identity-shaped rejections and before the rate
-///    limiter, because a request that is about to be refused on risk should
-///    not consume the caller's rate-limit budget.
-/// 5. [`check_rate_limit`] — runs last, and before any planning/catalog work,
-///    so load is shed before it is spent.
-///
-/// The request arrives as a [`ClientRequestScope`], never as a bare
-/// [`RequestAuthScope`](crate::control::security::request_scope::RequestAuthScope)
-/// plus a separate address argument. Passing those as two independent
-/// parameters lets a transport resolve an address-less scope while
-/// passing a real address here, looking correct at the call site but leaving
-/// `$auth.risk_score` unstamped — refused as unassessed by step 4 the moment
-/// risk scoring is enabled, and silently short of every `REQUIRE IP` grant.
-/// One value means the address the blacklist parses is provably the address
-/// the scope was scored and IP-matched against.
+/// blacklist, account status, API key scopes, risk, then rate limit.
 pub fn check_request_admission(
     state: &SharedState,
     request: &ClientRequestScope<'_, '_>,
@@ -67,7 +47,14 @@ pub fn check_request_admission(
     let database_id: DatabaseId = scope.database_id();
     super::admitted_database::note(database_id);
     check_blacklist(state, scope.identity(), peer_addr)?;
-    scope.auth().check_status()?;
+    check_account_status_for_operation(
+        state,
+        scope.identity(),
+        scope.auth(),
+        peer_addr,
+        operation,
+    )?;
+    check_api_key_scope_admission(scope.identity(), operation)?;
     check_risk(state, scope.identity(), scope.auth(), peer_addr)?;
 
     let result = check_rate_limit(
@@ -78,30 +65,11 @@ pub fn check_request_admission(
         database_id,
     )?;
 
-    state
-        .database_metrics
-        .record_tenant_qps(database_id, scope.identity().tenant_id.as_u64());
+    record_admitted_peer(state, scope, peer_addr);
     Ok(Some(result))
 }
 
-/// Run the blacklist + account-status guards without rate limiting.
-///
-/// For admission doors whose traffic is not the per-query traffic the
-/// rate-limiter's cost table models — ILP/OTLP ingest, CRDT delta sync,
-/// shape subscription/resync, and admin-scoped COPY backup/restore — but
-/// which must still refuse a blacklisted or suspended/banned account.
-/// Composes the same internal-service exemption, [`check_blacklist`],
-/// [`AuthContext::check_status`](crate::control::security::auth_context::AuthContext::check_status),
-/// and [`check_risk`] steps [`check_request_admission`] runs, minus
-/// [`check_rate_limit`] — see that function's doc for why the order
-/// (exemption, then blacklist, then status, then risk) matters. The risk
-/// gate is not part of the rate-limiter's cost model, so it belongs on this
-/// door too: a request refused by risk policy must be refused on every door,
-/// not only the ones that also meter QPS.
-///
-/// Takes a [`ClientRequestScope`] for the reason [`check_request_admission`]
-/// documents — and this door is where that mattered most, since every one of
-/// its callers is a transport that builds its own scope by hand.
+/// Run the blacklist + account-status + risk guards without rate limiting.
 pub fn check_blacklist_and_status(
     state: &SharedState,
     request: &ClientRequestScope<'_, '_>,
@@ -114,12 +82,39 @@ pub fn check_blacklist_and_status(
 
     super::admitted_database::note(scope.database_id());
     check_blacklist(state, scope.identity(), peer_addr)?;
-    scope.auth().check_status()?;
+    check_account_status_for_operation(
+        state,
+        scope.identity(),
+        scope.auth(),
+        peer_addr,
+        "admit_door",
+    )?;
+    check_api_key_scope_admission(scope.identity(), "admit_door")?;
     check_risk(state, scope.identity(), scope.auth(), peer_addr)?;
 
-    state
-        .database_metrics
-        .record_tenant_qps(scope.database_id(), scope.identity().tenant_id.as_u64());
+    record_admitted_peer(state, scope, peer_addr);
+    Ok(())
+}
+
+/// Enforce write-capable status (`Active` only) and API-key write scopes along with
+/// blacklist, account status, and risk guards (for non-rate-limited mutating doors).
+pub fn check_write_admission(
+    state: &SharedState,
+    request: &ClientRequestScope<'_, '_>,
+) -> crate::Result<()> {
+    let scope = request.scope();
+    let peer_addr = request.peer_addr();
+    if scope.identity().is_internal_service() {
+        return Ok(());
+    }
+
+    super::admitted_database::note(scope.database_id());
+    check_blacklist(state, scope.identity(), peer_addr)?;
+    check_account_status_for_operation(state, scope.identity(), scope.auth(), peer_addr, "write")?;
+    check_api_key_scope_admission(scope.identity(), "write")?;
+    check_risk(state, scope.identity(), scope.auth(), peer_addr)?;
+
+    record_admitted_peer(state, scope, peer_addr);
     Ok(())
 }
 
@@ -698,5 +693,133 @@ mod tests {
         assert!(check_blacklist_and_status(&state, &request).is_err());
 
         assert_eq!(qps(&state), before);
+    }
+
+    #[tokio::test]
+    async fn read_only_and_restricted_statuses_enforced_at_admission() {
+        use crate::control::security::jit::auth_user::{
+            AuthUserRecord, LOCAL_PROVIDER, namespaced_auth_user_key,
+        };
+        use std::collections::HashMap;
+
+        let (state, _dir) = test_state().await;
+        let ro_id = regular_identity(9401, AuthMethod::ScramSha256);
+        state
+            .auth_users
+            .upsert(AuthUserRecord {
+                id: namespaced_auth_user_key(1, LOCAL_PROVIDER, "9401"),
+                username: "ro-user".into(),
+                email: String::new(),
+                tenant_id: 1,
+                provider: LOCAL_PROVIDER.into(),
+                first_seen: 0,
+                last_seen: 0,
+                is_active: true,
+                status: AuthStatus::ReadOnly,
+                is_external: false,
+                synced_claims: HashMap::new(),
+                escalation_suspensions: 0,
+            })
+            .expect("seed read_only auth user");
+
+        let req = scoped(&state, &ro_id, "127.0.0.1:5432");
+        assert!(check_request_admission(&state, &req, "point_get").is_ok());
+        assert!(check_blacklist_and_status(&state, &req).is_ok());
+        assert!(check_request_admission(&state, &req, "point_put").is_err());
+        assert!(check_request_admission(&state, &req, "kv_put").is_err());
+        assert!(check_request_admission(&state, &req, "crdt_apply").is_err());
+        assert!(check_write_admission(&state, &req).is_err());
+
+        // Restricted user without scopes fails closed; with read scope admits reads and denies writes.
+        let res_id = regular_identity(9402, AuthMethod::ScramSha256);
+        let mut ctx_empty = crate::control::security::auth_context::AuthContext::from_identity(
+            &res_id,
+            "s_res_1".into(),
+        );
+        ctx_empty.status = AuthStatus::Restricted;
+        let empty_req = RequestAuthScope::builder(&res_id, state.auth_stores())
+            .with_session_database(Some(DatabaseId::DEFAULT))
+            .with_adopted_auth_context(ctx_empty)
+            .build_for_client("127.0.0.1:5432")
+            .expect("build request scope");
+        assert!(check_request_admission(&state, &empty_req, "point_get").is_err());
+        assert!(check_write_admission(&state, &empty_req).is_err());
+
+        let mut ctx_scoped = crate::control::security::auth_context::AuthContext::from_identity(
+            &res_id,
+            "s_res_2".into(),
+        );
+        ctx_scoped.status = AuthStatus::Restricted;
+        ctx_scoped.permissions = vec!["read:orders".into()];
+        let scoped_req = RequestAuthScope::builder(&res_id, state.auth_stores())
+            .with_session_database(Some(DatabaseId::DEFAULT))
+            .with_adopted_auth_context(ctx_scoped)
+            .build_for_client("127.0.0.1:5432")
+            .expect("build request scope");
+        assert!(check_request_admission(&state, &scoped_req, "point_get").is_ok());
+        assert!(check_request_admission(&state, &scoped_req, "point_put").is_err());
+        assert!(check_write_admission(&state, &scoped_req).is_err());
+    }
+
+    #[tokio::test]
+    async fn api_key_scopes_enforced_at_admission() {
+        use crate::control::security::apikey::KeyScope;
+
+        let (state, _dir) = test_state().await;
+        let key_id =
+            regular_identity(9403, AuthMethod::ApiKey).with_api_key_scopes(vec![KeyScope {
+                permission: "read".into(),
+                collection: "orders".into(),
+            }]);
+        let req = scoped(&state, &key_id, "127.0.0.1:5432");
+
+        assert!(check_request_admission(&state, &req, "point_get").is_ok());
+        assert!(check_request_admission(&state, &req, "kv_get").is_ok());
+        assert!(check_request_admission(&state, &req, "point_put").is_err());
+        assert!(check_request_admission(&state, &req, "kv_put").is_err());
+        assert!(check_request_admission(&state, &req, "crdt_apply").is_err());
+        assert!(check_write_admission(&state, &req).is_err());
+    }
+
+    #[tokio::test]
+    async fn refused_request_never_records_known_ip_while_admitted_request_does() {
+        // First request from unknown IP scores new_ip (0.15) + device_not_trusted (0.20) = 0.35,
+        // landing in StepUp band [0.25, 0.70) and refusing.
+        let (state, _dir) = test_state_with_risk(risk_config(true, 0.25, 0.70)).await;
+        let blocked_user = regular_identity(9404, AuthMethod::ScramSha256);
+
+        for _ in 0..3 {
+            let scope = scoped(&state, &blocked_user, "198.51.100.77:5432");
+            let err = check_request_admission(&state, &scope, "point_get")
+                .expect_err("step-up must refuse retry too — refused IP must not become known");
+            assert_eq!(rejection_reason(&err), "step-up authentication required");
+        }
+
+        // A user blocked by blacklist on a permissive risk config also must not record the IP.
+        let (permissive, _dir2) = test_state_with_risk(risk_config(true, 1.0, 2.0)).await;
+        let bl_user = regular_identity(9405, AuthMethod::ScramSha256);
+        permissive
+            .blacklist
+            .blacklist_user("9405", "blocked", "admin", 0)
+            .expect("blacklist user");
+        let bl_scope = scoped(&permissive, &bl_user, "198.51.100.88:5432");
+        assert!(check_request_admission(&permissive, &bl_scope, "point_get").is_err());
+        let first_score = bl_scope.scope().auth().risk_score.expect("score");
+
+        permissive
+            .blacklist
+            .unblacklist_user("9405")
+            .expect("unblacklist");
+        let after_unban = scoped(&permissive, &bl_user, "198.51.100.88:5433");
+        // Score must remain high until admitted!
+        assert!(
+            (after_unban.scope().auth().risk_score.expect("score") - first_score).abs()
+                < f64::EPSILON
+        );
+
+        // Once admitted, the IP is recorded so the next request sees lower score (no new_ip signal).
+        check_request_admission(&permissive, &after_unban, "point_get").expect("admit after unban");
+        let known_ip_scope = scoped(&permissive, &bl_user, "198.51.100.88:5434");
+        assert!(known_ip_scope.scope().auth().risk_score.expect("score") < first_score);
     }
 }

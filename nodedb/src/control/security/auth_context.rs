@@ -40,6 +40,29 @@ pub enum AuthStatus {
     ReadOnly,
 }
 
+impl AuthStatus {
+    /// Whether this account status permits write / mutating operations.
+    pub fn allows_write(self) -> bool {
+        self == Self::Active
+    }
+
+    /// Return the more restrictive of `self` and `other`.
+    pub fn most_restrictive(self, other: Self) -> Self {
+        let severity = |s: Self| match s {
+            Self::Active => 0u8,
+            Self::ReadOnly => 1,
+            Self::Restricted => 2,
+            Self::Suspended => 3,
+            Self::Banned => 4,
+        };
+        if severity(other) > severity(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 impl std::fmt::Display for AuthStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -284,7 +307,39 @@ impl AuthContext {
 
     /// Check if the account allows write operations.
     pub fn allows_write(&self) -> bool {
-        matches!(self.status, AuthStatus::Active | AuthStatus::Restricted)
+        self.status.allows_write()
+    }
+
+    /// Check if the account status allows write operations, returning a typed denial otherwise.
+    pub fn check_write(&self) -> crate::Result<()> {
+        self.check_status()?;
+        if !self.status.allows_write() {
+            return Err(crate::Error::RejectedAuthz {
+                tenant_id: self.tenant_id,
+                resource: format!("account {} does not allow write operations", self.status),
+            });
+        }
+        Ok(())
+    }
+
+    /// Scope names / grants carried on this context (`metadata["scopes"]` + `permissions`).
+    pub fn restricted_scope_entries(&self) -> Vec<&str> {
+        let mut entries = Vec::new();
+        if let Some(Value::String(raw)) = self.metadata.get("scopes") {
+            for item in raw.split(',') {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    entries.push(trimmed);
+                }
+            }
+        }
+        for perm in &self.permissions {
+            let trimmed = perm.trim();
+            if !trimmed.is_empty() && !entries.contains(&trimmed) {
+                entries.push(trimmed);
+            }
+        }
+        entries
     }
 
     /// Resolve a `$auth.<field>` reference to its concrete value.
@@ -672,12 +727,33 @@ mod tests {
     fn allows_write_by_status() {
         let mut ctx = AuthContext::from_identity(&test_identity(), "s_test_008".into());
         assert!(ctx.allows_write()); // Active
+        assert!(ctx.check_write().is_ok());
+        assert!(AuthStatus::Active.allows_write());
 
-        ctx.status = AuthStatus::ReadOnly;
-        assert!(!ctx.allows_write());
+        for non_writable in [
+            AuthStatus::ReadOnly,
+            AuthStatus::Restricted,
+            AuthStatus::Suspended,
+            AuthStatus::Banned,
+        ] {
+            assert!(!non_writable.allows_write());
+            ctx.status = non_writable;
+            assert!(!ctx.allows_write());
+            assert!(ctx.check_write().is_err());
+        }
 
-        ctx.status = AuthStatus::Restricted;
-        assert!(ctx.allows_write());
+        assert_eq!(
+            AuthStatus::ReadOnly.most_restrictive(AuthStatus::Active),
+            AuthStatus::ReadOnly
+        );
+        assert_eq!(
+            AuthStatus::Active.most_restrictive(AuthStatus::Restricted),
+            AuthStatus::Restricted
+        );
+        assert_eq!(
+            AuthStatus::Restricted.most_restrictive(AuthStatus::Suspended),
+            AuthStatus::Suspended
+        );
     }
 
     #[test]

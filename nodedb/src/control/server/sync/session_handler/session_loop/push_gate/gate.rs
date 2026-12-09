@@ -78,7 +78,7 @@ impl PushGate {
             database_id,
             &session.device_metadata.remote_addr,
         )?;
-        crate::control::server::session_auth::check_blacklist_and_status(shared, &scope)?;
+        crate::control::server::session_auth::check_write_admission(shared, &scope)?;
         let auth = scope.scope().auth().clone();
         // An unregistered session holds no subscription, so it is denied
         // every row.

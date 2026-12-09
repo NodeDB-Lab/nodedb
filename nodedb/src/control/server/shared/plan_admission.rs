@@ -25,7 +25,10 @@ use crate::control::planner::descriptor_set::DescriptorVersionSet;
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::server::response_shape::schema::OutputSchema;
-use crate::control::server::shared::authorization::authorize_task_set;
+use crate::control::server::shared::authorization::{
+    AuthorizationRequirement, authorize_task_set, plan_requirements,
+    requirements::relation_grant_name,
+};
 use crate::control::server::shared::check_constraint::{RequestChecks, enforce_request_checks};
 use crate::control::server::shared::retry::{DrainWait, retry_on_schema_change};
 use crate::control::state::SharedState;
@@ -168,6 +171,7 @@ async fn plan_authorize_and_admit_once(
             statement: statement.to_owned(),
         });
     }
+    enforce_plan_status_guards(state, identity, auth_ctx, &tasks)?;
 
     let sum_target_reads = append_derived_tasks(
         state,
@@ -184,6 +188,7 @@ async fn plan_authorize_and_admit_once(
     // task through the clone-check gate, immediately before each dispatch.
     let _authorized_tasks =
         authorize_task_set(identity, &tasks, &state.permissions, &state.roles, &emitter)?;
+    enforce_plan_status_guards(state, identity, auth_ctx, &tasks)?;
 
     // Admission follows authorization so a denied statement never consumes a
     // descriptor lease.
@@ -284,4 +289,57 @@ pub async fn append_sum_and_period_targets(
     )
     .await?;
     Ok(sum_target_reads)
+}
+
+/// Enforce account write-status and restricted collection-scope guards on `tasks`.
+fn enforce_plan_status_guards(
+    state: &SharedState,
+    identity: &crate::control::security::identity::AuthenticatedIdentity,
+    auth_ctx: &crate::control::security::auth_context::AuthContext,
+    tasks: &[PhysicalTask],
+) -> crate::Result<()> {
+    if identity.is_internal_service() {
+        return Ok(());
+    }
+    let audit_source = if auth_ctx.session_id.is_empty() {
+        "plan_admission"
+    } else {
+        auth_ctx.session_id.as_str()
+    };
+    if tasks.iter().any(|task| {
+        crate::control::server::shared::write_admission::plan_write_command(&task.plan).is_some()
+    }) {
+        crate::control::server::session_auth::check_write_status(
+            state,
+            identity,
+            auth_ctx,
+            audit_source,
+        )?;
+    }
+    for task in tasks {
+        for requirement in plan_requirements(&task.plan) {
+            if let AuthorizationRequirement::Collection {
+                collection,
+                permission,
+            } = requirement
+            {
+                let grant_name =
+                    relation_grant_name(task.database_id, &collection).map_err(|error| {
+                        crate::Error::RejectedAuthz {
+                            tenant_id: identity.tenant_id,
+                            resource: format!("permission denied: {error}"),
+                        }
+                    })?;
+                crate::control::server::session_auth::check_restricted_collection_access(
+                    state,
+                    identity,
+                    auth_ctx,
+                    audit_source,
+                    grant_name,
+                    permission,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

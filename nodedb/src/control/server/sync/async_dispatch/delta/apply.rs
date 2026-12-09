@@ -148,9 +148,7 @@ pub(crate) async fn apply_delta_and_finalize(
             );
         }
     };
-    if let Err(e) =
-        crate::control::server::session_auth::check_blacklist_and_status(shared, &request)
-    {
+    if let Err(e) = crate::control::server::session_auth::check_write_admission(shared, &request) {
         warn!(error = %e, "sync: delta rejected by blacklist or account status");
         return terminal_reject(
             delta_msg,
