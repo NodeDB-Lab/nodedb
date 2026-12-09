@@ -4,9 +4,10 @@
 //! `SHOW TENANT USAGE FOR <name> IN DATABASE <db>`.
 //!
 //! Both handlers use all-text schemas, so every column is
-//! `DdlColType::Text` via [`super::support::text_rows`]. `require_tenant_admin`
-//! is reused from `neutral::database::gate`, and `format_percent` from
-//! `neutral::database::show_usage`.
+//! `DdlColType::Text` via [`super::support::text_rows`]. Tenant access
+//! validation is shared with `alter_quota` via
+//! [`super::support::authorize_and_resolve_tenant_in_database`], and
+//! `format_percent` is reused from `neutral::database::show_usage`.
 
 use serde_json::{Map, Value as JsonValue};
 
@@ -17,9 +18,8 @@ use crate::control::state::SharedState;
 use crate::types::TenantId;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::database::gate::require_tenant_admin;
 use super::super::database::show_usage::{UNMEASURED, format_percent};
-use super::support::{ddl_err, text_rows};
+use super::support::{authorize_and_resolve_tenant_in_database, text_rows};
 
 /// Handle `SHOW TENANT QUOTA FOR <name> IN DATABASE <db>`.
 ///
@@ -30,9 +30,8 @@ pub fn handle_show_tenant_quota_in_database(
     name: &str,
     database: &str,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    require_tenant_admin(identity, "show tenant quota")?;
-
-    let (_db_id, _tenant_id, record) = resolve_tenant_quota(state, name, database)?;
+    let (_db_id, _tenant_id, record) =
+        resolve_tenant_quota(state, identity, name, database, "show tenant quota")?;
 
     let columns = vec![
         "tenant".to_string(),
@@ -126,9 +125,8 @@ pub fn handle_show_tenant_usage_in_database(
     name: &str,
     database: &str,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    require_tenant_admin(identity, "show tenant usage")?;
-
-    let (db_id, tenant_id, record) = resolve_tenant_quota(state, name, database)?;
+    let (db_id, tenant_id, record) =
+        resolve_tenant_quota(state, identity, name, database, "show tenant usage")?;
 
     let columns = vec![
         "tenant".to_string(),
@@ -197,33 +195,95 @@ pub fn handle_show_tenant_usage_in_database(
 
 // ── shared helpers ────────────────────────────────────────────────────────────
 
-/// Resolve tenant name + database name to IDs and load the tenant's quota record.
-/// Returns `(db_id, tenant_id, record)`.
+/// Authorize and resolve tenant name + database name to IDs, then load the
+/// tenant's quota record. Returns `(db_id, tenant_id, record)`.
 fn resolve_tenant_quota(
     state: &SharedState,
+    identity: &AuthenticatedIdentity,
     name: &str,
     database: &str,
+    action: &str,
 ) -> Result<(nodedb_types::DatabaseId, TenantId, QuotaRecord), DdlError> {
-    let catalog = state.credentials.catalog();
-
-    let db_id = catalog
-        .get_database_id_by_name(database)
-        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?
-        .ok_or_else(|| ddl_err("3D000", format!("database '{database}' does not exist")))?;
-
-    let tenants = catalog
-        .load_all_tenants()
-        .map_err(|e| DdlError::from_error_in_context("tenant load failed", &e))?;
-    let tenant_id = tenants
-        .iter()
-        .find(|t| t.name == name)
-        .map(|t| TenantId::new(t.tenant_id))
-        .ok_or_else(|| ddl_err("42704", format!("tenant '{name}' does not exist")))?;
-
-    let record = catalog
+    let (db_id, tenant_id) =
+        authorize_and_resolve_tenant_in_database(state, identity, name, database, action)?;
+    let record = state
+        .credentials
+        .catalog()
         .get_tenant_quota(db_id, tenant_id)
         .map_err(|e| DdlError::from_error_in_context("quota read failed", &e))?
         .unwrap_or(QuotaRecord::DEFAULT);
 
     Ok((db_id, tenant_id, record))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::catalog::StoredTenant;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::wal::WalManager;
+
+    fn test_state() -> (tempfile::TempDir, Arc<SharedState>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("show-quota.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 16);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let catalog = state.credentials.catalog();
+        catalog
+            .bootstrap_default_database()
+            .expect("bootstrap default");
+        for (id, name, admin) in [(1, "alpha", "ta_alpha"), (2, "beta", "ta_beta")] {
+            catalog
+                .put_tenant(&StoredTenant {
+                    tenant_id: id,
+                    name: name.into(),
+                    created_at: 0,
+                    is_active: true,
+                    admin_username: admin.into(),
+                })
+                .expect("put tenant");
+        }
+        (dir, state)
+    }
+
+    #[test]
+    fn tenant_admin_cannot_show_foreign_tenant_quota_or_usage() {
+        let (_dir, state) = test_state();
+        let ta_alpha = AuthenticatedIdentity::new_regular(
+            10,
+            "ta_alpha",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::TenantAdmin],
+            None,
+            DatabaseSet::All,
+        );
+        let ca = AuthenticatedIdentity::new_regular(
+            11,
+            "ca",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::ClusterAdmin],
+            None,
+            DatabaseSet::All,
+        );
+
+        let q_err = handle_show_tenant_quota_in_database(&state, &ta_alpha, "beta", "default")
+            .expect_err("tenant_admin cannot view foreign tenant quota");
+        assert_eq!(q_err.sqlstate, "42501");
+        let u_err = handle_show_tenant_usage_in_database(&state, &ta_alpha, "beta", "default")
+            .expect_err("tenant_admin cannot view foreign tenant usage");
+        assert_eq!(u_err.sqlstate, "42501");
+
+        assert!(
+            handle_show_tenant_quota_in_database(&state, &ta_alpha, "alpha", "default").is_ok()
+        );
+        assert!(handle_show_tenant_quota_in_database(&state, &ca, "beta", "default").is_ok());
+        assert!(handle_show_tenant_usage_in_database(&state, &ca, "beta", "default").is_ok());
+    }
 }

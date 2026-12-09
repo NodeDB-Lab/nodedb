@@ -5,9 +5,11 @@
 //!
 //! `resolve_tenant_ref` and `tenant_exists` report errors as `DdlError`.
 
+use crate::control::security::audit::AuditEvent;
+use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
-use crate::types::TenantId;
+use crate::types::{DatabaseId, TenantId};
 
 use super::super::super::result::{DdlError, DdlResult};
 
@@ -92,4 +94,79 @@ pub(super) fn tenant_exists(state: &SharedState, tenant_id: TenantId) -> Result<
         .iter()
         .any(|t| t.tenant_id == tenant_id.as_u64());
     Ok(present)
+}
+
+/// Authorize a tenant-scoped quota/usage operation in `database` and resolve
+/// `(db_id, tenant_id)`.
+///
+/// `Superuser` and `ClusterAdmin` may operate on any tenant (`3D000` if
+/// `database` is missing, `42704` if `name` is missing). A `TenantAdmin` may
+/// operate only on their own tenant; any foreign or unknown tenant name returns
+/// an identical `42501` refusal before checking `database` so callers cannot
+/// enumerate foreign tenants or databases.
+pub(super) fn authorize_and_resolve_tenant_in_database(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    name: &str,
+    database: &str,
+    action: &str,
+) -> Result<(DatabaseId, TenantId), DdlError> {
+    let catalog = state.credentials.catalog();
+
+    if identity.has_cluster_admin() {
+        let db_id = catalog
+            .get_database_id_by_name(database)
+            .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?
+            .ok_or_else(|| ddl_err("3D000", format!("database '{database}' does not exist")))?;
+
+        let tenants = catalog
+            .load_all_tenants()
+            .map_err(|e| DdlError::from_error_in_context("tenant load failed", &e))?;
+        let tenant_id = tenants
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| TenantId::new(t.tenant_id))
+            .ok_or_else(|| ddl_err("42704", format!("tenant '{name}' does not exist")))?;
+
+        return Ok((db_id, tenant_id));
+    }
+
+    if !identity.has_role(&Role::TenantAdmin) {
+        let msg = format!(
+            "permission denied: only superuser, cluster_admin, or own tenant_admin can {action}"
+        );
+        state.audit_record(
+            AuditEvent::PermissionDenied,
+            Some(identity.tenant_id),
+            &identity.username,
+            &msg,
+        );
+        return Err(ddl_err("42501", msg));
+    }
+
+    let tenants = catalog
+        .load_all_tenants()
+        .map_err(|e| DdlError::from_error_in_context("tenant load failed", &e))?;
+    let matches_own = tenants
+        .iter()
+        .any(|t| t.tenant_id == identity.tenant_id.as_u64() && t.name == name);
+    if !matches_own {
+        let msg = format!(
+            "permission denied: only superuser or cluster_admin can {action} for another tenant"
+        );
+        state.audit_record(
+            AuditEvent::PermissionDenied,
+            Some(identity.tenant_id),
+            &identity.username,
+            &msg,
+        );
+        return Err(ddl_err("42501", msg));
+    }
+
+    let db_id = catalog
+        .get_database_id_by_name(database)
+        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?
+        .ok_or_else(|| ddl_err("3D000", format!("database '{database}' does not exist")))?;
+
+    Ok((db_id, identity.tenant_id))
 }
