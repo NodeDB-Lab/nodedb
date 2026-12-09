@@ -34,12 +34,11 @@ pub fn parse_value(value: &str) -> Option<ReadConsistency> {
             let stripped = lower.strip_prefix("bounded_staleness:")?;
             let secs_str = stripped.trim_end_matches('s').trim();
             let secs: f64 = secs_str.parse().ok()?;
-            if secs <= 0.0 {
+            if !secs.is_finite() || secs <= 0.0 {
                 return None;
             }
-            Some(ReadConsistency::BoundedStaleness(Duration::from_secs_f64(
-                secs,
-            )))
+            let duration = Duration::try_from_secs_f64(secs).ok()?;
+            Some(ReadConsistency::BoundedStaleness(duration))
         }
     }
 }
@@ -142,6 +141,29 @@ mod tests {
     #[test]
     fn parse_rejects_zero_staleness() {
         assert!(parse_value("bounded_staleness:0").is_none());
+    }
+
+    #[test]
+    fn parse_rejects_non_finite_negative_and_overflow_staleness() {
+        for raw in [
+            "bounded_staleness:NaN",
+            "bounded_staleness:nan",
+            "bounded_staleness:inf",
+            "bounded_staleness:+inf",
+            "bounded_staleness:-inf",
+            "bounded_staleness:-1.0",
+            "bounded_staleness:1e300",
+            "bounded_staleness:1e300s",
+        ] {
+            assert!(parse_value(raw).is_none(), "expected None for {raw}");
+            assert!(
+                matches!(
+                    parse_request_field(Some(raw)),
+                    Err(crate::Error::BadRequest { .. })
+                ),
+                "expected BadRequest for {raw}"
+            );
+        }
     }
 
     #[test]
