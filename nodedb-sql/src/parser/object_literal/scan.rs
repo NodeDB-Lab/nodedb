@@ -12,6 +12,15 @@ use crate::error::SqlError;
 use super::template::Literal;
 use super::typed::{LiteralType, parse_cast};
 
+/// Maximum nesting depth for nested objects and arrays in an object literal.
+pub(super) const MAX_OBJECT_DEPTH: usize = 64;
+
+fn depth_exceeded() -> SqlError {
+    SqlError::Parse {
+        detail: format!("object literal nesting exceeds maximum depth of {MAX_OBJECT_DEPTH}"),
+    }
+}
+
 pub(super) fn skip_ws(chars: &[char], pos: &mut usize) {
     while *pos < chars.len() && chars[*pos].is_ascii_whitespace() {
         *pos += 1;
@@ -151,7 +160,10 @@ fn parse_number(chars: &[char], pos: &mut usize) -> Result<Value, SqlError> {
     }
 }
 
-fn parse_array(chars: &[char], pos: &mut usize) -> Result<Vec<Literal>, SqlError> {
+fn parse_array(chars: &[char], pos: &mut usize, depth: usize) -> Result<Vec<Literal>, SqlError> {
+    if depth >= MAX_OBJECT_DEPTH {
+        return Err(depth_exceeded());
+    }
     // Expect '['
     if *pos >= chars.len() || chars[*pos] != '[' {
         return Err(SqlError::Parse {
@@ -179,7 +191,7 @@ fn parse_array(chars: &[char], pos: &mut usize) -> Result<Vec<Literal>, SqlError
             *pos += 1;
             continue;
         }
-        let val = parse_value(chars, pos)?;
+        let val = parse_value(chars, pos, depth + 1)?;
         items.push(val);
         skip_ws(chars, pos);
         if *pos < chars.len() && chars[*pos] == ',' {
@@ -192,7 +204,11 @@ fn parse_array(chars: &[char], pos: &mut usize) -> Result<Vec<Literal>, SqlError
 pub(super) fn parse_object(
     chars: &[char],
     pos: &mut usize,
+    depth: usize,
 ) -> Result<HashMap<String, Literal>, SqlError> {
+    if depth >= MAX_OBJECT_DEPTH {
+        return Err(depth_exceeded());
+    }
     // Expect '{'
     if *pos >= chars.len() || chars[*pos] != '{' {
         return Err(SqlError::Parse {
@@ -269,7 +285,7 @@ pub(super) fn parse_object(
                 detail: format!("expected value for key '{key}', found '{}'", chars[*pos]),
             });
         }
-        let val = parse_value(chars, pos)?;
+        let val = parse_value(chars, pos, depth + 1)?;
         map.insert(key, val);
 
         // Optional comma
@@ -281,13 +297,13 @@ pub(super) fn parse_object(
     Ok(map)
 }
 
-fn parse_value(chars: &[char], pos: &mut usize) -> Result<Literal, SqlError> {
+fn parse_value(chars: &[char], pos: &mut usize, depth: usize) -> Result<Literal, SqlError> {
     skip_ws(chars, pos);
     match chars.get(*pos) {
         // `$N`: a parameter reference, bound by the statement.
         Some(&'$') => return parse_param(chars, pos).map(Literal::Param),
-        Some(&'{') => return parse_object(chars, pos).map(Literal::Object),
-        Some(&'[') => return parse_array(chars, pos).map(Literal::Array),
+        Some(&'{') => return parse_object(chars, pos, depth).map(Literal::Object),
+        Some(&'[') => return parse_array(chars, pos, depth).map(Literal::Array),
         _ => {}
     }
     parse_scalar(chars, pos).map(Literal::Value)
@@ -355,16 +371,20 @@ fn parse_scalar(chars: &[char], pos: &mut usize) -> Result<Value, SqlError> {
                     return ty.value(&text);
                 }
             }
-            match word.to_lowercase().as_str() {
-                "true" => Ok(Value::Bool(true)),
-                "false" => Ok(Value::Bool(false)),
-                "null" => Ok(Value::Null),
-                _ if word.is_empty() => Err(SqlError::Parse {
+            if word.eq_ignore_ascii_case("true") {
+                Ok(Value::Bool(true))
+            } else if word.eq_ignore_ascii_case("false") {
+                Ok(Value::Bool(false))
+            } else if word.eq_ignore_ascii_case("null") {
+                Ok(Value::Null)
+            } else if word.is_empty() {
+                Err(SqlError::Parse {
                     detail: format!("unexpected character '{}' at position {pos}", chars[*pos]),
-                }),
-                _ => Err(SqlError::Parse {
+                })
+            } else {
+                Err(SqlError::Parse {
                     detail: format!("unknown bare word: '{word}'"),
-                }),
+                })
             }
         }
     }
@@ -633,5 +653,57 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn object_and_array_nesting_enforce_max_depth() {
+        let make_nested_object = |levels: usize| -> String {
+            let mut s = "1".to_string();
+            for _ in 0..levels {
+                s = format!("{{ a: {s} }}");
+            }
+            s
+        };
+        let make_nested_array = |levels: usize| -> String {
+            format!("{{ a: {}1{} }}", "[".repeat(levels), "]".repeat(levels))
+        };
+
+        assert!(
+            parse_object_literal(&make_nested_object(MAX_OBJECT_DEPTH))
+                .expect("starts with brace")
+                .is_ok()
+        );
+        let err = parse_object_literal(&make_nested_object(MAX_OBJECT_DEPTH + 1))
+            .expect("starts with brace")
+            .expect_err("depth beyond MAX_OBJECT_DEPTH must fail");
+        assert!(err.to_string().contains("maximum depth"), "{err}");
+
+        let deep_err = parse_object_literal(&make_nested_object(200))
+            .expect("starts with brace")
+            .expect_err("deep nesting must return parse error without overflowing");
+        assert!(matches!(deep_err, SqlError::Parse { .. }), "{deep_err:?}");
+
+        assert!(
+            parse_object_literal(&make_nested_array(MAX_OBJECT_DEPTH - 1))
+                .expect("starts with brace")
+                .is_ok()
+        );
+        let arr_err = parse_object_literal(&make_nested_array(MAX_OBJECT_DEPTH))
+            .expect("starts with brace")
+            .expect_err("array nesting at MAX_OBJECT_DEPTH inside root object must fail");
+        assert!(arr_err.to_string().contains("maximum depth"), "{arr_err}");
+
+        let batch_ok = format!("[{}]", make_nested_object(MAX_OBJECT_DEPTH - 1));
+        assert!(
+            parse_object_literal_array(&batch_ok)
+                .expect("starts with bracket")
+                .is_ok()
+        );
+        let batch_err = format!("[{}]", make_nested_object(MAX_OBJECT_DEPTH));
+        assert!(
+            parse_object_literal_array(&batch_err)
+                .expect("starts with bracket")
+                .is_err()
+        );
     }
 }

@@ -38,7 +38,7 @@ pub fn parse_object_literal(s: &str) -> Option<Result<HashMap<String, Value>, Sq
     }
     let chars: Vec<char> = trimmed.chars().collect();
     let mut pos = 0;
-    Some(parse_object(&chars, &mut pos).and_then(into_value_map))
+    Some(parse_object(&chars, &mut pos, 0).and_then(into_value_map))
 }
 
 /// Parse a `{ key: value, ... }` object literal that must be the WHOLE input.
@@ -61,7 +61,7 @@ pub fn parse_object_template_complete(s: &str) -> Option<Result<ObjectTemplate, 
     let chars: Vec<char> = trimmed.chars().collect();
     let mut pos = 0;
     Some(
-        parse_object(&chars, &mut pos).and_then(|fields| match leftover(&chars, pos) {
+        parse_object(&chars, &mut pos, 0).and_then(|fields| match leftover(&chars, pos) {
             Some(rest) => Err(trailing_input_error("object literal", &rest)),
             None => Ok(fields),
         }),
@@ -118,7 +118,7 @@ pub fn object_literal_end(s: &str) -> Option<usize> {
     let end = match chars.first()? {
         '{' => {
             let mut pos = 0;
-            parse_object(&chars, &mut pos).ok()?;
+            parse_object(&chars, &mut pos, 0).ok()?;
             pos
         }
         '[' => matching_bracket(&chars)? + 1,
@@ -220,7 +220,7 @@ fn parse_object_template_array(s: &str) -> Option<Result<Vec<ObjectTemplate>, Sq
                 detail: format!("expected '{{' at position {pos}, found '{}'", chars[pos]),
             }));
         }
-        match parse_object(&chars, &mut pos) {
+        match parse_object(&chars, &mut pos, 1) {
             Ok(obj) => objects.push(obj),
             Err(e) => return Some(Err(e)),
         }
