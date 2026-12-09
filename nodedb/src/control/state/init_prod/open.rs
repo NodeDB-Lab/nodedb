@@ -121,7 +121,7 @@ impl SharedState {
             emergency,
             auth_metrics,
             ceilings,
-        } = super::stores::security_stores(&metering_config);
+        } = super::stores::security_stores_with_catalog(&metering_config, credentials.catalog())?;
         let super::stores::SessionControls {
             rate_limiter,
             session_handles,
@@ -373,5 +373,49 @@ mod tests {
             .expect_err("3rd connection for user exceeds configured cap=2");
         assert!(err.is_per_user());
         assert_eq!(err.cap, 2);
+    }
+
+    #[test]
+    fn open_persists_blacklist_and_scopes_across_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_config = crate::config::auth::AuthConfig::default();
+
+        {
+            let state = open_with_auth_config(dir.path(), &auth_config);
+            state
+                .blacklist
+                .blacklist_user("u_persist", "spam", "admin", 0)
+                .expect("blacklist user");
+            state
+                .blacklist
+                .blacklist_ip("203.0.113.0/24", "cidr ban", "admin", 0)
+                .expect("blacklist CIDR");
+            state
+                .scope_defs
+                .define(
+                    "profile:read",
+                    vec![("read".into(), "profiles".into())],
+                    vec![],
+                    "admin",
+                )
+                .expect("define scope");
+            state.shutdown.signal();
+        }
+
+        let reopened = open_with_auth_config(dir.path(), &auth_config);
+        assert!(
+            reopened.blacklist.check_user("u_persist").is_some(),
+            "user ban must survive production restart"
+        );
+        assert!(
+            reopened.blacklist.check_ip("203.0.113.99").is_some(),
+            "CIDR ban must survive production restart"
+        );
+        assert!(
+            reopened
+                .scope_defs
+                .scope_grants("profile:read", "read", "profiles"),
+            "defined scope must survive production restart"
+        );
     }
 }

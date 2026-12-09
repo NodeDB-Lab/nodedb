@@ -125,9 +125,9 @@ impl ScopeStore {
         includes: Option<Vec<String>>,
     ) -> crate::Result<bool> {
         let mut scopes = self.scopes.write().unwrap_or_else(|p| p.into_inner());
-        if !scopes.contains_key(name) {
+        let Some(existing) = scopes.get(name) else {
             return Ok(false);
-        }
+        };
         // Validate includes before mutating.
         if let Some(ref inc) = includes {
             for i in inc {
@@ -138,18 +138,17 @@ impl ScopeStore {
                 }
             }
         }
-        let def = scopes.get_mut(name).ok_or(crate::Error::BadRequest {
-            detail: format!("scope '{name}' not found"),
-        })?;
+        let mut updated = existing.clone();
         if let Some(g) = grants {
-            def.grants = g;
+            updated.grants = g;
         }
         if let Some(inc) = includes {
-            def.includes = inc;
+            updated.includes = inc;
         }
         if let Some(ref catalog) = self.catalog {
-            catalog.put_scope(&def.to_stored())?;
+            catalog.put_scope(&updated.to_stored())?;
         }
+        scopes.insert(name.into(), updated);
         info!(scope = %name, "scope altered");
         Ok(true)
     }
@@ -336,5 +335,56 @@ mod tests {
         let store = ScopeStore::new();
         let result = store.define("bad", vec![], vec!["nonexistent".into()], "admin");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn scopes_persist_and_reload_across_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("catalog.redb");
+
+        {
+            let catalog = SystemCatalog::open(&path).expect("open catalog");
+            let store = ScopeStore::open(catalog).expect("open scope store");
+            store
+                .define(
+                    "profile:read",
+                    vec![("read".into(), "profiles".into())],
+                    vec![],
+                    "admin",
+                )
+                .expect("define base scope");
+            store
+                .define(
+                    "reader",
+                    vec![("read".into(), "settings".into())],
+                    vec!["profile:read".into()],
+                    "admin",
+                )
+                .expect("define composite scope");
+            store
+                .define(
+                    "temp:drop",
+                    vec![("write".into(), "logs".into())],
+                    vec![],
+                    "admin",
+                )
+                .expect("define temp scope");
+            assert!(
+                store
+                    .alter(
+                        "profile:read",
+                        Some(vec![("read".into(), "user_profiles".into())]),
+                        None,
+                    )
+                    .expect("alter scope")
+            );
+            assert!(store.drop_scope("temp:drop").expect("drop scope"));
+        }
+
+        let catalog = SystemCatalog::open(&path).expect("reopen catalog");
+        let reloaded = ScopeStore::open(catalog).expect("reopen scope store");
+        assert!(reloaded.get("temp:drop").is_none());
+        assert!(reloaded.scope_grants("reader", "read", "user_profiles"));
+        assert!(reloaded.scope_grants("reader", "read", "settings"));
     }
 }

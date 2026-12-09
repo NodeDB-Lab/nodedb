@@ -146,6 +146,16 @@ pub(in crate::control::state) struct SecurityStores {
     pub(in crate::control::state) ceilings: CeilingStore,
 }
 
+/// Build the security stores with catalog persistence for `ScopeStore`.
+pub(super) fn security_stores_with_catalog(
+    metering_config: &MeteringConfig,
+    catalog: &crate::control::security::catalog::SystemCatalog,
+) -> crate::Result<SecurityStores> {
+    let mut stores = security_stores(metering_config);
+    stores.scope_defs = ScopeStore::open(catalog.clone())?;
+    Ok(stores)
+}
+
 /// Build the security stores. The usage store takes its bounds from the
 /// metering config.
 pub(in crate::control::state) fn security_stores(
