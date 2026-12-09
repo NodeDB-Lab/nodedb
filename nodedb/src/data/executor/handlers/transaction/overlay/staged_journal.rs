@@ -43,6 +43,8 @@ pub(super) struct OverlayUndo {
     pub(super) prev_valid: Option<(ValidTimeBounds, u64)>,
     /// Prior hot `doc_id_to_surrogate` binding, or `None` if unbound.
     pub(super) prev_doc_binding: Option<(u32, u64)>,
+    /// Prior hot `wal_surrogate_by_slot` override, or `None` if absent.
+    pub(super) prev_wal_surrogate: Option<(u32, u64)>,
     /// Whether the row was tagged body-only before the mutation.
     pub(super) prev_body_tag: bool,
 }
@@ -194,6 +196,9 @@ fn undo_slot(
     overlay
         .doc_id_to_surrogate
         .restore(undo.doc_id, undo.prev_doc_binding);
+    overlay
+        .wal_surrogate_by_slot
+        .restore(undo.surrogate, undo.prev_wal_surrogate);
 }
 
 impl TxnOverlay {

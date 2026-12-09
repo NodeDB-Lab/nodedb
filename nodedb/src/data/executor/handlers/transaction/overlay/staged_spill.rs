@@ -30,6 +30,7 @@ impl TxnOverlay {
                     + o.ttl_by_surrogate.run_heap_bytes()
                     + o.valid_by_surrogate.run_heap_bytes()
                     + o.base_pk_by_surrogate.run_heap_bytes()
+                    + o.wal_surrogate_by_slot.run_heap_bytes()
             })
             .sum::<usize>()
             + self.journal.spilled_heap_bytes()

@@ -460,12 +460,22 @@ impl CoreLoop {
     /// Stage a put. Past `[tuning.query] max_txn_overlay_bytes` of hot
     /// entries the overlay spills to the transaction's spill directory.
     pub(super) fn stage_put(&mut self, ctx: &StageCtx<'_>, body: Vec<u8>) -> crate::Result<()> {
-        self.txn_overlay_mut(ctx.txn_id).insert_put(
-            ctx.coll_key.clone(),
-            ctx.surrogate.0,
-            &ctx.document_id,
-            body,
-        )
+        let overlay = self.txn_overlay_mut(ctx.txn_id);
+        match ctx.wal_surrogate {
+            Some(wal) => overlay.insert_put_with_wal_surrogate(
+                ctx.coll_key.clone(),
+                ctx.surrogate.0,
+                &ctx.document_id,
+                body,
+                wal.0,
+            ),
+            None => overlay.insert_put(
+                ctx.coll_key.clone(),
+                ctx.surrogate.0,
+                &ctx.document_id,
+                body,
+            ),
+        }
     }
 
     pub(super) fn stage_count_response(&self, task: &ExecutionTask, affected: usize) -> Response {
