@@ -27,7 +27,7 @@ fn batch(intent: KvBatchIntent, entries: &[(&[u8], &[u8])]) -> PhysicalPlan {
         declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: collection(),
         entries,
-        ttl_ms: 0,
+        entry_ttls_ms: Vec::new(),
         intent,
         surrogates,
         returning: None,

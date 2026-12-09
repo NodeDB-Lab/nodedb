@@ -268,6 +268,18 @@ fn all_write_variants_serialize() {
             returning: None,
             rls_filters: Vec::new(),
         },
+        ReplicatedWrite::KvBatchPutEntryTtls {
+            collection: "kv".into(),
+            declared_columns: std::sync::Arc::default(),
+            entries: vec![(b"k1".to_vec(), b"v1".to_vec())],
+            entry_ttls_ms: vec![5_000],
+            intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
+            surrogates: vec![1],
+            resolved_now_ms: Some(1_000),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        },
     ];
 
     for write in writes {

@@ -29,7 +29,7 @@ pub(super) struct ResolveKvBatch<'a> {
     pub tid: u64,
     pub collection: &'a str,
     pub entries: &'a [(Vec<u8>, Vec<u8>)],
-    pub ttl_ms: u64,
+    pub entry_ttls_ms: &'a [u64],
     pub intent: &'a KvBatchIntent,
     pub surrogates: &'a [Surrogate],
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
@@ -75,6 +75,7 @@ impl CoreLoop {
             declared,
         } = point;
         let entries = [(key.to_vec(), value.to_vec())];
+        let entry_ttls_ms = [ttl_ms];
         self.resolve_kv_batch_put(
             task,
             ResolveKvBatch {
@@ -82,7 +83,7 @@ impl CoreLoop {
                 tid,
                 collection,
                 entries: &entries,
-                ttl_ms,
+                entry_ttls_ms: &entry_ttls_ms,
                 intent: &KvBatchIntent::InsertIfAbsent,
                 surrogates: std::slice::from_ref(&surrogate),
                 rls_write_check: &nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
@@ -107,7 +108,7 @@ impl CoreLoop {
             tid,
             collection,
             entries,
-            ttl_ms,
+            entry_ttls_ms,
             intent,
             surrogates,
             rls_write_check,
@@ -175,12 +176,15 @@ impl CoreLoop {
         };
 
         // One mutation per key. A key the batch writes twice stores its last
-        // row's body, and its precondition is the body stored before the
-        // batch: the apply checks every precondition before it applies any.
-        let expire_at_ms = expiry_from_ttl(ttl_ms, now_ms);
+        // row's body (and its last row's TTL), and its precondition is the
+        // body stored before the batch: the apply checks every precondition
+        // before it applies any.
         let mut slot_of: HashMap<&[u8], usize> = HashMap::with_capacity(rows.len());
         let mut mutations: Vec<KvResolvedMutation> = Vec::with_capacity(rows.len());
         for row in &rows {
+            let entry_ttl_ms =
+                nodedb_physical::physical_plan::KvOp::batch_entry_ttl_ms(entry_ttls_ms, row.index);
+            let expire_at_ms = expiry_from_ttl(entry_ttl_ms, now_ms);
             let surrogate = surrogates.get(row.index).copied().ok_or_else(|| {
                 ErrorCode::RejectedPrevalidation {
                     reason: format!(
@@ -198,7 +202,7 @@ impl CoreLoop {
                     collection,
                     key: row.key,
                     value: row.stored.to_vec(),
-                    ttl_ms,
+                    ttl_ms: entry_ttl_ms,
                     expire_at_ms,
                     surrogate,
                     precondition,

@@ -177,7 +177,7 @@ pub(super) fn insert_on_conflict_update(
 pub(super) struct BatchPutFields<'a> {
     pub target: Target<'a>,
     pub entries: &'a [(Vec<u8>, Vec<u8>)],
-    pub ttl_ms: u64,
+    pub entry_ttls_ms: Vec<u64>,
     pub intent: KvBatchIntent,
     pub surrogates: &'a [u32],
     pub returning: ReturningFields<'a>,
@@ -192,7 +192,7 @@ pub(super) fn batch_put(
         collection: fields.target.qualified(database_id)?,
         declared_columns: fields.target.columns(),
         entries: fields.entries.to_vec(),
-        ttl_ms: fields.ttl_ms,
+        entry_ttls_ms: fields.entry_ttls_ms,
         intent: fields.intent,
         surrogates: fields
             .surrogates

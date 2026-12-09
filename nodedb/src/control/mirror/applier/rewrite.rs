@@ -92,6 +92,7 @@ pub(super) fn classify_write(write: &ReplicatedWrite) -> WriteClass<'_> {
         | ReplicatedWrite::KvInsert { .. }
         | ReplicatedWrite::KvInsertOnConflictUpdate { .. }
         | ReplicatedWrite::KvBatchPut { .. }
+        | ReplicatedWrite::KvBatchPutEntryTtls { .. }
         | ReplicatedWrite::KvExpire { .. }
         | ReplicatedWrite::KvPersist { .. }
         | ReplicatedWrite::KvIncr { .. }

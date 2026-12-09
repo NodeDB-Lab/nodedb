@@ -147,12 +147,13 @@ pub(crate) async fn build_batch_put(
     let keys: Vec<&[u8]> = entries.iter().map(|(key, _value)| key.as_slice()).collect();
     let surrogates = super::helpers::assign_surrogates(ctx, collection, &keys).await?;
 
+    let entry_ttls_ms = vec![ttl_ms; entries.len()];
     Ok(PhysicalPlan::Kv(KvOp::BatchPut {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
         // Resolved from the catalog before the write is journaled.
         declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
         entries,
-        ttl_ms,
+        entry_ttls_ms,
         intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
         surrogates,
         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),

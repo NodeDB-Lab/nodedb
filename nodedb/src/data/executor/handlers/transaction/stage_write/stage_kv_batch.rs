@@ -3,7 +3,7 @@
 //! Statement-time staging for `KvOp::BatchPut`, and the TTL side effect a
 //! non-zero `ttl_ms` on `Incr` or `BatchPut` stages.
 
-use nodedb_physical::physical_plan::{DeclaredColumn, KvBatchIntent};
+use nodedb_physical::physical_plan::{DeclaredColumn, KvBatchIntent, KvOp};
 use nodedb_types::Surrogate;
 
 use super::context::StageCtx;
@@ -23,7 +23,7 @@ pub(super) struct StageKvBatch<'a> {
     pub(super) collection: &'a str,
     pub(super) entries: &'a [(Vec<u8>, Vec<u8>)],
     pub(super) surrogates: &'a [Surrogate],
-    pub(super) ttl_ms: u64,
+    pub(super) entry_ttls_ms: &'a [u64],
     pub(super) intent: &'a KvBatchIntent,
     pub(super) rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// The declared columns the plan carries.
@@ -45,7 +45,7 @@ impl CoreLoop {
             collection,
             entries,
             surrogates,
-            ttl_ms,
+            entry_ttls_ms,
             intent,
             rls_write_check,
             declared,
@@ -95,10 +95,11 @@ impl CoreLoop {
         }
         for row in &rows {
             let planner_surrogate = surrogates.get(row.index).copied();
+            let entry_ttl_ms = KvOp::batch_entry_ttl_ms(entry_ttls_ms, row.index);
             let staged = self
                 .kv_stage_ctx_resolved(task, tid, txn_id, collection, row.key, planner_surrogate)
                 .and_then(|ctx| {
-                    self.stage_kv_ttl_side_effect(&ctx, ttl_ms)?;
+                    self.stage_kv_ttl_side_effect(&ctx, entry_ttl_ms)?;
                     self.stage_put(&ctx, row.stored.to_vec())
                 });
             if let Err(e) = staged {

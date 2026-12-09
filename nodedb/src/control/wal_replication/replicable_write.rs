@@ -296,7 +296,7 @@ mod tests {
                 collection: kv(),
                 declared_columns: KvDeclaredColumns::none(),
                 entries: vec![(b"k1".to_vec(), b"v1".to_vec())],
-                ttl_ms: 0,
+                entry_ttls_ms: vec![0],
                 intent: KvBatchIntent::Upsert,
                 surrogates: vec![Surrogate::new(1)],
                 rls_write_check: predicate.clone(),

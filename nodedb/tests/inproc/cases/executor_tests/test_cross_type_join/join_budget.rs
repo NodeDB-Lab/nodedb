@@ -55,7 +55,7 @@ fn batch_kv(ctx: &mut TestCtx, collection: &str, count: usize) -> String {
                 collection,
             ),
             entries,
-            ttl_ms: 0,
+            entry_ttls_ms: Vec::new(),
             intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
             surrogates,
             returning: None,

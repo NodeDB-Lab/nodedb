@@ -23,6 +23,16 @@ fn resolve_now_ms(ttl_ms: u64) -> Option<u64> {
     }
 }
 
+/// Resolve the wall-clock instant for a batch write once, at proposal time.
+/// `None` when every entry has `ttl_ms == 0`.
+fn resolve_batch_now_ms(entry_ttls_ms: &[u64]) -> Option<u64> {
+    if entry_ttls_ms.iter().any(|&t| t > 0) {
+        Some(crate::engine::kv::current_ms())
+    } else {
+        None
+    }
+}
+
 /// The RETURNING wire pair every `Put`/`Insert`-family KV op carries — see
 /// `ReplicatedWrite::KvPut::returning`. Bundled — plain positional arguments
 /// exceed clippy's arity lint once every KV write function carries it.
@@ -142,11 +152,11 @@ pub(super) fn insert_on_conflict_update(
     }
 }
 
-/// Bundled fields for encoding `ReplicatedWrite::KvBatchPut`.
+/// Bundled fields for encoding `ReplicatedWrite::KvBatchPutEntryTtls`.
 pub(super) struct WireBatchPut<'a> {
     pub target: WireTarget<'a>,
     pub entries: &'a [(Vec<u8>, Vec<u8>)],
-    pub ttl_ms: u64,
+    pub entry_ttls_ms: &'a [u64],
     pub intent: KvBatchIntent,
     pub surrogates: &'a [Surrogate],
     pub returning: WireReturning<'a>,
@@ -154,14 +164,14 @@ pub(super) struct WireBatchPut<'a> {
 }
 
 pub(super) fn batch_put(fields: WireBatchPut<'_>) -> ReplicatedWrite {
-    ReplicatedWrite::KvBatchPut {
+    ReplicatedWrite::KvBatchPutEntryTtls {
         collection: fields.target.collection.to_owned(),
         declared_columns: fields.target.declared_columns,
         entries: fields.entries.to_vec(),
-        ttl_ms: fields.ttl_ms,
+        entry_ttls_ms: fields.entry_ttls_ms.to_vec(),
         intent: fields.intent,
         surrogates: fields.surrogates.iter().map(|s| s.as_u32()).collect(),
-        resolved_now_ms: resolve_now_ms(fields.ttl_ms),
+        resolved_now_ms: resolve_batch_now_ms(fields.entry_ttls_ms),
         returning: encode_returning(fields.returning.returning),
         rls_filters: fields.returning.rls_filters.to_vec(),
         rls_write_check: fields.rls_write_check.clone(),

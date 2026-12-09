@@ -1227,4 +1227,29 @@ pub enum ReplicatedWrite {
         returning: Option<Vec<u8>>,
         rls_filters: Vec<u8>,
     },
+    /// Per-entry-TTL form of [`ReplicatedWrite::KvBatchPut`], carrying one
+    /// millisecond TTL per entry in `entries` (`0` = persistent). Appended at
+    /// the end of `ReplicatedWrite` so legacy scalar-TTL `KvBatchPut` frames
+    /// keep decoding cleanly.
+    KvBatchPutEntryTtls {
+        collection: String,
+        /// See `KvPut::declared_columns`.
+        declared_columns: Arc<Vec<DeclaredColumn>>,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        /// Per-entry TTL override in milliseconds, parallel to `entries`.
+        entry_ttls_ms: Vec<u64>,
+        /// See `KvOp::BatchPut::intent`. Every replica judges a stored key
+        /// by the same rule.
+        intent: KvBatchIntent,
+        surrogates: Vec<u32>,
+        /// See `KvPut::resolved_now_ms`.
+        resolved_now_ms: Option<u64>,
+        /// See `ReplicatedWrite::PointPut::returning`.
+        returning: Option<Vec<u8>>,
+        /// See `ReplicatedWrite::PointPut::rls_filters`.
+        rls_filters: Vec<u8>,
+        /// Compiled write policy predicate decided against both any replaced
+        /// row at `key` and each incoming row.
+        rls_write_check: nodedb_types::RlsWriteCheck,
+    },
 }

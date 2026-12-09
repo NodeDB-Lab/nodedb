@@ -166,7 +166,7 @@ fn prune_skipped_batch_entries(plan: &mut PhysicalPlan, skip_indices: &HashSet<u
         collection,
         declared_columns,
         entries,
-        ttl_ms,
+        entry_ttls_ms,
         intent,
         surrogates,
         returning,
@@ -180,6 +180,16 @@ fn prune_skipped_batch_entries(plan: &mut PhysicalPlan, skip_indices: &HashSet<u
             .filter(|(idx, _)| !skip_indices.contains(idx))
             .map(|(_, entry)| entry.clone())
             .collect();
+        let kept_entry_ttls_ms: Vec<u64> = if entry_ttls_ms.is_empty() {
+            Vec::new()
+        } else {
+            entry_ttls_ms
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !skip_indices.contains(idx))
+                .map(|(_, ttl)| *ttl)
+                .collect()
+        };
         let kept_surrogates: Vec<_> = if surrogates.is_empty() {
             Vec::new()
         } else {
@@ -195,7 +205,7 @@ fn prune_skipped_batch_entries(plan: &mut PhysicalPlan, skip_indices: &HashSet<u
             collection: collection.clone(),
             declared_columns: declared_columns.clone(),
             entries: kept_entries,
-            ttl_ms: *ttl_ms,
+            entry_ttls_ms: kept_entry_ttls_ms,
             intent: intent.clone(),
             surrogates: kept_surrogates,
             returning: returning.clone(),
@@ -437,4 +447,51 @@ pub(super) async fn intercept_kv_clone_insert(
     }
 
     Ok(CloneWriteOutcome::Passthrough)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_physical::physical_plan::KvDeclaredColumns;
+    use nodedb_types::{DatabaseId, QualifiedCollection, Surrogate};
+
+    #[test]
+    fn prune_skipped_batch_entries_keeps_entry_ttls_ms_in_lockstep() {
+        let mut plan = PhysicalPlan::Kv(KvOp::BatchPut {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
+            declared_columns: KvDeclaredColumns::none(),
+            entries: vec![
+                (b"k1".to_vec(), b"v1".to_vec()),
+                (b"k2".to_vec(), b"v2".to_vec()),
+                (b"k3".to_vec(), b"v3".to_vec()),
+            ],
+            entry_ttls_ms: vec![60_000, 0, 120_000],
+            intent: KvBatchIntent::InsertIfAbsent,
+            surrogates: vec![Surrogate::new(1), Surrogate::new(2), Surrogate::new(3)],
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        });
+        let skip = HashSet::from([0usize]);
+        prune_skipped_batch_entries(&mut plan, &skip);
+        match plan {
+            PhysicalPlan::Kv(KvOp::BatchPut {
+                entries,
+                entry_ttls_ms,
+                surrogates,
+                ..
+            }) => {
+                assert_eq!(
+                    entries,
+                    vec![
+                        (b"k2".to_vec(), b"v2".to_vec()),
+                        (b"k3".to_vec(), b"v3".to_vec()),
+                    ]
+                );
+                assert_eq!(entry_ttls_ms, vec![0, 120_000]);
+                assert_eq!(surrogates, vec![Surrogate::new(2), Surrogate::new(3)]);
+            }
+            other => panic!("expected BatchPut, got {other:?}"),
+        }
+    }
 }

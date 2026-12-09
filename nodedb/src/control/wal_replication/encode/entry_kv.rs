@@ -147,7 +147,7 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
             collection,
             declared_columns,
             entries,
-            ttl_ms,
+            entry_ttls_ms,
             intent,
             surrogates,
             rls_write_check,
@@ -156,7 +156,7 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
         } => kv::batch_put(WireBatchPut {
             target: target(collection, declared_columns)?,
             entries,
-            ttl_ms: *ttl_ms,
+            entry_ttls_ms,
             intent: intent.clone(),
             surrogates,
             returning: WireReturning {

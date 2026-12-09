@@ -238,8 +238,8 @@ impl CoreLoop {
         let KvBatchPutFields {
             collection,
             entries,
-            ttl_ms,
-            expire_at_ms,
+            entry_ttls_ms,
+            entry_expire_at_ms,
             surrogates,
             declared,
         } = decode_kv_batch_put(payload)?;
@@ -293,17 +293,17 @@ impl CoreLoop {
             tenant_id,
             collection: &collection,
             entries: &entries,
-            ttl_ms,
+            entry_ttls_ms: &entry_ttls_ms,
             now_ms,
             surrogates: &surrogates,
         };
         // The engine's own write count is redundant here: the caller counts the
         // entries it handed over.
-        let written = match expire_at_ms {
-            Some(instant) => self
-                .kv_engine
-                .batch_put_with_absolute_expiry(params, instant),
-            None => self.kv_engine.batch_put(params),
+        let written = if entry_expire_at_ms.iter().any(Option::is_some) {
+            self.kv_engine
+                .batch_put_with_absolute_expiry(params, &entry_expire_at_ms)
+        } else {
+            self.kv_engine.batch_put(params)
         };
         if let Err(e) = written {
             self.replay_kv_write_refused("batch_put", record_lsn, e);
@@ -383,29 +383,43 @@ pub(in crate::data::executor) fn decode_kv_put(payload: &[u8]) -> Option<KvPutFi
     None
 }
 
+/// The wire tuple of a per-entry-TTL `kv_batch_put` record.
+pub(in crate::data::executor) type KvBatchPutTuple = (
+    String,
+    String,
+    Vec<(Vec<u8>, Vec<u8>)>,
+    Vec<u64>,
+    Vec<Option<u64>>,
+    Vec<u32>,
+    Vec<DeclaredColumn>,
+);
+
+/// The legacy scalar-TTL wire tuple of a `kv_batch_put` record.
+pub(in crate::data::executor) type KvBatchPutLegacyTuple = (
+    String,
+    String,
+    Vec<(Vec<u8>, Vec<u8>)>,
+    u64,
+    Option<u64>,
+    Vec<u32>,
+    Vec<DeclaredColumn>,
+);
+
 /// One `kv_batch_put` record's fields.
 struct KvBatchPutFields {
     collection: String,
     entries: Vec<(Vec<u8>, Vec<u8>)>,
-    ttl_ms: u64,
-    expire_at_ms: Option<u64>,
+    entry_ttls_ms: Vec<u64>,
+    entry_expire_at_ms: Vec<Option<u64>>,
     surrogates: Vec<Surrogate>,
     /// The columns the live write re-typed every value under.
     declared: Vec<DeclaredColumn>,
 }
 
 fn decode_kv_batch_put(payload: &[u8]) -> Option<KvBatchPutFields> {
-    // ("kv_batch_put", collection, entries, ttl_ms, expire_at_ms, surrogates, declared)
-    if let Ok((disc, collection, entries, ttl_ms, expire_at_ms, surrogates, declared)) =
-        zerompk::from_msgpack::<(
-            &str,
-            String,
-            Vec<(Vec<u8>, Vec<u8>)>,
-            u64,
-            Option<u64>,
-            Vec<u32>,
-            Vec<DeclaredColumn>,
-        )>(payload)
+    // Current shape: ("kv_batch_put", collection, entries, entry_ttls_ms, entry_expire_at_ms, surrogates, declared)
+    if let Ok((disc, collection, entries, entry_ttls_ms, entry_expire_at_ms, surrogates, declared)) =
+        zerompk::from_msgpack::<KvBatchPutTuple>(payload)
         && disc == "kv_batch_put"
         && !surrogates.contains(&0)
     {
@@ -413,8 +427,26 @@ fn decode_kv_batch_put(payload: &[u8]) -> Option<KvBatchPutFields> {
         return Some(KvBatchPutFields {
             collection,
             entries,
-            ttl_ms,
-            expire_at_ms,
+            entry_ttls_ms,
+            entry_expire_at_ms,
+            surrogates,
+            declared,
+        });
+    }
+    // Legacy scalar shape: ("kv_batch_put", collection, entries, ttl_ms, expire_at_ms, surrogates, declared)
+    if let Ok((disc, collection, entries, ttl_ms, expire_at_ms, surrogates, declared)) =
+        zerompk::from_msgpack::<KvBatchPutLegacyTuple>(payload)
+        && disc == "kv_batch_put"
+        && !surrogates.contains(&0)
+    {
+        let surrogates = surrogates.into_iter().map(Surrogate::new).collect();
+        let entry_ttls_ms = entries.iter().map(|_| ttl_ms).collect();
+        let entry_expire_at_ms = entries.iter().map(|_| expire_at_ms).collect();
+        return Some(KvBatchPutFields {
+            collection,
+            entries,
+            entry_ttls_ms,
+            entry_expire_at_ms,
             surrogates,
             declared,
         });
@@ -530,7 +562,8 @@ mod tests {
             (b"k2".to_vec(), b"v2".to_vec()),
         ];
         let put = encode_kv_put("users", b"k1", b"v1", 0, None, 0, &[]).expect("encode");
-        let batch = encode_kv_batch_put("users", &entries, 0, None, &[3, 0], &[]).expect("encode");
+        let batch = encode_kv_batch_put("users", &entries, &[0, 0], &[None, None], &[3, 0], &[])
+            .expect("encode");
         assert!(decode_kv_put(&put).is_none());
         assert!(decode_kv_batch_put(&batch).is_none());
         assert_eq!(kv_put_family_discriminator(&put), Some("kv_put"));
@@ -543,20 +576,58 @@ mod tests {
             (b"k1".to_vec(), b"v1".to_vec()),
             (b"k2".to_vec(), b"v2".to_vec()),
         ];
-        let payload =
-            encode_kv_batch_put("users", &entries, 0, None, &[11, 12], &[]).expect("encode");
+        let payload = encode_kv_batch_put(
+            "users",
+            &entries,
+            &[60_000, 0],
+            &[Some(1_000_000), None],
+            &[11, 12],
+            &[],
+        )
+        .expect("encode");
         let KvBatchPutFields {
             collection,
             entries: decoded,
-            ttl_ms,
-            expire_at_ms,
+            entry_ttls_ms,
+            entry_expire_at_ms,
             surrogates,
             ..
         } = decode_kv_batch_put(&payload).expect("current shape decodes");
         assert_eq!(collection, "users");
         assert_eq!(decoded, entries);
-        assert_eq!(ttl_ms, 0);
-        assert_eq!(expire_at_ms, None);
+        assert_eq!(entry_ttls_ms, vec![60_000, 0]);
+        assert_eq!(entry_expire_at_ms, vec![Some(1_000_000), None]);
+        assert_eq!(surrogates, vec![Surrogate::new(11), Surrogate::new(12)]);
+    }
+
+    #[test]
+    fn legacy_scalar_kv_batch_put_shape_decodes_to_per_entry_vectors() {
+        let entries = vec![
+            (b"k1".to_vec(), b"v1".to_vec()),
+            (b"k2".to_vec(), b"v2".to_vec()),
+        ];
+        let legacy = zerompk::to_msgpack_vec(&(
+            "kv_batch_put",
+            "users",
+            &entries,
+            5_000u64,
+            Some(9_000u64),
+            vec![11u32, 12u32],
+            Vec::<DeclaredColumn>::new(),
+        ))
+        .expect("encode legacy");
+        let KvBatchPutFields {
+            collection,
+            entries: decoded,
+            entry_ttls_ms,
+            entry_expire_at_ms,
+            surrogates,
+            ..
+        } = decode_kv_batch_put(&legacy).expect("legacy scalar shape decodes");
+        assert_eq!(collection, "users");
+        assert_eq!(decoded, entries);
+        assert_eq!(entry_ttls_ms, vec![5_000, 5_000]);
+        assert_eq!(entry_expire_at_ms, vec![Some(9_000), Some(9_000)]);
         assert_eq!(surrogates, vec![Surrogate::new(11), Surrogate::new(12)]);
     }
 
@@ -664,7 +735,8 @@ mod tests {
                 (b"k2".to_vec(), b"v2".to_vec()),
             ];
             let payload =
-                encode_kv_batch_put("carts", &entries, 0, None, &[7, 8], &[]).expect("encode");
+                encode_kv_batch_put("carts", &entries, &[0, 0], &[None, None], &[7, 8], &[])
+                    .expect("encode");
             let (_dir, records) = wal_records(&[payload]);
 
             let mut h = make_core();

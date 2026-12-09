@@ -484,7 +484,7 @@ mod tests {
             tenant_id: 1,
             collection: "cache",
             entries: &entries,
-            ttl_ms: 0,
+            entry_ttls_ms: &[],
             now_ms: n,
             surrogates: &[Surrogate::new(1), Surrogate::ZERO],
         });
@@ -551,7 +551,7 @@ mod tests {
             tenant_id: 1,
             collection: "cache",
             entries: &entries,
-            ttl_ms: 0,
+            entry_ttls_ms: &[],
             now_ms: n,
             surrogates: &[Surrogate::new(6), Surrogate::new(5)],
         });
@@ -675,7 +675,7 @@ mod tests {
                 tenant_id: 1,
                 collection: "c",
                 entries: &entries,
-                ttl_ms: 0,
+                entry_ttls_ms: &[],
                 now_ms: n,
                 surrogates: &surrogates,
             })
@@ -707,7 +707,7 @@ mod tests {
                 tenant_id: 1,
                 collection: "c",
                 entries: &entries,
-                ttl_ms: 0,
+                entry_ttls_ms: &[],
                 now_ms: n,
                 surrogates: &surrogates,
             })

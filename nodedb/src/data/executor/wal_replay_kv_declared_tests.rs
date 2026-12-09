@@ -320,7 +320,7 @@ fn a_batch_put_replays_under_the_columns_it_carries() {
             (b"p1".to_vec(), b"1.005".to_vec()),
             (b"p2".to_vec(), b"2.5".to_vec()),
         ],
-        ttl_ms: 0,
+        entry_ttls_ms: vec![0, 0],
         intent: KvBatchIntent::Upsert,
         surrogates: vec![Surrogate::new(1), Surrogate::new(2)],
         rls_write_check: RlsWriteCheck::NoPolicyApplies,

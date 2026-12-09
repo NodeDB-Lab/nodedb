@@ -113,7 +113,6 @@
 //! `handlers::transaction::redo_apply`). With no scope open this arm is
 //! restart replay, which folds only a never-durable record.
 
-use nodedb_physical::physical_plan::DeclaredColumn;
 use nodedb_types::Surrogate;
 use nodedb_wal::WalRecord;
 use nodedb_wal::record::RecordType;
@@ -474,22 +473,24 @@ impl CoreLoop {
 fn is_kv_put_record(payload: &[u8]) -> bool {
     let discriminator = |disc: &str| disc == "kv_put" || disc == "kv_batch_put";
     // The payload decodes as a whole `kv_put` tuple, else as a whole
-    // `kv_batch_put` tuple. It is a KV record when the decoded tuple's
-    // discriminator names that shape. A document record decodes as neither.
+    // `kv_batch_put` tuple (current per-entry or legacy scalar shape). It is a
+    // KV record when the decoded tuple's discriminator names that shape. A
+    // document record decodes as neither.
     match zerompk::from_msgpack::<crate::data::executor::wal_replay::kv_put::KvPutTuple>(payload) {
         Ok((disc, ..)) => discriminator(&disc),
-        Err(_) => matches!(
-            zerompk::from_msgpack::<(
-                String,
-                String,
-                Vec<(Vec<u8>, Vec<u8>)>,
-                u64,
-                Option<u64>,
-                Vec<u32>,
-                Vec<DeclaredColumn>,
-            )>(payload),
-            Ok((disc, ..)) if discriminator(&disc)
-        ),
+        Err(_) => {
+            matches!(
+                zerompk::from_msgpack::<crate::data::executor::wal_replay::kv_put::KvBatchPutTuple>(
+                    payload
+                ),
+                Ok((disc, ..)) if discriminator(&disc)
+            ) || matches!(
+                zerompk::from_msgpack::<
+                    crate::data::executor::wal_replay::kv_put::KvBatchPutLegacyTuple,
+                >(payload),
+                Ok((disc, ..)) if discriminator(&disc)
+            )
+        }
     }
 }
 

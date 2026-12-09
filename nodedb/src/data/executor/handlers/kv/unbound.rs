@@ -141,7 +141,7 @@ mod tests {
                 (b"a".to_vec(), b"1".to_vec()),
                 (b"b".to_vec(), b"2".to_vec()),
             ],
-            ttl_ms: 0,
+            entry_ttls_ms: vec![0, 0],
             intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
             surrogates,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,

@@ -5,5 +5,6 @@
 pub mod append;
 pub mod append_resolved;
 pub mod encode;
+mod expiry;
 
 pub use append::wal_append_kv_op;

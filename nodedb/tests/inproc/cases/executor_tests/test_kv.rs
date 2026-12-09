@@ -184,7 +184,7 @@ fn kv_batch_put_and_get() {
                 "c",
             ),
             entries,
-            ttl_ms: 0,
+            entry_ttls_ms: Vec::new(),
             intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
             surrogates,
             returning: None,

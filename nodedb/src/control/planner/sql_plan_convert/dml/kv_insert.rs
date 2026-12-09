@@ -24,7 +24,7 @@ use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 pub(in super::super) fn convert_kv_insert(
     collection: &str,
     entries: &[(SqlValue, Vec<(String, SqlValue)>)],
-    ttl_secs: u64,
+    ttl_secs: &[u64],
     intent: KvInsertIntent,
     on_conflict_updates: &[(String, SqlExpr)],
     tenant_id: TenantId,
@@ -60,7 +60,7 @@ pub(in super::super) fn convert_kv_insert(
         }
     };
     let vshard = collection_key.vshard();
-    let ttl_ms = ttl_secs * 1000;
+    let ttl_ms_at = |idx: usize| ttl_secs.get(idx).copied().unwrap_or(0).saturating_mul(1000);
     let task = |plan: KvOp| PhysicalTask {
         tenant_id,
         vshard_id: vshard,
@@ -87,7 +87,8 @@ pub(in super::super) fn convert_kv_insert(
     if let Some(batch_intent) = batch_intent {
         let mut batch = Vec::with_capacity(entries.len());
         let mut surrogates = Vec::with_capacity(entries.len());
-        for (key_val, value_cols) in entries {
+        let mut entry_ttls_ms = Vec::with_capacity(entries.len());
+        for (idx, (key_val, value_cols)) in entries.iter().enumerate() {
             let key = kv_entry_key(ctx, collection, key_val)?;
             if !ctx.is_metadata()
                 && let Some(key_column) = key_column.as_deref()
@@ -101,13 +102,14 @@ pub(in super::super) fn convert_kv_insert(
             }
             surrogates.push(assign_for_pk(ctx, collection_key, &key)?);
             batch.push((key, kv_entry_value(value_cols)?));
+            entry_ttls_ms.push(ttl_ms_at(idx));
         }
         return Ok(vec![task(KvOp::BatchPut {
             collection: qualified_collection,
             // Resolved from the catalog before the write is journaled.
             declared_columns: KvDeclaredColumns::pending(),
             entries: batch,
-            ttl_ms,
+            entry_ttls_ms,
             intent: batch_intent,
             surrogates,
             // Filled by the RLS injection pass, which runs after conversion.
@@ -120,7 +122,8 @@ pub(in super::super) fn convert_kv_insert(
         })]);
     }
     let mut tasks = Vec::with_capacity(entries.len());
-    for (key_val, value_cols) in entries {
+    for (idx, (key_val, value_cols)) in entries.iter().enumerate() {
+        let ttl_ms = ttl_ms_at(idx);
         let key = kv_entry_key(ctx, collection, key_val)?;
         if !ctx.is_metadata()
             && let Some(key_column) = key_column.as_deref()
@@ -313,7 +316,7 @@ mod tests {
         convert_kv_insert(
             "rk",
             &single,
-            0,
+            &[0],
             KvInsertIntent::Put,
             &conflict,
             TenantId::new(1),
@@ -324,7 +327,7 @@ mod tests {
         let err = convert_kv_insert(
             "rk",
             &single,
-            0,
+            &[0],
             KvInsertIntent::Insert,
             &[],
             TenantId::new(1),
@@ -350,12 +353,47 @@ mod tests {
         convert_kv_insert(
             "rk",
             &batch,
-            0,
+            &[0, 0],
             KvInsertIntent::Insert,
             &[],
             TenantId::new(1),
             &ctx(PlanningPurpose::Metadata),
         )
         .expect("Metadata allows batch NULL placeholder KV keys");
+    }
+
+    #[test]
+    fn batch_insert_converts_per_row_ttl_secs_to_entry_ttls_ms() {
+        let batch = vec![
+            (
+                SqlValue::String("k1".into()),
+                vec![("value".to_string(), SqlValue::String("v1".into()))],
+            ),
+            (
+                SqlValue::String("k2".into()),
+                vec![("value".to_string(), SqlValue::String("v2".into()))],
+            ),
+            (
+                SqlValue::String("k3".into()),
+                vec![("value".to_string(), SqlValue::String("v3".into()))],
+            ),
+        ];
+        let tasks = convert_kv_insert(
+            "cache",
+            &batch,
+            &[60, 0, 120],
+            KvInsertIntent::Insert,
+            &[],
+            TenantId::new(1),
+            &ctx(PlanningPurpose::Execute),
+        )
+        .expect("convert batch insert");
+        assert_eq!(tasks.len(), 1);
+        match &tasks[0].plan {
+            PhysicalPlan::Kv(KvOp::BatchPut { entry_ttls_ms, .. }) => {
+                assert_eq!(entry_ttls_ms, &[60_000, 0, 120_000]);
+            }
+            other => panic!("expected BatchPut, got {other:?}"),
+        }
     }
 }

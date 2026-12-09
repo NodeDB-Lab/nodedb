@@ -249,7 +249,7 @@ fn rollback_matrix_kv_batch_put_then_doc_fail() {
                     (b"k_a".to_vec(), b"a_new".to_vec()),
                     (b"k_b".to_vec(), b"b_new".to_vec()),
                 ],
-                ttl_ms: 0,
+                entry_ttls_ms: vec![0, 0],
                 intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
                 surrogates: [b"k_a".as_slice(), b"k_b".as_slice()]
                     .into_iter()

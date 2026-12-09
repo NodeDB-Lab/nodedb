@@ -18,7 +18,9 @@ pub struct KvBatchPutParams<'a> {
     pub tenant_id: u64,
     pub collection: &'a str,
     pub entries: &'a [(Vec<u8>, Vec<u8>)],
-    pub ttl_ms: u64,
+    /// Per-entry TTL override in milliseconds, positional with `entries`.
+    /// `0` (or empty / omitted slot) = no TTL.
+    pub entry_ttls_ms: &'a [u64],
     pub now_ms: u64,
     pub surrogates: &'a [Surrogate],
 }
