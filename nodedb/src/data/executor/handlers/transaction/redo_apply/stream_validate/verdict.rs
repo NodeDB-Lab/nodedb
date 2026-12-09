@@ -54,6 +54,8 @@ pub(super) enum Rank {
     Collection(String, Phase, u64),
     /// A KV put's row is over the row image limit.
     KvRowImage(u64),
+    /// A KV put breaks a `CHECK` constraint on its collection.
+    KvCheck(u64),
     /// A batch's record does not build.
     Record(u64),
     /// The arm pass stopped: a panic or a lost scope.
@@ -93,6 +95,7 @@ impl Verdict {
                 (collection, phase, op) < (kept_collection.as_str(), *kept_phase, *kept_op)
             }
             Rank::KvRowImage(_)
+            | Rank::KvCheck(_)
             | Rank::Record(_)
             | Rank::ArmsAbort(_)
             | Rank::Arms
@@ -154,12 +157,28 @@ mod tests {
     #[test]
     fn an_earlier_check_outranks_a_later_op_order() {
         let mut verdict = Verdict::default();
+        verdict.offer(Rank::KvCheck(0), code("kv-check"));
         verdict.offer(Rank::KvRowImage(0), code("kv"));
         verdict.offer(Rank::DocRowImage(5), code("doc"));
         verdict.offer(Rank::CloneProbe(9), code("probe"));
         verdict.offer(Rank::SnapshotWindow, code("window"));
         assert!(!verdict.admits_collection("a", Phase::Stateless, 0));
         assert_eq!(reason(verdict), "probe");
+    }
+
+    #[test]
+    fn kv_row_image_outranks_kv_check_which_outranks_arms() {
+        let mut check_vs_arms = Verdict::default();
+        check_vs_arms.offer(Rank::Arms, code("arms"));
+        check_vs_arms.offer(Rank::KvCheck(4), code("kv-check"));
+        assert!(check_vs_arms.admits_collection("a", Phase::Stateless, 0));
+        assert!(!check_vs_arms.admits(&Rank::Record(0)));
+        assert_eq!(reason(check_vs_arms), "kv-check");
+
+        let mut img_vs_check = Verdict::default();
+        img_vs_check.offer(Rank::KvCheck(0), code("kv-check"));
+        img_vs_check.offer(Rank::KvRowImage(9), code("kv-image"));
+        assert_eq!(reason(img_vs_check), "kv-image");
     }
 
     #[test]

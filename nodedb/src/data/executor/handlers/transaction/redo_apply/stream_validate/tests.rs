@@ -1057,3 +1057,102 @@ fn a_marker_install_answers_with_the_streamed_verdict() {
         "the validate's spill directory is gone"
     );
 }
+
+#[test]
+fn kv_check_constraint_refuses_and_ranks_like_whole_record() {
+    use nodedb_physical::physical_plan::CheckConstraintWire;
+    use nodedb_types::Value;
+
+    use crate::control::server::wal_dispatch_kv::encode::encode_kv_put;
+    use crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint;
+
+    const KV_COLL: &str = "kv_checked";
+    fn checked_kv_core(dir: &std::path::Path) -> (CoreLoop, Box<dyn std::any::Any>) {
+        let (mut core, ends) = plain_core(dir);
+        let mut config = CollectionConfig::new(KV_COLL);
+        config.check_constraints = CompiledCheckConstraint::compile_all(&[CheckConstraintWire {
+            name: "qty_pos".into(),
+            check_sql: "NEW.qty > 0".into(),
+        }]);
+        core.doc_configs.insert(
+            (DatabaseId::DEFAULT, TenantId::new(TID), KV_COLL.to_string()),
+            config,
+        );
+        (core, ends)
+    }
+    fn kv_put_op(key: &[u8], qty: i64, pad_bytes: usize, surrogate: u32) -> RedoSubRecord {
+        let mut fields = std::collections::HashMap::new();
+        fields.insert("qty".to_string(), Value::Integer(qty));
+        if pad_bytes > 0 {
+            fields.insert("pad".to_string(), Value::Bytes(vec![b'x'; pad_bytes]));
+        }
+        let body = nodedb_types::value_to_msgpack(&Value::Object(fields)).expect("encode body");
+        RedoSubRecord {
+            record_type: nodedb_wal::record::RecordType::Put as u32,
+            payload: encode_kv_put(KV_COLL, key, &body, 0, None, surrogate, &[])
+                .expect("encode kv_put"),
+        }
+    }
+
+    let mut held = hold(checked_kv_core);
+
+    // Valid row commits cleanly under both whole-record and streamed validation.
+    let valid = parity(
+        &mut held.core,
+        &mut held.wal,
+        &framed_ops(vec![kv_put_op(b"ok", 5, 0, 1)]),
+        &Run::commit(),
+    );
+    assert!(valid.is_ok(), "{valid:?}");
+
+    // Violating KV CHECK is rejected with identical ErrorCode across all streamed splits,
+    // and outranks later ReplayArms refusals.
+    let bad_vs_arms = parity(
+        &mut held.core,
+        &mut held.wal,
+        &framed_ops(vec![
+            kv_put_op(b"bad", -1, 0, 2),
+            refusal::raw_crdt_delta_sub_record(),
+        ]),
+        &Run::commit(),
+    );
+    assert!(
+        matches!(
+            &bad_vs_arms,
+            Err(ErrorCode::RejectedConstraint { constraint, detail })
+                if constraint == "check" && detail.contains("qty_pos")
+        ),
+        "{bad_vs_arms:?}"
+    );
+
+    // Oversized KV row image outranks an earlier failing KV CHECK.
+    let too_big_vs_check = parity(
+        &mut held.core,
+        &mut held.wal,
+        &framed_ops(vec![
+            kv_put_op(b"bad-first", 0, 0, 3),
+            kv_put_op(b"oversize", 1, nodedb_types::MAX_ROW_IMAGE_BYTES + 64, 4),
+        ]),
+        &Run::commit(),
+    );
+    assert!(
+        matches!(
+            too_big_vs_check,
+            Err(ErrorCode::ProgramLimitExceeded { .. })
+        ),
+        "{too_big_vs_check:?}"
+    );
+
+    // Restores bypass Commit-only CHECK enforcement.
+    let restore = Run {
+        origin: RedoOrigin::Restore,
+        ..Run::commit()
+    };
+    let restored = parity(
+        &mut held.core,
+        &mut held.wal,
+        &framed_ops(vec![kv_put_op(b"bad-restore", -5, 0, 5)]),
+        &restore,
+    );
+    assert!(restored.is_ok(), "{restored:?}");
+}
