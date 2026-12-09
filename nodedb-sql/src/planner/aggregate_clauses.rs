@@ -10,9 +10,10 @@ use crate::functions::registry::FunctionRegistry;
 use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
 use crate::planner::group_by::{convert_group_by_with_projection, group_by_output_aliases};
 use crate::planner::grouping_sets::expand_group_by;
+use crate::planner::subquery::SubqueryJoin;
 use crate::resolver::columns::TableScope;
 use crate::temporal::TemporalScope;
-use crate::types::{AggOutputSlot, AggregateExpr, ColumnInfo, Filter, SqlExpr};
+use crate::types::{AggOutputSlot, AggregateExpr, ColumnInfo, Filter, SqlCatalog, SqlExpr};
 
 /// The planned aggregate clauses of a SELECT.
 pub struct AggregateClauses {
@@ -25,6 +26,10 @@ pub struct AggregateClauses {
     pub aggregates: Vec<AggregateExpr>,
     /// HAVING predicates bound to the aggregates' output keys.
     pub having: Vec<Filter>,
+    /// Subquery joins from HAVING conjuncts evaluated over finalized group rows.
+    pub having_joins: Vec<SubqueryJoin>,
+    /// HAVING predicates evaluated over finalized group rows after `having_joins`.
+    pub having_filters: Vec<Filter>,
     /// SELECT-list output aliases of the GROUP BY keys.
     pub group_by_aliases: Vec<Option<String>>,
     /// SELECT-list interleaving of keys and aggregates.
@@ -34,13 +39,8 @@ pub struct AggregateClauses {
     pub hidden_aggregates: bool,
 }
 
-/// Plan the aggregate clauses of `select` against `scope`.
-///
-/// `table_columns` holds the declared columns of a single-collection
-/// source, so a GROUP BY name that is an input column wins over a SELECT
-/// alias. A join passes an empty slice. `order_by` is the enclosing query's
-/// ORDER BY, read to detect ORDER BY aggregates and collect functionally
-/// dependent columns of primary-key-grouped relations.
+/// Plan the aggregate clauses of `select` against `scope` without subquery
+/// support in `HAVING` (retained for unit tests and contexts without a catalog).
 pub fn plan_aggregate_clauses(
     select: &ast::Select,
     order_by: Option<&ast::OrderBy>,
@@ -48,6 +48,54 @@ pub fn plan_aggregate_clauses(
     scope: &TableScope,
     temporal: &TemporalScope,
     functions: &FunctionRegistry,
+) -> Result<AggregateClauses> {
+    plan_aggregate_clauses_inner(
+        select,
+        order_by,
+        table_columns,
+        scope,
+        temporal,
+        functions,
+        None,
+        0,
+    )
+}
+
+/// Plan the aggregate clauses of `select` against `scope`, including quantified
+/// subqueries inside `HAVING`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_aggregate_clauses_with_having(
+    select: &ast::Select,
+    order_by: Option<&ast::OrderBy>,
+    table_columns: &[ColumnInfo],
+    scope: &TableScope,
+    catalog: &dyn SqlCatalog,
+    temporal: &TemporalScope,
+    functions: &FunctionRegistry,
+    first_having_index: usize,
+) -> Result<AggregateClauses> {
+    plan_aggregate_clauses_inner(
+        select,
+        order_by,
+        table_columns,
+        scope,
+        temporal,
+        functions,
+        Some(catalog),
+        first_having_index,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_aggregate_clauses_inner(
+    select: &ast::Select,
+    order_by: Option<&ast::OrderBy>,
+    table_columns: &[ColumnInfo],
+    scope: &TableScope,
+    temporal: &TemporalScope,
+    functions: &FunctionRegistry,
+    catalog: Option<&dyn SqlCatalog>,
+    first_having_index: usize,
 ) -> Result<AggregateClauses> {
     refuse_star_without_group_by(select)?;
     let (mut group_by, mut grouping_sets) = match expand_group_by(&select.group_by, scope)? {
@@ -77,18 +125,42 @@ pub fn plan_aggregate_clauses(
     let projected = aggregates.len();
     // HAVING binds to the aggregates' computed output keys. An aggregate it
     // alone introduces is appended so it is computed.
-    let having = match &select.having {
-        Some(expr) => super::having::plan_having(
-            expr,
-            &select.projection,
-            &group_by,
-            &mut aggregates,
-            functions,
-            scope,
-        )?,
-        None => Vec::new(),
+    let (having, having_joins, having_filters) = match (&select.having, catalog) {
+        (Some(expr), Some(cat)) if super::having::has_having_subqueries(select) => {
+            let planned =
+                super::having::plan_having_with_subqueries(super::having::HavingSubqueryInput {
+                    having: expr,
+                    projection: &select.projection,
+                    group_by: &group_by,
+                    aggregates: &mut aggregates,
+                    functions,
+                    scope,
+                    catalog: cat,
+                    temporal: *temporal,
+                    first_scalar_index: first_having_index,
+                })?;
+            (
+                planned.plain_having,
+                planned.post_joins,
+                planned.post_filters,
+            )
+        }
+        (Some(expr), _) => (
+            super::having::plan_having(
+                expr,
+                &select.projection,
+                &group_by,
+                &mut aggregates,
+                functions,
+                scope,
+            )?,
+            Vec::new(),
+            Vec::new(),
+        ),
+        (None, _) => (Vec::new(), Vec::new(), Vec::new()),
     };
     let hidden_aggregates = aggregates.len() > projected
+        || !having_joins.is_empty()
         || sort_names_new_aggregate(order_by, &select.projection, &aggregates, functions, scope)?;
 
     if grouping_sets.is_some() {
@@ -110,6 +182,8 @@ pub fn plan_aggregate_clauses(
         grouping_sets,
         aggregates,
         having,
+        having_joins,
+        having_filters,
         group_by_aliases,
         output_order,
         hidden_aggregates,

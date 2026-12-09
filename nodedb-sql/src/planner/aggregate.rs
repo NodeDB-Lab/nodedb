@@ -8,8 +8,9 @@ use crate::engine_rules::{self, AggregateParams, TimeBucketKey};
 use crate::error::Result;
 use crate::functions::registry::{FunctionRegistry, SearchTrigger};
 use crate::parser::normalize::normalize_ident;
-use crate::planner::aggregate_clauses::plan_aggregate_clauses;
+use crate::planner::aggregate_clauses::plan_aggregate_clauses_with_having;
 use crate::planner::select::helpers::unaliased_item_name;
+use crate::planner::subquery::SubqueryJoin;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::resolver::expr::convert_expr;
@@ -25,13 +26,24 @@ pub struct AggregateQuery<'a> {
     /// The WHERE clause, already converted against `scope`.
     pub filters: &'a [Filter],
     pub scope: &'a TableScope,
+    pub catalog: &'a dyn SqlCatalog,
     pub temporal: &'a TemporalScope,
     /// Set when semi or anti subquery joins must filter the input rows below
     /// the aggregate. The engine then plans an aggregate over an input plan
     /// the caller can wrap.
     pub input_joins: bool,
+    /// Starting scalar-qualifier index for subqueries in `HAVING`.
+    pub first_having_index: usize,
     /// The designated time-key column of a timeseries collection.
     pub time_key: Option<String>,
+}
+
+/// Output of planning a single-collection aggregate query, including any
+/// post-aggregate joins and predicates split out from `HAVING`.
+pub struct PlannedAggregate {
+    pub plan: SqlPlan,
+    pub having_joins: Vec<SubqueryJoin>,
+    pub having_filters: Vec<Filter>,
 }
 
 /// The aggregate's row limit without a `LIMIT` clause: every group. An
@@ -39,24 +51,31 @@ pub struct AggregateQuery<'a> {
 pub const AGGREGATE_NO_LIMIT: usize = usize::MAX;
 
 /// Plan an aggregate query (GROUP BY + aggregate functions).
-pub fn plan_aggregate(query: AggregateQuery<'_>, functions: &FunctionRegistry) -> Result<SqlPlan> {
+pub fn plan_aggregate(
+    query: AggregateQuery<'_>,
+    functions: &FunctionRegistry,
+) -> Result<PlannedAggregate> {
     let AggregateQuery {
         select,
         order_by,
         table,
         filters,
         scope,
+        catalog,
         temporal,
         input_joins,
+        first_having_index,
         time_key,
     } = query;
-    let clauses = plan_aggregate_clauses(
+    let clauses = plan_aggregate_clauses_with_having(
         select,
         order_by,
         &table.info.columns,
         scope,
+        catalog,
         temporal,
         functions,
+        first_having_index,
     )?;
     let time_bucket = time_bucket_key(&clauses.group_by, functions);
     let group_keys = clauses.group_by.clone();
@@ -117,7 +136,11 @@ pub fn plan_aggregate(query: AggregateQuery<'_>, functions: &FunctionRegistry) -
         };
         scan.output = timeseries_agg_output(&group_keys, &clauses.group_by_aliases, &order);
     }
-    Ok(plan)
+    Ok(PlannedAggregate {
+        plan,
+        having_joins: clauses.having_joins,
+        having_filters: clauses.having_filters,
+    })
 }
 
 /// The SELECT-list output columns of a native grouped timeseries scan.

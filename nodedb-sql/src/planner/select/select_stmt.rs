@@ -15,7 +15,7 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::ast_helpers::{single_table_qualifiers, strip_single_table_qualifiers};
 use crate::planner::join::distinct_on::{SelectDistinct, select_distinct};
-use crate::planner::subquery::{SelectListQuery, extract_select_list_scalars};
+use crate::planner::subquery::{SelectListQuery, SelectListScalars, extract_select_list_scalars};
 use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::temporal::TemporalScope;
 use crate::types::*;
@@ -236,19 +236,26 @@ pub(super) fn plan_select(
             }
             None => select,
         };
-        let mut plan = crate::planner::aggregate::plan_aggregate(
+        let first_having_index =
+            where_scalars + select_scalars.as_ref().map_or(0, |s| s.joins.len());
+        let planned_agg = crate::planner::aggregate::plan_aggregate(
             crate::planner::aggregate::AggregateQuery {
                 select: agg_select,
                 order_by: tail.order_by,
                 table,
                 filters: &filters,
                 scope: &input_scope,
+                catalog,
                 temporal: &temporal,
                 input_joins,
+                first_having_index,
                 time_key,
             },
             functions,
         )?;
+        let mut plan = planned_agg.plan;
+        let having_joins = planned_agg.having_joins;
+        let having_filters = planned_agg.having_filters;
 
         // Every WHERE subquery join belongs below the aggregate, so WHERE
         // drops rows before grouping. A scalar cross join attaches its value
@@ -265,24 +272,33 @@ pub(super) fn plan_select(
             );
             **input = wrap_subquery_joins(*base_input, subquery_joins);
         }
-        let plan = match select_scalars {
-            Some(scalars) => {
-                crate::planner::group_pk_dep::expand_scalar_outer_deps(
-                    &mut plan,
-                    &scalars.joins,
-                    &input_scope,
-                    &temporal,
-                );
-                plan_grouped_scalars(GroupedScalars {
-                    grouped: plan,
-                    scalars,
-                    order_by: tail.order_by,
-                    distinct: select_distinct(select)?,
-                    functions,
-                    scope: &scope,
-                })?
-            }
-            None => plan,
+        let plan = if select_scalars.is_some() || !having_joins.is_empty() {
+            let scalars = select_scalars
+                .unwrap_or_else(|| SelectListScalars::without_scalars(&select.projection));
+            crate::planner::group_pk_dep::expand_scalar_outer_deps(
+                &mut plan,
+                &having_joins,
+                &input_scope,
+                &temporal,
+            );
+            crate::planner::group_pk_dep::expand_scalar_outer_deps(
+                &mut plan,
+                &scalars.joins,
+                &input_scope,
+                &temporal,
+            );
+            plan_grouped_scalars(GroupedScalars {
+                grouped: plan,
+                scalars,
+                having_joins,
+                having_filters,
+                order_by: tail.order_by,
+                distinct: select_distinct(select)?,
+                functions,
+                scope: &scope,
+            })?
+        } else {
+            plan
         };
         return Ok(PlannedSelect { plan, scope });
     }

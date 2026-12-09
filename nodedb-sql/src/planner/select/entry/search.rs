@@ -18,7 +18,7 @@ use crate::planner::select::entry_ann::parse_ann_options;
 use crate::planner::select::grouped_distinct::distinct_over_groups;
 use crate::planner::select::helpers::{
     extract_column_name, extract_float, extract_float_array, extract_func_args,
-    extract_string_literal, metric_from_func_name,
+    extract_string_literal, resolve_vector_search_metric,
 };
 use crate::planner::select::limit::apply_limit;
 use crate::planner::select::order_by::{
@@ -103,7 +103,9 @@ pub(super) fn plan_select_query(
     // A grouped SELECT list that holds a scalar subquery plans a tail over
     // the groups. The tail holds the ORDER BY, DISTINCT and the SELECT list.
     let grouped = has_aggregation(select, functions);
-    let grouped_scalars = grouped && holds_select_list_scalar(&select.projection);
+    let grouped_scalars = grouped
+        && (holds_select_list_scalar(&select.projection)
+            || crate::planner::having::has_having_subqueries(select));
     if let Some(order_by) = query_order_by
         && !grouped_scalars
     {
@@ -300,9 +302,9 @@ fn extract_search_call_expr(
                 }
             };
             Some(SelectSearchCall::Vector {
-                field,
+                field: field.clone(),
                 query_vector: extract_float_array(query_arg).ok()?,
-                metric: metric_from_func_name(&name),
+                metric: resolve_vector_search_metric(&name, &field, table),
                 ann_options,
             })
         }
@@ -513,7 +515,7 @@ mod tests {
             panic!("expected fused VectorSearch plan");
         };
         assert_eq!(collection, "embeddings");
-        assert_eq!(top_k, 10);
+        assert_eq!(top_k, Some(10));
         let prefilter = array_prefilter.expect("array_prefilter must be set on fused plan");
         assert_eq!(prefilter.array_name, "genome");
         assert_eq!(prefilter.slice.dim_ranges.len(), 2);
@@ -540,7 +542,7 @@ mod tests {
             panic!("expected fused VectorSearch plan");
         };
         assert_eq!(collection, "embeddings");
-        assert_eq!(top_k, 10);
+        assert_eq!(top_k, Some(10));
         assert!(array_prefilter.is_some());
         assert_eq!(filters.len(), 1, "WHERE filter on v must be preserved");
         assert!(
@@ -694,7 +696,7 @@ mod tests {
         assert_eq!(ann_options.quantization, Some(VectorQuantization::RaBitQ));
         assert_eq!(ann_options.oversample, Some(3));
         // ef_search falls back to top_k * 2 (no ef_search_override supplied).
-        assert_eq!(ef_search, top_k * 2);
+        assert_eq!(ef_search, top_k.unwrap() * 2);
     }
 
     #[test]
@@ -709,16 +711,16 @@ mod tests {
     }
 
     #[test]
-    fn arrow_distance_operator_yields_l2_metric() {
-        // The <-> operator rewrites to vector_distance(...) via the preprocessor.
-        // Use the function form here since sqlparser handles bracket-array syntax.
+    fn arrow_distance_operator_defers_metric_when_unconfigured() {
+        // When collection metadata carries no configured index metric,
+        // vector_distance defers to the runtime index metric (`None`).
         let plan = plan_select_sql(
             "SELECT id FROM embeddings ORDER BY vector_distance(embedding, [1.0, 0.0, 0.0]) LIMIT 5",
         );
         let SqlPlan::VectorSearch { metric, .. } = plan else {
             panic!("expected VectorSearch plan");
         };
-        assert_eq!(metric, DistanceMetric::L2);
+        assert_eq!(metric, None);
     }
 
     #[test]
@@ -749,7 +751,7 @@ mod tests {
         let SqlPlan::VectorSearch { metric, .. } = plan else {
             panic!("expected VectorSearch plan");
         };
-        assert_eq!(metric, DistanceMetric::Cosine);
+        assert_eq!(metric, Some(DistanceMetric::Cosine));
     }
 
     #[test]
@@ -761,18 +763,18 @@ mod tests {
         let SqlPlan::VectorSearch { metric, .. } = plan else {
             panic!("expected VectorSearch plan");
         };
-        assert_eq!(metric, DistanceMetric::InnerProduct);
+        assert_eq!(metric, Some(DistanceMetric::InnerProduct));
     }
 
     #[test]
-    fn vector_distance_function_yields_l2_metric() {
+    fn vector_distance_function_defers_metric_when_unconfigured() {
         let plan = plan_select_sql(
             "SELECT id FROM embeddings ORDER BY vector_distance(embedding, [1.0, 0.0]) LIMIT 5",
         );
         let SqlPlan::VectorSearch { metric, .. } = plan else {
             panic!("expected VectorSearch plan");
         };
-        assert_eq!(metric, DistanceMetric::L2);
+        assert_eq!(metric, None);
     }
 
     #[test]
@@ -783,7 +785,7 @@ mod tests {
         let SqlPlan::VectorSearch { metric, .. } = plan else {
             panic!("expected VectorSearch plan");
         };
-        assert_eq!(metric, DistanceMetric::Cosine);
+        assert_eq!(metric, Some(DistanceMetric::Cosine));
     }
 
     #[test]
@@ -794,7 +796,7 @@ mod tests {
         let SqlPlan::VectorSearch { metric, .. } = plan else {
             panic!("expected VectorSearch plan");
         };
-        assert_eq!(metric, DistanceMetric::InnerProduct);
+        assert_eq!(metric, Some(DistanceMetric::InnerProduct));
     }
 
     /// The text plan of `plan`, under at most one post-processing tail.
@@ -1431,7 +1433,7 @@ mod tests {
     }
 
     /// The vector search's filter and top-k bound, from a top-level plan.
-    fn vector_filters_and_k(plan: &SqlPlan) -> (usize, usize) {
+    fn vector_filters_and_k(plan: &SqlPlan) -> (usize, Option<usize>) {
         let SqlPlan::VectorSearch { filters, top_k, .. } = plan else {
             panic!("expected VectorSearch, got {plan:?}");
         };
@@ -1451,7 +1453,7 @@ mod tests {
                 "{select} FROM embeddings WHERE category = 'keep' \
                  ORDER BY vector_distance(embedding, ARRAY[0.0, 0.0]) LIMIT 2"
             ));
-            assert_eq!(vector_filters_and_k(&plan), (1, 2), "{select}");
+            assert_eq!(vector_filters_and_k(&plan), (1, Some(2)), "{select}");
         }
     }
 
@@ -1497,7 +1499,7 @@ mod tests {
             panic!("expected a tail, got {plan:?}");
         };
         assert_eq!(*limit, None, "the bound stays on the search");
-        assert_eq!(vector_filters_and_k(input), (1, 2));
+        assert_eq!(vector_filters_and_k(input), (1, Some(2)));
         assert!(
             projection.iter().any(|p| matches!(
                 p,

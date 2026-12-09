@@ -86,7 +86,20 @@ pub fn extract_subqueries(
         scalar_values: Vec::new(),
         in_count: 0,
     };
-    let remaining = extract_recursive(expr, &mut extracted, outer, catalog, functions, temporal)?;
+    let mut remaining =
+        extract_recursive(expr, &mut extracted, outer, catalog, functions, temporal)?;
+    if let Some(rem) = &mut remaining {
+        let (joins, qualifiers) = super::quantified_scalar::rewrite_quantified_exprs(
+            rem,
+            extracted.scalar_values.len(),
+            outer,
+            catalog,
+            functions,
+            temporal,
+        )?;
+        extracted.joins.extend(joins);
+        extracted.scalar_values.extend(qualifiers);
+    }
     let scalar_count = extracted.scalar_values.len();
     let where_scope = scalar_value_scope(outer, extracted.scalar_values)?;
     Ok(SubqueryExtraction {
@@ -100,7 +113,7 @@ pub fn extract_subqueries(
 /// `outer` with each scalar subquery's working qualifier added as a
 /// relation only a qualified reference reaches. The comparison reads the
 /// value as `<qualifier>.<column>`, and any column name resolves there.
-pub(super) fn scalar_value_scope(
+pub(crate) fn scalar_value_scope(
     outer: &TableScope,
     qualifiers: Vec<String>,
 ) -> Result<TableScope> {
@@ -275,4 +288,75 @@ fn is_comparison_op(op: &ast::BinaryOperator) -> bool {
             | ast::BinaryOperator::Eq
             | ast::BinaryOperator::NotEq
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::types::*;
+    use crate::valid_time::test_catalog::{Catalog, plan};
+
+    fn strict_catalog() -> Catalog {
+        let col = |name: &str, data_type: SqlDataType, is_primary_key: bool| ColumnInfo {
+            name: name.to_string(),
+            data_type,
+            nullable: !is_primary_key,
+            is_primary_key,
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        };
+        let tbl = |name: &str| CollectionInfo {
+            name: name.into(),
+            engine: EngineType::DocumentStrict,
+            columns: vec![
+                col("id", SqlDataType::String, true),
+                col("n", SqlDataType::Int64, false),
+            ],
+            primary_key: Some("id".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: false,
+            text_indexes: None,
+            vector_indexes: None,
+        };
+        Catalog(vec![tbl("t"), tbl("s")])
+    }
+
+    #[test]
+    fn non_conjunct_where_quantified_subqueries_lower_as_scalar_joins() {
+        let cat = strict_catalog();
+        for sql in [
+            "SELECT id FROM t WHERE id = 'a' OR n = ANY (SELECT n FROM s)",
+            "SELECT id FROM t WHERE (n = ALL (SELECT n FROM s)) IS FALSE",
+            "SELECT id FROM t WHERE CASE WHEN id = 'a' THEN n = ANY (SELECT n FROM s) ELSE false END",
+        ] {
+            let planned = plan(sql, &cat).expect(sql);
+            assert!(
+                matches!(
+                    planned,
+                    SqlPlan::Join {
+                        join_type: JoinType::ScalarCross,
+                        filters: ref f,
+                        ..
+                    } if !f.is_empty()
+                ),
+                "expected filtered ScalarCross Join for `{sql}`, got {planned:?}"
+            );
+        }
+
+        // Top-level conjuncts continue using the Semi/Anti fast paths.
+        let semi = plan("SELECT id FROM t WHERE n > ANY (SELECT n FROM s)", &cat).expect("Semi");
+        assert!(matches!(
+            semi,
+            SqlPlan::Join {
+                join_type: JoinType::Semi,
+                ..
+            }
+        ));
+    }
 }

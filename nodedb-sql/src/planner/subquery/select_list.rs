@@ -37,6 +37,19 @@ pub(crate) struct SelectListScalars {
 }
 
 impl SelectListScalars {
+    /// `SelectListScalars` carrying no SELECT-list scalar subqueries so
+    /// post-aggregate tails (`HAVING` quantified subqueries) can share
+    /// [`crate::planner::select::plan_grouped_scalars`].
+    pub(crate) fn without_scalars(items: &[ast::SelectItem]) -> Self {
+        let owned = items.to_vec();
+        Self {
+            null_items: owned.clone(),
+            items: owned,
+            joins: Vec::new(),
+            qualifiers: Vec::new(),
+        }
+    }
+
     /// `scope` with each scalar's working qualifier added. Only a qualified
     /// reference reaches one, so an item reads its value as
     /// `<qualifier>.<column>`.
@@ -266,10 +279,29 @@ impl VisitorMut for ScalarRewriter<'_, '_> {
         if self.query_depth != 0 {
             return ControlFlow::Continue(());
         }
+        let q = self.query;
+        match super::quantified_scalar::rewrite_quantified_operand(
+            expr,
+            q.first_index + self.joins.len(),
+            q.outer,
+            q.catalog,
+            q.functions,
+            q.temporal,
+        ) {
+            Ok(Some(planned)) => {
+                self.joins.push(planned.join);
+                self.qualifiers.push(planned.qualifier);
+                return ControlFlow::Continue(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
+        }
         let Expr::Subquery(subquery) = &*expr else {
             return ControlFlow::Continue(());
         };
-        let q = self.query;
         let index = q.first_index + self.joins.len();
         let planned = match try_plan_scalar_subquery(
             subquery,
@@ -408,5 +440,79 @@ mod tests {
         };
         let _ = VisitMut::visit(&mut expr, &mut NullScalars { query_depth: 0 });
         assert_eq!(expr.to_string(), "count(*) + NULL");
+    }
+
+    #[test]
+    fn select_list_and_case_quantified_subqueries_lower_with_array_agg_and_coalesce() {
+        use crate::types::{
+            CollectionInfo, ColumnInfo, EngineType, JoinType, SqlDataType, SqlPlan,
+        };
+        use crate::valid_time::test_catalog::{Catalog, plan};
+
+        let col = |name: &str, data_type: SqlDataType, is_primary_key: bool| ColumnInfo {
+            name: name.to_string(),
+            data_type,
+            nullable: !is_primary_key,
+            is_primary_key,
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        };
+        let tbl = |name: &str| CollectionInfo {
+            name: name.into(),
+            engine: EngineType::DocumentStrict,
+            columns: vec![
+                col("id", SqlDataType::String, true),
+                col("n", SqlDataType::Int64, false),
+            ],
+            primary_key: Some("id".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: false,
+            text_indexes: None,
+            vector_indexes: None,
+        };
+        let cat = Catalog(vec![tbl("t"), tbl("s")]);
+
+        for sql in [
+            "SELECT n = ANY (SELECT n FROM s) AS a, n > SOME (SELECT n FROM s) AS b FROM t",
+            "SELECT CASE WHEN n = ALL (SELECT n FROM s) THEN 'yes' ELSE 'no' END AS flag FROM t",
+        ] {
+            let planned = plan(sql, &cat).expect(sql);
+            let SqlPlan::Subquery { input, .. } = planned else {
+                panic!("expected Subquery tail for `{sql}`, got {planned:?}");
+            };
+            assert!(
+                matches!(
+                    *input,
+                    SqlPlan::Join {
+                        join_type: JoinType::ScalarCross,
+                        ..
+                    }
+                ),
+                "expected ScalarCross Join for `{sql}`, got {input:?}"
+            );
+        }
+
+        let corr = plan(
+            "SELECT CASE WHEN n = ANY (SELECT n FROM s WHERE s.id = t.id) THEN 1 ELSE 0 END FROM t",
+            &cat,
+        )
+        .expect("correlated CASE quantified subquery");
+        let SqlPlan::Subquery { input, .. } = corr else {
+            panic!("expected Subquery tail, got {corr:?}");
+        };
+        assert!(matches!(
+            *input,
+            SqlPlan::Join {
+                join_type: JoinType::ScalarLeft,
+                ..
+            }
+        ));
     }
 }
