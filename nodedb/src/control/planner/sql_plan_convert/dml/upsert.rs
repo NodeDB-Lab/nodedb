@@ -85,6 +85,7 @@ pub(in super::super) fn convert_upsert(
         on_conflict_updates.iter().map(|(name, _)| name.as_str()),
     )?;
     let is_crdt = gates.crdt;
+    gates.refuse_balanced_crdt("UPSERT", user_collection)?;
     let row_valid_times = match route {
         WriteRoute::Document => {
             super::valid_time::document_row_intervals(user_collection, rows.len(), valid_time)?

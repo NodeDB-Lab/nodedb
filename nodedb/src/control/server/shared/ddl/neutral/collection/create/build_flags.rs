@@ -154,6 +154,20 @@ pub(super) fn validate_crdt_signing_storage(
     Ok(())
 }
 
+/// Refuse `BALANCED ON (...)` on a CRDT collection because row-by-row
+/// convergence cannot preserve multi-row balance invariants.
+pub(super) fn validate_balanced_storage(crdt: bool, has_balanced: bool) -> Result<(), DdlError> {
+    if crdt && has_balanced {
+        return Err(err(
+            "0A000",
+            "BALANCED ON is not supported on a CRDT collection; CRDT row-by-row convergence \
+             cannot preserve the multi-row BALANCED invariant"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Reject names that aren't `[A-Za-z0-9_-]+`. Both `collection` and
 /// `table` share the rule; only the error label differs.
 pub(super) fn validate_name(name: &str, label: &str) -> Result<(), DdlError> {
@@ -223,6 +237,18 @@ mod tests {
             .expect("signed CRDT deltas with authenticated WAL must be accepted");
         validate_crdt_signing_storage(false, false, false)
             .expect("ordinary collections do not require WAL encryption");
+    }
+
+    #[test]
+    fn balanced_on_crdt_collection_rejected_with_0a000() {
+        let err = super::validate_balanced_storage(true, true)
+            .expect_err("BALANCED ON with crdt=true must be rejected");
+        assert_eq!(err.sqlstate, "0A000");
+
+        super::validate_balanced_storage(false, true)
+            .expect("BALANCED ON without crdt must be accepted");
+        super::validate_balanced_storage(true, false)
+            .expect("crdt=true without BALANCED ON must be accepted");
     }
 
     #[test]

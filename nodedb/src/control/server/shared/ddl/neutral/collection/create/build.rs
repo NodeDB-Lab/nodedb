@@ -37,7 +37,7 @@ use super::request::CreateCollectionRequest;
 
 use super::build_flags::{
     authorize_dropped_collection_replace, declare_hash_chain_columns, err, resolve_crdt_flag,
-    validate_crdt_signing_storage, validate_name,
+    validate_balanced_storage, validate_crdt_signing_storage, validate_name,
 };
 use super::build_post_create::{create_serial_sequences, log_vector_fields};
 use super::build_primary_engine::{resolve_primary_engine, vector_engine_options};
@@ -270,6 +270,7 @@ pub async fn build_and_persist(
     let balanced =
         parse_and_validate_balanced_clause(balanced_raw.unwrap_or(""), &resolved_columns)
             .map_err(|e| err(e.sqlstate(), e.to_string()))?;
+    validate_balanced_storage(crdt, balanced.is_some())?;
 
     let partition_strategy =
         nodedb_types::PartitionStrategy::default_for_collection_type(&collection_type);
