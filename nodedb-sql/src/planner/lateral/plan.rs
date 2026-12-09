@@ -6,7 +6,7 @@
 use sqlparser::ast;
 
 use super::body::{LateralBody, LateralHashJoin};
-use super::correlation::{CorrelationEq, analyse_lateral_where};
+use super::correlation::{CorrelationEq, analyse_lateral_where_in_scope};
 use super::inner_order::inner_order_by;
 use super::inner_projection::inner_projection;
 use super::inner_scan::{InnerScan, InnerScanArgs, build_inner_scan, check_by_name_inner_side};
@@ -142,7 +142,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
     let outer_name_list: Vec<String> = outer_names.iter().copied().map(marked_qualifier).collect();
     let marked_names: Vec<&str> = outer_name_list.iter().map(String::as_str).collect();
 
-    let mut analysis = analyse_lateral_where(subquery, &marked_names);
+    let mut analysis = analyse_lateral_where_in_scope(subquery, &marked_names, &own_scope);
     // A correlation names its outer relation by the relation's own name, the
     // name its rows key the relation's fields by.
     for outer_column in analysis
@@ -156,17 +156,20 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         }
     }
 
-    // The outer operand of a correlation predicate is stripped from the inner
-    // WHERE before conversion, so it is checked here or nowhere. Each one is
-    // checked against the relation it is qualified by.
+    // Both operands of a correlation predicate are stripped from the inner
+    // WHERE before conversion (for equi keys), so both are checked here: the
+    // outer operand against `outer_scope` and the inner column against `own_scope`.
+    let inner_qualifier = (own_scope.tables.len() == 1).then_some(inner_name.as_str());
     for key in &analysis.equi_keys {
         outer_scope.check_name(Some(key.outer.table.as_str()), &key.outer.column)?;
+        own_scope.check_name(inner_qualifier, &key.inner_col)?;
     }
     for correlation in &analysis.non_equi {
         outer_scope.check_name(
             Some(correlation.outer.table.as_str()),
             &correlation.outer.column,
         )?;
+        own_scope.check_name(inner_qualifier, &correlation.inner_col)?;
     }
     // A residual predicate that reads the outer row binds per outer row, so
     // only the loop evaluates it.
@@ -279,8 +282,8 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         .plan;
         let correlation_predicates: Vec<(String, String)> = analysis
             .equi_keys
-            .iter()
-            .map(|c| (c.inner_col.clone(), c.outer.row_key(merged)))
+            .into_iter()
+            .map(|c| (c.inner_col, c.outer.row_key(merged)))
             .collect();
         Ok(LateralBody::Loop(LateralLoopPlan {
             outer: Box::new(outer_plan),
