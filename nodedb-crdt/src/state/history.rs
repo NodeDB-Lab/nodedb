@@ -123,8 +123,8 @@ impl CrdtState {
             });
         }
         let historical = historical_row(&self.doc, collection, row_id, version)?;
-        let historical_value = historical.get_value();
-        if self.read_row(collection, row_id).as_ref() == Some(&historical_value) {
+        let historical_value = historical.get_deep_value();
+        if self.read_row_deep(collection, row_id).as_ref() == Some(&historical_value) {
             return Ok(Vec::new());
         }
 
@@ -142,13 +142,14 @@ impl CrdtState {
     /// that sets the current state to match the historical state. History is
     /// preserved — this is a forward operation, not a rollback.
     ///
-    /// Short-circuits before mutating when the historical row projection
+    /// Short-circuits before mutating when the historical deep row projection
     /// already equals the live row: `doc.export(ExportMode::updates(vv))`
     /// always writes a small magic/checksum/mode header regardless of
     /// whether any ops fall in range, so a caller checking
     /// `bytes.is_empty()` on a post-write export would never see `true` for
-    /// a no-op restore. Comparing projections up front avoids emitting a
-    /// write (and the header-only export) at all.
+    /// a no-op restore. Comparing deep projections up front detects nested
+    /// container edits while avoiding emitting a write (and the header-only
+    /// export) for an actual no-op.
     ///
     /// Returns the delta bytes to be applied through the normal write path,
     /// or a genuinely empty `Vec` — with no row mutation performed — when
@@ -173,7 +174,7 @@ impl CrdtState {
         version: &loro::VersionVector,
     ) -> Result<Vec<u8>> {
         let historical = historical_row(&self.doc, collection, row_id, version)?;
-        if self.read_row(collection, row_id).as_ref() == Some(&historical.get_value()) {
+        if self.read_row_deep(collection, row_id).as_ref() == Some(&historical.get_deep_value()) {
             return Ok(Vec::new());
         }
         let vv_before = self.doc.oplog_vv();
@@ -649,6 +650,129 @@ mod tests {
         assert_eq!(
             state.read_field("docs", "late", "v"),
             Some(LoroValue::I64(1))
+        );
+    }
+
+    #[test]
+    fn preview_and_restore_detect_and_revert_nested_container_edits() {
+        let state = CrdtState::new(1).expect("state");
+        state
+            .upsert(
+                "pages",
+                "doc-1",
+                &[("title", LoroValue::String("v1".into()))],
+            )
+            .expect("v1");
+        state
+            .doc
+            .mutate(|doc| {
+                let row = match doc.get_map("pages").get("doc-1") {
+                    Some(loro::ValueOrContainer::Container(loro::Container::Map(m))) => m,
+                    other => panic!("expected row map, got {other:?}"),
+                };
+                let meta = row
+                    .insert_container("meta", loro::LoroMap::new())
+                    .expect("insert nested meta map");
+                meta.insert("author", LoroValue::String("alice".into()))
+                    .expect("set author");
+                Ok(())
+            })
+            .expect("seed nested map");
+        state
+            .list_insert_fields(
+                "pages",
+                "doc-1",
+                "blocks",
+                0,
+                &[("id".into(), LoroValue::String("blk-0".into()))],
+            )
+            .expect("seed block");
+
+        let historical_version = state.oplog_version_vector();
+        let expected_deep = state
+            .read_row_deep("pages", "doc-1")
+            .expect("historical deep row");
+        let shallow_before = state.read_row("pages", "doc-1").expect("shallow before");
+
+        // Mutate only inside the nested map and movable list so top-level shallow
+        // ContainerIDs remain identical.
+        state
+            .doc
+            .mutate(|doc| {
+                let row = match doc.get_map("pages").get("doc-1") {
+                    Some(loro::ValueOrContainer::Container(loro::Container::Map(m))) => m,
+                    other => panic!("expected row map, got {other:?}"),
+                };
+                let meta = match row.get("meta") {
+                    Some(loro::ValueOrContainer::Container(loro::Container::Map(m))) => m,
+                    other => panic!("expected nested meta map, got {other:?}"),
+                };
+                meta.insert("author", LoroValue::String("bob".into()))
+                    .expect("update nested author");
+                Ok(())
+            })
+            .expect("mutate nested map");
+        state
+            .list_insert_fields(
+                "pages",
+                "doc-1",
+                "blocks",
+                1,
+                &[("id".into(), LoroValue::String("blk-1".into()))],
+            )
+            .expect("mutate nested list");
+
+        assert_eq!(
+            state.read_row("pages", "doc-1").expect("shallow after"),
+            shallow_before,
+            "shallow map stays equal despite nested edits"
+        );
+        assert_ne!(
+            state.read_row_deep("pages", "doc-1").expect("deep after"),
+            expected_deep
+        );
+
+        let pre_restore = state.export_snapshot().expect("pre-restore snapshot");
+        let preview_delta = state
+            .preview_restore_to_version("pages", "doc-1", &historical_version)
+            .expect("preview restore");
+        assert!(
+            !preview_delta.is_empty(),
+            "preview must detect nested container edit"
+        );
+
+        let peer = CrdtState::from_local_snapshot(2, &pre_restore).expect("peer snapshot");
+        peer.import(&preview_delta).expect("apply preview delta");
+        assert_eq!(
+            peer.read_row_deep("pages", "doc-1"),
+            Some(expected_deep.clone())
+        );
+
+        let restore_delta = state
+            .restore_to_version("pages", "doc-1", &historical_version)
+            .expect("restore");
+        assert!(
+            !restore_delta.is_empty(),
+            "restore must detect nested container edit"
+        );
+        assert_eq!(
+            state.read_row_deep("pages", "doc-1"),
+            Some(expected_deep),
+            "restore must revert nested map and list edits"
+        );
+        assert!(
+            state
+                .preview_restore_to_version("pages", "doc-1", &historical_version)
+                .expect("preview after restore")
+                .is_empty(),
+            "preview at restored state should be a no-op"
+        );
+        assert!(
+            state
+                .restore_to_version("pages", "doc-1", &historical_version)
+                .expect("restore after restore")
+                .is_empty(),
+            "restore at restored state should be a no-op"
         );
     }
 }
