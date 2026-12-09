@@ -33,6 +33,10 @@ pub struct SequencerSnapshot {
     last_epoch_system_ms: Option<i64>,
     open_txns: Vec<OpenTxnImage>,
     history_known: bool,
+    #[msgpack(default)]
+    last_reservation_epoch: Option<u64>,
+    #[msgpack(default)]
+    last_reservation_position: Option<u32>,
 }
 
 /// One open multi-part transaction in a [`SequencerSnapshot`].
@@ -88,6 +92,8 @@ impl SequencerStateMachine {
             last_epoch_system_ms: self.last_epoch_system_ms,
             open_txns: self.open_parts.images(),
             history_known: self.history.is_known(),
+            last_reservation_epoch: self.last_reservation.map(|(epoch, _)| epoch),
+            last_reservation_position: self.last_reservation.map(|(_, pos)| pos),
         }
     }
 
@@ -101,6 +107,9 @@ impl SequencerStateMachine {
         self.last_epoch_system_ms = snapshot.last_epoch_system_ms;
         self.last_committed_index = snapshot.applied_index;
         self.open_parts = super::parts::OpenParts::from_images(snapshot.open_txns);
+        self.last_reservation = snapshot
+            .last_reservation_epoch
+            .zip(snapshot.last_reservation_position);
         self.history = if snapshot.history_known {
             HistoryOrigin::Snapshot {
                 through: snapshot.applied_index,
@@ -257,5 +266,38 @@ mod tests {
             SequencerStateMachine::new(HashMap::new(), CalvinCompletionRegistry::new_detached());
         follower.restore_snapshot(snapshot);
         assert_eq!(follower.history_origin(), HistoryOrigin::Unknown);
+    }
+
+    #[test]
+    fn a_snapshot_preserves_last_reservation_across_restore() {
+        use crate::calvin::sequencer::service::RESERVATION_POSITION_BAND;
+        use crate::calvin::types::{LockKeyWire, TxnIdWire};
+
+        let mut leader =
+            SequencerStateMachine::new(HashMap::new(), CalvinCompletionRegistry::new_detached());
+        leader.apply(
+            1,
+            &encode(&SequencerEntry::ReserveRead {
+                owner: TxnIdWire {
+                    epoch: 0,
+                    position: RESERVATION_POSITION_BAND + 2,
+                },
+                vshard: 0,
+                key: LockKeyWire::Kv {
+                    collection: "c".to_owned(),
+                    key: b"k".to_vec(),
+                },
+            }),
+        );
+        let bytes = leader.capture_snapshot(1).encode().expect("encode");
+        let decoded = SequencerSnapshot::decode(&bytes).expect("decode");
+
+        let mut follower =
+            SequencerStateMachine::new(HashMap::new(), CalvinCompletionRegistry::new_detached());
+        follower.restore_snapshot(decoded);
+        assert_eq!(
+            follower.next_reservation_position(0),
+            Some(RESERVATION_POSITION_BAND + 3)
+        );
     }
 }

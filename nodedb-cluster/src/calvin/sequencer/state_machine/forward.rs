@@ -5,6 +5,7 @@
 use tracing::warn;
 
 use crate::calvin::TxnId;
+use crate::calvin::sequencer::service::RESERVATION_POSITION_BAND;
 use crate::calvin::types::{SchedulerInput, TxnIdWire};
 
 use super::core::{Delivery, SequencerStateMachine};
@@ -71,6 +72,34 @@ impl SequencerStateMachine {
                 vshard,
                 what, "sequencer apply: vshard sender gone; scheduler may have exited"
             ),
+        }
+    }
+
+    /// Record a committed `ReserveRead` owner in the Raft-replicated high-water
+    /// mark so any future leader or restarted node seeds past it.
+    pub(super) fn note_reservation(&mut self, owner: TxnIdWire) {
+        if owner.position < RESERVATION_POSITION_BAND {
+            return;
+        }
+        if self
+            .last_reservation
+            .is_none_or(|prev| (owner.epoch, owner.position) > prev)
+        {
+            self.last_reservation = Some((owner.epoch, owner.position));
+        }
+    }
+
+    /// Next reservation position available in `epoch`, derived from committed
+    /// `ReserveRead` history (and restored snapshots).
+    ///
+    /// Returns `None` if all positions in the reservation band for `epoch` have
+    /// been exhausted or if committed history holds a higher reservation epoch.
+    pub fn next_reservation_position(&self, epoch: u64) -> Option<u32> {
+        match self.last_reservation {
+            None => Some(RESERVATION_POSITION_BAND),
+            Some((res_epoch, _)) if res_epoch < epoch => Some(RESERVATION_POSITION_BAND),
+            Some((res_epoch, res_pos)) if res_epoch == epoch => res_pos.checked_add(1),
+            Some((_, _)) => None,
         }
     }
 }
