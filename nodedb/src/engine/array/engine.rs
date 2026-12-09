@@ -17,7 +17,7 @@ use nodedb_array::types::ArrayId;
 
 use super::store::ArrayStore;
 use super::store_dir::{
-    array_dir, bind_array_dir, check_dir_key, drop_tombstone_dir, write_dir_key,
+    array_dir, bind_array_dir, check_dir_key, drop_tombstone_dir, read_dir_key, write_dir_key,
 };
 
 #[derive(Clone)]
@@ -187,11 +187,33 @@ impl ArrayEngine {
     /// under `to` is purged before the rename. Idempotent once the directory
     /// sits under `to`, and a no-op on a core that never held the array.
     pub fn rekey_array(&mut self, from: &ArrayId, to: &ArrayId) -> ArrayEngineResult<()> {
+        if from == to {
+            let dir = array_dir(&self.cfg.root, to);
+            if dir.exists() {
+                check_dir_key(&dir, to)?;
+            }
+            return Ok(());
+        }
         let _ = self.arrays.remove(from);
         let source = array_dir(&self.cfg.root, from);
         let target = array_dir(&self.cfg.root, to);
         match (source.exists(), target.exists()) {
-            (false, _) => Ok(()),
+            (false, false) => Ok(()),
+            (false, true) => {
+                // Recover from a crash after `rename(&source, &target)` and before
+                // `write_dir_key(&target, to)`: finish writing `to`'s key when
+                // `target` still holds `from` (or no key).
+                match read_dir_key(&target)? {
+                    Some(stored) if stored == *to => Ok(()),
+                    Some(stored) if stored == *from => write_dir_key(&target, to),
+                    Some(stored) => Err(ArrayEngineError::Io {
+                        detail: format!(
+                            "array directory {target:?} holds array {stored:?}, expected {to:?}"
+                        ),
+                    }),
+                    None => write_dir_key(&target, to),
+                }
+            }
             (true, true) => Err(ArrayEngineError::Io {
                 detail: format!(
                     "array rekey found both source and target directories: {source:?}, {target:?}"
@@ -287,14 +309,9 @@ impl ArrayEngine {
             return Ok(0);
         }
 
-        let schema = {
-            let store = self.store(&aid)?;
-            store.schema().as_ref().clone()
-        };
-
         let plan = {
             let store = self.store(&aid)?;
-            super::purge::plan(store, horizon, &schema)?
+            super::purge::plan(store, horizon, store.schema())?
         };
 
         if plan.segment_actions.is_empty() {
@@ -469,5 +486,55 @@ mod tests {
 
         e.open_array(to.clone(), schema(), 0xBEEF).unwrap();
         assert_eq!(e.store(&to).unwrap().manifest().segments.len(), 1);
+    }
+
+    #[test]
+    fn rekey_recovers_after_crash_between_rename_and_write_dir_key() {
+        use crate::engine::array::test_support::put_one;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let from = aid();
+        let to = ArrayId::in_database(
+            from.tenant_id,
+            nodedb_types::DatabaseId::new(from.database_id.as_u64() + 1),
+            &from.name,
+        );
+        {
+            let mut e = ArrayEngine::new(ArrayEngineConfig::new(dir.path().to_path_buf())).unwrap();
+            e.open_array(from.clone(), schema(), 0xBEEF).unwrap();
+            put_one(&mut e, 1, 1, 7, 1);
+            e.flush(&from, crate::types::replay_stamp::ReplayStamp::through(2))
+                .unwrap();
+        }
+
+        // Simulate a crash after `rename(&source, &target)` and before `write_dir_key(&target, to)`.
+        let source = array_dir(dir.path(), &from);
+        let target = array_dir(dir.path(), &to);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::rename(&source, &target).unwrap();
+        assert_eq!(read_dir_key(&target).unwrap(), Some(from.clone()));
+
+        let mut e = ArrayEngine::new(ArrayEngineConfig::new(dir.path().to_path_buf())).unwrap();
+        assert!(
+            e.open_array(to.clone(), schema(), 0xBEEF).is_err(),
+            "stale KEY == from wedges open_array(to) before recovery"
+        );
+
+        e.rekey_array(&from, &to).unwrap();
+        assert_eq!(read_dir_key(&target).unwrap(), Some(to.clone()));
+        e.open_array(to.clone(), schema(), 0xBEEF).unwrap();
+        assert_eq!(e.store(&to).unwrap().manifest().segments.len(), 1);
+
+        // An unrelated target holding a third array's key must be refused, not clobbered.
+        let other = ArrayId::in_database(
+            from.tenant_id,
+            nodedb_types::DatabaseId::new(from.database_id.as_u64() + 2),
+            "other",
+        );
+        let other_target = array_dir(dir.path(), &other);
+        e.open_array(other.clone(), schema(), 0xBEEF).unwrap();
+        assert!(e.rekey_array(&to, &other).is_err());
+        assert_eq!(read_dir_key(&other_target).unwrap(), Some(other));
     }
 }
