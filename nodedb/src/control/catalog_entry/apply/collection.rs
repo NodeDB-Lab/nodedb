@@ -5,6 +5,7 @@
 use nodedb_types::DatabaseId;
 use tracing::debug;
 
+use super::outcome::{ApplyOutcome, ApplyRefusal};
 use crate::control::security::catalog::auth_types::object_type;
 use crate::control::security::catalog::{StoredCollection, SystemCatalog, catalog_err};
 
@@ -350,6 +351,71 @@ pub fn deactivate(
     // primary record's `owner` field stays populated, and stripping the
     // owner row breaks `UNDROP COLLECTION`'s ownership restore.
     Ok(())
+}
+
+/// Target incarnation fields that an `AdoptDeactivationTime` entry requires to
+/// still match at apply time.
+pub struct AdoptDeactivationTarget {
+    pub incarnation: nodedb_types::Hlc,
+    pub descriptor_version: u64,
+    pub hlc: nodedb_types::Hlc,
+}
+
+/// Set `deactivated_at_ns` on an inactive collection whose timestamp is still `0`
+/// only when its committed state still matches the sweeper snapshot.
+pub fn adopt_deactivation_time(
+    database_id: u64,
+    tenant_id: u64,
+    name: &str,
+    target: AdoptDeactivationTarget,
+    deactivated_at_ns: u64,
+    catalog: &SystemCatalog,
+) -> crate::Result<ApplyOutcome> {
+    let db_id = DatabaseId::new(database_id);
+    let Some(mut stored) = catalog
+        .get_collection(db_id, tenant_id, name)
+        .map_err(|e| {
+            catalog_err(
+                &format!("adopt_deactivation_time read of '{name}' (db {database_id}, tenant {tenant_id})"),
+                e,
+            )
+        })?
+    else {
+        return Ok(ApplyOutcome::Refused(ApplyRefusal::CatalogConflict {
+            detail: format!("collection '{name}' no longer exists"),
+        }));
+    };
+
+    if !stored.is_active
+        && stored.deactivated_at_ns == deactivated_at_ns
+        && stored.incarnation == target.incarnation
+        && stored.descriptor_version == target.descriptor_version
+        && stored.modification_hlc == target.hlc
+    {
+        return Ok(ApplyOutcome::Unchanged);
+    }
+
+    if stored.is_active
+        || stored.deactivated_at_ns != 0
+        || stored.incarnation != target.incarnation
+        || stored.descriptor_version != target.descriptor_version
+        || stored.modification_hlc != target.hlc
+    {
+        return Ok(ApplyOutcome::Refused(ApplyRefusal::CatalogConflict {
+            detail: format!("collection '{name}' changed before deactivation adoption applied"),
+        }));
+    }
+
+    stored.deactivated_at_ns = deactivated_at_ns;
+    catalog.put_collection(db_id, &stored).map_err(|e| {
+        catalog_err(
+            &format!(
+                "adopt_deactivation_time write of '{name}' (db {database_id}, tenant {tenant_id})"
+            ),
+            e,
+        )
+    })?;
+    Ok(ApplyOutcome::Applied)
 }
 
 #[cfg(test)]
@@ -772,6 +838,84 @@ mod tests {
                 .get_vector_model(1024, 1, "chunks", "embedding")
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn adopt_deactivation_time_guards_against_undrop_recreate_and_replay() {
+        let (credentials, _tmp) = open_catalog();
+        let catalog = credentials.catalog();
+
+        let mut dropped = StoredCollection::stamped_for_test(1, "legacy", "carol");
+        dropped.is_active = false;
+        dropped.deactivated_at_ns = 0;
+        apply_to(
+            &CatalogEntry::PutCollection(Box::new(dropped.clone())),
+            catalog,
+        )
+        .expect("seed deactivated collection");
+
+        let adopt = CatalogEntry::AdoptDeactivationTime {
+            database_id: 0,
+            tenant_id: 1,
+            name: "legacy".into(),
+            target_incarnation: dropped.incarnation,
+            target_descriptor_version: dropped.descriptor_version,
+            target_hlc: dropped.modification_hlc,
+            deactivated_at_ns: 9_999,
+        };
+        let encoded = encode(&adopt).expect("encode");
+        let decoded = decode(&encoded).expect("decode");
+
+        // Concurrent UNDROP happens before adopt applies: adopt refuses and leaves collection active.
+        let mut undropped = dropped.clone();
+        undropped.is_active = true;
+        undropped.descriptor_version += 1;
+        undropped.modification_hlc = nodedb_types::Hlc::new(999, 0);
+        apply_to(&CatalogEntry::PutCollection(Box::new(undropped)), catalog).expect("apply undrop");
+
+        let refused = apply_to(&decoded, catalog).expect("refuse concurrent undrop");
+        assert!(matches!(refused, ApplyOutcome::Refused(_)), "{refused:?}");
+        let live = catalog
+            .get_collection(DatabaseId::DEFAULT, 1, "legacy")
+            .unwrap()
+            .expect("undropped stays");
+        assert!(live.is_active);
+        assert_eq!(live.deactivated_at_ns, 0);
+
+        // On a matching inactive row with deactivated_at_ns == 0, adopt applies once and replays unchanged.
+        let mut dropped2 = StoredCollection::stamped_for_test(1, "adopt_ok", "carol");
+        dropped2.is_active = false;
+        dropped2.deactivated_at_ns = 0;
+        apply_to(
+            &CatalogEntry::PutCollection(Box::new(dropped2.clone())),
+            catalog,
+        )
+        .expect("seed adopt_ok");
+        let adopt_ok = CatalogEntry::AdoptDeactivationTime {
+            database_id: 0,
+            tenant_id: 1,
+            name: "adopt_ok".into(),
+            target_incarnation: dropped2.incarnation,
+            target_descriptor_version: dropped2.descriptor_version,
+            target_hlc: dropped2.modification_hlc,
+            deactivated_at_ns: 7_777,
+        };
+        assert_eq!(
+            apply_to(&adopt_ok, catalog).expect("apply"),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(
+            catalog
+                .get_collection(DatabaseId::DEFAULT, 1, "adopt_ok")
+                .unwrap()
+                .unwrap()
+                .deactivated_at_ns,
+            7_777
+        );
+        assert_eq!(
+            apply_to(&adopt_ok, catalog).expect("idempotent replay"),
+            ApplyOutcome::Unchanged
         );
     }
 }
