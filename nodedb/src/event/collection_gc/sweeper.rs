@@ -108,21 +108,23 @@ fn effective_retention_for_tenant(
 /// sentinel), so its retention window starts from first observation
 /// instead of never elapsing.
 ///
-/// Re-proposes `CatalogEntry::PutCollection` with the field patched in,
-/// mirroring `clone_materializer::reaper::reap_materialized_collection`'s
-/// shape for a background loop repairing a catalog row in place.
-/// Idempotent: once adopted, `deactivated_at_ns` is non-zero and the next
-/// sweep takes the normal `Wait`/`Purge` path instead of revisiting this
-/// branch. A propose that fails (expected on a follower — the leader's own
-/// sweeper will adopt it) is logged at debug, not warn.
+/// Proposes a conditional `CatalogEntry::AdoptDeactivationTime` checked at
+/// Raft apply (`!is_active && deactivated_at_ns == 0` with matching collection
+/// incarnation) so a concurrent `UNDROP` or `CREATE` is never overwritten.
 async fn adopt_deactivation_time(
     shared: &SharedState,
     coll: &crate::control::security::catalog::StoredCollection,
     now_ns: u64,
 ) {
-    let mut patched = coll.clone();
-    patched.deactivated_at_ns = now_ns;
-    let entry = CatalogEntry::PutCollection(Box::new(patched));
+    let entry = CatalogEntry::AdoptDeactivationTime {
+        database_id: coll.database_id.as_u64(),
+        tenant_id: coll.tenant_id,
+        name: coll.name.clone(),
+        target_incarnation: coll.incarnation,
+        target_descriptor_version: coll.descriptor_version,
+        target_hlc: coll.modification_hlc,
+        deactivated_at_ns: now_ns,
+    };
     match crate::control::metadata_proposer::propose_catalog_entry_async(shared, &entry).await {
         Ok(_) => {
             debug!(
@@ -150,8 +152,7 @@ pub async fn sweep_once(shared: &SharedState, retention: Duration) -> crate::Res
 
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos() as u64);
 
     let dropped: Vec<_> = catalog
         .load_all_collections_across_databases()?
@@ -237,9 +238,70 @@ pub async fn sweep_once(shared: &SharedState, retention: Duration) -> crate::Res
 
 #[cfg(test)]
 mod tests {
-    //! End-to-end exercise of the sweep pass against an in-memory
-    //! catalog is deferred to
-    //! `tests/collection_gc_retention.rs` (needs full SharedState
-    //! fixture). The pure policy logic is covered in
-    //! `super::policy::tests`.
+    use super::*;
+    use crate::control::cluster::test_one_node::boot;
+    use crate::control::metadata_proposer::propose_catalog_entry_async;
+    use crate::control::security::catalog::StoredCollection;
+    use nodedb_types::DatabaseId;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adopt_deactivation_time_never_overwrites_concurrent_undrop() {
+        let cluster = boot().await;
+        let state = std::sync::Arc::clone(&cluster.state);
+        let catalog = state.credentials.catalog();
+
+        let mut coll = StoredCollection::new(1, "legacy_drop", "nodedb");
+        coll.is_active = false;
+        coll.deactivated_at_ns = 0;
+        propose_catalog_entry_async(&state, &CatalogEntry::PutCollection(Box::new(coll)))
+            .await
+            .expect("seed dropped collection");
+
+        let stale_snapshot = catalog
+            .get_collection(DatabaseId::DEFAULT, 1, "legacy_drop")
+            .expect("read snapshot")
+            .expect("collection exists");
+        assert!(!stale_snapshot.is_active);
+        assert_eq!(stale_snapshot.deactivated_at_ns, 0);
+
+        // Concurrent UNDROP activates the collection before the sweeper adopts.
+        let mut undropped = stale_snapshot.clone();
+        undropped.is_active = true;
+        propose_catalog_entry_async(&state, &CatalogEntry::PutCollection(Box::new(undropped)))
+            .await
+            .expect("undrop collection");
+
+        // Stale sweeper proposal runs against Raft and must refuse harmlessly.
+        adopt_deactivation_time(&state, &stale_snapshot, 123_456).await;
+
+        let current = catalog
+            .get_collection(DatabaseId::DEFAULT, 1, "legacy_drop")
+            .expect("read live collection")
+            .expect("collection exists");
+        assert!(
+            current.is_active,
+            "stale adopt_deactivation_time must not revert concurrent UNDROP"
+        );
+        assert_eq!(current.deactivated_at_ns, 0);
+
+        // When still inactive with deactivated_at_ns == 0, sweep_once adopts a non-zero time.
+        let mut drop_again = StoredCollection::new(1, "adopt_target", "nodedb");
+        drop_again.is_active = false;
+        drop_again.deactivated_at_ns = 0;
+        propose_catalog_entry_async(&state, &CatalogEntry::PutCollection(Box::new(drop_again)))
+            .await
+            .expect("seed adopt_target");
+
+        sweep_once(&state, Duration::from_secs(3600))
+            .await
+            .expect("sweep_once succeeds");
+        let adopted = catalog
+            .get_collection(DatabaseId::DEFAULT, 1, "adopt_target")
+            .expect("read adopted")
+            .expect("adopt_target exists");
+        assert!(!adopted.is_active);
+        assert_ne!(adopted.deactivated_at_ns, 0);
+
+        cluster.shutdown().await;
+    }
 }
