@@ -225,6 +225,127 @@ mod tests {
     }
 
     #[test]
+    fn fused_vector_array_join_preserves_collection_where_filters_unqualified() {
+        let plan = plan_select_sql(
+            "SELECT v.id FROM embeddings v \
+             JOIN ARRAY_SLICE('genome', '{chrom: [1, 1], pos: [0, 50000]}') AS s \
+               ON v.id = s.qual \
+             WHERE v.category = 'keep' \
+             ORDER BY vector_distance(v.embedding, [1.0, 0.0, 0.0]) \
+             LIMIT 10",
+        );
+        let SqlPlan::VectorSearch {
+            collection,
+            filters,
+            array_prefilter,
+            top_k,
+            ..
+        } = plan
+        else {
+            panic!("expected fused VectorSearch plan");
+        };
+        assert_eq!(collection, "embeddings");
+        assert_eq!(top_k, 10);
+        assert!(array_prefilter.is_some());
+        assert_eq!(filters.len(), 1, "WHERE filter on v must be preserved");
+        assert!(
+            matches!(
+                &filters[0].expr,
+                FilterExpr::Expr(SqlExpr::BinaryOp { left, op: BinaryOp::Eq, right })
+                    if matches!(left.as_ref(), SqlExpr::Column { table: None, name } if name == "category")
+                    && matches!(right.as_ref(), SqlExpr::Literal(SqlValue::String(s)) if s == "keep")
+            ),
+            "column must be unqualified on single-collection VectorSearch: {filters:?}"
+        );
+
+        // Also exercises secondary-index prefilter extraction when an indexed equality rides on WHERE.
+        let indexed = plan_select_sql(
+            "SELECT v.id FROM tagged_embeddings v \
+             JOIN ARRAY_SLICE('genome', '{chrom: [1, 1], pos: [0, 50000]}') AS s \
+               ON v.id = s.qual \
+             WHERE v.tag = 'a' \
+             ORDER BY vector_distance(v.embedding, [1.0, 0.0, 0.0]) \
+             LIMIT 5",
+        );
+        let SqlPlan::VectorSearch {
+            filters,
+            array_prefilter,
+            index_prefilter,
+            ..
+        } = indexed
+        else {
+            panic!("expected fused VectorSearch plan");
+        };
+        assert!(array_prefilter.is_some());
+        assert_eq!(filters.len(), 1);
+        assert_eq!(
+            index_prefilter,
+            Some(IndexPrefilter {
+                field: "$.tag".into(),
+                value: SqlValue::String("a".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn vector_array_join_with_array_side_filter_or_non_inner_declines_fusion() {
+        for sql in [
+            "SELECT v.id FROM embeddings v \
+             JOIN ARRAY_SLICE('genome', '{chrom: [1, 1], pos: [0, 50000]}') AS s \
+               ON v.id = s.qual \
+             WHERE s.qual > 0.5 \
+             ORDER BY vector_distance(v.embedding, [1.0, 0.0, 0.0]) \
+             LIMIT 10",
+            "SELECT v.id FROM embeddings v \
+             JOIN ARRAY_SLICE('genome', '{chrom: [1, 1], pos: [0, 50000]}') AS s \
+               ON v.id = s.qual \
+             WHERE v.category = 'keep' AND s.qual > 0.5 \
+             ORDER BY vector_distance(v.embedding, [1.0, 0.0, 0.0]) \
+             LIMIT 10",
+            "SELECT v.id FROM embeddings v \
+             LEFT JOIN ARRAY_SLICE('genome', '{chrom: [1, 1], pos: [0, 50000]}') AS s \
+               ON v.id = s.qual \
+             ORDER BY vector_distance(v.embedding, [1.0, 0.0, 0.0]) \
+             LIMIT 10",
+            "SELECT v.id FROM embeddings v \
+             JOIN ARRAY_SLICE('genome', '{chrom: [1, 1], pos: [0, 50000]}') AS s \
+               ON v.id = s.qual AND s.qual > 0.5 \
+             ORDER BY vector_distance(v.embedding, [1.0, 0.0, 0.0]) \
+             LIMIT 10",
+        ] {
+            let plan = plan_select_sql(sql);
+            assert!(
+                matches!(&plan, SqlPlan::Subquery { input, .. } if matches!(input.as_ref(), SqlPlan::Join { .. })),
+                "{sql}: expected fallback Join under Subquery, got {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_score_with_array_slice_join_declines_fusion() {
+        let plan = plan_select_sql(
+            "SELECT v.id FROM embeddings v \
+             JOIN ARRAY_SLICE('genome', '{chrom: [1, 1], pos: [0, 50000]}') AS s \
+               ON v.id = s.qual \
+             ORDER BY sparse_score(v.terms, '{3: 1.0, 7: 0.5}') DESC \
+             LIMIT 5",
+        );
+        assert!(
+            matches!(&plan, SqlPlan::Subquery { input, .. } if matches!(input.as_ref(), SqlPlan::Join { .. })),
+            "SparseSearch must not fuse Join+ARRAY_SLICE and drop array_prefilter: {plan:?}"
+        );
+        let err = crate::planner::search_scope::refuse_row_scoped_search_functions(
+            &plan,
+            &crate::functions::registry::FunctionRegistry::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SqlError::SearchFunctionOutsideSearch { ref name } if name == "sparse_score"),
+            "expected SearchFunctionOutsideSearch, got {err:?}"
+        );
+    }
+
+    #[test]
     fn vector_distance_two_args_produces_default_ann_options() {
         let plan = plan_select_sql(
             "SELECT id FROM embeddings ORDER BY vector_distance(embedding, [1.0, 0.0]) LIMIT 5",
