@@ -117,20 +117,29 @@ fn blacklist_loopback(shared: &SharedState) {
 fn set_account_status(shared: &SharedState, status: AuthStatus) {
     let identity = nodedb::control::server::session_auth::configured_trust_identity(shared)
         .expect("trust mode must resolve a configured identity");
-    let id = identity.user_id.to_string();
+    let provider = identity.auth_user_provider();
+    let subject_id = nodedb::control::security::blacklist::store::user_entry_id(
+        identity.user_id,
+        &identity.username,
+    );
+    let id = nodedb::control::security::jit::auth_user::namespaced_auth_user_key(
+        identity.tenant_id.as_u64(),
+        provider,
+        &subject_id,
+    );
     shared
         .auth_users
         .upsert(AuthUserRecord {
-            id: id.clone(),
+            id,
             username: identity.username.clone(),
             email: String::new(),
             tenant_id: identity.tenant_id.as_u64(),
-            provider: "test".into(),
+            provider: provider.to_string(),
             first_seen: 0,
             last_seen: 0,
             is_active: false,
             status,
-            is_external: true,
+            is_external: provider != nodedb::control::security::jit::auth_user::LOCAL_PROVIDER,
             synced_claims: Default::default(),
             escalation_suspensions: 0,
         })
