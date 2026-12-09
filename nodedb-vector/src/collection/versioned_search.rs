@@ -81,6 +81,24 @@ impl VectorCollection {
         Ok(finish(all, top_k))
     }
 
+    /// Exhaustive exact search of all nodes visible at ordinal `at`, scored
+    /// under `metric`, sorted nearest-first without truncation.
+    pub fn search_all_at(
+        &self,
+        query: &[f32],
+        metric: DistanceMetric,
+        allow: Option<&RoaringBitmap>,
+        at: i64,
+    ) -> Result<Vec<SearchResult>, VectorError> {
+        let sets = self.versions.cut_sets(at);
+        let filter = NodeFilter {
+            allow,
+            hide: Some(&sets.hide),
+            revive: Some(&sets.revive),
+        };
+        self.search_all_with_filter(query, metric, &filter)
+    }
+
     /// The global ids of the nodes of `surrogates` visible at ordinal `at`:
     /// the live node of a row when its insert is at or below `at`, else the
     /// ended node visible there. A multi-vector document yields every node
@@ -343,5 +361,34 @@ mod tests {
         found.sort_unstable_by_key(|s| s.as_u32());
         found.dedup();
         assert_eq!(found.len(), live, "every live row is reachable");
+    }
+
+    #[test]
+    fn search_all_at_ranks_every_visible_node_without_truncation() {
+        let mut coll = VectorCollection::new(2, HnswParams::default());
+        for i in 0..30u32 {
+            coll.insert_at(vec![i as f32, 0.0], Surrogate::new(i + 1), 10)
+                .unwrap();
+        }
+        // End first 5 rows at ordinal 20 and add 5 new rows at 20.
+        for i in 0..5u32 {
+            assert!(coll.end_surrogate_at(Surrogate::new(i + 1), 20));
+        }
+        for i in 30..35u32 {
+            coll.insert_at(vec![i as f32, 0.0], Surrogate::new(i + 1), 20)
+                .unwrap();
+        }
+
+        let at15 = coll
+            .search_all_at(&[0.0, 0.0], DistanceMetric::L2, None, 15)
+            .unwrap();
+        assert_eq!(at15.len(), 30);
+        assert!(at15.windows(2).all(|w| w[0].distance <= w[1].distance));
+
+        let at25 = coll
+            .search_all_at(&[34.0, 0.0], DistanceMetric::L2, None, 25)
+            .unwrap();
+        assert_eq!(at25.len(), 30);
+        assert_eq!(coll.get_surrogate(at25[0].id), Some(Surrogate::new(35)));
     }
 }

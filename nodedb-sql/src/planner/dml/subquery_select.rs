@@ -144,6 +144,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: false,
             text_indexes: None,
+            vector_indexes: None,
         };
         strict_no_pk.columns[0].is_primary_key = true;
 
@@ -191,6 +192,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: false,
             text_indexes: None,
+            vector_indexes: None,
         };
 
         let mut vec_prim = collection("vec_t", EngineType::DocumentStrict, false);

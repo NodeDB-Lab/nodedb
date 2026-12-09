@@ -335,6 +335,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
             text_indexes: None,
+            vector_indexes: None,
         };
         TableScope::single(ResolvedTable {
             name: info.name.clone(),
@@ -462,6 +463,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: true,
             text_indexes: None,
+            vector_indexes: None,
         };
         let s_scope = TableScope::single(ResolvedTable {
             name: "s".into(),
@@ -492,6 +494,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: false,
             text_indexes: None,
+            vector_indexes: None,
         };
         let c_scope = TableScope::single(ResolvedTable {
             name: "c".into(),

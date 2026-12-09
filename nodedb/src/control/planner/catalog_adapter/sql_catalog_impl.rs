@@ -193,6 +193,12 @@ impl SqlCatalog for OriginCatalog {
             &index_records,
             &stored.name,
         ));
+        let vector_indexes = Some(super::vector_index_specs::collect_vector_index_specs(
+            catalog,
+            self.database_id.as_u64(),
+            self.tenant_id,
+            &stored,
+        )?);
 
         Ok(Some(CollectionInfo {
             name: stored.name,
@@ -207,6 +213,7 @@ impl SqlCatalog for OriginCatalog {
             partition_strategy: stored.partition_strategy,
             open_schema: CollectionInfo::open_schema_for(engine),
             text_indexes,
+            vector_indexes,
         }))
     }
 

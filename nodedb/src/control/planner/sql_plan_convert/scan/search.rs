@@ -55,9 +55,9 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_vector_search(
         plan: PhysicalPlan::Vector(VectorOp::Search {
             collection: qualified_collection,
             query_vector: p.query_vector.to_vec(),
-            top_k: *p.top_k,
+            top_k: p.top_k,
             ef_search: *p.ef_search,
-            metric: *p.metric,
+            metric: p.metric,
             filter_bitmap,
             field_name: p.field.to_string(),
             rls_filters: Vec::new(),

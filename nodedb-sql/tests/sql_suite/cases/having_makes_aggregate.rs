@@ -31,6 +31,7 @@ impl SqlCatalog for Catalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             })),
             "s" => Ok(Some(CollectionInfo {
                 name: name.into(),
@@ -66,6 +67,7 @@ impl SqlCatalog for Catalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
                 text_indexes: None,
+                vector_indexes: None,
             })),
             _ => Ok(None),
         }

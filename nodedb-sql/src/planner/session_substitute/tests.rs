@@ -67,6 +67,7 @@ impl SqlCatalog for SessionCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: false,
                 text_indexes: None,
+                vector_indexes: None,
             },
             "own_col" => CollectionInfo {
                 name: "own_col".into(),
@@ -85,6 +86,7 @@ impl SqlCatalog for SessionCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: false,
                 text_indexes: None,
+                vector_indexes: None,
             },
             "own_kv" => CollectionInfo {
                 name: "own_kv".into(),
@@ -102,6 +104,7 @@ impl SqlCatalog for SessionCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: false,
                 text_indexes: None,
+                vector_indexes: None,
             },
             "shadowed" => CollectionInfo {
                 name: "shadowed".into(),
@@ -119,6 +122,7 @@ impl SqlCatalog for SessionCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: false,
                 text_indexes: None,
+                vector_indexes: None,
             },
             _ => return Ok(None),
         };

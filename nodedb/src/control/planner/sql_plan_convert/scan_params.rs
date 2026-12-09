@@ -94,10 +94,10 @@ pub(super) struct VectorSearchParams<'a> {
     pub collection: &'a str,
     pub field: &'a str,
     pub query_vector: &'a [f32],
-    pub top_k: &'a usize,
+    pub top_k: Option<usize>,
     pub ef_search: &'a usize,
-    /// Per-query distance metric override (from `<->`, `<=>`, or `<#>`).
-    pub metric: &'a DistanceMetric,
+    /// Per-query or configured distance metric; `None` defers to runtime index config.
+    pub metric: Option<DistanceMetric>,
     pub filters: &'a [Filter],
     pub array_prefilter: Option<&'a nodedb_sql::types::ArrayPrefilter>,
     /// Equality on a secondary-indexed field, lowered to an index-lookup

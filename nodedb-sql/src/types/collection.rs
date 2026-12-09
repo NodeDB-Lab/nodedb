@@ -51,6 +51,24 @@ pub struct CollectionInfo {
     /// such report: a synthesized relation, or a catalog that tracks no text
     /// index state. The planner then leaves the check to execution.
     pub text_indexes: Option<TextIndexFields>,
+    /// Vector indexes declared for this collection (`CREATE VECTOR INDEX`,
+    /// `vector_primary`, or `VECTOR(dim, metric)` schema fields).
+    ///
+    /// `Some` when the catalog reports them (including empty `vec![]` when a
+    /// collection has no vector index). `None` for catalogs or synthesized
+    /// relations that do not track vector index metadata.
+    pub vector_indexes: Option<Vec<VectorIndexSpec>>,
+}
+
+/// Vector index metadata surfaced to the SQL planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorIndexSpec {
+    /// Indexed column name, or `""` for a collection-level index.
+    pub field: String,
+    /// Configured distance metric for this index.
+    pub metric: nodedb_types::vector_distance::DistanceMetric,
+    /// Declared vector dimension (`0` when unspecified).
+    pub dim: usize,
 }
 
 /// The fields a collection's full-text indexes cover, by build state.
@@ -101,6 +119,70 @@ impl CollectionInfo {
     /// is not the key column's own name.
     pub fn row_key_field(&self) -> Option<&'static str> {
         crate::engine_rules::resolve_engine_rules(self.engine).row_key_field()
+    }
+
+    /// Return the single declared `VECTOR` column name on this collection, if
+    /// there is exactly one.
+    fn single_declared_vector_field(&self) -> Option<&str> {
+        let mut iter = self
+            .columns
+            .iter()
+            .filter(|c| matches!(c.data_type, SqlDataType::Vector(_)))
+            .map(|c| c.name.as_str());
+        match (iter.next(), iter.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Whether `field` is covered by a declared vector index on this
+    /// collection.
+    ///
+    /// Returns `None` when vector index metadata is absent (`vector_indexes` is
+    /// `None` and not `vector_primary`), allowing planner callers to leave
+    /// index existence to execution.
+    pub fn has_vector_index(&self, field: &str) -> Option<bool> {
+        if let Some(vp) = &self.vector_primary
+            && (field.is_empty() || vp.vector_field == field)
+        {
+            return Some(true);
+        }
+        let specs = self.vector_indexes.as_ref()?;
+        if field.is_empty() {
+            return Some(!specs.is_empty());
+        }
+        Some(specs.iter().any(|v| v.field == field || v.field.is_empty()))
+    }
+
+    /// Configured distance metric for `field`, checked in priority order:
+    /// matching field index, collection-level (`""`) index, `vector_primary`,
+    /// or single declared `VECTOR` column.
+    pub fn vector_index_metric(
+        &self,
+        field: &str,
+    ) -> Option<nodedb_types::vector_distance::DistanceMetric> {
+        if let Some(specs) = &self.vector_indexes {
+            if !field.is_empty()
+                && let Some(spec) = specs.iter().find(|v| v.field == field)
+            {
+                return Some(spec.metric);
+            }
+            if let Some(spec) = specs.iter().find(|v| v.field.is_empty()) {
+                return Some(spec.metric);
+            }
+            if field.is_empty()
+                && let Some(only) = self.single_declared_vector_field()
+                && let Some(spec) = specs.iter().find(|v| v.field == only)
+            {
+                return Some(spec.metric);
+            }
+        }
+        if let Some(vp) = &self.vector_primary
+            && (field.is_empty() || vp.vector_field == field)
+        {
+            return Some(vp.metric);
+        }
+        None
     }
 }
 

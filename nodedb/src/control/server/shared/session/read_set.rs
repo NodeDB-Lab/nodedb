@@ -792,9 +792,9 @@ mod tests {
         PhysicalPlan::Vector(nodedb_physical::physical_plan::VectorOp::Search {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "memo"),
             query_vector: vec![1.0, 0.0],
-            top_k: 2,
+            top_k: Some(2),
             ef_search: 0,
-            metric: nodedb_types::vector_distance::DistanceMetric::L2,
+            metric: Some(nodedb_types::vector_distance::DistanceMetric::L2),
             filter_bitmap: None,
             field_name: String::new(),
             rls_filters: Vec::new(),

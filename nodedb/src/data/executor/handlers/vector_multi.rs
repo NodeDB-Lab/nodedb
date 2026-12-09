@@ -370,9 +370,9 @@ mod tests {
             plan: PhysicalPlan::Vector(nodedb_physical::physical_plan::VectorOp::Search {
                 collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
                 query_vector: Vec::new(),
-                top_k: 0,
+                top_k: Some(0),
                 ef_search: 0,
-                metric: nodedb_types::vector_distance::DistanceMetric::L2,
+                metric: Some(nodedb_types::vector_distance::DistanceMetric::L2),
                 filter_bitmap: None,
                 field_name: String::new(),
                 rls_filters: Vec::new(),

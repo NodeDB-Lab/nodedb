@@ -356,6 +356,17 @@ mod tests {
         // `nodedb_query::functions::conditional::try_eval`.
         assert_all("conditional", &["coalesce", "nullif", "greatest", "least"]);
 
+        // `nodedb_query::functions::vector::try_eval`.
+        assert_all(
+            "vector",
+            &[
+                "vector_distance",
+                "vector_cosine_distance",
+                "vector_neg_inner_product",
+                "vector_metric_distance",
+            ],
+        );
+
         // `nodedb_query::functions::id::try_eval`.
         assert_all(
             "id",

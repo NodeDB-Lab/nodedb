@@ -39,6 +39,27 @@ pub(super) fn vector_functions() -> Vec<FunctionMeta> {
             arg_types::VECTOR_DISTANCE_ARGS,
         ),
         m(
+            "vector_metric_distance",
+            Scalar,
+            3,
+            3,
+            no_trigger(),
+            Some(ColumnType::Float64),
+            arg_types::VECTOR_DISTANCE_ARGS,
+        ),
+        // Internal trigger emitted by the SQL preprocessor for explicit
+        // `SEARCH <coll> USING VECTOR(...)` queries so the planner requires a
+        // vector index instead of falling back to sequential scan.
+        m(
+            "__search_vector_distance__",
+            Scalar,
+            1,
+            3,
+            SearchTrigger::VectorSearch,
+            Some(ColumnType::Float64),
+            arg_types::VECTOR_DISTANCE_ARGS,
+        ),
+        m(
             "multi_vector_search",
             Scalar,
             1,

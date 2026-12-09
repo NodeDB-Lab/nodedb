@@ -112,31 +112,30 @@ fn classify_hit_shape(plan: &PhysicalPlan) -> HitShape {
 /// leaves the filter and the cut to the Control Plane. A body read under a
 /// tail reaches the gather path, not the response translator, so the cut
 /// runs here.
-fn vector_hit_cut(plan: &PhysicalPlan) -> Option<(Vec<u8>, Vec<u8>, usize)> {
-    if let PhysicalPlan::Vector(
-        VectorOp::Search {
+fn vector_hit_cut(plan: &PhysicalPlan) -> Option<(Vec<u8>, Vec<u8>, Option<usize>)> {
+    match plan {
+        PhysicalPlan::Vector(VectorOp::Search {
             rls_filters,
             filters,
             top_k,
             ..
-        }
-        | VectorOp::MultiSearch {
-            rls_filters,
-            filters,
-            top_k,
-            ..
-        }
-        | VectorOp::SparseSearch {
-            rls_filters,
-            filters,
-            top_k,
-            ..
-        },
-    ) = plan
-    {
-        return Some((rls_filters.clone(), filters.clone(), *top_k));
+        }) => Some((rls_filters.clone(), filters.clone(), *top_k)),
+        PhysicalPlan::Vector(
+            VectorOp::MultiSearch {
+                rls_filters,
+                filters,
+                top_k,
+                ..
+            }
+            | VectorOp::SparseSearch {
+                rls_filters,
+                filters,
+                top_k,
+                ..
+            },
+        ) => Some((rls_filters.clone(), filters.clone(), Some(*top_k))),
+        _ => None,
     }
-    None
 }
 
 /// Collection a `PostProcess` child reads, for the surrogate→PK resolver.
@@ -218,7 +217,7 @@ pub(in crate::control::server::exchange::resolve) struct ChildRows {
 struct HitMeta {
     kind: HitShape,
     row_context: RowContext,
-    cut: Option<(Vec<u8>, Vec<u8>, usize)>,
+    cut: Option<(Vec<u8>, Vec<u8>, Option<usize>)>,
     collection: String,
 }
 

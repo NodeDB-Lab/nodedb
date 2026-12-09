@@ -10,7 +10,9 @@ pub mod filter;
 pub mod plan;
 pub mod query;
 
-pub use collection::{CollectionInfo, ColumnInfo, IndexSpec, IndexState, TextIndexFields};
+pub use collection::{
+    CollectionInfo, ColumnInfo, IndexSpec, IndexState, TextIndexFields, VectorIndexSpec,
+};
 pub use filter::{CompareOp, Filter, FilterExpr};
 pub use plan::ResolvedReturning;
 pub use plan::{

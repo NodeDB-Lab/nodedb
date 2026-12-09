@@ -178,9 +178,9 @@ pub struct VectorSearchVisitArgs<'a> {
     pub collection: &'a str,
     pub field: &'a str,
     pub query_vector: &'a [f32],
-    pub top_k: usize,
+    pub top_k: Option<usize>,
     pub ef_search: usize,
-    pub metric: DistanceMetric,
+    pub metric: Option<DistanceMetric>,
     pub filters: &'a [Filter],
     pub array_prefilter: Option<&'a ArrayPrefilter>,
     /// Equality on a secondary-indexed field the search ranks among.

@@ -160,6 +160,35 @@ impl TableScope {
         }
     }
 
+    /// Resolve the [`ResolvedTable`] owning `qualifier.column` (or bare
+    /// `column`), walking enclosing scopes for correlated references.
+    pub fn resolve_table_for_column(
+        &self,
+        qualifier: Option<&str>,
+        column: &str,
+    ) -> Option<&ResolvedTable> {
+        let col = column.to_lowercase();
+        if let Some(tref) = qualifier {
+            let tref_lower = tref.to_lowercase();
+            return match self.tables.get(&tref_lower) {
+                Some(table) if self.column_exists(table, &col) => Some(table),
+                Some(_) => None,
+                None => self
+                    .outer
+                    .as_deref()
+                    .and_then(|outer| outer.resolve_table_for_column(Some(&tref_lower), &col)),
+            };
+        }
+        match self.resolve_bare(&col) {
+            Ok(BareColumn::Relation(table)) => Some(table),
+            Ok(BareColumn::Outer) => self
+                .outer
+                .as_deref()
+                .and_then(|outer| outer.resolve_table_for_column(None, &col)),
+            Ok(BareColumn::Output) | Err(_) => None,
+        }
+    }
+
     /// Whether an expression here is evaluated once per row of some relation.
     ///
     /// A scope with no relation of its own and no enclosing query stands
@@ -520,6 +549,7 @@ pub(crate) mod test_support {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
             text_indexes: None,
+            vector_indexes: None,
         };
         TableScope::single(ResolvedTable {
             name: info.name.clone(),
@@ -563,6 +593,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
             text_indexes: None,
+            vector_indexes: None,
         }
     }
 

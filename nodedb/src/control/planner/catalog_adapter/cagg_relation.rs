@@ -79,6 +79,7 @@ pub(super) fn continuous_aggregate_relation(
         open_schema: CollectionInfo::open_schema_for(EngineType::ContinuousAggregate),
         // A continuous aggregate carries no full-text index.
         text_indexes: Some(nodedb_sql::types::TextIndexFields::default()),
+        vector_indexes: Some(Vec::new()),
     }))
 }
 

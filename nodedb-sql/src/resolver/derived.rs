@@ -82,6 +82,7 @@ pub fn infer_subquery_relation_and_star(
         partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
         open_schema,
         text_indexes: None,
+        vector_indexes: None,
     };
     Ok((info, star))
 }
@@ -124,6 +125,7 @@ pub fn open_subquery_relation(alias: &str) -> CollectionInfo {
         partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
         open_schema: true,
         text_indexes: None,
+        vector_indexes: None,
     }
 }
 
@@ -382,6 +384,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
             text_indexes: None,
+            vector_indexes: None,
         }
     }
 

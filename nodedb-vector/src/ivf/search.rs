@@ -76,6 +76,37 @@ impl IvfPqIndex {
         )
     }
 
+    /// Exhaustive exact search of every entry `filter` admits under `metric`
+    /// across all Voronoi cells without truncation.
+    pub fn search_all_admitting(
+        &self,
+        query: &[f32],
+        metric: DistanceMetric,
+        filter: &crate::visibility::NodeFilter<'_>,
+    ) -> Result<Vec<SearchResult>, VectorError> {
+        check_dim(self.dim, query.len())?;
+        if self.slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dim = self.dim;
+        let mut results: Vec<SearchResult> = Vec::new();
+        for cell in &self.cells {
+            for (pos, &id) in cell.ids.iter().enumerate() {
+                if !filter.admits(id, self.deleted.contains(id)) {
+                    continue;
+                }
+                let start = pos * dim;
+                let vector = &cell.vectors[start..start + dim];
+                results.push(SearchResult {
+                    id,
+                    distance: distance(query, vector, metric),
+                });
+            }
+        }
+        results.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        Ok(results)
+    }
+
     /// The `top_k` entries `admit` accepts nearest to `query` under
     /// `metric`. `admit` takes an entry id and whether it is soft-deleted.
     fn search_admit<A: Fn(u32, bool) -> bool>(

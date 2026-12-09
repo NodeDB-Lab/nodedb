@@ -167,7 +167,7 @@ pub(in crate::planner::select) fn apply_limit(
             // a join-derived VectorSearch carries the join's default
             // 10000 limit instead of the user's `LIMIT N`.
             if let Some(lv) = limit_val {
-                *k = lv;
+                *k = Some(lv);
                 *ef = opts
                     .ef_search_override
                     .unwrap_or(lv * DEFAULT_EF_SEARCH_MULTIPLIER);

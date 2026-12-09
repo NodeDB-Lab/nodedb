@@ -31,6 +31,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             "users" => Some(CollectionInfo {
                 name: "users".into(),
@@ -45,6 +46,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             "orders" => Some(CollectionInfo {
                 name: "orders".into(),
@@ -59,6 +61,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             "docs" => Some(CollectionInfo {
                 name: "docs".into(),
@@ -73,6 +76,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             "tags" => Some(CollectionInfo {
                 name: "tags".into(),
@@ -87,6 +91,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             "user_prefs" => Some(CollectionInfo {
                 name: "user_prefs".into(),
@@ -101,6 +106,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::KeyValue),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             // A strict collection keyed by an instant, with a vector column.
             "timed_embeddings" => Some(CollectionInfo {
@@ -137,6 +143,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             "embeddings" => Some(CollectionInfo {
                 name: "embeddings".into(),
@@ -151,6 +158,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             "tagged_embeddings" | "tagged_embeddings_bitemporal" => Some(CollectionInfo {
                 name: name.into(),
@@ -172,6 +180,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             "articles" => Some(CollectionInfo {
                 name: "articles".into(),
@@ -190,6 +199,7 @@ impl SqlCatalog for TestCatalog {
                 partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
                 text_indexes: None,
+                vector_indexes: None,
             }),
             // `body` has a ready full-text index, `title` a building one.
             "notes" | "unindexed_notes" => Some(CollectionInfo {
@@ -212,6 +222,7 @@ impl SqlCatalog for TestCatalog {
                 } else {
                     TextIndexFields::default()
                 }),
+                vector_indexes: None,
             }),
             _ => None,
         };

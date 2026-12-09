@@ -326,6 +326,7 @@ mod tests {
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
             open_schema: CollectionInfo::open_schema_for(engine),
             text_indexes: None,
+            vector_indexes: None,
         }
     }
 

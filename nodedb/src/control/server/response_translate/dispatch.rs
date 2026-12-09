@@ -99,7 +99,7 @@ async fn translate_vector_op(
             VectorHitCut {
                 rls_filters: rls_filters.as_slice(),
                 where_filters: filters.as_slice(),
-                top_k: *top_k,
+                top_k: Some(*top_k),
                 strip_bodies: true,
             },
         ),
@@ -116,7 +116,7 @@ async fn translate_vector_op(
             VectorHitCut {
                 rls_filters: rls_filters.as_slice(),
                 where_filters: filters.as_slice(),
-                top_k: *top_k,
+                top_k: Some(*top_k),
                 strip_bodies: false,
             },
         ),
@@ -127,7 +127,7 @@ async fn translate_vector_op(
             VectorHitCut {
                 rls_filters: &[],
                 where_filters: &[],
-                top_k: *top_k,
+                top_k: Some(*top_k),
                 strip_bodies: false,
             },
         ),

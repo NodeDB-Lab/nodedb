@@ -434,6 +434,7 @@ mod tests {
                     nodedb_sql::types::EngineType::DocumentStrict,
                 ),
                 text_indexes: None,
+                vector_indexes: None,
             }))
         }
     }

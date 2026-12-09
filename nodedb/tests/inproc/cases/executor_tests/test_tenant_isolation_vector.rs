@@ -43,7 +43,7 @@ fn vector_search_isolated() {
         PhysicalPlan::Vector(VectorOp::Search {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "embeddings"),
             query_vector: vec![5.0f32, 0.0, 0.0],
-            top_k: 3,
+            top_k: Some(3),
             ef_search: 0,
             filter_bitmap: None,
             field_name: String::new(),
@@ -53,7 +53,7 @@ fn vector_search_isolated() {
             ann_options: Default::default(),
             skip_payload_fetch: false,
             payload_filters: Vec::new(),
-            metric: DistanceMetric::L2,
+            metric: Some(DistanceMetric::L2),
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );
@@ -69,7 +69,7 @@ fn vector_search_isolated() {
         PhysicalPlan::Vector(VectorOp::Search {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "embeddings"),
             query_vector: vec![5.0f32, 0.0, 0.0],
-            top_k: 3,
+            top_k: Some(3),
             ef_search: 0,
             filter_bitmap: None,
             field_name: String::new(),
@@ -79,7 +79,7 @@ fn vector_search_isolated() {
             ann_options: Default::default(),
             skip_payload_fetch: false,
             payload_filters: Vec::new(),
-            metric: DistanceMetric::L2,
+            metric: Some(DistanceMetric::L2),
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );

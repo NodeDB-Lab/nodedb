@@ -168,7 +168,7 @@ fn kv_protocol_command_sequence() {
                 (b"b".to_vec(), b"2".to_vec()),
                 (b"c".to_vec(), b"3".to_vec()),
             ],
-            ttl_ms: 0,
+            entry_ttls_ms: vec![0, 0, 0],
             intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
             surrogates: [b"a", b"b", b"c"]
                 .into_iter()
@@ -309,7 +309,7 @@ fn kv_and_vector_coexist() {
                 "embeddings",
             ),
             query_vector: vec![3.0f32, 0.0, 0.0],
-            top_k: 2,
+            top_k: Some(2),
             ef_search: 0,
             filter_bitmap: None,
             field_name: String::new(),
@@ -319,7 +319,7 @@ fn kv_and_vector_coexist() {
             ann_options: Default::default(),
             skip_payload_fetch: false,
             payload_filters: Vec::new(),
-            metric: DistanceMetric::L2,
+            metric: Some(DistanceMetric::L2),
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );

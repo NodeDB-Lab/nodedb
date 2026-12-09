@@ -51,20 +51,21 @@ pub struct VectorHitCut<'a> {
     /// Serialized `Vec<ScanFilter>`: the statement's `WHERE` conjuncts.
     /// Evaluated on RLS-admitted hits, propagating expression errors.
     pub where_filters: &'a [u8],
-    pub top_k: usize,
+    pub top_k: Option<usize>,
     /// Drop each body after the filter. `true` when the Data Plane attached
     /// the body only for the predicate, as the pure-vector fast path does.
     pub strip_bodies: bool,
 }
 
 /// Apply `rls_filters` (fail-closed) then `where_filters` (`?`), then truncate
-/// to `top_k`. With `strip_bodies`, drop the body bytes the Data Plane attached
-/// only for the predicate. A no-op when both filter slices are empty.
+/// to `top_k` when bounded. With `strip_bodies`, drop the body bytes the Data
+/// Plane attached only for the predicate. A no-op when both filter slices are
+/// empty.
 fn apply_hit_filters(
     hits: &mut Vec<Hit>,
     rls_filters: &[u8],
     where_filters: &[u8],
-    top_k: usize,
+    top_k: Option<usize>,
     strip_bodies: bool,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<()> {
@@ -81,12 +82,12 @@ fn apply_hit_filters(
 }
 
 /// Keep hits passing `rls_filters` (fail-closed) then `where_filters` (`?`),
-/// nearest first, cut to `top_k`.
+/// nearest first, cut to `top_k` when bounded.
 fn admit_hits(
     hits: &mut Vec<Hit>,
     rls_filters: &[u8],
     where_filters: &[u8],
-    top_k: usize,
+    top_k: Option<usize>,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<()> {
     let rls: Vec<ScanFilter> = if rls_filters.is_empty() {
@@ -120,7 +121,9 @@ fn admit_hits(
             kept.push(h);
         }
     }
-    kept.truncate(top_k);
+    if let Some(limit) = top_k {
+        kept.truncate(limit);
+    }
     *hits = kept;
     Ok(())
 }
@@ -131,7 +134,7 @@ pub(crate) fn filter_vector_hits(
     payload: &[u8],
     rls_filters: &[u8],
     where_filters: &[u8],
-    top_k: usize,
+    top_k: Option<usize>,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Vec<u8>> {
     if rls_filters.is_empty() && where_filters.is_empty() {

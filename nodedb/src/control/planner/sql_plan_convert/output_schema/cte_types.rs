@@ -219,6 +219,7 @@ fn relation_from_schema(name: &str, schema: &OutputSchema) -> CollectionInfo {
         partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
         open_schema: true,
         text_indexes: None,
+        vector_indexes: None,
     }
 }
 

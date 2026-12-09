@@ -352,7 +352,7 @@ fn three_way_fts_vector_doc_bitmap() {
                 COLLECTION,
             ),
             query_vector: vec![1.0f32, 0.0, 0.0],
-            top_k: 20,
+            top_k: Some(20),
             ef_search: 0,
             filter_bitmap: Some(bitmap_a.clone()),
             field_name: String::new(),
@@ -362,7 +362,7 @@ fn three_way_fts_vector_doc_bitmap() {
             ann_options: Default::default(),
             skip_payload_fetch: false,
             payload_filters: Vec::new(),
-            metric: DistanceMetric::L2,
+            metric: Some(DistanceMetric::L2),
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );

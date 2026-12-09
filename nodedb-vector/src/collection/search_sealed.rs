@@ -259,6 +259,31 @@ pub(super) fn search_sealed_filtered(
     Ok(scored)
 }
 
+/// Exhaustively score every vector in `seg` that `filter` admits under
+/// `metric`, returning local-id results unsorted.
+pub(super) fn search_sealed_all(
+    seg: &SealedSegment,
+    query: &[f32],
+    filter: &crate::visibility::NodeFilter<'_>,
+    metric: DistanceMetric,
+) -> Result<Vec<SearchResult>, VectorError> {
+    let len = seg.index.len();
+    let mut scored: Vec<SearchResult> = Vec::new();
+    for local in 0..len as u32 {
+        let global = seg.base_id + local;
+        if !filter.admits(global, seg.index.is_deleted(local)) {
+            continue;
+        }
+        let v =
+            sealed_vector_ref(seg, local).ok_or(VectorError::VectorUnavailable { id: global })?;
+        scored.push(SearchResult {
+            id: local,
+            distance: distance(query, &v, metric),
+        });
+    }
+    Ok(scored)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

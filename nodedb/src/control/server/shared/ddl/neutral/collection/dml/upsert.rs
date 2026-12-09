@@ -308,6 +308,7 @@ mod tests {
                         nodedb_sql::types::EngineType::DocumentSchemaless,
                     ),
                     text_indexes: None,
+                    vector_indexes: None,
                 }))
             }
         }
