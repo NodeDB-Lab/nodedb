@@ -62,104 +62,184 @@ pub(super) fn apply_document(ctx: &PermCtx<'_>, op: &mut DocumentOp) -> crate::R
              carries no subtree filter",
         ),
 
-        // Blanket write level: names the row directly, nothing to narrow.
-        // Unlike RLS, the permission tree enforces its own write level here.
-        DocumentOp::PointPut { collection, .. }
-        | DocumentOp::PointInsert { collection, .. }
-        | DocumentOp::PointUpdate { collection, .. }
-        | DocumentOp::BatchInsert { collection, .. }
-        | DocumentOp::Upsert { collection, .. }
-        | DocumentOp::BatchUpsert { collection, .. }
-        // Named directly like the point writes; its row is still a row of
-        // the target collection.
-        | DocumentOp::ApplyBalanceDelta { collection, .. } => {
+        // Per-row write gate: `resource_column IN accessible` lands in
+        // `rls_write_check` so Data Plane evaluates every written row image.
+        DocumentOp::PointPut {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | DocumentOp::PointInsert {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | DocumentOp::PointUpdate {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | DocumentOp::BatchInsert {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | DocumentOp::Upsert {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | DocumentOp::BatchUpsert {
+            collection,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check),
+
+        // Balance delta carries only target surrogate + decimal amount; keep
+        // write-level collection authorization.
+        DocumentOp::ApplyBalanceDelta { collection, .. } => {
             ctx.authorize(collection, PermTreeLevel::Write)
         }
 
-        // Write level: `filters` also narrows which rows are written, in
-        // addition to the blanket check.
+        // Write level: `filters` narrows existing rows to the write subtree,
+        // and `rls_write_check` guards post-images against changing `resource_column`.
         DocumentOp::BulkUpdate {
             collection,
             filters,
+            rls_write_check,
             ..
         } => {
-            ctx.authorize(collection, PermTreeLevel::Write)?;
+            ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check)?;
             ctx.filter_into(collection, PermTreeLevel::Write, filters)
         }
 
-        // Filter (delete level, blanket): a keyed delete and a truncate both
-        // act on rows they do not select through a predicate.
-        DocumentOp::PointDelete { collection, .. } | DocumentOp::Truncate { collection, .. } => {
-            ctx.authorize(collection, PermTreeLevel::Delete)
-        }
+        // Keyed delete evaluates the stored pre-image against `rls_write_check`.
+        DocumentOp::PointDelete {
+            collection,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(collection, PermTreeLevel::Delete, rls_write_check),
 
-        // Delete level: `filters` narrows what is removed.
+        // Truncate removes every row without reading one, so refuse when a
+        // permission tree governs the collection (superusers already bypass).
+        DocumentOp::Truncate { collection, .. } => ctx.refuse_if_tree(
+            collection,
+            "a truncate removes every row without reading one, so no row is checked against the subtree",
+        ),
+
+        // Delete level: `filters` and `rls_write_check` both narrow to the delete subtree.
         DocumentOp::BulkDelete {
             collection,
             filters,
+            rls_write_check,
             ..
         } => {
-            ctx.authorize(collection, PermTreeLevel::Delete)?;
+            ctx.merge_write_check(collection, PermTreeLevel::Delete, rls_write_check)?;
             ctx.filter_into(collection, PermTreeLevel::Delete, filters)
         }
 
-        // Target writes blind to the tree; the source narrows like any read.
+        // Target carries no write-check slot and rows come from a deferred read.
         DocumentOp::InsertSelect {
             target_collection,
             source,
             ..
         } => {
-            ctx.authorize(target_collection, PermTreeLevel::Write)?;
+            ctx.refuse_if_tree(
+                target_collection,
+                "the inserted rows are produced by a read resolved after planning, so no row is \
+                 checked against the subtree",
+            )?;
             apply_row_source(ctx, source)
         }
 
-        // Target narrows via `target_filters`; the source narrows like any
-        // read.
+        // Target narrows via `target_filters` and validates post-images via `rls_write_check`.
         DocumentOp::UpdateFromJoin {
             target_collection,
             source,
             target_filters,
+            rls_write_check,
             ..
         } => {
             apply_row_source(ctx, source)?;
-            ctx.authorize(target_collection, PermTreeLevel::Write)?;
+            ctx.merge_write_check(target_collection, PermTreeLevel::Write, rls_write_check)?;
             ctx.filter_into(target_collection, PermTreeLevel::Write, target_filters)
         }
 
-        // Target matches by join key, not predicate, so it gets the blanket
-        // check (delete level too, if any arm deletes); the source narrows
-        // like any read.
+        // Enforce per-row target subtree via `rls_write_check` alongside reading source rows.
         DocumentOp::Merge {
             target_collection,
             source,
             clauses,
+            rls_write_check,
             ..
         } => {
             apply_row_source(ctx, source)?;
-            ctx.authorize(target_collection, PermTreeLevel::Write)?;
-            if clauses
+            let has_delete = clauses
                 .iter()
-                .any(|clause| matches!(clause.action, MergeActionOp::Delete))
-            {
-                ctx.authorize(target_collection, PermTreeLevel::Delete)?;
+                .any(|clause| matches!(clause.action, MergeActionOp::Delete));
+            let has_write = clauses
+                .iter()
+                .any(|clause| !matches!(clause.action, MergeActionOp::Delete))
+                || clauses.is_empty();
+            if has_delete && has_write {
+                let write_set = ctx.accessible_set(target_collection, PermTreeLevel::Write)?;
+                let delete_set = ctx.accessible_set(target_collection, PermTreeLevel::Delete)?;
+                match (write_set, delete_set) {
+                    (Some(w), Some(d)) if w == d => ctx.merge_write_check(
+                        target_collection,
+                        PermTreeLevel::Write,
+                        rls_write_check,
+                    ),
+                    (None, None) => Ok(()),
+                    _ => ctx.refuse_if_tree(
+                        target_collection,
+                        "a MERGE combining writes and deletes cannot enforce distinct write and \
+                         delete subtrees in one check",
+                    ),
+                }
+            } else if has_delete {
+                ctx.merge_write_check(target_collection, PermTreeLevel::Delete, rls_write_check)
+            } else {
+                ctx.merge_write_check(target_collection, PermTreeLevel::Write, rls_write_check)
             }
-            Ok(())
         }
 
         // Recurse: the wrapped op is the intercepted write verbatim.
         DocumentOp::ResolveWrite(inner) => apply_document(ctx, inner),
 
-        // Blanket per mutation: each names the row it writes directly, and a
-        // `Delete` mutation is a removal, so it takes the delete level.
-        DocumentOp::ResolvedWrite { mutations, .. } => {
-            for mutation in mutations {
-                let level = match mutation {
-                    DocumentResolvedMutation::Put { .. } => PermTreeLevel::Write,
-                    DocumentResolvedMutation::Delete { .. } => PermTreeLevel::Delete,
-                };
-                ctx.authorize(mutation.collection(), level)?;
+        // Enforce per-mutation subtree membership on each put body and across
+        // the shared `rls_write_check`.
+        DocumentOp::ResolvedWrite {
+            mutations,
+            rls_write_check,
+            ..
+        } => {
+            for mutation in mutations.iter() {
+                if let DocumentResolvedMutation::Put {
+                    collection,
+                    document_id,
+                    value,
+                    ..
+                } = mutation
+                {
+                    ctx.admit_write_msgpack_image(
+                        collection,
+                        PermTreeLevel::Write,
+                        Some(document_id.as_bytes()),
+                        value,
+                    )?;
+                }
             }
-            Ok(())
+            ctx.merge_resolved_write_check(
+                mutations.iter().map(|m| {
+                    let level = match m {
+                        DocumentResolvedMutation::Put { .. } => PermTreeLevel::Write,
+                        DocumentResolvedMutation::Delete { .. } => PermTreeLevel::Delete,
+                    };
+                    (m.collection(), level)
+                }),
+                rls_write_check,
+            )
         }
 
         // No-op: DDL describes the collection, authorized separately.
@@ -300,5 +380,132 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
         });
         assert_refused(apply(&mut plan, &cache), "docs");
+    }
+
+    fn write_predicate_bytes(check: &nodedb_types::RlsWriteCheck) -> &[u8] {
+        match check {
+            nodedb_types::RlsWriteCheck::Predicate(bytes) => bytes.as_slice(),
+            other => panic!("expected Predicate check, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keyed_document_writes_and_deletes_inject_subtree_write_check() {
+        let cache = cache_with_tree("docs");
+        let coll =
+            nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, "docs");
+
+        let mut put = PhysicalPlan::Document(DocumentOp::PointPut {
+            collection: coll.clone(),
+            document_id: "d1".into(),
+            value: vec![],
+            surrogate: nodedb_types::Surrogate::new(1),
+            pk_bytes: b"d1".to_vec(),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            resolved_sum_targets: Vec::new(),
+            valid_time: Default::default(),
+        });
+        assert!(apply(&mut put, &cache).is_ok());
+        match &put {
+            PhysicalPlan::Document(DocumentOp::PointPut {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let mut del = PhysicalPlan::Document(DocumentOp::PointDelete {
+            collection: coll,
+            document_id: "d1".into(),
+            surrogate: Some(nodedb_types::Surrogate::new(1)),
+            pk_bytes: b"d1".to_vec(),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            resolved_sum_targets: Vec::new(),
+        });
+        assert!(apply(&mut del, &cache).is_ok());
+        match &del {
+            PhysicalPlan::Document(DocumentOp::PointDelete {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn document_truncate_refuses_under_tree_and_bypasses_for_superuser() {
+        use super::super::plan::test_support::{apply_as, superuser_auth};
+
+        let cache = cache_with_tree("docs");
+        let coll =
+            nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, "docs");
+        let mut plan = PhysicalPlan::Document(DocumentOp::Truncate {
+            collection: coll,
+            restart_identity: false,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: None,
+        });
+        assert_refused(apply(&mut plan, &cache), "docs");
+        assert!(apply_as(&mut plan, &cache, &superuser_auth()).is_ok());
+    }
+
+    #[test]
+    fn document_resolved_write_checks_put_resource_column_and_sets_predicate() {
+        use nodedb_physical::physical_plan::DocumentResolvedMutation;
+
+        let cache = cache_with_tree("docs");
+        let coll =
+            nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, "docs");
+        let make_resolved = |doc_id_val: &str| {
+            let body = nodedb_types::json_to_msgpack_or_empty(
+                &serde_json::json!({ "doc_id": doc_id_val }),
+            );
+            PhysicalPlan::Document(DocumentOp::ResolvedWrite {
+                mutations: vec![DocumentResolvedMutation::Put {
+                    collection: coll.clone(),
+                    document_id: "row1".into(),
+                    surrogate: nodedb_types::Surrogate::new(1),
+                    pk_bytes: b"row1".to_vec(),
+                    value: body,
+                    precondition: None,
+                    resolved_sum_targets: Vec::new(),
+                    valid_time: Default::default(),
+                }],
+                response_payload: Vec::new(),
+                rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+            })
+        };
+
+        let mut forbidden = make_resolved("doc_c");
+        assert!(matches!(
+            apply(&mut forbidden, &cache),
+            Err(crate::Error::RejectedAuthz { .. })
+        ));
+
+        let mut allowed = make_resolved("doc_a");
+        assert!(apply(&mut allowed, &cache).is_ok());
+        match &allowed {
+            PhysicalPlan::Document(DocumentOp::ResolvedWrite {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
     }
 }

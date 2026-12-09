@@ -16,6 +16,8 @@
 //! write operations are decided here instead of being left to a separate
 //! write-path check the way the RLS pass leaves them.
 
+use std::collections::{BTreeSet, HashMap};
+
 use crate::bridge::scan_filter::{FilterOp, ScanFilter};
 use crate::control::security::auth_context::AuthContext;
 use crate::control::security::permission_tree::resolver::accessible_resources;
@@ -103,33 +105,149 @@ impl<'a> PermCtx<'a> {
             return Ok(());
         };
         let accessible = self.accessible(scope, def, level);
-        let in_filter = ScanFilter {
-            field: def.resource_column.clone(),
-            op: FilterOp::In,
-            value: nodedb_types::Value::Array(
-                accessible
-                    .into_iter()
-                    .map(nodedb_types::Value::String)
-                    .collect(),
-            ),
-            clauses: Vec::new(),
-            expr: None,
-        };
-        let filter_bytes =
-            zerompk::to_msgpack_vec(&vec![in_filter]).map_err(|e| crate::Error::PlanError {
-                detail: format!("permission tree filter serialization: {e}"),
-            })?;
+        let (_, filter_bytes) = build_subtree_filter(&def.resource_column, accessible)?;
         merge_filters(slot, &filter_bytes)
     }
 
-    /// Require the identity to hold `level` on at least one resource of the
-    /// collection's tree.
+    /// Require `level` access and merge `resource_column IN (<accessible>)`
+    /// into `slot` so downstream write/delete gates evaluate every target row.
     ///
-    /// Used where the operation acts on rows it does not select through a
-    /// filter slot — a keyed write, a truncate, an index-maintenance write.
-    /// Per-row restriction is impossible there, so the check is the blanket
-    /// one, and a caller with no grant at all is rejected outright rather than
-    /// silently writing.
+    /// Rejects upfront when the identity holds no accessible resource at
+    /// `level` on `collection`.
+    pub(super) fn merge_write_check(
+        &self,
+        collection: &nodedb_types::QualifiedCollection,
+        level: PermTreeLevel,
+        slot: &mut nodedb_types::RlsWriteCheck,
+    ) -> crate::Result<()> {
+        let Some((scope, def)) = self.tree_def(collection)? else {
+            return Ok(());
+        };
+        let accessible = self.non_empty_accessible(collection, scope, def, level)?;
+        let (_, filter_bytes) = build_subtree_filter(&def.resource_column, accessible)?;
+        merge_bytes_into_write_check(slot, &filter_bytes)
+    }
+
+    /// Merge a single tree write predicate across a batch of resolved mutations
+    /// that share one `rls_write_check` slot. Refuses when governed mutations
+    /// span distinct `(resource_column, accessible)` subtrees.
+    pub(super) fn merge_resolved_write_check<'b>(
+        &self,
+        items: impl IntoIterator<Item = (&'b nodedb_types::QualifiedCollection, PermTreeLevel)>,
+        slot: &mut nodedb_types::RlsWriteCheck,
+    ) -> crate::Result<()> {
+        let mut unified: Option<(String, Vec<String>, Vec<u8>)> = None;
+        for (collection, level) in items {
+            let Some((scope, def)) = self.tree_def(collection)? else {
+                continue;
+            };
+            let mut accessible = self.non_empty_accessible(collection, scope, def, level)?;
+            accessible.sort();
+            accessible.dedup();
+            match &unified {
+                Some((col, ids, _)) if col == &def.resource_column && ids == &accessible => {}
+                Some(_) => {
+                    return Err(crate::Error::PolicyUnenforceable {
+                        detail: format!(
+                            "permission tree on '{collection}' cannot combine incompatible \
+                             subtree checks into a single resolved write slot"
+                        ),
+                    });
+                }
+                None => {
+                    let (_, bytes) =
+                        build_subtree_filter(&def.resource_column, accessible.clone())?;
+                    unified = Some((def.resource_column.clone(), accessible, bytes));
+                }
+            }
+        }
+        if let Some((_, _, filter_bytes)) = unified {
+            merge_bytes_into_write_check(slot, &filter_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Admit a MessagePack/JSON row image against `resource_column IN accessible`.
+    ///
+    /// When `fallback_id` is provided and `def.resource_column` equals
+    /// [`nodedb_types::DEFAULT_IDENTITY_COLUMN`] while absent from the decoded
+    /// object, `fallback_id` supplies the identity (mirroring KV/Document row
+    /// admission). Decoding failures or missing resource columns fail closed.
+    pub(super) fn admit_write_msgpack_image(
+        &self,
+        collection: &nodedb_types::QualifiedCollection,
+        level: PermTreeLevel,
+        fallback_id: Option<&[u8]>,
+        image: &[u8],
+    ) -> crate::Result<()> {
+        let Some((scope, def)) = self.tree_def(collection)? else {
+            return Ok(());
+        };
+        let accessible = self.non_empty_accessible(collection, scope, def, level)?;
+        let (filter, _) = build_subtree_filter(&def.resource_column, accessible)?;
+        let Ok(nodedb_types::Value::Object(mut map)) =
+            crate::data::executor::response_codec::decode_row_body(image)
+        else {
+            return Err(self.rejected_write_image(collection, def, level));
+        };
+        inject_fallback_identity(&mut map, &def.resource_column, fallback_id);
+        let doc = nodedb_types::Value::Object(map);
+        admit_doc_against_filter(
+            &filter,
+            &doc,
+            &self.rejected_write_image(collection, def, level),
+        )
+    }
+
+    /// Admit a vector-primary `zerompk`-encoded `HashMap<String, Value>` payload
+    /// against `resource_column IN accessible`, matching both exact and
+    /// ASCII-lowercased sidecar keys.
+    pub(super) fn admit_write_value_map_image(
+        &self,
+        collection: &nodedb_types::QualifiedCollection,
+        level: PermTreeLevel,
+        fallback_pk: Option<&[u8]>,
+        payload: &[u8],
+    ) -> crate::Result<()> {
+        let Some((scope, def)) = self.tree_def(collection)? else {
+            return Ok(());
+        };
+        let accessible = self.non_empty_accessible(collection, scope, def, level)?;
+        let (filter, _) = build_subtree_filter(&def.resource_column, accessible)?;
+        let Ok(fields) = zerompk::from_msgpack::<HashMap<String, nodedb_types::Value>>(payload)
+        else {
+            return Err(self.rejected_write_image(collection, def, level));
+        };
+        let mut normalized: HashMap<String, nodedb_types::Value> = fields
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect();
+        let lower_col = def.resource_column.to_ascii_lowercase();
+        if !normalized.contains_key(&lower_col)
+            && def.resource_column == nodedb_types::DEFAULT_IDENTITY_COLUMN
+            && let Some(pk) = fallback_pk
+            && !pk.is_empty()
+            && let Ok(pk_str) = std::str::from_utf8(pk)
+        {
+            normalized.insert(
+                lower_col.clone(),
+                nodedb_types::Value::String(pk_str.to_owned()),
+            );
+        }
+        let mut check_map = HashMap::with_capacity(1);
+        if let Some(val) = normalized.remove(&lower_col) {
+            check_map.insert(def.resource_column.clone(), val);
+        }
+        let doc = nodedb_types::Value::Object(check_map);
+        admit_doc_against_filter(
+            &filter,
+            &doc,
+            &self.rejected_write_image(collection, def, level),
+        )
+    }
+
+    /// Require the identity to hold `level` on at least one resource of the
+    /// collection's tree (for index overlays that carry no resource column).
     pub(super) fn authorize(
         &self,
         collection: &nodedb_types::QualifiedCollection,
@@ -138,7 +256,33 @@ impl<'a> PermCtx<'a> {
         let Some((scope, def)) = self.tree_def(collection)? else {
             return Ok(());
         };
-        if self.accessible(scope, def, level).is_empty() {
+        let _ = self.non_empty_accessible(collection, scope, def, level)?;
+        Ok(())
+    }
+
+    /// Accessible sorted resource ids for `(collection, level)` when governed.
+    pub(super) fn accessible_set(
+        &self,
+        collection: &nodedb_types::QualifiedCollection,
+        level: PermTreeLevel,
+    ) -> crate::Result<Option<BTreeSet<String>>> {
+        let Some((scope, def)) = self.tree_def(collection)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.accessible(scope, def, level).into_iter().collect(),
+        ))
+    }
+
+    fn non_empty_accessible(
+        &self,
+        collection: &nodedb_types::QualifiedCollection,
+        scope: TreeScope,
+        def: &PermissionTreeDef,
+        level: PermTreeLevel,
+    ) -> crate::Result<Vec<String>> {
+        let accessible = self.accessible(scope, def, level);
+        if accessible.is_empty() {
             let required = level.required_in(def);
             return Err(crate::Error::RejectedAuthz {
                 tenant_id: TenantId::new(self.tenant_id),
@@ -147,7 +291,22 @@ impl<'a> PermCtx<'a> {
                 ),
             });
         }
-        Ok(())
+        Ok(accessible)
+    }
+
+    fn rejected_write_image(
+        &self,
+        collection: &nodedb_types::QualifiedCollection,
+        def: &PermissionTreeDef,
+        level: PermTreeLevel,
+    ) -> crate::Error {
+        let required = level.required_in(def);
+        crate::Error::RejectedAuthz {
+            tenant_id: TenantId::new(self.tenant_id),
+            resource: format!(
+                "permission tree on '{collection}': resource outside '{required}' subtree"
+            ),
+        }
     }
 
     /// Refuse the plan while a permission tree governs `collection`.
@@ -224,5 +383,86 @@ impl<'a> PermCtx<'a> {
             &self.auth.roles,
             level.required_in(def),
         )
+    }
+}
+
+fn build_subtree_filter(
+    resource_column: &str,
+    accessible: Vec<String>,
+) -> crate::Result<(ScanFilter, Vec<u8>)> {
+    let filter = ScanFilter {
+        field: resource_column.to_owned(),
+        op: FilterOp::In,
+        value: nodedb_types::Value::Array(
+            accessible
+                .into_iter()
+                .map(nodedb_types::Value::String)
+                .collect(),
+        ),
+        clauses: Vec::new(),
+        expr: None,
+    };
+    let bytes =
+        zerompk::to_msgpack_vec(&vec![filter.clone()]).map_err(|e| crate::Error::PlanError {
+            detail: format!("permission tree filter serialization: {e}"),
+        })?;
+    Ok((filter, bytes))
+}
+
+fn merge_bytes_into_write_check(
+    slot: &mut nodedb_types::RlsWriteCheck,
+    filter_bytes: &[u8],
+) -> crate::Result<()> {
+    match slot {
+        nodedb_types::RlsWriteCheck::Predicate(existing) => merge_filters(existing, filter_bytes),
+        nodedb_types::RlsWriteCheck::NoPolicyApplies
+        | nodedb_types::RlsWriteCheck::AlreadyDecidedElsewhere
+        | nodedb_types::RlsWriteCheck::DecidedEarlierInRequest
+        | nodedb_types::RlsWriteCheck::SystemInternalCollection
+        | nodedb_types::RlsWriteCheck::PendingInjection => {
+            *slot = nodedb_types::RlsWriteCheck::Predicate(filter_bytes.to_vec());
+            Ok(())
+        }
+    }
+}
+
+fn inject_fallback_identity(
+    map: &mut HashMap<String, nodedb_types::Value>,
+    resource_column: &str,
+    fallback_id: Option<&[u8]>,
+) {
+    if !map.contains_key(resource_column)
+        && resource_column == nodedb_types::DEFAULT_IDENTITY_COLUMN
+        && let Some(raw) = fallback_id
+        && !raw.is_empty()
+    {
+        let id = String::from_utf8_lossy(raw).into_owned();
+        map.insert(resource_column.to_owned(), nodedb_types::Value::String(id));
+    }
+}
+
+fn admit_doc_against_filter(
+    filter: &ScanFilter,
+    doc: &nodedb_types::Value,
+    err: &crate::Error,
+) -> crate::Result<()> {
+    let crs = nodedb_crs::CrsContext::builtin_only();
+    let passed = ScanFilter::all_truth(std::slice::from_ref(filter), doc, &crs)
+        .is_ok_and(|truth| nodedb_query::Edge::Policy.admits(truth));
+    if passed {
+        Ok(())
+    } else {
+        Err(match err {
+            crate::Error::RejectedAuthz {
+                tenant_id,
+                resource,
+            } => crate::Error::RejectedAuthz {
+                tenant_id: *tenant_id,
+                resource: resource.clone(),
+            },
+            other => crate::Error::Internal {
+                detail: other.to_string(),
+            },
+        })
     }
 }

@@ -13,10 +13,16 @@
 
 use nodedb_physical::physical_plan::CrdtOp;
 
-use super::context::{PermCtx, PermTreeLevel};
+use super::context::PermCtx;
 
 const ROW_CONTENT_REASON: &str =
     "the CRDT read returns merged document state through a payload that carries no subtree filter";
+
+const TRUNCATE_REASON: &str =
+    "a truncate removes every row without reading one, so no row is checked against the subtree";
+
+const MERGED_WRITE_REASON: &str =
+    "the CRDT mutation merges into or deletes document state without a per-row subtree write check";
 
 /// Exhaustive over [`CrdtOp`] so a new CRDT operation forces a decision
 /// between filtering, refusing, and no-op.
@@ -40,32 +46,30 @@ pub(super) fn apply_crdt(ctx: &PermCtx<'_>, op: &CrdtOp) -> crate::Result<()> {
         | CrdtOp::GetPolicy { .. }
         | CrdtOp::GetVersionVector { .. } => Ok(()),
 
-        // Filter (write level, blanket): every one of these mutates the state
-        // of a document it names directly — a delta apply, a list edit, a
-        // document upsert, a snapshot import, or a rewind to an earlier
-        // version.
+        // Refuse: truncate removes every row without reading one.
+        CrdtOp::DocTruncate { collection, .. } => ctx.refuse_if_tree(collection, TRUNCATE_REASON),
+
+        // Refuse: CRDT mutations carry no per-row subtree write gate and act on
+        // merged/deleted Loro document state in the Data Plane.
         CrdtOp::Apply { collection, .. }
         | CrdtOp::ApplyAuthenticated { collection, .. }
         | CrdtOp::ImportSnapshot { collection, .. }
         | CrdtOp::RestoreToVersion { collection, .. }
         | CrdtOp::ListInsert { collection, .. }
         | CrdtOp::ListMove { collection, .. }
-        | CrdtOp::DocUpsert { collection, .. } => ctx.authorize(collection, PermTreeLevel::Write),
-
-        // Filter (delete level, blanket): a document delete removes the row,
-        // a truncate removes every row, and a list delete removes stored
-        // content from within a row.
-        CrdtOp::DocDelete { collection, .. }
+        | CrdtOp::DocUpsert { collection, .. }
+        | CrdtOp::DocDelete { collection, .. }
         | CrdtOp::DocDeleteMany { collection, .. }
-        | CrdtOp::DocTruncate { collection, .. }
-        | CrdtOp::ListDelete { collection, .. } => ctx.authorize(collection, PermTreeLevel::Delete),
+        | CrdtOp::ListDelete { collection, .. }
+        | CrdtOp::CompactAtVersion { collection, .. } => {
+            ctx.refuse_if_tree(collection, MERGED_WRITE_REASON)
+        }
 
-        // No-op: the constraint / policy DDL and oplog compaction. They
-        // configure or maintain the collection rather than acting on rows.
+        // No-op: the constraint and policy DDL configure the collection rather
+        // than acting on rows.
         CrdtOp::SetConstraints { .. }
         | CrdtOp::DropConstraints { .. }
-        | CrdtOp::SetPolicy { .. }
-        | CrdtOp::CompactAtVersion { .. } => Ok(()),
+        | CrdtOp::SetPolicy { .. } => Ok(()),
     }
 }
 
@@ -116,5 +120,45 @@ mod tests {
             ),
         });
         assert!(apply(&mut plan, &cache).is_ok());
+    }
+
+    #[test]
+    fn crdt_truncate_and_writes_refuse_under_tree_and_bypass_for_superuser() {
+        use nodedb_physical::physical_plan::CrdtWriteVerb;
+
+        use super::super::plan::test_support::{apply_as, superuser_auth};
+
+        let cache = cache_with_tree("notes");
+        let coll =
+            nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, "notes");
+
+        for mut plan in [
+            PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+                collection: coll.clone(),
+                restart_identity: false,
+                declared_primary_key: None,
+            }),
+            PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+                collection: coll.clone(),
+                document_id: "d1".into(),
+                fields: Vec::new(),
+                surrogate: nodedb_types::Surrogate::new(1),
+                partial: false,
+                verb: CrdtWriteVerb::Insert,
+                valid_time: Default::default(),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Crdt(CrdtOp::DocDelete {
+                collection: coll,
+                document_id: "d1".into(),
+                surrogate: Some(nodedb_types::Surrogate::new(1)),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+        ] {
+            assert_refused(apply(&mut plan, &cache), "notes");
+            assert!(apply_as(&mut plan, &cache, &superuser_auth()).is_ok());
+        }
     }
 }

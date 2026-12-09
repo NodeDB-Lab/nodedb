@@ -2,7 +2,7 @@
 
 //! Permission-tree resolution for key-value engine operations.
 
-use nodedb_physical::physical_plan::KvOp;
+use nodedb_physical::physical_plan::{KvBatchIntent, KvOp, KvResolvedMutation};
 
 use super::context::{PermCtx, PermTreeLevel};
 
@@ -59,51 +59,140 @@ pub(super) fn apply_kv(ctx: &PermCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
             "KV_CAS compares against and returns stored values without a row filter slot",
         ),
 
-        // Inject read filter for `old_value` and check write access on the
-        // target collection: rows outside the readable subtree report `null`
-        // as `old_value`, matching RLS.
+        // Inject read filter for `old_value` and write subtree check into `rls_write_check`.
         KvOp::GetSet {
             collection,
             rls_filters,
+            rls_write_check,
             ..
         } => {
             ctx.filter_into(collection, PermTreeLevel::Read, rls_filters)?;
-            ctx.authorize(collection, PermTreeLevel::Write)
+            ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check)
         }
 
-        // Blanket write level: each writes a value at a key named directly,
-        // no predicate to narrow.
-        KvOp::Put { collection, .. }
-        | KvOp::Insert { collection, .. }
-        | KvOp::InsertIfAbsent { collection, .. }
-        | KvOp::InsertOnConflictUpdate { collection, .. }
-        | KvOp::BatchPut { collection, .. }
-        | KvOp::FieldSet { collection, .. }
-        | KvOp::Expire { collection, .. }
-        | KvOp::Persist { collection, .. }
-        | KvOp::Incr { collection, .. }
-        | KvOp::IncrFloat { collection, .. }
-        | KvOp::Transfer { collection, .. }
-        // A predicate update writes rows a scan selects, so no subtree filter
-        // can narrow it: the identity must hold write access somewhere.
-        | KvOp::PredicateUpdate { collection, .. } => {
-            ctx.authorize(collection, PermTreeLevel::Write)
+        // `InsertIfAbsent` carries no `rls_write_check` slot; check its incoming
+        // image upfront against `resource_column IN accessible`.
+        KvOp::InsertIfAbsent {
+            collection,
+            key,
+            value,
+            ..
+        } => ctx.admit_write_msgpack_image(collection, PermTreeLevel::Write, Some(key), value),
+
+        // Merge batches carry a separate merge check in addition to `rls_write_check`.
+        KvOp::BatchPut {
+            collection,
+            intent:
+                KvBatchIntent::Merge {
+                    rls_write_check: merge_check,
+                    ..
+                },
+            rls_write_check,
+            ..
+        } => {
+            ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check)?;
+            ctx.merge_write_check(collection, PermTreeLevel::Write, merge_check)
         }
 
-        // Filter (delete level, blanket): all three remove rows the identity
-        // does not enumerate — by key, by predicate, or wholesale.
-        KvOp::Delete { collection, .. }
-        | KvOp::PredicateDelete { collection, .. }
-        | KvOp::Truncate { collection, .. } => ctx.authorize(collection, PermTreeLevel::Delete),
+        // Write level per-row: merge `resource_column IN accessible` into `rls_write_check`.
+        KvOp::Put {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::Insert {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::InsertOnConflictUpdate {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::BatchPut {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::FieldSet {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::Expire {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::Persist {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::Incr {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::IncrFloat {
+            collection,
+            rls_write_check,
+            ..
+        }
+        | KvOp::Transfer {
+            collection,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check),
 
-        // Blanket both levels: delete on source, write on destination.
+        // Predicate update narrows scan via `filters` and enforces post-image via `rls_write_check`.
+        KvOp::PredicateUpdate {
+            collection,
+            filters,
+            rls_write_check,
+            ..
+        } => {
+            ctx.merge_write_check(collection, PermTreeLevel::Write, rls_write_check)?;
+            ctx.filter_into(collection, PermTreeLevel::Write, filters)
+        }
+
+        // Delete checks pre-image against delete subtree via `rls_write_check`.
+        KvOp::Delete {
+            collection,
+            rls_write_check,
+            ..
+        } => ctx.merge_write_check(collection, PermTreeLevel::Delete, rls_write_check),
+
+        KvOp::PredicateDelete {
+            collection,
+            filters,
+            rls_write_check,
+            ..
+        } => {
+            ctx.merge_write_check(collection, PermTreeLevel::Delete, rls_write_check)?;
+            ctx.filter_into(collection, PermTreeLevel::Delete, filters)
+        }
+
+        KvOp::Truncate { collection, .. } => ctx.refuse_if_tree(
+            collection,
+            "a truncate removes every row without reading one, so no row is checked against the subtree",
+        ),
+
+        // Delete on source, write on destination — each gets its own write check.
         KvOp::TransferItem {
             source_collection,
             dest_collection,
+            source_rls_write_check,
+            dest_rls_write_check,
             ..
         } => {
-            ctx.authorize(source_collection, PermTreeLevel::Delete)?;
-            ctx.authorize(dest_collection, PermTreeLevel::Write)
+            ctx.merge_write_check(
+                source_collection,
+                PermTreeLevel::Delete,
+                source_rls_write_check,
+            )?;
+            ctx.merge_write_check(dest_collection, PermTreeLevel::Write, dest_rls_write_check)
         }
 
         // Refuse: plan names only the index, not its owning collection.
@@ -129,20 +218,110 @@ pub(super) fn apply_kv(ctx: &PermCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
         // verbatim, so it authorizes at exactly the level that write does.
         KvOp::ResolveWrite(inner) => apply_kv(ctx, inner),
 
-        // Authorize every touched collection: a resolved `TransferItem`
-        // spans two, so one blanket call would leave a side unauthorized.
-        KvOp::ResolvedWrite { mutations, .. } => {
+        KvOp::ResolvedWrite {
+            mutations,
+            rls_write_check,
+            ..
+        } => {
             for mutation in mutations.iter() {
-                let level = match mutation {
-                    nodedb_physical::physical_plan::KvResolvedMutation::Delete { .. }
-                    | nodedb_physical::physical_plan::KvResolvedMutation::Reap { .. } => {
-                        PermTreeLevel::Delete
+                match mutation {
+                    KvResolvedMutation::Put {
+                        collection,
+                        key,
+                        value,
+                        precondition,
+                        ..
+                    } => {
+                        if let Some(pre) = precondition.as_deref() {
+                            ctx.admit_write_msgpack_image(
+                                collection,
+                                PermTreeLevel::Write,
+                                Some(key),
+                                pre,
+                            )?;
+                        }
+                        ctx.admit_write_msgpack_image(
+                            collection,
+                            PermTreeLevel::Write,
+                            Some(key),
+                            value,
+                        )?;
                     }
-                    _ => PermTreeLevel::Write,
-                };
-                ctx.authorize(mutation.collection(), level)?;
+                    KvResolvedMutation::Rewrite {
+                        collection,
+                        key,
+                        value,
+                        precondition,
+                        ..
+                    } => {
+                        ctx.admit_write_msgpack_image(
+                            collection,
+                            PermTreeLevel::Write,
+                            Some(key),
+                            precondition,
+                        )?;
+                        ctx.admit_write_msgpack_image(
+                            collection,
+                            PermTreeLevel::Write,
+                            Some(key),
+                            value,
+                        )?;
+                    }
+                    KvResolvedMutation::Delete {
+                        collection,
+                        key,
+                        precondition,
+                    } => {
+                        if let Some(pre) = precondition.as_deref() {
+                            ctx.admit_write_msgpack_image(
+                                collection,
+                                PermTreeLevel::Delete,
+                                Some(key),
+                                pre,
+                            )?;
+                        } else {
+                            ctx.authorize(collection, PermTreeLevel::Delete)?;
+                        }
+                    }
+                    KvResolvedMutation::Expire {
+                        collection,
+                        key,
+                        precondition,
+                        ..
+                    }
+                    | KvResolvedMutation::Persist {
+                        collection,
+                        key,
+                        precondition,
+                    } => {
+                        if let Some(pre) = precondition.as_deref() {
+                            ctx.admit_write_msgpack_image(
+                                collection,
+                                PermTreeLevel::Write,
+                                Some(key),
+                                pre,
+                            )?;
+                        } else {
+                            ctx.authorize(collection, PermTreeLevel::Write)?;
+                        }
+                    }
+                    KvResolvedMutation::Reap { collection, .. } => {
+                        ctx.authorize(collection, PermTreeLevel::Delete)?;
+                    }
+                }
             }
-            Ok(())
+            ctx.merge_resolved_write_check(
+                mutations.iter().map(|mutation| {
+                    let level = match mutation {
+                        KvResolvedMutation::Delete { .. } | KvResolvedMutation::Reap { .. } => {
+                            PermTreeLevel::Delete
+                        }
+                        _ => PermTreeLevel::Write,
+                    };
+                    (mutation.collection(), level)
+                }),
+                rls_write_check,
+            )
         }
 
         // No-op: index DDL. It describes the collection rather than acting on
@@ -268,5 +447,112 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         });
         assert_refused(apply(&mut cas, &cache), "sessions");
+    }
+
+    fn write_predicate_bytes(check: &nodedb_types::RlsWriteCheck) -> &[u8] {
+        match check {
+            nodedb_types::RlsWriteCheck::Predicate(bytes) => bytes.as_slice(),
+            other => panic!("expected Predicate check, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kv_put_delete_and_insert_if_absent_enforce_resource_subtree() {
+        let cache = cache_with_tree("sessions");
+        let coll =
+            nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, "sessions");
+
+        let mut put = PhysicalPlan::Kv(KvOp::Put {
+            collection: coll.clone(),
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            value: Vec::new(),
+            ttl_ms: 0,
+            surrogate: nodedb_types::Surrogate(1),
+            returning: None,
+            rls_filters: Vec::new(),
+            provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        });
+        assert!(apply(&mut put, &cache).is_ok());
+        match &put {
+            PhysicalPlan::Kv(KvOp::Put {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let mut del = PhysicalPlan::Kv(KvOp::Delete {
+            collection: coll.clone(),
+            keys: vec![b"k1".to_vec()],
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            returning: None,
+            rls_filters: Vec::new(),
+            provenance: None,
+        });
+        assert!(apply(&mut del, &cache).is_ok());
+        match &del {
+            PhysicalPlan::Kv(KvOp::Delete {
+                rls_write_check, ..
+            }) => {
+                assert_eq!(
+                    sorted(injected_resources(write_predicate_bytes(rls_write_check))),
+                    vec!["doc_a".to_owned()]
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let mut bad_iia = PhysicalPlan::Kv(KvOp::InsertIfAbsent {
+            collection: coll.clone(),
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            value: nodedb_types::json_to_msgpack_or_empty(
+                &serde_json::json!({ "doc_id": "doc_c" }),
+            ),
+            ttl_ms: 0,
+            surrogate: nodedb_types::Surrogate(1),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(matches!(
+            apply(&mut bad_iia, &cache),
+            Err(crate::Error::RejectedAuthz { .. })
+        ));
+
+        let mut good_iia = PhysicalPlan::Kv(KvOp::InsertIfAbsent {
+            collection: coll,
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            value: nodedb_types::json_to_msgpack_or_empty(
+                &serde_json::json!({ "doc_id": "doc_a" }),
+            ),
+            ttl_ms: 0,
+            surrogate: nodedb_types::Surrogate(1),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(apply(&mut good_iia, &cache).is_ok());
+    }
+
+    #[test]
+    fn kv_truncate_refuses_under_tree_and_bypasses_for_superuser() {
+        use super::super::plan::test_support::{apply_as, superuser_auth};
+
+        let cache = cache_with_tree("sessions");
+        let mut plan = PhysicalPlan::Kv(KvOp::Truncate {
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "sessions",
+            ),
+            restart_identity: false,
+        });
+        assert_refused(apply(&mut plan, &cache), "sessions");
+        assert!(apply_as(&mut plan, &cache, &superuser_auth()).is_ok());
     }
 }
