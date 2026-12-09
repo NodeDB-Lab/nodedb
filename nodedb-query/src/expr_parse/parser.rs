@@ -59,6 +59,22 @@ pub fn parse_generated_expr(text: &str) -> Result<(SqlExpr, Vec<String>), ExprPa
 /// Maximum recursion depth for nested parentheses / sub-expressions.
 const MAX_EXPR_DEPTH: usize = 128;
 
+fn with_depth<T>(
+    depth: &mut usize,
+    f: impl FnOnce(&mut usize) -> Result<T, ExprParseError>,
+) -> Result<T, ExprParseError> {
+    *depth += 1;
+    if *depth > MAX_EXPR_DEPTH {
+        *depth -= 1;
+        return Err(ExprParseError::DepthLimitExceeded {
+            max: MAX_EXPR_DEPTH,
+        });
+    }
+    let res = f(depth);
+    *depth -= 1;
+    res
+}
+
 fn parse_expr(
     tokens: &[Token],
     pos: &mut usize,
@@ -111,7 +127,7 @@ fn parse_not(
 ) -> Result<SqlExpr, ExprParseError> {
     if peek_keyword(tokens, *pos, "NOT") {
         *pos += 1;
-        let inner = parse_not(tokens, pos, depth)?;
+        let inner = with_depth(depth, |d| parse_not(tokens, pos, d))?;
         return Ok(SqlExpr::logical_not(inner));
     }
     parse_comparison(tokens, pos, depth)
@@ -224,15 +240,8 @@ fn parse_primary(
 
     match token.kind {
         TokenKind::LParen => {
-            *depth += 1;
-            if *depth > MAX_EXPR_DEPTH {
-                return Err(ExprParseError::DepthLimitExceeded {
-                    max: MAX_EXPR_DEPTH,
-                });
-            }
             *pos += 1;
-            let expr = parse_expr(tokens, pos, depth)?;
-            *depth -= 1;
+            let expr = with_depth(depth, |d| parse_expr(tokens, pos, d))?;
             expect_token(tokens, pos, TokenKind::RParen, ")")?;
             Ok(expr)
         }
@@ -256,30 +265,28 @@ fn parse_primary(
         }
 
         TokenKind::Ident => {
-            let name = token.text.clone();
-            let upper = name.to_uppercase();
+            let text = token.text.as_str();
             *pos += 1;
 
-            match upper.as_str() {
-                "NULL" => Ok(SqlExpr::Literal(Value::Null)),
-                "TRUE" => Ok(SqlExpr::Literal(Value::Bool(true))),
-                "FALSE" => Ok(SqlExpr::Literal(Value::Bool(false))),
-                "CASE" => parse_case(tokens, pos, depth),
-                "COALESCE" => {
-                    let args = parse_arg_list(tokens, pos, depth)?;
-                    Ok(SqlExpr::Coalesce(args))
-                }
-                _ => {
-                    if *pos < tokens.len() && tokens[*pos].kind == TokenKind::LParen {
-                        let args = parse_arg_list(tokens, pos, depth)?;
-                        Ok(SqlExpr::Function {
-                            name: name.to_lowercase(),
-                            args,
-                        })
-                    } else {
-                        Ok(SqlExpr::Column(name.to_lowercase()))
-                    }
-                }
+            if text.eq_ignore_ascii_case("NULL") {
+                Ok(SqlExpr::Literal(Value::Null))
+            } else if text.eq_ignore_ascii_case("TRUE") {
+                Ok(SqlExpr::Literal(Value::Bool(true)))
+            } else if text.eq_ignore_ascii_case("FALSE") {
+                Ok(SqlExpr::Literal(Value::Bool(false)))
+            } else if text.eq_ignore_ascii_case("CASE") {
+                parse_case(tokens, pos, depth)
+            } else if text.eq_ignore_ascii_case("COALESCE") {
+                let args = parse_arg_list(tokens, pos, depth)?;
+                Ok(SqlExpr::Coalesce(args))
+            } else if *pos < tokens.len() && tokens[*pos].kind == TokenKind::LParen {
+                let args = parse_arg_list(tokens, pos, depth)?;
+                Ok(SqlExpr::Function {
+                    name: text.to_lowercase(),
+                    args,
+                })
+            } else {
+                Ok(SqlExpr::Column(text.to_lowercase()))
             }
         }
 
@@ -295,42 +302,44 @@ fn parse_case(
     pos: &mut usize,
     depth: &mut usize,
 ) -> Result<SqlExpr, ExprParseError> {
-    let mut when_thens = Vec::new();
-    let mut else_expr = None;
+    with_depth(depth, |depth| {
+        let mut when_thens = Vec::new();
+        let mut else_expr = None;
 
-    loop {
-        if peek_keyword(tokens, *pos, "WHEN") {
-            *pos += 1;
-            let cond = parse_expr(tokens, pos, depth)?;
-            expect_keyword(tokens, pos, "THEN")?;
-            let then = parse_expr(tokens, pos, depth)?;
-            when_thens.push((cond, then));
-        } else if peek_keyword(tokens, *pos, "ELSE") {
-            *pos += 1;
-            else_expr = Some(Box::new(parse_expr(tokens, pos, depth)?));
-        } else if peek_keyword(tokens, *pos, "END") {
-            *pos += 1;
-            break;
-        } else {
-            return Err(ExprParseError::UnexpectedToken {
-                found: tokens
-                    .get(*pos)
-                    .map_or("EOF".to_string(), |t| t.text.clone()),
-                pos: *pos,
+        loop {
+            if peek_keyword(tokens, *pos, "WHEN") {
+                *pos += 1;
+                let cond = parse_expr(tokens, pos, depth)?;
+                expect_keyword(tokens, pos, "THEN")?;
+                let then = parse_expr(tokens, pos, depth)?;
+                when_thens.push((cond, then));
+            } else if peek_keyword(tokens, *pos, "ELSE") {
+                *pos += 1;
+                else_expr = Some(Box::new(parse_expr(tokens, pos, depth)?));
+            } else if peek_keyword(tokens, *pos, "END") {
+                *pos += 1;
+                break;
+            } else {
+                return Err(ExprParseError::UnexpectedToken {
+                    found: tokens
+                        .get(*pos)
+                        .map_or("EOF".to_string(), |t| t.text.clone()),
+                    pos: *pos,
+                });
+            }
+        }
+
+        if when_thens.is_empty() {
+            return Err(ExprParseError::InvalidLiteral {
+                detail: "CASE requires at least one WHEN clause".to_string(),
             });
         }
-    }
 
-    if when_thens.is_empty() {
-        return Err(ExprParseError::InvalidLiteral {
-            detail: "CASE requires at least one WHEN clause".to_string(),
-        });
-    }
-
-    Ok(SqlExpr::Case {
-        operand: None,
-        when_thens,
-        else_expr,
+        Ok(SqlExpr::Case {
+            operand: None,
+            when_thens,
+            else_expr,
+        })
     })
 }
 
@@ -339,22 +348,24 @@ pub(super) fn parse_arg_list(
     pos: &mut usize,
     depth: &mut usize,
 ) -> Result<Vec<SqlExpr>, ExprParseError> {
-    expect_token(tokens, pos, TokenKind::LParen, "(")?;
-    let mut args = Vec::new();
-    if *pos < tokens.len() && tokens[*pos].kind == TokenKind::RParen {
-        *pos += 1;
-        return Ok(args);
-    }
-    loop {
-        args.push(parse_expr(tokens, pos, depth)?);
-        if *pos < tokens.len() && tokens[*pos].kind == TokenKind::Comma {
+    with_depth(depth, |depth| {
+        expect_token(tokens, pos, TokenKind::LParen, "(")?;
+        let mut args = Vec::new();
+        if *pos < tokens.len() && tokens[*pos].kind == TokenKind::RParen {
             *pos += 1;
-        } else {
-            break;
+            return Ok(args);
         }
-    }
-    expect_token(tokens, pos, TokenKind::RParen, ")")?;
-    Ok(args)
+        loop {
+            args.push(parse_expr(tokens, pos, depth)?);
+            if *pos < tokens.len() && tokens[*pos].kind == TokenKind::Comma {
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        expect_token(tokens, pos, TokenKind::RParen, ")")?;
+        Ok(args)
+    })
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
@@ -515,6 +526,61 @@ mod tests {
             result.is_err(),
             "parse_generated_expr must return Err for {depth}-deep nesting"
         );
+    }
+
+    #[test]
+    fn deeply_nested_not_returns_depth_limit_error() {
+        let at_limit = format!("{}x", "NOT ".repeat(MAX_EXPR_DEPTH));
+        assert!(parse_generated_expr(&at_limit).is_ok());
+
+        let over_limit = format!("{}x", "NOT ".repeat(MAX_EXPR_DEPTH + 1));
+        assert!(matches!(
+            parse_generated_expr(&over_limit),
+            Err(ExprParseError::DepthLimitExceeded {
+                max: MAX_EXPR_DEPTH
+            })
+        ));
+    }
+
+    #[test]
+    fn deeply_nested_case_returns_depth_limit_error() {
+        let depth = MAX_EXPR_DEPTH + 50;
+        let mut cond_nested = "x".to_string();
+        let mut then_nested = "x".to_string();
+        let mut else_nested = "x".to_string();
+        for _ in 0..depth {
+            cond_nested = format!("CASE WHEN {cond_nested} THEN 1 ELSE 0 END");
+            then_nested = format!("CASE WHEN x = 1 THEN {then_nested} ELSE 0 END");
+            else_nested = format!("CASE WHEN x = 1 THEN 1 ELSE {else_nested} END");
+        }
+        for input in [cond_nested, then_nested, else_nested] {
+            assert!(matches!(
+                parse_generated_expr(&input),
+                Err(ExprParseError::DepthLimitExceeded {
+                    max: MAX_EXPR_DEPTH
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn deeply_nested_arg_lists_return_depth_limit_error() {
+        let depth = MAX_EXPR_DEPTH + 50;
+        let nested_fn = format!("{}x{}", "f(".repeat(depth), ")".repeat(depth));
+        assert!(matches!(
+            parse_generated_expr(&nested_fn),
+            Err(ExprParseError::DepthLimitExceeded {
+                max: MAX_EXPR_DEPTH
+            })
+        ));
+
+        let nested_coalesce = format!("{}x{}", "COALESCE(".repeat(depth), ")".repeat(depth));
+        assert!(matches!(
+            parse_generated_expr(&nested_coalesce),
+            Err(ExprParseError::DepthLimitExceeded {
+                max: MAX_EXPR_DEPTH
+            })
+        ));
     }
 
     #[test]
