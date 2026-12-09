@@ -18,6 +18,7 @@ mod staged;
 mod staged_journal;
 mod staged_read;
 mod staged_sidecar;
+mod staged_slot_alloc;
 mod staged_slots;
 mod staged_spill;
 mod staged_truncate;

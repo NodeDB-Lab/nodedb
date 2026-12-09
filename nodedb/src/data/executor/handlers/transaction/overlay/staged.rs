@@ -100,6 +100,13 @@ pub struct CollectionOverlay {
     /// base row, read by COMMIT resolve so the redo names the row it removes.
     /// Never consulted by non-columnar collections.
     pub(super) base_pk_by_surrogate: TieredMap<u32, PkBytes>,
+    /// Durable WAL surrogate for a collision-remapped staging slot, when the
+    /// slot number differs from the WAL surrogate COMMIT must emit.
+    pub(super) wal_surrogate_by_slot: TieredMap<u32, u32>,
+    /// Monotonic counter for collision-free staging slots (`>= 0x8000_0001`).
+    /// Excluded from `is_empty` and never rewound on savepoint rollback so
+    /// rolled-back slot ids never collide on later staging.
+    pub(super) next_synthetic_slot: u32,
     /// The instant a staged timeseries ingest read as its default row
     /// timestamp, keyed by the batch's first surrogate. COMMIT resolve stamps
     /// the batch's untimed rows with it. One entry per staged batch, so it
@@ -123,6 +130,7 @@ impl CollectionOverlay {
             && self.ttl_by_surrogate.is_empty()
             && self.valid_by_surrogate.is_empty()
             && self.base_pk_by_surrogate.is_empty()
+            && self.wal_surrogate_by_slot.is_empty()
             && self.ingest_now_by_surrogate.is_empty()
             && self.unkeyed_ingest_now.is_empty()
             && self.ts_preview_schema.is_none()
@@ -135,6 +143,7 @@ impl CollectionOverlay {
             + self.ttl_by_surrogate.hot_bytes()
             + self.valid_by_surrogate.hot_bytes()
             + self.base_pk_by_surrogate.hot_bytes()
+            + self.wal_surrogate_by_slot.hot_bytes()
     }
 
     /// Write every hot tier as a run.
@@ -143,7 +152,8 @@ impl CollectionOverlay {
         self.doc_id_to_surrogate.spill(space, "binding")?;
         self.ttl_by_surrogate.spill(space, "ttl")?;
         self.valid_by_surrogate.spill(space, "valid")?;
-        self.base_pk_by_surrogate.spill(space, "base-pk")
+        self.base_pk_by_surrogate.spill(space, "base-pk")?;
+        self.wal_surrogate_by_slot.spill(space, "wal-surrogate")
     }
 
     /// Drop every version written at or after journal position `bound`.
@@ -152,7 +162,10 @@ impl CollectionOverlay {
         self.doc_id_to_surrogate.rollback(bound, space, "binding")?;
         self.ttl_by_surrogate.rollback(bound, space, "ttl")?;
         self.valid_by_surrogate.rollback(bound, space, "valid")?;
-        self.base_pk_by_surrogate.rollback(bound, space, "base-pk")
+        self.base_pk_by_surrogate
+            .rollback(bound, space, "base-pk")?;
+        self.wal_surrogate_by_slot
+            .rollback(bound, space, "wal-surrogate")
     }
 }
 
@@ -273,6 +286,12 @@ impl TxnOverlay {
                 .hot(&surrogate)
                 .map(|hot| (hot.value, hot.seq))
         });
+        let prev_wal_surrogate = self.collections.get(coll_key).and_then(|overlay| {
+            overlay
+                .wal_surrogate_by_slot
+                .hot(&surrogate)
+                .map(|hot| (hot.value, hot.seq))
+        });
         let (prev_value, prev_ttl, prev_doc_binding, was_staged) =
             match self.collections.get(coll_key) {
                 Some(overlay) => {
@@ -309,6 +328,7 @@ impl TxnOverlay {
                 prev_ttl,
                 prev_valid,
                 prev_doc_binding,
+                prev_wal_surrogate,
                 prev_body_tag,
             }));
         Ok(seq as u64)

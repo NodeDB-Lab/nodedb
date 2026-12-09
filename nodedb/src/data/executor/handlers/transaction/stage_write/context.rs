@@ -24,6 +24,9 @@ pub(in crate::data::executor) struct StageCtx<'a> {
     pub collection: &'a str,
     pub document_id: RowIdentity,
     pub surrogate: Surrogate,
+    /// Durable WAL surrogate when the staging slot was collision-remapped
+    /// away from the planner surrogate.
+    pub wal_surrogate: Option<Surrogate>,
     pub coll_key: CollKey,
 }
 
@@ -52,8 +55,18 @@ impl<'a> StageCtx<'a> {
             collection,
             document_id,
             surrogate,
+            wal_surrogate: None,
             coll_key,
         }
+    }
+
+    /// Record the durable WAL surrogate alongside the staging slot.
+    pub(in crate::data::executor) fn with_wal_surrogate(
+        mut self,
+        wal_surrogate: Surrogate,
+    ) -> Self {
+        self.wal_surrogate = Some(wal_surrogate);
+        self
     }
 
     /// The collection-level routing of this write, without its row identity.
