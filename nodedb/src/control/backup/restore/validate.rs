@@ -10,19 +10,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nodedb_types::backup_envelope::{
     DatabaseBlob, Envelope, SECTION_ORIGIN_CATALOG_ROWS, SECTION_ORIGIN_SOURCE_TOMBSTONES,
-    SourceTombstoneEntry, StoredCollectionBlob,
+    SECTION_ORIGIN_SURROGATE_PK,
 };
 
 use crate::Error;
 use crate::control::backup::metadata::refuse_unmaterialized_clone;
 use crate::control::backup::verify::expect::{Expectation, expect_envelope};
-use crate::control::security::catalog::{DatabaseDescriptor, StoredCollection, SystemCatalog};
+use crate::control::security::catalog::{DatabaseDescriptor, SystemCatalog};
 use crate::control::state::SharedState;
 use crate::types::{TenantDataSnapshot, TenantId};
 use nodedb_types::QuotaRecord;
 
 use super::databases::{decode_databases, require_writable};
-use super::sections::merge_sections;
+use super::sections::{
+    decode_collection_blob, decode_collection_section, decode_surrogate_pk_section,
+    decode_tombstone_section, merge_sections,
+};
 
 /// An envelope every restore step accepts.
 pub(super) struct ValidatedEnvelope {
@@ -44,7 +47,7 @@ pub(super) fn validate_envelope(
     validate_databases(state, catalog, TenantId::new(tenant_id), &databases)?;
 
     let listed: BTreeSet<u64> = databases.iter().map(|b| b.database_id).collect();
-    validate_metadata_sections(env, &listed)?;
+    validate_metadata_sections(env, tenant_id, &listed)?;
     super::index_records::validate_index_records(catalog, tenant_id, env, &databases)?;
 
     let merged = merge_sections(&env.sections)?;
@@ -120,44 +123,46 @@ fn validate_databases(
     Ok(())
 }
 
-/// Every catalog row and source tombstone decodes, names a listed database,
-/// and is restorable.
-fn validate_metadata_sections(env: &Envelope, listed: &BTreeSet<u64>) -> Result<(), Error> {
+/// Every catalog row, source tombstone, and surrogate bind decodes, names a
+/// listed database, belongs to `tenant_id`, and is restorable.
+fn validate_metadata_sections(
+    env: &Envelope,
+    tenant_id: u64,
+    listed: &BTreeSet<u64>,
+) -> Result<(), Error> {
     for section in &env.sections {
         match section.origin_node_id {
             SECTION_ORIGIN_CATALOG_ROWS => {
-                let blobs = zerompk::from_msgpack::<Vec<StoredCollectionBlob>>(&section.body)
-                    .map_err(|_| Error::Internal {
-                        detail: "invalid backup format: catalog-rows section is not decodable"
-                            .into(),
-                    })?;
-                for blob in blobs {
+                for blob in decode_collection_section(&section.body)? {
                     if !listed.contains(&blob.database_id) {
                         return Err(unlisted("a catalog row", blob.database_id));
                     }
-                    let coll =
-                        zerompk::from_msgpack::<StoredCollection>(&blob.bytes).map_err(|_| {
-                            Error::Internal {
-                                detail: format!(
-                                    "invalid backup format: catalog row of '{}' is not decodable",
-                                    blob.name
-                                ),
-                            }
-                        })?;
+                    let coll = decode_collection_blob(&blob, tenant_id)?;
                     // A restored row mints its collection name in the destination.
                     crate::control::relation_name::check_relation_name("collection", &coll.name)?;
                     refuse_unmaterialized_clone(&coll)?;
                 }
             }
             SECTION_ORIGIN_SOURCE_TOMBSTONES => {
-                let tombs = zerompk::from_msgpack::<Vec<SourceTombstoneEntry>>(&section.body)
-                    .map_err(|_| Error::Internal {
-                        detail: "invalid backup format: source-tombstones section is not \
-                                 decodable"
-                            .into(),
-                    })?;
+                let tombs = decode_tombstone_section(&section.body)?;
                 if let Some(t) = tombs.iter().find(|t| !listed.contains(&t.database_id)) {
                     return Err(unlisted("a source tombstone", t.database_id));
+                }
+            }
+            SECTION_ORIGIN_SURROGATE_PK => {
+                for bind in decode_surrogate_pk_section(&section.body)? {
+                    if !listed.contains(&bind.database_id) {
+                        return Err(unlisted("a surrogate bind", bind.database_id));
+                    }
+                    if bind.tenant_id != tenant_id {
+                        return Err(Error::Internal {
+                            detail: format!(
+                                "invalid backup format: surrogate bind of '{}' belongs to tenant \
+                                 {}, not tenant {tenant_id}",
+                                bind.collection, bind.tenant_id
+                            ),
+                        });
+                    }
                 }
             }
             _ => {}
@@ -178,9 +183,11 @@ fn unlisted(what: &str, source: u64) -> Error {
 #[cfg(test)]
 mod tests {
     use nodedb_types::backup_envelope::{
-        EnvelopeMeta, SECTION_ORIGIN_DATABASES, Section, StoredCollectionBlob,
+        EnvelopeMeta, SECTION_ORIGIN_DATABASES, Section, StoredCollectionBlob, SurrogateBindBlob,
     };
     use nodedb_types::{CloneOrigin, DatabaseId, Lsn};
+
+    use crate::control::security::catalog::StoredCollection;
 
     use super::*;
 
@@ -248,7 +255,7 @@ mod tests {
         ]);
         let listed = BTreeSet::from([0]);
         assert!(matches!(
-            validate_metadata_sections(&env, &listed),
+            validate_metadata_sections(&env, 1, &listed),
             Err(Error::BadRequest { .. })
         ));
 
@@ -256,7 +263,7 @@ mod tests {
             databases_section(&[(0, "default")]),
             rows_section(&[plain]),
         ]);
-        validate_metadata_sections(&env, &listed).expect("plain rows validate");
+        validate_metadata_sections(&env, 1, &listed).expect("plain rows validate");
     }
 
     /// A row naming a database the envelope does not list refuses it.
@@ -265,8 +272,66 @@ mod tests {
         let env = envelope(vec![rows_section(&[StoredCollection::new(
             1, "orphan", "admin",
         )])]);
-        let err = validate_metadata_sections(&env, &BTreeSet::new())
+        let err = validate_metadata_sections(&env, 1, &BTreeSet::new())
             .expect_err("an unlisted database refuses");
         assert!(err.to_string().contains("does not list"), "{err}");
+    }
+
+    /// A catalog row belonging to a different tenant than the restore target refuses.
+    #[test]
+    fn a_catalog_row_of_another_tenant_refuses_the_envelope() {
+        let env = envelope(vec![
+            databases_section(&[(0, "default")]),
+            rows_section(&[StoredCollection::new(2, "foreign", "admin")]),
+        ]);
+        let listed = BTreeSet::from([0]);
+        let err = validate_metadata_sections(&env, 1, &listed)
+            .expect_err("foreign-tenant catalog row must refuse");
+        assert!(err.to_string().contains("not tenant 1"), "{err}");
+    }
+
+    /// A catalog row whose inner collection name disagrees with its blob name refuses.
+    #[test]
+    fn a_catalog_row_with_mismatched_blob_name_refuses_the_envelope() {
+        let coll = StoredCollection::new(1, "actual", "admin");
+        let blob = StoredCollectionBlob {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            name: "claimed".into(),
+            bytes: zerompk::to_msgpack_vec(&coll).unwrap(),
+        };
+        let env = envelope(vec![
+            databases_section(&[(0, "default")]),
+            Section {
+                origin_node_id: SECTION_ORIGIN_CATALOG_ROWS,
+                body: zerompk::to_msgpack_vec(&vec![blob]).unwrap(),
+            },
+        ]);
+        let listed = BTreeSet::from([0]);
+        let err = validate_metadata_sections(&env, 1, &listed)
+            .expect_err("mismatched blob name must refuse");
+        assert!(err.to_string().contains("names collection"), "{err}");
+    }
+
+    /// A surrogate bind belonging to another tenant refuses.
+    #[test]
+    fn a_surrogate_bind_of_another_tenant_refuses_the_envelope() {
+        let bind = SurrogateBindBlob {
+            database_id: 0,
+            tenant_id: 2,
+            collection: "orders".into(),
+            pk: b"k1".to_vec(),
+            surrogate: 1,
+        };
+        let env = envelope(vec![
+            databases_section(&[(0, "default")]),
+            Section {
+                origin_node_id: SECTION_ORIGIN_SURROGATE_PK,
+                body: zerompk::to_msgpack_vec(&vec![bind]).unwrap(),
+            },
+        ]);
+        let listed = BTreeSet::from([0]);
+        let err = validate_metadata_sections(&env, 1, &listed)
+            .expect_err("foreign-tenant surrogate bind must refuse");
+        assert!(err.to_string().contains("not tenant 1"), "{err}");
     }
 }

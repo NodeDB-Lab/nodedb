@@ -50,8 +50,8 @@ fn malformed(detail: String) -> Error {
     }
 }
 
-/// Every array catalog row of `env`, with its source database id.
-fn array_rows(env: &Envelope) -> Result<Vec<(u64, ArrayCatalogEntry)>, Error> {
+/// Every array catalog row of `env`, with its source database id and blob name.
+fn array_rows(env: &Envelope) -> Result<Vec<(u64, String, ArrayCatalogEntry)>, Error> {
     let mut rows = Vec::new();
     for section in env
         .sections
@@ -67,15 +67,15 @@ fn array_rows(env: &Envelope) -> Result<Vec<(u64, ArrayCatalogEntry)>, Error> {
                     blob.name
                 ))
             })?;
-            rows.push((blob.database_id, entry));
+            rows.push((blob.database_id, blob.name, entry));
         }
     }
     Ok(rows)
 }
 
-/// Every array row names a listed database, and every array a data section
-/// carries cells of has a row. A destination array of the same name must
-/// have the same schema.
+/// Every array row names a listed database, belongs to `tenant`, and every
+/// array a data section carries cells of has a row. A destination array of the
+/// same name must have the same schema.
 pub(super) fn validate_array_rows(
     catalog: &SystemCatalog,
     tenant: TenantId,
@@ -88,7 +88,16 @@ pub(super) fn validate_array_rows(
         .map(|blob| (blob.database_id, blob.name.as_str()))
         .collect();
     let mut rowed: BTreeSet<(u64, String)> = BTreeSet::new();
-    for (source, entry) in array_rows(env)? {
+    for (source, blob_name, entry) in array_rows(env)? {
+        if entry.name != blob_name || entry.array_id.tenant_id != tenant {
+            return Err(malformed(format!(
+                "array row '{}' names array '{}' of tenant {}, not tenant {}",
+                blob_name,
+                entry.name,
+                entry.array_id.tenant_id.as_u64(),
+                tenant.as_u64()
+            )));
+        }
         // A restored row mints its array name in the destination.
         crate::control::relation_name::check_relation_name("array", &entry.name)?;
         let Some(database) = names.get(&source) else {
@@ -132,7 +141,15 @@ pub(super) async fn restore_array_rows(
 ) -> Result<usize, Error> {
     let tenant = TenantId::new(tenant_id);
     let rows = array_rows(env)?;
-    for (source, row) in &rows {
+    for (source, blob_name, row) in &rows {
+        if row.name != *blob_name || row.array_id.tenant_id != tenant {
+            return Err(malformed(format!(
+                "array row '{}' names array '{}' of tenant {}, not tenant {tenant_id}",
+                blob_name,
+                row.name,
+                row.array_id.tenant_id.as_u64()
+            )));
+        }
         let dest = databases.target(*source)?.dest;
         let entry = ArrayCatalogEntry {
             array_id: ArrayId::in_database(tenant, dest, &row.name),
@@ -159,4 +176,56 @@ pub(super) async fn restore_array_rows(
         .await?;
     }
     Ok(rows.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::DatabaseId;
+    use nodedb_types::backup_envelope::{EnvelopeMeta, Section};
+
+    use super::*;
+
+    #[test]
+    fn array_row_of_another_tenant_refuses_validation() {
+        let catalog = SystemCatalog::open_in_memory().expect("catalog");
+        let entry = ArrayCatalogEntry {
+            array_id: ArrayId::in_database(TenantId::new(2), DatabaseId::DEFAULT, "grid"),
+            name: "grid".into(),
+            schema_msgpack: vec![0x80],
+            schema_hash: 1,
+            created_at_ms: 1,
+            prefix_bits: 8,
+            audit_retain_ms: None,
+            minimum_audit_retain_ms: None,
+            modification_hlc: Hlc::ZERO,
+            incarnation: Hlc::ZERO,
+        };
+        let blob = ArrayCatalogBlob {
+            database_id: 0,
+            name: "grid".into(),
+            bytes: zerompk::to_msgpack_vec(&entry).expect("entry bytes"),
+        };
+        let env = Envelope {
+            meta: EnvelopeMeta {
+                tenant_id: 1,
+                source_vshard_count: 1,
+                hash_seed: 0,
+                snapshot_watermark: 0,
+            },
+            sections: vec![Section {
+                origin_node_id: SECTION_ORIGIN_ARRAY_CATALOG,
+                body: zerompk::to_msgpack_vec(&vec![blob]).expect("section"),
+            }],
+        };
+        let dbs = vec![DatabaseBlob {
+            database_id: 0,
+            name: "default".into(),
+            descriptor: Vec::new(),
+            database_quota: None,
+            tenant_quota: None,
+        }];
+        let err = validate_array_rows(&catalog, TenantId::new(1), &env, &dbs, &BTreeMap::new())
+            .expect_err("foreign tenant array row must refuse");
+        assert!(err.to_string().contains("not tenant 1"), "{err}");
+    }
 }

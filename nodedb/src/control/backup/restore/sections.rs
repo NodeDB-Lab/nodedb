@@ -32,6 +32,52 @@ pub(super) struct RestoredMetadata {
     pub text_builds: Vec<TextBuild>,
 }
 
+/// Decode a `SECTION_ORIGIN_CATALOG_ROWS` payload.
+pub(super) fn decode_collection_section(body: &[u8]) -> Result<Vec<StoredCollectionBlob>, Error> {
+    zerompk::from_msgpack::<Vec<StoredCollectionBlob>>(body).map_err(|_| Error::Internal {
+        detail: "invalid backup format: catalog-rows section is not decodable".into(),
+    })
+}
+
+/// Decode one catalog-row blob and check that its name and tenant match the
+/// restore target.
+pub(super) fn decode_collection_blob(
+    blob: &StoredCollectionBlob,
+    tenant_id: u64,
+) -> Result<StoredCollection, Error> {
+    let coll =
+        zerompk::from_msgpack::<StoredCollection>(&blob.bytes).map_err(|_| Error::Internal {
+            detail: format!(
+                "invalid backup format: catalog row of '{}' is not decodable",
+                blob.name
+            ),
+        })?;
+    if coll.name != blob.name || coll.tenant_id != tenant_id {
+        return Err(Error::Internal {
+            detail: format!(
+                "invalid backup format: catalog row '{}' names collection '{}' of tenant {}, \
+                 not tenant {tenant_id}",
+                blob.name, coll.name, coll.tenant_id
+            ),
+        });
+    }
+    Ok(coll)
+}
+
+/// Decode a `SECTION_ORIGIN_SOURCE_TOMBSTONES` payload.
+pub(super) fn decode_tombstone_section(body: &[u8]) -> Result<Vec<SourceTombstoneEntry>, Error> {
+    zerompk::from_msgpack::<Vec<SourceTombstoneEntry>>(body).map_err(|_| Error::Internal {
+        detail: "invalid backup format: source-tombstones section is not decodable".into(),
+    })
+}
+
+/// Decode a `SECTION_ORIGIN_SURROGATE_PK` payload.
+pub(super) fn decode_surrogate_pk_section(body: &[u8]) -> Result<Vec<SurrogateBindBlob>, Error> {
+    zerompk::from_msgpack::<Vec<SurrogateBindBlob>>(body).map_err(|_| Error::Internal {
+        detail: "invalid backup format: surrogate-pk section payload is not decodable".into(),
+    })
+}
+
 /// Merge every data section and the surrogate-pk section into one
 /// `TenantDataSnapshot` per source database, keyed by source database id.
 pub(super) fn merge_sections(
@@ -43,11 +89,7 @@ pub(super) fn merge_sections(
         // map (not a tenant snapshot). Each bind goes to its database's
         // snapshot, so the restore rebinds it in that database.
         if section.origin_node_id == SECTION_ORIGIN_SURROGATE_PK {
-            let binds: Vec<SurrogateBindBlob> =
-                zerompk::from_msgpack(&section.body).map_err(|_| Error::Internal {
-                    detail: "invalid backup format: surrogate-pk section payload is not decodable"
-                        .into(),
-                })?;
+            let binds = decode_surrogate_pk_section(&section.body)?;
             for b in binds {
                 merged
                     .entry(b.database_id)
@@ -230,21 +272,9 @@ pub(super) async fn apply_metadata_sections(
     for section in &env.sections {
         match section.origin_node_id {
             SECTION_ORIGIN_CATALOG_ROWS => {
-                let blobs = zerompk::from_msgpack::<Vec<StoredCollectionBlob>>(&section.body)
-                    .map_err(|_| Error::Internal {
-                        detail: "invalid backup format: catalog-rows section is not decodable"
-                            .into(),
-                    })?;
+                let blobs = decode_collection_section(&section.body)?;
                 for blob in blobs {
-                    let mut coll =
-                        zerompk::from_msgpack::<StoredCollection>(&blob.bytes).map_err(|_| {
-                            Error::Internal {
-                                detail: format!(
-                                    "invalid backup format: catalog row of '{}' is not decodable",
-                                    blob.name
-                                ),
-                            }
-                        })?;
+                    let mut coll = decode_collection_blob(&blob, tenant_id)?;
                     coll.database_id = databases.target(blob.database_id)?.dest;
                     // The source cluster's incarnation names nothing here: an
                     // existing collection keeps its own, a new one gets one.
@@ -254,7 +284,7 @@ pub(super) async fn apply_metadata_sections(
                     // its replicas stay in step with it. A new one has none.
                     let existing = state.credentials.catalog().get_committed_collection(
                         coll.database_id,
-                        coll.tenant_id,
+                        tenant_id,
                         &coll.name,
                     )?;
                     if existing.is_none() {
@@ -282,12 +312,7 @@ pub(super) async fn apply_metadata_sections(
                 }
             }
             SECTION_ORIGIN_SOURCE_TOMBSTONES => {
-                let tombs = zerompk::from_msgpack::<Vec<SourceTombstoneEntry>>(&section.body)
-                    .map_err(|_| Error::Internal {
-                        detail: "invalid backup format: source-tombstones section is not \
-                                 decodable"
-                            .into(),
-                    })?;
+                let tombs = decode_tombstone_section(&section.body)?;
                 for t in tombs {
                     let database_id = databases.target(t.database_id)?.dest.as_u64();
                     // Replicate via the metadata Raft group so every node's boot WAL
@@ -310,4 +335,77 @@ pub(super) async fn apply_metadata_sections(
         collections: restored,
         text_builds,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::DatabaseId;
+    use nodedb_types::backup_envelope::EnvelopeMeta;
+
+    use super::*;
+
+    fn blob_for(coll: &StoredCollection, blob_name: &str) -> StoredCollectionBlob {
+        StoredCollectionBlob {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            name: blob_name.to_string(),
+            bytes: zerompk::to_msgpack_vec(coll).expect("encode collection"),
+        }
+    }
+
+    #[test]
+    fn decode_collection_blob_rejects_foreign_tenant_and_name_mismatch() {
+        let foreign = StoredCollection::new(2, "orders", "admin");
+        let err = decode_collection_blob(&blob_for(&foreign, "orders"), 1)
+            .expect_err("foreign tenant must fail");
+        assert!(err.to_string().contains("not tenant 1"), "{err}");
+
+        let own = StoredCollection::new(1, "orders", "admin");
+        let err = decode_collection_blob(&blob_for(&own, "other"), 1)
+            .expect_err("mismatched blob name must fail");
+        assert!(err.to_string().contains("names collection"), "{err}");
+
+        let ok = decode_collection_blob(&blob_for(&own, "orders"), 1).expect("matching tenant");
+        assert_eq!(ok.tenant_id, 1);
+        assert_eq!(ok.name, "orders");
+    }
+
+    #[tokio::test]
+    async fn apply_metadata_sections_rejects_foreign_tenant_catalog_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("sections.wal"))
+                .expect("wal"),
+        );
+        let (dispatcher, _sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("shared state");
+
+        let foreign = StoredCollection::new(2, "stolen", "admin");
+        let env = Envelope {
+            meta: EnvelopeMeta {
+                tenant_id: 1,
+                source_vshard_count: 1,
+                hash_seed: 0,
+                snapshot_watermark: 0,
+            },
+            sections: vec![Section {
+                origin_node_id: SECTION_ORIGIN_CATALOG_ROWS,
+                body: zerompk::to_msgpack_vec(&vec![blob_for(&foreign, "stolen")]).expect("encode"),
+            }],
+        };
+
+        let err = match apply_metadata_sections(&state, 1, &env, &DatabaseMap::default()).await {
+            Ok(_) => panic!("must refuse cross-tenant catalog row"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("not tenant 1"), "{err}");
+        assert!(
+            state
+                .credentials
+                .catalog()
+                .get_committed_collection(DatabaseId::DEFAULT, 2, "stolen")
+                .expect("catalog query")
+                .is_none(),
+            "foreign tenant catalog must remain untouched"
+        );
+    }
 }

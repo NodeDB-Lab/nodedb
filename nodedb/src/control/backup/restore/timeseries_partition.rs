@@ -53,6 +53,39 @@ fn partition_error(collection: &str, part: &str, what: &str, e: impl std::fmt::D
     }
 }
 
+/// Validate that a backed-up segment filename is a single normal component and
+/// stays strictly inside `part_dir`.
+fn validate_partition_file_path(
+    collection: &str,
+    part_dir_name: &str,
+    part_dir: &std::path::Path,
+    filename: &str,
+) -> crate::Result<std::path::PathBuf> {
+    let mut components = std::path::Path::new(filename).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !nodedb_types::is_plain_path_component(filename) || !single_normal {
+        return Err(partition_error(
+            collection,
+            part_dir_name,
+            "a segment file",
+            format!("invalid partition filename {filename:?}"),
+        ));
+    }
+    let dest = part_dir.join(filename);
+    if dest.parent() != Some(part_dir) {
+        return Err(partition_error(
+            collection,
+            part_dir_name,
+            "a segment file",
+            format!("partition filename {filename:?} escapes partition directory"),
+        ));
+    }
+    Ok(dest)
+}
+
 /// The key `part` reads with: `key` when its files are encrypted, none when
 /// they are plaintext.
 ///
@@ -97,8 +130,17 @@ pub(super) fn read_backed_up_partition(
         .tempdir()
         .map_err(Error::Io)?;
     let part_dir = tmp.path();
-    for (filename, data) in &part.files {
-        std::fs::write(part_dir.join(filename), data).map_err(Error::Io)?;
+    let targets: Vec<(std::path::PathBuf, &[u8])> = part
+        .files
+        .iter()
+        .map(|(filename, data)| {
+            let dest =
+                validate_partition_file_path(collection, &part.dir_name, part_dir, filename)?;
+            Ok((dest, data.as_slice()))
+        })
+        .collect::<crate::Result<_>>()?;
+    for (dest, data) in targets {
+        std::fs::write(dest, data).map_err(Error::Io)?;
     }
     let schema = ColumnarSegmentReader::read_schema(part_dir, kek)
         .map_err(|e| partition_error(collection, &part.dir_name, "the schema", e))?;
@@ -253,7 +295,7 @@ mod tests {
         let ColumnData::Float64(values) = &read.columns[1] else {
             panic!("the value column reads as floats");
         };
-        assert_eq!(values, &vec![1.5, 2.5]);
+        assert_eq!(values, &[1.5, 2.5]);
     }
 
     /// A plaintext partition reads with no key, whatever key this server
@@ -274,5 +316,63 @@ mod tests {
                 .is_some()
         );
         assert!(segment_key("m", &sealed, None).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_partition_filenames() {
+        let (mut valid_blob, _) = backed_up(None);
+        let schema_entry = valid_blob
+            .files
+            .drain(..)
+            .find(|(name, _)| name == SCHEMA_FILE)
+            .expect("schema.json");
+
+        for bad in [
+            "../escape",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+            ".",
+            "..",
+            "",
+            "bad\0name",
+        ] {
+            let blob = TsFlushedPartitionBlob {
+                dir_name: "ts-1".into(),
+                meta_bytes: Vec::new(),
+                files: vec![schema_entry.clone(), (bad.to_string(), b"pwn".to_vec())],
+            };
+            let err = match read_backed_up_partition("m", &blob, None) {
+                Ok(_) => panic!("must reject invalid partition filename {bad:?}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, Error::Storage { .. }),
+                "expected Storage error for {bad:?}, got {err:?}"
+            );
+        }
+
+        // Also ensure no file is written outside a temporary directory on traversal.
+        let parent = tempfile::tempdir().expect("parent");
+        let child = parent.path().join("part");
+        std::fs::create_dir(&child).expect("child");
+        assert!(validate_partition_file_path("m", "ts-1", &child, "../escape").is_err());
+        assert!(!parent.path().join("escape").exists());
+    }
+
+    #[test]
+    fn accepts_valid_partition_filenames() {
+        let dir = tempfile::tempdir().expect("dir");
+        for good in [
+            "schema.json",
+            "sparse_index.bin",
+            "0123456789abcdef0123456789abcdef.col",
+            "0123456789abcdef0123456789abcdef.sym",
+        ] {
+            let resolved = validate_partition_file_path("m", "ts-1", dir.path(), good)
+                .expect("valid filename");
+            assert_eq!(resolved, dir.path().join(good));
+            assert_eq!(resolved.parent(), Some(dir.path()));
+        }
     }
 }
