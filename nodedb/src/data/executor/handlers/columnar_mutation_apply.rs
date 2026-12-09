@@ -11,10 +11,13 @@
 //! key lives in `columnar_close_apply.rs`.
 
 use nodedb_columnar::pk_index::{RowLocation, encode_pk};
-use nodedb_types::Value;
 use nodedb_types::columnar::ColumnarSchema;
+use nodedb_types::{Surrogate, Value};
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::columnar_resolve::{
+    UpdatePkCheckRow, check_update_post_image_pk_uniqueness,
+};
 use crate::data::executor::handlers::columnar_write::{
     ColumnarSearchTarget, GeometryIndexDelta, RemovedColumnarRow, RemovedSpatialEntry,
     engine_location_surrogate, row_values_to_object, schema_has_geometry, wal_insert_sys_from,
@@ -110,17 +113,7 @@ pub(in crate::data::executor) fn flushed_row_surrogate(
 }
 
 impl CoreLoop {
-    /// Apply `(old_pk, post_image)` rows through `MutationEngine::update`
-    /// (delete-old-PK + insert-new-row). For a collection with geometry
-    /// columns the old row's R-tree entries go and the post-image is
-    /// indexed. When `undo_log` is `Some`, every in-memory change this
-    /// makes is recorded on it.
-    ///
-    /// The statement applies whole or not at all. Every pre-image is read
-    /// before the first row is mutated, so a pre-image that does not read
-    /// changes nothing. A row the engine refuses reverses the rows this
-    /// statement already changed and returns the engine's error. A reversal
-    /// that fails returns `RollbackFailed`, which fail-stops the core.
+    /// Apply `(old_pk, post_image)` rows all-or-nothing, updating search and R-tree indexes.
     pub(in crate::data::executor) fn apply_columnar_update_rows(
         &mut self,
         task: &ExecutionTask,
@@ -130,24 +123,17 @@ impl CoreLoop {
         system_from: Option<i64>,
         undo_log: Option<&mut Vec<UndoEntry>>,
     ) -> crate::Result<ColumnarUpdateOutcome> {
-        // Every new version of a bitemporal collection takes the statement's
-        // system time, raised above its key's bound row, before any row
-        // changes.
-        let stamped;
-        // A row of a collection that is not bitemporal versions at the
-        // statement's ordinal, which the engine raises per key. A
-        // bitemporal row versions at the `_ts_system` stamped below.
         let stamp = self.columnar_system_ordinal(system_from, 0);
+        let stamped;
         let rows = if schema.is_bitemporal() {
             let mut owned = rows.to_vec();
             self.stamp_columnar_update_rows(key, schema, &mut owned, system_from)?;
+            self.unify_bitemporal_pk_change_stamps(key, schema, &mut owned)?;
             stamped = owned;
             stamped.as_slice()
         } else {
             rows
         };
-        // A key-changing update of a bitemporal collection closes the old
-        // key with a tombstone at the new version's stamp.
         let closings = if schema.is_bitemporal() {
             self.columnar_update_closings(key, schema, rows)?
         } else {
@@ -155,220 +141,157 @@ impl CoreLoop {
         };
         let has_geometry = schema_has_geometry(schema);
         let collection = key.2.as_str();
-        let needs_search =
-            self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, schema);
         let row_count_before = self
             .columnar_engines
             .get(key)
             .map(|engine| engine.memtable().row_count())
             .ok_or_else(|| engine_missing(collection))?;
-        let mut outcome = ColumnarUpdateOutcome {
-            affected: 0,
-            inserted_pks: Vec::new(),
-            displaced: Vec::new(),
-            restored: Vec::new(),
-            post_images: Vec::new(),
-        };
-        let mut spatial_removed: Vec<RemovedSpatialEntry> = Vec::new();
-        let mut geometry_delta = GeometryIndexDelta::default();
-        let mut search_undo: Vec<UndoEntry> = Vec::new();
-        // Every pre-image is read before the first update unbinds a PK: it
-        // names the R-tree entries the old row owns.
-        let old_pks = rows.iter().map(|r| &r.0);
-        let pre_images = self.read_geometry_pre_images(key, has_geometry, old_pks)?;
-        // Every post-image geometry's SRID is checked before the first row
-        // changes, so a mixed-SRID statement changes nothing.
+        let pre_images =
+            self.read_geometry_pre_images(key, has_geometry, rows.iter().map(|r| &r.0))?;
         if has_geometry {
-            let post_images: Vec<Value> = rows
+            let post: Vec<_> = rows
                 .iter()
-                .map(|(_, new_row)| row_values_to_object(schema, new_row))
+                .map(|(_, r)| row_values_to_object(schema, r))
                 .collect();
-            self.check_columnar_geometry_srids(task, schema, collection, &post_images)?;
+            self.check_columnar_geometry_srids(task, schema, collection, &post)?;
         }
-        // Every post-image is held to the row image limit before the first
-        // row changes, so a row grown past it changes nothing.
         for (_, new_row) in rows {
             crate::data::executor::row_image_native::check_columnar_row(
                 collection, schema, new_row,
             )?;
         }
+        let prepared = self.prepare_columnar_updates(key, schema, rows)?;
+        let mut state = UpdateRollback::new(row_count_before);
+        let plan = UpdateBatch {
+            rows,
+            prepared: &prepared,
+            closings: &closings,
+            pre_images: &pre_images,
+            stamp,
+        };
+        if let Err(error) = self.apply_columnar_update_phases(task, key, schema, plan, &mut state) {
+            return Err(self.rollback_columnar_update(key, state, error));
+        }
+        if let Some(log) = undo_log {
+            log.extend(state.undo);
+            push_removed_spatial_undo(log, state.spatial_removed);
+            Self::push_geometry_index_undo(log, state.geometry_delta);
+        }
+        state.outcome.post_images = rows.iter().map(|(_, new_row)| new_row.clone()).collect();
+        Ok(state.outcome)
+    }
 
-        for (((old_pk, new_row), pre_image), closing) in rows.iter().zip(pre_images).zip(closings) {
-            let old_pk_bytes = encode_pk(old_pk);
-            let applied = match self.columnar_engines.get_mut(key) {
-                Some(engine) => {
-                    // Capture before mutating (the update removes the old PK
-                    // binding and appends a new row): the tombstoned
-                    // original's location, the appended replacement's PK,
-                    // and, for a PK-changing update, the row its insert half
-                    // displaces. That row is in the memtable or a flushed
-                    // segment, and the undo puts back either one.
-                    let old_location = engine.pk_index().get(&old_pk_bytes).copied();
-                    let new_pk_bytes = engine.encode_pk_from_row(new_row).ok();
-                    let displaced_entry = match &new_pk_bytes {
-                        Some(nb) if *nb != old_pk_bytes => engine
-                            .pk_index()
-                            .get(nb)
-                            .copied()
-                            .map(|loc| (nb.clone(), loc)),
-                        _ => None,
-                    };
-                    let old_surrogate = old_location.and_then(|loc| {
-                        engine_location_surrogate(
-                            engine,
-                            &self.columnar_flushed_surrogates,
-                            key,
-                            loc,
-                        )
-                    });
-                    let displaced_surrogate = displaced_entry.as_ref().and_then(|(_, loc)| {
-                        engine_location_surrogate(
-                            engine,
-                            &self.columnar_flushed_surrogates,
-                            key,
-                            *loc,
-                        )
-                    });
-                    let flushed_surrogate = old_location
-                        .filter(|loc| loc.segment_id != engine.memtable_segment_id())
-                        .and(old_surrogate);
-                    let updated = match &closing {
-                        Some(tombstone) => engine.update_closing(
-                            old_pk,
-                            new_row,
-                            tombstone,
-                            flushed_surrogate,
-                            stamp,
-                        ),
-                        None => engine.update(old_pk, new_row, flushed_surrogate, stamp),
-                    };
-                    updated
-                        .map(|res| {
-                            let new_sys_from = wal_insert_sys_from(&res.wal_records, stamp);
-                            (
-                                old_location,
-                                new_pk_bytes,
-                                displaced_entry,
-                                old_surrogate,
-                                displaced_surrogate,
-                                new_sys_from,
-                            )
-                        })
-                        .map_err(crate::Error::from)
-                }
-                None => Err(engine_missing(collection)),
+    fn apply_columnar_update_phases(
+        &mut self,
+        task: &ExecutionTask,
+        key: &ColumnarEngineKey,
+        schema: &ColumnarSchema,
+        plan: UpdateBatch<'_>,
+        state: &mut UpdateRollback,
+    ) -> crate::Result<()> {
+        let collection = key.2.as_str();
+        let has_geometry = schema_has_geometry(schema);
+        let needs_search =
+            self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, schema);
+
+        // Phase 1: delete/close PK-changing old keys before inserting post-images so
+        // shifting or swapping PKs never tombstones another matched row.
+        for ((old_pk, _), (prep, closing)) in plan
+            .rows
+            .iter()
+            .zip(plan.prepared.iter().zip(plan.closings))
+        {
+            if !prep.pk_changed {
+                continue;
+            }
+            let eng = self
+                .columnar_engines
+                .get_mut(key)
+                .ok_or_else(|| engine_missing(collection))?;
+            match closing {
+                Some(tombstone) => eng.close(tombstone, prep.flushed_surrogate, plan.stamp)?,
+                None => eng.delete(old_pk, plan.stamp)?,
             };
-            let (
-                old_location,
-                new_pk_bytes,
-                displaced_entry,
-                old_surrogate,
-                displaced_surrogate,
-                new_sys_from,
-            ) = match applied {
-                Ok(capture) => capture,
-                Err(error) => {
-                    return Err(self.rollback_columnar_update(
-                        key,
-                        UpdateRollback {
-                            row_count_before,
-                            outcome,
-                            undo: search_undo,
-                            spatial_removed,
-                            geometry_delta,
-                        },
-                        error,
-                    ));
+            state
+                .outcome
+                .restored
+                .push((prep.old_pk_bytes.clone(), prep.old_location));
+        }
+
+        // Phase 2: update same-PK rows in place and insert PK-changing post-images.
+        let mut new_sys_froms = Vec::with_capacity(plan.rows.len());
+        for ((old_pk, new_row), prep) in plan.rows.iter().zip(plan.prepared) {
+            let eng = self
+                .columnar_engines
+                .get_mut(key)
+                .ok_or_else(|| engine_missing(collection))?;
+            let res = if prep.pk_changed {
+                match prep.old_surrogate {
+                    Some(s) => eng.insert_with_surrogate(new_row, s, plan.stamp)?,
+                    None => eng.insert(new_row, plan.stamp)?,
                 }
+            } else {
+                state
+                    .outcome
+                    .restored
+                    .push((prep.old_pk_bytes.clone(), prep.old_location));
+                eng.update(old_pk, new_row, prep.flushed_surrogate, plan.stamp)?
             };
-            outcome.affected += 1;
-            if let Some(nb) = new_pk_bytes {
-                outcome.inserted_pks.push(nb);
-            }
-            if let Some(loc) = old_location {
-                outcome.restored.push((old_pk_bytes, loc));
-            }
-            if let Some(d) = displaced_entry {
-                outcome.displaced.push(d);
-            }
-            if needs_search
-                && let Err(error) = self.apply_columnar_update_search(
-                    ColumnarSearchTarget {
-                        database_id: key.0.as_u64(),
-                        tid: key.1.as_u64(),
-                        collection,
-                        schema,
-                    },
-                    old_surrogate,
-                    displaced_surrogate,
-                    new_row,
-                    new_sys_from,
-                    Some(&mut search_undo),
-                )
+            state.outcome.inserted_pks.push(prep.new_pk_bytes.clone());
+            state.outcome.affected += 1;
+            new_sys_froms.push(wal_insert_sys_from(&res.wal_records, plan.stamp));
+        }
+
+        // Phase 3: update search and R-tree indexes after all engine writes settle.
+        if needs_search {
+            let target = ColumnarSearchTarget {
+                database_id: key.0.as_u64(),
+                tid: key.1.as_u64(),
+                collection,
+                schema,
+            };
+            for (((_, new_row), prep), &sys_from) in
+                plan.rows.iter().zip(plan.prepared).zip(&new_sys_froms)
             {
-                return Err(self.rollback_columnar_update(
-                    key,
-                    UpdateRollback {
-                        row_count_before,
-                        outcome,
-                        undo: search_undo,
-                        spatial_removed,
-                        geometry_delta,
-                    },
-                    error,
-                ));
+                self.apply_columnar_update_search(
+                    target,
+                    prep.old_surrogate,
+                    None,
+                    new_row,
+                    sys_from,
+                    Some(&mut state.undo),
+                )?;
             }
-            if has_geometry {
-                if let Some(row) = &pre_image {
+        }
+        if has_geometry {
+            for (pre_image, prep) in plan.pre_images.iter().zip(plan.prepared) {
+                if let Some(row) = pre_image {
                     let removed = RemovedColumnarRow {
                         row,
-                        sys_to: self.columnar_row_end(key, old_location),
+                        sys_to: self.columnar_row_end(key, Some(prep.old_location)),
                     };
-                    spatial_removed.extend(self.remove_columnar_row_spatial_entries(
-                        key.0, key.1, collection, schema, removed,
-                    ));
+                    state
+                        .spatial_removed
+                        .extend(self.remove_columnar_row_spatial_entries(
+                            key.0, key.1, collection, schema, removed,
+                        ));
                 }
-                let delta = match self.index_columnar_geometry_columns(
+            }
+            for (_, new_row) in plan.rows {
+                let delta = self.index_columnar_geometry_columns(
                     task,
                     schema,
                     collection,
                     &[row_values_to_object(schema, new_row)],
-                ) {
-                    Ok(delta) => delta,
-                    Err(error) => {
-                        return Err(self.rollback_columnar_update(
-                            key,
-                            UpdateRollback {
-                                row_count_before,
-                                outcome,
-                                undo: search_undo,
-                                spatial_removed,
-                                geometry_delta,
-                            },
-                            error,
-                        ));
-                    }
-                };
-                geometry_delta.removed.extend(delta.removed);
-                geometry_delta.inserted.extend(delta.inserted);
+                )?;
+                state.geometry_delta.removed.extend(delta.removed);
+                state.geometry_delta.inserted.extend(delta.inserted);
             }
         }
-
-        if let Some(log) = undo_log {
-            log.extend(search_undo);
-            push_removed_spatial_undo(log, spatial_removed);
-            Self::push_geometry_index_undo(log, geometry_delta);
-        }
-        outcome.post_images = rows.iter().map(|(_, new_row)| new_row.clone()).collect();
-        Ok(outcome)
+        Ok(())
     }
 
-    /// The pre-image of each row `pks` binds, in order, for a collection
-    /// with geometry columns. One `None` per PK when `has_geometry` is false,
-    /// so the caller reads nothing it does not need.
-    ///
-    /// `Err` on the first pre-image that does not read: a corrupt row would
-    /// otherwise keep its R-tree entries after it is gone.
+    /// Pre-images for `pks` when `has_geometry` is true, or `None` placeholders otherwise.
     pub(super) fn read_geometry_pre_images<'v>(
         &self,
         key: &ColumnarEngineKey,
@@ -385,8 +308,98 @@ impl CoreLoop {
         .collect()
     }
 
-    /// Reverse a failed columnar UPDATE statement's search, spatial, and engine
-    /// mutations.
+    /// Unify `_ts_system` across all rows in a PK-changing bitemporal batch so
+    /// closing tombstones precede replacement versions at the same ordinal.
+    fn unify_bitemporal_pk_change_stamps(
+        &self,
+        key: &ColumnarEngineKey,
+        schema: &ColumnarSchema,
+        rows: &mut [(Value, Vec<Value>)],
+    ) -> crate::Result<()> {
+        let Some(ts_idx) = schema.ts_system_idx() else {
+            return Ok(());
+        };
+        let Some(engine) = self.columnar_engines.get(key) else {
+            return Ok(());
+        };
+        let mut any_pk_change = false;
+        for (old_pk, new_row) in rows.iter() {
+            if encode_pk(old_pk) != engine.encode_pk_from_row(new_row)? {
+                any_pk_change = true;
+                break;
+            }
+        }
+        let Some(max_stamp) = any_pk_change
+            .then(|| {
+                rows.iter()
+                    .filter_map(|(_, r)| r.get(ts_idx).and_then(Value::as_i64))
+                    .max()
+            })
+            .flatten()
+        else {
+            return Ok(());
+        };
+        for (_, row) in rows.iter_mut() {
+            if let Some(cell) = row.get_mut(ts_idx) {
+                *cell = Value::Integer(max_stamp);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_columnar_updates(
+        &self,
+        key: &ColumnarEngineKey,
+        schema: &ColumnarSchema,
+        rows: &[(Value, Vec<Value>)],
+    ) -> crate::Result<Vec<PreparedColumnarUpdate>> {
+        let collection = key.2.as_str();
+        let eng = self
+            .columnar_engines
+            .get(key)
+            .ok_or_else(|| engine_missing(collection))?;
+        let mut prepared = Vec::with_capacity(rows.len());
+        for (old_pk, new_row) in rows {
+            let old_pk_bytes = encode_pk(old_pk);
+            let old_location = eng
+                .pk_index()
+                .get(&old_pk_bytes)
+                .copied()
+                .ok_or(nodedb_columnar::ColumnarError::PrimaryKeyNotFound)?;
+            let new_pk_bytes = eng.encode_pk_from_row(new_row)?;
+            let old_surrogate = engine_location_surrogate(
+                eng,
+                &self.columnar_flushed_surrogates,
+                key,
+                old_location,
+            );
+            let flushed_surrogate = (old_location.segment_id != eng.memtable_segment_id())
+                .then_some(old_surrogate)
+                .flatten();
+            prepared.push(PreparedColumnarUpdate {
+                pk_changed: new_pk_bytes != old_pk_bytes,
+                old_pk_bytes,
+                new_pk_bytes,
+                old_location,
+                old_surrogate,
+                flushed_surrogate,
+            });
+        }
+        if !prepared.is_empty() {
+            let checks: Vec<_> = prepared
+                .iter()
+                .zip(rows)
+                .map(|(p, (_, new_row))| UpdatePkCheckRow {
+                    old_pk_bytes: &p.old_pk_bytes,
+                    new_pk_bytes: &p.new_pk_bytes,
+                    new_row,
+                })
+                .collect();
+            check_update_post_image_pk_uniqueness(eng, schema, collection, &checks)?;
+        }
+        Ok(prepared)
+    }
+
     fn rollback_columnar_update(
         &mut self,
         key: &ColumnarEngineKey,
@@ -406,10 +419,8 @@ impl CoreLoop {
         self.reverse_columnar_statement(key, undo, error)
     }
 
-    /// Reverse the in-memory changes `undo` records for a statement that
-    /// stopped at `error`, last change first. The answer is `error`, or
-    /// `RollbackFailed` when a change does not reverse: the core's state is
-    /// then unknown, and the core fail-stops when that error leaves it.
+    /// Reverse in-memory `undo` entries for a failed statement, returning `error` or
+    /// `RollbackFailed` if reversal fails.
     pub(super) fn reverse_columnar_statement(
         &mut self,
         key: &ColumnarEngineKey,
@@ -421,13 +432,47 @@ impl CoreLoop {
     }
 }
 
-/// State reversed when a columnar UPDATE statement fails mid-batch.
+struct UpdateBatch<'a> {
+    rows: &'a [(Value, Vec<Value>)],
+    prepared: &'a [PreparedColumnarUpdate],
+    closings: &'a [Option<Vec<Value>>],
+    pre_images: &'a [Option<Vec<Value>>],
+    stamp: i64,
+}
+
+struct PreparedColumnarUpdate {
+    old_pk_bytes: Vec<u8>,
+    new_pk_bytes: Vec<u8>,
+    old_location: RowLocation,
+    old_surrogate: Option<Surrogate>,
+    flushed_surrogate: Option<Surrogate>,
+    pk_changed: bool,
+}
+
 struct UpdateRollback {
     row_count_before: usize,
     outcome: ColumnarUpdateOutcome,
     undo: Vec<UndoEntry>,
     spatial_removed: Vec<RemovedSpatialEntry>,
     geometry_delta: GeometryIndexDelta,
+}
+
+impl UpdateRollback {
+    fn new(row_count_before: usize) -> Self {
+        Self {
+            row_count_before,
+            outcome: ColumnarUpdateOutcome {
+                affected: 0,
+                inserted_pks: Vec::new(),
+                displaced: Vec::new(),
+                restored: Vec::new(),
+                post_images: Vec::new(),
+            },
+            undo: Vec::new(),
+            spatial_removed: Vec::new(),
+            geometry_delta: GeometryIndexDelta::default(),
+        }
+    }
 }
 
 /// The error for a columnar engine that is absent mid-statement.
@@ -634,5 +679,312 @@ mod tests {
             ]
         );
         assert_eq!(bound_row(&core, &key, 1).map(|loc| loc.row_index), Some(0));
+    }
+
+    #[test]
+    fn pk_shift_id_plus_one_preserves_every_row_and_surrogate() {
+        use crate::bridge::envelope::Status;
+        use crate::data::executor::handlers::columnar_mutation::ColumnarDml;
+        use nodedb_physical::physical_plan::UpdateValue;
+        use nodedb_query::expr::{BinaryOp, SqlExpr};
+        use nodedb_types::RlsWriteCheck;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let key: ColumnarEngineKey = (
+            DatabaseId::DEFAULT,
+            crate::types::TenantId::new(1),
+            "m".to_string(),
+        );
+        let mut engine = nodedb_columnar::MutationEngine::new("m".to_string(), schema());
+        for (id, v, sur) in [(1, 10, 101), (2, 20, 102), (3, 30, 103)] {
+            engine
+                .insert_with_surrogate(
+                    &[Value::Integer(id), Value::Integer(v)],
+                    Surrogate::new(sur),
+                    1,
+                )
+                .expect("insert");
+        }
+        core.columnar_engines.insert(key.clone(), engine);
+
+        let updates = vec![(
+            "id".to_string(),
+            UpdateValue::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column("id".to_string())),
+                op: BinaryOp::Add,
+                right: Box::new(SqlExpr::Literal(Value::Integer(1))),
+            }),
+        )];
+        let resp = core.execute_columnar_update(
+            &make_default_task(),
+            ColumnarDml {
+                collection: "m",
+                filter_bytes: &[],
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: &[],
+            },
+            &updates,
+            None,
+        );
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+
+        let mut rows: Vec<(Option<Surrogate>, i64, i64)> = core
+            .columnar_engines
+            .get(&key)
+            .expect("engine")
+            .scan_memtable_rows_with_surrogates()
+            .map(|r| {
+                let (sur, vals) = r.expect("read");
+                let (Value::Integer(id), Value::Integer(v)) = (&vals[0], &vals[1]) else {
+                    panic!("unexpected row: {vals:?}");
+                };
+                (sur, *id, *v)
+            })
+            .collect();
+        rows.sort_by_key(|r| r.1);
+        assert_eq!(
+            rows,
+            vec![
+                (Some(Surrogate::new(101)), 2, 10),
+                (Some(Surrogate::new(102)), 3, 20),
+                (Some(Surrogate::new(103)), 4, 30),
+            ]
+        );
+        assert!(bound_row(&core, &key, 1).is_none());
+        assert!(bound_row(&core, &key, 4).is_some());
+    }
+
+    #[test]
+    fn pk_swap_a_and_b_preserves_both_rows_and_bitemporal_history() {
+        use crate::bridge::envelope::Status;
+        use crate::data::executor::handlers::columnar_mutation::ColumnarDml;
+        use nodedb_physical::physical_plan::UpdateValue;
+        use nodedb_query::expr::SqlExpr;
+        use nodedb_types::RlsWriteCheck;
+        use nodedb_types::columnar::schema::{TS_SYSTEM, TS_VALID_FROM, TS_VALID_UNTIL};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let key: ColumnarEngineKey = (
+            DatabaseId::DEFAULT,
+            crate::types::TenantId::new(1),
+            "m".to_string(),
+        );
+        let mut engine = nodedb_columnar::MutationEngine::new("m".to_string(), schema());
+        engine
+            .insert_with_surrogate(
+                &[Value::Integer(1), Value::Integer(10)],
+                Surrogate::new(11),
+                1,
+            )
+            .expect("insert 1");
+        engine
+            .insert_with_surrogate(
+                &[Value::Integer(2), Value::Integer(20)],
+                Surrogate::new(22),
+                1,
+            )
+            .expect("insert 2");
+        core.columnar_engines.insert(key.clone(), engine);
+
+        let updates = vec![(
+            "id".to_string(),
+            UpdateValue::Expr(SqlExpr::Case {
+                operand: Some(Box::new(SqlExpr::Column("id".to_string()))),
+                when_thens: vec![(
+                    SqlExpr::Literal(Value::Integer(1)),
+                    SqlExpr::Literal(Value::Integer(2)),
+                )],
+                else_expr: Some(Box::new(SqlExpr::Literal(Value::Integer(1)))),
+            }),
+        )];
+        let resp = core.execute_columnar_update(
+            &make_default_task(),
+            ColumnarDml {
+                collection: "m",
+                filter_bytes: &[],
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: &[],
+            },
+            &updates,
+            None,
+        );
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+
+        let mut rows: Vec<(Option<Surrogate>, i64, i64)> = core
+            .columnar_engines
+            .get(&key)
+            .expect("engine")
+            .scan_memtable_rows_with_surrogates()
+            .map(|r| {
+                let (sur, vals) = r.expect("read");
+                let (Value::Integer(id), Value::Integer(v)) = (&vals[0], &vals[1]) else {
+                    panic!("unexpected row: {vals:?}");
+                };
+                (sur, *id, *v)
+            })
+            .collect();
+        rows.sort_by_key(|r| r.1);
+        assert_eq!(
+            rows,
+            vec![
+                (Some(Surrogate::new(22)), 1, 20),
+                (Some(Surrogate::new(11)), 2, 10),
+            ]
+        );
+
+        // Bitemporal reverse-order swap (2 -> 1 before 1 -> 2) preserves valid history and restore.
+        let bt_key: ColumnarEngineKey = (
+            DatabaseId::DEFAULT,
+            crate::types::TenantId::new(1),
+            "bt".to_string(),
+        );
+        let bt_schema = ColumnarSchema::new(vec![
+            ColumnDef::required(TS_SYSTEM, ColumnType::Int64),
+            ColumnDef::required(TS_VALID_FROM, ColumnType::Int64),
+            ColumnDef::required(TS_VALID_UNTIL, ColumnType::Int64),
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::required("v", ColumnType::Int64),
+        ])
+        .expect("bt schema");
+        let mut bt_engine =
+            nodedb_columnar::MutationEngine::new("bt".to_string(), bt_schema.clone());
+        bt_engine
+            .insert(
+                &[
+                    Value::Integer(100),
+                    Value::Integer(0),
+                    Value::Integer(i64::MAX),
+                    Value::Integer(1),
+                    Value::Integer(10),
+                ],
+                0,
+            )
+            .expect("insert 1");
+        bt_engine
+            .insert(
+                &[
+                    Value::Integer(200),
+                    Value::Integer(0),
+                    Value::Integer(i64::MAX),
+                    Value::Integer(2),
+                    Value::Integer(20),
+                ],
+                0,
+            )
+            .expect("insert 2");
+        core.columnar_engines.insert(bt_key.clone(), bt_engine);
+
+        core.apply_columnar_update_rows(
+            &make_default_task(),
+            &bt_key,
+            &bt_schema,
+            &[
+                (
+                    Value::Integer(2),
+                    vec![
+                        Value::Integer(200),
+                        Value::Integer(0),
+                        Value::Integer(i64::MAX),
+                        Value::Integer(1),
+                        Value::Integer(20),
+                    ],
+                ),
+                (
+                    Value::Integer(1),
+                    vec![
+                        Value::Integer(100),
+                        Value::Integer(0),
+                        Value::Integer(i64::MAX),
+                        Value::Integer(2),
+                        Value::Integer(10),
+                    ],
+                ),
+            ],
+            Some(300),
+            None,
+        )
+        .expect("bitemporal swap");
+
+        let bt_eng = core.columnar_engines.get(&bt_key).expect("bt engine");
+        let at_250: Vec<(i64, i64)> = bt_eng
+            .scan_memtable_versions(nodedb_columnar::VersionCut::At(250))
+            .map(|r| {
+                let vals = r.expect("read").2;
+                (vals[3].as_i64().unwrap(), vals[4].as_i64().unwrap())
+            })
+            .collect();
+        assert_eq!(at_250, vec![(1, 10), (2, 20)]);
+
+        let stored = bt_eng.stored_versions(&[], &[], None).expect("stored");
+        let mut restored = nodedb_columnar::MutationEngine::new("bt".to_string(), bt_schema);
+        restored
+            .install_versions(stored.iter().map(|v| nodedb_columnar::InstallRow {
+                values: &v.values,
+                surrogate: v.surrogate,
+                sys_from: v.sys_from,
+                sys_to: v.sys_to,
+                clone_copy: false,
+            }))
+            .expect("restore bitemporal swap");
+        let restored_live: Vec<(i64, i64)> = restored
+            .scan_memtable_rows()
+            .map(|r| {
+                let vals = r.expect("read");
+                (vals[3].as_i64().unwrap(), vals[4].as_i64().unwrap())
+            })
+            .collect();
+        assert_eq!(restored_live, vec![(1, 20), (2, 10)]);
+    }
+
+    #[test]
+    fn duplicate_target_pk_is_rejected_with_23505_without_mutating() {
+        use crate::bridge::envelope::ErrorCode;
+        use crate::data::executor::handlers::columnar_mutation::ColumnarDml;
+        use nodedb_physical::physical_plan::UpdateValue;
+        use nodedb_types::RlsWriteCheck;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let key = two_row_key(&mut core);
+
+        let resp = core.execute_columnar_update(
+            &make_default_task(),
+            ColumnarDml {
+                collection: "m",
+                filter_bytes: &[],
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: &[],
+            },
+            &[(
+                "id".to_string(),
+                UpdateValue::Literal(
+                    nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("lit"),
+                ),
+            )],
+            None,
+        );
+        assert!(
+            matches!(
+                resp.error_code.as_deref(),
+                Some(ErrorCode::RejectedConstraint { constraint, .. }) if constraint == "unique"
+            ),
+            "expected 23505 unique constraint rejection, got {:?}",
+            resp.error_code
+        );
+        assert_eq!(
+            live_rows(&core, &key),
+            vec![
+                vec![Value::Integer(1), Value::Integer(10)],
+                vec![Value::Integer(2), Value::Integer(20)],
+            ]
+        );
     }
 }

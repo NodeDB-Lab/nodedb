@@ -370,22 +370,17 @@ impl MutationEngine {
 
         let new_pk_bytes = self.extract_pk_bytes(new_values)?;
         let pk_changed = new_pk_bytes != old_pk_bytes;
+        // Single-row update must not silently overwrite another live PK;
+        // multi-row PK-changing statements delete old PKs before inserting
+        // new post-images.
+        if pk_changed && self.pk_index.contains(&new_pk_bytes) {
+            return Err(ColumnarError::DuplicatePrimaryKey);
+        }
         let sys_from = self.version_stamp(
             new_values,
             stamp,
             &[old_pk_bytes.as_slice(), new_pk_bytes.as_slice()],
         );
-
-        // When the PK changes, a row already bound to the new PK ends too,
-        // as an upsert ends it.
-        let displaced = if pk_changed {
-            self.pk_index
-                .get(&new_pk_bytes)
-                .copied()
-                .map(|prior| (new_pk_bytes.clone(), prior))
-        } else {
-            None
-        };
 
         let mut wal_records = Vec::with_capacity(4);
         let closing = tombstone.filter(|_| pk_changed && self.schema.is_bitemporal());
@@ -403,7 +398,7 @@ impl MutationEngine {
                 new_values,
                 new_pk_bytes,
                 surrogate,
-                displaced.as_slice(),
+                &[],
                 sys_from,
                 &mut wal_records,
             ) {
@@ -418,14 +413,11 @@ impl MutationEngine {
             return Ok(MutationResult { wal_records });
         }
 
-        let mut replaced = Vec::with_capacity(2);
-        replaced.push((old_pk_bytes.clone(), old_location));
-        replaced.extend(displaced);
         self.commit_row(
             new_values,
             new_pk_bytes,
             surrogate,
-            &replaced,
+            &[(old_pk_bytes.clone(), old_location)],
             sys_from,
             &mut wal_records,
         )?;
@@ -785,5 +777,35 @@ mod tests {
         assert!(engine.pk_index().is_empty());
         assert_eq!(engine.closed_location(&encode_pk(&Value::Integer(1))), None);
         assert_eq!(rows_at(&engine, VersionCut::At(15)), vec![row(1, "a", 0.5)]);
+    }
+
+    #[test]
+    fn pk_changing_update_onto_existing_live_pk_returns_duplicate_primary_key() {
+        let mut engine = MutationEngine::new("t".into(), schema());
+        engine.insert(&row(1, "a", 0.5), 10).expect("insert 1");
+        engine.insert(&row(2, "b", 0.75), 10).expect("insert 2");
+
+        let err = engine
+            .update(&Value::Integer(1), &row(2, "c", 0.9), None, 20)
+            .unwrap_err();
+        assert!(matches!(err, ColumnarError::DuplicatePrimaryKey));
+        assert_eq!(
+            live_rows(&engine),
+            vec![row(1, "a", 0.5), row(2, "b", 0.75)]
+        );
+        assert_eq!(
+            engine
+                .pk_index()
+                .get(&encode_pk(&Value::Integer(1)))
+                .map(|l| l.row_index),
+            Some(0)
+        );
+        assert_eq!(
+            engine
+                .pk_index()
+                .get(&encode_pk(&Value::Integer(2)))
+                .map(|l| l.row_index),
+            Some(1)
+        );
     }
 }
