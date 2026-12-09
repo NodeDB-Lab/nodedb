@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::{BridgeError, Result};
+use crate::eventfd::WakePair;
 use crate::metrics::BridgeMetrics;
 
 /// Cache line size on x86_64 and most aarch64 implementations.
@@ -62,6 +63,10 @@ struct Shared<T> {
     /// Called by the producer after each push. A consumer that sleeps between
     /// polls wakes from it, so a pushed value waits no longer than the wake.
     push_hook: Option<PushHook>,
+
+    /// Optional wake pair notified when either endpoint drops, waking a peer
+    /// blocked on `AsyncFd::readable` or epoll.
+    wake_pair: Option<Arc<WakePair>>,
 }
 
 /// A wake the producer runs after each push.
@@ -124,7 +129,7 @@ pub struct RingBuffer;
 
 impl RingBuffer {
     pub fn channel<T>(capacity: usize) -> (Producer<T>, Consumer<T>) {
-        Self::build(capacity, None)
+        Self::build(capacity, None, None)
     }
 
     /// Like [`Self::channel`], with `hook` run by the producer after every
@@ -133,10 +138,23 @@ impl RingBuffer {
         capacity: usize,
         hook: PushHook,
     ) -> (Producer<T>, Consumer<T>) {
-        Self::build(capacity, Some(hook))
+        Self::build(capacity, Some(hook), None)
     }
 
-    fn build<T>(capacity: usize, push_hook: Option<PushHook>) -> (Producer<T>, Consumer<T>) {
+    /// Like [`Self::channel`], attaching `wake` so dropping either endpoint
+    /// immediately wakes a peer waiting on the corresponding eventfd.
+    pub fn channel_with_wake<T>(
+        capacity: usize,
+        wake: Arc<WakePair>,
+    ) -> (Producer<T>, Consumer<T>) {
+        Self::build(capacity, None, Some(wake))
+    }
+
+    fn build<T>(
+        capacity: usize,
+        push_hook: Option<PushHook>,
+        wake_pair: Option<Arc<WakePair>>,
+    ) -> (Producer<T>, Consumer<T>) {
         assert!(capacity > 0, "ring buffer capacity must be > 0");
 
         let capacity = capacity.next_power_of_two();
@@ -156,6 +174,7 @@ impl RingBuffer {
             disconnected: AtomicBool::new(false),
             metrics: BridgeMetrics::new(),
             push_hook,
+            wake_pair,
         });
 
         let producer = Producer {
@@ -176,7 +195,7 @@ impl<T> Producer<T> {
     /// Try to enqueue a value. Returns `Err(BridgeError::Full)` if the ring is full,
     /// or `Err(BridgeError::Disconnected)` if the consumer was dropped.
     pub fn try_push(&mut self, value: T) -> Result<()> {
-        if self.shared.disconnected.load(Ordering::Relaxed) {
+        if self.shared.disconnected.load(Ordering::Acquire) {
             return Err(BridgeError::Disconnected { side: "consumer" });
         }
 
@@ -270,10 +289,17 @@ impl<T> Consumer<T> {
             self.cached_tail = self.shared.tail.value.load(Ordering::Acquire);
 
             if head == self.cached_tail {
-                if self.shared.disconnected.load(Ordering::Relaxed) {
-                    return Err(BridgeError::Disconnected { side: "producer" });
+                if self.shared.disconnected.load(Ordering::Acquire) {
+                    // Re-load tail after observing disconnect (`Acquire` pairs with
+                    // `Producer::drop`'s `Release`) so items pushed right before drop
+                    // are drained before reporting `Disconnected`.
+                    self.cached_tail = self.shared.tail.value.load(Ordering::Acquire);
+                    if head == self.cached_tail {
+                        return Err(BridgeError::Disconnected { side: "producer" });
+                    }
+                } else {
+                    return Err(BridgeError::Empty);
                 }
-                return Err(BridgeError::Empty);
             }
         }
 
@@ -282,7 +308,9 @@ impl<T> Consumer<T> {
         // SAFETY: We have exclusive read access to this slot because:
         // 1. We are the only consumer (SPSC).
         // 2. The producer has already written to this slot (tail > head, checked above).
-        let value = unsafe { (*self.shared.slots[idx].get()).take() };
+        let Some(value) = (unsafe { (*self.shared.slots[idx].get()).take() }) else {
+            return Err(BridgeError::Empty);
+        };
 
         // Advance head to free the slot for the producer.
         self.shared
@@ -292,9 +320,7 @@ impl<T> Consumer<T> {
 
         self.shared.metrics.record_pop();
 
-        // SAFETY: The producer wrote `Some(value)` before advancing tail.
-        // We only reach here when tail > head, so the slot is guaranteed occupied.
-        Ok(value.expect("BUG: slot was None despite tail > head"))
+        Ok(value)
     }
 
     /// Drain up to `max` items into the provided vector.
@@ -310,6 +336,9 @@ impl<T> Consumer<T> {
     /// More efficient than calling `try_pop` in a loop because it batches the
     /// atomic tail load.
     pub fn drain_into(&mut self, buf: &mut Vec<T>, max: usize) -> (usize, bool) {
+        // Load `disconnected` (`Acquire`) before `tail` (`Acquire`): if the producer
+        // has already dropped, `tail` is guaranteed to reflect every item it pushed.
+        let disconnected = self.shared.disconnected.load(Ordering::Acquire);
         let head = self.shared.head.value.load(Ordering::Relaxed);
         self.cached_tail = self.shared.tail.value.load(Ordering::Acquire);
 
@@ -319,8 +348,9 @@ impl<T> Consumer<T> {
         for i in 0..count {
             let idx = ((head.wrapping_add(i as u64)) as usize) & self.shared.mask;
             // SAFETY: same as try_pop — we've verified these slots are occupied.
-            let value = unsafe { (*self.shared.slots[idx].get()).take() };
-            buf.push(value.expect("BUG: slot was None during drain"));
+            if let Some(value) = unsafe { (*self.shared.slots[idx].get()).take() } {
+                buf.push(value);
+            }
         }
 
         if count > 0 {
@@ -331,7 +361,7 @@ impl<T> Consumer<T> {
             self.shared.metrics.record_pops(count as u64);
         }
 
-        (count, self.shared.disconnected.load(Ordering::Acquire))
+        (count, disconnected)
     }
 
     /// Returns `true` once either half of the channel has been dropped.
@@ -363,12 +393,18 @@ impl<T> Consumer<T> {
 impl<T> Drop for Producer<T> {
     fn drop(&mut self) {
         self.shared.disconnected.store(true, Ordering::Release);
+        if let Some(wake) = &self.shared.wake_pair {
+            let _ = wake.consumer_wake.notify();
+        }
     }
 }
 
 impl<T> Drop for Consumer<T> {
     fn drop(&mut self) {
         self.shared.disconnected.store(true, Ordering::Release);
+        if let Some(wake) = &self.shared.wake_pair {
+            let _ = wake.producer_wake.notify();
+        }
     }
 }
 
@@ -600,5 +636,19 @@ mod tests {
             rx.try_pop().unwrap();
         }
         assert_eq!(rx.metrics().pops(), 3);
+    }
+
+    #[test]
+    fn drop_notifies_peer_wake_fd() {
+        let req_wake = Arc::new(WakePair::new().unwrap());
+        let (tx, rx) = RingBuffer::channel_with_wake::<u64>(4, Arc::clone(&req_wake));
+        assert_eq!(req_wake.producer_wake.try_read().unwrap(), 0);
+        assert_eq!(req_wake.consumer_wake.try_read().unwrap(), 0);
+
+        drop(rx);
+        assert!(req_wake.producer_wake.try_read().unwrap() > 0);
+
+        drop(tx);
+        assert!(req_wake.consumer_wake.try_read().unwrap() > 0);
     }
 }

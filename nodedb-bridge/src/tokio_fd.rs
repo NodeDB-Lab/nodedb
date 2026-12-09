@@ -115,6 +115,10 @@ impl<Req, Rsp> AsyncControlHandle<Req, Rsp> {
 
         // Slow path: wait for space.
         loop {
+            if self.inner.producer.is_disconnected() {
+                return Err(BridgeError::Disconnected { side: "consumer" });
+            }
+
             // Wait for the eventfd to become readable (TPC core freed a slot).
             let mut guard =
                 self.req_space_fd
@@ -128,6 +132,10 @@ impl<Req, Rsp> AsyncControlHandle<Req, Rsp> {
             // Consume the eventfd signal.
             let _ = self.inner.req_wake.producer_wake.try_read();
             guard.clear_ready();
+
+            if self.inner.producer.is_disconnected() {
+                return Err(BridgeError::Disconnected { side: "consumer" });
+            }
 
             // Retry push.
             match self.inner.try_send_request(req.clone()) {
@@ -149,6 +157,10 @@ impl<Req, Rsp> AsyncControlHandle<Req, Rsp> {
 
         // Slow path: wait for data.
         loop {
+            if self.inner.consumer.is_disconnected() {
+                return self.inner.try_recv_response();
+            }
+
             let mut guard =
                 self.rsp_ready_fd
                     .readable()
@@ -160,6 +172,10 @@ impl<Req, Rsp> AsyncControlHandle<Req, Rsp> {
 
             let _ = self.inner.rsp_wake.consumer_wake.try_read();
             guard.clear_ready();
+
+            if self.inner.consumer.is_disconnected() {
+                return self.inner.try_recv_response();
+            }
 
             match self.inner.try_recv_response() {
                 Ok(rsp) => return Ok(rsp),
@@ -267,5 +283,67 @@ mod tests {
             .unwrap();
 
         assert_eq!(rsp, 777);
+    }
+
+    #[tokio::test]
+    async fn async_recv_returns_disconnected_promptly_when_data_plane_drops() {
+        let bridge: BridgeChannel<u64, u64> = BridgeChannel::new(16, 16).unwrap();
+        let data = bridge.data;
+        let mut async_control = AsyncControlHandle::new(bridge.control).unwrap();
+
+        let recv_task = tokio::spawn(async move { async_control.recv_response().await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        drop(data);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), recv_task)
+            .await
+            .expect("recv_response must wake promptly on Data Plane drop")
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(BridgeError::Disconnected { side: "producer" })
+        ));
+    }
+
+    #[tokio::test]
+    async fn async_send_returns_disconnected_promptly_when_data_plane_drops() {
+        let bridge: BridgeChannel<u64, u64> = BridgeChannel::new(4, 4).unwrap();
+        let data = bridge.data;
+        let mut async_control = AsyncControlHandle::new(bridge.control).unwrap();
+
+        for i in 0..4 {
+            async_control.send_request(i).await.unwrap();
+        }
+
+        let send_task = tokio::spawn(async move { async_control.send_request(99).await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        drop(data);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), send_task)
+            .await
+            .expect("send_request must wake promptly on Data Plane drop")
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(BridgeError::Disconnected { side: "consumer" })
+        ));
+    }
+
+    #[tokio::test]
+    async fn async_recv_drains_buffered_response_before_disconnected() {
+        let bridge: BridgeChannel<u64, u64> = BridgeChannel::new(16, 16).unwrap();
+        let mut data = bridge.data;
+        let mut async_control = AsyncControlHandle::new(bridge.control).unwrap();
+
+        data.try_send_response(42).unwrap();
+        drop(data);
+
+        assert_eq!(async_control.recv_response().await.unwrap(), 42);
+        assert!(matches!(
+            async_control.recv_response().await,
+            Err(BridgeError::Disconnected { side: "producer" })
+        ));
     }
 }
