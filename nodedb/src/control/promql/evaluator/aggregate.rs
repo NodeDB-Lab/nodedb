@@ -31,8 +31,6 @@ pub fn eval_aggregation(
 
     let mut result = Vec::new();
     for group in groups.values() {
-        let vals: Vec<f64> = group.iter().map(|s| s.value).collect();
-
         // Topk/bottomk return individual series, not a single aggregate.
         if matches!(op, AggOp::Topk | AggOp::Bottomk) {
             let k = param.unwrap_or(1.0) as usize;
@@ -55,6 +53,7 @@ pub fn eval_aggregation(
             continue;
         }
 
+        let vals: Vec<f64> = group.iter().map(|s| s.value).collect();
         let agg_val = compute_agg(op, &vals, param);
 
         let labels = group_labels(&group[0].labels, grouping);
@@ -86,15 +85,73 @@ fn compute_agg(op: AggOp, vals: &[f64], param: Option<f64>) -> f64 {
             vals.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / vals.len() as f64
         }
         AggOp::Quantile => {
+            if vals.is_empty() {
+                return f64::NAN;
+            }
             let q = param.unwrap_or(0.5);
+            if q.is_nan() {
+                return f64::NAN;
+            }
+            if q < 0.0 {
+                return f64::NEG_INFINITY;
+            }
+            if q > 1.0 {
+                return f64::INFINITY;
+            }
             let mut sorted = vals.to_vec();
-            sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let rank = q * (sorted.len() - 1) as f64;
-            let lo = rank.floor() as usize;
-            let hi = (lo + 1).min(sorted.len() - 1);
-            sorted[lo] * (1.0 - (rank - lo as f64)) + sorted[hi] * (rank - lo as f64)
+            sorted.sort_unstable_by(f64::total_cmp);
+            let max_idx = sorted.len() - 1;
+            let rank = q * max_idx as f64;
+            let lo = (rank.floor() as usize).min(max_idx);
+            let hi = (lo + 1).min(max_idx);
+            let frac = rank - lo as f64;
+            if lo == hi || frac == 0.0 {
+                sorted[lo]
+            } else {
+                sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+            }
         }
         AggOp::CountValues => vals.len() as f64,
         AggOp::Topk | AggOp::Bottomk => f64::NAN, // handled above
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantile_handles_empty_nan_and_out_of_bounds_q() {
+        assert!(compute_agg(AggOp::Quantile, &[], Some(0.5)).is_nan());
+        assert!(compute_agg(AggOp::Quantile, &[1.0, 2.0], Some(f64::NAN)).is_nan());
+        assert_eq!(
+            compute_agg(AggOp::Quantile, &[1.0, 2.0, 3.0], Some(-0.1)),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            compute_agg(AggOp::Quantile, &[1.0, 2.0, 3.0], Some(f64::NEG_INFINITY)),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            compute_agg(AggOp::Quantile, &[1.0, 2.0, 3.0], Some(1.5)),
+            f64::INFINITY
+        );
+        assert_eq!(
+            compute_agg(AggOp::Quantile, &[1.0, 2.0, 3.0], Some(f64::INFINITY)),
+            f64::INFINITY
+        );
+        assert_eq!(
+            compute_agg(AggOp::Quantile, &[f64::INFINITY], Some(0.5)),
+            f64::INFINITY
+        );
+        assert_eq!(
+            compute_agg(AggOp::Quantile, &[10.0, 20.0, 30.0], Some(0.5)),
+            20.0
+        );
+        assert_eq!(
+            compute_agg(AggOp::Quantile, &[10.0, 20.0, 30.0], Some(1.0)),
+            30.0
+        );
+        let _ = compute_agg(AggOp::Quantile, &[1.0, f64::NAN, 3.0], Some(0.5));
     }
 }
