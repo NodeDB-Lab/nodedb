@@ -6,11 +6,20 @@ use super::index_prefilter::apply_vector_index_prefilter;
 use super::payload::apply_vector_payload;
 use super::pk_prefilter::apply_vector_pk_prefilter;
 use crate::error::Result;
-use crate::functions::registry::FunctionRegistry;
+use crate::functions::registry::{FunctionRegistry, SearchTrigger};
+use crate::parser::normalize::normalize_ident;
 use crate::planner::aggregate_cp_wrap::wrap_aggregate_cp_items;
 use crate::planner::join::distinct_on::{SelectDistinct, select_distinct};
+use crate::planner::search_tail::{
+    HybridBaseCall, HybridMode, SelectSearchCall, lift_search_computed_with_calls,
+};
 use crate::planner::select::array_cell_geom::rewrite_cell_read_query;
+use crate::planner::select::entry_ann::parse_ann_options;
 use crate::planner::select::grouped_distinct::distinct_over_groups;
+use crate::planner::select::helpers::{
+    extract_column_name, extract_float, extract_float_array, extract_func_args,
+    extract_string_literal, metric_from_func_name,
+};
 use crate::planner::select::limit::apply_limit;
 use crate::planner::select::order_by::{
     StarColumns, apply_order_by, expand_group_by_all, expand_grouped_stars,
@@ -19,10 +28,12 @@ use crate::planner::select::order_by::{
 use crate::planner::select::query_tail::QueryTail;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
 use crate::planner::select::select_stmt::{has_aggregation, plan_select};
+use crate::planner::select::text_call::{resolve_table_column, resolve_text_call};
 use crate::planner::subquery::{holds_select_list_scalar, name_scalar_sort_keys};
+use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::temporal::TemporalScope;
-use crate::types::{Projection, SqlCatalog, SqlPlan};
-use sqlparser::ast::{Query, Select};
+use crate::types::{Projection, SqlCatalog, SqlDataType, SqlPlan};
+use sqlparser::ast::{self, FunctionArgOperator, Query, Select};
 
 pub(super) fn plan_select_query(
     query: &Query,
@@ -182,7 +193,8 @@ pub(super) fn plan_select_query(
     let plan = apply_limit(plan, &tail)?;
     // A search plan evaluates no expression. Its computed items move to a
     // tail now that the search holds its own ORDER BY and LIMIT bound.
-    let plan = crate::planner::search_tail::lift_search_computed(plan, functions);
+    let calls = extract_select_search_calls(&select.projection, &scope, functions);
+    let plan = lift_search_computed_with_calls(plan, functions, &calls);
     // ORDER BY and LIMIT sit on the aggregate by now, so the wrap
     // only restates the output columns around it. A DISTINCT tail over the
     // groups restates them already, as does the tail over joined scalars.
@@ -190,6 +202,289 @@ pub(super) fn plan_select_query(
         return Ok(plan);
     }
     wrap_aggregate_cp_items(plan, &select.projection, grouped, functions, &scope)
+}
+
+fn select_default_vector_field(table: Option<&ResolvedTable>) -> Option<String> {
+    let Some(table) = table else {
+        return Some(String::new());
+    };
+    if let Some(vp) = &table.info.vector_primary {
+        return Some(vp.vector_field.clone());
+    }
+    let mut cols = table
+        .info
+        .columns
+        .iter()
+        .filter(|c| matches!(c.data_type, SqlDataType::Vector(_)))
+        .map(|c| c.name.as_str());
+    match (cols.next(), cols.next()) {
+        (None, _) => Some(String::new()),
+        (Some(only), None) => Some(only.to_owned()),
+        (Some(_), Some(_)) => None,
+    }
+}
+
+fn extract_select_search_calls(
+    items: &[ast::SelectItem],
+    scope: &TableScope,
+    functions: &FunctionRegistry,
+) -> Vec<Option<SelectSearchCall>> {
+    let table = scope.single_table();
+    let default_vec = select_default_vector_field(table);
+    items
+        .iter()
+        .map(|item| {
+            let expr = match item {
+                ast::SelectItem::UnnamedExpr(e)
+                | ast::SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => return None,
+            };
+            extract_search_call_expr(expr, table, default_vec.as_deref(), functions)
+        })
+        .collect()
+}
+
+fn func_call_name(func: &ast::Function) -> String {
+    func.name
+        .0
+        .iter()
+        .map(|p| match p {
+            ast::ObjectNamePart::Identifier(ident) => normalize_ident(ident),
+            _ => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn func_list_args(func: &ast::Function) -> Option<&[ast::FunctionArg]> {
+    match &func.args {
+        ast::FunctionArguments::List(list) if list.duplicate_treatment.is_none() => {
+            Some(&list.args)
+        }
+        _ => None,
+    }
+}
+
+fn has_named_args(args: &[ast::FunctionArg]) -> bool {
+    args.iter()
+        .any(|a| !matches!(a, ast::FunctionArg::Unnamed(_)))
+}
+
+fn extract_search_call_expr(
+    mut expr: &ast::Expr,
+    table: Option<&ResolvedTable>,
+    default_vector_field: Option<&str>,
+    functions: &FunctionRegistry,
+) -> Option<SelectSearchCall> {
+    while let ast::Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    let ast::Expr::Function(func) = expr else {
+        return None;
+    };
+    let name = func_call_name(func);
+    let raw_args = func_list_args(func)?;
+    let args = extract_func_args(func).ok()?;
+    match functions.search_trigger(&name) {
+        SearchTrigger::VectorSearch => {
+            let ann_options = parse_ann_options(raw_args).ok()?;
+            let (field, query_arg) = match args.as_slice() {
+                [ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)] | [] => return None,
+                [query] => (default_vector_field?.to_string(), query),
+                [column, query, ..] => {
+                    let field = match table {
+                        Some(t) => resolve_table_column(column, t).ok().flatten()?,
+                        None => extract_column_name(column).ok()?,
+                    };
+                    (field, query)
+                }
+            };
+            Some(SelectSearchCall::Vector {
+                field,
+                query_vector: extract_float_array(query_arg).ok()?,
+                metric: metric_from_func_name(&name),
+                ann_options,
+            })
+        }
+        SearchTrigger::MultiVectorSearch => {
+            if has_named_args(raw_args) {
+                return None;
+            }
+            let query_arg = match args.as_slice() {
+                [query]
+                | [
+                    ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_),
+                    query,
+                ] => query,
+                _ => return None,
+            };
+            Some(SelectSearchCall::MultiVector {
+                query_vector: extract_float_array(query_arg).ok()?,
+            })
+        }
+        SearchTrigger::SparseSearch => {
+            if has_named_args(raw_args) || args.len() != 2 {
+                return None;
+            }
+            let field = extract_column_name(&args[0]).ok()?;
+            let lit = extract_string_literal(&args[1]).ok()?;
+            let parsed = nodedb_types::SparseVector::parse_literal(&lit).ok()?;
+            Some(SelectSearchCall::Sparse {
+                field,
+                query_entries: parsed.entries().to_vec(),
+            })
+        }
+        SearchTrigger::TextSearch | SearchTrigger::TextMatch => {
+            let call = resolve_text_call(&name, func, table?).ok()?;
+            Some(SelectSearchCall::Text {
+                field: call.field,
+                query: call.query,
+                mode: call.options.params.mode,
+                fuzzy: call.options.params.fuzzy,
+            })
+        }
+        SearchTrigger::HybridSearch => {
+            if has_named_args(raw_args) {
+                return None;
+            }
+            extract_hybrid_call(&args, table?, functions)
+        }
+        _ => None,
+    }
+}
+
+fn extract_hybrid_call(
+    args: &[ast::Expr],
+    table: &ResolvedTable,
+    functions: &FunctionRegistry,
+) -> Option<SelectSearchCall> {
+    if args.len() < 2 {
+        return None;
+    }
+    let ast::Expr::Function(vf) = &args[0] else {
+        return None;
+    };
+    if functions.search_trigger(&func_call_name(vf)) != SearchTrigger::VectorSearch {
+        return None;
+    }
+    let v_raw = func_list_args(vf)?;
+    if has_named_args(v_raw) {
+        return None;
+    }
+    let v_args = extract_func_args(vf).ok()?;
+    let [v_col, v_query] = v_args.as_slice() else {
+        return None;
+    };
+    let vector_field = resolve_table_column(v_col, table).ok().flatten()?;
+    let query_vector = extract_float_array(v_query).ok()?;
+
+    let ast::Expr::Function(tf) = &args[1] else {
+        return None;
+    };
+    let t_name = func_call_name(tf);
+    if functions.search_trigger(&t_name) != SearchTrigger::TextSearch {
+        return None;
+    }
+    let text = resolve_text_call(&t_name, tf, table).ok()?;
+
+    let base = HybridBaseCall {
+        vector_field,
+        query_vector,
+        text_field: text.field,
+        query_text: text.query,
+        mode: text.options.params.mode,
+        fuzzy: text.options.params.fuzzy,
+    };
+    if matches!(args.get(2), Some(ast::Expr::Function(_))) {
+        if args.len() != 3 && args.len() != 6 {
+            return None;
+        }
+        let ast::Expr::Function(gf) = &args[2] else {
+            return None;
+        };
+        if functions.search_trigger(&func_call_name(gf)) != SearchTrigger::GraphSearch {
+            return None;
+        }
+        let (seed, depth, label) = extract_graph_call_args(gf)?;
+        let rrf_k = (rrf_k_at(args, 3)?, rrf_k_at(args, 4)?, rrf_k_at(args, 5)?);
+        Some(SelectSearchCall::Hybrid(
+            base,
+            HybridMode::Triple {
+                graph_seed_id: seed,
+                graph_depth: depth,
+                graph_edge_label: label,
+                rrf_k,
+            },
+        ))
+    } else if args.len() <= 4 {
+        let (k1, k2) = (rrf_k_at(args, 2)?, rrf_k_at(args, 3)?);
+        Some(SelectSearchCall::Hybrid(
+            base,
+            HybridMode::Two {
+                vector_weight: k2 as f32 / (k1 as f32 + k2 as f32),
+            },
+        ))
+    } else {
+        None
+    }
+}
+
+fn rrf_k_at(args: &[ast::Expr], index: usize) -> Option<f64> {
+    match args.get(index) {
+        None => Some(60.0),
+        Some(expr) => extract_float(expr)
+            .ok()
+            .filter(|k| k.is_finite() && *k > 0.0),
+    }
+}
+
+fn extract_graph_call_args(func: &ast::Function) -> Option<(String, usize, Option<String>)> {
+    let raw = func_list_args(func)?;
+    let (mut pos, mut depth, mut label) = (Vec::new(), None, None);
+    for arg in raw {
+        let (key, val, op) = match arg {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) if pos.len() < 2 => {
+                pos.push(e);
+                continue;
+            }
+            ast::FunctionArg::Named {
+                name,
+                arg,
+                operator,
+            } => (name.value.to_ascii_lowercase(), arg, operator),
+            ast::FunctionArg::ExprNamed {
+                name: ast::Expr::Identifier(id),
+                arg,
+                operator,
+            } => (id.value.to_ascii_lowercase(), arg, operator),
+            _ => return None,
+        };
+        let (true, ast::FunctionArgExpr::Expr(v)) = (*op == FunctionArgOperator::RightArrow, val)
+        else {
+            return None;
+        };
+        match key.as_str() {
+            "depth" if depth.is_none() => {
+                let ast::Expr::Value(val) = v else {
+                    return None;
+                };
+                let ast::Value::Number(n, _) = &val.value else {
+                    return None;
+                };
+                depth = Some(n.parse::<usize>().ok().filter(|&n| n > 0)?);
+            }
+            "label" if label.is_none() => label = Some(extract_string_literal(v).ok()?),
+            _ => return None,
+        }
+    }
+    let [_, seed] = pos.as_slice() else {
+        return None;
+    };
+    Some((
+        extract_string_literal(seed).ok()?,
+        depth.unwrap_or(1),
+        label,
+    ))
 }
 
 #[cfg(test)]
@@ -1212,6 +1507,151 @@ mod tests {
                 } if name == "distance" && alias == "d"
             )),
             "the tail reads the distance by its row key: {projection:?}"
+        );
+    }
+
+    #[test]
+    fn non_equivalent_select_search_calls_compute_independently_instead_of_reusing_order_by_score()
+    {
+        for (label, select_call, order_call) in [
+            (
+                "different_query_vector",
+                "vector_distance(embedding, ARRAY[0.0, 1.0])",
+                "vector_distance(embedding, ARRAY[1.0, 0.0])",
+            ),
+            (
+                "different_metric",
+                "vector_cosine_distance(embedding, ARRAY[1.0, 0.0])",
+                "vector_distance(embedding, ARRAY[1.0, 0.0])",
+            ),
+            (
+                "different_ann_options",
+                "vector_distance(embedding, ARRAY[1.0, 0.0], ef_search => 50)",
+                "vector_distance(embedding, ARRAY[1.0, 0.0], ef_search => 100)",
+            ),
+        ] {
+            let sql = format!(
+                "SELECT id, {select_call} AS d FROM embeddings ORDER BY {order_call} LIMIT 5"
+            );
+            let plan = plan_select_sql(&sql);
+            let SqlPlan::Subquery {
+                input, projection, ..
+            } = plan
+            else {
+                panic!("{label}: expected Subquery tail, got {plan:?}");
+            };
+            assert!(
+                matches!(input.as_ref(), SqlPlan::VectorSearch { .. }),
+                "{label}: expected VectorSearch body"
+            );
+            let has_computed_fn = projection.iter().any(|p| {
+                matches!(
+                    p,
+                    Projection::Computed {
+                        expr: SqlExpr::Function { .. },
+                        alias,
+                    } if alias == "d"
+                )
+            });
+            assert!(
+                has_computed_fn,
+                "{label}: expected non-equivalent SELECT call to evaluate in tail, got {projection:?}"
+            );
+        }
+
+        // Different BM25 options in SELECT vs ORDER BY must not collide onto one
+        // alias: TextSearch computes both scores separately, and ORDER BY sorts
+        // on its own score column while SELECT returns `s`.
+        let text_plan = plan_select_sql(
+            "SELECT id, bm25_score(body, 'x', mode => 'and') AS s \
+             FROM docs ORDER BY bm25_score(body, 'x', mode => 'or') DESC LIMIT 5",
+        );
+        let SqlPlan::Subquery {
+            input,
+            projection,
+            sort_keys,
+            limit,
+            ..
+        } = text_plan
+        else {
+            panic!("expected outer sort Subquery for non-equivalent bm25_score options");
+        };
+        assert_eq!(limit, Some(5));
+        let SqlPlan::TextSearch(ts) = input.as_ref() else {
+            panic!("expected TextSearch body carrying both score columns, got {input:?}");
+        };
+        assert_eq!(
+            ts.scores.len(),
+            2,
+            "expected distinct SELECT and ORDER BY scores: {:?}",
+            ts.scores
+        );
+        assert!(ts.scores.iter().any(|sc| {
+            sc.alias == "s" && sc.mode == QueryMode::And && !sc.fuzzy && sc.query == "x"
+        }));
+        let order_score = ts
+            .scores
+            .iter()
+            .find(|sc| sc.mode == QueryMode::Or && !sc.fuzzy && sc.query == "x")
+            .expect("ORDER BY score column present");
+        assert_ne!(order_score.alias, "s");
+        assert!(matches!(
+            &sort_keys[0].expr,
+            SqlExpr::Column { table: None, name } if name == &order_score.alias
+        ));
+        assert!(projection.iter().any(|p| matches!(
+            p,
+            Projection::Computed {
+                expr: SqlExpr::Column { table: None, name },
+                alias,
+            } if name == "s" && alias == "s"
+        )));
+
+        let sparse_plan = plan_select_sql(
+            "SELECT id, sparse_score(terms, '{3: 1.0}') AS d \
+             FROM embeddings ORDER BY sparse_score(terms, '{3: 2.0}') DESC LIMIT 5",
+        );
+        let SqlPlan::Subquery {
+            input, projection, ..
+        } = sparse_plan
+        else {
+            panic!("expected Subquery tail for non-equivalent sparse_score query");
+        };
+        assert!(matches!(input.as_ref(), SqlPlan::SparseSearch { .. }));
+        assert!(
+            projection.iter().any(|p| matches!(
+                p,
+                Projection::Computed {
+                    expr: SqlExpr::Function { name, .. },
+                    alias,
+                } if name == "sparse_score" && alias == "d"
+            )),
+            "non-equivalent sparse call must compute independently: {projection:?}"
+        );
+
+        let hybrid_plan = plan_select_sql(
+            "SELECT id, rrf_score(vector_distance(emb, ARRAY[1.0, 0.0]), bm25_score(title, 'rust'), 30, 10) AS s \
+             FROM docs ORDER BY rrf_score(vector_distance(emb, ARRAY[1.0, 0.0]), bm25_score(title, 'rust'), 60, 60) DESC LIMIT 5",
+        );
+        let SqlPlan::Subquery {
+            input, projection, ..
+        } = hybrid_plan
+        else {
+            panic!("expected Subquery tail for non-equivalent rrf_score weights");
+        };
+        assert!(matches!(
+            input.as_ref(),
+            SqlPlan::HybridSearch(h) if h.score_alias.is_none()
+        ));
+        assert!(
+            projection.iter().any(|p| matches!(
+                p,
+                Projection::Computed {
+                    expr: SqlExpr::Function { name, .. },
+                    alias,
+                } if name == "rrf_score" && alias == "s"
+            )),
+            "non-equivalent hybrid weights must not bind to score key: {projection:?}"
         );
     }
 }
