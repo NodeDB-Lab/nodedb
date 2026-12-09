@@ -2,21 +2,39 @@
 
 //! Document engine plan builders.
 
-use nodedb_types::CollectionType;
-use nodedb_types::QualifiedCollection;
+use crate::bridge::scan_filter::{FilterOp, ScanFilter};
 use nodedb_types::columnar::ColumnarProfile;
 use nodedb_types::protocol::TextFields;
+use nodedb_types::{CollectionType, QualifiedCollection, Value};
 
 use crate::bridge::envelope::PhysicalPlan;
-use nodedb_physical::physical_plan::{DocumentOp, KvOp, TimeseriesOp};
+use nodedb_physical::physical_plan::{
+    CrdtOp, CrdtWriteVerb, DocumentOp, KvOp, TimeseriesOp, UpdateValue, ValidTimeBounds,
+    ValidTimeChange, encode_fields_body,
+};
 
 use super::super::DispatchCtx;
-use super::document_crdt::{CrdtPut, collection_is_crdt, crdt_delete_plan, crdt_put_plan};
+use super::document_crdt::{
+    CrdtPut, collection_is_crdt, crdt_delete_plan, crdt_put_plan, refuse_crdt_set_write,
+};
 use super::document_identity::BodyIdentity;
 use super::document_valid_time::{
     KV_PUT, TIMESERIES_PUT, document_put_valid_time, refuse_put_bounds,
 };
 use super::{collection_type, declared_primary_key, require_doc_id};
+
+fn bad_req(detail: impl Into<String>) -> crate::Error {
+    crate::Error::BadRequest {
+        detail: detail.into(),
+    }
+}
+
+fn msgpack_err(detail: String) -> crate::Error {
+    crate::Error::Serialization {
+        format: "msgpack".into(),
+        detail,
+    }
+}
 
 pub(crate) async fn build_point_get(
     ctx: &DispatchCtx<'_>,
@@ -32,18 +50,12 @@ pub(crate) async fn build_point_get(
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
         })),
-        Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => {
-            Err(crate::Error::BadRequest {
-                detail: "PointGet not supported on timeseries collections \
-                         (use SQL SELECT with time range)"
-                    .to_string(),
-            })
-        }
-        Some(CollectionType::Columnar(_)) => Err(crate::Error::BadRequest {
-            detail: "PointGet not supported on columnar collections \
-                     (use SQL SELECT with filters)"
-                .to_string(),
-        }),
+        Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => Err(bad_req(
+            "PointGet not supported on timeseries collections (use SQL SELECT with time range)",
+        )),
+        Some(CollectionType::Columnar(_)) => Err(bad_req(
+            "PointGet not supported on columnar collections (use SQL SELECT with filters)",
+        )),
         Some(CollectionType::Document(_)) | None => {
             let pk_bytes = doc_id.as_bytes().to_vec();
             let surrogate = super::helpers::existing_surrogate(ctx, collection, &pk_bytes).await?;
@@ -66,10 +78,9 @@ pub(crate) async fn build_point_put(
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
     let doc_id = require_doc_id(fields)?;
-    let value = fields.data.clone().unwrap_or_default();
+    let raw_data = fields.data.as_deref().unwrap_or_default();
     let coll_type = collection_type(ctx, collection)?;
     let declared_key = declared_primary_key(ctx, collection)?;
-    let body_identity = BodyIdentity::of(coll_type.as_ref(), declared_key.clone());
     match coll_type {
         Some(CollectionType::KeyValue(_)) => {
             refuse_put_bounds(collection, KV_PUT, fields)?;
@@ -80,7 +91,7 @@ pub(crate) async fn build_point_put(
                 // Resolved from the catalog before the write is journaled.
                 declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
                 key,
-                value,
+                value: raw_data.to_vec(),
                 ttl_ms: 0,
                 surrogate,
                 rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
@@ -91,7 +102,7 @@ pub(crate) async fn build_point_put(
         }
         Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => {
             refuse_put_bounds(collection, TIMESERIES_PUT, fields)?;
-            let json_str = String::from_utf8_lossy(&value);
+            let json_str = String::from_utf8_lossy(raw_data);
             let ilp_line = format!("{collection} value={json_str}\n");
             // The line's own surrogate keys its staged row, so a read later in
             // the same transaction observes it.
@@ -115,33 +126,19 @@ pub(crate) async fn build_point_put(
                 rls_filters: Vec::new(),
             }))
         }
-        Some(CollectionType::Columnar(_)) => Err(crate::Error::BadRequest {
-            detail: "PointPut not supported on columnar collections \
-                     (use SQL INSERT)"
-                .to_string(),
-        }),
+        Some(CollectionType::Columnar(_)) => Err(bad_req(
+            "PointPut not supported on columnar collections (use SQL INSERT)",
+        )),
         Some(CollectionType::Document(_)) | None => {
-            super::generated_gate::refuse_generated_body(ctx, collection, &value)?;
-            let valid_time = document_put_valid_time(ctx, collection, fields, &value)?;
+            super::generated_gate::refuse_generated_body(ctx, collection, raw_data)?;
+            let valid_time = document_put_valid_time(ctx, collection, fields, raw_data)?;
             if collection_is_crdt(ctx, collection)? {
-                let pk_bytes = doc_id.as_bytes().to_vec();
-                let surrogate =
-                    super::helpers::assign_surrogate(ctx, collection, &pk_bytes).await?;
-                return crdt_put_plan(
-                    ctx,
-                    CrdtPut {
-                        collection,
-                        document_id: doc_id,
-                        body: &value,
-                        declared_primary_key: declared_key,
-                        surrogate,
-                        valid_time,
-                    },
-                );
+                return crdt_put(ctx, collection, doc_id, raw_data, declared_key, valid_time).await;
             }
             // The stored body names the document id under its identity
             // column, so the row's stored identity is the id this put keys.
-            let value = body_identity.apply(collection, &value, &doc_id)?;
+            let value = BodyIdentity::of(coll_type.as_ref(), declared_key)
+                .apply(collection, raw_data, &doc_id)?;
             let pk_bytes = doc_id.as_bytes().to_vec();
             let surrogate = super::helpers::assign_surrogate(ctx, collection, &pk_bytes).await?;
             Ok(PhysicalPlan::Document(DocumentOp::PointPut {
@@ -179,18 +176,13 @@ pub(crate) async fn build_point_delete(
             rls_filters: Vec::new(),
             provenance: None,
         })),
-        Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => {
-            Err(crate::Error::BadRequest {
-                detail: "PointDelete not supported on timeseries collections \
-                         (append-only; use retention policies)"
-                    .to_string(),
-            })
-        }
-        Some(CollectionType::Columnar(_)) => Err(crate::Error::BadRequest {
-            detail: "PointDelete not supported on columnar collections \
-                     (append-only)"
-                .to_string(),
-        }),
+        Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => Err(bad_req(
+            "PointDelete not supported on timeseries collections \
+             (append-only; use retention policies)",
+        )),
+        Some(CollectionType::Columnar(_)) => Err(bad_req(
+            "PointDelete not supported on columnar collections (append-only)",
+        )),
         Some(CollectionType::Document(_)) | None => {
             // A row of an edge-bearing collection is also a graph node. Its
             // delete is a `BulkDelete` on its key, so the edge reconnaissance
@@ -228,23 +220,19 @@ fn edge_bearing_key_delete(
     collection: &str,
     doc_id: String,
 ) -> crate::Result<PhysicalPlan> {
-    use crate::bridge::scan_filter::{FilterOp, ScanFilter};
     let declared_primary_key = declared_primary_key(ctx, collection)?;
     let filter = ScanFilter {
         field: declared_primary_key
             .clone()
             .unwrap_or_else(|| nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string()),
         op: FilterOp::Eq,
-        value: nodedb_types::Value::String(doc_id),
+        value: Value::String(doc_id),
         clauses: Vec::new(),
         expr: None,
     };
     let key_filters: Vec<ScanFilter> = std::iter::once(filter).collect();
-    let filters =
-        zerompk::to_msgpack_vec(&key_filters).map_err(|e| crate::Error::Serialization {
-            format: "msgpack".into(),
-            detail: format!("key delete filter encode: {e}"),
-        })?;
+    let filters = zerompk::to_msgpack_vec(&key_filters)
+        .map_err(|e| msgpack_err(format!("key delete filter encode: {e}")))?;
     Ok(PhysicalPlan::Document(DocumentOp::BulkDelete {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
         filters,
@@ -267,11 +255,8 @@ pub(crate) async fn build_range_scan(
 ) -> crate::Result<PhysicalPlan> {
     let field = fields
         .field
-        .as_ref()
-        .ok_or_else(|| crate::Error::BadRequest {
-            detail: "missing 'field'".to_string(),
-        })?
-        .clone();
+        .clone()
+        .ok_or_else(|| bad_req("missing 'field'"))?;
     let limit = super::requested_limit(fields)?;
     Ok(PhysicalPlan::Document(DocumentOp::RangeScan {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
@@ -289,16 +274,13 @@ pub(crate) async fn build_batch_insert(
     fields: &TextFields,
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
+    refuse_crdt_set_write(ctx, collection, "a native batch insert")?;
     let batch_docs = fields
         .documents
         .as_ref()
-        .ok_or_else(|| crate::Error::BadRequest {
-            detail: "missing 'documents' array for batch insert".to_string(),
-        })?;
+        .ok_or_else(|| bad_req("missing 'documents' array for batch insert"))?;
     if batch_docs.is_empty() {
-        return Err(crate::Error::BadRequest {
-            detail: "documents array is empty".to_string(),
-        });
+        return Err(bad_req("documents array is empty"));
     }
     // Every row's identity in one batch at the collection's home.
     let pks: Vec<&[u8]> = batch_docs.iter().map(|d| d.id.as_bytes()).collect();
@@ -311,18 +293,18 @@ pub(crate) async fn build_batch_insert(
     for d in batch_docs {
         // Each document is a native object, so every field keeps its exact
         // type into storage.
-        if !matches!(d.fields, nodedb_types::Value::Object(_)) {
-            return Err(crate::Error::BadRequest {
-                detail: format!(
-                    "batch document '{}': fields hold {}, expected an object",
-                    d.id,
-                    d.fields.type_name()
-                ),
-            });
+        if !matches!(d.fields, Value::Object(_)) {
+            let ty = d.fields.type_name();
+            return Err(bad_req(format!(
+                "batch document '{}': fields hold {ty}, expected an object",
+                d.id
+            )));
         }
-        let body = zerompk::to_msgpack_vec(&d.fields).map_err(|e| crate::Error::Serialization {
-            format: "msgpack".into(),
-            detail: format!("batch document '{}': native body encode failed: {e}", d.id),
+        let body = zerompk::to_msgpack_vec(&d.fields).map_err(|e| {
+            msgpack_err(format!(
+                "batch document '{}': native body encode failed: {e}",
+                d.id
+            ))
         })?;
         super::generated_gate::refuse_generated_body(ctx, collection, &body)?;
         let value_bytes = body_identity.apply(collection, &body, &d.id)?;
@@ -332,10 +314,7 @@ pub(crate) async fn build_batch_insert(
         collection: QualifiedCollection::new(ctx.database_id(), collection),
         // The native text protocol carries no valid time: each row is
         // valid for all time.
-        valid_times: vec![
-            nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME;
-            documents.len()
-        ],
+        valid_times: vec![ValidTimeBounds::ALL_TIME; documents.len()],
         documents,
         // A batch insert inserts: a key already stored is refused.
         if_absent: false,
@@ -355,19 +334,16 @@ pub(crate) async fn build_update(
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
     let doc_id = require_doc_id(fields)?;
-    let updates: Vec<(String, nodedb_physical::physical_plan::UpdateValue)> = fields
+    let raw_updates = fields
         .updates
         .as_ref()
-        .ok_or_else(|| crate::Error::BadRequest {
-            detail: "missing 'updates'".to_string(),
-        })?
+        .ok_or_else(|| bad_req("missing 'updates'"))?;
+    if collection_is_crdt(ctx, collection)? {
+        return crdt_update(ctx, collection, doc_id, raw_updates).await;
+    }
+    let updates: Vec<(String, UpdateValue)> = raw_updates
         .iter()
-        .map(|(f, b)| {
-            (
-                f.clone(),
-                nodedb_physical::physical_plan::UpdateValue::Literal(b.clone()),
-            )
-        })
+        .map(|(f, b)| (f.clone(), UpdateValue::Literal(b.clone())))
         .collect();
     let pk_bytes = doc_id.as_bytes().to_vec();
     let surrogate = super::helpers::existing_surrogate(ctx, collection, &pk_bytes).await?;
@@ -386,7 +362,7 @@ pub(crate) async fn build_update(
         declared_primary_key: declared_primary_key(ctx, collection)?,
         // The native text protocol carries no valid time: the row keeps its
         // interval.
-        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
+        valid_time: ValidTimeChange::default(),
     }))
 }
 
@@ -406,8 +382,7 @@ pub(crate) async fn build_scan(
         Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => {
             return super::timeseries::build_scan(ctx, fields, collection).await;
         }
-        Some(CollectionType::Columnar(ColumnarProfile::Plain))
-        | Some(CollectionType::Columnar(ColumnarProfile::Spatial { .. })) => {
+        Some(CollectionType::Columnar(_)) => {
             return super::columnar::build_scan(ctx, fields, collection).await;
         }
         Some(CollectionType::Document(_)) | None => {}
@@ -437,13 +412,22 @@ pub(crate) async fn build_upsert(
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
     let doc_id = require_doc_id(fields)?;
-    let value = fields.data.clone().unwrap_or_default();
-    super::generated_gate::refuse_generated_body(ctx, collection, &value)?;
-    let value = BodyIdentity::of(
-        collection_type(ctx, collection)?.as_ref(),
-        declared_primary_key(ctx, collection)?,
-    )
-    .apply(collection, &value, &doc_id)?;
+    let value = fields.data.as_deref().unwrap_or_default();
+    super::generated_gate::refuse_generated_body(ctx, collection, value)?;
+    let declared_key = declared_primary_key(ctx, collection)?;
+    if collection_is_crdt(ctx, collection)? {
+        return crdt_put(
+            ctx,
+            collection,
+            doc_id,
+            value,
+            declared_key,
+            ValidTimeChange::default(),
+        )
+        .await;
+    }
+    let value = BodyIdentity::of(collection_type(ctx, collection)?.as_ref(), declared_key)
+        .apply(collection, value, &doc_id)?;
     let surrogate = super::helpers::assign_surrogate(ctx, collection, doc_id.as_bytes()).await?;
     Ok(PhysicalPlan::Document(DocumentOp::Upsert {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
@@ -461,6 +445,360 @@ pub(crate) async fn build_upsert(
         // No valid time: an absent key stores all time, a stored key keeps
         // its interval.
         valid_time: None,
-        on_conflict_valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
+        on_conflict_valid_time: ValidTimeChange::default(),
     }))
+}
+
+/// Build a full-replace CRDT row write for native put and upsert.
+async fn crdt_put(
+    ctx: &DispatchCtx<'_>,
+    collection: &str,
+    doc_id: String,
+    body: &[u8],
+    declared_primary_key: Option<String>,
+    valid_time: ValidTimeChange,
+) -> crate::Result<PhysicalPlan> {
+    let surrogate = super::helpers::assign_surrogate(ctx, collection, doc_id.as_bytes()).await?;
+    crdt_put_plan(
+        ctx,
+        CrdtPut {
+            collection,
+            document_id: doc_id,
+            body,
+            declared_primary_key,
+            surrogate,
+            valid_time,
+        },
+    )
+}
+
+/// Build a partial-merge CRDT row update for a native field update.
+async fn crdt_update(
+    ctx: &DispatchCtx<'_>,
+    collection: &str,
+    doc_id: String,
+    raw_updates: &[(String, Vec<u8>)],
+) -> crate::Result<PhysicalPlan> {
+    let declared_pk = declared_primary_key(ctx, collection)?;
+    let id_col = declared_pk
+        .as_deref()
+        .unwrap_or(nodedb_types::DEFAULT_IDENTITY_COLUMN);
+    let mut field_map = std::collections::HashMap::with_capacity(raw_updates.len());
+    for (field, bytes) in raw_updates {
+        let val = nodedb_types::value_from_msgpack(bytes)
+            .map_err(|e| bad_req(format!("update field '{field}': {e}")))?;
+        if field == id_col
+            && nodedb_types::value_to_pk_string(&val).as_deref() != Some(doc_id.as_str())
+        {
+            let constraint = if declared_pk.is_some() && matches!(val, Value::Null) {
+                "not_null"
+            } else {
+                "primary_key_immutable"
+            };
+            return Err(crate::Error::RejectedConstraint {
+                collection: collection.to_string(),
+                constraint: constraint.to_string(),
+                detail: format!("cannot change primary key '{id_col}' of '{collection}'"),
+            });
+        }
+        field_map.insert(field.clone(), val);
+    }
+    let encoded = encode_fields_body(&field_map)
+        .map_err(|e| msgpack_err(format!("document '{doc_id}': {e}")))?;
+    super::generated_gate::refuse_generated_body(ctx, collection, &encoded)?;
+    let surrogate = super::helpers::assign_surrogate(ctx, collection, doc_id.as_bytes()).await?;
+    Ok(PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+        collection: QualifiedCollection::new(ctx.database_id(), collection),
+        document_id: doc_id,
+        fields: encoded,
+        surrogate,
+        partial: true,
+        verb: CrdtWriteVerb::Update,
+        valid_time: ValidTimeChange::default(),
+        returning: None,
+        rls_filters: Vec::new(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::planner::context::QueryContext;
+    use crate::control::security::catalog::StoredCollection;
+    use crate::control::security::catalog::collection_constraints::FieldDefinition;
+    use crate::control::security::identity::{
+        AuthMethod, AuthenticatedIdentity, DatabaseSet, Role,
+    };
+    use crate::control::security::request_scope::RequestAuthScope;
+    use crate::control::security::risk::RiskConfig;
+    use crate::control::server::shared::session::SessionStore;
+    use crate::control::state::SharedState;
+    use crate::types::{DatabaseId, TenantId};
+    use crate::wal::WalManager;
+    use nodedb_physical::physical_plan::decode_fields_body;
+    use nodedb_types::protocol::BatchDocument;
+    use nodedb_types::{CollectionKey, Surrogate};
+
+    use super::*;
+
+    struct TestFixture {
+        state: Arc<SharedState>,
+        identity: AuthenticatedIdentity,
+        query_ctx: QueryContext,
+        sessions: SessionStore,
+        peer_addr: std::net::SocketAddr,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TestFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = Arc::new(
+                WalManager::open_for_testing(&dir.path().join("doc-plan.wal")).expect("wal"),
+            );
+            let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+            let state = SharedState::new_with_risk_config(dispatcher, wal, RiskConfig::default())
+                .expect("shared state");
+            {
+                let catalog = state.credentials.catalog();
+                let plain = StoredCollection::stamped_for_test(1, "plain", "owner");
+                catalog
+                    .put_collection(DatabaseId::DEFAULT, &plain)
+                    .expect("put plain");
+
+                let mut crdt = StoredCollection::stamped_for_test(1, "crdt_coll", "owner");
+                crdt.crdt = true;
+                catalog
+                    .put_collection(DatabaseId::DEFAULT, &crdt)
+                    .expect("put crdt");
+
+                let mut crdt_gen = StoredCollection::stamped_for_test(1, "crdt_gen", "owner");
+                crdt_gen.crdt = true;
+                crdt_gen.declared_primary_key = vec!["sku".to_string()];
+                crdt_gen.field_defs.push(FieldDefinition {
+                    name: "tax".to_string(),
+                    field_type: String::new(),
+                    default_expr: String::new(),
+                    value_expr: String::new(),
+                    assert_expr: String::new(),
+                    readonly: false,
+                    sequence_name: None,
+                    is_generated: true,
+                    generated_deps: Vec::new(),
+                });
+                catalog
+                    .put_collection(DatabaseId::DEFAULT, &crdt_gen)
+                    .expect("put crdt_gen");
+            }
+            for coll in ["plain", "crdt_coll", "crdt_gen"] {
+                state
+                    .surrogate_assigner
+                    .bind_many(
+                        CollectionKey::from_bare(DatabaseId::DEFAULT, coll),
+                        TenantId::new(1),
+                        &[(b"d1", Surrogate::new(10)), (b"d2", Surrogate::new(11))],
+                    )
+                    .expect("bind surrogates");
+            }
+            let identity = AuthenticatedIdentity::new_regular(
+                1,
+                "owner",
+                TenantId::new(1),
+                AuthMethod::ApiKey,
+                vec![Role::ReadWrite],
+                Some(DatabaseId::DEFAULT),
+                DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT]),
+            );
+            let query_ctx = QueryContext::for_state_with_lease(&state);
+            let sessions = SessionStore::new();
+            let peer_addr = "127.0.0.1:40000".parse().expect("socket addr");
+            Self {
+                state,
+                identity,
+                query_ctx,
+                sessions,
+                peer_addr,
+                _dir: dir,
+            }
+        }
+
+        fn ctx(&self) -> DispatchCtx<'_> {
+            let scope = RequestAuthScope::for_database(
+                &self.identity,
+                self.state.auth_stores(),
+                DatabaseId::DEFAULT,
+            )
+            .expect("scope");
+            DispatchCtx {
+                state: &self.state,
+                identity: &self.identity,
+                scope,
+                query_ctx: &self.query_ctx,
+                sessions: &self.sessions,
+                peer_addr: &self.peer_addr,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_insert_refuses_crdt_collection_and_keeps_plain_collection() {
+        let fx = TestFixture::new();
+        let ctx = fx.ctx();
+        let fields = TextFields {
+            documents: Some(vec![
+                BatchDocument {
+                    id: "d1".into(),
+                    fields: Value::Object([("name".into(), Value::String("Alice".into()))].into()),
+                },
+                BatchDocument {
+                    id: "d2".into(),
+                    fields: Value::Object([("name".into(), Value::String("Bob".into()))].into()),
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let err = build_batch_insert(&ctx, &fields, "crdt_coll")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::BadRequest { ref detail } if detail.contains("CRDT collection")),
+            "expected BadRequest refusing batch insert on CRDT, got {err:?}"
+        );
+
+        let plan = build_batch_insert(&ctx, &fields, "plain")
+            .await
+            .expect("plain batch insert");
+        assert!(matches!(
+            plan,
+            PhysicalPlan::Document(DocumentOp::BatchInsert { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn update_routes_to_partial_crdt_doc_upsert_and_guards_pk_and_generated() {
+        let fx = TestFixture::new();
+        let ctx = fx.ctx();
+        let title_bytes = nodedb_types::value_to_msgpack(&Value::String("updated".into()))
+            .expect("encode update value");
+        let fields = TextFields {
+            document_id: Some("d1".into()),
+            updates: Some(vec![("title".into(), title_bytes)]),
+            ..Default::default()
+        };
+
+        let crdt_plan = build_update(&ctx, &fields, "crdt_coll")
+            .await
+            .expect("crdt update");
+        match crdt_plan {
+            PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+                document_id,
+                fields: body,
+                surrogate,
+                partial,
+                verb,
+                ..
+            }) => {
+                assert_eq!(document_id, "d1");
+                assert_eq!(surrogate, Surrogate::new(10));
+                assert!(partial);
+                assert_eq!(verb, CrdtWriteVerb::Update);
+                let decoded = decode_fields_body(&body).expect("decode fields");
+                assert_eq!(decoded.get("title"), Some(&Value::String("updated".into())));
+            }
+            other => panic!("expected partial CrdtOp::DocUpsert, got {other:?}"),
+        }
+
+        // Plain collection stays on DocumentOp::PointUpdate.
+        let plain_plan = build_update(&ctx, &fields, "plain")
+            .await
+            .expect("plain update");
+        assert!(matches!(
+            plain_plan,
+            PhysicalPlan::Document(DocumentOp::PointUpdate { .. })
+        ));
+
+        // Changing identity column on CRDT update is refused.
+        let bad_id_bytes =
+            nodedb_types::value_to_msgpack(&Value::String("d2".into())).expect("encode bad pk");
+        let bad_pk = TextFields {
+            document_id: Some("d1".into()),
+            updates: Some(vec![("id".into(), bad_id_bytes)]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_update(&ctx, &bad_pk, "crdt_coll").await,
+            Err(crate::Error::RejectedConstraint { ref constraint, .. }) if constraint == "primary_key_immutable"
+        ));
+
+        // Setting declared PRIMARY KEY to NULL on CRDT update is refused as not_null.
+        let null_pk_bytes = nodedb_types::value_to_msgpack(&Value::Null).expect("encode null pk");
+        let null_pk = TextFields {
+            document_id: Some("d1".into()),
+            updates: Some(vec![("sku".into(), null_pk_bytes)]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_update(&ctx, &null_pk, "crdt_gen").await,
+            Err(crate::Error::RejectedConstraint { ref constraint, .. }) if constraint == "not_null"
+        ));
+
+        // Updating a generated column on CRDT update is refused.
+        let tax_bytes = nodedb_types::value_to_msgpack(&Value::Integer(5)).expect("encode tax");
+        let gen_update = TextFields {
+            document_id: Some("d1".into()),
+            updates: Some(vec![("tax".into(), tax_bytes)]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_update(&ctx, &gen_update, "crdt_gen").await,
+            Err(crate::Error::RejectedConstraint { ref constraint, .. }) if constraint == "generated_always"
+        ));
+    }
+
+    #[tokio::test]
+    async fn upsert_routes_to_full_crdt_doc_upsert() {
+        let fx = TestFixture::new();
+        let ctx = fx.ctx();
+        let body = br#"{"name":"Alice","count":3}"#.to_vec();
+        let fields = TextFields {
+            document_id: Some("d1".into()),
+            data: Some(body),
+            ..Default::default()
+        };
+
+        let crdt_plan = build_upsert(&ctx, &fields, "crdt_coll")
+            .await
+            .expect("crdt upsert");
+        match crdt_plan {
+            PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+                document_id,
+                fields: encoded,
+                surrogate,
+                partial,
+                verb,
+                ..
+            }) => {
+                assert_eq!(document_id, "d1");
+                assert_eq!(surrogate, Surrogate::new(10));
+                assert!(!partial);
+                assert_eq!(verb, CrdtWriteVerb::Upsert);
+                let decoded = decode_fields_body(&encoded).expect("decode fields");
+                assert_eq!(decoded.get("id"), Some(&Value::String("d1".into())));
+                assert_eq!(decoded.get("name"), Some(&Value::String("Alice".into())));
+            }
+            other => panic!("expected full CrdtOp::DocUpsert, got {other:?}"),
+        }
+
+        // Plain collection stays on DocumentOp::Upsert.
+        let plain_plan = build_upsert(&ctx, &fields, "plain")
+            .await
+            .expect("plain upsert");
+        assert!(matches!(
+            plain_plan,
+            PhysicalPlan::Document(DocumentOp::Upsert { .. })
+        ));
+    }
 }
