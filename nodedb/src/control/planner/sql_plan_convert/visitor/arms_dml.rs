@@ -145,7 +145,7 @@ macro_rules! impl_dml_arms_for_convert_visitor {
                 nodedb_sql::types_expr::SqlValue,
                 Vec<(String, nodedb_sql::types_expr::SqlValue)>,
             )],
-            ttl_secs: u64,
+            ttl_secs: &[u64],
             intent: nodedb_sql::types::plan::KvInsertIntent,
             on_conflict_updates: &[(String, nodedb_sql::types_expr::SqlExpr)],
             _returning: Option<&nodedb_sql::types::ResolvedReturning>,

@@ -160,7 +160,39 @@ pub(super) fn decode_arm(
                         declared_columns,
                     },
                     entries,
-                    ttl_ms: *ttl_ms,
+                    entry_ttls_ms: vec![*ttl_ms; entries.len()],
+                    intent: intent.clone(),
+                    surrogates,
+                    returning: ReturningFields {
+                        returning: decode_returning(returning)?,
+                        rls_filters,
+                    },
+                    rls_write_check,
+                },
+            )?
+        }
+        ReplicatedWrite::KvBatchPutEntryTtls {
+            collection,
+            declared_columns,
+            entries,
+            entry_ttls_ms,
+            intent,
+            surrogates,
+            resolved_now_ms: rn,
+            returning,
+            rls_filters,
+            rls_write_check,
+        } => {
+            resolved_now_ms = *rn;
+            kv::batch_put(
+                database_id,
+                BatchPutFields {
+                    target: Target {
+                        collection,
+                        declared_columns,
+                    },
+                    entries,
+                    entry_ttls_ms: entry_ttls_ms.clone(),
                     intent: intent.clone(),
                     surrogates,
                     returning: ReturningFields {
@@ -800,7 +832,7 @@ mod tests {
                 collection: coll,
                 declared_columns: KvDeclaredColumns::none(),
                 entries: vec![(b"k".to_vec(), b"v".to_vec())],
-                ttl_ms: 0,
+                entry_ttls_ms: vec![0],
                 intent: KvBatchIntent::Upsert,
                 surrogates: vec![Surrogate::new(1)],
                 rls_write_check: predicate.clone(),
@@ -819,6 +851,104 @@ mod tests {
                 vec![&predicate],
                 "write predicate must survive Raft roundtrip for {plan:?}"
             );
+        }
+    }
+
+    #[test]
+    fn kv_batch_put_per_entry_ttls_roundtrip_and_resolve_now_ms_when_any_positive() {
+        use nodedb_physical::physical_plan::{KvBatchIntent, KvDeclaredColumns};
+        use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate};
+
+        let coll = QualifiedCollection::new(DatabaseId::DEFAULT, "cache");
+        let tenant = TenantId::new(1);
+        let vshard = VShardId::new(0);
+
+        let mixed = PhysicalPlan::Kv(KvOp::BatchPut {
+            collection: coll.clone(),
+            declared_columns: KvDeclaredColumns::none(),
+            entries: vec![
+                (b"k1".to_vec(), b"v1".to_vec()),
+                (b"k2".to_vec(), b"v2".to_vec()),
+                (b"k3".to_vec(), b"v3".to_vec()),
+            ],
+            entry_ttls_ms: vec![60_000, 0, 120_000],
+            intent: KvBatchIntent::Insert,
+            surrogates: vec![Surrogate::new(1), Surrogate::new(2), Surrogate::new(3)],
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &mixed)
+            .expect("encode must succeed")
+            .expect("KvBatchPutEntryTtls produced");
+        let (_, _, decoded, resolved_now_ms) = decode::decode_replicated_entry(&entry.to_bytes())
+            .expect("decode must succeed")
+            .expect("decoded plan present");
+        assert!(resolved_now_ms.is_some());
+        match decoded {
+            PhysicalPlan::Kv(KvOp::BatchPut { entry_ttls_ms, .. }) => {
+                assert_eq!(entry_ttls_ms, vec![60_000, 0, 120_000]);
+            }
+            other => panic!("expected Kv(BatchPut), got {other:?}"),
+        }
+
+        let no_ttl = PhysicalPlan::Kv(KvOp::BatchPut {
+            collection: coll,
+            declared_columns: KvDeclaredColumns::none(),
+            entries: vec![
+                (b"k1".to_vec(), b"v1".to_vec()),
+                (b"k2".to_vec(), b"v2".to_vec()),
+            ],
+            entry_ttls_ms: vec![0, 0],
+            intent: KvBatchIntent::Put,
+            surrogates: vec![Surrogate::new(1), Surrogate::new(2)],
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let entry_no_ttl = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &no_ttl)
+            .expect("encode must succeed")
+            .expect("KvBatchPutEntryTtls produced");
+        let (_, _, _, resolved_none) = decode::decode_replicated_entry(&entry_no_ttl.to_bytes())
+            .expect("decode must succeed")
+            .expect("decoded plan present");
+        assert_eq!(resolved_none, None);
+    }
+
+    #[test]
+    fn kv_batch_put_legacy_scalar_frame_decodes_backward_compatibly() {
+        use nodedb_physical::physical_plan::KvBatchIntent;
+
+        let legacy_entry = ReplicatedEntry::new(
+            1,
+            DatabaseId::DEFAULT.as_u64(),
+            0,
+            ReplicatedWrite::KvBatchPut {
+                collection: "cache".into(),
+                declared_columns: std::sync::Arc::default(),
+                entries: vec![
+                    (b"k1".to_vec(), b"v1".to_vec()),
+                    (b"k2".to_vec(), b"v2".to_vec()),
+                ],
+                ttl_ms: 5_000,
+                intent: KvBatchIntent::Put,
+                surrogates: vec![1, 2],
+                resolved_now_ms: Some(1_000),
+                returning: None,
+                rls_filters: Vec::new(),
+                rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            },
+        );
+        let (_, _, decoded, resolved_now_ms) =
+            decode::decode_replicated_entry(&legacy_entry.to_bytes())
+                .expect("decode must succeed")
+                .expect("decoded plan present");
+        assert_eq!(resolved_now_ms, Some(1_000));
+        match decoded {
+            PhysicalPlan::Kv(KvOp::BatchPut { entry_ttls_ms, .. }) => {
+                assert_eq!(entry_ttls_ms, vec![5_000, 5_000]);
+            }
+            other => panic!("expected Kv(BatchPut), got {other:?}"),
         }
     }
 }

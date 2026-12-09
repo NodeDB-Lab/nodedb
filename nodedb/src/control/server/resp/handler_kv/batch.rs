@@ -107,12 +107,13 @@ pub(in crate::control::server::resp) async fn handle_mset(
         Err(e) => return e,
     };
 
+    let entry_ttls_ms = vec![0; entries.len()];
     let plan = PhysicalPlan::Kv(KvOp::BatchPut {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
         // Resolved from the catalog before the write is journaled.
         declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
         entries,
-        ttl_ms: 0,
+        entry_ttls_ms,
         intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
         surrogates,
         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),

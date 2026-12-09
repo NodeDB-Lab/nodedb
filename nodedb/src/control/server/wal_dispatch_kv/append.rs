@@ -14,6 +14,7 @@ use super::encode::{
     encode_kv_put, encode_kv_register_index, encode_kv_register_sorted_index, encode_kv_transfer,
     encode_kv_transfer_item, encode_kv_truncate,
 };
+use super::expiry::{checked_expire_at, resolve_batch_expiry, resolve_expiry};
 
 /// Outcome of [`wal_append_kv_op`]: the allocated WAL LSN and, for a TTL-bearing
 /// write, the wall-clock instant resolved. `resolved_now_ms` must be the one
@@ -26,32 +27,6 @@ pub struct KvAppendOutcome {
     /// write's `expire_at_ms`. `None` for non-TTL writes and for ops that
     /// carry no TTL at all.
     pub resolved_now_ms: Option<u64>,
-}
-
-fn checked_expire_at(now_ms: u64, ttl_ms: u64) -> crate::Result<u64> {
-    now_ms
-        .checked_add(ttl_ms)
-        .ok_or_else(|| crate::Error::NumericValueOutOfRange {
-            detail: format!(
-                "kv expiry overflow: now_ms={now_ms} + ttl_ms={ttl_ms} exceeds u64::MAX"
-            ),
-        })
-}
-
-/// Resolve `now_ms` and the absolute expiry for a TTL-bearing write, once.
-/// Both `None` when `ttl_ms == 0`. `now_override` supplies the instant when
-/// decided elsewhere — see [`wal_append_kv_op`].
-fn resolve_expiry(
-    ttl_ms: u64,
-    now_override: Option<u64>,
-) -> crate::Result<(Option<u64>, Option<u64>)> {
-    if ttl_ms == 0 {
-        Ok((None, None))
-    } else {
-        let now_ms = now_override.unwrap_or_else(crate::engine::kv::current_ms);
-        let expire_at_ms = checked_expire_at(now_ms, ttl_ms)?;
-        Ok((Some(now_ms), Some(expire_at_ms)))
-    }
 }
 
 /// Append the `SyncSeqAdvance` record of a Lite KV push, ahead of the
@@ -209,7 +184,7 @@ pub fn wal_append_kv_op(
             collection,
             declared_columns,
             entries,
-            ttl_ms,
+            entry_ttls_ms,
             surrogates,
             ..
         } => {
@@ -217,14 +192,16 @@ pub fn wal_append_kv_op(
                 check_kv_row(collection.as_str(), key, value)?;
             }
             let declared = declared_columns.columns(collection.as_str())?;
-            let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override)?;
+            let (now_ms, entry_expire_at_ms) =
+                resolve_batch_expiry(entry_ttls_ms, entries.len(), now_override)?;
             resolved_now_ms = now_ms;
+            let normalized_ttls = KvOp::normalize_batch_ttls(entry_ttls_ms, entries.len());
             let raw: Vec<u32> = surrogates.iter().map(|s| s.as_u32()).collect();
             let entry = encode_kv_batch_put(
                 collection.as_str(),
                 entries,
-                *ttl_ms,
-                expire_at_ms,
+                &normalized_ttls,
+                &entry_expire_at_ms,
                 &raw,
                 declared,
             )?;

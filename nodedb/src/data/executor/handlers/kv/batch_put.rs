@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use nodedb_physical::physical_plan::KvBatchIntent;
+use nodedb_physical::physical_plan::{KvBatchIntent, KvOp};
 use tracing::debug;
 
 use super::batch_plan::{PlannedKvRow, merge_batch_verb, plan_kv_batch};
@@ -26,7 +26,7 @@ pub(in crate::data::executor) struct KvBatchPutArgs<'a> {
     pub tid: u64,
     pub collection: &'a str,
     pub entries: &'a [(Vec<u8>, Vec<u8>)],
-    pub ttl_ms: u64,
+    pub entry_ttls_ms: &'a [u64],
     /// What a key already stored, or repeated in `entries`, does.
     pub intent: &'a KvBatchIntent,
     pub surrogates: &'a [nodedb_types::Surrogate],
@@ -54,7 +54,7 @@ impl CoreLoop {
             tid,
             collection,
             entries,
-            ttl_ms,
+            entry_ttls_ms,
             intent,
             surrogates,
             rls_write_check,
@@ -104,16 +104,17 @@ impl CoreLoop {
             }
         }
 
-        // The entries the batch writes, with their surrogates: the batch
-        // itself when every entry stores verbatim.
+        // The entries the batch writes, with their surrogates and per-entry
+        // TTLs: the batch itself when every entry stores verbatim.
         let written: Vec<KvEntry>;
         let written_surrogates: Vec<nodedb_types::Surrogate>;
+        let written_ttls: Vec<u64>;
         let verbatim = rows.len() == entries.len()
             && rows
                 .iter()
                 .all(|row| matches!(row.stored, Cow::Borrowed(_)));
-        let (write_entries, write_surrogates) = if verbatim {
-            (entries, surrogates)
+        let (write_entries, write_surrogates, write_ttls) = if verbatim {
+            (entries, surrogates, entry_ttls_ms)
         } else {
             written = rows
                 .iter()
@@ -123,7 +124,15 @@ impl CoreLoop {
                 .iter()
                 .filter_map(|row| surrogates.get(row.index).copied())
                 .collect();
-            (written.as_slice(), written_surrogates.as_slice())
+            written_ttls = rows
+                .iter()
+                .map(|row| KvOp::batch_entry_ttl_ms(entry_ttls_ms, row.index))
+                .collect();
+            (
+                written.as_slice(),
+                written_surrogates.as_slice(),
+                written_ttls.as_slice(),
+            )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
         let mut undo = self.begin_kv_batch_search_undo(search_target, write_entries);
@@ -132,7 +141,7 @@ impl CoreLoop {
             tenant_id: tid,
             collection,
             entries: write_entries,
-            ttl_ms,
+            entry_ttls_ms: write_ttls,
             now_ms,
             surrogates: write_surrogates,
         }) {
@@ -297,7 +306,7 @@ mod tests {
                         (b"k_bob_new".to_vec(), new_mine.clone()),
                         (b"k_alice".to_vec(), hijack.clone()),
                     ],
-                    ttl_ms: 0,
+                    entry_ttls_ms: &[],
                     intent: &intent,
                     surrogates: &[Surrogate::new(2), Surrogate::new(1)],
                     rls_write_check: &check,
@@ -330,7 +339,7 @@ mod tests {
                     (b"k_bob_new".to_vec(), new_mine),
                     (b"k_bob_new".to_vec(), updated.clone()),
                 ],
-                ttl_ms: 0,
+                entry_ttls_ms: &[],
                 intent: &KvBatchIntent::Upsert,
                 surrogates: &[Surrogate::new(2), Surrogate::new(2)],
                 rls_write_check: &check,
@@ -353,7 +362,7 @@ mod tests {
                 tid: TID,
                 collection: COLL,
                 entries: &[],
-                ttl_ms: 0,
+                entry_ttls_ms: &[],
                 intent: &KvBatchIntent::Put,
                 surrogates: &[],
                 rls_write_check: &RlsWriteCheck::pending_injection(),

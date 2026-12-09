@@ -133,7 +133,7 @@ pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Ou
         }) => visitor.kv_insert(
             collection,
             entries,
-            *ttl_secs,
+            ttl_secs,
             *intent,
             on_conflict_updates,
             returning.as_ref(),

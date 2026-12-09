@@ -246,14 +246,14 @@ pub(crate) fn encode_kv_delete(collection: &str, keys: &[Vec<u8>]) -> crate::Res
 }
 
 /// Encode a `kv_batch_put` WAL payload: `("kv_batch_put", collection, entries,
-/// ttl_ms, expire_at_ms, surrogates, declared)`. `surrogates` is positional
-/// against `entries`, one bound identity per entry. `declared` holds the
-/// columns every value re-types under.
+/// entry_ttls_ms, entry_expire_at_ms, surrogates, declared)`. `surrogates` is
+/// positional against `entries`, one bound identity per entry. `declared` holds
+/// the columns every value re-types under.
 pub(crate) fn encode_kv_batch_put(
     collection: &str,
     entries: &[(Vec<u8>, Vec<u8>)],
-    ttl_ms: u64,
-    expire_at_ms: Option<u64>,
+    entry_ttls_ms: &[u64],
+    entry_expire_at_ms: &[Option<u64>],
     surrogates: &[u32],
     declared: &[DeclaredColumn],
 ) -> crate::Result<Vec<u8>> {
@@ -263,8 +263,8 @@ pub(crate) fn encode_kv_batch_put(
             "kv_batch_put",
             collection,
             entries,
-            ttl_ms,
-            expire_at_ms,
+            entry_ttls_ms,
+            entry_expire_at_ms,
             surrogates,
             declared,
         ),
@@ -529,25 +529,39 @@ mod tests {
             (b"k2".to_vec(), b"v2".to_vec()),
         ];
         let declared = vec![DeclaredColumn::from_declared("v", "INT").expect("int")];
-        let entry =
-            encode_kv_batch_put("users", &entries, 5_000, None, &[3, 4], &declared).unwrap();
+        let entry = encode_kv_batch_put(
+            "users",
+            &entries,
+            &[5_000, 0],
+            &[None, None],
+            &[3, 4],
+            &declared,
+        )
+        .unwrap();
 
-        let (disc, collection, decoded_entries, ttl_ms, expire_at_ms, surrogates, decoded) =
-            zerompk::from_msgpack::<(
-                &str,
-                String,
-                Vec<(Vec<u8>, Vec<u8>)>,
-                u64,
-                Option<u64>,
-                Vec<u32>,
-                Vec<DeclaredColumn>,
-            )>(&entry)
-            .unwrap();
+        let (
+            disc,
+            collection,
+            decoded_entries,
+            entry_ttls_ms,
+            entry_expire_at_ms,
+            surrogates,
+            decoded,
+        ) = zerompk::from_msgpack::<(
+            &str,
+            String,
+            Vec<(Vec<u8>, Vec<u8>)>,
+            Vec<u64>,
+            Vec<Option<u64>>,
+            Vec<u32>,
+            Vec<DeclaredColumn>,
+        )>(&entry)
+        .unwrap();
         assert_eq!(disc, "kv_batch_put");
         assert_eq!(collection, "users");
         assert_eq!(decoded_entries, entries);
-        assert_eq!(ttl_ms, 5_000);
-        assert_eq!(expire_at_ms, None);
+        assert_eq!(entry_ttls_ms, vec![5_000, 0]);
+        assert_eq!(entry_expire_at_ms, vec![None, None]);
         assert_eq!(
             surrogates,
             vec![3, 4],
@@ -573,29 +587,36 @@ mod tests {
         let entry = encode_kv_batch_put(
             "users",
             &entries,
-            5_000,
-            Some(1_700_000_000_000),
+            &[5_000, 0],
+            &[Some(1_700_000_000_000), None],
             &[3, 4],
             &[],
         )
         .unwrap();
 
-        let (disc, collection, decoded_entries, ttl_ms, expire_at_ms, surrogates, _declared) =
-            zerompk::from_msgpack::<(
-                &str,
-                String,
-                Vec<(Vec<u8>, Vec<u8>)>,
-                u64,
-                Option<u64>,
-                Vec<u32>,
-                Vec<DeclaredColumn>,
-            )>(&entry)
-            .unwrap();
+        let (
+            disc,
+            collection,
+            decoded_entries,
+            entry_ttls_ms,
+            entry_expire_at_ms,
+            surrogates,
+            _declared,
+        ) = zerompk::from_msgpack::<(
+            &str,
+            String,
+            Vec<(Vec<u8>, Vec<u8>)>,
+            Vec<u64>,
+            Vec<Option<u64>>,
+            Vec<u32>,
+            Vec<DeclaredColumn>,
+        )>(&entry)
+        .unwrap();
         assert_eq!(disc, "kv_batch_put");
         assert_eq!(collection, "users");
         assert_eq!(decoded_entries, entries);
-        assert_eq!(ttl_ms, 5_000);
-        assert_eq!(expire_at_ms, Some(1_700_000_000_000));
+        assert_eq!(entry_ttls_ms, vec![5_000, 0]);
+        assert_eq!(entry_expire_at_ms, vec![Some(1_700_000_000_000), None]);
         assert_eq!(surrogates, vec![3, 4]);
     }
 

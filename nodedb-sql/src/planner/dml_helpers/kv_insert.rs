@@ -133,7 +133,7 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
     check_declared_float_ranges_in_assignments(declared_columns, &on_conflict_updates)?;
 
     let mut entries = Vec::with_capacity(coerced_rows.len());
-    let mut ttl_secs: u64 = 0;
+    let mut ttl_secs = Vec::with_capacity(coerced_rows.len());
     for row in &coerced_rows {
         // By name, for the same reason the exclusion rule above is: a
         // DEFAULT-materialized key column is appended to the row and has no
@@ -142,13 +142,15 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
             Some((_, value)) => value.clone(),
             None => SqlValue::Null,
         };
+        let mut row_ttl: u64 = 0;
         if let Some((_, value)) = row.iter().find(|(name, _)| name == "ttl") {
             match value {
-                SqlValue::Int(n) => ttl_secs = (*n).max(0) as u64,
-                SqlValue::Float(f) => ttl_secs = f.max(0.0) as u64,
+                SqlValue::Int(n) if *n > 0 => row_ttl = *n as u64,
+                SqlValue::Float(f) if *f > 0.0 => row_ttl = *f as u64,
                 _ => {}
             }
         }
+        ttl_secs.push(row_ttl);
         let value_cols: Vec<(String, SqlValue)> = row
             .iter()
             .filter(|(name, _)| !excluded_from_value(name))
@@ -374,5 +376,64 @@ mod kv_on_conflict_range_tests {
         // it does not reject, so a future change must not tighten this.
         let updates = vec![("r".to_string(), SqlExpr::Literal(SqlValue::Float(1.1)))];
         plan_with_on_conflict(updates).expect("rounding into f32 must not be rejected");
+    }
+
+    #[test]
+    fn multi_row_kv_insert_records_per_row_ttl_secs() {
+        let declared = [string_column("key"), string_column("value")];
+        let columns = vec!["key".to_string(), "value".to_string(), "ttl".to_string()];
+        let num_expr = |n: &str| {
+            Expr::Value(ValueWithSpan {
+                value: Value::Number(n.to_string(), false),
+                span: Span::empty(),
+            })
+        };
+        let neg_expr = |n: &str| Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr: Box::new(num_expr(n)),
+        };
+        let null_expr = Expr::Value(ValueWithSpan {
+            value: Value::Null,
+            span: Span::empty(),
+        });
+        let rows_ast = vec![
+            ast::Parens::with_empty_span(vec![
+                key_value_expr("k1"),
+                key_value_expr("v1"),
+                num_expr("60"),
+            ]),
+            ast::Parens::with_empty_span(vec![
+                key_value_expr("k2"),
+                key_value_expr("v2"),
+                null_expr,
+            ]),
+            ast::Parens::with_empty_span(vec![
+                key_value_expr("k3"),
+                key_value_expr("v3"),
+                neg_expr("5"),
+            ]),
+            ast::Parens::with_empty_span(vec![
+                key_value_expr("k4"),
+                key_value_expr("v4"),
+                num_expr("120"),
+            ]),
+        ];
+        let plans = build_kv_insert_plan(KvInsertParams {
+            collection: "cache".to_string(),
+            columns: &columns,
+            rows_ast: &rows_ast,
+            intent: KvInsertIntent::Insert,
+            on_conflict_updates: Vec::new(),
+            on_conflict_volatile: false,
+            pk_col: Some("key"),
+            declared_columns: &declared,
+            catalog: &NoCatalog,
+        })
+        .expect("plan multi-row kv insert");
+        assert_eq!(plans.len(), 1);
+        let SqlPlan::KvInsert(plan) = &plans[0] else {
+            panic!("expected KvInsert");
+        };
+        assert_eq!(plan.ttl_secs, vec![60, 0, 0, 120]);
     }
 }

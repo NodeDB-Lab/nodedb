@@ -123,6 +123,7 @@ pub(super) fn entry_scope(
         | ReplicatedWrite::KvInsert { .. }
         | ReplicatedWrite::KvInsertOnConflictUpdate { .. }
         | ReplicatedWrite::KvBatchPut { .. }
+        | ReplicatedWrite::KvBatchPutEntryTtls { .. }
         | ReplicatedWrite::KvExpire { .. }
         | ReplicatedWrite::KvPersist { .. }
         | ReplicatedWrite::KvIncr { .. }

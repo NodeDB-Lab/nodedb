@@ -663,7 +663,7 @@ mod tests {
                     (b"k_batch_ok".to_vec(), good_k2),
                     (b"k_batch_bad".to_vec(), bad_2d),
                 ],
-                ttl_ms: 0,
+                entry_ttls_ms: &[],
                 intent: &KvBatchIntent::Put,
                 surrogates: &[Surrogate::new(104), Surrogate::new(105)],
                 rls_write_check: &check,

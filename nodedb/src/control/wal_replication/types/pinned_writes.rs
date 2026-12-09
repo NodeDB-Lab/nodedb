@@ -195,6 +195,7 @@ impl ReplicatedWrite {
             | ReplicatedWrite::KvInsert { .. }
             | ReplicatedWrite::KvInsertOnConflictUpdate { .. }
             | ReplicatedWrite::KvBatchPut { .. }
+            | ReplicatedWrite::KvBatchPutEntryTtls { .. }
             | ReplicatedWrite::KvExpire { .. }
             | ReplicatedWrite::KvPersist { .. }
             | ReplicatedWrite::KvIncr { .. }

@@ -275,7 +275,7 @@ mod tests {
                 declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 entries: Vec::new(),
-                ttl_ms: 0,
+                entry_ttls_ms: Vec::new(),
                 intent: nodedb_physical::physical_plan::KvBatchIntent::Insert,
                 surrogates: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),

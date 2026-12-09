@@ -322,7 +322,7 @@ mod tests {
                 tenant_id: 2,
                 collection: "colliding",
                 entries: &[],
-                ttl_ms: 0,
+                entry_ttls_ms: &[],
                 now_ms: NOW,
                 surrogates: &[],
             })

@@ -51,8 +51,9 @@ pub struct KvInsertPlan {
     pub returning: Option<crate::types::ResolvedReturning>,
     pub collection: String,
     pub entries: Vec<(SqlValue, Vec<(String, SqlValue)>)>,
-    /// TTL in seconds (0 = no expiry). Extracted from `ttl` column if present.
-    pub ttl_secs: u64,
+    /// TTL in seconds per row (parallel to `entries`; `0` = no expiry).
+    /// Extracted from each row's `ttl` column if present.
+    pub ttl_secs: Vec<u64>,
     /// INSERT-vs-UPSERT distinction. `KvOp::Put` is a Redis-SET-style
     /// upsert by design; to honor SQL `INSERT` semantics the planner must
     /// tell the converter whether a duplicate key should raise (plain

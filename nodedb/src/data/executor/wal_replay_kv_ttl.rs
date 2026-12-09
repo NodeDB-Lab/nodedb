@@ -123,16 +123,17 @@ mod tests {
         let entries = vec![
             (b"k1".to_vec(), b"v1".to_vec()),
             (b"k2".to_vec(), b"v2".to_vec()),
+            (b"k3".to_vec(), b"v3".to_vec()),
         ];
         let entry = crate::control::server::wal_dispatch_kv::encode::encode_kv_batch_put(
             "carts",
             &entries,
-            5_000,
-            Some(6_000),
-            &[1, 2],
+            &[5_000, 0, 11_000],
+            &[Some(6_000), None, Some(12_000)],
+            &[1, 2, 3],
             &[],
         )
-        .expect("encode kv_batch_put with absolute expiry");
+        .expect("encode kv_batch_put with per-entry absolute expiries");
 
         let dir = tempfile::tempdir().expect("wal tempdir");
         let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
@@ -151,14 +152,125 @@ mod tests {
         let mut h = make_core();
         h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
 
+        assert_eq!(installed_expire_at_ms(&h.core, "carts", b"k1"), 6_000);
+        assert_eq!(
+            h.core
+                .kv_engine
+                .get_ttl_ms(DatabaseId::DEFAULT.as_u64(), TID, "carts", b"k2", 0),
+            Some(-1),
+            "entry with None expiry must replay as persistent (-1)"
+        );
+        assert_eq!(installed_expire_at_ms(&h.core, "carts", b"k3"), 12_000);
+    }
+
+    #[test]
+    fn kv_batch_put_legacy_scalar_replay_installs_recorded_expiry_on_all_entries() {
+        let entries = vec![
+            (b"k1".to_vec(), b"v1".to_vec()),
+            (b"k2".to_vec(), b"v2".to_vec()),
+        ];
+        let legacy = zerompk::to_msgpack_vec(&(
+            "kv_batch_put",
+            "carts",
+            &entries,
+            5_000u64,
+            Some(6_000u64),
+            vec![1u32, 2u32],
+            Vec::<nodedb_physical::physical_plan::DeclaredColumn>::new(),
+        ))
+        .expect("encode legacy scalar kv_batch_put");
+
+        let dir = tempfile::tempdir().expect("wal tempdir");
+        let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+        wal.appender(crate::wal::manager::NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User)
+            .append_put(
+                TenantId::new(TID),
+                VShardId::new(0),
+                DatabaseId::DEFAULT,
+                &legacy,
+            )
+            .expect("append legacy kv_batch_put");
+        wal.sync().expect("wal sync");
+        let records = wal.replay().expect("wal replay read");
+
+        let mut h = make_core();
+        h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
         for key in [b"k1".as_slice(), b"k2".as_slice()] {
-            assert_eq!(
-                installed_expire_at_ms(&h.core, "carts", key),
-                6_000,
-                "batch_put replay must install the recorded absolute expiry \
-                 verbatim for every entry, not recompute now_ms + ttl_ms"
-            );
+            assert_eq!(installed_expire_at_ms(&h.core, "carts", key), 6_000);
         }
+    }
+
+    #[test]
+    fn production_wal_append_batch_put_resolves_now_ms_only_when_any_ttl_positive() {
+        let observed_now_ms = crate::engine::kv::current_ms();
+        let dir = tempfile::tempdir().expect("wal tempdir");
+        let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+
+        let no_ttl_plan = PhysicalPlan::Kv(KvOp::BatchPut {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "carts"),
+            entries: vec![
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), b"2".to_vec()),
+            ],
+            entry_ttls_ms: vec![0, 0],
+            intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
+            surrogates: vec![Surrogate::new(1), Surrogate::new(2)],
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let no_ttl_outcome = wal_append_if_write(
+            &wal,
+            TenantId::new(TID),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &no_ttl_plan,
+        )
+        .expect("wal append no-ttl batch");
+        assert_eq!(no_ttl_outcome.resolved_now_ms, None);
+
+        let mixed_ttl_plan = PhysicalPlan::Kv(KvOp::BatchPut {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "carts"),
+            entries: vec![
+                (b"k1".to_vec(), b"v1".to_vec()),
+                (b"k2".to_vec(), b"v2".to_vec()),
+                (b"k3".to_vec(), b"v3".to_vec()),
+            ],
+            entry_ttls_ms: vec![0, 5_000, 10_000],
+            intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
+            surrogates: vec![Surrogate::new(3), Surrogate::new(4), Surrogate::new(5)],
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let mixed_outcome = wal_append_if_write(
+            &wal,
+            TenantId::new(TID),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &mixed_ttl_plan,
+        )
+        .expect("wal append mixed-ttl batch");
+        let resolved = mixed_outcome
+            .resolved_now_ms
+            .expect("batch with any positive TTL must resolve now_ms");
+        assert!(resolved >= observed_now_ms);
+
+        wal.sync().expect("wal sync");
+        let records = wal.replay().expect("wal replay read");
+        let (_, _, _, entry_ttls_ms, entry_expire_at_ms, _, _) = zerompk::from_msgpack::<
+            crate::data::executor::wal_replay::kv_put::KvBatchPutTuple,
+        >(&records[1].payload)
+        .expect("decode current kv_batch_put record");
+        assert_eq!(entry_ttls_ms, vec![0, 5_000, 10_000]);
+        assert_eq!(
+            entry_expire_at_ms,
+            vec![None, Some(resolved + 5_000), Some(resolved + 10_000)]
+        );
     }
 
     // ── Production WAL-append path emits a plausible instant, and no instant

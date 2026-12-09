@@ -3,6 +3,7 @@
 use super::KvEngine;
 use crate::engine::kv::batch_put::KvBatchPutParams;
 use crate::engine::kv::engine_write::{KvPutParams, UnboundKvWrite};
+use crate::engine::kv::entry::NO_EXPIRY;
 use crate::engine::kv::write_refusal::KvWriteRefusal;
 
 impl KvEngine {
@@ -22,14 +23,15 @@ impl KvEngine {
             tenant_id,
             collection,
             entries,
-            ttl_ms,
+            entry_ttls_ms,
             now_ms,
             surrogates,
         } = params;
         // One apply scope: every row of the batch stamps one ordinal.
         let guard = self.open_write_scope(None);
         let mut written = Ok(0);
-        for ((key, value), &surrogate) in entries.iter().zip(surrogates) {
+        for (idx, ((key, value), &surrogate)) in entries.iter().zip(surrogates).enumerate() {
+            let ttl_ms = entry_ttls_ms.get(idx).copied().unwrap_or(0);
             let put = self.put(KvPutParams {
                 database_id,
                 tenant_id,
@@ -48,18 +50,15 @@ impl KvEngine {
         written
     }
 
-    /// BATCH PUT installing an already-resolved absolute expiry instant on
-    /// every entry. Mirrors [`KvEngine::put_with_absolute_expiry`]: WAL redo
-    /// replay uses this so a TTL'd batch recovers with the exact expiry the
-    /// original write computed, rather than recomputing `now_ms + ttl_ms` at
-    /// recovery time (which would push expiry forward by the crash-to-restart
-    /// delay). `params.ttl_ms` is carried through `put_with_absolute_expiry`
-    /// only for `KvPutParams`'s shape; the installed expiry is `expire_at_ms`
-    /// verbatim, same for every entry in the batch.
+    /// BATCH PUT installing an already-resolved per-entry absolute expiry
+    /// instant (`None` = persistent / `NO_EXPIRY`). Mirrors
+    /// [`KvEngine::put_with_absolute_expiry`]: WAL redo replay uses this so a
+    /// TTL'd batch recovers with the exact per-row expiry the original write
+    /// computed, rather than recomputing `now_ms + ttl_ms` at recovery time.
     pub fn batch_put_with_absolute_expiry(
         &mut self,
         params: KvBatchPutParams<'_>,
-        expire_at_ms: u64,
+        entry_expire_at_ms: &[Option<u64>],
     ) -> Result<usize, KvWriteRefusal> {
         check_batch(&params)?;
         self.check_collection_identity(params.database_id, params.tenant_id, params.collection)?;
@@ -68,14 +67,20 @@ impl KvEngine {
             tenant_id,
             collection,
             entries,
-            ttl_ms,
+            entry_ttls_ms,
             now_ms,
             surrogates,
         } = params;
         // One apply scope: every row of the batch stamps one ordinal.
         let guard = self.open_write_scope(None);
         let mut written = Ok(0);
-        for ((key, value), &surrogate) in entries.iter().zip(surrogates) {
+        for (idx, ((key, value), &surrogate)) in entries.iter().zip(surrogates).enumerate() {
+            let ttl_ms = entry_ttls_ms.get(idx).copied().unwrap_or(0);
+            let expire_at_ms = entry_expire_at_ms
+                .get(idx)
+                .copied()
+                .flatten()
+                .unwrap_or(NO_EXPIRY);
             let put = self.put_with_absolute_expiry(
                 KvPutParams {
                     database_id,

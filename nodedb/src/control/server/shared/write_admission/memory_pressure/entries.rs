@@ -93,6 +93,7 @@ pub(super) fn entry_pressure_engines(
         | ReplicatedWrite::KvInsert { .. }
         | ReplicatedWrite::KvInsertOnConflictUpdate { .. }
         | ReplicatedWrite::KvBatchPut { .. }
+        | ReplicatedWrite::KvBatchPutEntryTtls { .. }
         | ReplicatedWrite::KvFieldSet { .. }
         | ReplicatedWrite::KvIncr { .. }
         | ReplicatedWrite::KvIncrFloat { .. }

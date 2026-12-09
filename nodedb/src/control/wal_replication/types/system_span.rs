@@ -98,6 +98,7 @@ impl ReplicatedWrite {
             | Self::KvInsert { .. }
             | Self::KvInsertOnConflictUpdate { .. }
             | Self::KvBatchPut { .. }
+            | Self::KvBatchPutEntryTtls { .. }
             | Self::KvExpire { .. }
             | Self::KvPersist { .. }
             | Self::KvIncr { .. }

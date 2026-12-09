@@ -57,21 +57,38 @@ fn decode_kv_put_event_fields(payload: &[u8]) -> Option<KvPutEventFields> {
 }
 
 /// The `(collection, entries)` an event needs out of a `kv_batch_put` record,
-/// `("kv_batch_put", collection, entries, ttl_ms, expire_at_ms, surrogates,
-/// declared)`. The record carries one bound surrogate per entry. The batch
-/// event carries no row value, so its columns re-type nothing here.
+/// `("kv_batch_put", collection, entries, entry_ttls_ms, entry_expire_at_ms,
+/// surrogates, declared)` (or its legacy scalar `ttl_ms`/`expire_at_ms` form).
+/// The record carries one bound surrogate per entry. The batch event carries no
+/// row value, so its columns re-type nothing here.
 fn decode_kv_batch_put_event_fields(payload: &[u8]) -> Option<(String, KvEntries)> {
-    let (disc, collection, entries, _ttl, _expire, surrogates, _declared) =
-        zerompk::from_msgpack::<(
-            &str,
-            String,
-            KvEntries,
-            u64,
-            Option<u64>,
-            Vec<u32>,
-            Declared,
-        )>(payload)
-        .ok()?;
+    let (disc, collection, entries, surrogates) =
+        if let Ok((disc, collection, entries, _ttls, _expires, surrogates, _declared)) =
+            zerompk::from_msgpack::<(
+                String,
+                String,
+                KvEntries,
+                Vec<u64>,
+                Vec<Option<u64>>,
+                Vec<u32>,
+                Declared,
+            )>(payload)
+        {
+            (disc, collection, entries, surrogates)
+        } else {
+            let (disc, collection, entries, _ttl, _expire, surrogates, _declared) =
+                zerompk::from_msgpack::<(
+                    String,
+                    String,
+                    KvEntries,
+                    u64,
+                    Option<u64>,
+                    Vec<u32>,
+                    Declared,
+                )>(payload)
+                .ok()?;
+            (disc, collection, entries, surrogates)
+        };
     let bound = surrogates.len() == entries.len()
         && surrogates
             .iter()
@@ -323,20 +340,32 @@ mod tests {
     #[test]
     fn a_kv_batch_put_decodes_only_with_one_bound_surrogate_per_entry() {
         let entries: KvEntries = vec![(vec![1], vec![2]), (vec![3], vec![4])];
-        let encode = |surrogates: Vec<u32>| {
+        let encode_current = |surrogates: Vec<u32>| {
             zerompk::to_msgpack_vec(&(
                 "kv_batch_put",
                 "c",
                 &entries,
-                0u64,
-                None::<u64>,
+                vec![60_000u64, 0u64],
+                vec![Some(1_000u64), None],
                 surrogates,
                 Declared::new(),
             ))
             .expect("encode")
         };
-        assert!(decode_kv_batch_put_event_fields(&encode(vec![5, 6])).is_some());
-        assert!(decode_kv_batch_put_event_fields(&encode(vec![5, 0])).is_none());
-        assert!(decode_kv_batch_put_event_fields(&encode(vec![5])).is_none());
+        assert!(decode_kv_batch_put_event_fields(&encode_current(vec![5, 6])).is_some());
+        assert!(decode_kv_batch_put_event_fields(&encode_current(vec![5, 0])).is_none());
+        assert!(decode_kv_batch_put_event_fields(&encode_current(vec![5])).is_none());
+
+        let legacy = zerompk::to_msgpack_vec(&(
+            "kv_batch_put",
+            "c",
+            &entries,
+            0u64,
+            None::<u64>,
+            vec![5u32, 6u32],
+            Declared::new(),
+        ))
+        .expect("encode legacy");
+        assert!(decode_kv_batch_put_event_fields(&legacy).is_some());
     }
 }
