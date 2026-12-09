@@ -14,10 +14,12 @@ use std::sync::Arc;
 use nodedb::bridge::dispatch::Dispatcher;
 use nodedb::config::auth::AuthConfig;
 use nodedb::control::security::auth_context::AuthStatus;
+use nodedb::control::security::blacklist::store::user_entry_id;
 use nodedb::control::security::escalation::{
     AuthViolation, EscalationConfig, ViolationSubject, record_auth_violation,
 };
 use nodedb::control::security::identity::{AuthMethod, AuthenticatedIdentity, DatabaseSet, Role};
+use nodedb::control::security::jit::auth_user::namespaced_auth_user_key;
 use nodedb::control::server::session_auth::guards::check_blacklist;
 use nodedb::control::state::SharedState;
 use nodedb::types::TenantId;
@@ -76,6 +78,15 @@ fn violator() -> AuthenticatedIdentity {
     )
 }
 
+fn violator_key(identity: &AuthenticatedIdentity) -> String {
+    let subject = user_entry_id(identity.user_id, &identity.username);
+    namespaced_auth_user_key(
+        identity.tenant_id.as_u64(),
+        identity.auth_user_provider(),
+        &subject,
+    )
+}
+
 fn violate(state: &SharedState, identity: &AuthenticatedIdentity) {
     record_auth_violation(
         state,
@@ -114,7 +125,7 @@ fn repeated_violations_suspend_the_account_and_the_gate_refuses_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state = open_state(dir.path(), Some(strict_escalation(3, 3)));
     let identity = violator();
-    let id = VIOLATOR_ID.to_string();
+    let id = violator_key(&identity);
 
     check_blacklist(&state, &identity, "127.0.0.1:5432")
         .expect("an unescalated account is admitted");
@@ -137,7 +148,7 @@ fn repeated_violations_suspend_the_account_and_the_gate_refuses_it() {
 fn escalation_verdict_survives_a_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
     let identity = violator();
-    let id = VIOLATOR_ID.to_string();
+    let id = violator_key(&identity);
 
     {
         let state = open_state(dir.path(), Some(strict_escalation(2, 3)));
@@ -165,7 +176,7 @@ fn escalation_verdict_survives_a_restart() {
 fn the_ban_ladder_survives_a_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
     let identity = violator();
-    let id = VIOLATOR_ID.to_string();
+    let id = violator_key(&identity);
 
     {
         // One suspension before the restart.
@@ -179,10 +190,13 @@ fn the_ban_ladder_survives_a_restart() {
     }
 
     let restarted = open_state(dir.path(), Some(strict_escalation(2, 2)));
-    restarted
-        .auth_users
-        .set_status(&id, AuthStatus::Active)
-        .expect("an operator restores the account");
+    assert!(
+        restarted
+            .auth_users
+            .set_status(&id, AuthStatus::Active)
+            .expect("an operator restores the account"),
+        "restoring the persisted record must match the canonical key"
+    );
 
     // The second suspension is the ban threshold — reachable only because the
     // first one was restored from the persisted record.
