@@ -181,16 +181,14 @@ fn merge_into_scan_body(outer: ScanRef<'_>, cte_plan: &SqlPlan) -> Option<SqlPla
     })
 }
 
-/// A k-NN body carries its own post-filter list and top-k. An outer `WHERE`
-/// merges into the engine post-filter so the cut counts MATCHING rows. When
-/// nothing reorders the result and the outer projection is column-only, an
-/// unordered `LIMIT` folds into `top_k` and the projection rides along. An
-/// outer `ORDER BY` / `OFFSET` / `DISTINCT` reorders the k rows, and a
-/// computed projection or window function evaluates over them; the search
-/// leaf has no slot for any of those, so they (and a `LIMIT` that must apply
-/// after the reorder) run in a `Subquery` post-processor over the k rows.
+/// A k-NN body carries its own top-k. When nothing reorders or filters the
+/// result and the outer projection is column-only, an unordered `LIMIT` folds
+/// into `top_k` and the projection rides along. Any outer `WHERE` must run AFTER
+/// the inner `LIMIT` / `top_k` cut rather than merging into the search engine
+/// filter, and any `ORDER BY` / `OFFSET` / `DISTINCT` / computed projection /
+/// window function likewise runs in a `Subquery` post-processor over the k rows.
 fn merge_into_vector_search_body(outer: ScanRef<'_>, cte_plan: &SqlPlan) -> Option<SqlPlan> {
-    if !matches!(cte_plan, SqlPlan::VectorSearch { .. }) {
+    if !matches!(cte_plan, SqlPlan::VectorSearch { .. }) || !outer.filters.is_empty() {
         return None;
     }
 
@@ -199,29 +197,22 @@ fn merge_into_vector_search_body(outer: ScanRef<'_>, cte_plan: &SqlPlan) -> Opti
         || outer.distinct
         || outer.has_computed
         || !outer.window_functions.is_empty();
+    if needs_reorder {
+        return Some(wrap_in_subquery(cte_plan.clone(), Vec::new(), outer));
+    }
     let mut leaf = cte_plan.clone();
     if let SqlPlan::VectorSearch {
-        filters: body_filters,
         projection: body_projection,
         top_k,
         ..
     } = &mut leaf
     {
-        body_filters.extend(outer.filters.iter().cloned());
-        if !needs_reorder {
-            if !outer.projection.is_empty() {
-                body_projection.clone_from(outer.projection);
-            }
-            if let Some(outer_limit) = outer.limit {
-                *top_k = (*top_k).min(outer_limit);
-            }
+        if !outer.projection.is_empty() {
+            body_projection.clone_from(outer.projection);
+        }
+        if let Some(outer_limit) = outer.limit {
+            *top_k = Some(top_k.map_or(outer_limit, |current| current.min(outer_limit)));
         }
     }
-    if !needs_reorder {
-        return Some(leaf);
-    }
-    // Filters already run in the engine; the tail applies the
-    // reorder-dependent constraints over the k rows. It sorts before
-    // projecting, so ORDER BY may reference any column.
-    Some(wrap_in_subquery(leaf, Vec::new(), outer))
+    Some(leaf)
 }

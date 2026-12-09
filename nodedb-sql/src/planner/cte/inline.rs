@@ -328,9 +328,9 @@ mod tests {
             collection: "docs".to_string(),
             field: "embedding".to_string(),
             query_vector: vec![0.1, 0.2],
-            top_k: 3,
+            top_k: Some(3),
             ef_search: 64,
-            metric: crate::types::DistanceMetric::L2,
+            metric: Some(crate::types::DistanceMetric::L2),
             filters: Vec::new(),
             array_prefilter: None,
             index_prefilter: None,
@@ -369,7 +369,7 @@ mod tests {
         }
     }
 
-    fn expect_vector_search(plan: SqlPlan) -> (Vec<Filter>, usize) {
+    fn expect_vector_search(plan: SqlPlan) -> (Vec<Filter>, Option<usize>) {
         match plan {
             SqlPlan::VectorSearch { filters, top_k, .. } => (filters, top_k),
             other => panic!("expected VectorSearch, got {other:?}"),
@@ -377,18 +377,33 @@ mod tests {
     }
 
     #[test]
-    fn outer_filter_merges_onto_vector_search_cte_body() {
-        let (filters, top_k) = expect_vector_search(inline_cte(
+    fn outer_filter_wraps_vector_search_cte_body_in_subquery() {
+        let plan = inline_cte(
             &scan_on_cte(vec![tag_filter()], None),
             "knn",
             &vector_search_body(),
-        ));
-        assert_eq!(
-            filters.len(),
-            1,
-            "the outer WHERE must survive inlining, else the k-NN result comes back unfiltered"
         );
-        assert_eq!(top_k, 3, "a filter alone must not change the requested k");
+        match plan {
+            SqlPlan::Subquery { input, filters, .. } => {
+                assert_eq!(
+                    filters.len(),
+                    1,
+                    "the outer WHERE must sit in the post-cut Subquery wrapper"
+                );
+                assert!(
+                    matches!(
+                        *input,
+                        SqlPlan::VectorSearch {
+                            top_k: Some(3),
+                            ref filters,
+                            ..
+                        } if filters.is_empty()
+                    ),
+                    "the k-NN leaf keeps its inner top_k without absorbing the outer WHERE: {input:?}"
+                );
+            }
+            other => panic!("expected Subquery, got {other:?}"),
+        }
     }
 
     #[test]
@@ -398,7 +413,11 @@ mod tests {
             "knn",
             &vector_search_body(),
         ));
-        assert_eq!(top_k, 1, "an outer LIMIT below k must narrow the k-NN cut");
+        assert_eq!(
+            top_k,
+            Some(1),
+            "an outer LIMIT below k must narrow the k-NN cut"
+        );
     }
 
     #[test]
@@ -408,7 +427,11 @@ mod tests {
             "knn",
             &vector_search_body(),
         ));
-        assert_eq!(top_k, 3, "an outer LIMIT above k cannot widen the k-NN cut");
+        assert_eq!(
+            top_k,
+            Some(3),
+            "an outer LIMIT above k cannot widen the k-NN cut"
+        );
     }
 
     #[test]
@@ -419,7 +442,7 @@ mod tests {
             &vector_search_body(),
         ));
         assert!(filters.is_empty());
-        assert_eq!(top_k, 3);
+        assert_eq!(top_k, Some(3));
     }
 
     /// A CTE-referencing scan carrying an outer ORDER BY / OFFSET / DISTINCT.
@@ -468,7 +491,7 @@ mod tests {
                     "the outer ORDER BY must ride the wrapper"
                 );
                 assert!(
-                    matches!(*input, SqlPlan::VectorSearch { top_k: 3, .. }),
+                    matches!(*input, SqlPlan::VectorSearch { top_k: Some(3), .. }),
                     "the search leaf keeps its own top_k under the wrapper"
                 );
             }
@@ -503,7 +526,7 @@ mod tests {
             &vector_search_body(),
         );
         assert!(
-            matches!(plan, SqlPlan::VectorSearch { top_k: 1, .. }),
+            matches!(plan, SqlPlan::VectorSearch { top_k: Some(1), .. }),
             "an unordered LIMIT must fold into top_k, not wrap: {plan:?}"
         );
     }
