@@ -91,8 +91,12 @@ impl NodeDbPgHandler {
             &peer_addr,
         )
         .map_err(typed)?;
-        crate::control::server::session_auth::check_blacklist_and_status(&self.state, &request)
-            .map_err(|e| crate::control::server::pgwire::types::error_to_pg(&e))?;
+        if matches!(&intent, CopyIntent::RestoreTenant { .. }) {
+            crate::control::server::session_auth::check_write_admission(&self.state, &request)
+        } else {
+            crate::control::server::session_auth::check_blacklist_and_status(&self.state, &request)
+        }
+        .map_err(|e| crate::control::server::pgwire::types::error_to_pg(&e))?;
 
         // Backup and restore both operate on a whole tenant — authorize
         // against the tenant-scoped `Backup` permission. Superuser bypasses
@@ -523,11 +527,15 @@ mod tests {
             .state
             .auth_users
             .upsert(crate::control::security::jit::auth_user::AuthUserRecord {
-                id: identity.user_id.to_string(),
+                id: crate::control::security::jit::auth_user::namespaced_auth_user_key(
+                    identity.tenant_id.as_u64(),
+                    identity.auth_user_provider(),
+                    &identity.user_id.to_string(),
+                ),
                 username: identity.username.clone(),
                 email: String::new(),
                 tenant_id: identity.tenant_id.as_u64(),
-                provider: "test".into(),
+                provider: identity.auth_user_provider().into(),
                 first_seen: 0,
                 last_seen: 0,
                 is_active: false,
@@ -815,5 +823,52 @@ mod tests {
                 .expect_err("superuser unknown tenant must return 42704"),
         );
         assert_eq!(su_unknown.0, "42704");
+    }
+
+    #[tokio::test]
+    async fn intent_to_response_denies_backup_and_restore_for_database_roles_and_cluster_admin() {
+        let (handler, _dir) = test_handler();
+        for (idx, role) in [
+            Role::DatabaseOwner(crate::types::DatabaseId::DEFAULT),
+            Role::DatabaseOwner(crate::types::DatabaseId::new(2)),
+            Role::DatabaseEditor(crate::types::DatabaseId::DEFAULT),
+            Role::DatabaseReader(crate::types::DatabaseId::DEFAULT),
+            Role::ClusterAdmin,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let caller = AuthenticatedIdentity::new_regular(
+                200 + idx as u64,
+                format!("role_user_{idx}"),
+                TenantId::new(1),
+                AuthMethod::Trust,
+                vec![role.clone()],
+                None,
+                DatabaseSet::All,
+            );
+            for intent in [
+                CopyIntent::BackupTenant {
+                    tenant: CopyTenantTarget::Id(1),
+                },
+                CopyIntent::RestoreTenant {
+                    tenant: CopyTenantTarget::Id(1),
+                    dry_run: false,
+                    force: false,
+                },
+            ] {
+                let (code, msg) = pg_code_and_message(
+                    handler
+                        .intent_to_response(&caller, handler.session_id, intent)
+                        .await
+                        .expect_err("role without explicit BACKUP grant must be denied"),
+                );
+                assert_eq!(code, "42501", "role={role:?}");
+                assert!(
+                    msg.contains("BACKUP permission on the tenant required"),
+                    "role={role:?}, msg={msg}"
+                );
+            }
+        }
     }
 }

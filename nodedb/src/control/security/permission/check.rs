@@ -66,7 +66,7 @@ impl PermissionStore {
     /// Checks in order:
     /// 1. Superuser → always allowed
     /// 2. Ownership → owner has all permissions on their objects
-    /// 3. Built-in role grants (from identity.rs role_grants_permission)
+    /// 3. Built-in role grants (via role_grants_permission_in_database)
     /// 4. Explicit collection-level grants (on user or any of user's roles)
     /// 5. Custom role inheritance chain (via `RoleStore`)
     ///
@@ -84,6 +84,18 @@ impl PermissionStore {
         role_store: &RoleStore,
         emitter: &dyn AuditEmitter,
     ) -> bool {
+        if !identity.allows_api_key_scope(permission, Some(collection)) {
+            emit_permission_denied(
+                emitter,
+                identity,
+                &format!(
+                    "API key scope denied {:?} on '{}' for user '{}'",
+                    permission, collection, identity.username
+                ),
+            );
+            return false;
+        }
+
         if identity.is_superuser {
             return true;
         }
@@ -109,7 +121,11 @@ impl PermissionStore {
         let target = collection_target(database_id, identity.tenant_id, collection);
 
         for role in &identity.roles {
-            if identity::role_grants_permission(role, permission) {
+            if identity::permission::role_grants_permission_in_database(
+                role,
+                permission,
+                Some(database_id),
+            ) {
                 return true;
             }
         }
@@ -126,17 +142,12 @@ impl PermissionStore {
             return true;
         }
 
-        emitter.emit(
-            AuditEvent::PermissionDenied,
-            &identity.username,
+        emit_permission_denied(
+            emitter,
+            identity,
             &format!(
                 "permission {:?} denied on '{}' for user '{}'",
                 permission, collection, identity.username
-            ),
-            AuditEmitContext::new(
-                Some(identity.tenant_id),
-                &identity.user_id.to_string(),
-                &identity.username,
             ),
         );
         false
@@ -156,6 +167,18 @@ impl PermissionStore {
         role_store: &RoleStore,
         emitter: &dyn AuditEmitter,
     ) -> bool {
+        if !identity.allows_api_key_scope(Permission::Execute, Some(function_name)) {
+            emit_permission_denied(
+                emitter,
+                identity,
+                &format!(
+                    "API key scope denied EXECUTE on function '{}' for user '{}'",
+                    function_name, identity.username
+                ),
+            );
+            return false;
+        }
+
         if identity.is_superuser {
             return true;
         }
@@ -173,7 +196,11 @@ impl PermissionStore {
         let target = function_target(database_id, identity.tenant_id, function_name);
 
         for role in &identity.roles {
-            if identity::role_grants_permission(role, Permission::Execute) {
+            if identity::permission::role_grants_permission_in_database(
+                role,
+                Permission::Execute,
+                Some(database_id),
+            ) {
                 return true;
             }
         }
@@ -182,17 +209,12 @@ impl PermissionStore {
             return true;
         }
 
-        emitter.emit(
-            AuditEvent::PermissionDenied,
-            &identity.username,
+        emit_permission_denied(
+            emitter,
+            identity,
             &format!(
                 "EXECUTE permission denied on function '{}' for user '{}'",
                 function_name, identity.username
-            ),
-            AuditEmitContext::new(
-                Some(identity.tenant_id),
-                &identity.user_id.to_string(),
-                &identity.username,
             ),
         );
         false
@@ -202,8 +224,9 @@ impl PermissionStore {
     /// (`GRANT <perm> ON TENANT <name>`).
     ///
     /// Used for tenant-wide operations such as `BACKUP TENANT` /
-    /// `RESTORE TENANT`. Checks superuser → built-in role grants → explicit
-    /// tenant-scoped grants (on the user or any of the user's roles). Emits
+    /// `RESTORE TENANT`. Checks superuser → built-in tenant role grants →
+    /// explicit tenant-scoped grants (on the user or any of the user's roles).
+    /// Database-scoped roles (`Database*(db)`) never satisfy this check. Emits
     /// `AuditEvent::PermissionDenied` via `emitter` when access is denied.
     pub fn check_tenant(
         &self,
@@ -213,13 +236,83 @@ impl PermissionStore {
         role_store: &RoleStore,
         emitter: &dyn AuditEmitter,
     ) -> bool {
+        self.check_tenant_scoped(identity, permission, tenant_id, None, role_store, emitter)
+    }
+
+    /// Check if an identity holds `permission` at tenant or `database_id` scope.
+    ///
+    /// Preserves database-scoped roles (`DatabaseOwner(db)` etc.) when
+    /// `database_id` matches and `identity.can_access_database(database_id)`
+    /// holds, while still withholding tenant-wide permissions such as
+    /// `Permission::Backup`.
+    pub fn check_tenant_in_database(
+        &self,
+        identity: &AuthenticatedIdentity,
+        permission: Permission,
+        tenant_id: TenantId,
+        database_id: DatabaseId,
+        role_store: &RoleStore,
+        emitter: &dyn AuditEmitter,
+    ) -> bool {
+        if !identity.can_access_database(database_id) {
+            emit_permission_denied(
+                emitter,
+                identity,
+                &format!(
+                    "permission denied for database {}: user '{}' lacks access",
+                    database_id.as_u64(),
+                    identity.username
+                ),
+            );
+            return false;
+        }
+        self.check_tenant_scoped(
+            identity,
+            permission,
+            tenant_id,
+            Some(database_id),
+            role_store,
+            emitter,
+        )
+    }
+
+    fn check_tenant_scoped(
+        &self,
+        identity: &AuthenticatedIdentity,
+        permission: Permission,
+        tenant_id: TenantId,
+        database_id: Option<DatabaseId>,
+        role_store: &RoleStore,
+        emitter: &dyn AuditEmitter,
+    ) -> bool {
+        let tenant_scope_target = format!("tenant:{}", tenant_id.as_u64());
+        if !identity.allows_api_key_scope(permission, Some(&tenant_scope_target)) {
+            emit_permission_denied(
+                emitter,
+                identity,
+                &format!(
+                    "API key scope denied {:?} on tenant {} for user '{}'",
+                    permission,
+                    tenant_id.as_u64(),
+                    identity.username
+                ),
+            );
+            return false;
+        }
+
         if identity.is_superuser {
             return true;
         }
 
-        for role in &identity.roles {
-            if identity::role_grants_permission(role, permission) {
-                return true;
+        if identity.tenant_id == tenant_id {
+            for role in &identity.roles {
+                if identity::permission::role_grants_permission_in_database(
+                    role,
+                    permission,
+                    database_id,
+                ) {
+                    return true;
+                }
             }
         }
 
@@ -228,19 +321,14 @@ impl PermissionStore {
             return true;
         }
 
-        emitter.emit(
-            AuditEvent::PermissionDenied,
-            &identity.username,
+        emit_permission_denied(
+            emitter,
+            identity,
             &format!(
                 "permission {:?} denied on tenant {} for user '{}'",
                 permission,
                 tenant_id.as_u64(),
                 identity.username
-            ),
-            AuditEmitContext::new(
-                Some(identity.tenant_id),
-                &identity.user_id.to_string(),
-                &identity.username,
             ),
         );
         false
@@ -261,6 +349,18 @@ impl PermissionStore {
         role_store: &RoleStore,
         emitter: &dyn AuditEmitter,
     ) -> bool {
+        if !identity.allows_api_key_scope(Permission::Execute, Some(procedure_name)) {
+            emit_permission_denied(
+                emitter,
+                identity,
+                &format!(
+                    "API key scope denied EXECUTE on procedure '{}' for user '{}'",
+                    procedure_name, identity.username
+                ),
+            );
+            return false;
+        }
+
         if identity.is_superuser || identity.has_role(&identity::Role::TenantAdmin) {
             return true;
         }
@@ -284,7 +384,11 @@ impl PermissionStore {
                 }
             };
             for ancestor in &chain {
-                if role_grants_execute_in_database(ancestor, database_id) {
+                if identity::permission::role_grants_permission_in_database(
+                    ancestor,
+                    Permission::Execute,
+                    Some(database_id),
+                ) {
                     return true;
                 }
             }
@@ -300,17 +404,12 @@ impl PermissionStore {
             return true;
         }
 
-        emitter.emit(
-            AuditEvent::PermissionDenied,
-            &identity.username,
+        emit_permission_denied(
+            emitter,
+            identity,
             &format!(
                 "EXECUTE permission denied on procedure '{}' for user '{}'",
                 procedure_name, identity.username
-            ),
-            AuditEmitContext::new(
-                Some(identity.tenant_id),
-                &identity.user_id.to_string(),
-                &identity.username,
             ),
         );
         false
@@ -343,21 +442,21 @@ impl PermissionStore {
     }
 }
 
-fn role_grants_execute_in_database(role: &identity::Role, database_id: DatabaseId) -> bool {
-    match role {
-        identity::Role::DatabaseOwner(db)
-        | identity::Role::DatabaseEditor(db)
-        | identity::Role::DatabaseReader(db) => {
-            *db == database_id && identity::role_grants_permission(role, Permission::Execute)
-        }
-        identity::Role::Superuser
-        | identity::Role::ClusterAdmin
-        | identity::Role::TenantAdmin
-        | identity::Role::ReadWrite
-        | identity::Role::ReadOnly
-        | identity::Role::Monitor
-        | identity::Role::Custom(_) => identity::role_grants_permission(role, Permission::Execute),
-    }
+fn emit_permission_denied(
+    emitter: &dyn AuditEmitter,
+    identity: &AuthenticatedIdentity,
+    detail: &str,
+) {
+    emitter.emit(
+        AuditEvent::PermissionDenied,
+        &identity.username,
+        detail,
+        AuditEmitContext::new(
+            Some(identity.tenant_id),
+            &identity.user_id.to_string(),
+            &identity.username,
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -955,5 +1054,114 @@ mod tests {
         assert!(store.check_procedure(&child_id, db, "secret_p", &roles, NOOP));
         assert!(!store.check_procedure(&child_id, other_db, "secret_p", &roles, NOOP));
         assert!(!store.check_procedure(&child_id, db, "other_p", &roles, NOOP));
+    }
+
+    #[test]
+    fn database_scoped_roles_enforce_database_boundary_and_reject_tenant_checks() {
+        let store = PermissionStore::new();
+        let roles = RoleStore::new();
+        let db_a = DatabaseId::new(10);
+        let db_b = DatabaseId::new(11);
+
+        let owner = identity("dbo", vec![Role::DatabaseOwner(db_a)], false);
+        let editor = identity("dbe", vec![Role::DatabaseEditor(db_a)], false);
+        let reader = identity("dbr", vec![Role::DatabaseReader(db_a)], false);
+        let tenant_admin = identity("ta", vec![Role::TenantAdmin], false);
+
+        // Collection and function checks allow matching DB and refuse other DBs.
+        assert!(store.check(&owner, Permission::Drop, db_a, "c", &roles, NOOP));
+        assert!(store.check(&editor, Permission::Write, db_a, "c", &roles, NOOP));
+        assert!(store.check(&reader, Permission::Read, db_a, "c", &roles, NOOP));
+        assert!(store.check_function(&owner, db_a, "f", &roles, NOOP));
+        assert!(store.check_function(&editor, db_a, "f", &roles, NOOP));
+        assert!(store.check_function(&reader, db_a, "f", &roles, NOOP));
+
+        for caller in [&owner, &editor, &reader] {
+            for perm in [
+                Permission::Read,
+                Permission::Write,
+                Permission::Create,
+                Permission::Drop,
+                Permission::Alter,
+                Permission::Admin,
+                Permission::Monitor,
+                Permission::Execute,
+                Permission::Backup,
+            ] {
+                assert!(
+                    !store.check(caller, perm, db_b, "c", &roles, NOOP),
+                    "{} must not hold {perm:?} in db_b",
+                    caller.username
+                );
+                assert!(
+                    !store.check_tenant(caller, perm, TenantId::new(1), &roles, NOOP),
+                    "{} must not pass check_tenant for {perm:?}",
+                    caller.username
+                );
+            }
+            assert!(!store.check(caller, Permission::Backup, db_a, "c", &roles, NOOP));
+            assert!(!store.check_function(caller, db_b, "f", &roles, NOOP));
+        }
+
+        // TenantAdmin role in tenant 1 does not authorize tenant 2.
+        assert!(store.check_tenant(
+            &tenant_admin,
+            Permission::Backup,
+            TenantId::new(1),
+            &roles,
+            NOOP
+        ));
+        assert!(!store.check_tenant(
+            &tenant_admin,
+            Permission::Admin,
+            TenantId::new(2),
+            &roles,
+            NOOP
+        ));
+
+        // check_tenant_in_database preserves DatabaseOwner(db_a) within db_a while
+        // still refusing other databases, missing database access, and Backup.
+        let owner_with_access = AuthenticatedIdentity::new_regular(
+            50,
+            "dbo_db_a",
+            TenantId::new(1),
+            identity::AuthMethod::Trust,
+            vec![Role::DatabaseOwner(db_a)],
+            None,
+            identity::DatabaseSet::Some(smallvec::smallvec![db_a, db_b]),
+        );
+        assert!(store.check_tenant_in_database(
+            &owner_with_access,
+            Permission::Admin,
+            TenantId::new(1),
+            db_a,
+            &roles,
+            NOOP
+        ));
+        assert!(!store.check_tenant_in_database(
+            &owner_with_access,
+            Permission::Backup,
+            TenantId::new(1),
+            db_a,
+            &roles,
+            NOOP
+        ));
+        assert!(!store.check_tenant_in_database(
+            &owner_with_access,
+            Permission::Admin,
+            TenantId::new(1),
+            db_b,
+            &roles,
+            NOOP
+        ));
+        // Even with DatabaseOwner(db_a), lacking DatabaseSet access to db_a denies.
+        assert!(!store.check_tenant_in_database(
+            &owner,
+            Permission::Admin,
+            TenantId::new(1),
+            db_a,
+            &roles,
+            NOOP
+        ));
     }
 }

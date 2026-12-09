@@ -8,7 +8,7 @@ use crate::control::security::audit::{
 };
 use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::identity::{
-    AuthenticatedIdentity, Permission, Role, role_grants_permission,
+    AuthenticatedIdentity, Permission, Role, permission::role_grants_permission_in_database,
 };
 use crate::control::security::permission::PermissionStore;
 use crate::control::security::role::RoleStore;
@@ -53,11 +53,24 @@ pub fn authorize_database_permission(
 ) -> Result<(), AuthorizationError> {
     authorize_database(identity, database_id, emitter)?;
 
+    if !identity.allows_api_key_scope(permission, None) {
+        return deny_database(
+            identity,
+            database_id,
+            emitter,
+            format!(
+                "permission denied: API key scope denies {:?} permission on database {}",
+                permission,
+                database_id.as_u64()
+            ),
+        );
+    }
+
     let scoped_identity = identity_for_database(identity, database_id);
     if scoped_identity
         .roles
         .iter()
-        .any(|role| role_grants_permission(role, permission))
+        .any(|role| role_grants_permission_in_database(role, permission, Some(database_id)))
     {
         return Ok(());
     }
@@ -299,10 +312,11 @@ fn authorize_tenant_permission(
     emitter: &dyn AuditEmitter,
 ) -> Result<(), AuthorizationError> {
     let scoped_identity = identity_for_database(identity, database_id);
-    if permissions.check_tenant(
+    if permissions.check_tenant_in_database(
         &scoped_identity,
         permission,
         tenant_id,
+        database_id,
         roles,
         &NoopAuditEmitter,
     ) {
@@ -557,6 +571,43 @@ mod tests {
         assert!(
             refused.is_err(),
             "a write grant must not authorize a truncate that erases history"
+        );
+    }
+
+    #[test]
+    fn authorize_tenant_permission_scopes_database_roles_to_their_database() {
+        let permissions = PermissionStore::new();
+        let roles = RoleStore::new();
+        let db2 = DatabaseId::new(2);
+        let db3 = DatabaseId::new(3);
+        let owner = identity(
+            vec![Role::DatabaseOwner(db2)],
+            DatabaseSet::Some(smallvec::smallvec![db2, db3]),
+        );
+
+        assert!(
+            authorize_tenant_permission(
+                &owner,
+                TenantId::new(9),
+                db2,
+                Permission::Read,
+                &permissions,
+                &roles,
+                &NoopAuditEmitter,
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_tenant_permission(
+                &owner,
+                TenantId::new(9),
+                db3,
+                Permission::Read,
+                &permissions,
+                &roles,
+                &NoopAuditEmitter,
+            )
+            .is_err()
         );
     }
 }

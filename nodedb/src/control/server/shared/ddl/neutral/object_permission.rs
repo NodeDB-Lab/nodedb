@@ -163,10 +163,11 @@ fn require_tenant_admin_permission(
     let audit = ArcAuditEmitter(Arc::clone(&state.audit));
     if authorize_database(identity, database_id, &audit).is_ok() {
         let scoped = identity_for_database(identity, database_id);
-        if state.permissions.check_tenant(
+        if state.permissions.check_tenant_in_database(
             &scoped,
             Permission::Admin,
             identity.tenant_id,
+            database_id,
             &state.roles,
             &audit,
         ) {
@@ -288,10 +289,11 @@ fn authorize_streaming_mv_permission(
         return Ok(());
     }
     let scoped = identity_for_database(identity, database_id);
-    if state.permissions.check_tenant(
+    if state.permissions.check_tenant_in_database(
         &scoped,
         permission,
         tenant_id,
+        database_id,
         &state.roles,
         &NoopAuditEmitter,
     ) || state.permissions.target_grants_permission(
