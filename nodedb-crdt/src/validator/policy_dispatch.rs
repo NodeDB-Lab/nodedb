@@ -141,19 +141,21 @@ impl Validator {
         if let Some((first_v, first_c, max_retries, ttl_secs)) = defer_cfg {
             let now_ms = nodedb_types::wall_now_ns() / nodedb_types::NANOS_PER_MS as u64;
             let first_retry_after_ms = 500u64;
-            let id = self.deferred.enqueue(crate::deferred::EnqueueDeferredArgs {
-                peer_id,
-                user_id: auth.user_id,
-                tenant_id: auth.tenant_id,
-                delta: delta_bytes,
-                collection: change.collection.clone(),
-                constraint_name: first_c.name.clone(),
-                attempt: 0,
-                max_retries,
-                now_ms,
-                first_retry_after_ms,
-                ttl_secs,
-            });
+            let id = self
+                .deferred
+                .enqueue(crate::deferred::EnqueueDeferredArgs {
+                    peer_id,
+                    user_id: auth.user_id,
+                    tenant_id: auth.tenant_id,
+                    delta: delta_bytes,
+                    collection: change.collection.clone(),
+                    constraint_name: first_c.name.clone(),
+                    attempt: 0,
+                    max_retries,
+                    now_ms,
+                    first_retry_after_ms,
+                    ttl_secs,
+                })?;
             tracing::info!(
                 constraint = %first_v.constraint_name,
                 deferred_id = id,
@@ -236,7 +238,7 @@ impl Validator {
     /// - `Ok(PolicyResolution::Deferred { .. })` if deferred for retry (entry already enqueued)
     /// - `Ok(PolicyResolution::WebhookRequired { .. })` if webhook call needed (caller's responsibility)
     /// - `Ok(PolicyResolution::Escalate)` if escalating to DLQ (entry already enqueued)
-    /// - `Err(_)` if an internal error occurred
+    /// - `Err(_)` if an internal error occurred or the DLQ / deferred queue is full
     pub fn validate_with_policy(
         &mut self,
         state: &impl RowLookup,
@@ -748,5 +750,72 @@ mod tests {
             }
             other => panic!("expected AutoResolved(Multiple), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_with_policy_cascade_defer_rejects_when_deferred_queue_full() {
+        let (state, cs) = setup();
+        let mut policies = crate::policy::PolicyRegistry::new();
+        let mut policy = crate::policy::CollectionPolicy::ephemeral();
+        policy.foreign_key = ConflictPolicy::CascadeDefer {
+            max_retries: 3,
+            ttl_secs: 60,
+        };
+        policies.set("posts", policy);
+
+        let mut validator = Validator::new_with_policies(cs, 100, policies, 1);
+
+        let first = ProposedChange {
+            collection: "posts".into(),
+            row_id: "p1".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![("author_id".into(), LoroValue::String("missing-1".into()))],
+        };
+        let second = ProposedChange {
+            collection: "posts".into(),
+            row_id: "p2".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![("author_id".into(), LoroValue::String("missing-2".into()))],
+        };
+
+        let res1 = validator
+            .validate_with_policy(
+                &state,
+                &first,
+                IncomingDelta {
+                    peer_id: 1,
+                    auth: CrdtAuthContext::default(),
+                    delta_bytes: b"d1".to_vec(),
+                    hlc_timestamp: 10,
+                },
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .unwrap();
+        assert!(matches!(res1, PolicyResolution::Deferred { .. }));
+        assert_eq!(validator.deferred().len(), 1);
+
+        // Overflowing the deferred queue must return DeferredQueueFull rather
+        // than silently evicting the first deferred delta.
+        let err = validator
+            .validate_with_policy(
+                &state,
+                &second,
+                IncomingDelta {
+                    peer_id: 2,
+                    auth: CrdtAuthContext::default(),
+                    delta_bytes: b"d2".to_vec(),
+                    hlc_timestamp: 20,
+                },
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::CrdtError::DeferredQueueFull {
+                capacity: 1,
+                pending: 1,
+            }
+        ));
+        assert_eq!(validator.deferred().len(), 1);
     }
 }
