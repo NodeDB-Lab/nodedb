@@ -8,6 +8,7 @@
 //! `b"NDBBQ"`, `b"NDRBQ"`) so a mismatched buffer fails fast with a typed
 //! [`CodecError`] instead of an opaque MessagePack decode error.
 
+use crate::bounds::MAX_DECODED_BYTES;
 use crate::error::CodecError;
 use zerompk::{FromMessagePack, ToMessagePack};
 
@@ -16,6 +17,34 @@ pub const MAGIC_LEN: usize = 5;
 
 /// Total length of the envelope header (`magic` + `version`).
 pub const HEADER_LEN: usize = MAGIC_LEN + 1;
+
+/// Maximum embedding dimension accepted by vector quantization codecs.
+pub const MAX_VECTOR_DIM: usize = 65_536;
+
+/// Check that `dim` is within `1..=MAX_VECTOR_DIM`.
+pub(crate) fn validate_dim(codec: &str, dim: usize) -> Result<(), CodecError> {
+    if dim == 0 || dim > MAX_VECTOR_DIM {
+        return Err(CodecError::Corrupt {
+            detail: format!("{codec} dim {dim} out of valid range 1..={MAX_VECTOR_DIM}"),
+        });
+    }
+    Ok(())
+}
+
+/// Check that `dim` is valid and `centroid_len` matches `dim`.
+pub(crate) fn validate_centroid(
+    codec: &str,
+    dim: usize,
+    centroid_len: usize,
+) -> Result<(), CodecError> {
+    validate_dim(codec, dim)?;
+    if centroid_len != dim {
+        return Err(CodecError::Corrupt {
+            detail: format!("{codec} centroid len {centroid_len} does not match dim {dim}"),
+        });
+    }
+    Ok(())
+}
 
 /// Serialize `value` into a versioned, magic-tagged byte buffer.
 pub fn encode<T: ToMessagePack>(
@@ -44,6 +73,15 @@ pub fn decode<T: for<'de> FromMessagePack<'de>>(
     expected_version: u8,
     buf: &[u8],
 ) -> Result<T, CodecError> {
+    decode_with_limit(magic, expected_version, buf, MAX_DECODED_BYTES)
+}
+
+fn decode_with_limit<T: for<'de> FromMessagePack<'de>>(
+    magic: &[u8; MAGIC_LEN],
+    expected_version: u8,
+    buf: &[u8],
+    max_payload_bytes: usize,
+) -> Result<T, CodecError> {
     if buf.len() < HEADER_LEN {
         return Err(CodecError::Truncated {
             expected: HEADER_LEN,
@@ -61,7 +99,15 @@ pub fn decode<T: for<'de> FromMessagePack<'de>>(
             detail: format!("unsupported version {got}"),
         });
     }
-    zerompk::from_msgpack(&buf[HEADER_LEN..]).map_err(|e| CodecError::Corrupt {
+    let payload = &buf[HEADER_LEN..];
+    if payload.len() > max_payload_bytes {
+        return Err(CodecError::ResourceLimit {
+            resource: "codec envelope payload".into(),
+            requested: payload.len(),
+            limit: max_payload_bytes,
+        });
+    }
+    zerompk::from_msgpack(payload).map_err(|e| CodecError::Corrupt {
         detail: e.to_string(),
     })
 }
@@ -118,5 +164,13 @@ mod tests {
         assert_eq!(peek_version(MAGIC, &bytes), Some(9));
         assert_eq!(peek_version(b"NDOTH", &bytes), None);
         assert_eq!(peek_version(MAGIC, &[]), None);
+    }
+
+    #[test]
+    fn rejects_oversized_payload_before_decode() {
+        let payload = vec![1u8; 32];
+        let bytes = encode(MAGIC, 1, &payload).unwrap();
+        let err = decode_with_limit::<Vec<u8>>(MAGIC, 1, &bytes, 16).unwrap_err();
+        assert!(matches!(err, CodecError::ResourceLimit { limit: 16, .. }));
     }
 }

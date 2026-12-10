@@ -125,7 +125,10 @@ impl BbqCodec {
 
     /// Deserialize a codec from a byte buffer produced by [`Self::to_bytes`].
     pub fn from_bytes(buf: &[u8]) -> Result<Self, CodecError> {
-        codec_envelope::decode(Self::ENVELOPE_MAGIC, Self::ENVELOPE_VERSION, buf)
+        let codec: Self =
+            codec_envelope::decode(Self::ENVELOPE_MAGIC, Self::ENVELOPE_VERSION, buf)?;
+        codec_envelope::validate_centroid("BBQ", codec.dim, codec.centroid.len())?;
+        Ok(codec)
     }
 
     // ── Internal helpers ─────────────────────────────────────────────────────
@@ -173,7 +176,7 @@ impl BbqCodec {
         };
         (0..dim)
             .map(|i| {
-                let bit = (packed[i / 8] >> (7 - (i % 8))) & 1;
+                let bit = (packed.get(i / 8).copied().unwrap_or(0) >> (7 - (i % 8))) & 1;
                 if bit != 0 { scale } else { -scale }
             })
             .collect()
@@ -271,6 +274,9 @@ impl VectorCodec for BbqCodec {
     /// where `dot_estimate = 1 − 2·hamming/dim` maps the Hamming count to
     /// a normalised cosine-like similarity on {−1,+1} codes.
     fn fast_symmetric_distance(&self, q: &BbqQuantized, v: &BbqQuantized) -> f32 {
+        if self.dim == 0 {
+            return 0.0;
+        }
         let q_bits = q.0.packed_bits();
         let v_bits = v.0.packed_bits();
         let ham = hamming_distance(q_bits, v_bits);
@@ -465,5 +471,49 @@ mod tests {
         let codec = BbqCodec::calibrate(&refs, dim, 3);
         let q = codec.encode(&v);
         assert_eq!(q.0.header().quant_mode, QuantMode::Bbq as u16);
+    }
+
+    #[test]
+    fn from_bytes_rejects_zero_dim() {
+        let codec = BbqCodec {
+            dim: 0,
+            centroid: Vec::new(),
+            oversample: 3,
+        };
+        let bytes = codec.to_bytes().unwrap();
+        assert!(matches!(
+            BbqCodec::from_bytes(&bytes),
+            Err(CodecError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn from_bytes_rejects_oversized_dim() {
+        for bad_dim in [codec_envelope::MAX_VECTOR_DIM + 1, usize::MAX] {
+            let codec = BbqCodec {
+                dim: bad_dim,
+                centroid: Vec::new(),
+                oversample: 3,
+            };
+            let bytes = codec.to_bytes().unwrap();
+            assert!(matches!(
+                BbqCodec::from_bytes(&bytes),
+                Err(CodecError::Corrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn from_bytes_rejects_mismatched_centroid_len() {
+        let codec = BbqCodec {
+            dim: 16,
+            centroid: vec![0.0; 4],
+            oversample: 3,
+        };
+        let bytes = codec.to_bytes().unwrap();
+        assert!(matches!(
+            BbqCodec::from_bytes(&bytes),
+            Err(CodecError::Corrupt { .. })
+        ));
     }
 }
