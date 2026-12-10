@@ -33,6 +33,7 @@ pub struct JobHistoryStore {
     /// In-memory recent runs (newest at back).
     runs: std::sync::RwLock<VecDeque<JobRun>>,
     next_id: std::sync::atomic::AtomicU64,
+    max_total_history: usize,
 }
 
 impl crate::storage::RedbBacked for JobHistoryStore {
@@ -44,6 +45,10 @@ impl crate::storage::RedbBacked for JobHistoryStore {
 impl JobHistoryStore {
     /// Open or create the history store at `{data_dir}/event_plane/job_history.redb`.
     pub fn open(data_dir: &Path) -> crate::Result<Self> {
+        Self::open_with_limit(data_dir, MAX_TOTAL_HISTORY)
+    }
+
+    fn open_with_limit(data_dir: &Path, max_total_history: usize) -> crate::Result<Self> {
         let dir = data_dir.join("event_plane");
         std::fs::create_dir_all(&dir).map_err(|e| crate::Error::Storage {
             engine: "event_plane".into(),
@@ -80,7 +85,13 @@ impl JobHistoryStore {
                     if id > max_id {
                         max_id = id;
                     }
-                    runs.push_back(decode_job_run(value_guard.value())?);
+                    let decoded = decode_job_run(value_guard.value())?;
+                    if max_total_history > 0 {
+                        if runs.len() >= max_total_history {
+                            runs.pop_front();
+                        }
+                        runs.push_back(decoded);
+                    }
                 }
             }
             txn.commit().map_err(|e| crate::Error::Storage {
@@ -89,17 +100,13 @@ impl JobHistoryStore {
             })?;
         }
 
-        // Trim to max total.
-        while runs.len() > MAX_TOTAL_HISTORY {
-            runs.pop_front();
-        }
-
         debug!(entries = runs.len(), "job history loaded");
 
         Ok(Self {
             db,
             runs: std::sync::RwLock::new(runs),
             next_id: std::sync::atomic::AtomicU64::new(max_id + 1),
+            max_total_history,
         })
     }
 
@@ -131,6 +138,22 @@ impl JobHistoryStore {
                     engine: "event_plane".into(),
                     detail: format!("insert: {e}"),
                 })?;
+            if let Some(cutoff) = id.checked_sub(self.max_total_history as u64) {
+                let stale: Vec<u64> = table
+                    .range(0u64..=cutoff)
+                    .map_err(|e| crate::Error::Storage {
+                        engine: "event_plane".into(),
+                        detail: format!("prune range: {e}"),
+                    })?
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for old_id in stale {
+                    table.remove(old_id).map_err(|e| crate::Error::Storage {
+                        engine: "event_plane".into(),
+                        detail: format!("prune remove: {e}"),
+                    })?;
+                }
+            }
         }
         txn.commit().map_err(|e| crate::Error::Storage {
             engine: "event_plane".into(),
@@ -139,7 +162,7 @@ impl JobHistoryStore {
 
         let mut runs = self.runs.write().unwrap_or_else(|p| p.into_inner());
         runs.push_back(run);
-        while runs.len() > MAX_TOTAL_HISTORY {
+        while runs.len() > self.max_total_history {
             runs.pop_front();
         }
 
@@ -316,5 +339,52 @@ mod tests {
         }
         assert_eq!(store.last_runs(1, 1, "cleanup", 10).len(), 1);
         assert_eq!(store.last_runs(2, 1, "cleanup", 10).len(), 1);
+    }
+
+    #[test]
+    fn prunes_stale_runs_on_disk_and_bounds_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_run = |ts: u64| JobRun {
+            database_id: 0,
+            schedule_name: "cleanup".into(),
+            tenant_id: 1,
+            started_at: ts,
+            duration_ms: 1,
+            success: true,
+            error: None,
+        };
+
+        {
+            let store = JobHistoryStore::open_with_limit(dir.path(), 5).unwrap();
+            for ts in 1..=8 {
+                store.record(make_run(ts)).unwrap();
+            }
+            let timestamps: Vec<u64> = store
+                .last_runs(0, 1, "cleanup", 20)
+                .into_iter()
+                .map(|r| r.started_at)
+                .collect();
+            assert_eq!(timestamps, vec![8, 7, 6, 5, 4]);
+        }
+
+        // Reopen with the full default limit: disk pruning must have removed 1..=3.
+        {
+            let reopened = JobHistoryStore::open(dir.path()).unwrap();
+            let timestamps: Vec<u64> = reopened
+                .last_runs(0, 1, "cleanup", 20)
+                .into_iter()
+                .map(|r| r.started_at)
+                .collect();
+            assert_eq!(timestamps, vec![8, 7, 6, 5, 4]);
+        }
+
+        // Reopen with a tighter limit: load must bound the in-memory queue.
+        let bounded = JobHistoryStore::open_with_limit(dir.path(), 3).unwrap();
+        let timestamps: Vec<u64> = bounded
+            .last_runs(0, 1, "cleanup", 20)
+            .into_iter()
+            .map(|r| r.started_at)
+            .collect();
+        assert_eq!(timestamps, vec![8, 7, 6]);
     }
 }
