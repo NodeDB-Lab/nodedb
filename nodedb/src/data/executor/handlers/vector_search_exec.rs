@@ -153,7 +153,10 @@ impl CoreLoop {
             }
             return self.response_error(task, ErrorCode::NotFound);
         };
-        let effective_metric = metric.unwrap_or_else(|| collection_ref.params().metric);
+        // Unconfigured document collections lazily materialize a VectorCollection
+        // with HnswParams::default() (Cosine); unconfigured searches follow
+        // resolve_vector_index_metric (L2).
+        let effective_metric = resolved_metric;
         // The index width is fixed even while it holds no vector, so a
         // query of another width fails here too.
         if collection_ref.dim() != query_vector.len() {

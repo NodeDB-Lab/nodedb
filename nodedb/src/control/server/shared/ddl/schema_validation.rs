@@ -100,11 +100,12 @@ pub fn validate_document_schema(
     Ok(())
 }
 
-/// Parse a VECTOR(dim, metric) type declaration.
+/// Parse a `VECTOR(dim[, metric])` type declaration without defaulting an
+/// omitted metric.
 ///
-/// Returns `(dimension, metric)` if the type is a vector type.
-/// Supports: `VECTOR(384)`, `VECTOR(384, cosine)`, `VECTOR(768, l2)`.
-pub fn parse_vector_type(type_str: &str) -> Option<(usize, String)> {
+/// Returns `(dimension, Some(metric))` when a metric was declared explicitly
+/// (e.g. `VECTOR(384, cosine)`), or `(dimension, None)` for bare `VECTOR(384)`.
+pub fn parse_vector_type_spec(type_str: &str) -> Option<(usize, Option<String>)> {
     if !nodedb_types::starts_with_ascii_case_insensitive(type_str, "VECTOR") {
         return None;
     }
@@ -119,21 +120,44 @@ pub fn parse_vector_type(type_str: &str) -> Option<(usize, String)> {
     let dim: usize = parts.first()?.parse().ok()?;
     let metric = parts
         .get(1)
-        .map(|s| s.to_lowercase())
-        .unwrap_or_else(|| "cosine".to_string());
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
     Some((dim, metric))
+}
+
+/// Parse a VECTOR(dim, metric) type declaration.
+///
+/// Returns `(dimension, metric)` if the type is a vector type, defaulting an
+/// omitted metric to `"cosine"`.
+/// Supports: `VECTOR(384)`, `VECTOR(384, cosine)`, `VECTOR(768, l2)`.
+pub fn parse_vector_type(type_str: &str) -> Option<(usize, String)> {
+    let (dim, metric) = parse_vector_type_spec(type_str)?;
+    Some((dim, metric.unwrap_or_else(|| "cosine".to_string())))
+}
+
+/// Extract vector field declarations from a collection's fields without
+/// defaulting an omitted metric.
+///
+/// Returns `(field_name, dimension, optional_metric)` for each VECTOR-typed field.
+pub fn extract_vector_field_specs(
+    fields: &[(String, String)],
+) -> Vec<(String, usize, Option<String>)> {
+    fields
+        .iter()
+        .filter_map(|(name, type_str)| {
+            let (dim, metric) = parse_vector_type_spec(type_str)?;
+            Some((name.clone(), dim, metric))
+        })
+        .collect()
 }
 
 /// Extract vector field declarations from a collection's fields.
 ///
 /// Returns `(field_name, dimension, metric)` for each VECTOR-typed field.
 pub fn extract_vector_fields(fields: &[(String, String)]) -> Vec<(String, usize, String)> {
-    fields
-        .iter()
-        .filter_map(|(name, type_str)| {
-            let (dim, metric) = parse_vector_type(type_str)?;
-            Some((name.clone(), dim, metric))
-        })
+    extract_vector_field_specs(fields)
+        .into_iter()
+        .map(|(name, dim, metric)| (name, dim, metric.unwrap_or_else(|| "cosine".to_string())))
         .collect()
 }
 
@@ -161,5 +185,58 @@ fn json_type_name(val: &serde_json::Value) -> &'static str {
         serde_json::Value::String(_) => "string",
         serde_json::Value::Array(_) => "array",
         serde_json::Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        extract_vector_field_specs, extract_vector_fields, parse_vector_type,
+        parse_vector_type_spec,
+    };
+
+    #[test]
+    fn vector_type_parsers_preserve_optional_metric() {
+        assert_eq!(parse_vector_type_spec("VECTOR(384)"), Some((384, None)));
+        assert_eq!(
+            parse_vector_type_spec("vector(2) NOT NULL"),
+            Some((2, None))
+        );
+        assert_eq!(parse_vector_type_spec("VECTOR(2, )"), Some((2, None)));
+        assert_eq!(
+            parse_vector_type_spec("VECTOR(768, L2)"),
+            Some((768, Some("l2".to_string())))
+        );
+        assert_eq!(parse_vector_type_spec("VECTOR()"), None);
+        assert_eq!(parse_vector_type_spec("TEXT"), None);
+
+        assert_eq!(
+            parse_vector_type("VECTOR(384)"),
+            Some((384, "cosine".into()))
+        );
+        assert_eq!(
+            parse_vector_type("VECTOR(768, L2)"),
+            Some((768, "l2".into()))
+        );
+
+        let fields = vec![
+            ("id".to_string(), "TEXT".to_string()),
+            ("embedding".to_string(), "VECTOR(2)".to_string()),
+            ("body".to_string(), "VECTOR(4, inner_product)".to_string()),
+        ];
+        assert_eq!(
+            extract_vector_field_specs(&fields),
+            vec![
+                ("embedding".to_string(), 2, None),
+                ("body".to_string(), 4, Some("inner_product".to_string())),
+            ]
+        );
+        assert_eq!(
+            extract_vector_fields(&fields),
+            vec![
+                ("embedding".to_string(), 2, "cosine".to_string()),
+                ("body".to_string(), 4, "inner_product".to_string()),
+            ]
+        );
     }
 }
