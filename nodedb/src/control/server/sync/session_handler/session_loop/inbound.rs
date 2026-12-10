@@ -5,6 +5,11 @@
 use std::sync::Arc;
 
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tracing::warn;
 
 use crate::control::server::sync::session::SyncSession;
 use crate::control::state::SharedState;
@@ -362,7 +367,7 @@ async fn handle_crdt(
     // as well deadlocks that re-acquisition — they are plain non-reentrant
     // mutexes — and every delta push hangs until the client's frame timeout.
     // The `shared`-absent path has no store to lock.
-    let response = if let Some(shared) = shared.as_ref() {
+    let result = if let Some(shared) = shared.as_ref() {
         session
             .process_frame(frame, Some(&shared.rls), None, None, Some(shared))
             .await
@@ -370,8 +375,30 @@ async fn handle_crdt(
         session.process_frame(frame, None, None, None, None).await
     };
 
-    let Some(response) = response else {
-        return Flow::Continue;
+    let response = match result {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return Flow::Continue,
+        Err(error) => {
+            warn!(
+                session = %session.session_id,
+                %error,
+                "sync: closing session on protocol error"
+            );
+            let mut reason = error.to_string();
+            let end = reason
+                .char_indices()
+                .map(|(i, c)| i + c.len_utf8())
+                .take_while(|&n| n <= 123)
+                .last()
+                .unwrap_or(0);
+            reason.truncate(end);
+            let close = CloseFrame {
+                code: CloseCode::Policy,
+                reason: Utf8Bytes::from(reason),
+            };
+            super::send::send_message(ws, session, Message::Close(Some(close))).await;
+            return Flow::Break;
+        }
     };
 
     // The purge catch-up goes ahead of the ack that carries the new
@@ -484,5 +511,62 @@ mod tests {
 
         assert_eq!(flow, Flow::Break);
         assert_eq!(session.mutations_processed, 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_vector_clock_sync_closes_session_with_policy_frame() {
+        use futures::StreamExt;
+        use std::collections::HashMap;
+
+        use crate::control::server::sync::session::clock_ping::MAX_VECTOR_CLOCK_COLLECTIONS;
+        use crate::control::server::sync::wire::VectorClockSyncMsg;
+
+        let (mut ws, client) = server_socket().await;
+        let mut client_ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut session = SyncSession::new("oversized-clock".to_owned());
+        session.authenticated = true;
+        let mut channels = SessionChannels::default();
+        let shared = None;
+
+        let mut clocks = HashMap::with_capacity(MAX_VECTOR_CLOCK_COLLECTIONS + 1);
+        for i in 0..=MAX_VECTOR_CLOCK_COLLECTIONS {
+            clocks.insert(format!("c_{i}"), i as u64);
+        }
+        let frame = SyncFrame::try_encode(
+            SyncMessageType::VectorClockSync,
+            &VectorClockSyncMsg {
+                clocks,
+                sender_id: 1,
+            },
+        )
+        .expect("encode");
+
+        let flow = handle_frame(
+            &mut ws,
+            InboundCtx {
+                session: &mut session,
+                channels: &mut channels,
+                shared: &shared,
+                session_id: "oversized-clock",
+            },
+            &frame,
+        )
+        .await;
+
+        assert_eq!(flow, Flow::Break);
+        assert!(session.server_clock.is_empty());
+
+        let msg = client_ws
+            .next()
+            .await
+            .expect("close frame delivered")
+            .expect("valid ws message");
+        match msg {
+            Message::Close(Some(close)) => {
+                assert_eq!(close.code, CloseCode::Policy);
+                assert!(close.reason.contains("vector_clock_collections"));
+            }
+            other => panic!("expected CloseFrame(Policy), got {other:?}"),
+        }
     }
 }

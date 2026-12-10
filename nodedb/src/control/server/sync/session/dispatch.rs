@@ -50,10 +50,10 @@ impl SyncSession {
         audit_log: Option<&Mutex<AuditLog>>,
         dlq: Option<&Mutex<SyncDlq>>,
         shared: Option<&Arc<SharedState>>,
-    ) -> Option<SyncFrame> {
+    ) -> crate::Result<Option<SyncFrame>> {
         match frame.msg_type {
             SyncMessageType::Handshake => {
-                match decode_inbound::<HandshakeMsg>(&self.session_id, frame) {
+                let response = match decode_inbound::<HandshakeMsg>(&self.session_id, frame) {
                     Some(msg) => {
                         self.handle_handshake(&msg, self.server_clock.clone(), shared)
                             .await
@@ -65,16 +65,19 @@ impl SyncSession {
                         self.clear_handshake_binding();
                         self.malformed_handshake_reject_frame()
                     }
-                }
+                };
+                Ok(response)
             }
             SyncMessageType::DeltaPush => {
                 // An undecodable push names no mutation id, so no DeltaReject
                 // can answer it. The session loop closes the session first.
-                let mut msg: DeltaPushMsg = decode_inbound(&self.session_id, frame)?;
+                let Some(mut msg) = decode_inbound::<DeltaPushMsg>(&self.session_id, frame) else {
+                    return Ok(None);
+                };
                 if let Some(refusal) = self.refuse_delta_collection(&mut msg) {
-                    return Some(refusal);
+                    return Ok(Some(refusal));
                 }
-                if let Some(shared) = shared {
+                let response = if let Some(shared) = shared {
                     // Authorize before session bookkeeping or a provisional ACK.
                     // The Data-Plane finalizer repeats this check to cover a
                     // permission revocation between admission and dispatch.
@@ -85,7 +88,9 @@ impl SyncSession {
                     )
                     .is_err()
                     {
-                        return super::super::async_dispatch::permission_denied_delta_reject(&msg);
+                        return Ok(
+                            super::super::async_dispatch::permission_denied_delta_reject(&msg),
+                        );
                     }
 
                     // The handler takes each lock only for its own step, so no fsync wait
@@ -98,19 +103,27 @@ impl SyncSession {
                     )
                 } else {
                     self.handle_delta_push(&msg, rls_store, audit_log, dlq)
-                }
+                };
+                Ok(response)
             }
             SyncMessageType::VectorClockSync => {
-                let msg: VectorClockSyncMsg = decode_inbound(&self.session_id, frame)?;
+                let Some(msg) = decode_inbound::<VectorClockSyncMsg>(&self.session_id, frame)
+                else {
+                    return Ok(None);
+                };
                 self.handle_vector_clock_sync(&msg)
             }
             // Shape subscriptions are authorized and dispatched exclusively by
             // the asynchronous SharedState path in the session loop. This
             // synchronous fallback intentionally has no authority.
-            SyncMessageType::ShapeSubscribe => None,
+            SyncMessageType::ShapeSubscribe => Ok(None),
             SyncMessageType::ShapeUnsubscribe => {
-                let msg: super::super::shape::handler::ShapeUnsubscribeMsg =
-                    decode_inbound(&self.session_id, frame)?;
+                let Some(msg) = decode_inbound::<super::super::shape::handler::ShapeUnsubscribeMsg>(
+                    &self.session_id,
+                    frame,
+                ) else {
+                    return Ok(None);
+                };
                 if let Some(s) = shared {
                     super::super::shape::handler::handle_unsubscribe(
                         &self.session_id,
@@ -129,7 +142,7 @@ impl SyncSession {
                         &registry,
                     );
                 }
-                None
+                Ok(None)
             }
             SyncMessageType::TimeseriesPush => {
                 // Production path: listener.rs intercepts TimeseriesPush
@@ -138,7 +151,9 @@ impl SyncSession {
                 // listener interception is broken — emit a rejection
                 // ACK and a loud error log instead of silently dropping
                 // data.
-                let msg: TimeseriesPushMsg = decode_inbound(&self.session_id, frame)?;
+                let Some(msg) = decode_inbound::<TimeseriesPushMsg>(&self.session_id, frame) else {
+                    return Ok(None);
+                };
                 error!(
                     session = %self.session_id,
                     collection = %msg.collection,
@@ -161,46 +176,48 @@ impl SyncSession {
                     // re-send succeeds the moment interception is repaired.
                     status: AckStatus::Gap { expected: msg.seq },
                 };
-                SyncFrame::try_encode(SyncMessageType::TimeseriesAck, &ack)
+                Ok(SyncFrame::try_encode(SyncMessageType::TimeseriesAck, &ack))
             }
-            SyncMessageType::TimeseriesAck => None,
+            SyncMessageType::TimeseriesAck => Ok(None),
             // ColumnarInsert is intercepted in session_handler before reaching here.
             // ColumnarInsertAck is server→client; receiving it here means a mis-wired
             // client — ignore silently.
-            SyncMessageType::ColumnarInsert | SyncMessageType::ColumnarInsertAck => None,
+            SyncMessageType::ColumnarInsert | SyncMessageType::ColumnarInsertAck => Ok(None),
             // ColumnarDelete is intercepted in session_handler before reaching
             // here. ColumnarDeleteAck is server→client; receiving it here means
             // a mis-wired client — ignore silently.
-            SyncMessageType::ColumnarDelete | SyncMessageType::ColumnarDeleteAck => None,
+            SyncMessageType::ColumnarDelete | SyncMessageType::ColumnarDeleteAck => Ok(None),
             // VectorInsert / VectorDelete are intercepted in session_handler before
             // reaching here. VectorInsertAck / VectorDeleteAck are server→client;
             // receiving them here means a mis-wired client — ignore silently.
             SyncMessageType::VectorInsert
             | SyncMessageType::VectorDelete
             | SyncMessageType::VectorInsertAck
-            | SyncMessageType::VectorDeleteAck => None,
+            | SyncMessageType::VectorDeleteAck => Ok(None),
             // FtsIndex / FtsDelete are intercepted in session_handler before
             // reaching here. FtsIndexAck / FtsDeleteAck are server→client;
             // receiving them here means a mis-wired client — ignore silently.
             SyncMessageType::FtsIndex
             | SyncMessageType::FtsDelete
             | SyncMessageType::FtsIndexAck
-            | SyncMessageType::FtsDeleteAck => None,
+            | SyncMessageType::FtsDeleteAck => Ok(None),
             // SpatialInsert / SpatialDelete are intercepted in session_handler
             // before reaching here. The Ack variants are server→client; receiving
             // them here means a mis-wired client — ignore silently.
             SyncMessageType::SpatialInsert
             | SyncMessageType::SpatialDelete
             | SyncMessageType::SpatialInsertAck
-            | SyncMessageType::SpatialDeleteAck => None,
+            | SyncMessageType::SpatialDeleteAck => Ok(None),
             // KvPush is intercepted in session_handler before reaching here.
             // KvPushAck is server→client; receiving it here means a mis-wired
             // client — ignore silently.
-            SyncMessageType::KvPush | SyncMessageType::KvPushAck => None,
+            SyncMessageType::KvPush | SyncMessageType::KvPushAck => Ok(None),
             SyncMessageType::RowPushReject => {
-                let msg: RowPushRejectMsg = decode_inbound(&self.session_id, frame)?;
+                let Some(msg) = decode_inbound::<RowPushRejectMsg>(&self.session_id, frame) else {
+                    return Ok(None);
+                };
                 self.handle_row_push_reject(&msg, shared);
-                None
+                Ok(None)
             }
             SyncMessageType::ResyncRequest => {
                 // In the production path (shared = Some), session_handler.rs
@@ -217,13 +234,14 @@ impl SyncSession {
                         "client requested re-sync (no SharedState; dropping)"
                     );
                 }
-                None
+                Ok(None)
             }
             SyncMessageType::TokenRefresh => {
-                match decode_inbound::<TokenRefreshMsg>(&self.session_id, frame) {
+                let response = match decode_inbound::<TokenRefreshMsg>(&self.session_id, frame) {
                     Some(msg) => self.handle_token_refresh(&msg, shared).await,
                     None => super::token::refusal_ack("TokenRefresh body did not decode"),
-                }
+                };
+                Ok(response)
             }
             SyncMessageType::Throttle => {
                 if let Some(msg) = decode_inbound::<ThrottleMsg>(&self.session_id, frame) {
@@ -235,14 +253,16 @@ impl SyncSession {
                         "client throttle signal received"
                     );
                 }
-                None
+                Ok(None)
             }
             SyncMessageType::PingPong => {
-                let msg: PingPongMsg = decode_inbound(&self.session_id, frame)?;
+                let Some(msg) = decode_inbound::<PingPongMsg>(&self.session_id, frame) else {
+                    return Ok(None);
+                };
                 if msg.is_pong {
-                    None
+                    Ok(None)
                 } else {
-                    self.handle_ping(&msg)
+                    Ok(self.handle_ping(&msg))
                 }
             }
             SyncMessageType::PresenceUpdate
@@ -253,16 +273,18 @@ impl SyncSession {
                     msg_type = frame.msg_type as u8,
                     "presence frame ignored (handled at listener level)"
                 );
-                None
+                Ok(None)
             }
             SyncMessageType::CollectionSchema => {
                 // A peer announces a collection descriptor. The handler
                 // materializes it create-only and answers with the held
                 // collection's incarnation, or with a typed refusal.
-                match decode_inbound::<CollectionSchemaSyncMsg>(&self.session_id, frame) {
-                    Some(msg) => self.handle_collection_schema(&msg, shared).await,
-                    None => super::collection_schema::undecodable_announce_reject(),
-                }
+                let response =
+                    match decode_inbound::<CollectionSchemaSyncMsg>(&self.session_id, frame) {
+                        Some(msg) => self.handle_collection_schema(&msg, shared).await,
+                        None => super::collection_schema::undecodable_announce_reject(),
+                    };
+                Ok(response)
             }
             _ => {
                 warn!(
@@ -270,7 +292,7 @@ impl SyncSession {
                     msg_type = frame.msg_type as u8,
                     "unhandled sync message type"
                 );
-                None
+                Ok(None)
             }
         }
     }
@@ -306,6 +328,7 @@ mod tests {
                 None,
             )
             .await
+            .expect("process_frame")
             .expect("an undecodable announce is answered");
 
         assert_eq!(response.msg_type, SyncMessageType::CollectionSchemaReject);
@@ -329,6 +352,7 @@ mod tests {
                 None,
             )
             .await
+            .expect("process_frame")
             .expect("an undecodable token refresh is answered");
 
         assert_eq!(response.msg_type, SyncMessageType::TokenRefreshAck);
@@ -350,7 +374,8 @@ mod tests {
                 None,
                 None,
             )
-            .await;
+            .await
+            .expect("process_frame");
 
         assert!(response.is_none());
         assert_eq!(session.mutations_processed, 0);
@@ -409,6 +434,7 @@ mod tests {
         let response = session
             .process_frame(&frame, Some(&shared.rls), None, None, Some(&shared))
             .await
+            .expect("process_frame")
             .expect("permission denial response");
 
         assert_eq!(response.msg_type, SyncMessageType::DeltaReject);

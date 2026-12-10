@@ -893,6 +893,7 @@ mod tests {
                 Some(&shared),
             )
             .await
+            .expect("process_frame")
             .expect("malformed handshake rejection");
 
         assert_eq!(response.msg_type, SyncMessageType::HandshakeAck);
@@ -944,6 +945,7 @@ mod tests {
         let response = session
             .process_frame(&delta_frame, Some(&shared.rls), None, None, Some(&shared))
             .await
+            .expect("process_frame")
             .expect("permission denial response");
         assert_eq!(response.msg_type, SyncMessageType::DeltaReject);
         let reject: DeltaRejectMsg = response.decode_body().expect("decode delta rejection");
@@ -1064,6 +1066,7 @@ mod tests {
         let response = high_epoch_session
             .process_frame(&delta_frame, Some(&shared.rls), None, None, Some(&shared))
             .await
+            .expect("process_frame")
             .expect("permission denial response");
         assert_eq!(response.msg_type, SyncMessageType::DeltaReject);
         let reject: DeltaRejectMsg = response.decode_body().expect("decode delta rejection");
