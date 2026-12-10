@@ -77,6 +77,10 @@ impl WireVersionMetrics {
             }
         }
 
+        const MAX_WIRE_VERSION_BUCKETS: usize = 4_096;
+        if guard.len() >= MAX_WIRE_VERSION_BUCKETS {
+            return;
+        }
         // First observation: create bucket and immediately record.
         let bucket = Arc::new(WireVersionCounter::new(peer_node_id, message_type, version));
         bucket.count.fetch_add(1, Ordering::Relaxed);
@@ -124,5 +128,22 @@ mod tests {
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0], (1, "MetadataEntry", 9999, 2));
         assert_eq!(snap[1], (2, "RaftRpc", 9999, 1));
+    }
+
+    #[test]
+    fn unknown_version_buckets_are_capped() {
+        let m = WireVersionMetrics::default();
+        for peer in 0..4_096u64 {
+            m.increment_unknown_version(peer, "MetadataEntry", 9999);
+        }
+        // New bucket beyond cap is dropped.
+        m.increment_unknown_version(4_096, "MetadataEntry", 9999);
+        assert_eq!(m.snapshot().len(), 4_096);
+        assert_eq!(m.total(), 4_096);
+
+        // Existing bucket still increments.
+        m.increment_unknown_version(0, "MetadataEntry", 9999);
+        assert_eq!(m.snapshot().len(), 4_096);
+        assert_eq!(m.total(), 4_097);
     }
 }
