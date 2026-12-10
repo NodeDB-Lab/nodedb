@@ -12,9 +12,8 @@
 //! # Capacity
 //!
 //! Fixed at 1024 entries by default (see `DEFAULT_CAPACITY`). On overflow
-//! the oldest entry (insertion order) is evicted — simple FIFO rather than
-//! true LRU, sufficient for plan-cache semantics where sequential scans are
-//! rare and any eviction just causes a re-plan.
+//! the least-recently-used entry is evicted together with its side-cache
+//! `SqlKey` (if no remaining entry shares that key).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -42,6 +41,17 @@ pub struct PlanCacheKey {
     pub placeholder_types_hash: u64,
     /// Descriptor versions the plan was built against.
     pub version_set: GatewayVersionSet,
+}
+
+impl PlanCacheKey {
+    fn sql_key(&self) -> SqlKey {
+        SqlKey {
+            tenant_id: self.tenant_id,
+            database_id: self.database_id,
+            sql_text_hash: self.sql_text_hash,
+            placeholder_types_hash: self.placeholder_types_hash,
+        }
+    }
 }
 
 /// Compact key for the version-set side cache:
@@ -97,12 +107,33 @@ pub struct PlanCache {
 struct PlanCacheInner {
     entries: VecDeque<CacheEntry>,
     capacity: usize,
-    /// Side cache: `(sql_hash, ph_hash)` → last-known `GatewayVersionSet`.
+    /// Side cache: `(tenant_id, database_id, sql_hash, ph_hash)` → last-known
+    /// `GatewayVersionSet`.
     ///
-    /// Bounded implicitly by `capacity`: each plan entry has at most one side-
-    /// cache entry; the map is pruned in `invalidate_descriptor` together with
-    /// the plan entries it covers.
+    /// Bounded strictly by `capacity` and kept synchronized with `entries` on
+    /// LRU eviction, DDL invalidation, and `clear`.
     version_set_index: HashMap<SqlKey, GatewayVersionSet>,
+    /// LRU ordering of keys in `version_set_index` (front = oldest, back = MRU).
+    version_set_order: VecDeque<SqlKey>,
+}
+
+impl PlanCacheInner {
+    fn touch_version_set_order(&mut self, sql_key: &SqlKey) {
+        if let Some(pos) = self.version_set_order.iter().position(|k| k == sql_key)
+            && let Some(key) = self.version_set_order.remove(pos)
+        {
+            self.version_set_order.push_back(key);
+        }
+    }
+
+    fn remove_version_set(&mut self, sql_key: &SqlKey) {
+        self.version_set_index.remove(sql_key);
+        self.version_set_order.retain(|k| k != sql_key);
+    }
+
+    fn has_plan_for_sql_key(&self, sql_key: &SqlKey) -> bool {
+        self.entries.iter().any(|e| &e.key.sql_key() == sql_key)
+    }
 }
 
 impl PlanCache {
@@ -113,6 +144,7 @@ impl PlanCache {
                 entries: VecDeque::with_capacity(capacity.min(256)),
                 capacity,
                 version_set_index: HashMap::new(),
+                version_set_order: VecDeque::with_capacity(capacity.min(256)),
             }),
             hit_count: AtomicU64::new(0),
             miss_count: AtomicU64::new(0),
@@ -126,12 +158,18 @@ impl PlanCache {
 
     /// Look up a plan by key. Returns `Some(Arc<PhysicalPlan>)` on a hit.
     pub fn get(&self, key: &PlanCacheKey) -> Option<std::sync::Arc<PhysicalPlan>> {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let result = inner
-            .entries
-            .iter()
-            .find(|e| &e.key == key)
-            .map(|e| std::sync::Arc::clone(&e.plan));
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let result = if let Some(pos) = inner.entries.iter().position(|e| &e.key == key)
+            && let Some(entry) = inner.entries.remove(pos)
+        {
+            let plan = std::sync::Arc::clone(&entry.plan);
+            let sql_key = entry.key.sql_key();
+            inner.entries.push_back(entry);
+            inner.touch_version_set_order(&sql_key);
+            Some(plan)
+        } else {
+            None
+        };
         if result.is_some() {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -163,15 +201,27 @@ impl PlanCache {
         }
     }
 
-    /// Insert a plan. On capacity overflow, the oldest entry is evicted.
+    /// Insert a plan. On capacity overflow, the least-recently-used entry is
+    /// evicted together with its side-cache `SqlKey` (when no remaining plan
+    /// shares that `SqlKey`).
     pub fn insert(&self, key: PlanCacheKey, plan: std::sync::Arc<PhysicalPlan>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.capacity == 0 {
+            return;
+        }
         // Remove any existing entry with the same key first.
         inner.entries.retain(|e| e.key != key);
-        if inner.entries.len() >= inner.capacity {
-            inner.entries.pop_front();
+        while inner.entries.len() >= inner.capacity
+            && let Some(evicted) = inner.entries.pop_front()
+        {
+            let evicted_sql = evicted.key.sql_key();
+            if !inner.has_plan_for_sql_key(&evicted_sql) {
+                inner.remove_version_set(&evicted_sql);
+            }
         }
+        let sql_key = key.sql_key();
         inner.entries.push_back(CacheEntry { key, plan });
+        inner.touch_version_set_order(&sql_key);
     }
 
     /// Evict all plan entries whose `version_set` references `name` at any
@@ -190,7 +240,7 @@ impl PlanCache {
             .map(|(k, _)| k.clone())
             .collect();
         for sk in &stale_sql_keys {
-            inner.version_set_index.remove(sk);
+            inner.remove_version_set(sk);
         }
 
         inner.entries.retain(|e| {
@@ -208,6 +258,7 @@ impl PlanCache {
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.version_set_index.clear();
+        inner.version_set_order.clear();
         inner.entries.clear();
     }
 
@@ -217,8 +268,10 @@ impl PlanCache {
     /// cache first to recover the version set, then verify it is still current
     /// before doing the full `PlanCacheKey` lookup.
     pub fn lookup_version_set(&self, sql_key: &SqlKey) -> Option<GatewayVersionSet> {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.version_set_index.get(sql_key).cloned()
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let vs = inner.version_set_index.get(sql_key).cloned()?;
+        inner.touch_version_set_order(sql_key);
+        Some(vs)
     }
 
     /// Store a `GatewayVersionSet` for a SQL key.
@@ -227,7 +280,31 @@ impl PlanCache {
     /// two-phase lookup without re-planning.
     pub fn insert_version_set(&self, sql_key: SqlKey, version_set: GatewayVersionSet) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.version_set_index.insert(sql_key, version_set);
+        if inner.capacity == 0 {
+            return;
+        }
+        if let Some(existing) = inner.version_set_index.get_mut(&sql_key) {
+            *existing = version_set;
+            inner.touch_version_set_order(&sql_key);
+            return;
+        }
+        while inner.version_set_index.len() >= inner.capacity {
+            // Prune the oldest side-cache entry without a live cached plan first,
+            // falling back to the least-recently-used side-cache key so hot SQL
+            // keys remain intact.
+            let evict = inner
+                .version_set_order
+                .iter()
+                .find(|sk| !inner.has_plan_for_sql_key(sk))
+                .or_else(|| inner.version_set_order.front())
+                .cloned();
+            match evict {
+                Some(sk) => inner.remove_version_set(&sk),
+                None => break,
+            }
+        }
+        inner.version_set_index.insert(sql_key.clone(), version_set);
+        inner.version_set_order.push_back(sql_key);
     }
 
     /// Number of cached plans.
@@ -444,5 +521,127 @@ mod tests {
         assert!(cache.get(&key_db2).is_none());
         assert!(cache.lookup_version_set(&sql_key_t1).is_some());
         assert!(cache.get(&key_t1).is_some());
+    }
+
+    #[test]
+    fn zero_capacity_never_caches_plans_or_version_sets() {
+        let cache = PlanCache::new(0);
+        let sql_key = SqlKey {
+            tenant_id: 1,
+            database_id: 0,
+            sql_text_hash: hash_sql("SELECT * FROM users"),
+            placeholder_types_hash: 0,
+        };
+        let vs = GatewayVersionSet::from_pairs(vec![("users".into(), 1)]);
+        let full_key = PlanCacheKey {
+            tenant_id: 1,
+            database_id: 0,
+            sql_text_hash: sql_key.sql_text_hash,
+            placeholder_types_hash: 0,
+            version_set: vs.clone(),
+        };
+
+        cache.insert_version_set(sql_key.clone(), vs);
+        cache.insert(full_key.clone(), kv_plan("users"));
+
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert!(cache.lookup_version_set(&sql_key).is_none());
+        assert!(cache.get(&full_key).is_none());
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.version_set_index.len(), 0);
+        assert_eq!(inner.version_set_order.len(), 0);
+    }
+
+    #[test]
+    fn eviction_synchronizes_version_set_index_and_preserves_hot_keys() {
+        let cache = PlanCache::new(2);
+
+        let make_pair = |sql: &str, col: &str| {
+            let sql_hash = hash_sql(sql);
+            let vs = GatewayVersionSet::from_pairs(vec![(col.into(), 1)]);
+            let sql_key = SqlKey {
+                tenant_id: 1,
+                database_id: 0,
+                sql_text_hash: sql_hash,
+                placeholder_types_hash: 0,
+            };
+            let full_key = PlanCacheKey {
+                tenant_id: 1,
+                database_id: 0,
+                sql_text_hash: sql_hash,
+                placeholder_types_hash: 0,
+                version_set: vs.clone(),
+            };
+            (sql_key, vs, full_key)
+        };
+
+        let (sk1, vs1, k1) = make_pair("SELECT 1", "c1");
+        let (sk2, vs2, k2) = make_pair("SELECT 2", "c2");
+        let (sk3, vs3, k3) = make_pair("SELECT 3", "c3");
+
+        cache.insert_version_set(sk1.clone(), vs1);
+        cache.insert(k1.clone(), kv_plan("c1"));
+        cache.insert_version_set(sk2.clone(), vs2);
+        cache.insert(k2.clone(), kv_plan("c2"));
+
+        // Touch k1 so it becomes the hot (MRU) entry while k2 becomes LRU.
+        assert!(cache.get(&k1).is_some());
+
+        // Inserting k3 (mirroring execute_sql order: version_set then plan) must
+        // evict k2 and sk2 while keeping hot k1 and sk1 intact.
+        cache.insert_version_set(sk3.clone(), vs3);
+        cache.insert(k3.clone(), kv_plan("c3"));
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k1).is_some(), "hot plan k1 must stay cached");
+        assert!(
+            cache.lookup_version_set(&sk1).is_some(),
+            "hot version_set sk1 must stay cached"
+        );
+        assert!(cache.get(&k2).is_none(), "cold plan k2 must be evicted");
+        assert!(
+            cache.lookup_version_set(&sk2).is_none(),
+            "cold version_set sk2 must be evicted"
+        );
+        assert!(cache.get(&k3).is_some());
+        assert!(cache.lookup_version_set(&sk3).is_some());
+
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.version_set_index.len(), 2);
+        assert_eq!(inner.version_set_order.len(), 2);
+    }
+
+    #[test]
+    fn insert_version_set_prunes_orphans_before_evicting_cached_sql_keys() {
+        let cache = PlanCache::new(2);
+        let k1 = key("SELECT * FROM live", "live", 1);
+        let sk_live = k1.sql_key();
+        let sk_orphan_a = SqlKey {
+            tenant_id: 1,
+            database_id: 0,
+            sql_text_hash: hash_sql("ORPHAN A"),
+            placeholder_types_hash: 0,
+        };
+        let sk_orphan_b = SqlKey {
+            tenant_id: 1,
+            database_id: 0,
+            sql_text_hash: hash_sql("ORPHAN B"),
+            placeholder_types_hash: 0,
+        };
+
+        let vs = GatewayVersionSet::from_pairs(vec![("live".into(), 1)]);
+        cache.insert_version_set(sk_orphan_a.clone(), vs.clone());
+        cache.insert_version_set(sk_live.clone(), vs.clone());
+        cache.insert(k1.clone(), kv_plan("live"));
+
+        // Side cache is full (2). Inserting another orphan must evict the
+        // older orphan (sk_orphan_a), keeping sk_live backed by k1 intact.
+        cache.insert_version_set(sk_orphan_b.clone(), vs);
+
+        assert!(cache.lookup_version_set(&sk_orphan_a).is_none());
+        assert!(cache.lookup_version_set(&sk_live).is_some());
+        assert!(cache.lookup_version_set(&sk_orphan_b).is_some());
+        assert_eq!(cache.inner.lock().unwrap().version_set_index.len(), 2);
     }
 }
