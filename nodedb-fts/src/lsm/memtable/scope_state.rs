@@ -8,6 +8,7 @@ use nodedb_types::Surrogate;
 
 use crate::block::CompactPosting;
 use crate::codec::smallfloat;
+use crate::index::fieldnorm::FLAT_FIELDNORM_CAP;
 
 /// Postings, stats, and fieldnorms of one `(database, tenant, index)`.
 #[derive(Default)]
@@ -18,14 +19,14 @@ pub(crate) struct ScopeState {
     pub(super) total_postings: usize,
     /// Incremental stats: (doc_count, total_token_sum).
     pub(super) stats: (u32, u64),
-    /// Fieldnorm array: surrogate.0 → SmallFloat-encoded length (used by BM25).
+    /// Fieldnorm array: surrogate.0 → SmallFloat-encoded length for low surrogates.
     pub(super) fieldnorms: Vec<u8>,
     /// Exact-length sidecar: surrogate.0 → original u32 token count. Used to
     /// decrement `stats.total_token_sum` symmetrically with the exact
-    /// increment in `record_doc`. Storing the original length here keeps
-    /// the smallfloat array lossy (space-efficient for ranking) while
-    /// making corpus-stat accounting exact.
-    pub(super) fieldnorms_exact: Vec<u32>,
+    /// increment in `record_doc`. Storing the original length in a sparse map
+    /// prevents multi-GiB allocations for high surrogates while keeping
+    /// corpus-stat accounting exact.
+    pub(super) fieldnorms_exact: HashMap<u32, u32>,
 }
 
 /// Postings and terms a mutation removed from one index.
@@ -56,15 +57,14 @@ impl ScopeState {
         self.stats.0 += 1;
         self.stats.1 += doc_len as u64;
 
-        let idx = doc_id.0 as usize;
-        if idx >= self.fieldnorms.len() {
-            self.fieldnorms.resize(idx + 1, 0);
+        if doc_id.0 < FLAT_FIELDNORM_CAP {
+            let idx = doc_id.0 as usize;
+            if idx >= self.fieldnorms.len() {
+                self.fieldnorms.resize(idx + 1, 0);
+            }
+            self.fieldnorms[idx] = smallfloat::encode(doc_len);
         }
-        self.fieldnorms[idx] = smallfloat::encode(doc_len);
-        if idx >= self.fieldnorms_exact.len() {
-            self.fieldnorms_exact.resize(idx + 1, 0);
-        }
-        self.fieldnorms_exact[idx] = doc_len;
+        self.fieldnorms_exact.insert(doc_id.0, doc_len);
     }
 
     /// Remove a document's postings from every term of this index.
@@ -113,11 +113,9 @@ impl ScopeState {
     /// matches the exact increment in `record_doc`. A smallfloat-decoded
     /// length drifts upward on churn.
     fn forget_doc_stats(&mut self, doc_id: Surrogate) {
-        if let Some(slot) = self.fieldnorms_exact.get_mut(doc_id.0 as usize)
-            && *slot > 0
+        if let Some(doc_len) = self.fieldnorms_exact.remove(&doc_id.0)
+            && doc_len > 0
         {
-            let doc_len = *slot;
-            *slot = 0;
             self.stats.0 = self.stats.0.saturating_sub(1);
             self.stats.1 = self.stats.1.saturating_sub(doc_len as u64);
         }
