@@ -120,6 +120,12 @@ impl QuicTransport {
             }
         });
 
+        const MAX_OUTBOUND_QUEUE: usize = 4_096;
+        if conn.outbound.len() >= MAX_OUTBOUND_QUEUE {
+            return Err(ClusterError::Transport {
+                detail: format!("peer {peer} outbound queue full ({MAX_OUTBOUND_QUEUE} messages)"),
+            });
+        }
         conn.outbound.push(bytes);
         self.bytes_sent
             .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
@@ -282,5 +288,19 @@ mod tests {
         transport.mark_connected(&peer);
         transport.disconnect(&peer);
         assert_eq!(transport.peer_count(), 0);
+    }
+
+    #[test]
+    fn outbound_queue_is_bounded() {
+        let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        let transport = QuicTransport::new(addr, QuicTransportConfig::default());
+        let envelope = VShardEnvelope::new(VShardMessageType::SegmentChunk, 1, 2, 1, vec![]);
+
+        for _ in 0..4_096 {
+            transport.send_envelope(peer, &envelope).unwrap();
+        }
+        let err = transport.send_envelope(peer, &envelope).unwrap_err();
+        assert!(matches!(err, ClusterError::Transport { .. }));
     }
 }
