@@ -158,16 +158,21 @@ where
             got: query.len(),
         });
     }
-    let pool_size = (options.oversample as usize).max(1) * options.k.max(1);
+    let pool_size = (options.oversample as usize)
+        .max(1)
+        .saturating_mul(options.k.max(1));
+    const MAX_POOL_PREALLOC: usize = 4_096;
+    let prealloc = pool_size.min(MAX_POOL_PREALLOC);
 
     let query_coarse = truncate(query, coarse);
 
     // --- Phase 1: coarse pass ---
     // We collect full-dim vectors for survivors so Phase 2 doesn't need the
     // original iterator again.
-    let mut coarse_heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(pool_size + 1);
+    let mut coarse_heap: BinaryHeap<HeapEntry> =
+        BinaryHeap::with_capacity(prealloc.saturating_add(1));
     // Store owned copies of the surviving vectors for rerank.
-    let mut survivor_vecs: Vec<Vec<f32>> = Vec::with_capacity(pool_size);
+    let mut survivor_vecs: Vec<Vec<f32>> = Vec::with_capacity(prealloc);
 
     for (id, vec) in candidates {
         if vec.len() < full {
@@ -398,5 +403,23 @@ mod tests {
             matryoshka_search(candidates, &[0.0; 8], &inverted, DistanceMetric::L2),
             Err(VectorError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn huge_k_and_oversample_do_not_overflow_or_oom() {
+        let vecs = make_vecs(3, 8);
+        let query = vec![0.0_f32; 8];
+        let opts = MatryoshkaSearchOptions {
+            coarse_dim: 4,
+            full_dim: 8,
+            oversample: u8::MAX,
+            k: usize::MAX,
+        };
+        let candidates = vecs
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as u32, v.as_slice()));
+        let results = matryoshka_search(candidates, &query, &opts, DistanceMetric::L2).unwrap();
+        assert_eq!(results.len(), 3);
     }
 }
