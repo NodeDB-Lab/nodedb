@@ -23,7 +23,13 @@ pub struct AlignedBuf {
 impl AlignedBuf {
     /// Allocate a new aligned buffer with at least `min_capacity` bytes.
     pub fn new(min_capacity: usize) -> std::io::Result<Self> {
-        let capacity = round_up(min_capacity.max(ALIGNMENT), ALIGNMENT);
+        let capacity =
+            checked_round_up(min_capacity.max(ALIGNMENT), ALIGNMENT).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "aligned buffer capacity overflows usize",
+                )
+            })?;
         let layout = std::alloc::Layout::from_size_align(capacity, ALIGNMENT)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
@@ -86,10 +92,18 @@ impl Drop for AlignedBuf {
     }
 }
 
-/// Round `value` up to the next multiple of `align` (power of two).
+/// Round `value` up to the next multiple of `align` (non-zero power of two),
+/// returning `None` if `align` is invalid or the result overflows `usize`.
 #[inline]
-pub(super) const fn round_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
+pub(super) const fn checked_round_up(value: usize, align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align - 1;
+    match value.checked_add(mask) {
+        Some(sum) => Some(sum & !mask),
+        None => None,
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +143,13 @@ mod tests {
             let v = buf.to_vec(data.len());
             assert_eq!(v, data);
         }
+    }
+
+    #[test]
+    fn rejects_usize_max_overflow() {
+        let err = AlignedBuf::new(usize::MAX).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err_near = AlignedBuf::new(usize::MAX - ALIGNMENT + 2).err().unwrap();
+        assert_eq!(err_near.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
