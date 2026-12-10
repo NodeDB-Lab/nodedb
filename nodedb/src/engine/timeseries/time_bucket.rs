@@ -47,16 +47,22 @@ pub fn parse_interval_ms(s: &str) -> crate::Result<i64> {
         });
     }
 
-    match unit {
-        "s" => Ok(n * 1_000),
-        "m" => Ok(n * 60_000),
-        "h" => Ok(n * 3_600_000),
-        "d" => Ok(n * 86_400_000),
-        "w" => Ok(n * 604_800_000),
-        _ => Err(crate::Error::BadRequest {
-            detail: format!("unknown unit '{unit}'"),
-        }),
-    }
+    let factor = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 604_800_000,
+        _ => {
+            return Err(crate::Error::BadRequest {
+                detail: format!("unknown unit '{unit}'"),
+            });
+        }
+    };
+    n.checked_mul(factor)
+        .ok_or_else(|| crate::Error::NumericValueOutOfRange {
+            detail: format!("interval '{s}' overflows i64 milliseconds"),
+        })
 }
 
 /// FILL strategies for time_bucket gaps.
@@ -136,21 +142,40 @@ pub fn apply_fill(values: &mut [(i64, Option<f64>)], strategy: &FillStrategy) {
     }
 }
 
+/// Maximum number of buckets produced by [`generate_buckets`] or [`super::gap_fill::gap_fill_buckets`].
+pub const MAX_BUCKETS: usize = 1_000_000;
+
 /// Generate a full bucket sequence for a time range.
 ///
 /// Returns bucket start timestamps from `start_ms` to `end_ms` (inclusive of start).
-pub fn generate_buckets(start_ms: i64, end_ms: i64, interval_ms: i64) -> Vec<i64> {
-    if interval_ms <= 0 {
-        return Vec::new();
+pub fn generate_buckets(start_ms: i64, end_ms: i64, interval_ms: i64) -> crate::Result<Vec<i64>> {
+    if interval_ms <= 0 || start_ms > end_ms {
+        return Ok(Vec::new());
     }
     let first = time_bucket(interval_ms, start_ms);
-    let mut buckets = Vec::new();
+    if first > end_ms {
+        return Ok(Vec::new());
+    }
+    let span = i128::from(end_ms) - i128::from(first);
+    let expected_buckets = (span / i128::from(interval_ms)) + 1;
+    if expected_buckets > MAX_BUCKETS as i128 {
+        let value = u64::try_from(expected_buckets).unwrap_or(u64::MAX);
+        return Err(crate::Error::LimitExceeded {
+            limit_name: "generate_buckets",
+            value,
+            max: MAX_BUCKETS as u64,
+        });
+    }
+    let mut buckets = Vec::with_capacity(expected_buckets as usize);
     let mut ts = first;
     while ts <= end_ms {
         buckets.push(ts);
-        ts += interval_ms;
+        match ts.checked_add(interval_ms) {
+            Some(next) => ts = next,
+            None => break,
+        }
     }
-    buckets
+    Ok(buckets)
 }
 
 /// Find the most recent row per key group (equivalent to QuestDB's LATEST ON).
@@ -213,8 +238,37 @@ mod tests {
 
     #[test]
     fn generate_buckets_basic() {
-        let buckets = generate_buckets(0, 300_000, 60_000);
+        let buckets = generate_buckets(0, 300_000, 60_000).unwrap();
         assert_eq!(buckets, vec![0, 60_000, 120_000, 180_000, 240_000, 300_000]);
+    }
+
+    #[test]
+    fn generate_buckets_inverted_range_returns_empty() {
+        assert!(generate_buckets(200, 100, 500).unwrap().is_empty());
+        assert!(generate_buckets(100, 0, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn generate_buckets_rejects_exceeding_max_buckets() {
+        let at_limit = generate_buckets(0, (MAX_BUCKETS - 1) as i64, 1).unwrap();
+        assert_eq!(at_limit.len(), MAX_BUCKETS);
+
+        let err = generate_buckets(0, MAX_BUCKETS as i64, 1).unwrap_err();
+        assert!(matches!(err, crate::Error::LimitExceeded { .. }));
+    }
+
+    #[test]
+    fn generate_buckets_i64_max_does_not_overflow() {
+        let start = i64::MAX - 50;
+        let first = time_bucket(100, start);
+        let buckets = generate_buckets(start, i64::MAX, 100).unwrap();
+        assert_eq!(buckets, vec![first, first + 100]);
+    }
+
+    #[test]
+    fn generate_buckets_i64_min_does_not_underflow() {
+        let buckets = generate_buckets(i64::MIN, i64::MIN + 200, 100).unwrap();
+        assert!(!buckets.is_empty());
     }
 
     #[test]
