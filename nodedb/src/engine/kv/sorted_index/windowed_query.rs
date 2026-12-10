@@ -68,7 +68,7 @@ pub(super) fn windowed_top_k(idx: &SortedIndexRef<'_>, k: u32, now_ms: u64) -> V
         return Vec::new();
     }
 
-    let mut result = Vec::with_capacity(k as usize);
+    let mut result = Vec::with_capacity((k as usize).min(1024));
     let mut rank = 0u32;
 
     idx.tree.for_each_in_order(|sort_key, pk| {
@@ -140,4 +140,41 @@ fn entry_in_window(def: &SortedIndexDef, sort_key: &[u8], bounds: &WindowBounds)
         .column_value(sort_key, &def.window.timestamp_column)
         .and_then(|value| decode_column_timestamp(&value))
         .is_some_and(|ts| bounds.contains(ts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::key::{SortColumn, SortDirection, SortKeyEncoder};
+    use super::super::window::WindowConfig;
+    use super::*;
+
+    #[test]
+    fn windowed_top_k_caps_preallocation_for_huge_k() {
+        let now_ms = 1_714_664_200_000;
+        let def = SortedIndexDef {
+            name: "lb".into(),
+            collection: "scores".into(),
+            key_column: "player".into(),
+            encoder: SortKeyEncoder::new(vec![SortColumn {
+                name: "ts".into(),
+                direction: SortDirection::Asc,
+            }]),
+            window: WindowConfig::daily("ts"),
+        };
+        let mut tree = OrderStatTree::new();
+        let sort_key = def
+            .encoder
+            .key_for_document(&serde_json::json!({ "ts": now_ms }))
+            .expect("sort key");
+        tree.insert(sort_key, b"p1".to_vec());
+
+        let idx = SortedIndexRef {
+            def: &def,
+            tree: &tree,
+        };
+        let res = windowed_top_k(&idx, u32::MAX, now_ms);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0], (1, b"p1".to_vec()));
+        assert!(res.capacity() <= 1024);
+    }
 }
