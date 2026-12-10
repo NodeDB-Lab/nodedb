@@ -9,7 +9,15 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// High-watermark cap on distinct per-interval metering buckets.
+///
+/// `drain()` clears the bucket table on every flush interval, so normal traffic
+/// naturally reclaims idle keys. If cardinality explodes within a single drain
+/// interval past this cap, tokens for additional new keys fold into an overflow
+/// sentinel bucket instead of growing memory unboundedly or dropping billing.
+pub const MAX_USAGE_BUCKETS: usize = 65_536;
 
 /// A single metering event with dimension values.
 #[derive(Debug, Clone)]
@@ -67,21 +75,45 @@ struct Bucket {
     counter: AtomicU64,
 }
 
+#[derive(Default)]
+struct BucketTable {
+    map: HashMap<u64, Vec<Bucket>>,
+    len: usize,
+}
+
 /// Per-core usage counter that aggregates events into buckets.
 pub struct UsageCounter {
     /// Aggregated token counts, keyed by a hash of the dimension tuple.
     /// A `Vec` chain per hash absorbs the (rare) 64-bit hash collision
     /// without ever misattributing tokens across distinct dimension keys.
-    buckets: RwLock<HashMap<u64, Vec<Bucket>>>,
+    buckets: RwLock<BucketTable>,
+    /// Maximum distinct buckets retained within a single drain interval.
+    max_buckets: usize,
     /// Total tokens metered since last flush.
     total_tokens: AtomicU64,
+    /// Tokens folded into the overflow sentinel since last flush because
+    /// distinct bucket cardinality exceeded `max_buckets`.
+    overflow_tokens: AtomicU64,
+    /// Number of events folded into the overflow sentinel (cumulative).
+    overflow_events: AtomicU64,
+    /// Suppresses repeated warning logs within a single saturated interval.
+    warned_interval_overflow: AtomicBool,
 }
 
 impl UsageCounter {
     pub fn new() -> Self {
+        Self::with_max_buckets(MAX_USAGE_BUCKETS)
+    }
+
+    /// Construct a counter with a custom per-interval bucket high-watermark.
+    pub fn with_max_buckets(max_buckets: usize) -> Self {
         Self {
-            buckets: RwLock::new(HashMap::new()),
+            buckets: RwLock::new(BucketTable::default()),
+            max_buckets,
             total_tokens: AtomicU64::new(0),
+            overflow_tokens: AtomicU64::new(0),
+            overflow_events: AtomicU64::new(0),
+            warned_interval_overflow: AtomicBool::new(false),
         }
     }
 
@@ -94,8 +126,8 @@ impl UsageCounter {
 
         // Fast path: bucket exists, atomic add, zero allocation.
         {
-            let buckets = self.buckets.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(chain) = buckets.get(&hash)
+            let table = self.buckets.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(chain) = table.map.get(&hash)
                 && let Some(bucket) = chain.iter().find(|b| b.key.matches(event))
             {
                 bucket.counter.fetch_add(event.tokens, Ordering::Relaxed);
@@ -105,7 +137,7 @@ impl UsageCounter {
         }
 
         // Slow path: bucket didn't exist (or hash collided with a different
-        // key) — build the owned key and insert.
+        // key) — build the owned key and insert unless at interval cap.
         let key = BucketKey {
             auth_user_id: event.auth_user_id.clone(),
             org_id: event.org_id.clone(),
@@ -115,44 +147,70 @@ impl UsageCounter {
             operation: event.operation.clone(),
         };
 
-        let mut buckets = self.buckets.write().unwrap_or_else(|p| p.into_inner());
-        let chain = buckets.entry(hash).or_default();
-        match chain.iter().find(|b| b.key == key) {
-            Some(bucket) => {
-                bucket.counter.fetch_add(event.tokens, Ordering::Relaxed);
-            }
-            None => {
-                chain.push(Bucket {
-                    key,
-                    counter: AtomicU64::new(event.tokens),
-                });
-            }
+        let mut table = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(chain) = table.map.get_mut(&hash)
+            && let Some(bucket) = chain.iter().find(|b| b.key == key)
+        {
+            bucket.counter.fetch_add(event.tokens, Ordering::Relaxed);
+            self.total_tokens.fetch_add(event.tokens, Ordering::Relaxed);
+            return;
         }
+
+        if table.len >= self.max_buckets {
+            self.overflow_tokens
+                .fetch_add(event.tokens, Ordering::Relaxed);
+            self.overflow_events.fetch_add(1, Ordering::Relaxed);
+            self.total_tokens.fetch_add(event.tokens, Ordering::Relaxed);
+            if !self.warned_interval_overflow.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    max_buckets = self.max_buckets,
+                    "usage counter reached per-interval bucket cap; aggregating overflow tokens into sentinel bucket"
+                );
+            }
+            return;
+        }
+
+        table.map.entry(hash).or_default().push(Bucket {
+            key,
+            counter: AtomicU64::new(event.tokens),
+        });
+        table.len += 1;
         self.total_tokens.fetch_add(event.tokens, Ordering::Relaxed);
     }
 
     /// Drain all accumulated counters for flushing to the store.
-    /// Returns aggregated events and resets counters to zero.
+    /// Returns aggregated events, clears all tracked buckets so idle keys are
+    /// reclaimed, and resets counters to zero.
     pub fn drain(&self) -> Vec<UsageEvent> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
-        let buckets = self.buckets.read().unwrap_or_else(|p| p.into_inner());
-        let mut events = Vec::with_capacity(buckets.values().map(Vec::len).sum());
+        let (drained, overflow_tokens) = {
+            let mut table = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+            let drained = std::mem::take(&mut *table);
+            let overflow_tokens = self.overflow_tokens.swap(0, Ordering::Relaxed);
+            self.warned_interval_overflow
+                .store(false, Ordering::Relaxed);
+            self.total_tokens.store(0, Ordering::Relaxed);
+            (drained, overflow_tokens)
+        };
 
-        for chain in buckets.values() {
+        let extra = usize::from(overflow_tokens > 0);
+        let mut events = Vec::with_capacity(drained.len.saturating_add(extra));
+
+        for (_hash, chain) in drained.map {
             for bucket in chain {
-                let tokens = bucket.counter.swap(0, Ordering::Relaxed);
+                let tokens = bucket.counter.into_inner();
                 if tokens > 0 {
                     events.push(UsageEvent {
-                        auth_user_id: bucket.key.auth_user_id.clone(),
-                        org_id: bucket.key.org_id.clone(),
+                        auth_user_id: bucket.key.auth_user_id,
+                        org_id: bucket.key.org_id,
                         tenant_id: bucket.key.tenant_id,
-                        collection: bucket.key.collection.clone(),
-                        engine: bucket.key.engine.clone(),
-                        operation: bucket.key.operation.clone(),
+                        collection: bucket.key.collection,
+                        engine: bucket.key.engine,
+                        operation: bucket.key.operation,
                         tokens,
                         timestamp_secs: now,
                     });
@@ -160,13 +218,35 @@ impl UsageCounter {
             }
         }
 
-        self.total_tokens.store(0, Ordering::Relaxed);
+        if overflow_tokens > 0 {
+            events.push(UsageEvent {
+                auth_user_id: "__overflow__".into(),
+                org_id: "__overflow__".into(),
+                tenant_id: 0,
+                collection: "__overflow__".into(),
+                engine: "unknown".into(),
+                operation: "overflow".into(),
+                tokens: overflow_tokens,
+                timestamp_secs: now,
+            });
+        }
+
         events
     }
 
     /// Total tokens metered since last flush.
     pub fn total_tokens(&self) -> u64 {
         self.total_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Number of resident buckets currently tracked in the active interval.
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.read().unwrap_or_else(|p| p.into_inner()).len
+    }
+
+    /// Cumulative number of events folded into the overflow sentinel bucket.
+    pub fn overflow_events(&self) -> u64 {
+        self.overflow_events.load(Ordering::Relaxed)
     }
 }
 
@@ -262,5 +342,66 @@ mod tests {
         let events = counter.drain();
         assert_eq!(events.len(), 1, "all 1000 events must fold into one bucket");
         assert_eq!(events[0].tokens, 1000);
+    }
+
+    #[test]
+    fn drain_reclaims_buckets_and_allows_subsequent_billing() {
+        let counter = UsageCounter::new();
+        counter.record(&test_event("u1", "point_get", 5));
+        counter.record(&test_event("u2", "point_get", 7));
+        assert_eq!(counter.bucket_count(), 2);
+
+        let first = counter.drain();
+        assert_eq!(first.len(), 2);
+        assert_eq!(counter.bucket_count(), 0);
+        assert_eq!(counter.total_tokens(), 0);
+
+        // Subsequent billing cycles must create fresh buckets normally.
+        counter.record(&test_event("u3", "vector_search", 13));
+        assert_eq!(counter.bucket_count(), 1);
+        assert_eq!(counter.total_tokens(), 13);
+
+        let second = counter.drain();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].auth_user_id, "u3");
+        assert_eq!(second[0].tokens, 13);
+        assert_eq!(counter.bucket_count(), 0);
+    }
+
+    #[test]
+    fn interval_high_watermark_routes_overflow_without_losing_billing() {
+        let counter = UsageCounter::with_max_buckets(2);
+        counter.record(&test_event("u1", "point_get", 10));
+        counter.record(&test_event("u2", "point_get", 20));
+        // Existing bucket continues to accumulate accurately even at cap.
+        counter.record(&test_event("u1", "point_get", 5));
+        // Excess distinct keys within one interval fold into the overflow sentinel.
+        counter.record(&test_event("u3", "point_get", 30));
+        counter.record(&test_event("u4", "point_get", 40));
+
+        assert_eq!(counter.bucket_count(), 2);
+        assert_eq!(counter.total_tokens(), 105);
+        assert_eq!(counter.overflow_events(), 2);
+
+        let events = counter.drain();
+        assert_eq!(events.len(), 3);
+        let sum: u64 = events.iter().map(|e| e.tokens).sum();
+        assert_eq!(sum, 105);
+        let overflow = events
+            .iter()
+            .find(|e| e.auth_user_id == "__overflow__")
+            .expect("overflow sentinel event emitted");
+        assert_eq!(overflow.tokens, 70);
+        assert_eq!(counter.bucket_count(), 0);
+        assert_eq!(counter.total_tokens(), 0);
+
+        // After drain reclaims the interval table, new keys get dedicated
+        // buckets again rather than remaining stuck in overflow.
+        counter.record(&test_event("u3", "point_get", 50));
+        assert_eq!(counter.bucket_count(), 1);
+        let next = counter.drain();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].auth_user_id, "u3");
+        assert_eq!(next[0].tokens, 50);
     }
 }
