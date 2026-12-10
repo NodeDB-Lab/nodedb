@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use super::ast::*;
 use super::error::ProceduralError;
-use super::validate::MAX_LOOP_UNROLL;
+use super::validate::{MAX_LOOP_UNROLL, loop_iteration_count};
 
 /// Compile a procedural block into a single SQL expression string.
 ///
@@ -212,20 +212,14 @@ fn compile_for(
         ProceduralError::compile("FOR loop end must be integer literal in function bodies")
     })?;
 
-    let iterations: Vec<i64> = if reverse {
-        (end_val..=start_val).rev().collect()
-    } else {
-        (start_val..=end_val).collect()
-    };
-
-    if iterations.len() as u64 > MAX_LOOP_UNROLL {
+    let count = loop_iteration_count(start_val, end_val, reverse);
+    if count > MAX_LOOP_UNROLL as u128 {
         return Err(ProceduralError::compile(format!(
-            "FOR loop has {} iterations, exceeds unrolling threshold ({MAX_LOOP_UNROLL})",
-            iterations.len()
+            "FOR loop has {count} iterations, exceeds unrolling threshold ({MAX_LOOP_UNROLL})"
         )));
     }
 
-    if iterations.is_empty() {
+    if count == 0 {
         return Ok("NULL".into());
     }
 
@@ -233,7 +227,12 @@ fn compile_for(
     // Use nested CASE WHEN to try each iteration in order.
     // The first RETURN hit determines the value.
     let mut case_parts = Vec::new();
-    for val in &iterations {
+    for step in 0..count {
+        let val = if reverse {
+            start_val - step as i64
+        } else {
+            start_val + step as i64
+        };
         let mut iter_ctx = ctx.clone_vars();
         iter_ctx
             .variables
@@ -561,5 +560,21 @@ mod tests {
             default: Some(SqlExpr::new("1")),
         }]);
         assert_eq!(compile_to_sql(&block).unwrap(), "NULL");
+    }
+
+    #[test]
+    fn compile_for_rejects_full_i64_range_without_allocating() {
+        for (start, end, reverse) in [(i64::MIN, i64::MAX, false), (i64::MAX, i64::MIN, true)] {
+            let block = make_block(vec![Statement::For {
+                var: "i".into(),
+                start: SqlExpr::new(start.to_string()),
+                end: SqlExpr::new(end.to_string()),
+                reverse,
+                body: vec![Statement::Return {
+                    expr: SqlExpr::new("i"),
+                }],
+            }]);
+            assert!(compile_to_sql(&block).is_err());
+        }
     }
 }
