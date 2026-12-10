@@ -14,6 +14,9 @@
 
 use std::collections::HashMap;
 
+/// Maximum distinct compound keys retained in `query_stats`.
+pub const MAX_QUERY_STATS_ENTRIES: usize = 16_384;
+
 /// A compound tag key: sorted vector of (column_index, symbol_id) pairs.
 pub type CompoundKey = Vec<(usize, u32)>;
 
@@ -42,7 +45,26 @@ impl CompoundTagIndex {
     ///
     /// `columns` is `[(column_index, &[u32])]` — each entry is a symbol column
     /// with its schema index and the u32 symbol IDs for all rows.
-    pub fn build(columns: &[(usize, &[u32])], row_count: usize) -> Self {
+    ///
+    /// Returns an error if `row_count > u32::MAX` or any column's slice length
+    /// differs from `row_count`.
+    pub fn build(columns: &[(usize, &[u32])], row_count: usize) -> crate::Result<Self> {
+        let row_count_u32 = u32::try_from(row_count).map_err(|_| crate::Error::LimitExceeded {
+            limit_name: "compound_tag_index_rows",
+            value: row_count as u64,
+            max: u32::MAX as u64,
+        })?;
+        for &(col_idx, values) in columns {
+            if values.len() != row_count {
+                return Err(crate::Error::BadRequest {
+                    detail: format!(
+                        "compound tag column {col_idx} length {} does not match row_count {row_count}",
+                        values.len()
+                    ),
+                });
+            }
+        }
+
         let mut index: HashMap<CompoundKey, Vec<u32>> = HashMap::new();
 
         for row in 0..row_count {
@@ -54,11 +76,11 @@ impl CompoundTagIndex {
             index.entry(key).or_default().push(row as u32);
         }
 
-        Self {
+        Ok(Self {
             index,
-            row_count: row_count as u32,
+            row_count: row_count_u32,
             query_stats: HashMap::new(),
-        }
+        })
     }
 
     /// Look up rows matching a compound key.
@@ -66,10 +88,20 @@ impl CompoundTagIndex {
     /// Returns `Some(row_indices)` if the compound key is indexed,
     /// `None` if not (caller should fall back to bitmap AND).
     pub fn lookup(&mut self, key: &CompoundKey) -> Option<&[u32]> {
-        self.query_stats
-            .entry(key.clone())
-            .and_modify(|c| *c += 1)
-            .or_insert(1);
+        if let Some(count) = self.query_stats.get_mut(key) {
+            *count = count.saturating_add(1);
+        } else {
+            if self.query_stats.len() >= MAX_QUERY_STATS_ENTRIES
+                && let Some(evict_key) = self
+                    .query_stats
+                    .iter()
+                    .min_by_key(|(_, count)| *count)
+                    .map(|(k, _)| k.clone())
+            {
+                self.query_stats.remove(&evict_key);
+            }
+            self.query_stats.insert(key.clone(), 1);
+        }
 
         self.index.get(key).map(|v| v.as_slice())
     }
@@ -79,6 +111,9 @@ impl CompoundTagIndex {
     /// Returns true if the compound key matches < 1% of rows
     /// (high selectivity — inverted index is faster than bitmap scan).
     pub fn should_use_compound(&self, key: &CompoundKey) -> bool {
+        if self.row_count == 0 {
+            return false;
+        }
         match self.index.get(key) {
             Some(rows) => {
                 let selectivity = rows.len() as f64 / self.row_count as f64;
@@ -122,7 +157,7 @@ mod tests {
         let regions: Vec<u32> = vec![0, 0, 0, 1, 1, 0, 1, 0, 1, 1]; // 0=us-east, 1=eu-west
 
         let columns = vec![(1, hosts.as_slice()), (2, regions.as_slice())];
-        let mut idx = CompoundTagIndex::build(&columns, 10);
+        let mut idx = CompoundTagIndex::build(&columns, 10).unwrap();
 
         // host=0 AND region=0 → rows [0, 1, 5]
         let key = vec![(1, 0), (2, 0)];
@@ -141,14 +176,14 @@ mod tests {
         let regions: Vec<u32> = (0..10_000).map(|i| (i % 10) as u32).collect();
 
         let columns = vec![(1, hosts.as_slice()), (2, regions.as_slice())];
-        let _idx = CompoundTagIndex::build(&columns, 10_000);
+        let _idx = CompoundTagIndex::build(&columns, 10_000).unwrap();
 
         // Use 1000 hosts × 1000 regions = 1M combos. Each combo appears ~0.01 times
         // on average → most combos have 0 or 1 row → high selectivity.
         let hosts2: Vec<u32> = (0..10_000).map(|i| (i % 1000) as u32).collect();
         let regions2: Vec<u32> = (0..10_000).map(|i| (i % 1000) as u32).collect();
         let columns2 = vec![(1, hosts2.as_slice()), (2, regions2.as_slice())];
-        let idx2 = CompoundTagIndex::build(&columns2, 10_000);
+        let idx2 = CompoundTagIndex::build(&columns2, 10_000).unwrap();
 
         // (host=42, region=42): only row 42, 1042, 2042, ... = 10 rows.
         // 10/10000 = 0.1% < 1%.
@@ -160,7 +195,7 @@ mod tests {
     fn hot_combos_tracking() {
         let hosts: Vec<u32> = vec![0, 1, 0, 1];
         let columns = vec![(1, hosts.as_slice())];
-        let mut idx = CompoundTagIndex::build(&columns, 4);
+        let mut idx = CompoundTagIndex::build(&columns, 4).unwrap();
 
         let key = vec![(1, 0)];
         idx.lookup(&key);
@@ -176,9 +211,58 @@ mod tests {
     fn nonexistent_key() {
         let hosts: Vec<u32> = vec![0, 1, 0, 1];
         let columns = vec![(1, hosts.as_slice())];
-        let mut idx = CompoundTagIndex::build(&columns, 4);
+        let mut idx = CompoundTagIndex::build(&columns, 4).unwrap();
 
         let key = vec![(1, 99)]; // Doesn't exist.
         assert!(idx.lookup(&key).is_none());
+    }
+
+    #[test]
+    fn build_rejects_mismatched_column_lengths() {
+        let hosts: Vec<u32> = vec![0, 1, 0];
+        let regions: Vec<u32> = vec![0, 1];
+        let columns = vec![(1, hosts.as_slice()), (2, regions.as_slice())];
+
+        assert!(matches!(
+            CompoundTagIndex::build(&columns, 3),
+            Err(crate::Error::BadRequest { .. })
+        ));
+        assert!(matches!(
+            CompoundTagIndex::build(&columns, 2),
+            Err(crate::Error::BadRequest { .. })
+        ));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn build_rejects_row_count_over_u32_max() {
+        let err = CompoundTagIndex::build(&[], (u32::MAX as usize) + 1)
+            .err()
+            .expect("row_count > u32::MAX must fail");
+        assert!(matches!(err, crate::Error::LimitExceeded { .. }));
+    }
+
+    #[test]
+    fn lookup_bounds_query_stats_and_evicts_lowest_count() {
+        let hosts: Vec<u32> = vec![0, 1];
+        let columns = vec![(1, hosts.as_slice())];
+        let mut idx = CompoundTagIndex::build(&columns, 2).unwrap();
+
+        let hot_key = vec![(1, 0)];
+        for _ in 0..10 {
+            idx.lookup(&hot_key);
+        }
+
+        for i in 1..=(MAX_QUERY_STATS_ENTRIES as u32 + 50) {
+            idx.lookup(&vec![(1, i)]);
+        }
+
+        assert_eq!(idx.query_stats.len(), MAX_QUERY_STATS_ENTRIES);
+        // Hot key must survive cold-key eviction.
+        assert_eq!(idx.query_stats.get(&hot_key), Some(&10));
+
+        // Stats tracking remains active after eviction.
+        let latest_key = vec![(1, MAX_QUERY_STATS_ENTRIES as u32 + 50)];
+        assert_eq!(idx.query_stats.get(&latest_key), Some(&1));
     }
 }
