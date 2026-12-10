@@ -2,9 +2,10 @@
 
 //! Fieldnorm storage: SmallFloat-encoded document lengths per collection.
 //!
-//! Stores a compact `Vec<u8>` array indexed by surrogate. Each byte is
-//! a SmallFloat-encoded document length. Persisted as metadata blob via
-//! the backend's `read_meta`/`write_meta`.
+//! Stores a compact `Vec<u8>` array indexed by surrogate for low surrogates
+//! (`< FLAT_FIELDNORM_CAP`) and sparse per-doc metadata entries for high
+//! surrogates so global `u32` surrogates never trigger multi-GiB allocations
+//! or lose BM25 fieldnorms.
 
 use nodedb_types::Surrogate;
 
@@ -12,6 +13,14 @@ use crate::backend::FtsBackend;
 use crate::codec::smallfloat;
 use crate::index::FtsIndex;
 use crate::scope::IndexScope;
+
+/// Upper bound on surrogates stored in the contiguous `"fieldnorms"` blob
+/// (64 KiB). Surrogates at or above this cap use per-doc sparse metadata keys.
+pub(crate) const FLAT_FIELDNORM_CAP: u32 = 65_536;
+
+fn sparse_fieldnorm_key(doc_id: Surrogate) -> String {
+    format!("fieldnorms:d:{}", doc_id.0)
+}
 
 impl<B: FtsBackend> FtsIndex<B> {
     /// Get the fieldnorm (SmallFloat-encoded doc length) for a doc.
@@ -24,18 +33,27 @@ impl<B: FtsBackend> FtsIndex<B> {
         index: impl Into<IndexScope<'a>>,
         doc_id: Surrogate,
     ) -> Result<Option<u32>, B::Error> {
+        let index = index.into();
+        let idx = doc_id.0 as usize;
+        if doc_id.0 >= FLAT_FIELDNORM_CAP {
+            let key = sparse_fieldnorm_key(doc_id);
+            if let Some(bytes) = self.backend.read_meta(database_id, tid, index, &key)?
+                && let Some(&encoded) = bytes.first()
+            {
+                return Ok(Some(smallfloat::decode(encoded)));
+            }
+        }
         let data = self
             .backend
-            .read_meta(database_id, tid, index.into(), "fieldnorms")?;
+            .read_meta(database_id, tid, index, "fieldnorms")?;
         match data {
-            Some(bytes) if (doc_id.0 as usize) < bytes.len() => {
-                Ok(Some(smallfloat::decode(bytes[doc_id.0 as usize])))
-            }
+            Some(bytes) if idx < bytes.len() => Ok(Some(smallfloat::decode(bytes[idx]))),
             _ => Ok(None),
         }
     }
 
-    /// Write a fieldnorm byte for a surrogate. Grows the array if needed.
+    /// Write a fieldnorm byte for a surrogate. Stores low surrogates in the
+    /// flat array up to [`FLAT_FIELDNORM_CAP`] and sparse metadata beyond it.
     pub fn write_fieldnorm<'a>(
         &self,
         database_id: u64,
@@ -45,6 +63,14 @@ impl<B: FtsBackend> FtsIndex<B> {
         doc_length: u32,
     ) -> Result<(), B::Error> {
         let index = index.into();
+        let encoded = smallfloat::encode(doc_length);
+        if doc_id.0 >= FLAT_FIELDNORM_CAP {
+            let key = sparse_fieldnorm_key(doc_id);
+            return self
+                .backend
+                .write_meta(database_id, tid, index, &key, &[encoded]);
+        }
+
         let mut data = self
             .backend
             .read_meta(database_id, tid, index, "fieldnorms")?
@@ -54,7 +80,7 @@ impl<B: FtsBackend> FtsIndex<B> {
         if idx >= data.len() {
             data.resize(idx + 1, 0);
         }
-        data[idx] = smallfloat::encode(doc_length);
+        data[idx] = encoded;
 
         self.backend
             .write_meta(database_id, tid, index, "fieldnorms", &data)
@@ -65,6 +91,8 @@ impl<B: FtsBackend> FtsIndex<B> {
 mod tests {
     use nodedb_types::Surrogate;
 
+    use super::FLAT_FIELDNORM_CAP;
+    use crate::backend::FtsBackend;
     use crate::backend::memory::MemoryBackend;
     use crate::codec::smallfloat;
     use crate::index::FtsIndex;
@@ -117,5 +145,87 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(norm, smallfloat::decode(smallfloat::encode(200)));
+    }
+
+    #[test]
+    fn high_surrogate_fieldnorm_roundtrips_without_oom() {
+        let idx = FtsIndex::new(MemoryBackend::new(), test_governor());
+        let cases = [
+            (Surrogate(FLAT_FIELDNORM_CAP), 42u32),
+            (Surrogate(100_000_000), 317u32),
+            (Surrogate(u32::MAX - 1), 1_024u32),
+        ];
+
+        for &(doc_id, len) in &cases {
+            idx.write_fieldnorm(DB, T, "col", doc_id, len).unwrap();
+        }
+
+        for &(doc_id, len) in &cases {
+            let got = idx.read_fieldnorm(DB, T, "col", doc_id).unwrap().unwrap();
+            assert_eq!(got, smallfloat::decode(smallfloat::encode(len)));
+        }
+
+        // Overwrite works at high surrogates and neighbors remain None.
+        idx.write_fieldnorm(DB, T, "col", Surrogate(u32::MAX - 1), 77)
+            .unwrap();
+        assert_eq!(
+            idx.read_fieldnorm(DB, T, "col", Surrogate(u32::MAX - 1))
+                .unwrap()
+                .unwrap(),
+            smallfloat::decode(smallfloat::encode(77))
+        );
+        assert_eq!(
+            idx.read_fieldnorm(DB, T, "col", Surrogate(100_000_001))
+                .unwrap(),
+            None
+        );
+        // Flat array is not allocated for high surrogates.
+        assert!(
+            idx.backend
+                .read_meta(
+                    DB,
+                    T,
+                    crate::scope::IndexScope::document("col"),
+                    "fieldnorms"
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn index_and_search_high_surrogate_end_to_end() {
+        let idx = FtsIndex::new(MemoryBackend::new(), test_governor());
+        let high = Surrogate(u32::MAX - 1);
+        idx.index_document(DB, T, "col", high, "distributed hybrid database search")
+            .unwrap();
+
+        let got = idx.read_fieldnorm(DB, T, "col", high).unwrap().unwrap();
+        assert_eq!(got, smallfloat::decode(smallfloat::encode(4)));
+
+        let results = idx
+            .search(
+                DB,
+                T,
+                crate::scope::IndexScope::document("col"),
+                crate::FtsSearchParams {
+                    query: "hybrid",
+                    top_k: 5,
+                    fuzzy_enabled: false,
+                    mode: crate::posting::QueryMode::And,
+                    prefilter: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].doc_id, high);
+
+        idx.remove_document(DB, T, "col", high).unwrap();
+        assert_eq!(
+            idx.backend
+                .collection_stats(DB, T, crate::scope::IndexScope::document("col"))
+                .unwrap(),
+            (0, 0)
+        );
     }
 }
