@@ -9,6 +9,7 @@
 //! Operates at query time only — no storage writes.
 
 use super::columnar_agg::AggResult;
+use super::time_bucket::MAX_BUCKETS;
 
 /// Fill strategy for missing time buckets.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,9 +53,25 @@ pub fn gap_fill_buckets(
     end_ms: i64,
     interval_ms: i64,
     strategy: GapFillStrategy,
-) -> Vec<(i64, AggResult)> {
+) -> crate::Result<Vec<(i64, AggResult)>> {
     if interval_ms <= 0 || start_ms >= end_ms {
-        return buckets.to_vec();
+        return Ok(buckets.to_vec());
+    }
+
+    let first = align_bucket(start_ms, interval_ms)?;
+    if first >= end_ms {
+        return Ok(buckets.to_vec());
+    }
+
+    let span = i128::from(end_ms) - i128::from(first);
+    let expected_buckets = ((span - 1) / i128::from(interval_ms)) + 1;
+    if expected_buckets > MAX_BUCKETS as i128 {
+        let value = u64::try_from(expected_buckets).unwrap_or(u64::MAX);
+        return Err(crate::Error::LimitExceeded {
+            limit_name: "gap_fill_buckets",
+            value,
+            max: MAX_BUCKETS as u64,
+        });
     }
 
     // Build a lookup of existing buckets.
@@ -62,8 +79,8 @@ pub fn gap_fill_buckets(
         buckets.iter().map(|(ts, agg)| (*ts, agg)).collect();
 
     // Enumerate all expected bucket timestamps.
-    let mut result = Vec::new();
-    let mut ts = align_bucket(start_ms, interval_ms);
+    let mut result = Vec::with_capacity(expected_buckets as usize);
+    let mut ts = first;
     while ts < end_ms {
         if let Some(agg) = existing.get(&ts) {
             result.push((ts, (*agg).clone()));
@@ -77,15 +94,30 @@ pub fn gap_fill_buckets(
             };
             result.push((ts, filled));
         }
-        ts += interval_ms;
+        match ts.checked_add(interval_ms) {
+            Some(next) => ts = next,
+            None => break,
+        }
     }
 
-    result
+    Ok(result)
 }
 
 /// Align a timestamp to the nearest bucket boundary at or before it.
-fn align_bucket(ts: i64, interval_ms: i64) -> i64 {
-    ts - (ts.rem_euclid(interval_ms))
+fn align_bucket(ts: i64, interval_ms: i64) -> crate::Result<i64> {
+    if interval_ms <= 0 {
+        return Err(crate::Error::BadRequest {
+            detail: format!("bucket interval must be > 0, got {interval_ms}"),
+        });
+    }
+    let ts128 = i128::from(ts);
+    let iv128 = i128::from(interval_ms);
+    let aligned = ts128 - ts128.rem_euclid(iv128);
+    i64::try_from(aligned).map_err(|_| crate::Error::NumericValueOutOfRange {
+        detail: format!(
+            "aligned bucket timestamp {aligned} for ts={ts}, interval_ms={interval_ms} overflows i64"
+        ),
+    })
 }
 
 /// Create a null/zero aggregate for missing buckets.
@@ -136,19 +168,23 @@ fn linear_fill(
     let prev = preceding.iter().rev().find(|(_, a)| a.count > 0);
 
     // Find next real value after target.
-    let mut next_ts = target_ts + interval_ms;
     let mut next: Option<(i64, &AggResult)> = None;
-    while next_ts < end_ms {
+    let mut cur_ts = target_ts;
+    while let Some(next_ts) = cur_ts.checked_add(interval_ms) {
+        if next_ts >= end_ms {
+            break;
+        }
         if let Some(agg) = existing.get(&next_ts) {
             next = Some((next_ts, agg));
             break;
         }
-        next_ts += interval_ms;
+        cur_ts = next_ts;
     }
 
     match (prev, next) {
         (Some((prev_ts, prev_agg)), Some((next_ts, next_agg))) => {
-            let t = (target_ts - prev_ts) as f64 / (next_ts - prev_ts) as f64;
+            let t = (i128::from(target_ts) - i128::from(*prev_ts)) as f64
+                / (i128::from(next_ts) - i128::from(*prev_ts)) as f64;
             let avg_prev = if prev_agg.count > 0 {
                 prev_agg.sum / prev_agg.count as f64
             } else {
@@ -192,7 +228,7 @@ mod tests {
     #[test]
     fn no_gaps() {
         let buckets = vec![(0, agg(1.0)), (100, agg(2.0)), (200, agg(3.0))];
-        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Null);
+        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Null).unwrap();
         assert_eq!(filled.len(), 3);
         assert_eq!(filled[0].1.sum, 1.0);
         assert_eq!(filled[2].1.sum, 3.0);
@@ -201,7 +237,7 @@ mod tests {
     #[test]
     fn null_fill() {
         let buckets = vec![(0, agg(1.0)), (200, agg(3.0))];
-        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Null);
+        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Null).unwrap();
         assert_eq!(filled.len(), 3);
         assert_eq!(filled[1].0, 100); // Gap bucket
         assert_eq!(filled[1].1.count, 0); // Null-filled
@@ -211,7 +247,7 @@ mod tests {
     #[test]
     fn prev_fill_strategy() {
         let buckets = vec![(0, agg(10.0)), (200, agg(30.0))];
-        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Prev);
+        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Prev).unwrap();
         assert_eq!(filled.len(), 3);
         assert_eq!(filled[1].1.sum, 10.0); // Carried forward from bucket 0
     }
@@ -219,7 +255,7 @@ mod tests {
     #[test]
     fn linear_fill_strategy() {
         let buckets = vec![(0, agg(10.0)), (200, agg(30.0))];
-        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Linear);
+        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Linear).unwrap();
         assert_eq!(filled.len(), 3);
         // Linear interpolation: 10 + 0.5 * (30 - 10) = 20
         assert!((filled[1].1.sum - 20.0).abs() < 1e-10);
@@ -228,7 +264,8 @@ mod tests {
     #[test]
     fn literal_fill() {
         let buckets = vec![(0, agg(1.0)), (200, agg(3.0))];
-        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Literal(99.0));
+        let filled =
+            gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Literal(99.0)).unwrap();
         assert_eq!(filled[1].1.sum, 99.0);
     }
 
@@ -236,7 +273,7 @@ mod tests {
     fn leading_gap_prev() {
         // No data at start.
         let buckets = vec![(200, agg(5.0))];
-        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Prev);
+        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Prev).unwrap();
         assert_eq!(filled.len(), 3);
         // Leading gaps with Prev: no prior value, should be null.
         assert_eq!(filled[0].1.count, 0);
@@ -248,7 +285,7 @@ mod tests {
     fn trailing_gap_linear() {
         // No data at end.
         let buckets = vec![(0, agg(10.0))];
-        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Linear);
+        let filled = gap_fill_buckets(&buckets, 0, 300, 100, GapFillStrategy::Linear).unwrap();
         assert_eq!(filled.len(), 3);
         // Trailing gaps with Linear: flat extrapolation from last.
         assert_eq!(filled[1].1.sum, 10.0);
@@ -273,8 +310,47 @@ mod tests {
 
     #[test]
     fn align_bucket_boundary() {
-        assert_eq!(align_bucket(150, 100), 100);
-        assert_eq!(align_bucket(200, 100), 200);
-        assert_eq!(align_bucket(0, 100), 0);
+        assert_eq!(align_bucket(150, 100).unwrap(), 100);
+        assert_eq!(align_bucket(200, 100).unwrap(), 200);
+        assert_eq!(align_bucket(0, 100).unwrap(), 0);
+    }
+
+    #[test]
+    fn gap_fill_rejects_exceeding_max_buckets() {
+        let at_limit =
+            gap_fill_buckets(&[], 0, MAX_BUCKETS as i64, 1, GapFillStrategy::Null).unwrap();
+        assert_eq!(at_limit.len(), MAX_BUCKETS);
+
+        let err = gap_fill_buckets(&[], 0, (MAX_BUCKETS + 1) as i64, 1, GapFillStrategy::Null)
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::LimitExceeded { .. }));
+    }
+
+    #[test]
+    fn align_bucket_i64_min_pow2_and_non_pow2() {
+        assert_eq!(align_bucket(i64::MIN, 64).unwrap(), i64::MIN);
+        let filled =
+            gap_fill_buckets(&[], i64::MIN, i64::MIN + 128, 64, GapFillStrategy::Null).unwrap();
+        assert_eq!(filled.len(), 2);
+        assert_eq!(filled[0].0, i64::MIN);
+
+        let err = align_bucket(i64::MIN, 100).unwrap_err();
+        assert!(matches!(err, crate::Error::NumericValueOutOfRange { .. }));
+        let err_fill = gap_fill_buckets(&[], i64::MIN, i64::MIN + 100, 100, GapFillStrategy::Null)
+            .unwrap_err();
+        assert!(matches!(
+            err_fill,
+            crate::Error::NumericValueOutOfRange { .. }
+        ));
+    }
+
+    #[test]
+    fn gap_fill_i64_max_does_not_overflow() {
+        let start = i64::MAX - 50;
+        let first = align_bucket(start, 100).unwrap();
+        let filled = gap_fill_buckets(&[], start, i64::MAX, 100, GapFillStrategy::Linear).unwrap();
+        assert_eq!(filled.len(), 2);
+        assert_eq!(filled[0].0, first);
+        assert_eq!(filled[1].0, first + 100);
     }
 }
