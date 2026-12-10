@@ -497,6 +497,13 @@ async fn drop_and_recreate_vector_index_reach_every_node() {
         wait_for_no_index(&cluster, node).await;
     }
 
+    // Remove the old-width rows before re-indexing at `DIM_V2`, because
+    // `CREATE VECTOR INDEX` backfills existing rows and rejects width drift.
+    cluster
+        .exec_ddl_on_any_leader(&format!("DELETE FROM {COLLECTION}"))
+        .await
+        .expect("DELETE old-width rows before recreating vector index");
+
     cluster
         .exec_ddl_on_any_leader(&format!(
             "CREATE VECTOR INDEX {INDEX_V2} ON {COLLECTION} ({FIELD}) \
@@ -536,8 +543,8 @@ async fn drop_and_recreate_vector_index_reach_every_node() {
             local_doc_count(node)
                 .await
                 .expect("scan the follower's own document store"),
-            ROWS * 2,
-            "node {} must hold the rows from both widths in its own store",
+            ROWS,
+            "node {} must hold the rows written under the new width in its own store",
             node.node_id
         );
     }
