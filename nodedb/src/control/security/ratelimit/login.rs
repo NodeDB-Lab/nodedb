@@ -15,17 +15,17 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::bucket::TokenBucket;
 use super::limiter::LoginRateLimitOutcome;
 
 /// Cap on the number of distinct login buckets kept resident. When the map
-/// grows past this, buckets that have fully refilled (and therefore carry no
+/// reaches this cap, buckets that have fully refilled (and therefore carry no
 /// outstanding penalty — dropping one is indistinguishable from never having
-/// created it) are evicted on the next write-locked insert. This bounds the
-/// per-IP / per-user bucket map so long-uptime daemons don't accumulate an
-/// unbounded set of idle entries.
+/// created it) are evicted on the next write-locked insert. If all resident
+/// buckets are still un-refilled (an active flood across 100k keys), new keys
+/// fail closed while refilled buckets are always reclaimed on the next check.
 const MAX_TRACKED_BUCKETS: usize = 100_000;
 
 /// Login admission limiter: brute-force failure windows + Argon2 DoS ceiling.
@@ -40,14 +40,24 @@ pub(super) struct LoginLimiter {
     /// Maximum FAILED login attempts per username per minute before the
     /// brute-force window closes for that account (0 = disabled).
     user_cap: AtomicU64,
+    /// Maximum resident buckets before reclaiming refilled entries / failing closed.
+    max_buckets: usize,
+    /// Suppresses per-request warning spam while the table remains saturated.
+    warned_saturation: AtomicBool,
 }
 
 impl LoginLimiter {
     pub(super) fn new() -> Self {
+        Self::with_max_buckets(MAX_TRACKED_BUCKETS)
+    }
+
+    pub(super) fn with_max_buckets(max_buckets: usize) -> Self {
         Self {
             buckets: RwLock::new(HashMap::new()),
             ip_cap: AtomicU64::new(30),
             user_cap: AtomicU64::new(10),
+            max_buckets,
+            warned_saturation: AtomicBool::new(false),
         }
     }
 
@@ -163,8 +173,17 @@ impl LoginLimiter {
         {
             return true;
         }
-        self.peek_empty(&format!("login_dos_ip:{peer_addr}"))
-            .is_some()
+        let dos_key = format!("login_dos_ip:{peer_addr}");
+        if self.peek_empty(&dos_key).is_some() {
+            return true;
+        }
+        // If `check` would fail closed because the bucket table is saturated
+        // with un-refilled flood keys, treat the missing address as rate-limited
+        // so SCRAM failure accounting does not penalize the target account.
+        let buckets = self.buckets.read().unwrap_or_else(|p| p.into_inner());
+        !buckets.contains_key(&dos_key)
+            && buckets.len() >= self.max_buckets
+            && buckets.values().all(|b| b.available() < b.capacity())
     }
 
     /// Number of resident login buckets (for metrics).
@@ -212,10 +231,22 @@ impl LoginLimiter {
             }
         }
         // Slow path: create bucket, evicting fully-refilled idle buckets first
-        // if the map has grown past its resident cap.
+        // whenever the map has reached its resident cap so recovery after
+        // idle refill is automatic and never permanently locks out new keys.
         let mut buckets = self.buckets.write().unwrap_or_else(|p| p.into_inner());
-        if buckets.len() > MAX_TRACKED_BUCKETS {
+        if !buckets.contains_key(key) && buckets.len() >= self.max_buckets {
             buckets.retain(|_, b| b.available() < b.capacity());
+            if buckets.len() < self.max_buckets {
+                self.warned_saturation.store(false, Ordering::Relaxed);
+            } else {
+                if !self.warned_saturation.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        max_buckets = self.max_buckets,
+                        "login rate limiter bucket table saturated with active buckets; failing closed"
+                    );
+                }
+                return Some(1);
+            }
         }
         let bucket = buckets
             .entry(key.to_string())
@@ -231,5 +262,88 @@ impl LoginLimiter {
 impl Default for LoginLimiter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn default_cap_matches_max_tracked_buckets() {
+        let limiter = LoginLimiter::new();
+        assert_eq!(limiter.max_buckets, MAX_TRACKED_BUCKETS);
+    }
+
+    #[test]
+    fn refilled_buckets_at_cap_are_reclaimed_without_permanent_lockout() {
+        let limiter = LoginLimiter::with_max_buckets(4);
+        // Large ip_cap drives dos_ceiling = 400_000/min (~6666 tokens/sec) so a
+        // 1-token DoS draw refills well past the 10ms refill threshold in 25ms.
+        limiter.set_capacities(100_000, 100);
+
+        for i in 1..=4 {
+            assert!(matches!(
+                limiter.check(&format!("10.0.0.{i}"), "user"),
+                LoginRateLimitOutcome::Allowed
+            ));
+        }
+        assert_eq!(limiter.active_buckets(), 4);
+
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Table is at exact capacity (== max_buckets). `retain` must still run
+        // before the cap guard and reclaim the refilled idle buckets.
+        assert!(matches!(
+            limiter.check("10.0.0.5", "user"),
+            LoginRateLimitOutcome::Allowed
+        ));
+        assert_eq!(limiter.active_buckets(), 1);
+
+        // Repeat a second fill-and-refill cycle to prove no permanent lockout.
+        for i in 6..=8 {
+            assert!(matches!(
+                limiter.check(&format!("10.0.0.{i}"), "user"),
+                LoginRateLimitOutcome::Allowed
+            ));
+        }
+        assert_eq!(limiter.active_buckets(), 4);
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(matches!(
+            limiter.check("10.0.0.9", "user"),
+            LoginRateLimitOutcome::Allowed
+        ));
+        assert_eq!(limiter.active_buckets(), 1);
+    }
+
+    #[test]
+    fn active_flood_bounds_memory_at_cap() {
+        let limiter = LoginLimiter::with_max_buckets(4);
+        // ip_cap = 1 => failure bucket refills at 1 token/minute (60s), so all
+        // 4 buckets remain un-refilled throughout the test without timing races.
+        limiter.set_capacities(1, 0);
+
+        for i in 1..=4 {
+            limiter.record_failure(&format!("10.1.0.{i}"), "");
+        }
+        assert_eq!(limiter.active_buckets(), 4);
+
+        // During an active flood of un-refilled keys, new IPs fail closed with
+        // retry_after = 1 and map size stays strictly bounded at max_buckets.
+        match limiter.check("10.1.0.5", "user") {
+            LoginRateLimitOutcome::IpExceeded { retry_after_secs } => {
+                assert_eq!(retry_after_secs, 1);
+            }
+            other => panic!("expected IpExceeded during active flood, got {other:?}"),
+        }
+        assert_eq!(limiter.active_buckets(), 4);
+        assert!(limiter.is_rate_limited("10.1.0.5", "user"));
+
+        // Existing flooded key still keeps working without growing the map.
+        assert!(limiter.is_rate_limited("10.1.0.1", "user"));
+        assert_eq!(limiter.active_buckets(), 4);
     }
 }
