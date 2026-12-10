@@ -16,6 +16,17 @@ use super::error::ProceduralError;
 /// (Procedures and triggers use the statement executor instead.)
 pub const MAX_LOOP_UNROLL: u64 = 16;
 
+/// Compute the iteration count for `FOR var IN [REVERSE] start..end` without
+/// overflowing `i64`.
+pub(super) fn loop_iteration_count(start: i64, end: i64, reverse: bool) -> u128 {
+    let (lo, hi) = if reverse { (end, start) } else { (start, end) };
+    if hi >= lo {
+        (hi as i128 - lo as i128 + 1) as u128
+    } else {
+        0
+    }
+}
+
 /// Validate a procedural block for use as a function body.
 ///
 /// Returns `Ok(())` if the block is valid, or `Err(message)` with a clear
@@ -108,14 +119,18 @@ fn validate_statement(stmt: &Statement, loop_depth: usize) -> Result<(), Procedu
             ))
         }
         Statement::For {
-            body, start, end, ..
+            body,
+            start,
+            end,
+            reverse,
+            ..
         } => {
             // Check if bounds are numeric literals (statically known).
             let start_val = parse_integer_literal(&start.sql);
             let end_val = parse_integer_literal(&end.sql);
             if let (Some(s), Some(e)) = (start_val, end_val) {
-                let iterations = if e >= s { e - s + 1 } else { 0 };
-                if iterations > MAX_LOOP_UNROLL as i64 {
+                let iterations = loop_iteration_count(s, e, *reverse);
+                if iterations > MAX_LOOP_UNROLL as u128 {
                     return Err(ProceduralError::validate(format!(
                         "FOR loop has {iterations} iterations, exceeds unrolling \
                          threshold ({MAX_LOOP_UNROLL}). Reduce range or use \
@@ -231,6 +246,26 @@ mod tests {
             }],
         }]);
         assert!(validate_function_block(&block).is_err());
+    }
+
+    #[test]
+    fn reject_for_full_i64_range_without_overflow() {
+        for (start, end, reverse) in [
+            (i64::MIN, i64::MAX, false),
+            (i64::MAX, i64::MIN, true),
+            (100, 1, true),
+        ] {
+            let block = make_block(vec![Statement::For {
+                var: "i".into(),
+                start: SqlExpr::new(start.to_string()),
+                end: SqlExpr::new(end.to_string()),
+                reverse,
+                body: vec![Statement::Return {
+                    expr: SqlExpr::new("i"),
+                }],
+            }]);
+            assert!(validate_function_block(&block).is_err());
+        }
     }
 
     #[test]
