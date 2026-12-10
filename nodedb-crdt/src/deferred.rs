@@ -8,6 +8,29 @@
 
 use std::collections::VecDeque;
 
+use crate::error::{CrdtError, Result};
+
+/// Error returned by [`DeferredQueue::enqueue_retry`] when the queue is full.
+///
+/// Carries the un-enqueued [`DeferredEntry`] so the caller can route it to
+/// the dead-letter queue or retry later without losing the delta.
+#[derive(Debug, thiserror::Error)]
+#[error("deferred queue full: capacity {capacity}, pending {pending}")]
+pub struct DeferredRetryError {
+    pub entry: Box<DeferredEntry>,
+    pub capacity: usize,
+    pub pending: usize,
+}
+
+impl From<DeferredRetryError> for CrdtError {
+    fn from(err: DeferredRetryError) -> Self {
+        CrdtError::DeferredQueueFull {
+            capacity: err.capacity,
+            pending: err.pending,
+        }
+    }
+}
+
 /// A deferred entry awaiting retry due to a CASCADE_DEFER policy.
 #[derive(Debug, Clone)]
 pub struct DeferredEntry {
@@ -80,6 +103,9 @@ impl DeferredQueue {
 
     /// Enqueue a deferred entry.
     ///
+    /// Fails closed with [`CrdtError::DeferredQueueFull`] if the queue is at
+    /// `capacity`, so pending deferred deltas are never silently evicted.
+    ///
     /// * `peer_id` — the peer that produced the delta
     /// * `delta` — the raw delta bytes
     /// * `collection` — the target collection
@@ -89,7 +115,13 @@ impl DeferredQueue {
     /// * `now_ms` — current time in milliseconds since epoch
     /// * `first_retry_after_ms` — milliseconds to wait before first retry
     /// * `ttl_secs` — seconds from now until this entry expires
-    pub fn enqueue(&mut self, args: EnqueueDeferredArgs) -> u64 {
+    pub fn enqueue(&mut self, args: EnqueueDeferredArgs) -> Result<u64> {
+        if self.entries.len() >= self.capacity {
+            return Err(CrdtError::DeferredQueueFull {
+                capacity: self.capacity,
+                pending: self.entries.len(),
+            });
+        }
         let EnqueueDeferredArgs {
             peer_id,
             user_id,
@@ -116,12 +148,12 @@ impl DeferredQueue {
             constraint_name,
             attempt,
             max_retries,
-            next_retry_ms: now_ms + first_retry_after_ms,
-            ttl_deadline_ms: now_ms + (ttl_secs * 1000),
+            next_retry_ms: now_ms.saturating_add(first_retry_after_ms),
+            ttl_deadline_ms: now_ms.saturating_add(ttl_secs.saturating_mul(1000)),
         };
 
         self.entries.push_back(entry);
-        id
+        Ok(id)
     }
 
     /// Poll for entries ready for retry.
@@ -165,16 +197,31 @@ impl DeferredQueue {
     /// Re-enqueue an entry for retry after the next backoff interval.
     ///
     /// The backoff is calculated as: `base_ms * 2^attempt`, capped at 30s.
-    pub fn enqueue_retry(&mut self, mut entry: DeferredEntry, now_ms: u64) {
+    /// Returns [`DeferredRetryError`] carrying the un-mutated entry if the queue
+    /// is at `capacity`, so the caller can route it to the DLQ or retry later
+    /// without losing data.
+    pub fn enqueue_retry(
+        &mut self,
+        mut entry: DeferredEntry,
+        now_ms: u64,
+    ) -> std::result::Result<(), DeferredRetryError> {
+        if self.entries.len() >= self.capacity {
+            return Err(DeferredRetryError {
+                entry: Box::new(entry),
+                capacity: self.capacity,
+                pending: self.entries.len(),
+            });
+        }
         let base_ms = 500u64;
         let backoff = base_ms
             .saturating_mul(2_u64.saturating_pow(entry.attempt))
             .min(30_000);
 
-        entry.attempt += 1;
-        entry.next_retry_ms = now_ms + backoff;
+        entry.attempt = entry.attempt.saturating_add(1);
+        entry.next_retry_ms = now_ms.saturating_add(backoff);
 
         self.entries.push_back(entry);
+        Ok(())
     }
 
     /// Number of pending deferred entries.
@@ -201,25 +248,29 @@ impl DeferredQueue {
 mod tests {
     use super::*;
 
+    fn test_args(peer_id: u64, delta: &[u8], now_ms: u64) -> EnqueueDeferredArgs {
+        EnqueueDeferredArgs {
+            peer_id,
+            user_id: 0,
+            tenant_id: 0,
+            delta: delta.to_vec(),
+            collection: "posts".to_string(),
+            constraint_name: "posts_author_fk".to_string(),
+            attempt: 0,
+            max_retries: 3,
+            now_ms,
+            first_retry_after_ms: 500,
+            ttl_secs: 60,
+        }
+    }
+
     #[test]
     fn enqueue_and_poll_ready() {
         let mut queue = DeferredQueue::new(10);
         let now = 1000;
 
         // Enqueue an entry ready to retry at now + 500ms
-        queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 42,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"delta".to_vec(),
-            collection: "posts".to_string(),
-            constraint_name: "posts_author_fk".to_string(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 60,
-        });
+        queue.enqueue(test_args(42, b"delta", now)).unwrap();
 
         // At time=now, entry is not ready
         assert!(queue.poll_ready(now).is_empty());
@@ -237,19 +288,12 @@ mod tests {
         let now = 1000;
 
         // Enqueue with TTL of 10 seconds
-        queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 42,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"delta".to_vec(),
-            collection: "posts".to_string(),
-            constraint_name: "posts_author_fk".to_string(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 10,
-        });
+        queue
+            .enqueue(EnqueueDeferredArgs {
+                ttl_secs: 10,
+                ..test_args(42, b"delta", now)
+            })
+            .unwrap();
 
         // Before TTL expires
         assert!(queue.expire(now + 5000).is_empty());
@@ -267,19 +311,7 @@ mod tests {
         let now = 1000;
 
         // Enqueue initial entry
-        let id = queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 42,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"delta".to_vec(),
-            collection: "posts".to_string(),
-            constraint_name: "posts_author_fk".to_string(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 60,
-        });
+        let id = queue.enqueue(test_args(42, b"delta", now)).unwrap();
 
         // Poll and get the entry
         let ready = queue.poll_ready(now + 500);
@@ -290,7 +322,7 @@ mod tests {
 
         // Re-enqueue for retry (attempt 1)
         let entry_clone = ready[0].clone();
-        queue.enqueue_retry(entry_clone, now + 500);
+        queue.enqueue_retry(entry_clone, now + 500).unwrap();
 
         // Attempt 1: backoff = 500 * 2^1 = 1000ms
         let ready = queue.poll_ready(now + 1500);
@@ -298,7 +330,7 @@ mod tests {
         assert_eq!(ready[0].attempt, 1);
 
         // Re-enqueue for retry (attempt 2)
-        queue.enqueue_retry(ready[0].clone(), now + 1500);
+        queue.enqueue_retry(ready[0].clone(), now + 1500).unwrap();
 
         // Attempt 2: backoff = 500 * 2^2 = 2000ms
         let ready = queue.poll_ready(now + 3500);
@@ -312,19 +344,7 @@ mod tests {
         let now = 1000;
 
         // Enqueue with max_retries=3
-        queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 42,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"delta".to_vec(),
-            collection: "posts".to_string(),
-            constraint_name: "posts_author_fk".to_string(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 60,
-        });
+        queue.enqueue(test_args(42, b"delta", now)).unwrap();
 
         let ready = queue.poll_ready(now + 500);
         let mut entry = ready[0].clone();
@@ -348,19 +368,9 @@ mod tests {
 
         // Enqueue three entries with same retry time
         for i in 0..3 {
-            queue.enqueue(EnqueueDeferredArgs {
-                peer_id: 40 + i,
-                user_id: 0,
-                tenant_id: 0,
-                delta: format!("delta{}", i).into_bytes(),
-                collection: "posts".to_string(),
-                constraint_name: "posts_author_fk".to_string(),
-                attempt: 0,
-                max_retries: 3,
-                now_ms: now,
-                first_retry_after_ms: 500,
-                ttl_secs: 60,
-            });
+            queue
+                .enqueue(test_args(40 + i, format!("delta{}", i).as_bytes(), now))
+                .unwrap();
         }
 
         assert_eq!(queue.len(), 3);
@@ -379,50 +389,68 @@ mod tests {
         let mut queue = DeferredQueue::new(2);
         let now = 1000;
 
-        queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 1,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"d1".to_vec(),
-            collection: "c".into(),
-            constraint_name: "cn".into(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 60,
-        });
-        queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 2,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"d2".to_vec(),
-            collection: "c".into(),
-            constraint_name: "cn".into(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 60,
-        });
-
+        queue.enqueue(test_args(1, b"d1", now)).unwrap();
+        queue.enqueue(test_args(2, b"d2", now)).unwrap();
         assert_eq!(queue.len(), 2);
 
-        // Capacity is 2, so this still works (no error checking in enqueue)
-        queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 3,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"d3".to_vec(),
-            collection: "c".into(),
-            constraint_name: "cn".into(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 60,
-        });
-        assert_eq!(queue.len(), 3); // The queue doesn't enforce capacity strictly; it's advisory.
+        // Overflow returns DeferredQueueFull without silently evicting d1 or d2.
+        let err = queue.enqueue(test_args(3, b"d3", now)).unwrap_err();
+        assert!(matches!(
+            err,
+            CrdtError::DeferredQueueFull {
+                capacity: 2,
+                pending: 2,
+            }
+        ));
+        assert_eq!(queue.len(), 2);
+
+        let ready = queue.poll_ready(now + 500);
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0].peer_id, 1);
+        assert_eq!(ready[1].peer_id, 2);
+
+        // After draining frees capacity, subsequent enqueues succeed.
+        queue.enqueue(test_args(3, b"d3", now)).unwrap();
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn zero_capacity_refuses_enqueue_without_dropping() {
+        let mut queue = DeferredQueue::new(0);
+        let err = queue.enqueue(test_args(1, b"d1", 1000)).unwrap_err();
+        assert!(matches!(
+            err,
+            CrdtError::DeferredQueueFull {
+                capacity: 0,
+                pending: 0,
+            }
+        ));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn enqueue_retry_preserves_entry_when_full() {
+        let mut queue = DeferredQueue::new(1);
+        let now = 1000;
+
+        queue.enqueue(test_args(1, b"d1", now)).unwrap();
+        let mut popped = queue.poll_ready(now + 500);
+        let entry = popped.pop().unwrap();
+
+        // Another entry occupies the single slot while `entry` is in flight.
+        queue.enqueue(test_args(2, b"d2", now)).unwrap();
+
+        let err = queue.enqueue_retry(entry, now + 500).unwrap_err();
+        assert_eq!(err.capacity, 1);
+        assert_eq!(err.pending, 1);
+        assert_eq!(err.entry.peer_id, 1);
+        assert_eq!(err.entry.delta, b"d1");
+        assert_eq!(err.entry.attempt, 0);
+
+        // Existing entry in the queue was not evicted.
+        let ready = queue.poll_ready(now + 500);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].peer_id, 2);
     }
 
     #[test]
@@ -430,32 +458,8 @@ mod tests {
         let mut queue = DeferredQueue::new(10);
         let now = 1000;
 
-        queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 1,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"d1".to_vec(),
-            collection: "c".into(),
-            constraint_name: "cn".into(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 60,
-        });
-        queue.enqueue(EnqueueDeferredArgs {
-            peer_id: 2,
-            user_id: 0,
-            tenant_id: 0,
-            delta: b"d2".to_vec(),
-            collection: "c".into(),
-            constraint_name: "cn".into(),
-            attempt: 0,
-            max_retries: 3,
-            now_ms: now,
-            first_retry_after_ms: 500,
-            ttl_secs: 60,
-        });
+        queue.enqueue(test_args(1, b"d1", now)).unwrap();
+        queue.enqueue(test_args(2, b"d2", now)).unwrap();
 
         assert_eq!(queue.len(), 2);
         queue.clear();

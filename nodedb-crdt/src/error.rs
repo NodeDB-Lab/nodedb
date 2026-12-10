@@ -161,6 +161,10 @@ pub enum CrdtError {
     #[error("dead-letter queue full: capacity {capacity}, pending {pending}")]
     DlqFull { capacity: usize, pending: usize },
 
+    /// Deferred retry queue is full.
+    #[error("deferred queue full: capacity {capacity}, pending {pending}")]
+    DeferredQueueFull { capacity: usize, pending: usize },
+
     /// The collection does not exist.
     #[error("unknown collection: {0}")]
     UnknownCollection(String),

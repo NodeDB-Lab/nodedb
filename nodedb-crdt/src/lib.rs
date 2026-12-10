@@ -43,7 +43,7 @@ pub mod validator;
 pub use auth::CrdtAuthContext;
 pub use constraint::{Constraint, ConstraintKind, ConstraintSet};
 pub use dead_letter::{CompensationHint, DeadLetter, DeadLetterQueue, EnqueueDeadLetterArgs};
-pub use deferred::DeferredQueue;
+pub use deferred::{DeferredQueue, DeferredRetryError};
 pub use error::{CrdtError, Result};
 pub use policy::{
     CollectionPolicy, ConflictPolicy, PolicyRegistry, PolicyResolution, ResolvedAction,

@@ -68,10 +68,12 @@ impl From<&CrdtError> for ErrorCode {
                 }
             }
             // Nothing applied. The same bytes succeed once the missing
-            // causal history arrives, or once the dead-letter queue drains.
+            // causal history arrives, or once the dead-letter or deferred
+            // queue drains.
             retry @ (CrdtError::ImportPendingDependencies
             | CrdtError::PreviewPendingDependencies
-            | CrdtError::DlqFull { .. }) => Self::RetryableRefusal {
+            | CrdtError::DlqFull { .. }
+            | CrdtError::DeferredQueueFull { .. }) => Self::RetryableRefusal {
                 reason: retry.to_string(),
             },
             denied @ (CrdtError::AuthExpired { .. } | CrdtError::InvalidSignature { .. }) => {
