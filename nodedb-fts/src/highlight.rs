@@ -84,37 +84,39 @@ impl<'a> Iterator for WordBoundaryIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let bytes = self.text.as_bytes();
-        // Skip non-word characters.
         while self.pos < bytes.len() {
-            let c = self.text[self.pos..].chars().next()?;
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                break;
-            }
-            self.pos += c.len_utf8();
-        }
-        if self.pos >= bytes.len() {
-            return None;
-        }
-
-        let start = self.pos;
-        // Consume word characters.
-        while self.pos < bytes.len() {
-            let Some(c) = self.text[self.pos..].chars().next() else {
-                break;
-            };
-            if c.is_alphanumeric() || c == '-' || c == '_' {
+            // Skip non-word characters.
+            while self.pos < bytes.len() {
+                let c = self.text[self.pos..].chars().next()?;
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    break;
+                }
                 self.pos += c.len_utf8();
-            } else {
-                break;
+            }
+            if self.pos >= bytes.len() {
+                return None;
+            }
+
+            let start = self.pos;
+            // Consume word characters.
+            while self.pos < bytes.len() {
+                let Some(c) = self.text[self.pos..].chars().next() else {
+                    break;
+                };
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &self.text[start..self.pos];
+            let trimmed_start = start + word.len() - word.trim_start_matches(['-', '_']).len();
+            let trimmed_end = trimmed_start + word.trim_matches(['-', '_']).len();
+            if trimmed_start < trimmed_end {
+                return Some((trimmed_start, &self.text[trimmed_start..trimmed_end]));
             }
         }
-        let word = &self.text[start..self.pos];
-        let trimmed_start = start + word.len() - word.trim_start_matches(['-', '_']).len();
-        let trimmed_end = trimmed_start + word.trim_matches(['-', '_']).len();
-        if trimmed_start >= trimmed_end {
-            return self.next();
-        }
-        Some((trimmed_start, &self.text[trimmed_start..trimmed_end]))
+        None
     }
 }
 
@@ -161,5 +163,18 @@ mod tests {
         assert!(words.iter().any(|(_, w)| *w == "hello"));
         assert!(words.iter().any(|(_, w)| *w == "world"));
         assert!(words.iter().any(|(_, w)| *w == "foo-bar"));
+    }
+
+    #[test]
+    fn word_boundary_iter_handles_long_punct_runs_without_stack_overflow() {
+        let separated = format!("{}hello", "- ".repeat(100_000));
+        let words: Vec<_> = super::WordBoundaryIter::new(&separated).collect();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].1, "hello");
+
+        let contiguous = format!("{} world", "-_".repeat(50_000));
+        let words: Vec<_> = super::WordBoundaryIter::new(&contiguous).collect();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].1, "world");
     }
 }
