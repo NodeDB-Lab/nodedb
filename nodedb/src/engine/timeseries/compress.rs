@@ -127,6 +127,13 @@ pub fn decompress_log(
             .try_into()
             .map_err(|_| LogCompressError::BlockTooSmall)?,
     ) as usize;
+    const MAX_LOG_RAW_LEN: usize = 16 * 1024 * 1024;
+    if raw_len > MAX_LOG_RAW_LEN {
+        return Err(LogCompressError::SizeMismatch {
+            expected: MAX_LOG_RAW_LEN,
+            actual: raw_len,
+        });
+    }
     let compressed = &block[BLOCK_HEADER_SIZE..];
 
     let decompressed = if dict_id == 0 {
@@ -325,6 +332,22 @@ mod tests {
         assert!(matches!(
             decompress_log(&block, &reg),
             Err(LogCompressError::DictionaryNotFound { id: 99 })
+        ));
+    }
+
+    #[test]
+    fn rejects_raw_len_exceeding_cap() {
+        let reg = DictionaryRegistry::new();
+        let mut block = Vec::new();
+        block.extend_from_slice(&BLOCK_MAGIC);
+        block.extend_from_slice(&0u32.to_le_bytes());
+        block.extend_from_slice(&(16u32 * 1024 * 1024 + 1).to_le_bytes());
+        assert!(matches!(
+            decompress_log(&block, &reg),
+            Err(LogCompressError::SizeMismatch {
+                expected: 16_777_216,
+                actual: 16_777_217,
+            })
         ));
     }
 }
