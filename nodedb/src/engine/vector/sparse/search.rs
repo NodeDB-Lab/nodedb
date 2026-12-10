@@ -86,12 +86,13 @@ fn top_k_of(
     scores: &HashMap<u32, f32>,
     top_k: usize,
 ) -> Vec<SparseSearchResult> {
-    if scores.is_empty() {
+    if top_k == 0 || scores.is_empty() {
         return Vec::new();
     }
 
     // Top-K selection via min-heap bounded to K entries.
-    let mut heap: BinaryHeap<std::cmp::Reverse<HeapEntry>> = BinaryHeap::with_capacity(top_k + 1);
+    let mut heap: BinaryHeap<std::cmp::Reverse<HeapEntry>> =
+        BinaryHeap::with_capacity(top_k.min(scores.len()).saturating_add(1));
 
     for (doc_id, score) in scores {
         heap.push(std::cmp::Reverse(HeapEntry {
@@ -233,5 +234,20 @@ mod tests {
         let query = make_sv(&[(20, 1.0)]);
         let results = dot_product_topk(&idx, &query, 10);
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn topk_zero_and_usize_max() {
+        let mut idx = SparseInvertedIndex::new();
+        idx.insert("doc1", &make_sv(&[(10, 0.5)]));
+        idx.insert("doc2", &make_sv(&[(10, 0.9)]));
+        let query = make_sv(&[(10, 1.0)]);
+
+        assert!(dot_product_topk(&idx, &query, 0).is_empty());
+
+        let all = dot_product_topk(&idx, &query, usize::MAX);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].doc_id.as_deref(), Some("doc2"));
+        assert_eq!(all[1].doc_id.as_deref(), Some("doc1"));
     }
 }
