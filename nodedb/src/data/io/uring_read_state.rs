@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use super::aligned_buf::{ALIGNMENT, AlignedBuf, round_up};
+use super::aligned_buf::{ALIGNMENT, AlignedBuf, checked_round_up};
 
 /// Progress of one read through the submit/complete cycle.
 #[derive(Clone, Copy)]
@@ -49,10 +49,10 @@ impl PendingRead {
     }
 }
 
-/// Round a read size up to ALIGNMENT.
+/// Round a read size up to ALIGNMENT, returning `None` on overflow.
 #[inline]
-pub(super) fn round_up_read(size: usize) -> usize {
-    round_up(size, ALIGNMENT)
+pub(super) fn round_up_read(size: usize) -> Option<usize> {
+    checked_round_up(size, ALIGNMENT)
 }
 
 /// Leak every buffer the kernel can still write after a batch stalled.
@@ -104,4 +104,21 @@ pub(super) fn read_sequential(paths: &[&Path]) -> Vec<Vec<u8>> {
         .iter()
         .map(|path| std::fs::read(path).unwrap_or_default())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_up_read_handles_valid_and_overflow() {
+        assert_eq!(round_up_read(0), Some(0));
+        assert_eq!(round_up_read(4097), Some(8192));
+        assert_eq!(round_up_read(usize::MAX), None);
+        assert_eq!(round_up_read(usize::MAX - ALIGNMENT + 2), None);
+        assert_eq!(
+            round_up_read(usize::MAX - ALIGNMENT + 1),
+            Some(usize::MAX - ALIGNMENT + 1)
+        );
+    }
 }

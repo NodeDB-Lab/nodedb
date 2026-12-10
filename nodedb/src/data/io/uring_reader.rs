@@ -231,7 +231,11 @@ impl UringReader {
                 }
             }
 
-            let read_len = round_up_read(read.size).min(buf_cap) as u32;
+            let Some(read_len) = round_up_read(read.size)
+                .and_then(|aligned| u32::try_from(aligned.min(buf_cap)).ok())
+            else {
+                continue;
+            };
             let fd = io_uring::types::Fd(file.as_raw_fd());
             let read_op = io_uring::opcode::Read::new(fd, buf_ptr, read_len)
                 .offset(0)
