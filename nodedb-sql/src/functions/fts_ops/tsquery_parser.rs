@@ -100,11 +100,22 @@ fn tokenize(input: &str) -> Vec<String> {
 
 // ── Recursive-descent parser ──────────────────────────────────────────────────
 
+const MAX_TSQUERY_DEPTH: usize = 128;
+
 fn parse_or(tokens: &[String], pos: &mut usize) -> Result<FtsQuery> {
-    let mut left = parse_and(tokens, pos)?;
+    parse_or_depth(tokens, pos, 0)
+}
+
+fn parse_or_depth(tokens: &[String], pos: &mut usize, depth: usize) -> Result<FtsQuery> {
+    if depth >= MAX_TSQUERY_DEPTH {
+        return Err(SqlError::Parse {
+            detail: format!("tsquery nesting exceeds maximum depth ({MAX_TSQUERY_DEPTH})"),
+        });
+    }
+    let mut left = parse_and_depth(tokens, pos, depth)?;
     while *pos < tokens.len() && tokens[*pos] == "|" {
         *pos += 1;
-        let right = parse_and(tokens, pos)?;
+        let right = parse_and_depth(tokens, pos, depth)?;
         left = match left {
             FtsQuery::Or(mut parts) => {
                 parts.push(right);
@@ -116,11 +127,11 @@ fn parse_or(tokens: &[String], pos: &mut usize) -> Result<FtsQuery> {
     Ok(left)
 }
 
-fn parse_and(tokens: &[String], pos: &mut usize) -> Result<FtsQuery> {
-    let mut left = parse_not(tokens, pos)?;
+fn parse_and_depth(tokens: &[String], pos: &mut usize, depth: usize) -> Result<FtsQuery> {
+    let mut left = parse_not_depth(tokens, pos, depth)?;
     while *pos < tokens.len() && tokens[*pos] == "&" {
         *pos += 1;
-        let right = parse_not(tokens, pos)?;
+        let right = parse_not_depth(tokens, pos, depth)?;
         left = match left {
             FtsQuery::And(mut parts) => {
                 parts.push(right);
@@ -132,16 +143,21 @@ fn parse_and(tokens: &[String], pos: &mut usize) -> Result<FtsQuery> {
     Ok(left)
 }
 
-fn parse_not(tokens: &[String], pos: &mut usize) -> Result<FtsQuery> {
+fn parse_not_depth(tokens: &[String], pos: &mut usize, depth: usize) -> Result<FtsQuery> {
+    if depth >= MAX_TSQUERY_DEPTH {
+        return Err(SqlError::Parse {
+            detail: format!("tsquery nesting exceeds maximum depth ({MAX_TSQUERY_DEPTH})"),
+        });
+    }
     if *pos < tokens.len() && tokens[*pos] == "!" {
         *pos += 1;
-        let inner = parse_not(tokens, pos)?;
+        let inner = parse_not_depth(tokens, pos, depth + 1)?;
         return Ok(FtsQuery::Not(Box::new(inner)));
     }
-    parse_atom(tokens, pos)
+    parse_atom_depth(tokens, pos, depth)
 }
 
-fn parse_atom(tokens: &[String], pos: &mut usize) -> Result<FtsQuery> {
+fn parse_atom_depth(tokens: &[String], pos: &mut usize, depth: usize) -> Result<FtsQuery> {
     if *pos >= tokens.len() {
         return Err(SqlError::Parse {
             detail: "tsquery: unexpected end of input".into(),
@@ -149,7 +165,7 @@ fn parse_atom(tokens: &[String], pos: &mut usize) -> Result<FtsQuery> {
     }
     if tokens[*pos] == "(" {
         *pos += 1;
-        let inner = parse_or(tokens, pos)?;
+        let inner = parse_or_depth(tokens, pos, depth + 1)?;
         if *pos >= tokens.len() || tokens[*pos] != ")" {
             return Err(SqlError::Parse {
                 detail: "tsquery: unmatched '('".into(),
@@ -329,5 +345,18 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_depth_consistently() {
+        let parens_ok = format!("{}a{}", "(".repeat(127), ")".repeat(127));
+        assert!(parse_tsquery(&parens_ok).is_ok());
+        let parens_err = format!("{}a{}", "(".repeat(128), ")".repeat(128));
+        assert!(parse_tsquery(&parens_err).is_err());
+
+        let not_ok = format!("{}a", "!".repeat(127));
+        assert!(parse_tsquery(&not_ok).is_ok());
+        let not_err = format!("{}a", "!".repeat(128));
+        assert!(parse_tsquery(&not_err).is_err());
     }
 }
