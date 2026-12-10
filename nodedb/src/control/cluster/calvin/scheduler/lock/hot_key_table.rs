@@ -47,6 +47,15 @@ impl HotKeyTable {
     /// Record that a txn reading `key` aborted. `now` is passed in (caller
     /// reads the clock) so tests are deterministic.
     pub fn record_abort(&mut self, key: &LockKey, now: Instant) {
+        const MAX_HOT_KEY_ENTRIES: usize = 65_536;
+        if !self.counts.contains_key(key) && self.counts.len() >= MAX_HOT_KEY_ENTRIES {
+            let window = self.window;
+            self.counts
+                .retain(|_, e| now.duration_since(e.window_start) <= window);
+            if self.counts.len() >= MAX_HOT_KEY_ENTRIES {
+                return;
+            }
+        }
         let e = self.counts.entry(key.clone()).or_insert(AbortCounter {
             count: 0,
             window_start: now,
@@ -130,5 +139,39 @@ mod tests {
         let table = HotKeyTable::new();
         let now = Instant::now();
         assert!(!table.is_hot(&key(), now));
+    }
+
+    #[test]
+    fn cap_evicts_expired_windows_before_dropping_new_keys() {
+        let mut table = HotKeyTable::new();
+        let now = Instant::now();
+        let collection: Arc<str> = Arc::from("docs");
+        for surrogate in 0..65_536u32 {
+            let k = LockKey::Surrogate {
+                collection: Arc::clone(&collection),
+                surrogate,
+            };
+            table.record_abort(&k, now);
+        }
+        assert_eq!(table.counts.len(), 65_536);
+
+        let extra = LockKey::Surrogate {
+            collection: Arc::clone(&collection),
+            surrogate: 65_536,
+        };
+        // Within the active window, new keys are shed once at capacity.
+        for _ in 0..HOT_KEY_ABORT_THRESHOLD {
+            table.record_abort(&extra, now);
+        }
+        assert_eq!(table.counts.len(), 65_536);
+        assert!(!table.is_hot(&extra, now));
+
+        // After the window expires, stale entries are evicted so new keys work.
+        let later = now + HOT_KEY_WINDOW + Duration::from_secs(1);
+        for _ in 0..HOT_KEY_ABORT_THRESHOLD {
+            table.record_abort(&extra, later);
+        }
+        assert_eq!(table.counts.len(), 1);
+        assert!(table.is_hot(&extra, later));
     }
 }
