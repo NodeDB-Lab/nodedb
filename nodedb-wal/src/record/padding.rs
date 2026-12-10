@@ -23,7 +23,7 @@
 use super::header::HEADER_SIZE;
 use super::types::RecordType;
 use super::wal_record::{WalRecord, WalRecordArgs};
-use crate::align::{AlignedBuf, round_up};
+use crate::align::{AlignedBuf, checked_round_up};
 use crate::error::{Result, WalError};
 
 /// Smallest on-disk footprint a padding record can occupy: a bare header with
@@ -31,21 +31,40 @@ use crate::error::{Result, WalError};
 pub const MIN_PADDING_RECORD_SIZE: usize = HEADER_SIZE;
 
 /// On-disk size of the padding record needed to bring `len` up to an
-/// `alignment` boundary, or `None` when `len` is already aligned.
+/// `alignment` boundary, or `Ok(None)` when `len` is already aligned.
 ///
 /// A gap narrower than a record header cannot hold one, so the span is
-/// extended by a whole extra block. The result is always either `0` or at
-/// least `MIN_PADDING_RECORD_SIZE`, and `len + span` is always aligned.
-pub fn padding_span(len: usize, alignment: usize) -> Option<usize> {
-    let gap = round_up(len, alignment) - len;
+/// extended by a whole extra block. The result is always either `None` or at
+/// least `MIN_PADDING_RECORD_SIZE`, and `len + span` is always aligned without
+/// overflowing `usize`.
+pub fn padding_span(len: usize, alignment: usize) -> Result<Option<usize>> {
+    let aligned = checked_round_up(len, alignment).ok_or(WalError::AlignmentViolation {
+        context: "alignment padding span overflow",
+        required: alignment,
+        actual: len,
+    })?;
+    let gap = aligned - len;
     if gap == 0 {
-        return None;
+        return Ok(None);
     }
-    if gap < MIN_PADDING_RECORD_SIZE {
-        Some(gap + alignment)
+    let span = if gap < MIN_PADDING_RECORD_SIZE {
+        gap.checked_add(alignment)
+            .ok_or(WalError::AlignmentViolation {
+                context: "alignment padding span overflow",
+                required: alignment,
+                actual: len,
+            })?
     } else {
-        Some(gap)
+        gap
+    };
+    if len.checked_add(span).is_none() {
+        return Err(WalError::AlignmentViolation {
+            context: "alignment padding span overflow",
+            required: alignment,
+            actual: len,
+        });
     }
+    Ok(Some(span))
 }
 
 /// Build a padding record occupying exactly `total_size` bytes on disk.
@@ -86,7 +105,7 @@ pub(crate) fn pad_buffer_to_alignment(
     alignment: usize,
     context: &'static str,
 ) -> Result<()> {
-    let Some(span) = padding_span(buffer.len(), alignment) else {
+    let Some(span) = padding_span(buffer.len(), alignment)? else {
         return Ok(());
     };
     if buffer.remaining() < span {
@@ -114,13 +133,33 @@ pub(crate) fn one_shot_record_buffer(
     alignment: usize,
     direct_io: bool,
 ) -> Result<AlignedBuf> {
-    let len = header.len().saturating_add(payload.len());
+    let len = header
+        .len()
+        .checked_add(payload.len())
+        .ok_or(WalError::AlignmentViolation {
+            context: "one-shot record length overflow",
+            required: alignment,
+            actual: usize::MAX,
+        })?;
     let reserve = if direct_io {
-        alignment.saturating_add(MIN_PADDING_RECORD_SIZE)
+        alignment
+            .checked_add(MIN_PADDING_RECORD_SIZE)
+            .ok_or(WalError::AlignmentViolation {
+                context: "one-shot padding reserve overflow",
+                required: alignment,
+                actual: alignment,
+            })?
     } else {
         0
     };
-    let mut buffer = AlignedBuf::new(len.saturating_add(reserve), alignment)?;
+    let capacity = len
+        .checked_add(reserve)
+        .ok_or(WalError::AlignmentViolation {
+            context: "one-shot buffer capacity overflow",
+            required: alignment,
+            actual: len,
+        })?;
+    let mut buffer = AlignedBuf::new(capacity, alignment)?;
     buffer.write(header);
     buffer.write(payload);
     if direct_io {
@@ -141,14 +180,20 @@ mod tests {
 
     #[test]
     fn aligned_length_needs_no_padding() {
-        assert_eq!(padding_span(0, DEFAULT_ALIGNMENT), None);
-        assert_eq!(padding_span(DEFAULT_ALIGNMENT, DEFAULT_ALIGNMENT), None);
-        assert_eq!(padding_span(2 * DEFAULT_ALIGNMENT, DEFAULT_ALIGNMENT), None);
+        assert_eq!(padding_span(0, DEFAULT_ALIGNMENT).unwrap(), None);
+        assert_eq!(
+            padding_span(DEFAULT_ALIGNMENT, DEFAULT_ALIGNMENT).unwrap(),
+            None
+        );
+        assert_eq!(
+            padding_span(2 * DEFAULT_ALIGNMENT, DEFAULT_ALIGNMENT).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn span_closes_the_gap_to_the_next_boundary() {
-        let span = padding_span(100, DEFAULT_ALIGNMENT).unwrap();
+        let span = padding_span(100, DEFAULT_ALIGNMENT).unwrap().unwrap();
         assert_eq!(span, DEFAULT_ALIGNMENT - 100);
         assert_eq!((100 + span) % DEFAULT_ALIGNMENT, 0);
     }
@@ -158,7 +203,7 @@ mod tests {
         // One byte short of the boundary: a header does not fit, so the span
         // must borrow an entire extra block and still land on a boundary.
         let len = DEFAULT_ALIGNMENT - 1;
-        let span = padding_span(len, DEFAULT_ALIGNMENT).unwrap();
+        let span = padding_span(len, DEFAULT_ALIGNMENT).unwrap().unwrap();
         assert!(span >= MIN_PADDING_RECORD_SIZE);
         assert_eq!((len + span) % DEFAULT_ALIGNMENT, 0);
     }
@@ -166,7 +211,7 @@ mod tests {
     #[test]
     fn every_unaligned_length_yields_a_framable_aligned_span() {
         for len in 0..(2 * DEFAULT_ALIGNMENT) {
-            match padding_span(len, DEFAULT_ALIGNMENT) {
+            match padding_span(len, DEFAULT_ALIGNMENT).unwrap() {
                 None => assert_eq!(len % DEFAULT_ALIGNMENT, 0),
                 Some(span) => {
                     assert!(
@@ -178,6 +223,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn padding_span_rejects_near_usize_max_overflow() {
+        assert!(matches!(
+            padding_span(usize::MAX, DEFAULT_ALIGNMENT),
+            Err(WalError::AlignmentViolation { .. })
+        ));
+        assert!(matches!(
+            padding_span(usize::MAX - 10, DEFAULT_ALIGNMENT),
+            Err(WalError::AlignmentViolation { .. })
+        ));
+        // Narrow gap where extending by one extra block overflows `len + span`.
+        assert!(matches!(
+            padding_span(usize::MAX - DEFAULT_ALIGNMENT, DEFAULT_ALIGNMENT),
+            Err(WalError::AlignmentViolation { .. })
+        ));
     }
 
     #[test]

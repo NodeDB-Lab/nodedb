@@ -49,14 +49,14 @@ impl AlignedBuf {
     /// `min_capacity` is rounded up to the next multiple of `alignment`.
     /// `alignment` must be a power of two.
     pub fn new(min_capacity: usize, alignment: usize) -> Result<Self> {
-        assert!(
-            alignment.is_power_of_two(),
-            "alignment must be power of two"
-        );
-        assert!(alignment > 0, "alignment must be > 0");
-
-        // Round capacity up to alignment boundary.
-        let capacity = round_up(min_capacity.max(alignment), alignment);
+        // Round capacity up to alignment boundary without overflowing usize.
+        let capacity = checked_round_up(min_capacity.max(alignment), alignment).ok_or(
+            WalError::AlignmentViolation {
+                context: "buffer allocation",
+                required: alignment,
+                actual: min_capacity,
+            },
+        )?;
 
         let layout = std::alloc::Layout::from_size_align(capacity, alignment).map_err(|_| {
             WalError::AlignmentViolation {
@@ -120,7 +120,7 @@ impl AlignedBuf {
     /// O_DIRECT must frame the padding region as a real record (see
     /// `crate::record::padding`) rather than relying on it reading as zero.
     pub fn as_aligned_slice(&self) -> &[u8] {
-        let aligned_len = round_up(self.len, self.alignment);
+        let aligned_len = checked_round_up(self.len, self.alignment).unwrap_or(self.capacity);
         let actual_len = aligned_len.min(self.capacity);
         // SAFETY: ptr is valid for `capacity` bytes, and actual_len <= capacity.
         unsafe { std::slice::from_raw_parts(self.ptr, actual_len) }
@@ -176,10 +176,18 @@ impl Drop for AlignedBuf {
     }
 }
 
-/// Round `value` up to the next multiple of `align` (which must be a power of two).
+/// Round `value` up to the next multiple of `align` (which must be a non-zero
+/// power of two), returning `None` if `align` is invalid or the result overflows.
 #[inline]
-pub const fn round_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
+pub const fn checked_round_up(value: usize, align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align - 1;
+    match value.checked_add(mask) {
+        Some(sum) => Some(sum & !mask),
+        None => None,
+    }
 }
 
 /// Check if a value is aligned to the given alignment.
@@ -193,12 +201,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_up_works() {
-        assert_eq!(round_up(0, 4096), 0);
-        assert_eq!(round_up(1, 4096), 4096);
-        assert_eq!(round_up(4096, 4096), 4096);
-        assert_eq!(round_up(4097, 4096), 8192);
-        assert_eq!(round_up(8192, 4096), 8192);
+    fn checked_round_up_works() {
+        assert_eq!(checked_round_up(0, 4096), Some(0));
+        assert_eq!(checked_round_up(1, 4096), Some(4096));
+        assert_eq!(checked_round_up(4096, 4096), Some(4096));
+        assert_eq!(checked_round_up(4097, 4096), Some(8192));
+        assert_eq!(checked_round_up(8192, 4096), Some(8192));
+        assert_eq!(checked_round_up(100, 0), None);
+        assert_eq!(checked_round_up(100, 3), None);
+    }
+
+    #[test]
+    fn checked_round_up_rejects_usize_overflow() {
+        assert_eq!(checked_round_up(usize::MAX, DEFAULT_ALIGNMENT), None);
+        assert_eq!(
+            checked_round_up(usize::MAX - DEFAULT_ALIGNMENT + 2, DEFAULT_ALIGNMENT),
+            None
+        );
+        assert_eq!(
+            checked_round_up(usize::MAX - DEFAULT_ALIGNMENT + 1, DEFAULT_ALIGNMENT),
+            Some(usize::MAX - DEFAULT_ALIGNMENT + 1)
+        );
+    }
+
+    #[test]
+    fn aligned_buf_rejects_overflow_and_invalid_alignment() {
+        assert!(matches!(
+            AlignedBuf::new(usize::MAX, DEFAULT_ALIGNMENT),
+            Err(WalError::AlignmentViolation { .. })
+        ));
+        assert!(matches!(
+            AlignedBuf::new(usize::MAX - 10, DEFAULT_ALIGNMENT),
+            Err(WalError::AlignmentViolation { .. })
+        ));
+        assert!(matches!(
+            AlignedBuf::new(4096, 0),
+            Err(WalError::AlignmentViolation { .. })
+        ));
+        assert!(matches!(
+            AlignedBuf::new(4096, 3),
+            Err(WalError::AlignmentViolation { .. })
+        ));
     }
 
     #[test]

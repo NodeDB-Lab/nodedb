@@ -315,7 +315,7 @@ pub fn cut_segment(
         last_lsn = Some(next);
         next = next.saturating_add(1);
     }
-    if let Some(span) = padding_span(out.len(), alignment) {
+    if let Some(span) = padding_span(out.len(), alignment)? {
         append_record(&mut out, &padding_record(span)?);
     }
     Ok(CutSegment {
