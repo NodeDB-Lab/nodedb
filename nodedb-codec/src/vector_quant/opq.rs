@@ -96,6 +96,12 @@ impl OpqCodec {
                 "OPQ dim ({dim}), m ({m}) and k ({k}) must be positive"
             ));
         }
+        if dim > codec_envelope::MAX_VECTOR_DIM {
+            return invalid(format!(
+                "OPQ dim ({dim}) exceeds maximum {}",
+                codec_envelope::MAX_VECTOR_DIM
+            ));
+        }
         if k > MAX_CENTROIDS {
             return invalid(format!("OPQ k ({k}) exceeds {MAX_CENTROIDS} centroids"));
         }
@@ -207,8 +213,8 @@ impl OpqCodec {
     /// Check that the rotation and codebooks match `dim`, `m`, `k` and
     /// `sub_dim`, so encode and query preparation index in bounds.
     fn check_shape(&self) -> Result<(), CodecError> {
-        let shape_ok = self.dim > 0
-            && self.m > 0
+        codec_envelope::validate_dim("OPQ", self.dim)?;
+        let shape_ok = self.m > 0
             && self.k > 0
             && self.k <= MAX_CENTROIDS
             && self.m.checked_mul(self.sub_dim) == Some(self.dim)
@@ -593,5 +599,60 @@ mod tests {
         let mut bytes = train_tiny().to_bytes().expect("to_bytes");
         bytes[0] = b'X';
         assert!(OpqCodec::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn from_bytes_rejects_zero_dim() {
+        let codec = OpqCodec {
+            dim: 0,
+            m: 1,
+            k: 1,
+            sub_dim: 0,
+            rotation: Vec::new(),
+            codebooks: Vec::new(),
+        };
+        let bytes = codec.to_bytes().unwrap();
+        assert!(matches!(
+            OpqCodec::from_bytes(&bytes),
+            Err(CodecError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn from_bytes_rejects_oversized_dim() {
+        for bad_dim in [codec_envelope::MAX_VECTOR_DIM + 1, usize::MAX] {
+            let codec = OpqCodec {
+                dim: bad_dim,
+                m: 1,
+                k: 1,
+                sub_dim: bad_dim,
+                rotation: Vec::new(),
+                codebooks: Vec::new(),
+            };
+            let bytes = codec.to_bytes().unwrap();
+            assert!(matches!(
+                OpqCodec::from_bytes(&bytes),
+                Err(CodecError::Corrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn from_bytes_rejects_mismatched_rotation_and_codebook_lengths() {
+        let mut bad_rotation = train_tiny();
+        bad_rotation.rotation.pop();
+        let bytes = bad_rotation.to_bytes().unwrap();
+        assert!(matches!(
+            OpqCodec::from_bytes(&bytes),
+            Err(CodecError::Corrupt { .. })
+        ));
+
+        let mut bad_codebook = train_tiny();
+        bad_codebook.codebooks[0][0].pop();
+        let bytes = bad_codebook.to_bytes().unwrap();
+        assert!(matches!(
+            OpqCodec::from_bytes(&bytes),
+            Err(CodecError::Corrupt { .. })
+        ));
     }
 }

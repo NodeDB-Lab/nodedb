@@ -51,14 +51,10 @@ fn xorshift64(state: &mut u64) -> u64 {
 
 // ── WHT helpers ──────────────────────────────────────────────────────────────
 
-/// Next power-of-two ≥ `n`, returning `n` itself if already pow2.
+/// Next power-of-two ≥ `n`, clamped to at least 1.
 #[inline]
 fn next_pow2(n: usize) -> usize {
-    if n.is_power_of_two() {
-        n
-    } else {
-        n.next_power_of_two()
-    }
+    n.max(1).next_power_of_two()
 }
 
 /// In-place Walsh-Hadamard Transform of a power-of-2 length slice.
@@ -172,7 +168,10 @@ impl RaBitQCodec {
 
     /// Deserialize a codec from a byte buffer produced by [`Self::to_bytes`].
     pub fn from_bytes(buf: &[u8]) -> Result<Self, CodecError> {
-        codec_envelope::decode(Self::ENVELOPE_MAGIC, Self::ENVELOPE_VERSION, buf)
+        let codec: Self =
+            codec_envelope::decode(Self::ENVELOPE_MAGIC, Self::ENVELOPE_VERSION, buf)?;
+        codec_envelope::validate_centroid("RaBitQ", codec.dim, codec.centroid.len())?;
+        Ok(codec)
     }
 
     /// Apply the randomised WHT rotation to a residual vector.
@@ -331,6 +330,9 @@ impl VectorCodec for RaBitQCodec {
     /// The angular factor `1 − 2·hamming/D` approximates `cos(θ)` between
     /// the two sign-vectors. Error bound: O(1/√D) MSE.
     fn fast_symmetric_distance(&self, q: &Self::Quantized, v: &Self::Quantized) -> f32 {
+        if self.dim == 0 {
+            return 0.0;
+        }
         let qh = q.0.header();
         let vh = v.0.header();
         let qb = q.0.packed_bits();
@@ -352,6 +354,9 @@ impl VectorCodec for RaBitQCodec {
     /// If `self.bias_correct = true`, subtract `v.dot_quantized` as a first-
     /// order IP-bias correction term (TurboQuant-style).
     fn exact_asymmetric_distance(&self, q: &Self::Query, v: &Self::Quantized) -> f32 {
+        if self.dim == 0 {
+            return 0.0;
+        }
         let vh = v.0.header();
         let vb = v.0.packed_bits();
         let h = hamming_distance(&q.rotated_signs, vb);
@@ -473,5 +478,52 @@ mod tests {
             q.0.header().residual_norm < 1e-5,
             "residual_norm should be ~0 for vector equal to centroid"
         );
+    }
+
+    #[test]
+    fn from_bytes_rejects_zero_dim() {
+        let codec = RaBitQCodec {
+            dim: 0,
+            centroid: Vec::new(),
+            rotation_seed: 1,
+            bias_correct: false,
+        };
+        let bytes = codec.to_bytes().unwrap();
+        assert!(matches!(
+            RaBitQCodec::from_bytes(&bytes),
+            Err(CodecError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn from_bytes_rejects_oversized_dim() {
+        for bad_dim in [codec_envelope::MAX_VECTOR_DIM + 1, usize::MAX] {
+            let codec = RaBitQCodec {
+                dim: bad_dim,
+                centroid: Vec::new(),
+                rotation_seed: 1,
+                bias_correct: false,
+            };
+            let bytes = codec.to_bytes().unwrap();
+            assert!(matches!(
+                RaBitQCodec::from_bytes(&bytes),
+                Err(CodecError::Corrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn from_bytes_rejects_mismatched_centroid_len() {
+        let codec = RaBitQCodec {
+            dim: 16,
+            centroid: vec![0.0; 8],
+            rotation_seed: 1,
+            bias_correct: false,
+        };
+        let bytes = codec.to_bytes().unwrap();
+        assert!(matches!(
+            RaBitQCodec::from_bytes(&bytes),
+            Err(CodecError::Corrupt { .. })
+        ));
     }
 }
