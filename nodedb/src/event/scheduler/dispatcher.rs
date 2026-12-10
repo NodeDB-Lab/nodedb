@@ -89,6 +89,7 @@ impl JobDispatcher {
         in_flight.fetch_add(1, Ordering::Relaxed);
 
         let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _ = job(shutdown_rx).await;
             drop(permit);
