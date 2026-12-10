@@ -16,7 +16,9 @@ impl MemoryGovernor {
     /// separate aggregate from [`global_utilization_percent`](Self::global_utilization_percent),
     /// which reads the global counter admission enforces the ceiling against.
     pub fn total_allocated(&self) -> usize {
-        self.budgets.iter().map(|b| b.allocated()).sum()
+        self.budgets
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.allocated()))
     }
 
     /// Total number of over-release events observed across every layer
