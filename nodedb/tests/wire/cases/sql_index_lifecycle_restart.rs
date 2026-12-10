@@ -46,9 +46,12 @@ async fn dropped_vector_index_stays_dropped_across_restart() {
 
     // The column must also be free to carry a differently configured index:
     // if the build parameters survived the restart, this is refused as a
-    // duplicate.
+    // duplicate. Keep DIM 4 to match the pre-existing row 'a'.
     restarted
-        .exec("CREATE VECTOR INDEX vidx_restart_idx ON vidx_restart (embedding) METRIC l2 DIM 8")
+        .exec(
+            "CREATE VECTOR INDEX vidx_restart_idx ON vidx_restart (embedding) \
+             METRIC l2 DIM 4 M 24",
+        )
         .await
         .expect("after a restart the dropped column must accept a fresh vector index");
 }
