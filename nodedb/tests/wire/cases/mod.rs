@@ -692,6 +692,7 @@ mod unified_request_runner;
 mod upsert_missing_column_list;
 mod user_connection_limits;
 mod user_transaction;
+mod values_row_arity;
 mod vector_dimension_errors;
 mod vector_hnsw_build;
 mod vector_index_bulk_delete_reindex;
