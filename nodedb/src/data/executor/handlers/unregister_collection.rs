@@ -276,6 +276,22 @@ impl CoreLoop {
                 .retain(|(d, t, c), _| !(*d == db && *t == tid) || keep(c));
             self.index_configs
                 .retain(|(d, t, c), _| !(*d == db && *t == tid) || keep(c));
+            self.declared_dims
+                .retain(|(d, t, c), _| !(*d == db && *t == tid) || keep(c));
+            self.vector_doc_map
+                .retain(|(d, t, c, _, _), _| !(*d == db && *t == tid && c == &coll));
+            self.vector_builds
+                .backlog
+                .retain(|j| !(j.key.0 == db && j.key.1 == tid && !keep(&j.key.2)));
+            self.vector_builds
+                .delayed
+                .retain(|d| !(d.job.key.0 == db && d.job.key.1 == tid && !keep(&d.job.key.2)));
+            self.vector_builds
+                .codec_attempts
+                .retain(|(k, _), _| !(k.0 == db && k.1 == tid && !keep(&k.2)));
+            self.vector_builds
+                .in_flight
+                .retain(|k, _| !(k.0 == db && k.1 == tid && !keep(&k.2)));
             removed
         };
 

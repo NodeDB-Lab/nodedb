@@ -150,6 +150,7 @@ mod dml_write_rls_deferred_ops;
 mod dml_write_row_level_security;
 mod document_bitemporal_audit_deletes;
 mod drop_collection_graph_532;
+mod drop_collection_vector_meta_586;
 mod drop_consumer_group_if_exists;
 mod drop_recreate_bitemporal_no_resurrection;
 mod drop_rls_policy_if_exists;
