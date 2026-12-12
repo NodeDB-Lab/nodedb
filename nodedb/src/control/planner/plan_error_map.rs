@@ -55,6 +55,10 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::UndefinedObject { kind, name } => {
             crate::Error::UndefinedObject { kind, name }
         }
+        nodedb_sql::SqlError::VectorIndexNotFound { collection, column } => {
+            crate::Error::VectorIndexNotFound { collection, column }
+        }
+
         nodedb_sql::SqlError::ObjectNotInPrerequisiteState { object, detail } => {
             crate::Error::ObjectNotInPrerequisiteState { object, detail }
         }

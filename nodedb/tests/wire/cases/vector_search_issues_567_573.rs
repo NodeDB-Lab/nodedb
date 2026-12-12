@@ -344,13 +344,23 @@ async fn issue_572_unindexed_order_by_exact_scan_and_empty_indexed_search() {
         vec!["n0".to_string(), "n1".to_string(), "n2".to_string()]
     );
 
-    // Explicit SEARCH without index must error clearly.
-    server
-        .expect_error(
-            "SEARCH no_idx_docs USING VECTOR(emb, ARRAY[0.0, 0.0, 0.0], 2)",
-            "",
-        )
-        .await;
+    // Explicit SEARCH without index must error with 42704, collection/column, and hint.
+    let err = server
+        .client
+        .simple_query("SEARCH no_idx_docs USING VECTOR(emb, ARRAY[0.0, 0.0, 0.0], 2)")
+        .await
+        .expect_err("SEARCH without vector index must fail");
+    let db_err = err.as_db_error().expect("expected DbError");
+    assert_eq!(db_err.code().code(), "42704");
+    assert!(
+        db_err.message().contains("no_idx_docs") && db_err.message().contains("emb"),
+        "expected collection and column in message, got: {}",
+        db_err.message()
+    );
+    assert_eq!(
+        db_err.hint(),
+        Some("CREATE VECTOR INDEX ON no_idx_docs (emb)")
+    );
 
     // Indexed collection with 0 rows inserted returns 0 rows cleanly on SEARCH.
     server.exec("CREATE COLLECTION empty_idx").await.unwrap();

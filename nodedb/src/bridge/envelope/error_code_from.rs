@@ -331,6 +331,9 @@ impl From<crate::Error> for ErrorCode {
             crate::Error::UndefinedObject { kind, name } => Self::UndefinedObject {
                 object: format!("{kind} \"{name}\""),
             },
+            crate::Error::VectorIndexNotFound { collection, column } => {
+                Self::VectorIndexNotFound { collection, column }
+            }
             crate::Error::ObjectNotInPrerequisiteState { object, detail } => {
                 Self::ObjectNotInPrerequisiteState { object, detail }
             }

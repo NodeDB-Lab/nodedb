@@ -209,6 +209,7 @@ pub(super) fn deterministic_refusal(
         | crate::Error::CrdtAdmissionCallerFence
         | crate::Error::CrdtApplyRequiresAdmission
         | crate::Error::CloneWriteRequiresMaterialize { .. }
+        | crate::Error::VectorIndexNotFound { .. }
         | crate::Error::CrossCollectionNotColocated { .. } => None,
     }
 }

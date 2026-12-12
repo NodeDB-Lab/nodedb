@@ -72,6 +72,7 @@ fn is_transient_verdict(code: &ErrorCode) -> bool {
         | ErrorCode::StalePinnedSchema { .. }
         | ErrorCode::SyncRejected { .. }
         | ErrorCode::NotFound
+        | ErrorCode::VectorIndexNotFound { .. }
         | ErrorCode::RejectedAuthz { .. }
         | ErrorCode::CrdtFrontierMismatch { .. }
         | ErrorCode::ResourcesExhausted
@@ -157,6 +158,7 @@ pub(crate) fn write_definitely_not_applied(code: &ErrorCode) -> bool {
         // The target row or collection did not exist, so the write had nothing
         // to mutate.
         | ErrorCode::NotFound
+        | ErrorCode::VectorIndexNotFound { .. }
         // Documented as applying nothing: the identical frame is expected to be
         // re-sent, and the retry carries its own record.
         | ErrorCode::RetryableRefusal { .. }

@@ -228,6 +228,15 @@ pub(super) fn try_extract_sort_search(
                 .iter()
                 .any(|arg| !matches!(arg, FunctionArg::Unnamed(_)))
                 || args.len() > 2;
+            if require_vector_index
+                && let Some(table) = table
+                && table.info.has_vector_index(&field) == Some(false)
+            {
+                return Err(SqlError::VectorIndexNotFound {
+                    collection,
+                    column: field,
+                });
+            }
             if !require_vector_index
                 && !has_ann_args
                 && let Some(table) = table

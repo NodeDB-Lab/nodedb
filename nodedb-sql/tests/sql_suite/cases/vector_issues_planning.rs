@@ -7,7 +7,7 @@ use nodedb_sql::types::{
     CollectionInfo, ColumnInfo, CtePlan, DistanceMetric, EngineType, Projection, SqlDataType,
     SqlExpr, SqlPlan, VectorIndexSpec,
 };
-use nodedb_sql::{SqlCatalog, SqlCatalogError, plan_sql};
+use nodedb_sql::{SqlCatalog, SqlCatalogError, SqlError, plan_sql};
 use nodedb_types::DatabaseId;
 
 fn column(name: &str, data_type: SqlDataType, is_primary_key: bool) -> ColumnInfo {
@@ -147,7 +147,7 @@ fn explicit_metric_operators_override_collection_metric_and_scalar_distance_rewr
 }
 
 #[test]
-fn unindexed_order_by_falls_back_to_scan_while_explicit_search_stays_vector_search() {
+fn unindexed_order_by_falls_back_to_scan_while_explicit_search_errors() {
     match plan(
         "SELECT id FROM docs_unindexed ORDER BY vector_distance(emb, ARRAY[1.0, 0.0, 0.0]) LIMIT 5",
     ) {
@@ -160,11 +160,15 @@ fn unindexed_order_by_falls_back_to_scan_while_explicit_search_stays_vector_sear
         other => panic!("expected Scan fallback, got {other:?}"),
     }
 
-    match plan("SEARCH docs_unindexed USING VECTOR(emb, ARRAY[1.0, 0.0, 0.0], 5)") {
-        SqlPlan::VectorSearch { top_k, .. } => {
-            assert_eq!(top_k, Some(5));
+    match plan_sql(
+        "SEARCH docs_unindexed USING VECTOR(emb, ARRAY[1.0, 0.0, 0.0], 5)",
+        &VectorCatalog,
+    ) {
+        Err(SqlError::VectorIndexNotFound { collection, column }) => {
+            assert_eq!(collection, "docs_unindexed");
+            assert_eq!(column, "emb");
         }
-        other => panic!("expected explicit SEARCH to keep VectorSearch, got {other:?}"),
+        other => panic!("expected VectorIndexNotFound, got {other:?}"),
     }
 }
 

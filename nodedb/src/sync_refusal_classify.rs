@@ -108,6 +108,7 @@ pub(crate) fn classify_sync_refusal(code: &ErrorCode, field: &str) -> Option<Vio
         | ErrorCode::SyncRejected { .. }
         | ErrorCode::SyncNotApplied { .. }
         | ErrorCode::NotFound
+        | ErrorCode::VectorIndexNotFound { .. }
         | ErrorCode::CrdtFrontierMismatch { .. }
         | ErrorCode::DuplicateWrite
         | ErrorCode::PeriodLockMisconfigured { .. }

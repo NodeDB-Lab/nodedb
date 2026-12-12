@@ -14,5 +14,6 @@ pub(super) fn pg_error(
 ) -> PgWireError {
     let mut info = ErrorInfo::new(severity.to_owned(), code.to_owned(), message);
     info.detail = err.detail_line().map(str::to_string);
+    info.hint = err.hint_line();
     PgWireError::UserError(Box::new(info))
 }

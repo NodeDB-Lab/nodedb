@@ -55,6 +55,11 @@ pub fn error_code_to_sqlstate(code: &ErrorCode) -> (&'static str, &'static str, 
             sqlstate::CHECK_VIOLATION,
             format!("pre-validation rejected: {reason}"),
         ),
+        ErrorCode::VectorIndexNotFound { collection, column } => (
+            "ERROR",
+            sqlstate::UNDEFINED_OBJECT,
+            format!("vector index on '{collection}' ({column}) does not exist"),
+        ),
         ErrorCode::SyncRejected { violation, .. } => (
             "ERROR",
             sqlstate::CHECK_VIOLATION,

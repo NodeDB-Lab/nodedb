@@ -66,6 +66,10 @@ pub(crate) fn data_plane_code_to_public(code: ErrorCode) -> NodeDbError {
         // narrower of the two claims: it never asserts the collection is
         // gone. Both answer `is_not_found()`.
         ErrorCode::NotFound => NodeDbError::from_wire(PublicCode::DOCUMENT_NOT_FOUND, "not found"),
+        ErrorCode::VectorIndexNotFound { collection, column } => NodeDbError::from_wire(
+            PublicCode::UNDEFINED_OBJECT,
+            format!("vector index on '{collection}' ({column}) does not exist"),
+        ),
         // `resource` says what refused the request and why — an RLS policy on
         // a named collection, a missing grant. It lands in
         // `ErrorDetails::AuthorizationDenied { resource }`, so a client can

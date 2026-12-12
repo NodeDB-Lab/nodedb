@@ -151,6 +151,9 @@ pub(in crate::data::executor) fn map_enforcement_error(e: ErrorCode) -> crate::E
         ErrorCode::StateTransitionViolation { collection, detail } => {
             crate::Error::StateTransitionViolation { collection, detail }
         }
+        ErrorCode::VectorIndexNotFound { collection, column } => {
+            crate::Error::VectorIndexNotFound { collection, column }
+        }
         ErrorCode::TransitionCheckViolation { collection, detail } => {
             crate::Error::TransitionCheckViolation { collection, detail }
         }

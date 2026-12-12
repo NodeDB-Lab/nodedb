@@ -192,6 +192,10 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             kind: "sequence",
             name: "s".into(),
         },
+        E::VectorIndexNotFound {
+            collection: collection(),
+            column: "v".into(),
+        },
         E::ObjectNotInPrerequisiteState {
             object: "s".into(),
             detail: text(),

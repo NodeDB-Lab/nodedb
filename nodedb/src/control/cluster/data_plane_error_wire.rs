@@ -172,6 +172,10 @@ impl From<ErrorCode> for DataPlaneErrorCode {
             ErrorCode::DatetimeFieldOverflow { detail } => Self::DatetimeFieldOverflow { detail },
             ErrorCode::CardinalityViolation { detail } => Self::CardinalityViolation { detail },
             ErrorCode::UndefinedObject { object } => Self::UndefinedObject { object },
+            ErrorCode::VectorIndexNotFound { collection, column } => {
+                Self::VectorIndexNotFound { collection, column }
+            }
+
             ErrorCode::ObjectNotInPrerequisiteState { object, detail } => {
                 Self::ObjectNotInPrerequisiteState { object, detail }
             }
@@ -362,6 +366,9 @@ impl From<DataPlaneErrorCode> for ErrorCode {
                 Self::InvalidArgumentForPowerFunction { detail }
             }
             DataPlaneErrorCode::UndefinedObject { object } => Self::UndefinedObject { object },
+            DataPlaneErrorCode::VectorIndexNotFound { collection, column } => {
+                Self::VectorIndexNotFound { collection, column }
+            }
             DataPlaneErrorCode::ObjectNotInPrerequisiteState { object, detail } => {
                 Self::ObjectNotInPrerequisiteState { object, detail }
             }

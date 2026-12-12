@@ -58,7 +58,8 @@ pub(crate) fn error_variant_index(err: &crate::Error) -> usize {
         E::PolicyUnenforceable { .. } => 136,
         E::FeatureNotSupported { .. } => 46,
         E::UndefinedFunction { .. } => 47,
-        E::UndefinedObject { .. } => 48,
+        E::UndefinedObject { .. } | E::VectorIndexNotFound { .. } => 48,
+
         E::ObjectNotInPrerequisiteState { .. } => 49,
         E::UndefinedColumn { .. } => 50,
         E::TextColumn { .. } => 115,

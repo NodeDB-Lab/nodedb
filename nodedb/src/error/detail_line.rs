@@ -17,4 +17,17 @@ impl Error {
         }
         None
     }
+
+    /// The line PostgreSQL sends as HINT beside this error's message, when
+    /// the error carries one.
+    pub fn hint_line(&self) -> Option<String> {
+        match self {
+            Error::VectorIndexNotFound { collection, column }
+            | Error::DataPlane(crate::bridge::envelope::ErrorCode::VectorIndexNotFound {
+                collection,
+                column,
+            }) => Some(format!("CREATE VECTOR INDEX ON {collection} ({column})")),
+            _ => None,
+        }
+    }
 }

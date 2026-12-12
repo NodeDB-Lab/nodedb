@@ -197,6 +197,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::InsufficientBalance { .. }
             | Error::RateExceeded { .. }
             | Error::CollectionNotFound { .. }
+            | Error::VectorIndexNotFound { .. }
             | Error::DocumentNotFound { .. }
             | Error::CollectionDeactivated { .. }
             | Error::VShardAdmissionCapacityExceeded { .. }

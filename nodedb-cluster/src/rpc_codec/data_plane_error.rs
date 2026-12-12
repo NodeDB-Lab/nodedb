@@ -248,6 +248,12 @@ pub enum DataPlaneErrorCode {
     UndefinedObject {
         object: String,
     },
+    /// Vector index does not exist on `(collection, column)` (SQLSTATE `42704`).
+    VectorIndexNotFound {
+        collection: String,
+        column: String,
+    },
+
     /// The object is not in the state the request needs (SQLSTATE `55000`).
     ObjectNotInPrerequisiteState {
         object: String,

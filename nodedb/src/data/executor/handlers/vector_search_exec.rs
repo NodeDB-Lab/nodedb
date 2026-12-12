@@ -151,7 +151,13 @@ impl CoreLoop {
                 }
                 return super::vector_search::empty_hits_response(self, task);
             }
-            return self.response_error(task, ErrorCode::NotFound);
+            return self.response_error(
+                task,
+                ErrorCode::VectorIndexNotFound {
+                    collection: collection.to_string(),
+                    column: field_name.to_string(),
+                },
+            );
         };
         // Unconfigured document collections lazily materialize a VectorCollection
         // with HnswParams::default() (Cosine); unconfigured searches follow

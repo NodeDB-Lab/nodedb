@@ -52,6 +52,18 @@ pub(super) fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, St
         crate::Error::UndefinedObject { .. } => {
             ("ERROR", sqlstate::UNDEFINED_OBJECT, err.to_string())
         }
+        crate::Error::VectorIndexNotFound { .. } => {
+            ("ERROR", sqlstate::UNDEFINED_OBJECT, err.to_string())
+        }
+        crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::VectorIndexNotFound {
+            collection,
+            column,
+        }) => (
+            "ERROR",
+            sqlstate::UNDEFINED_OBJECT,
+            format!("vector index on '{collection}' ({column}) does not exist"),
+        ),
+
         crate::Error::ObjectNotInPrerequisiteState { detail, .. } => (
             "ERROR",
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,

@@ -121,6 +121,10 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         Error::CollectionNotFound { collection, .. } => {
             NodeDbError::collection_not_found(collection.clone())
         }
+        Error::VectorIndexNotFound { collection, column } => NodeDbError::from_wire(
+            nodedb_types::error::ErrorCode::UNDEFINED_OBJECT,
+            format!("vector index on '{collection}' ({column}) does not exist"),
+        ),
         Error::DocumentNotFound {
             collection,
             document_id,

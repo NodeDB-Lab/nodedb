@@ -20,6 +20,9 @@ impl GatewayErrorMap {
             Error::CollectionNotFound { collection, .. } => {
                 format!("NOTFOUND collection \"{collection}\" does not exist")
             }
+            Error::VectorIndexNotFound { collection, column } => {
+                format!("NOTFOUND vector index on '{collection}' ({column}) does not exist")
+            }
             Error::RejectedAuthz { .. } => format!("NOPERM {}", err),
             Error::BadRequest { detail }
             | Error::PlanError { detail }

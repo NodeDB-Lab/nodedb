@@ -95,6 +95,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::TypeMismatch { .. }
         | crate::Error::InsufficientBalance { .. }
         | crate::Error::CollectionNotFound { .. }
+        | crate::Error::VectorIndexNotFound { .. }
         | crate::Error::DocumentNotFound { .. }
         | crate::Error::CollectionDeactivated { .. }
         | crate::Error::CrdtAdmissionInvalidPlan { .. }
@@ -224,6 +225,7 @@ fn compensation_hint_for_code(code: &ErrorCode) -> CompensationHint {
         other @ (ErrorCode::SyncRejected { .. }
         | ErrorCode::SyncNotApplied { .. }
         | ErrorCode::NotFound
+        | ErrorCode::VectorIndexNotFound { .. }
         | ErrorCode::RejectedDanglingEdge { .. }
         | ErrorCode::DuplicateWrite
         | ErrorCode::AppendOnlyViolation { .. }

@@ -111,6 +111,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::InsufficientBalance { .. }
         | crate::Error::RateExceeded { .. }
         | crate::Error::CollectionNotFound { .. }
+        | crate::Error::VectorIndexNotFound { .. }
         | crate::Error::DocumentNotFound { .. }
         | crate::Error::CollectionDeactivated { .. }
         | crate::Error::VShardAdmissionCapacityExceeded { .. }

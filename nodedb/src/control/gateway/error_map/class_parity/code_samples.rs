@@ -67,7 +67,8 @@ pub(super) fn variant_index(code: &ErrorCode) -> usize {
         ErrorCode::InvalidDatetimeFormat { .. } => 48,
         ErrorCode::DatetimeFieldOverflow { .. } => 49,
         ErrorCode::CardinalityViolation { .. } => 58,
-        ErrorCode::UndefinedObject { .. } => 50,
+        ErrorCode::UndefinedObject { .. } | ErrorCode::VectorIndexNotFound { .. } => 50,
+
         ErrorCode::ObjectNotInPrerequisiteState { .. } => 51,
         ErrorCode::CoreFailStopped { .. } => 52,
         ErrorCode::SerializationConflict { .. } => 54,
@@ -219,6 +220,10 @@ pub(super) fn samples() -> Vec<ErrorCode> {
         ErrorCode::CardinalityViolation { detail: text() },
         ErrorCode::UndefinedObject {
             object: "document \"d\"".into(),
+        },
+        ErrorCode::VectorIndexNotFound {
+            collection: "c".into(),
+            column: "v".into(),
         },
         ErrorCode::ObjectNotInPrerequisiteState {
             object: "CRDT version".into(),

@@ -136,6 +136,7 @@ impl RetryableSchemaChange for Error {
             | Error::TypeMismatch { .. }
             | Error::InsufficientBalance { .. }
             | Error::RateExceeded { .. }
+            | Error::VectorIndexNotFound { .. }
             | Error::CollectionNotFound { .. }
             | Error::DocumentNotFound { .. }
             | Error::CollectionDeactivated { .. }

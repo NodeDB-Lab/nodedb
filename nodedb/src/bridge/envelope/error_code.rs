@@ -265,4 +265,8 @@ pub enum ErrorCode {
     /// a version whose history compaction discarded. SQLSTATE `55000`
     /// (object_not_in_prerequisite_state).
     ObjectNotInPrerequisiteState { object: String, detail: String },
+    /// Vector index does not exist on the requested `(collection, column)`.
+    /// Maps to SQLSTATE `42704` (`undefined_object`) with a
+    /// `CREATE VECTOR INDEX ON <collection> (<column>)` hint.
+    VectorIndexNotFound { collection: String, column: String },
 }

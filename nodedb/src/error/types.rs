@@ -336,6 +336,12 @@ pub enum Error {
     #[error("{kind} \"{name}\" does not exist")]
     UndefinedObject { kind: &'static str, name: String },
 
+    /// A `SEARCH ... USING VECTOR` or vector-index-requiring query named a
+    /// collection and column that have no vector index. Rendered as SQLSTATE
+    /// `42704` (`undefined_object`) with a `CREATE VECTOR INDEX` hint.
+    #[error("vector index on '{collection}' ({column}) does not exist")]
+    VectorIndexNotFound { collection: String, column: String },
+
     /// An object exists but a prerequisite step has not run, such as `currval`
     /// before this session called `nextval`. Propagated from
     /// `SqlError::ObjectNotInPrerequisiteState`; the pgwire layer renders this

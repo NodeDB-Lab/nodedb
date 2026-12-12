@@ -93,6 +93,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::InsufficientBalance { .. }
         | crate::Error::RateExceeded { .. }
         | crate::Error::CollectionNotFound { .. }
+        | crate::Error::VectorIndexNotFound { .. }
         | crate::Error::DocumentNotFound { .. }
         | crate::Error::CollectionDeactivated { .. }
         | crate::Error::VShardAdmissionCapacityExceeded { .. }

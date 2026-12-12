@@ -82,6 +82,7 @@ pub(super) fn execution_error(context: &str, error: crate::Error) -> ClusterErro
         | crate::Error::InsufficientBalance { .. }
         | crate::Error::RateExceeded { .. }
         | crate::Error::CollectionNotFound { .. }
+        | crate::Error::VectorIndexNotFound { .. }
         | crate::Error::DocumentNotFound { .. }
         | crate::Error::CollectionDeactivated { .. }
         | crate::Error::VShardAdmissionCapacityExceeded { .. }

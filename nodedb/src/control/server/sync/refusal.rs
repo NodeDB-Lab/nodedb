@@ -33,6 +33,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
             | ErrorCode::SyncRejected { .. }
             | ErrorCode::SyncNotApplied { .. }
             | ErrorCode::NotFound
+            | ErrorCode::VectorIndexNotFound { .. }
             | ErrorCode::RejectedAuthz { .. }
             | ErrorCode::ConflictRetry
             | ErrorCode::SerializationConflict { .. }
@@ -110,6 +111,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::InsufficientBalance { .. }
         | crate::Error::RateExceeded { .. }
         | crate::Error::CollectionNotFound { .. }
+        | crate::Error::VectorIndexNotFound { .. }
         | crate::Error::DocumentNotFound { .. }
         | crate::Error::CollectionDeactivated { .. }
         | crate::Error::VShardAdmissionCapacityExceeded { .. }
@@ -298,6 +300,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::TypeMismatch { .. }
         | crate::Error::InsufficientBalance { .. }
         | crate::Error::CollectionNotFound { .. }
+        | crate::Error::VectorIndexNotFound { .. }
         | crate::Error::DocumentNotFound { .. }
         | crate::Error::CollectionDeactivated { .. }
         | crate::Error::CrdtAdmissionInvalidPlan { .. }
@@ -417,6 +420,7 @@ fn is_indeterminate_code(code: &ErrorCode) -> bool {
         | ErrorCode::SyncRejected { .. }
         | ErrorCode::SyncNotApplied { .. }
         | ErrorCode::NotFound
+        | ErrorCode::VectorIndexNotFound { .. }
         | ErrorCode::RejectedAuthz { .. }
         | ErrorCode::RejectedDanglingEdge { .. }
         | ErrorCode::DuplicateWrite

@@ -449,6 +449,12 @@ pub enum SqlError {
         undrop_hint: String,
     },
 
+    /// A `SEARCH ... USING VECTOR` or vector-index-requiring query named a
+    /// collection and column that have no vector index. PostgreSQL rejects
+    /// missing objects with SQLSTATE `42704` (`undefined_object`).
+    #[error("vector index on '{collection}' ({column}) does not exist")]
+    VectorIndexNotFound { collection: String, column: String },
+
     /// A write sets valid time or system time the wrong way.
     #[error(transparent)]
     ValidTimeWrite(#[from] crate::valid_time::ValidTimeWriteError),

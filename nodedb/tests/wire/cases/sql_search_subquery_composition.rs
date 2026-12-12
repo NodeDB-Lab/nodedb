@@ -364,13 +364,23 @@ async fn outer_order_by_vector_distance_without_index_stays_consistent() {
     let d1: f64 = ordered[1][1].parse().expect("numeric dist 1");
     assert!(d0 <= d1, "distances must be ascending: {d0} vs {d1}");
 
-    // Explicit `SEARCH ... USING VECTOR(...)` without an index errors cleanly.
-    server
-        .expect_error(
-            "SEARCH vec_no_index USING VECTOR(embedding, ARRAY[0.1, 0.2, 0.3, 0.4], 2)",
-            "",
-        )
-        .await;
+    // Explicit `SEARCH ... USING VECTOR(...)` without an index errors with 42704 + hint.
+    let err = server
+        .client
+        .simple_query("SEARCH vec_no_index USING VECTOR(embedding, ARRAY[0.1, 0.2, 0.3, 0.4], 2)")
+        .await
+        .expect_err("SEARCH without vector index must fail");
+    let db_err = err.as_db_error().expect("expected DbError");
+    assert_eq!(db_err.code().code(), "42704");
+    assert!(
+        db_err.message().contains("vec_no_index") && db_err.message().contains("embedding"),
+        "expected collection and column in message, got: {}",
+        db_err.message()
+    );
+    assert_eq!(
+        db_err.hint(),
+        Some("CREATE VECTOR INDEX ON vec_no_index (embedding)")
+    );
 }
 
 /// The filed defect: a closed-schema source declares no `distance` column, so

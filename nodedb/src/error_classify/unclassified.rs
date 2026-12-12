@@ -62,6 +62,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::InsufficientBalance { .. }
         | Error::RateExceeded { .. }
         | Error::CollectionNotFound { .. }
+        | Error::VectorIndexNotFound { .. }
         | Error::DocumentNotFound { .. }
         | Error::CollectionDeactivated { .. }
         | Error::VShardAdmissionCapacityExceeded { .. }
