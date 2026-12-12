@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Effective-column resolution for positional `VALUES`-clause inserts.
+//! Column resolution and row-shape checks for `VALUES`-clause inserts.
 
 use sqlparser::ast;
 
@@ -45,4 +45,36 @@ pub(crate) fn resolve_insert_columns(
         });
     }
     Ok(declared)
+}
+
+/// Refuse a `VALUES` row whose value count differs from the named column list.
+///
+/// A row with extra values would drop them, and a row with fewer would leave a
+/// named column unbound. Every engine binds a row by position against the
+/// column list, so the check runs once, before the engine split. A positional
+/// insert (`columns` empty) has no list to compare against.
+pub(crate) fn refuse_row_arity_mismatch(
+    table_name: &str,
+    columns: &[String],
+    rows: &[ast::Parens<Vec<ast::Expr>>],
+) -> Result<()> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    match rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.len() != columns.len())
+    {
+        Some((index, row)) => Err(SqlError::Arity {
+            detail: format!(
+                "INSERT/UPSERT into '{table_name}': row {} has {} value(s) but the column list names {}. \
+                 List one value for each named column.",
+                index + 1,
+                row.len(),
+                columns.len()
+            ),
+        }),
+        None => Ok(()),
+    }
 }
