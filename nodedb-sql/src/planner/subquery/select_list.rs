@@ -197,6 +197,9 @@ fn scalar_item_name(expr: &Expr) -> String {
     while let Expr::Nested(inner) = bare {
         bare = inner.as_ref();
     }
+    if matches!(bare, Expr::Exists { .. }) {
+        return "exists".to_string();
+    }
     if let Expr::Subquery(query) = bare
         && let SetExpr::Select(select) = query.body.as_ref()
         && let [item] = select.projection.as_slice()
@@ -240,7 +243,12 @@ impl Visitor for ScalarFinder {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if self.query_depth == 0 && matches!(expr, Expr::Subquery(_)) {
+        if self.query_depth == 0
+            && matches!(
+                expr,
+                Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }
+            )
+        {
             self.found = true;
             return ControlFlow::Break(());
         }
@@ -347,7 +355,12 @@ impl VisitorMut for NullScalars {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        if self.query_depth == 0 && matches!(expr, Expr::Subquery(_)) {
+        if self.query_depth == 0
+            && matches!(
+                expr,
+                Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }
+            )
+        {
             *expr = Expr::Value(ast::Value::Null.into());
         }
         ControlFlow::Continue(())
@@ -397,8 +410,7 @@ mod tests {
         select.projection.clone()
     }
 
-    /// A subquery in an item counts. One inside IN or EXISTS, or inside
-    /// another subquery, belongs to that query.
+    /// A top-level scalar, IN, or EXISTS subquery in an item counts.
     #[test]
     fn only_a_top_level_subquery_is_a_select_list_scalar() {
         assert!(holds_select_list_scalar(&items(
@@ -407,8 +419,11 @@ mod tests {
         assert!(!holds_select_list_scalar(&items(
             "SELECT id, count(*) FROM u"
         )));
-        assert!(!holds_select_list_scalar(&items(
+        assert!(holds_select_list_scalar(&items(
             "SELECT id IN (SELECT (SELECT 1) FROM o) FROM u"
+        )));
+        assert!(holds_select_list_scalar(&items(
+            "SELECT EXISTS (SELECT 1 FROM o) FROM u"
         )));
     }
 
@@ -514,5 +529,73 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn fromless_in_and_exists_select_list_plans_eight_scalar_joins() {
+        use crate::types::{
+            CollectionInfo, ColumnInfo, EngineType, JoinType, Projection, SqlDataType, SqlExpr,
+            SqlPlan,
+        };
+        use crate::valid_time::test_catalog::{Catalog, plan};
+
+        let col = |name: &str, data_type: SqlDataType, is_primary_key: bool| ColumnInfo {
+            name: name.to_string(),
+            data_type,
+            nullable: !is_primary_key,
+            is_primary_key,
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        };
+        let tbl = |name: &str| CollectionInfo {
+            name: name.into(),
+            engine: EngineType::DocumentStrict,
+            columns: vec![col("id", SqlDataType::Int64, true)],
+            primary_key: Some("id".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: false,
+            text_indexes: None,
+            vector_indexes: None,
+        };
+        let cat = Catalog(vec![tbl("items"), tbl("empty_t")]);
+
+        let sql = "SELECT 1 IN (SELECT id FROM items), \
+                          99 IN (SELECT id FROM items), \
+                          1 NOT IN (SELECT id FROM items), \
+                          99 NOT IN (SELECT id FROM items), \
+                          EXISTS (SELECT 1 FROM items), \
+                          NOT EXISTS (SELECT 1 FROM items), \
+                          EXISTS (SELECT 1 FROM empty_t), \
+                          NOT EXISTS (SELECT 1 FROM empty_t)";
+        let planned = plan(sql, &cat).expect("plan FROM-less IN/EXISTS");
+        let SqlPlan::Join {
+            join_type,
+            projection,
+            ..
+        } = planned
+        else {
+            panic!("expected Join root, got {planned:?}");
+        };
+        assert_eq!(join_type, JoinType::ScalarCross);
+        assert_eq!(projection.len(), 8);
+        for (i, item) in projection.iter().enumerate() {
+            assert!(
+                matches!(
+                    item,
+                    Projection::Computed {
+                        expr: SqlExpr::QuantifiedCompare { .. },
+                        ..
+                    }
+                ),
+                "column {i} should be Computed(QuantifiedCompare), got {item:?}"
+            );
+        }
     }
 }

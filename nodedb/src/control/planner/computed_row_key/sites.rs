@@ -103,6 +103,7 @@ impl<'a> Sites<'a> {
                 filters: vec![filters],
                 join_keys: Some(on),
                 condition: Some(condition),
+                rekeys: true,
                 ..Self::default()
             },
             // Each ON subquery's comparison and merged-row keys read the

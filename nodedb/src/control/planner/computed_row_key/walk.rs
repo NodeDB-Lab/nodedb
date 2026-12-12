@@ -567,4 +567,44 @@ mod tests {
             } if t == "x" && *name == expected_dbl_key && alias == "dbl"
         ));
     }
+
+    #[test]
+    fn join_with_duplicate_computed_aliases_rekeys_each_entry() {
+        let join = SqlPlan::Join {
+            left: Box::new(SqlPlan::ConstantResult {
+                columns: Vec::new(),
+                values: Vec::new(),
+                cast_types: Vec::new(),
+                volatile: false,
+            }),
+            right: Box::new(bare_scan("items", None, Vec::new(), None)),
+            on: Vec::new(),
+            join_type: JoinType::ScalarCross,
+            condition: None,
+            limit: None,
+            projection: vec![
+                Projection::Computed {
+                    expr: SqlExpr::Literal(SqlValue::Bool(true)),
+                    alias: "exists".into(),
+                },
+                Projection::Computed {
+                    expr: SqlExpr::Literal(SqlValue::Bool(false)),
+                    alias: "exists".into(),
+                },
+            ],
+            filters: Vec::new(),
+        };
+        let rekeyed = rekey_statement_output(join);
+        let SqlPlan::Join { projection, .. } = rekeyed else {
+            unreachable!()
+        };
+        assert!(matches!(
+            &projection[0],
+            Projection::Computed { alias, .. } if *alias == computed_row_key(0, "exists")
+        ));
+        assert!(matches!(
+            &projection[1],
+            Projection::Computed { alias, .. } if *alias == computed_row_key(1, "exists")
+        ));
+    }
 }

@@ -28,6 +28,7 @@ use sqlparser::ast::{self, Expr, SetExpr, VisitMut, VisitorMut};
 
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
+use crate::planner::select::convert_projection;
 use crate::resolver::columns::TableScope;
 use crate::resolver::expr::binary_ops::convert_binary_op;
 use crate::types::{AggregateExpr, BinaryOp, JoinType, SqlCatalog, SqlExpr, SqlPlan, SqlValue};
@@ -118,6 +119,104 @@ pub(super) fn rewrite_quantified_operand(
     functions: &FunctionRegistry,
     temporal: crate::TemporalScope,
 ) -> Result<Option<ScalarSubqueryResult>> {
+    match expr {
+        Expr::InSubquery {
+            expr: left,
+            subquery,
+            negated,
+        } => {
+            let form = if *negated {
+                SubqueryForm::All
+            } else {
+                SubqueryForm::Any
+            };
+            let planned = try_plan_quantified_scalar(QuantifiedScalarQuery {
+                left,
+                form,
+                subquery,
+                index,
+                outer,
+                catalog,
+                functions,
+                temporal,
+            })?;
+            let left_owned = left.clone();
+            let replacement = Box::new(planned.replacement_expr.clone());
+            *expr = if *negated {
+                Expr::AllOp {
+                    left: left_owned,
+                    compare_op: ast::BinaryOperator::NotEq,
+                    right: replacement,
+                }
+            } else {
+                Expr::AnyOp {
+                    left: left_owned,
+                    compare_op: ast::BinaryOperator::Eq,
+                    right: replacement,
+                    is_some: false,
+                }
+            };
+            return Ok(Some(planned));
+        }
+        Expr::Exists { subquery, negated } => {
+            let SetExpr::Select(select) = &*subquery.body else {
+                return Err(SqlError::Unsupported {
+                    detail: "EXISTS over a set operation (UNION / INTERSECT / EXCEPT) \
+                             is not supported; wrap the set operation in a derived table and select from that"
+                        .into(),
+                });
+            };
+            let body = split_correlation(
+                select,
+                outer,
+                SubqueryForm::Exists,
+                catalog,
+                functions,
+                temporal,
+            )?;
+            let nested = body.local_scope.clone().nested_in(outer.clone());
+            convert_projection(&select.projection, &nested)?;
+
+            let one = Expr::Value(ast::Value::Number("1".into(), false).into());
+            let mut rewritten_subquery = subquery.as_ref().clone();
+            if let SetExpr::Select(sel) = &mut *rewritten_subquery.body {
+                sel.projection = vec![ast::SelectItem::UnnamedExpr(one.clone())];
+            }
+            let form = if *negated {
+                SubqueryForm::All
+            } else {
+                SubqueryForm::Any
+            };
+            let planned = try_plan_quantified_scalar(QuantifiedScalarQuery {
+                left: &one,
+                form,
+                subquery: &rewritten_subquery,
+                index,
+                outer,
+                catalog,
+                functions,
+                temporal,
+            })?;
+            let replacement = Box::new(planned.replacement_expr.clone());
+            *expr = if *negated {
+                Expr::AllOp {
+                    left: Box::new(one),
+                    compare_op: ast::BinaryOperator::NotEq,
+                    right: replacement,
+                }
+            } else {
+                Expr::AnyOp {
+                    left: Box::new(one),
+                    compare_op: ast::BinaryOperator::Eq,
+                    right: replacement,
+                    is_some: false,
+                }
+            };
+            return Ok(Some(planned));
+        }
+        _ => {}
+    }
+
     let (left, compare_op, right, form) = match expr {
         Expr::AnyOp {
             left,

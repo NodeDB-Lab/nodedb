@@ -639,6 +639,7 @@ mod strict_rename_column_restart;
 mod strict_schema_restart;
 mod strict_structured_column_json;
 mod strict_typed_column_rendering;
+mod subquery_in_exists_select_list_588;
 mod superuser_guard;
 mod sync_push_write_policy;
 mod tenant_boundary_512;
