@@ -83,6 +83,16 @@ pub async fn create_trigger(
     let execution_mode_enum = parse_execution_mode(execution_mode);
     let timing_enum = parse_timing(timing);
     let granularity_enum = parse_granularity(granularity);
+    if granularity_enum == TriggerGranularity::Statement && timing_enum != TriggerTiming::After {
+        return Err(DdlError::new(
+            "0A000",
+            format!(
+                "trigger '{name}': {} ... FOR EACH STATEMENT is not supported; \
+                 use AFTER ... FOR EACH STATEMENT or FOR EACH ROW",
+                timing_enum.as_str()
+            ),
+        ));
+    }
     let security_enum = parse_security(security)?;
 
     if execution_mode_enum == TriggerExecutionMode::Sync {

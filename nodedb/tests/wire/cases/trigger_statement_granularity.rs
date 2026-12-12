@@ -109,21 +109,31 @@ async fn after_delete_statement_trigger_runs_once_per_statement() {
     assert_eq!(counter(&server).await, "1");
 }
 
-/// A BEFORE INSERT statement trigger does not run from the row path.
+/// BEFORE and INSTEAD OF fire per row only. A statement-level one is refused at
+/// creation, so no trigger is stored that never runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn before_insert_statement_trigger_does_not_run_per_row() {
+async fn before_and_instead_of_statement_triggers_are_refused() {
     let server = TestServer::start().await;
-    setup(
-        &server,
-        &format!("CREATE TRIGGER t BEFORE INSERT ON orders FOR EACH STATEMENT {BUMP}"),
-    )
-    .await;
-    exec(
-        &server,
-        "INSERT INTO orders (id, v) VALUES ('a', 1), ('b', 2), ('c', 3)",
-    )
-    .await;
-    assert_eq!(counter(&server).await, "0");
+    exec(&server, &format!("CREATE COLLECTION orders {STRICT}")).await;
+    for timing in ["BEFORE", "INSTEAD OF"] {
+        server
+            .expect_error(
+                &format!("CREATE TRIGGER t {timing} INSERT ON orders FOR EACH STATEMENT {BUMP}"),
+                "FOR EACH STATEMENT is not supported",
+            )
+            .await;
+        server
+            .expect_error(
+                &format!("CREATE TRIGGER t {timing} INSERT ON orders FOR EACH STATEMENT {BUMP}"),
+                "SQLSTATE 0A000",
+            )
+            .await;
+    }
+    let listed = server
+        .query_named_rows("SHOW TRIGGERS")
+        .await
+        .expect("show triggers");
+    assert!(listed.is_empty(), "no trigger stored: {listed:?}");
 }
 
 /// One INSERT of three rows runs an ASYNC AFTER INSERT statement trigger once
