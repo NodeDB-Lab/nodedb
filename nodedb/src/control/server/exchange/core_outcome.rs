@@ -70,10 +70,10 @@ pub(crate) fn require_every_core<T>(
             Err(err) => return Err(err),
         }
     }
-    if answered.is_empty() {
-        if let Some(err) = first_vec_not_found {
-            return Err(err);
-        }
+    if answered.is_empty()
+        && let Some(err) = first_vec_not_found
+    {
+        return Err(err);
     }
     Ok(answered)
 }
