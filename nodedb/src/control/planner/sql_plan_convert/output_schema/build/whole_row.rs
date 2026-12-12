@@ -34,9 +34,21 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
     if let SqlPlan::Scan {
         collection,
         projection,
+        temporal,
         ..
+    } = plan
+        && projection.is_empty()
+    {
+        return collection_star_for_scope(
+            collection,
+            &star,
+            catalog,
+            database_id,
+            temporal.system_time.is_all_versions(),
+        )
+        .map(Some);
     }
-    | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+    if let SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
         collection,
         projection,
         ..
@@ -167,8 +179,20 @@ pub(super) fn collection_star<C: SqlCatalog + ?Sized>(
     catalog: &C,
     database_id: nodedb_types::DatabaseId,
 ) -> Result<OutputSchema, SqlError> {
+    collection_star_for_scope(collection, projection, catalog, database_id, false)
+}
+
+/// The schema a star over `collection` announces, appending audit columns when
+/// `all_versions` is true for a `document_strict` scan.
+pub(super) fn collection_star_for_scope<C: SqlCatalog + ?Sized>(
+    collection: &str,
+    projection: &[Projection],
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+    all_versions: bool,
+) -> Result<OutputSchema, SqlError> {
     let types = column_types_for(catalog, database_id, collection)?;
-    let side = StarSide::for_collection(catalog, database_id, collection)?;
+    let side = StarSide::for_collection_scope(catalog, database_id, collection, all_versions)?;
     Ok(OutputSchema {
         declared_key: declared_key_for(catalog, database_id, collection)?,
         ..schema_from_star_sides(projection, &types, std::slice::from_ref(&side))

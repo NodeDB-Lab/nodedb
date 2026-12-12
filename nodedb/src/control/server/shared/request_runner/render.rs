@@ -72,16 +72,48 @@ pub(crate) struct RenderedRequestJson {
     pub(crate) rows: Vec<serde_json::Value>,
 }
 
-fn capture_columns(target: &mut Option<Vec<String>>, columns: &[String]) {
-    if target.is_none() && !columns.is_empty() {
+fn capture_columns(
+    target: &mut Option<Vec<String>>,
+    from_rows: &mut bool,
+    columns: &[String],
+    has_rows: bool,
+) {
+    if columns.is_empty() {
+        return;
+    }
+    if has_rows {
+        if !*from_rows
+            || target
+                .as_ref()
+                .is_none_or(|prev| columns.len() > prev.len())
+        {
+            *target = Some(columns.to_vec());
+            *from_rows = true;
+        }
+    } else if !*from_rows
+        && target
+            .as_ref()
+            .is_none_or(|prev| columns.len() > prev.len())
+    {
         *target = Some(columns.to_vec());
     }
+}
+
+fn ddl_status_json(command: &str, rows_affected: Option<u64>) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), serde_json::json!("execution"));
+    obj.insert("tag".into(), serde_json::json!(command));
+    if let Some(n) = rows_affected {
+        obj.insert("rows_affected".into(), serde_json::json!(n));
+    }
+    serde_json::Value::Object(obj)
 }
 
 /// Render a list of protocol-neutral [`DdlResult`] values into JSON rows and
 /// optional column headers, preserving `#523` `rows_affected` on DDL status rows.
 pub(crate) fn render_ddl_table_json(results: Vec<DdlResult>) -> RenderedRequestJson {
     let mut columns = None;
+    let mut columns_from_rows = false;
     let mut rows = Vec::new();
     for result in results {
         match result {
@@ -89,16 +121,15 @@ pub(crate) fn render_ddl_table_json(results: Vec<DdlResult>) -> RenderedRequestJ
                 command,
                 rows_affected,
             } => {
-                let mut obj = serde_json::Map::new();
-                obj.insert("type".into(), serde_json::json!("execution"));
-                obj.insert("tag".into(), serde_json::json!(command));
-                if let Some(n) = rows_affected {
-                    obj.insert("rows_affected".into(), serde_json::json!(n));
-                }
-                rows.push(serde_json::Value::Object(obj));
+                rows.push(ddl_status_json(&command, rows_affected));
             }
             DdlResult::Rows(shaped) | DdlResult::Returning { rows: shaped, .. } => {
-                capture_columns(&mut columns, &shaped.columns);
+                capture_columns(
+                    &mut columns,
+                    &mut columns_from_rows,
+                    &shaped.columns,
+                    !shaped.rows.is_empty(),
+                );
                 for row in &shaped.rows {
                     rows.push(serde_json::Value::Object(row_to_wire_json(row)));
                 }
@@ -129,6 +160,7 @@ pub(crate) fn render_ddl_results_json(results: Vec<DdlResult>) -> Vec<serde_json
 /// - Otherwise if planned DML writes ran, return one `[{"affected": n}]` row.
 pub(crate) fn render_request_table_json(output: &RequestOutput) -> RenderedRequestJson {
     let mut data_columns = None;
+    let mut data_columns_from_rows = false;
     let mut data_rows = Vec::new();
     let mut ddl_statuses = Vec::new();
     let mut dml_fold = DmlTagAccumulator::default();
@@ -139,13 +171,21 @@ pub(crate) fn render_request_table_json(output: &RequestOutput) -> RenderedReque
                 for res in results {
                     match res {
                         DdlResult::Rows(shaped) | DdlResult::Returning { rows: shaped, .. } => {
-                            capture_columns(&mut data_columns, &shaped.columns);
+                            capture_columns(
+                                &mut data_columns,
+                                &mut data_columns_from_rows,
+                                &shaped.columns,
+                                !shaped.rows.is_empty(),
+                            );
                             for row in &shaped.rows {
                                 data_rows.push(serde_json::Value::Object(row_to_wire_json(row)));
                             }
                         }
-                        DdlResult::Status { .. } => {
-                            ddl_statuses.extend(render_ddl_results_json(vec![res.clone()]));
+                        DdlResult::Status {
+                            command,
+                            rows_affected,
+                        } => {
+                            ddl_statuses.push(ddl_status_json(command, *rows_affected));
                         }
                         DdlResult::Empty => {}
                     }
@@ -153,7 +193,12 @@ pub(crate) fn render_request_table_json(output: &RequestOutput) -> RenderedReque
             }
             StatementOutput::Planned(answer) => {
                 for shaped in &answer.rows {
-                    capture_columns(&mut data_columns, &shaped.columns);
+                    capture_columns(
+                        &mut data_columns,
+                        &mut data_columns_from_rows,
+                        &shaped.columns,
+                        !shaped.rows.is_empty(),
+                    );
                 }
                 append_planned_rows(&mut data_rows, answer);
                 if answer.rows.is_empty() {
@@ -262,5 +307,46 @@ mod tests {
             render_request_rows_json(&out),
             vec![serde_json::json!({ "type": "execution", "tag": "ROLLBACK" })]
         );
+    }
+
+    #[test]
+    fn planned_table_columns_prefer_wider_data_task_over_empty_fallback() {
+        use crate::control::server::response_shape::types::{DdlColType, ShapedRow, ShapedRows};
+        use nodedb_types::Value;
+
+        let empty_task = ShapedRows::from_rows(
+            vec!["id".to_owned(), "note".to_owned()],
+            vec![DdlColType::Text, DdlColType::Text],
+            Vec::new(),
+        );
+        let mut row = ShapedRow::new();
+        row.insert("id".to_owned(), Value::String("a".to_owned()));
+        row.insert("note".to_owned(), Value::String("v1".to_owned()));
+        row.insert("_ts_system".to_owned(), Value::Integer(100));
+        let data_task = ShapedRows::from_rows(
+            vec!["id".to_owned(), "note".to_owned(), "_ts_system".to_owned()],
+            vec![DdlColType::Text, DdlColType::Text, DdlColType::Int8],
+            vec![row],
+        );
+
+        let out = RequestOutput {
+            statements: vec![StatementOutput::Planned(StatementAnswer {
+                rows: vec![empty_task, data_task],
+                tag: None,
+                last_lsn: 0,
+                warnings: Vec::new(),
+            })],
+            rolled_back: false,
+        };
+        let rendered = render_request_table_json(&out);
+        assert_eq!(
+            rendered.columns,
+            Some(vec![
+                "id".to_owned(),
+                "note".to_owned(),
+                "_ts_system".to_owned(),
+            ])
+        );
+        assert_eq!(rendered.rows.len(), 1);
     }
 }

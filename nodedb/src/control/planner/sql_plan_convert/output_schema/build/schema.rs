@@ -68,9 +68,16 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
         SqlPlan::Scan {
             collection,
             projection,
+            temporal,
             ..
-        }
-        | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+        } => super::whole_row::collection_star_for_scope(
+            collection,
+            projection,
+            catalog,
+            database_id,
+            temporal.system_time.is_all_versions(),
+        )?,
+        SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
             collection,
             projection,
             ..

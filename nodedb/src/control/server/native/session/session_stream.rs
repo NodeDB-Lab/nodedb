@@ -147,11 +147,19 @@ pub(super) async fn emit_sql_stream(
             redaction.as_ref().map(|r| r.ctx(&state.redaction)),
             &crate::control::crs_context::crs_set_for(state),
         )?;
-        if !columns_sent && !cols.is_empty() && pending_columns.is_none() {
-            pending_columns = Some(cols);
-        }
         if batch_rows.is_empty() {
+            if !columns_sent
+                && !cols.is_empty()
+                && pending_columns
+                    .as_ref()
+                    .is_none_or(|prev| cols.len() > prev.len())
+            {
+                pending_columns = Some(cols);
+            }
             continue;
+        }
+        if !columns_sent && !cols.is_empty() {
+            pending_columns = Some(cols);
         }
 
         // Enforce the global take-N across the union.
@@ -560,5 +568,109 @@ mod tests {
         );
         assert_eq!(decoded.rows, Some(Vec::new()));
         assert_eq!(decoded.rows_affected, Some(0));
+    }
+
+    #[tokio::test]
+    async fn empty_batch_header_is_replaced_by_wider_data_batch() {
+        use crate::control::server::response_shape::schema::{OutputColumn, OutputSchema};
+        use crate::control::server::response_shape::star_layout::{
+            StarLayout, StarReach, StarSpan,
+        };
+        use crate::control::server::response_shape::types::DdlColType;
+
+        let schema = OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    lookup_key: "id".to_string(),
+                    display_name: "id".to_string(),
+                    ty: DdlColType::Text,
+                },
+                OutputColumn {
+                    lookup_key: "note".to_string(),
+                    display_name: "note".to_string(),
+                    ty: DdlColType::Text,
+                },
+            ],
+            is_star: true,
+            star: StarLayout {
+                expanded: true,
+                spans: vec![StarSpan {
+                    columns: 0..2,
+                    reach: StarReach::WholeRow,
+                }],
+                computed_keys: Vec::new(),
+            },
+            declared_key: None,
+            cp_computed: Vec::new(),
+        };
+
+        let empty_batch = Ok(RowBatch {
+            payload: b"[]".to_vec(),
+            watermark_lsn: Lsn::ZERO,
+            read_vshards: crate::types::ReadShards::new(),
+        });
+        let data_batch = Ok(RowBatch {
+            payload: serde_json::json!([{
+                "id": "a",
+                "note": "v1",
+                "_ts_system": 100,
+                "_ts_valid_from": -1,
+                "_ts_valid_until": 1
+            }])
+            .to_string()
+            .into_bytes(),
+            watermark_lsn: Lsn::ZERO,
+            read_vshards: crate::types::ReadShards::new(),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accept = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut conn = ConnStream::plain(sock);
+            let sql_stream = SqlStream {
+                seq: 9,
+                limit: usize::MAX,
+                stream: Box::pin(futures::stream::iter(vec![empty_batch, data_batch])),
+                projection: Some(schema),
+                redaction: None,
+                lease_scope: None,
+                row_context: RowContext::Flat,
+            };
+            emit_sql_stream(
+                &mut conn,
+                sql_stream,
+                FrameFormat::MessagePack,
+                &shared_state(),
+                crate::types::DatabaseId::DEFAULT,
+                None,
+            )
+            .await
+            .expect("emit");
+            conn.shutdown().await.ok();
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let mut frames = Vec::new();
+        while let Some(payload) = read_frame(&mut client).await {
+            let resp: NativeResponse = zerompk::from_msgpack(&payload).expect("decode frame");
+            frames.push(resp);
+        }
+        accept.await.expect("join");
+
+        assert_eq!(frames.len(), 2, "one Partial frame plus terminal Ok");
+        assert_eq!(
+            frames[0].columns,
+            Some(vec![
+                "id".to_string(),
+                "note".to_string(),
+                "_ts_system".to_string(),
+                "_ts_valid_from".to_string(),
+                "_ts_valid_until".to_string(),
+            ])
+        );
+        let rows = frames[0].rows.as_ref().expect("data frame carries rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 5);
     }
 }

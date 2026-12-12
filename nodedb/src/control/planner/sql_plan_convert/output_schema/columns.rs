@@ -256,6 +256,18 @@ pub(super) fn storage_columns_for<C: SqlCatalog + ?Sized>(
     database_id: nodedb_types::DatabaseId,
     collection: &str,
 ) -> Result<Option<Vec<OutputColumn>>, SqlError> {
+    storage_columns_for_scope(catalog, database_id, collection, false)
+}
+
+/// Like [`storage_columns_for`], and when `all_versions` is true for a
+/// `document_strict` collection, appends `TS_AUDIT_COLUMNS` after the declared
+/// columns to match the audit-log rows emitted for `AS OF SYSTEM TIME NULL`.
+pub(super) fn storage_columns_for_scope<C: SqlCatalog + ?Sized>(
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+    collection: &str,
+    all_versions: bool,
+) -> Result<Option<Vec<OutputColumn>>, SqlError> {
     let Some(info) = catalog.get_collection(database_id, collection)? else {
         return Ok(None);
     };
@@ -293,6 +305,23 @@ pub(super) fn storage_columns_for<C: SqlCatalog + ?Sized>(
             lookup_key,
             ty: sql_data_type_to_ddl_col_type_with_width(&c.data_type, c.int_width, c.float_width),
         });
+    }
+    if all_versions
+        && !info.stores_bitemporal_columns()
+        && matches!(
+            info.engine,
+            nodedb_sql::types::query::EngineType::DocumentStrict
+        )
+    {
+        for name in TS_AUDIT_COLUMNS {
+            if !columns.iter().any(|oc| oc.display_name == name) {
+                columns.push(OutputColumn {
+                    display_name: name.to_string(),
+                    lookup_key: name.to_string(),
+                    ty: DdlColType::Int8,
+                });
+            }
+        }
     }
     Ok(Some(columns))
 }
@@ -334,8 +363,19 @@ impl StarSide {
         database_id: nodedb_types::DatabaseId,
         collection: &str,
     ) -> Result<Self, SqlError> {
+        Self::for_collection_scope(catalog, database_id, collection, false)
+    }
+
+    /// Like [`Self::for_collection`], appending `TS_AUDIT_COLUMNS` for
+    /// `document_strict` audit-log scans (`AS OF SYSTEM TIME NULL`).
+    pub(super) fn for_collection_scope<C: SqlCatalog + ?Sized>(
+        catalog: &C,
+        database_id: nodedb_types::DatabaseId,
+        collection: &str,
+        all_versions: bool,
+    ) -> Result<Self, SqlError> {
         Ok(
-            match storage_columns_for(catalog, database_id, collection)? {
+            match storage_columns_for_scope(catalog, database_id, collection, all_versions)? {
                 Some(columns) => Self::single(columns, true),
                 None => Self::single(
                     ordered_columns_for(catalog, database_id, collection)?,
@@ -726,6 +766,38 @@ mod tests {
         assert_eq!(storage_keys("bt_strict").expect("closed"), ["b", "id"]);
         assert_eq!(storage_keys("loose"), None);
         assert_eq!(storage_keys("missing"), None);
+
+        let strict_audit: Vec<String> = storage_columns_for_scope(
+            &StorageCatalog,
+            nodedb_types::DatabaseId::DEFAULT,
+            "bt_strict",
+            true,
+        )
+        .expect("catalog answers")
+        .expect("closed")
+        .into_iter()
+        .map(|c| c.lookup_key)
+        .collect();
+        assert_eq!(
+            strict_audit,
+            ["b", "id", "_ts_system", "_ts_valid_from", "_ts_valid_until"]
+        );
+
+        let col_audit: Vec<String> = storage_columns_for_scope(
+            &StorageCatalog,
+            nodedb_types::DatabaseId::DEFAULT,
+            "bt_col",
+            true,
+        )
+        .expect("catalog answers")
+        .expect("closed")
+        .into_iter()
+        .map(|c| c.lookup_key)
+        .collect();
+        assert_eq!(
+            col_audit,
+            ["_ts_system", "_ts_valid_from", "_ts_valid_until", "id", "v"]
+        );
     }
 
     /// A KV key column named `k` reads the `key` field the row carries the

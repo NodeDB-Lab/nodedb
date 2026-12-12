@@ -19,6 +19,29 @@ use super::{
     error_to_native, error_to_native_with_sqlstate, shape_error_to_native, to_native_columns_rows,
 };
 
+/// Merge column headers across tasks or frames: a data-bearing batch replaces
+/// any fallback header from empty tasks and never shrinks once data-bearing
+/// columns are latched. Empty tasks still latch a fallback header for zero-row
+/// results.
+fn merge_columns(
+    target: &mut Option<Vec<String>>,
+    from_rows: &mut bool,
+    cols: Vec<String>,
+    has_rows: bool,
+) {
+    if cols.is_empty() {
+        return;
+    }
+    if has_rows {
+        if !*from_rows || target.as_ref().is_none_or(|prev| cols.len() > prev.len()) {
+            *target = Some(cols);
+            *from_rows = true;
+        }
+    } else if !*from_rows && target.as_ref().is_none_or(|prev| cols.len() > prev.len()) {
+        *target = Some(cols);
+    }
+}
+
 /// Folds multiple native statement frames or [`RequestOutput`] answers into one
 /// [`NativeResponse`], preserving status rows (`BEGIN`, `CREATE TABLE`, `COMMIT`)
 /// whenever no query/returning row set is returned, and combining row sets and
@@ -26,6 +49,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct NativeFold {
     data_columns: Option<Vec<String>>,
+    data_columns_from_rows: bool,
     data_rows: Vec<Vec<Value>>,
     status_rows: Vec<Vec<Value>>,
     dml: DmlTagAccumulator,
@@ -51,11 +75,14 @@ impl NativeFold {
             return;
         }
 
-        if let Some(cols) = frame.columns
-            && !cols.is_empty()
-            && self.data_columns.is_none()
-        {
-            self.data_columns = Some(cols);
+        let has_rows = frame.rows.as_ref().is_some_and(|rows| !rows.is_empty());
+        if let Some(cols) = frame.columns {
+            merge_columns(
+                &mut self.data_columns,
+                &mut self.data_columns_from_rows,
+                cols,
+                has_rows,
+            );
         }
         if let Some(rows) = frame.rows {
             self.data_rows.extend(rows);
@@ -88,9 +115,12 @@ impl NativeFold {
                                     self.warnings.push(notice);
                                 }
                                 let (cols, rows) = to_native_columns_rows(&shaped);
-                                if !cols.is_empty() && self.data_columns.is_none() {
-                                    self.data_columns = Some(cols);
-                                }
+                                merge_columns(
+                                    &mut self.data_columns,
+                                    &mut self.data_columns_from_rows,
+                                    cols,
+                                    !rows.is_empty(),
+                                );
                                 self.data_rows.extend(rows);
                             }
                             DdlResult::Empty => {}
@@ -102,9 +132,12 @@ impl NativeFold {
                     self.warnings.extend(answer.warnings);
                     for shaped in &answer.rows {
                         let (cols, rows) = to_native_columns_rows(shaped);
-                        if !cols.is_empty() && self.data_columns.is_none() {
-                            self.data_columns = Some(cols);
-                        }
+                        merge_columns(
+                            &mut self.data_columns,
+                            &mut self.data_columns_from_rows,
+                            cols,
+                            !rows.is_empty(),
+                        );
                         self.data_rows.extend(rows);
                     }
                     self.dml.fold_answer_tag(answer.tag);
@@ -151,19 +184,24 @@ pub(super) fn statement_result_to_native(
     }
 }
 
-/// The native frame for a statement's answer. The columns are the first
-/// non-empty set a task's rows named.
+/// The native frame for a statement's answer. Data-bearing tasks replace
+/// fallback headers from empty tasks and never shrink columns; empty tasks
+/// still preserve column headers on zero-row results.
 pub(super) fn answer_to_native(seq: u64, answer: StatementAnswer) -> NativeResponse {
     let mut r = NativeResponse::ok(seq);
     r.watermark_lsn = answer.last_lsn;
     r.warnings = answer.warnings;
     let mut columns = None;
+    let mut columns_from_rows = false;
     let mut rows = Vec::new();
     for shaped in &answer.rows {
         let (task_columns, task_rows) = to_native_columns_rows(shaped);
-        if !task_columns.is_empty() && columns.is_none() {
-            columns = Some(task_columns);
-        }
+        merge_columns(
+            &mut columns,
+            &mut columns_from_rows,
+            task_columns,
+            !task_rows.is_empty(),
+        );
         rows.extend(task_rows);
     }
     if let Some(cols) = columns {
@@ -273,5 +311,84 @@ mod tests {
         let dml_frame = answer_to_native(8, plain_dml);
         assert_eq!(dml_frame.columns, None);
         assert_eq!(dml_frame.rows, None);
+    }
+
+    #[test]
+    fn empty_task_columns_replaced_by_wider_data_task_and_never_shrunk() {
+        use crate::control::server::response_shape::types::{DdlColType, ShapedRow, ShapedRows};
+        use crate::control::server::shared::statement_exec::StatementAnswer;
+
+        let empty_task = ShapedRows::from_rows(
+            vec!["id".to_owned(), "note".to_owned()],
+            vec![DdlColType::Text, DdlColType::Text],
+            Vec::new(),
+        );
+        let mut wide_row = ShapedRow::new();
+        wide_row.insert("id".to_owned(), Value::String("a".to_owned()));
+        wide_row.insert("note".to_owned(), Value::String("v1".to_owned()));
+        wide_row.insert("_ts_system".to_owned(), Value::Integer(100));
+        wide_row.insert("_ts_valid_from".to_owned(), Value::Integer(i64::MIN));
+        wide_row.insert("_ts_valid_until".to_owned(), Value::Integer(i64::MAX));
+        let wide_task = ShapedRows::from_rows(
+            vec![
+                "id".to_owned(),
+                "note".to_owned(),
+                "_ts_system".to_owned(),
+                "_ts_valid_from".to_owned(),
+                "_ts_valid_until".to_owned(),
+            ],
+            vec![
+                DdlColType::Text,
+                DdlColType::Text,
+                DdlColType::Int8,
+                DdlColType::Int8,
+                DdlColType::Int8,
+            ],
+            vec![wide_row],
+        );
+        let mut narrow_row = ShapedRow::new();
+        narrow_row.insert("id".to_owned(), Value::String("b".to_owned()));
+        narrow_row.insert("note".to_owned(), Value::String("v2".to_owned()));
+        let narrow_data_task = ShapedRows::from_rows(
+            vec!["id".to_owned(), "note".to_owned()],
+            vec![DdlColType::Text, DdlColType::Text],
+            vec![narrow_row],
+        );
+
+        let expected_cols = Some(vec![
+            "id".to_owned(),
+            "note".to_owned(),
+            "_ts_system".to_owned(),
+            "_ts_valid_from".to_owned(),
+            "_ts_valid_until".to_owned(),
+        ]);
+
+        let answer = StatementAnswer {
+            rows: vec![
+                empty_task.clone(),
+                wide_task.clone(),
+                narrow_data_task.clone(),
+            ],
+            tag: None,
+            last_lsn: 0,
+            warnings: Vec::new(),
+        };
+        let frame = answer_to_native(9, answer);
+        assert_eq!(frame.columns, expected_cols);
+        assert_eq!(frame.rows.as_ref().map(Vec::len), Some(2));
+
+        let mut fold = NativeFold::default();
+        fold.fold_runner_output(RequestOutput {
+            statements: vec![StatementOutput::Planned(StatementAnswer {
+                rows: vec![empty_task, wide_task, narrow_data_task],
+                tag: None,
+                last_lsn: 0,
+                warnings: Vec::new(),
+            })],
+            rolled_back: false,
+        });
+        let folded = fold.finish(10);
+        assert_eq!(folded.columns, expected_cols);
+        assert_eq!(folded.rows.as_ref().map(Vec::len), Some(2));
     }
 }

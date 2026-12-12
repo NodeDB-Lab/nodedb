@@ -17,7 +17,7 @@ use nodedb_sql::types::{
 
 use crate::control::server::response_shape::schema::OutputColumn;
 
-use super::columns::{StarSide, storage_columns_for};
+use super::columns::{StarSide, storage_columns_for_scope};
 use super::join_types::{emits_right_rows, relation_read};
 use super::lateral_star::{LateralInner, projected_side};
 
@@ -29,7 +29,12 @@ pub(super) fn collect_star_sides(
     database_id: nodedb_types::DatabaseId,
     out: &mut Vec<StarSide>,
 ) -> Result<bool, SqlError> {
-    let (collection, alias, projection): (&String, Option<&str>, &[Projection]) = match plan {
+    let (collection, alias, projection, all_versions): (
+        &String,
+        Option<&str>,
+        &[Projection],
+        bool,
+    ) = match plan {
         SqlPlan::Join {
             left,
             right,
@@ -46,9 +51,15 @@ pub(super) fn collect_star_sides(
             collection,
             alias,
             projection,
+            temporal,
             ..
-        }
-        | SqlPlan::PointGet {
+        } => (
+            collection,
+            alias.as_deref(),
+            projection,
+            temporal.system_time.is_all_versions(),
+        ),
+        SqlPlan::PointGet {
             collection,
             alias,
             projection,
@@ -59,7 +70,7 @@ pub(super) fn collect_star_sides(
             alias,
             projection,
             ..
-        }) => (collection, alias.as_deref(), projection),
+        }) => (collection, alias.as_deref(), projection, false),
         SqlPlan::RangeScan(RangeScanPlan { collection, .. })
         | SqlPlan::TimeseriesScan(TimeseriesScanPlan { collection, .. })
         | SqlPlan::SpatialScan { collection, .. }
@@ -69,7 +80,9 @@ pub(super) fn collect_star_sides(
         | SqlPlan::TextSearch(TextSearchPlan { collection, .. })
         | SqlPlan::HybridSearch(HybridSearchPlan { collection, .. })
         | SqlPlan::HybridSearchTriple(HybridSearchTriplePlan { collection, .. })
-        | SqlPlan::RecursiveScan(RecursiveScanPlan { collection, .. }) => (collection, None, &[]),
+        | SqlPlan::RecursiveScan(RecursiveScanPlan { collection, .. }) => {
+            (collection, None, &[], false)
+        }
         // A derived table's rows carry the keys its body emits, which need
         // not be the names the body announces. Every other plan reads no
         // single stored relation.
@@ -113,7 +126,7 @@ pub(super) fn collect_star_sides(
     // A side that narrows its columns, as the inner side of a LATERAL join
     // rewritten to a join does, lists only those columns.
     let side = if projection.is_empty() {
-        stored_side(catalog, database_id, collection, alias)?
+        stored_side_for_scope(catalog, database_id, collection, alias, all_versions)?
     } else {
         super::lateral_star::projected_side(
             &super::lateral_star::LateralInner {
@@ -147,7 +160,18 @@ pub(super) fn stored_side(
     collection: &str,
     alias: Option<&str>,
 ) -> Result<Option<StarSide>, SqlError> {
-    let Some(columns) = storage_columns_for(catalog, database_id, collection)? else {
+    stored_side_for_scope(catalog, database_id, collection, alias, false)
+}
+
+fn stored_side_for_scope(
+    catalog: &dyn SqlCatalog,
+    database_id: nodedb_types::DatabaseId,
+    collection: &str,
+    alias: Option<&str>,
+    all_versions: bool,
+) -> Result<Option<StarSide>, SqlError> {
+    let Some(columns) = storage_columns_for_scope(catalog, database_id, collection, all_versions)?
+    else {
         return Ok(None);
     };
     let qualifier = alias.unwrap_or(collection);
