@@ -630,6 +630,7 @@ mod star_computed_alias;
 mod statement_atomicity;
 mod statement_atomicity_batches;
 mod streaming_select;
+mod strict_bitemporal_audit_native;
 mod strict_bitemporal_audit_query;
 mod strict_bitemporal_select_star;
 mod strict_rename_column_restart;
