@@ -7,7 +7,7 @@ NodeDB uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [0.7.0] - 2026-12-12
 
 A correctness and capability release. It adds parallel graph edges with weights, unified three-valued SQL `NULL` logic, enforced `CHECK` constraints, `READ ONLY` transactions, and sequential multi-statement execution across every protocol.
 
@@ -421,6 +421,7 @@ NodeDB 0.4.0 is a substantial distributed-correctness and durability release. It
 
 ---
 
+[0.7.0]: https://github.com/NodeDB-Lab/nodedb/releases/tag/v0.7.0
 [0.6.2]: https://github.com/NodeDB-Lab/nodedb/releases/tag/v0.6.2
 [0.6.1]: https://github.com/NodeDB-Lab/nodedb/releases/tag/v0.6.1
 [0.6.0]: https://github.com/NodeDB-Lab/nodedb/releases/tag/v0.6.0

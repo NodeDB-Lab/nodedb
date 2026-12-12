@@ -112,15 +112,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
-name = "arc-swap"
-version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -812,12 +803,6 @@ checksum = "37007738a80ea34f969af54a3390dd72cacdef654974cfd449c9f6f72dbaac10"
 
 [[package]]
 name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
-
-[[package]]
-name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
@@ -1038,24 +1023,13 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash 0.1.5",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash 0.2.0",
+ "foldhash",
 ]
 
 [[package]]
@@ -1627,14 +1601,13 @@ dependencies = [
 
 [[package]]
 name = "nodedb-codec"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "lz4_flex",
  "nalgebra",
  "pco",
  "ruzstd",
  "serde",
- "serde_json",
  "sonic-rs",
  "thiserror",
  "zerompk",
@@ -1643,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-columnar"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "crc32c",
  "nodedb-codec",
@@ -1664,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-crs"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "nodedb-srid",
  "ruzstd",
@@ -1675,9 +1648,8 @@ dependencies = [
 
 [[package]]
 name = "nodedb-fts"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
- "arc-swap",
  "crc32c",
  "icu_segmenter",
  "lindera",
@@ -1689,7 +1661,6 @@ dependencies = [
  "thiserror",
  "tracing",
  "unicode-normalization",
- "whatlang",
  "zerompk",
 ]
 
@@ -1713,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-mem"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "libc",
  "nodedb-types",
@@ -1723,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-query"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "hex",
  "nodedb-crs",
@@ -1742,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-raster"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "lerc-rs",
@@ -1756,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-spatial"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "geo",
  "h3o",
@@ -1774,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-sql"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1786,11 +1757,12 @@ dependencies = [
  "sonic-rs",
  "sqlparser",
  "thiserror",
+ "zerompk",
 ]
 
 [[package]]
 name = "nodedb-srid"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -1799,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-strict"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "arrow",
  "nodedb-spatial",
@@ -1816,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-types"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "bytemuck",
@@ -1844,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-wal"
-version = "0.7.0-dev"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "crc32c",
@@ -2981,15 +2953,6 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
-
-[[package]]
-name = "whatlang"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5e8f38b596e2a359b755342473520a99421e43658548c79489ee221b728c107"
-dependencies = [
- "hashbrown 0.15.5",
-]
 
 [[package]]
 name = "wide"
