@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Planner regression tests for vector issues #567, #569, #572, and #573.
+//! Planner regression tests for vector index planning.
 
 use nodedb_sql::planner::cte::inline_cte;
 use nodedb_sql::types::{
@@ -67,6 +67,28 @@ impl SqlCatalog for VectorCatalog {
                 }],
             )),
             "docs_unindexed" => Some(schemaless_collection("docs_unindexed", Vec::new())),
+            // A collection-level index: no field name.
+            "docs_default" => Some(schemaless_collection(
+                "docs_default",
+                vec![VectorIndexSpec {
+                    field: String::new(),
+                    metric: DistanceMetric::L2,
+                    dim: 3,
+                }],
+            )),
+            "docs_one_vector" => {
+                let mut info = schemaless_collection(
+                    "docs_one_vector",
+                    vec![VectorIndexSpec {
+                        field: String::new(),
+                        metric: DistanceMetric::L2,
+                        dim: 3,
+                    }],
+                );
+                info.columns
+                    .push(column("vec", SqlDataType::Vector(3), false));
+                Some(info)
+            }
             _ => None,
         })
     }
@@ -197,5 +219,35 @@ fn outer_where_on_vector_search_subquery_does_not_push_before_top_k_cut() {
             ));
         }
         other => panic!("expected Subquery wrapping VectorSearch, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_collection_level_index_covers_the_default_field_and_the_one_declared_column_only() {
+    // The default field is covered.
+    match plan("SEARCH docs_default USING VECTOR(embedding, ARRAY[1.0, 0.0, 0.0], 5)") {
+        SqlPlan::VectorSearch { field, .. } => assert_eq!(field, "embedding"),
+        other => panic!("expected VectorSearch, got {other:?}"),
+    }
+    // The one declared vector column is covered.
+    match plan("SEARCH docs_one_vector USING VECTOR(vec, ARRAY[1.0, 0.0, 0.0], 5)") {
+        SqlPlan::VectorSearch { field, .. } => assert_eq!(field, "vec"),
+        other => panic!("expected VectorSearch, got {other:?}"),
+    }
+    // Any other name has no index.
+    for (collection, column) in [("docs_default", "other"), ("docs_one_vector", "other")] {
+        match plan_sql(
+            &format!("SEARCH {collection} USING VECTOR({column}, ARRAY[1.0, 0.0, 0.0], 5)"),
+            &VectorCatalog,
+        ) {
+            Err(SqlError::VectorIndexNotFound {
+                collection: c,
+                column: f,
+            }) => {
+                assert_eq!(c, collection);
+                assert_eq!(f, column);
+            }
+            other => panic!("expected VectorIndexNotFound for {column}, got {other:?}"),
+        }
     }
 }

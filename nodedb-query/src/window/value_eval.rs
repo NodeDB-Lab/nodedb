@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
+use super::ranking::ntile_bucket;
 use super::spec::WindowFuncSpec;
 use super::value_agg::apply_v_aggregate;
 use super::value_partition::build_value_partitions;
@@ -304,7 +305,7 @@ fn apply_v_ntile(
         return Ok(());
     }
     for (pos, &i) in indices.iter().enumerate() {
-        let bucket = (pos * n / total) + 1;
+        let bucket = ntile_bucket(pos, total, n);
         set_cell(rows, i, write_col, Value::Integer(bucket as i64));
     }
     Ok(())
@@ -584,6 +585,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_int(&rows, 1), vec![1, 1, 2]);
+    }
+
+    #[test]
+    fn ntile_gives_the_larger_buckets_to_the_first_rows() {
+        let mut rows = rows_v(&[1, 2, 3, 4, 5, 6]);
+        let cols = ci(&["v"]);
+        let s = spec(
+            "ntile",
+            vec![SqlExpr::Literal(Value::Integer(4))],
+            vec![],
+            vec![(col("v"), true)],
+        );
+        evaluate_window_functions_value(
+            &mut rows,
+            &cols,
+            &nodedb_crs::CrsContext::builtin_only(),
+            &[s],
+        )
+        .unwrap();
+        assert_eq!(out_int(&rows, 1), vec![1, 1, 2, 2, 3, 4]);
     }
 
     #[test]

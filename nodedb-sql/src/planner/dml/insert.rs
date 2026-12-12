@@ -7,7 +7,8 @@ use sqlparser::ast;
 use super::super::dml_helpers::{
     KvInsertParams, VectorPrimaryInsertParams, bind_insert_select_columns, build_kv_insert_plan,
     build_vector_primary_insert_plan, insert_select_targets, is_vector_primary,
-    name_insert_select_outputs, refuse_vector_primary_shape, resolve_insert_columns,
+    name_insert_select_outputs, refuse_row_arity_mismatch, refuse_vector_primary_shape,
+    resolve_insert_columns,
 };
 use super::target::{
     OnConflict, classify_on_conflict, column_schema, insert_columns, resolve_target, target_scope,
@@ -96,6 +97,7 @@ fn plan_insert_rows(
     }
 
     let rows_ast = values_rows(ins, "INSERT")?;
+    refuse_row_arity_mismatch(&table_name, &columns, &rows_ast)?;
 
     // KV engine: key and value are fundamentally separate — handle directly.
     // Positional column binding (below) does not apply here: the KV path

@@ -151,7 +151,16 @@ impl CollectionInfo {
         if field.is_empty() {
             return Some(!specs.is_empty());
         }
-        Some(specs.iter().any(|v| v.field == field || v.field.is_empty()))
+        Some(specs.iter().any(|v| {
+            v.field == field || (v.field.is_empty() && self.default_vector_field_is(field))
+        }))
+    }
+
+    /// Whether `field` is the column a collection-level vector index (one
+    /// with no field name) covers: `embedding`, or the one declared `VECTOR`
+    /// column. Any other name has no index of its own.
+    fn default_vector_field_is(&self, field: &str) -> bool {
+        field == "embedding" || self.single_declared_vector_field() == Some(field)
     }
 
     /// Configured distance metric for `field`, checked in priority order:

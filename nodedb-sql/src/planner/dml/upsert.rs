@@ -7,7 +7,8 @@ use sqlparser::ast;
 use super::super::dml_helpers::{
     KvInsertParams, VectorPrimaryInsertParams, build_kv_insert_plan,
     build_vector_primary_insert_plan, check_declared_float_ranges_in_assignments,
-    check_declared_int_ranges_in_assignments, is_vector_primary, resolve_insert_columns,
+    check_declared_int_ranges_in_assignments, is_vector_primary, refuse_row_arity_mismatch,
+    resolve_insert_columns,
 };
 use super::target::{
     column_schema, insert_columns, resolve_target, target_scope, typed_rows, values_rows,
@@ -66,6 +67,7 @@ fn plan_upsert_rows(
     let (table_name, info) = resolve_target(ins, verb, catalog)?;
     let columns = insert_columns(&ins.columns, &target_scope(&table_name, &info)?)?;
     let rows_ast = values_rows(ins, verb)?;
+    refuse_row_arity_mismatch(&table_name, &columns, &rows_ast)?;
 
     // KV: upsert is a PUT (natural overwrite), and `INSERT ... ON CONFLICT
     // (key) DO UPDATE SET ...` is the same physical write with the optional
