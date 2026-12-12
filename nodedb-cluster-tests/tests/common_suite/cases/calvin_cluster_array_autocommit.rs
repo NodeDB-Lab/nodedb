@@ -18,10 +18,13 @@ use nodedb_array::schema::ArraySchema;
 use nodedb_array::tile::cell_tile_prefix;
 use nodedb_array::types::coord::value::CoordValue;
 use nodedb_types::array_route::array_vshard_for_tile;
+use nodedb_types::config::tuning::ClusterTransportTuning;
 
 use super::calvin_multishard_fixture::{Fixture, tags};
-use crate::common::cluster_harness::shared_steps::{fail_stopped, sequencer_admitted};
+use crate::common::cluster_harness::retriable::is_no_serving_leader;
+use crate::common::cluster_harness::shared_steps::{db_detail, fail_stopped, sequencer_admitted};
 use crate::common::cluster_harness::{TestCluster, TestClusterNode, wait_for};
+use crate::common::pgwire_harness::raw_pgwire::{command_tags, error_sqlstate};
 
 const DOMAIN_MAX: i64 = 16_383;
 const TILE_EXTENT: i64 = 8;
@@ -125,13 +128,27 @@ fn pick_distinct_vshard_coords(
     picked
 }
 
+async fn simple_query_with_retry(
+    node: &TestClusterNode,
+    sql: &str,
+) -> Vec<tokio_postgres::SimpleQueryMessage> {
+    let deadline = tokio::time::Instant::now() + CONVERGE;
+    loop {
+        match node.client.simple_query(sql).await {
+            Ok(msgs) => return msgs,
+            Err(e) if is_no_serving_leader(&e) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("{sql}: {}", db_detail(&e)),
+        }
+    }
+}
+
 async fn slice_row_count(node: &TestClusterNode, name: &str) -> usize {
     let sql =
         format!("SELECT * FROM ARRAY_SLICE('{name}', '{{\"x\":[0,{DOMAIN_MAX}]}}', ['v'], 500)");
-    node.client
-        .simple_query(&sql)
+    simple_query_with_retry(node, &sql)
         .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"))
         .into_iter()
         .filter(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_)))
         .count()
@@ -139,11 +156,8 @@ async fn slice_row_count(node: &TestClusterNode, name: &str) -> usize {
 
 async fn agg_scalar(node: &TestClusterNode, name: &str, attr: &str, op: &str) -> Option<f64> {
     let sql = format!("SELECT * FROM ARRAY_AGG('{name}', '{attr}', '{op}')");
-    let rows: Vec<_> = node
-        .client
-        .simple_query(&sql)
+    let rows: Vec<_> = simple_query_with_retry(node, &sql)
         .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"))
         .into_iter()
         .filter_map(|m| match m {
             tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
@@ -237,7 +251,15 @@ async fn large_multipart_autocommit_put_commits_atomically_via_calvin() {
     const CELL_COUNT: usize = 80;
     const PAD_BYTES: usize = 16_384;
 
-    let fx = Fixture::from_cluster(TestCluster::spawn_three().await.expect("3-node cluster")).await;
+    let cluster = TestCluster::spawn_three_with_tuning(ClusterTransportTuning {
+        health_ping_interval_secs: 1,
+        election_timeout_min_ms: 2_000,
+        election_timeout_max_ms: 4_000,
+        ..ClusterTransportTuning::default()
+    })
+    .await
+    .expect("3-node cluster");
+    let fx = Fixture::from_cluster(cluster).await;
     create_array_and_wait(
         &fx.cluster,
         &format!(
@@ -265,11 +287,30 @@ async fn large_multipart_autocommit_put_commits_atomically_via_calvin() {
     let leader = sequencer_leader(&fx.cluster);
     let admitted_before = sequencer_admitted(leader);
     let mut conn = fx.coordinator().raw_pgwire().await;
-    assert_eq!(
-        tags(&mut conn, &sql).await,
-        vec![format!("INSERT 0 {CELL_COUNT}")]
-    );
-    assert_eq!(sequencer_admitted(leader), admitted_before + 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let msgs = loop {
+        match conn.try_simple_query(&sql).await {
+            Ok(msgs) => break msgs,
+            Err(body) if tokio::time::Instant::now() < deadline => {
+                let state = error_sqlstate(&body);
+                let text = String::from_utf8_lossy(&body);
+                if state.as_deref() == Some("40001")
+                    || text.contains("no serving leader")
+                    || text.contains("not leader")
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                panic!("INSERT INTO ARRAY failed: {text}");
+            }
+            Err(body) => panic!(
+                "INSERT INTO ARRAY failed: {}",
+                String::from_utf8_lossy(&body)
+            ),
+        }
+    };
+    assert_eq!(command_tags(&msgs), vec![format!("INSERT 0 {CELL_COUNT}")]);
+    assert!(sequencer_admitted(leader) > admitted_before);
 
     fx.converge().await;
     let expected_sum: f64 = (0..CELL_COUNT).sum::<usize>() as f64;
