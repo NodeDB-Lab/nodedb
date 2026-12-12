@@ -280,6 +280,60 @@ mod tests {
     }
 
     #[test]
+    fn a_window_search_finds_every_entry_inserted_after_the_tree_grew() {
+        let mut tree = RTree::new(test_memory(), TreeSrid::WGS84);
+        let mut points: Vec<(u64, f64, f64)> = Vec::new();
+        // A fixed scatter that keeps adding points outside the boxes the
+        // tree already holds.
+        for i in 0..400u64 {
+            let lng = ((i * 37) % 360) as f64 - 180.0;
+            let lat = ((i * 53) % 170) as f64 - 85.0;
+            tree.insert(make_entry(i, lng, lat));
+            points.push((i, lng, lat));
+        }
+        for (cx, cy, half) in [
+            (0.0, 0.0, 20.0),
+            (120.0, 40.0, 15.0),
+            (-150.0, -60.0, 10.0),
+            (60.0, -30.0, 5.0),
+        ] {
+            let window = BoundingBox::new(cx - half, cy - half, cx + half, cy + half);
+            let mut got: Vec<u64> = tree.search(&window).iter().map(|e| e.id).collect();
+            got.sort_unstable();
+            let mut want: Vec<u64> = points
+                .iter()
+                .filter(|(_, x, y)| {
+                    *x >= window.min_lng
+                        && *x <= window.max_lng
+                        && *y >= window.min_lat
+                        && *y <= window.max_lat
+                })
+                .map(|(id, _, _)| *id)
+                .collect();
+            want.sort_unstable();
+            assert_eq!(got, want, "window at ({cx}, {cy})");
+        }
+        let distance = |id: u64| {
+            let (_, x, y) = points
+                .iter()
+                .find(|p| p.0 == id)
+                .copied()
+                .expect("known id");
+            (x - 100.0).powi(2) + (y - 50.0).powi(2)
+        };
+        let mut want_distances: Vec<f64> = points.iter().map(|p| distance(p.0)).collect();
+        want_distances.sort_by(f64::total_cmp);
+        want_distances.truncate(5);
+        // Two points can sit at one distance, so compare distances, not ids.
+        let got_distances: Vec<f64> = tree
+            .nearest(100.0, 50.0, 5)
+            .iter()
+            .map(|n| distance(n.entry_id))
+            .collect();
+        assert_eq!(got_distances, want_distances);
+    }
+
+    #[test]
     fn delete_entry() {
         let mut tree = RTree::new(test_memory(), TreeSrid::WGS84);
         for i in 0..50 {
