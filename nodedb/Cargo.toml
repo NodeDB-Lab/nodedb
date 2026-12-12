@@ -12,6 +12,13 @@ documentation = "https://docs.rs/nodedb"
 keywords = ["database", "vector", "graph", "columnar", "hybrid"]
 categories = ["database-implementations", "science::neuroscience"]
 description = "Local-first, real-time, edge-to-cloud hybrid database for multi-modal workloads"
+exclude = [
+  "tests/",
+  "resource/",
+  "src/**/*_tests.rs",
+  "src/**/tests.rs",
+  "src/**/tests/",
+]
 
 [[bin]]
 name = "nodedb"
