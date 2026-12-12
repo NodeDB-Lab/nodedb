@@ -721,6 +721,7 @@ mod vector_primary_fast_path;
 mod vector_primary_multirow;
 mod vector_primary_write_rls_predicate;
 mod vector_search_issues_567_573;
+mod vector_search_unindexed_column;
 mod version_cleanup_horizon;
 mod version_history_authorization;
 mod wal_key_vault;
