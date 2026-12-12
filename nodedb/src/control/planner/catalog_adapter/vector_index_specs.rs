@@ -7,7 +7,10 @@ use nodedb_types::{
     CollectionType, DocumentMode, columnar::ColumnType, vector_distance::DistanceMetric,
 };
 
-use crate::control::security::catalog::{StoredCollection, SystemCatalog};
+use crate::control::security::catalog::{
+    IndexBuildState, IndexKind, IndexRecordState, StoredCollection, StoredIndexRecord,
+    SystemCatalog,
+};
 
 /// Collect authoritative [`VectorIndexSpec`] entries for `stored` from explicit
 /// `CREATE VECTOR INDEX` metadata (with uncommitted-DDL overlay),
@@ -18,6 +21,7 @@ pub(super) fn collect_vector_index_specs(
     database_id: u64,
     tenant_id: u64,
     stored: &StoredCollection,
+    index_records: &[StoredIndexRecord],
 ) -> std::result::Result<Vec<VectorIndexSpec>, SqlCatalogError> {
     let committed = catalog
         .list_vector_index_params_in_database(database_id)
@@ -120,6 +124,35 @@ pub(super) fn collect_vector_index_specs(
         }
     }
 
+    for record in index_records {
+        if record.collection == stored.name
+            && record.state == IndexRecordState::Ready
+            && matches!(record.kind, IndexKind::Secondary | IndexKind::Vector)
+        {
+            for field in &record.fields {
+                let bare = field.strip_prefix("$.").unwrap_or(field.as_str());
+                if !specs.iter().any(|s| s.field == bare) {
+                    specs.push(VectorIndexSpec {
+                        field: bare.to_string(),
+                        metric: DistanceMetric::Cosine,
+                        dim: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    for idx in &stored.indexes {
+        let bare = idx.field.strip_prefix("$.").unwrap_or(idx.field.as_str());
+        if idx.state == IndexBuildState::Ready && !specs.iter().any(|s| s.field == bare) {
+            specs.push(VectorIndexSpec {
+                field: bare.to_string(),
+                metric: DistanceMetric::Cosine,
+                dim: 0,
+            });
+        }
+    }
+
     Ok(specs)
 }
 
@@ -144,7 +177,7 @@ mod tests {
             ("embedding".into(), "VECTOR(2)".into()),
         ];
         assert_eq!(
-            collect_vector_index_specs(&catalog, 1, 1, &schemaless).expect("schemaless specs"),
+            collect_vector_index_specs(&catalog, 1, 1, &schemaless, &[]).expect("schemaless specs"),
             vec![VectorIndexSpec {
                 field: "embedding".into(),
                 metric: DistanceMetric::L2,
@@ -154,7 +187,8 @@ mod tests {
 
         schemaless.fields = vec![("embedding".into(), "VECTOR(3, cosine)".into())];
         assert_eq!(
-            collect_vector_index_specs(&catalog, 1, 1, &schemaless).expect("explicit type metric"),
+            collect_vector_index_specs(&catalog, 1, 1, &schemaless, &[])
+                .expect("explicit type metric"),
             vec![VectorIndexSpec {
                 field: "embedding".into(),
                 metric: DistanceMetric::Cosine,
@@ -220,6 +254,46 @@ mod tests {
                 field: "vec".into(),
                 metric: DistanceMetric::L2,
                 dim: 4,
+            }]
+        );
+    }
+
+    #[test]
+    fn ready_stored_indexes_are_included_and_building_are_excluded() {
+        use crate::control::security::catalog::StoredIndex;
+
+        let catalog = SystemCatalog::open_in_memory().expect("open catalog");
+        let mut coll = StoredCollection::new(1, "docs", "owner");
+        coll.collection_type = CollectionType::Document(DocumentMode::Schemaless);
+        coll.indexes = vec![
+            StoredIndex {
+                name: "idx_embedding_ready".into(),
+                field: "$.embedding".into(),
+                unique: false,
+                case_insensitive: false,
+                predicate: None,
+                state: IndexBuildState::Ready,
+                owner: "owner".into(),
+            },
+            StoredIndex {
+                name: "idx_other_building".into(),
+                field: "$.other".into(),
+                unique: false,
+                case_insensitive: false,
+                predicate: None,
+                state: IndexBuildState::Building,
+                owner: "owner".into(),
+            },
+        ];
+
+        let specs =
+            collect_vector_index_specs(&catalog, 1, 1, &coll, &[]).expect("stored indexes specs");
+        assert_eq!(
+            specs,
+            vec![VectorIndexSpec {
+                field: "embedding".into(),
+                metric: DistanceMetric::Cosine,
+                dim: 0,
             }]
         );
     }

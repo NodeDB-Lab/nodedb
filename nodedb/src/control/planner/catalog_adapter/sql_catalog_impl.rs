@@ -198,6 +198,7 @@ impl SqlCatalog for OriginCatalog {
             self.database_id.as_u64(),
             self.tenant_id,
             &stored,
+            &index_records,
         )?);
 
         Ok(Some(CollectionInfo {
