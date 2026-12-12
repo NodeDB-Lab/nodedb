@@ -174,6 +174,7 @@ mod engine_surface_sparse_vector;
 mod engine_surface_spatial;
 mod engine_surface_vector;
 mod event_write_op_tagging;
+mod explain_permission_tenant_scope;
 mod expr_predicate_like_array;
 mod extended_insert_returning_533;
 mod extended_schemaless_star_552_554;
