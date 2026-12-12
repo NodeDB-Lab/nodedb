@@ -204,7 +204,7 @@ mod tests {
         let mut strict = StoredCollection::new(1, "strict_docs", "owner");
         strict.collection_type = CollectionType::Document(DocumentMode::Strict(schema));
         assert_eq!(
-            collect_vector_index_specs(&catalog, 1, 1, &strict).expect("strict specs"),
+            collect_vector_index_specs(&catalog, 1, 1, &strict, &[]).expect("strict specs"),
             vec![VectorIndexSpec {
                 field: "emb".into(),
                 metric: DistanceMetric::L2,
@@ -232,7 +232,7 @@ mod tests {
             })
             .expect("put vector index params");
         assert_eq!(
-            collect_vector_index_specs(&catalog, 1, 1, &strict).expect("indexed strict specs"),
+            collect_vector_index_specs(&catalog, 1, 1, &strict, &[]).expect("indexed strict specs"),
             vec![VectorIndexSpec {
                 field: String::new(),
                 metric: DistanceMetric::Cosine,
@@ -249,7 +249,7 @@ mod tests {
             ..VectorPrimaryConfig::default()
         });
         assert_eq!(
-            collect_vector_index_specs(&catalog, 1, 1, &vp).expect("vp specs"),
+            collect_vector_index_specs(&catalog, 1, 1, &vp, &[]).expect("vp specs"),
             vec![VectorIndexSpec {
                 field: "vec".into(),
                 metric: DistanceMetric::L2,

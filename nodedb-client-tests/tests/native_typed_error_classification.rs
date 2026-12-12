@@ -101,15 +101,20 @@ async fn absent_index_read_is_not_found_on_the_client() {
         .await
         .expect_err("a search with no index to search must be refused");
 
-    assert!(
-        err.is_not_found(),
-        "the client must rebuild the server's not-found classification, got {} ({:?})",
+    assert_eq!(
+        err.code(),
+        nodedb_types::error::ErrorCode::UNDEFINED_OBJECT,
+        "the client must rebuild UndefinedObject, got {} ({:?})",
         err,
         err.details()
     );
     assert!(
+        err.to_string().contains("client_err_no_index"),
+        "expected error message naming client_err_no_index, got: {err}"
+    );
+    assert!(
         !err.is_internal(),
-        "a not-found must never present as an internal failure: {err}"
+        "an undefined-object refusal must never present as an internal failure: {err}"
     );
 
     server.graceful_shutdown().await;
