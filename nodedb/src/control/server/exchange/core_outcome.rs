@@ -49,9 +49,30 @@ pub(crate) fn require_every_core<T>(
     outcomes: impl IntoIterator<Item = CoreOutcome<T>>,
 ) -> crate::Result<Vec<T>> {
     let mut answered = Vec::new();
+    let mut first_vec_not_found: Option<crate::Error> = None;
     for outcome in outcomes {
-        if let Some(answer) = outcome? {
-            answered.push(answer);
+        match outcome {
+            Ok(Some(answer)) => answered.push(answer),
+            Ok(None) => {}
+            Err(err)
+                if matches!(
+                    err,
+                    crate::Error::VectorIndexNotFound { .. }
+                        | crate::Error::DataPlane(
+                            crate::bridge::envelope::ErrorCode::VectorIndexNotFound { .. }
+                        )
+                ) =>
+            {
+                if first_vec_not_found.is_none() {
+                    first_vec_not_found = Some(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if answered.is_empty() {
+        if let Some(err) = first_vec_not_found {
+            return Err(err);
         }
     }
     Ok(answered)
@@ -179,6 +200,48 @@ mod tests {
         assert!(matches!(
             result,
             Err(crate::Error::DataPlane(ErrorCode::Internal { .. }))
+        ));
+    }
+
+    #[test]
+    fn vector_index_not_found_on_idle_cores_is_tolerated_when_another_core_answers() {
+        let merged = require_every_core(
+            [
+                answered(b"a"),
+                refused(ErrorCode::VectorIndexNotFound {
+                    collection: "docs".into(),
+                    column: "emb".into(),
+                }),
+                answered(b"c"),
+            ]
+            .into_iter()
+            .map(classify_core_response),
+        )
+        .unwrap();
+        assert_eq!(payloads(&merged), vec![b"a".to_vec(), b"c".to_vec()]);
+    }
+
+    #[test]
+    fn vector_index_not_found_on_all_cores_fails_with_vector_index_not_found() {
+        let result = require_every_core(
+            [
+                refused(ErrorCode::VectorIndexNotFound {
+                    collection: "docs".into(),
+                    column: "emb".into(),
+                }),
+                refused(ErrorCode::VectorIndexNotFound {
+                    collection: "docs".into(),
+                    column: "emb".into(),
+                }),
+            ]
+            .into_iter()
+            .map(classify_core_response),
+        );
+        assert!(matches!(
+            result,
+            Err(crate::Error::DataPlane(
+                ErrorCode::VectorIndexNotFound { .. }
+            ))
         ));
     }
 }
