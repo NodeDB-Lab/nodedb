@@ -21,12 +21,64 @@ use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
+use super::auth_support::require_tenant_admin;
 
 /// Build a [`DdlError`] from an ANSI SQLSTATE code and a message.
 ///
 /// The SQLSTATE and message reach the client unchanged.
 fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
+}
+
+/// How a statement names its target user.
+#[derive(Clone, Copy)]
+enum TargetKey {
+    /// `EXPLAIN PERMISSION`: the user name.
+    Username,
+    /// `EXPLAIN SCOPE`: the numeric user id, the key scope grants use.
+    UserId,
+}
+
+/// Let `identity` explain the permissions of `target`.
+///
+/// A superuser explains any user. Everyone else explains themselves, and a
+/// tenant admin also explains the users of their own tenant. A user of another
+/// tenant and an unknown user answer the same error, so the answer does not
+/// disclose which names or ids exist.
+fn authorize_explain_target(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    target: &str,
+    key: TargetKey,
+) -> Result<(), DdlError> {
+    let is_self = match key {
+        TargetKey::Username => target == identity.username,
+        TargetKey::UserId => target == identity.user_id.to_string(),
+    };
+    if identity.is_superuser || is_self {
+        return Ok(());
+    }
+    require_tenant_admin(identity, "explain another user's permissions")?;
+    let in_tenant = match key {
+        TargetKey::Username => state
+            .credentials
+            .get_user(target)
+            .is_some_and(|user| user.tenant_id == identity.tenant_id),
+        TargetKey::UserId => state
+            .credentials
+            .list_users()
+            .iter()
+            .filter_map(|name| state.credentials.get_user(name))
+            .any(|user| user.tenant_id == identity.tenant_id && user.user_id.to_string() == target),
+    };
+    if in_tenant {
+        Ok(())
+    } else {
+        Err(ddl_err(
+            "42704",
+            format!("user '{target}' is not an active user of this tenant"),
+        ))
+    }
 }
 
 /// Columns of `explain_permission`.
@@ -61,6 +113,7 @@ pub fn explain_permission(
         parts.get(7)
     };
     let user_id_str = user_token.map(|s| s.trim_matches('\'')).unwrap_or("");
+    authorize_explain_target(state, identity, user_id_str, TargetKey::Username)?;
 
     // Build a synthetic identity for the target user.
     let target_identity = if let Some(user) = state.credentials.get_user(user_id_str) {
@@ -134,7 +187,7 @@ pub(crate) const EXPLAIN_SCOPE_COLUMNS: &[ColumnSpec] = &[
 /// EXPLAIN SCOPE FOR AUTH USER '<id>'
 pub fn explain_scope(
     state: &SharedState,
-    _identity: &AuthenticatedIdentity,
+    identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     if parts.len() < 6 {
@@ -144,6 +197,7 @@ pub fn explain_scope(
         ));
     }
     let user_id = parts.get(5).map(|s| s.trim_matches('\'')).unwrap_or("");
+    authorize_explain_target(state, identity, user_id, TargetKey::UserId)?;
     let org_ids = state.orgs.orgs_for_user(user_id);
     let effective = state.scope_grants.effective_scopes(user_id, &org_ids);
 
