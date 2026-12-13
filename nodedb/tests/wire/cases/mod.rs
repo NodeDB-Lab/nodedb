@@ -184,6 +184,7 @@ mod fts_query_semantics;
 mod fts_read_body_format;
 mod function_security_e2e;
 mod governed_columnar_concurrent_update;
+mod governed_concurrent_updates;
 mod graph_analytics_authorization;
 mod graph_bitemporal_document_cut;
 mod graph_bitemporal_node_identity;
