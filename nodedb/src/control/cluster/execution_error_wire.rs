@@ -199,6 +199,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::SessionIdleTimeout
         | crate::Error::TxnSnapshotTooOld { .. }
         | crate::Error::SessionTokenExpired
+        | crate::Error::SessionTokenRevoked
         | crate::Error::SessionKilledByAdmin
         | crate::Error::SessionUserDropped
         | crate::Error::OidcProviderTenantUnavailable { .. }

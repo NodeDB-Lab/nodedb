@@ -46,6 +46,7 @@ fn sample_params(user_id: u64, username: &str) -> SessionParams {
         current_database: None,
         token_expiry_ms: None,
         api_key_id: None,
+        token_claims: None,
     }
 }
 

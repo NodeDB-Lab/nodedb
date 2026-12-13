@@ -845,6 +845,10 @@ pub enum Error {
     #[error("session closed: OIDC token expired")]
     SessionTokenExpired,
 
+    /// Session closed because the OIDC token was revoked.
+    #[error("session closed: OIDC token revoked")]
+    SessionTokenRevoked,
+
     /// Session terminated by an administrator via `KILL SESSION` DDL.
     #[error("session terminated by administrator")]
     SessionKilledByAdmin,

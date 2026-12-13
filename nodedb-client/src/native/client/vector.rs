@@ -11,7 +11,7 @@ use nodedb_types::protocol::{OpCode, TextFields};
 use nodedb_types::result::SearchResult;
 use nodedb_types::value::Value;
 
-use super::core::NativeClient;
+use super::core::{NativeClient, with_pooled_conn};
 use crate::native::connection::check_error;
 use crate::row_decode::search_hit::DISTANCE_COLUMN;
 use crate::row_decode::{HitSource, decode_search_hits};
@@ -31,11 +31,16 @@ impl NativeClient {
             return Ok(Vec::new());
         }
         let request = build_vector_search_request(collection, query, k, filter, allowed_ids)?;
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn.send(OpCode::VectorSearch, request).await?;
-        // An error frame carries no rows; parsed unchecked it would read as
-        // "the search matched nothing".
-        check_error(&resp)?;
+        let resp = with_pooled_conn!(self, |conn| {
+            match conn.send(OpCode::VectorSearch, request.clone()).await {
+                Ok(resp) => {
+                    // An error frame carries no rows; parsed unchecked it would read as
+                    // "the search matched nothing".
+                    check_error(&resp).map(|()| resp)
+                }
+                Err(e) => Err(e),
+            }
+        })?;
         decode_search_hits(
             &HitSource {
                 op: "vector_search",
@@ -59,9 +64,12 @@ impl NativeClient {
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
         let request = build_vector_insert_request(collection, field_name, id, embedding, metadata)?;
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn.send(OpCode::VectorInsert, request).await?;
-        check_error(&resp)
+        with_pooled_conn!(self, |conn| {
+            match conn.send(OpCode::VectorInsert, request.clone()).await {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })
     }
 
     pub(super) async fn vector_delete_impl(&self, collection: &str, id: &str) -> NodeDbResult<()> {
@@ -70,8 +78,7 @@ impl NativeClient {
             quote_identifier(collection),
             quote_string_literal(id),
         );
-        let mut conn = self.pool.acquire().await?;
-        conn.execute_sql(&sql).await?;
+        self.query(&sql).await?;
         Ok(())
     }
 }
@@ -128,6 +135,8 @@ pub(super) fn build_vector_search_request(
         })?),
         None => None,
     };
+    let top_k = u32::try_from(k)
+        .map_err(|_| NodeDbError::bad_request(format!("top_k value {k} exceeds wire u32 range")))?;
     let allowed_ids = allowed_ids.map(|ids| {
         let mut ids: Vec<String> = ids.iter().cloned().collect();
         ids.sort();
@@ -136,7 +145,7 @@ pub(super) fn build_vector_search_request(
     Ok(TextFields {
         collection: Some(collection.to_string()),
         query_vector: Some(query.to_vec()),
-        top_k: Some(k as u32),
+        top_k: Some(top_k),
         filters: filters_bytes,
         allowed_ids,
         ..Default::default()
@@ -146,6 +155,17 @@ pub(super) fn build_vector_search_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nodedb_types::error::ErrorCode;
+
+    #[test]
+    fn vector_search_request_rejects_oversized_top_k() {
+        if usize::BITS > 32 {
+            let err =
+                build_vector_search_request("docs", &[0.1], (u32::MAX as usize) + 1, None, None)
+                    .expect_err("top_k > u32::MAX must error");
+            assert_eq!(err.code(), ErrorCode::BAD_REQUEST);
+        }
+    }
 
     #[test]
     fn vector_insert_request_carries_typed_metadata() {

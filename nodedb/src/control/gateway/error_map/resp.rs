@@ -162,6 +162,7 @@ impl GatewayErrorMap {
             | Error::UserConnectionCapExceeded { .. }
             | Error::SessionIdleTimeout
             | Error::SessionTokenExpired
+            | Error::SessionTokenRevoked
             | Error::SessionKilledByAdmin
             | Error::SessionUserDropped
             | Error::OidcProviderTenantUnavailable { .. }

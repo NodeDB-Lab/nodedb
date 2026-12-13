@@ -210,6 +210,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
+        | crate::Error::SessionTokenRevoked
         | crate::Error::SessionKilledByAdmin
         | crate::Error::SessionUserDropped
         | crate::Error::OidcProviderTenantUnavailable { .. }
@@ -378,6 +379,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
+        | crate::Error::SessionTokenRevoked
         | crate::Error::SessionKilledByAdmin
         | crate::Error::SessionUserDropped
         | crate::Error::OidcProviderTenantUnavailable { .. }

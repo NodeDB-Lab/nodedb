@@ -6,13 +6,13 @@
 
 use tracing::debug;
 
-use crate::config::auth::JwtAuthConfig;
+use crate::config::auth::{JwtAuthConfig, JwtProviderConfig};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::jwt::{JwtClaims, JwtError, validate_time_claims};
 
 use super::cache_identity::catalog_cache_identity;
 use super::claims::{build_identity, validate_provider_claims};
-use super::state::JwksRegistry;
+use super::state::{DecodedToken, JwksRegistry};
 use super::verified::VerifiedJwtClaims;
 
 impl JwksRegistry {
@@ -38,9 +38,31 @@ impl JwksRegistry {
     ) -> Result<(AuthenticatedIdentity, VerifiedJwtClaims), JwtError> {
         let decoded = self.decode_unverified(token)?;
         let provider = self.find_provider(&decoded.claims.iss, &decoded.claims.aud)?;
+        self.validate_decoded_static_provider(provider, decoded)
+            .await
+    }
+
+    /// Validate a JWT against a pre-selected static provider, preserving static
+    /// cache isolation and static-provider identity binding.
+    pub(crate) async fn validate_static_provider(
+        &self,
+        provider: &JwtProviderConfig,
+        token: &str,
+    ) -> Result<(AuthenticatedIdentity, VerifiedJwtClaims), JwtError> {
+        let decoded = self.decode_unverified(token)?;
+        self.validate_decoded_static_provider(provider, decoded)
+            .await
+    }
+
+    async fn validate_decoded_static_provider(
+        &self,
+        provider: &JwtProviderConfig,
+        decoded: DecodedToken<'_>,
+    ) -> Result<(AuthenticatedIdentity, VerifiedJwtClaims), JwtError> {
         let key = self.resolve_key(provider, &decoded).await?;
         self.verify_signature_and_time(&decoded, &key, &provider.name)?;
         validate_provider_claims(provider, &decoded.claims)?;
+        self.check_provider_not_revoked(&provider.name, &decoded.claims)?;
 
         let mut claims = decoded.claims;
         self.apply_claim_policy(&mut claims)?;
@@ -56,7 +78,10 @@ impl JwksRegistry {
             "JWKS JWT validated"
         );
 
-        Ok((identity, VerifiedJwtClaims(claims)))
+        Ok((
+            identity,
+            VerifiedJwtClaims::for_static_provider(claims, provider.name.clone()),
+        ))
     }
 
     /// Validate a JWT using a named catalog provider whose JWKS endpoint is
@@ -92,7 +117,7 @@ impl JwksRegistry {
             sub = %claims.sub,
             "JWKS JWT validated via catalog provider"
         );
-        Ok(VerifiedJwtClaims(claims))
+        Ok(VerifiedJwtClaims::for_catalog_provider(claims))
     }
 
     /// Check if any providers are configured.
@@ -165,6 +190,65 @@ impl JwksRegistry {
             self.config.max_token_lifetime_secs,
         )
     }
+
+    pub(crate) fn check_provider_not_revoked(
+        &self,
+        provider_name: &str,
+        claims: &JwtClaims,
+    ) -> Result<(), JwtError> {
+        let Some(handle) = self.revocations.get(provider_name) else {
+            return Ok(());
+        };
+        handle.check_active(
+            claims.jti.as_deref(),
+            claims.sid.as_deref(),
+            &claims.sub,
+            claims.iat,
+            crate::control::security::revocation::utc_now(),
+        )
+    }
+
+    pub(crate) fn check_verified_jwt_active(
+        &self,
+        verified: &VerifiedJwtClaims,
+    ) -> Result<(), JwtError> {
+        self.check_not_expired(verified)?;
+        if let Some(provider_name) = verified.static_provider() {
+            self.check_provider_not_revoked(provider_name, verified.claims())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revocation_index(
+        &self,
+        provider_name: &str,
+    ) -> Option<&crate::control::security::revocation::RevocationIndexHandle> {
+        self.revocations.get(provider_name)
+    }
+}
+
+/// Fail-closed per-request liveness check for retained [`VerifiedJwtClaims`].
+///
+/// Returns `Err(Error::SessionTokenRevoked)` when a provider revocation feed
+/// covers the token or is fail-closed unavailable, and
+/// `Err(Error::SessionTokenExpired)` when `registry` is absent or time
+/// validation fails.
+pub(crate) fn check_verified_jwt_active(
+    registry: Option<&JwksRegistry>,
+    verified: &VerifiedJwtClaims,
+) -> crate::Result<()> {
+    let Some(registry) = registry else {
+        return Err(crate::Error::SessionTokenExpired);
+    };
+    registry
+        .check_verified_jwt_active(verified)
+        .map_err(|err| match err {
+            JwtError::Revoked | JwtError::RevocationUnavailable => {
+                crate::Error::SessionTokenRevoked
+            }
+            _ => crate::Error::SessionTokenExpired,
+        })
 }
 
 #[cfg(test)]
@@ -184,6 +268,9 @@ mod tests {
             iss: String::new(),
             aud: Vec::new(),
             user_id: 1,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra: std::collections::HashMap::new(),
         }
@@ -207,7 +294,7 @@ mod tests {
             .await
             .expect("registry with no configured providers must still initialize");
         let now = now_secs();
-        let expired = VerifiedJwtClaims(claims(now - 2_000, now - 1_000));
+        let expired = VerifiedJwtClaims::new_for_test(claims(now - 2_000, now - 1_000));
 
         assert_eq!(registry.check_not_expired(&expired), Err(JwtError::Expired));
     }
@@ -221,7 +308,7 @@ mod tests {
             .await
             .expect("registry with no configured providers must still initialize");
         let now = now_secs();
-        let valid = VerifiedJwtClaims(claims(now - 10, now + 3_600));
+        let valid = VerifiedJwtClaims::new_for_test(claims(now - 10, now + 3_600));
 
         assert_eq!(registry.check_not_expired(&valid), Ok(()));
     }
@@ -348,7 +435,7 @@ mod tests {
         .await
         .expect("registry with no configured providers must still initialize");
         let now = now_secs();
-        let just_expired = VerifiedJwtClaims(claims(now - 200, now - 60));
+        let just_expired = VerifiedJwtClaims::new_for_test(claims(now - 200, now - 60));
 
         assert_eq!(registry.check_not_expired(&just_expired), Ok(()));
         assert!(registry.session_expiry_ms(&just_expired) > now * 1_000);
@@ -371,7 +458,7 @@ mod tests {
         .expect("registry with no configured providers must still initialize");
         let now = now_secs();
         // Expired 60s ago: within the 120s skew tolerance, so still accepted.
-        let just_expired = VerifiedJwtClaims(claims(now - 200, now - 60));
+        let just_expired = VerifiedJwtClaims::new_for_test(claims(now - 200, now - 60));
 
         assert_eq!(registry.check_not_expired(&just_expired), Ok(()));
     }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::control::change_stream::{CursorStep, LiveSubscriptionSet, Subscription};
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::jwks::registry::VerifiedJwtClaims;
 use crate::control::server::shared::ddl::neutral::change_read_gate::{
     current_delivery_identity, gate_change_collection,
 };
@@ -51,11 +52,10 @@ pub(super) struct MessageContext<'a> {
     pub(super) database_id: DatabaseId,
     pub(super) trace_id: TraceId,
     pub(super) live_tx: &'a tokio::sync::mpsc::Sender<String>,
-    /// Real client socket address (`ip:port`), as extracted from the axum
-    /// `ConnectInfo<SocketAddr>` at upgrade time. Threaded through to
-    /// `execute_sql`'s admission gate so IP/CIDR blacklist checks apply to
-    /// this transport the same as pgwire/HTTP/native.
+    /// Real client socket address (`ip:port`), extracted from `PeerAddr` at upgrade time.
     pub(super) peer_addr: &'a str,
+    pub(super) verified_jwt: Option<&'a VerifiedJwtClaims>,
+    pub(super) session_id: &'a str,
 }
 
 /// Returns whether the connection has completed its one permitted resume auth.
@@ -74,6 +74,8 @@ pub(super) async fn process_message(
         trace_id,
         live_tx,
         peer_addr,
+        verified_jwt,
+        session_id,
     } = context;
     let req: serde_json::Value = match crate::util::bounded_json::from_str(text) {
         Ok(value) => value,
@@ -95,6 +97,17 @@ pub(super) async fn process_message(
             false,
         ),
         "auth" => {
+            if let Err(error) = admit_ws_message(
+                &shared,
+                identity,
+                database_id,
+                peer_addr,
+                verified_jwt,
+                session_id,
+                "stream_poll",
+            ) {
+                return (ws_error_from_gateway(&id, &error), false);
+            }
             resume_auth(
                 ResumeContext {
                     shared,
@@ -132,6 +145,8 @@ pub(super) async fn process_message(
                     sql,
                     trace_id,
                     peer_addr,
+                    verified_jwt,
+                    session_id,
                 ),
             )
             .await
@@ -149,6 +164,17 @@ pub(super) async fn process_message(
             (response, false)
         }
         "live" => {
+            if let Err(error) = admit_ws_message(
+                &shared,
+                identity,
+                database_id,
+                peer_addr,
+                verified_jwt,
+                session_id,
+                "stream_poll",
+            ) {
+                return (ws_error_from_gateway(&id, &error), false);
+            }
             let sql = req
                 .get("params")
                 .and_then(|params| params.get("sql"))
@@ -268,6 +294,29 @@ fn spawn_live_forwarder(
             }
         }
     });
+}
+
+fn admit_ws_message(
+    shared: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    peer_addr: &str,
+    verified_jwt: Option<&VerifiedJwtClaims>,
+    session_id: &str,
+    operation: &str,
+) -> crate::Result<()> {
+    let mut request_builder = crate::control::security::request_scope::RequestAuthScope::builder(
+        identity,
+        shared.auth_stores(),
+    )
+    .with_session_database(Some(database_id))
+    .with_optional_verified_jwt(verified_jwt);
+    if !session_id.is_empty() {
+        request_builder = request_builder.with_session_id(session_id);
+    }
+    let request = request_builder.build_for_client(peer_addr)?;
+    crate::control::server::session_auth::check_request_admission(shared, &request, operation)?;
+    Ok(())
 }
 
 async fn recheck_ws_collection(

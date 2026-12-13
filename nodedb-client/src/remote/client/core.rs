@@ -5,12 +5,15 @@
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
+use tokio_postgres::config::SslMode;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
+use super::super::tls::RustlsMakeTlsConnect;
 use crate::remote_parse::pg_value_to_value;
+use crate::tls::TlsConfig;
 
 /// Remote NodeDB client. Connects to an Origin instance over pgwire and
 /// translates `NodeDb` trait calls into SQL/DSL queries.
@@ -75,14 +78,51 @@ fn typed_rows(rows: &[tokio_postgres::Row]) -> NodeDbResult<Vec<Vec<Value>>> {
 impl NodeDbRemote {
     /// Connect to a NodeDB Origin instance.
     ///
+    /// Uses `RustlsMakeTlsConnect` with [`TlsConfig::default()`], preserving
+    /// `sslmode=disable` and `sslmode=prefer` compatibility.
+    ///
     /// `config` is a standard PostgreSQL connection string:
     /// `"host=localhost port=5432 user=app dbname=mydb"`
     pub async fn connect(config: &str) -> NodeDbResult<Self> {
-        let (client, connection) = tokio_postgres::connect(config, NoTls)
+        let tls = RustlsMakeTlsConnect::from_tls_config(&TlsConfig::default())?;
+        let (client, connection) = tokio_postgres::connect(config, tls)
             .await
             .map_err(|e| NodeDbError::sync_connection_failed(e.to_string()))?;
 
         // Spawn the connection handler — it runs in the background.
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                tracing::error!("pgwire connection error: {e}");
+            }
+        });
+
+        Ok(Self {
+            client: Arc::new(Mutex::new(client)),
+        })
+    }
+
+    /// Connect to a NodeDB Origin instance with explicit TLS configuration.
+    ///
+    /// Rejects `sslmode=disable` and forces `SslMode::Require` so the
+    /// connection never silently downgrades to cleartext.
+    pub async fn connect_tls(config: &str, tls: &TlsConfig) -> NodeDbResult<Self> {
+        let mut pg_config: tokio_postgres::Config = config
+            .parse()
+            .map_err(|e| NodeDbError::config(format!("invalid pgwire connection config: {e}")))?;
+
+        if pg_config.get_ssl_mode() == SslMode::Disable {
+            return Err(NodeDbError::config(
+                "connect_tls cannot be used with sslmode=disable",
+            ));
+        }
+        pg_config.ssl_mode(SslMode::Require);
+
+        let tls_connect = RustlsMakeTlsConnect::from_tls_config(tls)?;
+        let (client, connection) = pg_config
+            .connect(tls_connect)
+            .await
+            .map_err(|e| NodeDbError::sync_connection_failed(e.to_string()))?;
+
         tokio::spawn(async move {
             if let Err(e) = connection.await {
                 tracing::error!("pgwire connection error: {e}");
@@ -314,5 +354,146 @@ mod tests {
     fn remote_is_nodedb() {
         fn _accepts_dyn(_db: &dyn NodeDb) {}
         let _ = std::marker::PhantomData::<NodeDbRemote>;
+    }
+
+    trait AsyncRw: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+    impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncRw for T {}
+
+    fn make_test_acceptor(sans: Vec<String>) -> (String, tokio_rustls::TlsAcceptor) {
+        use std::sync::Arc;
+        use tokio_rustls::rustls;
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let ck = rcgen::generate_simple_self_signed(sans).expect("generate cert");
+        let key_der =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![ck.cert.der().clone()], key_der)
+        .expect("server config");
+        (
+            ck.cert.pem(),
+            tokio_rustls::TlsAcceptor::from(Arc::new(cfg)),
+        )
+    }
+
+    async fn spawn_mock_pgwire_server(
+        acceptor: Option<tokio_rustls::TlsAcceptor>,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Option<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (sni_tx, sni_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            // Read 8-byte pgwire SSLRequest: [len=8, code=80877103].
+            let mut ssl_req = [0u8; 8];
+            if tcp.read_exact(&mut ssl_req).await.is_err() {
+                return;
+            }
+            assert_eq!(ssl_req, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+
+            let (mut stream, sni) = if let Some(acc) = acceptor {
+                if tcp.write_all(b"S").await.is_err() || tcp.flush().await.is_err() {
+                    return;
+                }
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let sni = tls.get_ref().1.server_name().map(str::to_string);
+                (Box::new(tls) as Box<dyn AsyncRw>, sni)
+            } else {
+                if tcp.write_all(b"N").await.is_err() || tcp.flush().await.is_err() {
+                    return;
+                }
+                (Box::new(tcp) as Box<dyn AsyncRw>, None)
+            };
+            let _ = sni_tx.send(sni);
+
+            // Read StartupMessage: 4-byte length prefix then remaining bytes.
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).await.is_err() {
+                return;
+            }
+            let total_len = u32::from_be_bytes(len_buf) as usize;
+            let mut rest = vec![0u8; total_len.saturating_sub(4)];
+            if stream.read_exact(&mut rest).await.is_err() {
+                return;
+            }
+            // Send AuthenticationOk ('R', 8, 0) + ReadyForQuery ('Z', 5, 'I').
+            let mut ready = Vec::new();
+            ready.push(b'R');
+            ready.extend_from_slice(&8i32.to_be_bytes());
+            ready.extend_from_slice(&0i32.to_be_bytes());
+            ready.push(b'Z');
+            ready.extend_from_slice(&5i32.to_be_bytes());
+            ready.push(b'I');
+            let _ = stream.write_all(&ready).await;
+            let _ = stream.flush().await;
+            // Keep connection open briefly for client to complete connect().
+            let mut drain = [0u8; 16];
+            let _ = stream.read(&mut drain).await;
+        });
+
+        (port, sni_rx)
+    }
+
+    #[tokio::test]
+    async fn connect_tls_rejects_sslmode_disable() {
+        let err = NodeDbRemote::connect_tls(
+            "host=127.0.0.1 port=5432 sslmode=disable user=alice",
+            &crate::TlsConfig::default(),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("sslmode=disable must be rejected");
+        assert!(err.message().contains("sslmode=disable"));
+    }
+
+    #[tokio::test]
+    async fn connect_tls_handshake_and_sni_override() {
+        use std::io::Write;
+
+        let (pem, acceptor) = make_test_acceptor(vec!["db.internal.test".to_string()]);
+        let mut ca_file = tempfile::NamedTempFile::new().expect("temp ca");
+        ca_file.write_all(pem.as_bytes()).expect("write ca");
+
+        let (port, sni_rx) = spawn_mock_pgwire_server(Some(acceptor)).await;
+        let tls = crate::TlsConfig {
+            enabled: true,
+            ca_cert_path: Some(ca_file.path().to_path_buf()),
+            server_name: Some("db.internal.test".to_string()),
+            danger_accept_invalid_certs: false,
+        };
+        let conn_str = format!("host=127.0.0.1 port={port} user=alice");
+        let _remote = NodeDbRemote::connect_tls(&conn_str, &tls)
+            .await
+            .expect("TLS handshake with SNI override must succeed");
+        let observed_sni = sni_rx.await.expect("sni channel");
+        assert_eq!(observed_sni.as_deref(), Some("db.internal.test"));
+    }
+
+    #[tokio::test]
+    async fn connect_tls_refuses_downgrade_when_server_rejects_ssl() {
+        let (port, _sni_rx) = spawn_mock_pgwire_server(None).await;
+        // Even with sslmode=prefer in the conn string, connect_tls forces Require.
+        let conn_str = format!("host=127.0.0.1 port={port} sslmode=prefer user=alice");
+        let res = NodeDbRemote::connect_tls(&conn_str, &crate::TlsConfig::default()).await;
+        assert!(res.is_err(), "connect_tls must not downgrade on 'N'");
+
+        // Plain NodeDbRemote::connect remains backward-compatible with sslmode=prefer -> 'N'.
+        let (port2, _sni_rx2) = spawn_mock_pgwire_server(None).await;
+        let conn_str2 = format!("host=127.0.0.1 port={port2} sslmode=prefer user=alice");
+        let ok = NodeDbRemote::connect(&conn_str2).await;
+        assert!(ok.is_ok(), "connect with sslmode=prefer falls back cleanly");
     }
 }

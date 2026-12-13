@@ -39,5 +39,7 @@ pub mod targets;
 pub mod validate;
 pub mod verified;
 
+pub use routing::{UnifiedProvider, select_unified_provider};
 pub use state::JwksRegistry;
+pub(crate) use validate::check_verified_jwt_active;
 pub use verified::VerifiedJwtClaims;

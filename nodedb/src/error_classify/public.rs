@@ -432,6 +432,9 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         Error::SessionTokenExpired => {
             NodeDbError::auth_expired("session closed: OIDC token expired")
         }
+        Error::SessionTokenRevoked => {
+            NodeDbError::auth_expired("session closed: OIDC token revoked")
+        }
         Error::SessionKilledByAdmin => {
             NodeDbError::bad_request("session terminated by administrator".to_owned())
         }

@@ -70,6 +70,10 @@ pub(crate) fn native_error_fields(e: &crate::Error) -> NativeErrorFields {
             nodedb_types::error::sqlstate::AUTH_TOKEN_EXPIRED.0,
             "OIDC bearer token expired; re-authenticate with a fresh Auth request".into(),
         ),
+        crate::Error::SessionTokenRevoked => (
+            nodedb_types::error::sqlstate::AUTH_TOKEN_EXPIRED.0,
+            "OIDC bearer token revoked; re-authenticate with a fresh Auth request".into(),
+        ),
         // A cross-shard Calvin OCC abort is a serialization failure (40001) —
         // the client should retry the whole transaction.
         crate::Error::CalvinSerializationConflict => (

@@ -186,6 +186,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
+        | crate::Error::SessionTokenRevoked
         | crate::Error::SessionKilledByAdmin
         | crate::Error::SessionUserDropped
         | crate::Error::OidcProviderTenantUnavailable { .. }

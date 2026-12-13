@@ -322,11 +322,11 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::WalReadOnly { .. } => Self::ResourcesExhausted,
             // Class `28` has no Data-Plane code. The nearest is the access
             // refusal, which keeps it a client error the client cannot retry.
-            e @ (crate::Error::BackupKeyMismatch | crate::Error::SessionTokenExpired) => {
-                Self::RejectedAuthz {
-                    resource: e.to_string(),
-                }
-            }
+            e @ (crate::Error::BackupKeyMismatch
+            | crate::Error::SessionTokenExpired
+            | crate::Error::SessionTokenRevoked) => Self::RejectedAuthz {
+                resource: e.to_string(),
+            },
             // `42704` and `55000`, as the Control Plane gives them.
             crate::Error::UndefinedObject { kind, name } => Self::UndefinedObject {
                 object: format!("{kind} \"{name}\""),

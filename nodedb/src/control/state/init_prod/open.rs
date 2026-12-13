@@ -364,6 +364,7 @@ mod tests {
             current_database: None,
             token_expiry_ms: None,
             api_key_id: None,
+            token_claims: None,
         };
         state.session_registry.register("s1", &params).expect("s1");
         state.session_registry.register("s2", &params).expect("s2");

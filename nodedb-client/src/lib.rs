@@ -44,6 +44,9 @@ mod document_identity;
 #[cfg(any(feature = "native", feature = "remote"))]
 mod search_sql;
 
+#[cfg(any(feature = "native", feature = "remote"))]
+mod tls;
+
 #[cfg(feature = "remote")]
 mod pg_cell;
 #[cfg(feature = "remote")]
@@ -57,6 +60,9 @@ pub mod native;
 pub use capabilities::Capabilities;
 pub use traits::{NodeDb, NodeDbGraph};
 
+#[cfg(any(feature = "native", feature = "remote"))]
+pub use tls::TlsConfig;
+
 #[cfg(feature = "remote")]
 pub use remote::NodeDbRemote;
 
@@ -64,6 +70,8 @@ pub use remote::NodeDbRemote;
 pub use native::builder::ConnectionBuilder;
 #[cfg(feature = "native")]
 pub use native::client::NativeClient;
+#[cfg(feature = "native")]
+pub use native::token_provider::TokenProvider;
 
 // Re-export core types so users only need `nodedb-client` in their Cargo.toml.
 pub use nodedb_types::error::{NodeDbError, NodeDbResult};

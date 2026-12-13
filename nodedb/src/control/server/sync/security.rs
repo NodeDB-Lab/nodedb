@@ -31,6 +31,7 @@ use crate::control::security::audit::{
     AuditAuth, AuditEvent, AuditLog, AuditRecordInput, record_concurrent,
 };
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::jwks::registry::VerifiedJwtClaims;
 use crate::control::server::session_auth::authenticate_bearer_jwt;
 use crate::control::state::SharedState;
 
@@ -45,6 +46,7 @@ pub enum UpgradeAuthResult {
     /// Authentication succeeded; session may proceed.
     Authenticated {
         identity: Box<AuthenticatedIdentity>,
+        verified_jwt: Box<VerifiedJwtClaims>,
         /// Seconds until token expires (for refresh scheduling).
         expires_in_secs: u64,
     },
@@ -66,11 +68,12 @@ pub async fn validate_upgrade_token(
         None => None,
     };
     match verified {
-        Some((identity, _claims)) => UpgradeAuthResult::Authenticated {
+        Some((identity, claims)) => UpgradeAuthResult::Authenticated {
             expires_in_secs: identity
                 .token_expiry_ms
                 .map_or(0, |expiry_ms| remaining_secs(expiry_ms, now_epoch_ms())),
             identity: Box::new(identity),
+            verified_jwt: Box::new(claims),
         },
         None => UpgradeAuthResult::Rejected {
             reason: INVALID_BEARER_TOKEN,

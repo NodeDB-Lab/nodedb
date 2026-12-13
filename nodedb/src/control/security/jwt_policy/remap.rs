@@ -123,6 +123,9 @@ mod tests {
             iss: "https://idp.example.com".into(),
             aud: vec!["nodedb".into()],
             user_id: 7,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra: extra
                 .into_iter()

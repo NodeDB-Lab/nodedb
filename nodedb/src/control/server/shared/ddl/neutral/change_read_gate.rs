@@ -67,10 +67,11 @@ pub fn current_delivery_identity(
     {
         return None;
     }
-    if matches!(
-        state.auth_users.get_status(&scoped_key),
-        Some(AuthStatus::Suspended | AuthStatus::Banned)
-    ) {
+    if state
+        .auth_users
+        .get_status(&scoped_key)
+        .is_some_and(AuthStatus::is_blocked)
+    {
         return None;
     }
     for org_id in state.orgs.orgs_for_user(&entry_id) {

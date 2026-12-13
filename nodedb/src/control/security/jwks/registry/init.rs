@@ -4,12 +4,17 @@
 //! startup (falling back to the disk cache), then spawn the periodic
 //! refresh task.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config::auth::JwtAuthConfig;
-use crate::control::security::egress::EgressPolicy;
+use crate::control::security::egress::{EgressPolicy, url_host_for_log};
 use crate::control::security::jwks::cache::JwksCache;
 use crate::control::security::jwks::fetch;
+use crate::control::security::revocation::{
+    RevocationIndexHandle, RevocationPoller, spawn_revocation_poll_loop,
+};
+use crate::control::security::sessions::SessionRegistry;
 
 use super::cache_identity::static_cache_identity;
 use super::state::JwksRegistry;
@@ -58,12 +63,48 @@ impl JwksRegistry {
             statics,
         )));
 
+        let mut revocations = HashMap::new();
+        let mut revocation_pollers = Vec::new();
+        for provider in &config.providers {
+            if let Some(revocation_url) = &provider.revocation_url {
+                let index = RevocationIndexHandle::new(
+                    provider.revocation_poll_secs,
+                    provider.revocation_fail_closed,
+                );
+                let mut poller = RevocationPoller::new(
+                    provider.name.clone(),
+                    revocation_url.clone(),
+                    provider.revocation_poll_secs,
+                    index.clone(),
+                    Arc::clone(&policy),
+                )
+                .map_err(|err| crate::Error::Config {
+                    detail: format!(
+                        "auth.jwt provider '{}' revocation client init failed: {err}",
+                        provider.name
+                    ),
+                })?;
+                if let Err(err) = poller.poll_once(None).await {
+                    tracing::warn!(
+                        provider = %provider.name,
+                        host = %url_host_for_log(revocation_url),
+                        error = err.category(),
+                        "initial revocation feed poll failed"
+                    );
+                }
+                revocations.insert(provider.name.clone(), index);
+                revocation_pollers.push(poller);
+            }
+        }
+
         Ok(Self {
             providers: config.providers.clone(),
             cache,
             config,
             policy,
             targets,
+            revocations,
+            revocation_pollers: parking_lot::Mutex::new(revocation_pollers),
         })
     }
 
@@ -87,5 +128,19 @@ impl JwksRegistry {
             crate::control::shutdown::ShutdownPhase::DrainingControlPlane,
             move |shutdown| fetch::run_refresh_loop(targets, cache, refresh_secs, policy, shutdown),
         );
+    }
+
+    /// Start background revocation feed polling for each static provider that
+    /// configured `revocation_url`.
+    pub fn spawn_revocation_poll_loop(
+        &self,
+        session_registry: Arc<SessionRegistry>,
+        registry: &crate::control::shutdown::LoopRegistry,
+        shutdown: &crate::control::shutdown::ShutdownWatch,
+    ) {
+        let pollers = std::mem::take(&mut *self.revocation_pollers.lock());
+        for poller in pollers {
+            spawn_revocation_poll_loop(poller, Arc::clone(&session_registry), registry, shutdown);
+        }
     }
 }

@@ -11,8 +11,7 @@ mod response;
 mod send;
 mod state;
 mod stream;
-mod tls;
 
+pub use crate::tls::TlsConfig;
 pub(crate) use response::check_error;
 pub use state::NativeConnection;
-pub use tls::TlsConfig;

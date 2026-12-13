@@ -122,10 +122,12 @@ impl LeaseTable {
         lease: Duration,
     ) -> RenewDecision {
         let record = self.holders.entry(node_id).or_default();
-        record.coverage = coverage
-            .iter()
-            .map(|report| (report.group_id, report.through))
-            .collect();
+        record.coverage.clear();
+        record.coverage.extend(
+            coverage
+                .iter()
+                .map(|report| (report.group_id, report.through)),
+        );
         let covered = self
             .floors
             .iter()
@@ -154,6 +156,15 @@ impl LeaseTable {
     /// Whether the lease of `node_id` is pinned.
     pub fn is_pinned(&self, node_id: u64) -> bool {
         self.pinned == Some(node_id)
+    }
+
+    /// Whether `node_id`'s latest recorded renewal covers every target.
+    pub fn holder_covers(&self, node_id: u64, targets: &[GroupCoverage]) -> bool {
+        self.holders.get(&node_id).is_some_and(|record| {
+            targets
+                .iter()
+                .all(|target| record.covers(target.group_id, target.through))
+        })
     }
 
     /// Every group whose floor `coverage` does not reach, as
@@ -408,5 +419,19 @@ mod tests {
             table.barrier(&target, starved, LEASE),
             BarrierState::Released
         );
+    }
+
+    #[test]
+    fn holder_covers_reflects_latest_reported_coverage() {
+        let start = Instant::now();
+        let mut table = settled_table(start);
+        let target = [cover(0, 12)];
+        assert!(!table.holder_covers(1, &target));
+
+        table.renew(1, &[cover(0, 11)], start, LEASE);
+        assert!(!table.holder_covers(1, &target));
+
+        table.renew(1, &[cover(0, 12)], start, LEASE);
+        assert!(table.holder_covers(1, &target));
     }
 }

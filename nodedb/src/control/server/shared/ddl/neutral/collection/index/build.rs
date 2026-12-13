@@ -7,23 +7,38 @@
 //! transaction the statement buffers the `Building` entry and defers this to
 //! COMMIT, so a ROLLBACK leaves no index entry behind.
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::security::catalog::IndexBuildState;
 use crate::control::server::shared::session::ddl_effect::SecondaryIndexBuild;
 use crate::control::state::SharedState;
 
 use super::super::super::super::result::DdlError;
-use super::commit::commit_collection_mutation;
 
 /// Backfill `build` on every replica and flip it to `Ready`.
 ///
-/// A collection that no longer carries the index by name is skipped: the
-/// same transaction dropped it before COMMIT. UNIQUE violations surface as
-/// SQLSTATE 23505 and leave the index `Building`, so a later `DROP INDEX`
-/// removes it after the data is fixed.
+/// Used by deferred transactional DDL at COMMIT; autocommit `CREATE INDEX`
+/// calls [`backfill_secondary_index`] and [`mark_ready`] directly.
 pub(crate) async fn build_secondary_index(
     state: &SharedState,
     build: &SecondaryIndexBuild,
 ) -> Result<(), DdlError> {
+    if !backfill_secondary_index(state, build).await? {
+        return Ok(());
+    }
+    mark_ready(state, build).await
+}
+
+/// Backfill `build` on every replica without flipping the catalog descriptor
+/// to `Ready`. Returns `Ok(true)` if the backfill ran, or `Ok(false)` when the
+/// collection or index no longer exists.
+///
+/// UNIQUE violations surface as SQLSTATE 23505 and leave the index `Building`,
+/// so a later `DROP INDEX` removes it after the data is fixed.
+pub(crate) async fn backfill_secondary_index(
+    state: &SharedState,
+    build: &SecondaryIndexBuild,
+) -> Result<bool, DdlError> {
     let SecondaryIndexBuild {
         tenant_id,
         database_id,
@@ -42,7 +57,7 @@ pub(crate) async fn build_secondary_index(
         .map_err(|e| DdlError::from_error(&e))?
         .filter(|coll| coll.indexes.iter().any(|i| &i.name == index_name))
     else {
-        return Ok(());
+        return Ok(false);
     };
 
     // A key-value collection's rows live in the KV engine, which keeps its
@@ -58,7 +73,7 @@ pub(crate) async fn build_secondary_index(
             },
         )?;
         super::kv_index::register_kv_index(state, tenant_id, database_id, &coll, &field).await?;
-        return mark_ready(state, build).await;
+        return Ok(true);
     }
 
     // The build proposal carries this node's metadata floor, so each replica
@@ -92,7 +107,7 @@ pub(crate) async fn build_secondary_index(
     )
     .await?;
 
-    mark_ready(state, build).await
+    Ok(true)
 }
 
 /// The path as the statement named it: an array path keeps its `[]` suffix.
@@ -104,25 +119,33 @@ fn build_path(extraction_path: &str, is_array: bool) -> String {
     }
 }
 
-/// Flip the built index to `Ready` on a fresh read, so a concurrent mutation
-/// of the collection is folded in before the index vector is rewritten. A
-/// collection dropped meanwhile has no index left to flip.
-async fn mark_ready(state: &SharedState, build: &SecondaryIndexBuild) -> Result<(), DdlError> {
-    let catalog = state.credentials.catalog();
-    if let Some(mut ready_coll) = catalog
-        .get_collection(
-            build.database_id,
-            build.tenant_id.as_u64(),
-            &build.collection,
-        )
-        .map_err(|e| DdlError::from_error(&e))?
-    {
+/// Flip the built index to `Ready` on a fresh read under the DDL preparation
+/// lock, so a concurrent mutation of the collection is folded in before the
+/// index vector is rewritten. A collection or index dropped meanwhile leaves
+/// nothing to flip.
+pub(super) async fn mark_ready(
+    state: &SharedState,
+    build: &SecondaryIndexBuild,
+) -> Result<(), DdlError> {
+    propose_catalog_batch_async(state, |catalog| {
+        let Some(mut ready_coll) = catalog
+            .get_collection(
+                build.database_id,
+                build.tenant_id.as_u64(),
+                &build.collection,
+            )?
+            .filter(|c| c.indexes.iter().any(|i| i.name == build.index_name))
+        else {
+            return Ok(Vec::new());
+        };
         for idx in ready_coll.indexes.iter_mut() {
             if idx.name == build.index_name {
                 idx.state = IndexBuildState::Ready;
             }
         }
-        commit_collection_mutation(state, &ready_coll).await?;
-    }
+        Ok(vec![CatalogEntry::PutCollection(Box::new(ready_coll))])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
     Ok(())
 }

@@ -18,6 +18,7 @@ fn control_plane_samples() -> Vec<crate::Error> {
             descriptor: "orders".into(),
         },
         crate::Error::SessionTokenExpired,
+        crate::Error::SessionTokenRevoked,
         nodedb_types::NodeDbError::transaction_aborted().into(),
         nodedb_types::NodeDbError::no_active_transaction("SAVEPOINT").into(),
         nodedb_types::NodeDbError::unknown_savepoint("sp1").into(),

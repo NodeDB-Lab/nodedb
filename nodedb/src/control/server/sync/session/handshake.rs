@@ -170,7 +170,7 @@ impl SyncSession {
         // policy. Without `SharedState` there is no gate at all, so the token
         // is unverifiable and the handshake is refused rather than falling
         // through to the trust branch above.
-        let identity = match validate_upgrade_token(
+        let (identity, verified_jwt) = match validate_upgrade_token(
             shared.map(Arc::as_ref),
             &msg.jwt_token,
             &self.device_metadata.remote_addr,
@@ -178,7 +178,11 @@ impl SyncSession {
         )
         .await
         {
-            UpgradeAuthResult::Authenticated { identity, .. } => *identity,
+            UpgradeAuthResult::Authenticated {
+                identity,
+                verified_jwt,
+                ..
+            } => (*identity, *verified_jwt),
             UpgradeAuthResult::Rejected { reason } => {
                 warn!(
                     session = %self.session_id,
@@ -203,6 +207,7 @@ impl SyncSession {
         self.tenant_id = Some(identity.tenant_id);
         self.username = Some(identity.username.clone());
         self.identity = Some(identity.clone());
+        self.verified_jwt = Some(verified_jwt);
         self.authenticated = true;
         self.client_clock = msg.vector_clock.clone();
         self.subscribed_shapes = msg.subscribed_shapes.clone();
@@ -311,6 +316,7 @@ impl SyncSession {
             state,
             SessionBindRequest {
                 session_id: Some(self.session_id.clone()),
+                verified_jwt: self.verified_jwt.as_ref(),
                 ..SessionBindRequest::new(identity, "sync", &self.device_metadata.remote_addr)
             },
         )?;
@@ -338,6 +344,7 @@ impl SyncSession {
         self.tenant_id = None;
         self.username = None;
         self.identity = None;
+        self.verified_jwt = None;
         self.authenticated = false;
         self.binding = None;
         self.client_clock.clear();

@@ -3,12 +3,14 @@
 //! The `JwksRegistry` struct and the intermediate `DecodedToken` shared by
 //! every other file in this package.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config::auth::{JwtAuthConfig, JwtProviderConfig};
 use crate::control::security::egress::EgressPolicy;
 use crate::control::security::jwks::cache::JwksCache;
 use crate::control::security::jwt::JwtClaims;
+use crate::control::security::revocation::{RevocationIndexHandle, RevocationPoller};
 
 use super::header::JwtHeader;
 use super::targets::RefreshTargets;
@@ -25,6 +27,10 @@ pub struct JwksRegistry {
     /// The endpoints the refresh task fetches: static providers and every
     /// catalog provider registered on this node.
     pub(super) targets: Arc<parking_lot::RwLock<RefreshTargets>>,
+    /// Per-static-provider revocation feed index handles.
+    pub(super) revocations: HashMap<String, RevocationIndexHandle>,
+    /// Revocation pollers primed during `init` and moved into background tasks.
+    pub(super) revocation_pollers: parking_lot::Mutex<Vec<RevocationPoller>>,
 }
 
 /// JWT broken into its three base64url-encoded parts plus the decoded

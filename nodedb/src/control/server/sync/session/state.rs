@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::jwks::registry::VerifiedJwtClaims;
 use crate::types::TenantId;
 
 use super::super::dlq::DeviceMetadata;
@@ -21,6 +22,8 @@ pub struct SyncSession {
     pub username: Option<String>,
     /// Full authenticated identity (set after handshake).
     pub identity: Option<AuthenticatedIdentity>,
+    /// Verified JWT proof retained for session revocation tracking.
+    pub verified_jwt: Option<VerifiedJwtClaims>,
     /// Whether the handshake completed successfully.
     pub authenticated: bool,
     /// The registry row and kill signal of the handshake's identity. A handshake
@@ -124,6 +127,7 @@ impl SyncSession {
             tenant_id: None,
             username: None,
             identity: None,
+            verified_jwt: None,
             authenticated: false,
             binding: None,
             client_clock: HashMap::new(),
@@ -187,5 +191,12 @@ impl SyncSession {
     /// Seconds since last activity.
     pub fn idle_secs(&self) -> u64 {
         self.last_activity.elapsed().as_secs()
+    }
+
+    /// Verified JWT claims retained for per-request liveness and revocation checks.
+    pub(crate) fn verified_jwt(
+        &self,
+    ) -> Option<&crate::control::security::jwks::registry::VerifiedJwtClaims> {
+        self.verified_jwt.as_ref()
     }
 }

@@ -148,6 +148,7 @@ async fn move_tenant_rows_are_readable_through_the_target_from_every_node() {
         current_database: None,
         token_expiry_ms: None,
         api_key_id: None,
+        token_claims: None,
     };
     let moved_sessions: Vec<_> = cluster
         .nodes

@@ -64,15 +64,29 @@ fn refresh_identity(
     session: &mut SyncSession,
     shared: &Option<Arc<SharedState>>,
 ) -> crate::Result<()> {
-    let (Some(state), Some(binding), Some(identity)) = (
-        shared.as_ref(),
-        session.binding.as_mut(),
-        session.identity.as_mut(),
-    ) else {
+    let Some(state) = shared.as_ref() else {
         return Ok(());
     };
-    binding.refresh(state, identity)?;
-    session.tenant_id = Some(identity.tenant_id);
+    if let (Some(binding), Some(identity)) = (session.binding.as_mut(), session.identity.as_mut()) {
+        binding.refresh(state, identity)?;
+        session.tenant_id = Some(identity.tenant_id);
+    } else {
+        return Ok(());
+    }
+    if let (Some(binding), Some(verified)) = (session.binding.as_ref(), session.verified_jwt())
+        && let Err(err) =
+            crate::control::server::session_auth::check_verified_jwt_active(state, verified)
+    {
+        let reason = if matches!(err, crate::Error::SessionTokenRevoked) {
+            crate::control::security::sessions::KillReason::TokenRevoked
+        } else {
+            crate::control::security::sessions::KillReason::TokenExpired
+        };
+        state
+            .session_registry
+            .kill_session_by_id(binding.session_id(), reason);
+        return Err(err);
+    }
     Ok(())
 }
 

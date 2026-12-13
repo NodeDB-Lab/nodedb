@@ -24,8 +24,20 @@ remote = [
     "base64",
     "bytes",
     "zerompk",
+    "tokio-rustls",
+    "rustls-pemfile",
+    "rustls-native-certs",
+    "sha2",
+    "x509-parser",
 ]
-native = ["tokio", "zerompk", "serde_json", "tokio-rustls", "rustls-pemfile"]
+native = [
+    "tokio",
+    "zerompk",
+    "serde_json",
+    "tokio-rustls",
+    "rustls-pemfile",
+    "rustls-native-certs",
+]
 
 [dependencies]
 nodedb-types = { workspace = true }
@@ -47,7 +59,12 @@ sonic-rs = { workspace = true }
 zerompk = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
 rust_decimal = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }

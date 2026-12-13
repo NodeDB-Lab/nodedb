@@ -285,6 +285,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::SessionIdleTimeout
             | Error::TxnSnapshotTooOld { .. }
             | Error::SessionTokenExpired
+            | Error::SessionTokenRevoked
             | Error::SessionKilledByAdmin
             | Error::SessionUserDropped
             | Error::OidcProviderTenantUnavailable { .. }

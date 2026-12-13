@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::control::gateway::core::QueryContext;
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::jwks::registry::VerifiedJwtClaims;
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::sequence::SessionSequenceAccess;
 use crate::control::server::response_shape::redaction::{QueryRedaction, redact_decoded_value};
@@ -78,11 +79,14 @@ pub async fn execute_sql(
         sql,
         trace_id,
         peer_addr,
+        None,
+        "",
     )
     .await
     .map_err(|error| error.into_crate_error(tenant_id))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_sql_rpc(
     shared: &Arc<SharedState>,
     query_ctx: &crate::control::planner::context::QueryContext,
@@ -91,6 +95,8 @@ pub(super) async fn execute_sql_rpc(
     sql: &str,
     trace_id: TraceId,
     peer_addr: &str,
+    verified_jwt: Option<&VerifiedJwtClaims>,
+    session_id: &str,
 ) -> Result<serde_json::Value, WsSqlError> {
     let tenant_id = identity.tenant_id;
     let emitter = ArcAuditEmitter(Arc::clone(&shared.audit));
@@ -106,9 +112,13 @@ pub(super) async fn execute_sql_rpc(
 
     // RPC-selected database is authoritative for RLS; passed as the session
     // database so `scope.database_id()` resolves to `database_id`.
-    let request = RequestAuthScope::builder(identity, shared.auth_stores())
+    let mut request_builder = RequestAuthScope::builder(identity, shared.auth_stores())
         .with_session_database(Some(database_id))
-        .build_for_client(peer_addr)?;
+        .with_optional_verified_jwt(verified_jwt);
+    if !session_id.is_empty() {
+        request_builder = request_builder.with_session_id(session_id);
+    }
+    let request = request_builder.build_for_client(peer_addr)?;
 
     // Admission gate runs before planning/dispatch. WebSocket has no headers for
     // `X-RateLimit-*`, so the outcome is discarded on success; a denial still fails closed.

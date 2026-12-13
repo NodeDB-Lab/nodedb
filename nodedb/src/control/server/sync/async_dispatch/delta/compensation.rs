@@ -172,6 +172,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
+        | crate::Error::SessionTokenRevoked
         | crate::Error::SessionKilledByAdmin
         | crate::Error::SessionUserDropped
         | crate::Error::OidcProviderTenantUnavailable { .. }

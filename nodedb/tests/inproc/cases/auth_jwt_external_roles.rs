@@ -84,6 +84,9 @@ async fn registry_for(jwks: String) -> JwksRegistry {
                 issuer: "https://static-idp.example/".into(),
                 audience: "nodedb-api".into(),
                 tenant_id: 42,
+                revocation_url: None,
+                revocation_poll_secs: 30,
+                revocation_fail_closed: false,
             }],
             ..JwtAuthConfig::default()
         },

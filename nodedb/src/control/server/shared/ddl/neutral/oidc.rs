@@ -216,6 +216,23 @@ pub async fn create_oidc_provider(
         }
     }
 
+    if let Some(jwks) = state.jwks_registry.as_ref()
+        && jwks.static_providers().iter().any(|p| {
+            p.issuer == issuer
+                && has_ambiguous_issuer_route(
+                    (!p.audience.is_empty()).then_some(p.audience.as_str()),
+                    audience,
+                )
+        })
+    {
+        return Err(DdlError::new(
+            "42710",
+            format!(
+                "OIDC provider issuer/audience route for issuer '{issuer}' conflicts with a configured static JWT provider"
+            ),
+        ));
+    }
+
     let stored_mappings: Vec<StoredClaimMappingRule> = claim_mappings
         .iter()
         .map(|cm| StoredClaimMappingRule {

@@ -142,6 +142,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::UserConnectionCapExceeded { .. }
         | Error::SessionIdleTimeout
         | Error::SessionTokenExpired
+        | Error::SessionTokenRevoked
         | Error::SessionKilledByAdmin
         | Error::SessionUserDropped
         | Error::OidcProviderTenantUnavailable { .. }

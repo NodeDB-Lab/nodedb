@@ -12,7 +12,7 @@ use nodedb_types::protocol::{
 };
 use nodedb_types::result::SubGraph;
 
-use super::core::NativeClient;
+use super::core::{NativeClient, with_pooled_conn};
 use crate::native::connection::check_error;
 use crate::sql_escape::quote_string_literal;
 
@@ -65,24 +65,27 @@ impl NativeClient {
         // stores it as a native tagged object, so every value keeps its exact
         // type. The document id is not an edge property.
         let properties = properties.map(|d| nodedb_types::Value::Object(d.fields));
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn
-            .send(
-                OpCode::EdgePut,
-                TextFields {
-                    collection: Some(collection.to_string()),
-                    from_node: Some(from.as_str().to_string()),
-                    to_node: Some(to.as_str().to_string()),
-                    edge_type: Some(edge_type.to_string()),
-                    properties,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        // A refused write must not be reported as an inserted edge: the id
-        // below is derived from the caller's own arguments and would look
-        // identical whether or not the server stored anything.
-        check_error(&resp)?;
+        // A refused write must not be reported as an inserted edge: check_error
+        // runs inside with_pooled_conn! before returning.
+        with_pooled_conn!(self, |conn| {
+            match conn
+                .send(
+                    OpCode::EdgePut,
+                    TextFields {
+                        collection: Some(collection.to_string()),
+                        from_node: Some(from.as_str().to_string()),
+                        to_node: Some(to.as_str().to_string()),
+                        edge_type: Some(edge_type.to_string()),
+                        properties: properties.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })?;
         EdgeId::try_first(from.clone(), to.clone(), edge_type)
             .map_err(|e| NodeDbError::storage(format!("invalid edge label: {e}")))
     }
@@ -98,21 +101,25 @@ impl NativeClient {
                 edge_id.seq
             )));
         }
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn
-            .send(
-                OpCode::EdgeDelete,
-                TextFields {
-                    collection: Some(collection.to_string()),
-                    from_node: Some(edge_id.src.as_str().to_string()),
-                    to_node: Some(edge_id.dst.as_str().to_string()),
-                    edge_type: Some(edge_id.label.clone()),
-                    edge_id: (!edge_id.edge_id.is_empty()).then(|| edge_id.edge_id.clone()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        check_error(&resp)
+        with_pooled_conn!(self, |conn| {
+            match conn
+                .send(
+                    OpCode::EdgeDelete,
+                    TextFields {
+                        collection: Some(collection.to_string()),
+                        from_node: Some(edge_id.src.as_str().to_string()),
+                        to_node: Some(edge_id.dst.as_str().to_string()),
+                        edge_type: Some(edge_id.label.clone()),
+                        edge_id: (!edge_id.edge_id.is_empty()).then(|| edge_id.edge_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })
     }
 
     /// One `EdgePutBatch` request. An empty slice writes nothing and sends
@@ -176,20 +183,28 @@ impl NativeClient {
         collection: &str,
         payload: Vec<u8>,
     ) -> NodeDbResult<u64> {
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn
-            .send(
-                op,
-                TextFields {
-                    collection: Some(collection.to_string()),
-                    payload: Some(payload),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        check_error(&resp)?;
-        resp.rows_affected.ok_or_else(|| {
-            NodeDbError::internal(format!("{op:?}: the server answered with no edge count"))
+        with_pooled_conn!(self, |conn| {
+            match conn
+                .send(
+                    op,
+                    TextFields {
+                        collection: Some(collection.to_string()),
+                        payload: Some(payload.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(resp) => {
+                    check_error(&resp)?;
+                    resp.rows_affected.ok_or_else(|| {
+                        NodeDbError::internal(format!(
+                            "{op:?}: the server answered with no edge count"
+                        ))
+                    })
+                }
+                Err(e) => Err(e),
+            }
         })
     }
 

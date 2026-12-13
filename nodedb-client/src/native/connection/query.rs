@@ -1,7 +1,7 @@
 //! Session-level RPCs: auth, ping, SQL/DDL execution, transactions, parameters.
 
-use nodedb_types::error::{NodeDbError, NodeDbResult};
-use nodedb_types::protocol::{AuthMethod, OpCode, ResponseStatus, TextFields};
+use nodedb_types::error::NodeDbResult;
+use nodedb_types::protocol::{AuthMethod, OpCode, TextFields};
 use nodedb_types::result::QueryResult;
 
 use super::NativeConnection;
@@ -29,13 +29,7 @@ impl NativeConnection {
             )
             .await?;
 
-        if resp.status == ResponseStatus::Error {
-            let msg = resp
-                .error
-                .map(|e| e.message)
-                .unwrap_or_else(|| "auth failed".into());
-            return Err(NodeDbError::authorization_denied(msg));
-        }
+        check_error(&resp)?;
 
         self.authenticated = true;
         Ok(())
@@ -44,10 +38,7 @@ impl NativeConnection {
     /// Send a ping and await the pong.
     pub async fn ping(&mut self) -> NodeDbResult<()> {
         let resp = self.send(OpCode::Ping, TextFields::default()).await?;
-        if resp.status == ResponseStatus::Error {
-            return Err(NodeDbError::internal("ping failed"));
-        }
-        Ok(())
+        check_error(&resp)
     }
 
     /// Execute a SQL query and return the result.
@@ -155,13 +146,7 @@ impl NativeConnection {
                 },
             )
             .await?;
-        if resp.status == ResponseStatus::Error {
-            let msg = resp
-                .error
-                .map(|e| e.message)
-                .unwrap_or_else(|| "show failed".into());
-            return Err(NodeDbError::internal(msg));
-        }
+        check_error(&resp)?;
         let value = resp
             .rows
             .and_then(|rows| rows.into_iter().next())

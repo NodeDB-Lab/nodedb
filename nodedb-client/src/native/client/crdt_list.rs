@@ -13,7 +13,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::protocol::{OpCode, TextFields};
 use nodedb_types::value::Value;
 
-use super::core::NativeClient;
+use super::core::{NativeClient, with_pooled_conn};
 use crate::native::connection::check_error;
 
 /// Narrow a `usize` index to the wire's `u64` representation.
@@ -115,9 +115,12 @@ impl NativeClient {
         fields: &Value,
     ) -> NodeDbResult<()> {
         let request = build_list_insert_fields(collection, document_id, list_path, index, fields)?;
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn.send(OpCode::CrdtListInsert, request).await?;
-        check_error(&resp)
+        with_pooled_conn!(self, |conn| {
+            match conn.send(OpCode::CrdtListInsert, request.clone()).await {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })
     }
 
     pub(super) async fn list_delete_impl(
@@ -128,9 +131,12 @@ impl NativeClient {
         index: usize,
     ) -> NodeDbResult<()> {
         let request = build_list_delete_fields(collection, document_id, list_path, index)?;
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn.send(OpCode::CrdtListDelete, request).await?;
-        check_error(&resp)
+        with_pooled_conn!(self, |conn| {
+            match conn.send(OpCode::CrdtListDelete, request.clone()).await {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })
     }
 
     pub(super) async fn list_move_impl(
@@ -143,9 +149,12 @@ impl NativeClient {
     ) -> NodeDbResult<()> {
         let request =
             build_list_move_fields(collection, document_id, list_path, from_index, to_index)?;
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn.send(OpCode::CrdtListMove, request).await?;
-        check_error(&resp)
+        with_pooled_conn!(self, |conn| {
+            match conn.send(OpCode::CrdtListMove, request.clone()).await {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })
     }
 }
 

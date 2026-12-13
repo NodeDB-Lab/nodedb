@@ -7,7 +7,7 @@ use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::protocol::{NativeResponse, OpCode, TextFields};
 
-use super::core::NativeClient;
+use super::core::{NativeClient, with_pooled_conn};
 use crate::document_identity::is_identity_cell;
 use crate::native::connection::check_error;
 
@@ -17,19 +17,22 @@ impl NativeClient {
         collection: &str,
         id: &str,
     ) -> NodeDbResult<Option<Document>> {
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn
-            .send(
-                OpCode::PointGet,
-                TextFields {
-                    collection: Some(collection.to_string()),
-                    document_id: Some(id.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-        point_get_response_to_document(collection, id, resp)
+        with_pooled_conn!(self, |conn| {
+            match conn
+                .send(
+                    OpCode::PointGet,
+                    TextFields {
+                        collection: Some(collection.to_string()),
+                        document_id: Some(id.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(resp) => point_get_response_to_document(collection, id, resp),
+                Err(e) => Err(e),
+            }
+        })
     }
 
     /// Replace the document's whole field set, creating it when absent.
@@ -85,21 +88,25 @@ impl NativeClient {
         valid_until_ms: Option<i64>,
     ) -> NodeDbResult<()> {
         let data = native_document_body(doc)?;
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn
-            .send(
-                OpCode::PointPut,
-                TextFields {
-                    collection: Some(collection.to_string()),
-                    document_id: Some(doc.id.clone()),
-                    data: Some(data),
-                    valid_from_ms,
-                    valid_until_ms,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        check_error(&resp)
+        with_pooled_conn!(self, |conn| {
+            match conn
+                .send(
+                    OpCode::PointPut,
+                    TextFields {
+                        collection: Some(collection.to_string()),
+                        document_id: Some(doc.id.clone()),
+                        data: Some(data.clone()),
+                        valid_from_ms,
+                        valid_until_ms,
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })
     }
 
     pub(super) async fn document_delete_impl(
@@ -107,18 +114,22 @@ impl NativeClient {
         collection: &str,
         id: &str,
     ) -> NodeDbResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        let resp = conn
-            .send(
-                OpCode::PointDelete,
-                TextFields {
-                    collection: Some(collection.to_string()),
-                    document_id: Some(id.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        check_error(&resp)
+        with_pooled_conn!(self, |conn| {
+            match conn
+                .send(
+                    OpCode::PointDelete,
+                    TextFields {
+                        collection: Some(collection.to_string()),
+                        document_id: Some(id.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })
     }
 }
 

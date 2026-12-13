@@ -234,6 +234,7 @@ mod tests {
                     current_database: None,
                     token_expiry_ms: None,
                     api_key_id: None,
+                    token_claims: None,
                 },
             )
             .expect("register")

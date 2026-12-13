@@ -158,10 +158,10 @@ fn creator_still_authorized(state: &SharedState, def: &ChangeStreamDef, event: &
     );
     if state.blacklist.check_user(&entry_id).is_some()
         || state.blacklist.check_user(&scoped_key).is_some()
-        || matches!(
-            state.auth_users.get_status(&scoped_key),
-            Some(AuthStatus::Suspended | AuthStatus::Banned)
-        )
+        || state
+            .auth_users
+            .get_status(&scoped_key)
+            .is_some_and(AuthStatus::is_blocked)
         || state
             .orgs
             .orgs_for_user(&entry_id)

@@ -164,22 +164,23 @@ impl NativeSession {
         // fail closed rather than silently downgrading to an identity-only
         // context (which would change query results / RLS grants with no
         // signal to the caller that their token expired).
-        if let Some(verified) = self.verified_jwt.as_ref() {
-            let expired = match self.state.jwks_registry.as_ref() {
-                Some(registry) => registry.check_not_expired(verified).is_err(),
-                // `verified_jwt` is only ever populated via
-                // `verify_bearer_token`, which requires `jwks_registry` to
-                // be `Some` — reaching `None` here means that invariant
-                // broke. Treat it the same as an expired token: fail closed
-                // rather than serve claims nothing can re-validate.
-                None => true,
-            };
-            if expired {
-                return SqlOutcome::Response(Box::new(dispatch::error_to_native(
-                    seq,
-                    &crate::Error::SessionTokenExpired,
-                )));
+        if let Some(verified) = self.verified_jwt.as_ref()
+            && let Err(e) = crate::control::server::session_auth::check_verified_jwt_active(
+                &self.state,
+                verified,
+            )
+        {
+            if let Some(binding) = self.binding.as_ref() {
+                let reason = if matches!(e, crate::Error::SessionTokenRevoked) {
+                    crate::control::security::sessions::KillReason::TokenRevoked
+                } else {
+                    crate::control::security::sessions::KillReason::TokenExpired
+                };
+                self.state
+                    .session_registry
+                    .kill_session_by_id(binding.session_id(), reason);
             }
+            return SqlOutcome::Response(Box::new(dispatch::error_to_native(seq, &e)));
         }
 
         // Build the single request-scoped auth contract for this request:

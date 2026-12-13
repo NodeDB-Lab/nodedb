@@ -135,6 +135,18 @@ pub struct JwtProviderConfig {
     /// This is deliberately required: it is a server-side binding, never a
     /// tenant selection supplied by untrusted JWT claims.
     pub tenant_id: u64,
+
+    /// Optional URL of the provider's revocation feed (`GET /v1/revocations`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_url: Option<String>,
+
+    /// Polling interval in seconds for the revocation feed (default: 30).
+    #[serde(default = "default_revocation_poll_secs")]
+    pub revocation_poll_secs: u64,
+
+    /// Reject tokens when the revocation feed is unprimed or stale.
+    #[serde(default)]
+    pub revocation_fail_closed: bool,
 }
 
 impl JwtProviderConfig {
@@ -164,6 +176,24 @@ impl JwtProviderConfig {
             .map_err(|e| crate::Error::Config {
                 detail: format!("auth.jwt provider '{}' has unsafe jwks_url: {e}", self.name),
             })?;
+        if let Some(revocation_url) = &self.revocation_url {
+            policy
+                .check_url(revocation_url)
+                .map_err(|e| crate::Error::Config {
+                    detail: format!(
+                        "auth.jwt provider '{}' has unsafe revocation_url: {e}",
+                        self.name
+                    ),
+                })?;
+            if self.revocation_poll_secs == 0 {
+                return Err(crate::Error::Config {
+                    detail: format!(
+                        "auth.jwt provider '{}' revocation_poll_secs must be greater than zero",
+                        self.name
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -245,6 +275,9 @@ fn default_max_token_lifetime() -> u64 {
 fn default_allowed_algorithms() -> Vec<String> {
     vec!["RS256".into(), "ES256".into()]
 }
+fn default_revocation_poll_secs() -> u64 {
+    30
+}
 fn default_true() -> bool {
     true
 }
@@ -318,5 +351,49 @@ mod tests {
             .validate(&crate::control::security::egress::EgressPolicy::strict())
             .expect_err("a mapping no reader consults must fail startup");
         assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn provider_revocation_defaults_and_validation() {
+        let strict = crate::control::security::egress::EgressPolicy::strict();
+        let cfg = jwt_section(
+            r#"
+            [[providers]]
+            name = "idp"
+            jwks_url = "https://auth.example.com/.well-known/jwks.json"
+            issuer = "https://auth.example.com"
+            audience = "nodedb"
+            tenant_id = 1
+            revocation_url = "https://auth.example.com/v1/revocations"
+            "#,
+        );
+        cfg.validate(&strict).expect("valid https revocation_url");
+        assert_eq!(cfg.providers[0].revocation_poll_secs, 30);
+        assert!(!cfg.providers[0].revocation_fail_closed);
+
+        let unsafe_url = jwt_section(
+            r#"
+            [[providers]]
+            name = "idp"
+            jwks_url = "https://auth.example.com/.well-known/jwks.json"
+            issuer = "https://auth.example.com"
+            tenant_id = 1
+            revocation_url = "http://auth.example.com/v1/revocations"
+            "#,
+        );
+        assert!(unsafe_url.validate(&strict).is_err());
+
+        let zero_poll = jwt_section(
+            r#"
+            [[providers]]
+            name = "idp"
+            jwks_url = "https://auth.example.com/.well-known/jwks.json"
+            issuer = "https://auth.example.com"
+            tenant_id = 1
+            revocation_url = "https://auth.example.com/v1/revocations"
+            revocation_poll_secs = 0
+            "#,
+        );
+        assert!(zero_poll.validate(&strict).is_err());
     }
 }

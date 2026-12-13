@@ -29,7 +29,7 @@
 //! Planning on this node then needs no lease that expires on the clock.
 
 use std::collections::HashSet;
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::future::try_join_all;
@@ -60,6 +60,9 @@ pub struct LeaderLeaseService {
     table: Mutex<Option<LeaseTable>>,
     /// Woken on every renewal and floor load, for waiting barriers.
     changed: Notify,
+    /// Shared with `run_renew_loop` so a barrier-blocked DDL wakes renewal
+    /// immediately instead of waiting out `timing.renew_every`.
+    renewal_wake: Arc<Notify>,
     /// One floor load at a time.
     floors_loading: tokio::sync::Mutex<()>,
     /// Rate limit of the withheld-renewal warning.
@@ -76,11 +79,16 @@ impl std::fmt::Debug for LeaderLeaseService {
 
 impl LeaderLeaseService {
     pub fn new(state: Weak<SharedState>, timing: LeaseTiming) -> Self {
+        let renewal_wake = state
+            .upgrade()
+            .map(|s| Arc::clone(s.authorization_fence.renewal_wake()))
+            .unwrap_or_else(|| Arc::new(Notify::new()));
         Self {
             state,
             timing,
             table: Mutex::new(None),
             changed: Notify::new(),
+            renewal_wake,
             floors_loading: tokio::sync::Mutex::new(()),
             withheld_warnings: WithheldWarnings::default(),
         }
@@ -282,6 +290,7 @@ impl LeaderLeaseService {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(req.timeout_ms);
         let reply_by = deadline + self.timing.leader_budget();
+        let mut last_wake: Option<Instant> = None;
         let timed_out = || AuthBarrierResponse {
             outcome: AuthBarrierOutcome::Timeout {
                 waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -299,20 +308,29 @@ impl LeaderLeaseService {
                 if Instant::now() >= deadline {
                     return timed_out();
                 }
-                tokio::time::sleep(self.timing.renew_every).await;
+                let wake = tokio::time::Instant::from_std(
+                    (Instant::now() + self.timing.renew_every).min(deadline),
+                );
+                tokio::time::sleep_until(wake).await;
+                if Instant::now() >= deadline {
+                    return timed_out();
+                }
                 continue;
             }
             let sole_voter = sole_voter_term(&state) == Some(term);
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let status = {
+            let (status, needs_local_renew) = {
                 let mut table = self.table();
                 match table.as_mut().filter(|t| t.term() == term) {
                     Some(table) => {
                         table.observe_sole_voter(sole_voter);
                         table.raise_floors(&req.targets);
-                        table.barrier(&req.targets, Instant::now(), self.timing.lease)
+                        let status = table.barrier(&req.targets, Instant::now(), self.timing.lease);
+                        let needs_local_renew = matches!(status, BarrierState::Waiting { .. })
+                            && !table.holder_covers(state.node_id, &req.targets);
+                        (status, needs_local_renew)
                     }
                     None => continue,
                 }
@@ -327,8 +345,23 @@ impl LeaderLeaseService {
                         Self::not_leader_barrier(Some(&state))
                     };
                 }
-                BarrierState::NotReady => tokio::time::sleep(self.timing.renew_every).await,
+                BarrierState::NotReady => {
+                    let wake = tokio::time::Instant::from_std(
+                        (Instant::now() + self.timing.renew_every).min(deadline),
+                    );
+                    tokio::time::sleep_until(wake).await;
+                }
                 BarrierState::Waiting { until } => {
+                    // Wake the local leader's renewal loop immediately when
+                    // its own coverage has not reached the targets yet, capped
+                    // at once per renewal interval so a stalled/withheld node
+                    // cannot ping-pong with `renew_lease`.
+                    if needs_local_renew
+                        && last_wake.is_none_or(|t| t.elapsed() >= self.timing.renew_every)
+                    {
+                        self.renewal_wake.notify_one();
+                        last_wake = Some(Instant::now());
+                    }
                     // A pinned holder releases the barrier by renewing, which
                     // wakes `notified`. A check every renewal interval also
                     // sees the pin end when a second voter joins.

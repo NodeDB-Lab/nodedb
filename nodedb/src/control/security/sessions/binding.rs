@@ -16,7 +16,10 @@ use crate::control::security::session_identity::rebuild_session_identity;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
-use super::registry::{AUTH_METHOD_OIDC, KillReason, SessionParams, SessionRegistry};
+use super::registry::{
+    AUTH_METHOD_OIDC, KillReason, SessionParams, SessionRegistry, SessionTokenClaims,
+};
+use crate::control::security::jwks::registry::VerifiedJwtClaims;
 
 /// The most characters of a statement `SHOW SESSIONS` shows.
 const STATEMENT_TEXT_CHARS: usize = 256;
@@ -29,6 +32,7 @@ pub struct SessionBindRequest<'a> {
     pub protocol: &'static str,
     pub peer_addr: &'a str,
     pub current_database: Option<DatabaseId>,
+    pub verified_jwt: Option<&'a VerifiedJwtClaims>,
 }
 
 impl<'a> SessionBindRequest<'a> {
@@ -43,6 +47,7 @@ impl<'a> SessionBindRequest<'a> {
             protocol,
             peer_addr,
             current_database: None,
+            verified_jwt: None,
         }
     }
 
@@ -102,6 +107,7 @@ pub fn bind_session(
         protocol,
         peer_addr,
         current_database,
+        verified_jwt,
     } = request;
     let session_id = match session_id {
         Some(session_id) => session_id,
@@ -122,6 +128,7 @@ pub fn bind_session(
             current_database,
             token_expiry_ms: identity.token_expiry_ms,
             api_key_id: identity.api_key_id.clone(),
+            token_claims: verified_jwt.map(SessionTokenClaims::from_verified),
         },
     )?;
     // From here every refusal drops the binding, which removes the row.
@@ -135,6 +142,12 @@ pub fn bind_session(
     };
     if !external && rebuild_session_identity(state, identity).is_none() {
         return Err(crate::Error::SessionUserDropped);
+    }
+    if let Some(verified) = verified_jwt {
+        crate::control::security::jwks::check_verified_jwt_active(
+            state.jwks_registry.as_deref(),
+            verified,
+        )?;
     }
     if let Some(database) = current_database {
         state
@@ -278,6 +291,11 @@ impl SessionBinding {
     /// Move the session's token expiry, after a token refresh.
     pub fn set_token_expiry_ms(&self, expiry_ms: u64) {
         self.registry.set_token_expiry(&self.session_id, expiry_ms);
+    }
+
+    /// Update the session's OIDC token claims after a token refresh.
+    pub fn set_token_claims(&self, claims: SessionTokenClaims) {
+        self.registry.set_token_claims(&self.session_id, claims);
     }
 
     /// Clear the mark of [`Self::set_statement`] and mark activity.

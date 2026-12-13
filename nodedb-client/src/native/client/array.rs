@@ -6,7 +6,7 @@
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::protocol::{ArrayCellWrite, ArrayPutBatch, MAX_FRAME_SIZE, OpCode, TextFields};
 
-use super::core::NativeClient;
+use super::core::{NativeClient, with_pooled_conn};
 use crate::native::connection::check_error;
 
 /// The payload size one request targets: three quarters of the frame cap,
@@ -31,7 +31,6 @@ impl NativeClient {
         if cells.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.pool.acquire().await?;
         let per_request = cells_per_request(&cells)?;
         let mut loaded = 0u64;
         let mut pending: Vec<&[ArrayCellWrite]> = cells.chunks(per_request).rev().collect();
@@ -48,16 +47,25 @@ impl NativeClient {
                 pending.push(head);
                 continue;
             }
-            let request = TextFields {
-                collection: Some(array.to_string()),
-                payload: Some(payload),
-                ..Default::default()
-            };
-            let resp = conn.send(OpCode::ArrayPutBatch, request).await?;
-            check_error(&resp)?;
-            loaded += resp.rows_affected.ok_or_else(|| {
-                NodeDbError::internal("ArrayPutBatch: the server answered with no row count")
+            let count = with_pooled_conn!(self, |conn| {
+                let request = TextFields {
+                    collection: Some(array.to_string()),
+                    payload: Some(payload.clone()),
+                    ..Default::default()
+                };
+                match conn.send(OpCode::ArrayPutBatch, request).await {
+                    Ok(resp) => {
+                        check_error(&resp)?;
+                        resp.rows_affected.ok_or_else(|| {
+                            NodeDbError::internal(
+                                "ArrayPutBatch: the server answered with no row count",
+                            )
+                        })
+                    }
+                    Err(e) => Err(e),
+                }
             })?;
+            loaded += count;
         }
         Ok(loaded)
     }

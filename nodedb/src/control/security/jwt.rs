@@ -118,6 +118,15 @@ pub struct JwtClaims {
     /// User ID (NodeDB-specific claim).
     #[serde(default)]
     pub user_id: u64,
+    /// JWT ID (`jti` claim).
+    #[serde(default)]
+    pub jti: Option<String>,
+    /// Session ID (`sid` claim).
+    #[serde(default)]
+    pub sid: Option<String>,
+    /// Token type discriminator (`token_use` claim).
+    #[serde(default)]
+    pub token_use: Option<String>,
     /// Legacy external superuser assertion.
     ///
     /// Parsed for compatibility and security telemetry, but never grants
@@ -208,24 +217,26 @@ impl JwtValidator {
     /// 4. Issuer/audience validation (if configured)
     /// 5. Map claims → `AuthenticatedIdentity`
     pub fn validate(&self, token: &str) -> Result<AuthenticatedIdentity, JwtError> {
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 3 {
+        let mut parts = token.split('.');
+        let (Some(header_b64), Some(payload_b64), Some(signature_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             return Err(JwtError::MalformedToken);
-        }
+        };
 
         // Decode header to determine algorithm.
-        let header_bytes = base64_url_decode(parts[0]).ok_or(JwtError::DecodingError)?;
+        let header_bytes = base64_url_decode(header_b64).ok_or(JwtError::DecodingError)?;
         let header: JwtHeader = crate::util::bounded_json::from_slice(&header_bytes)
             .map_err(|_| JwtError::InvalidClaims)?;
 
         // Decode payload (middle part). We verify signature separately.
-        let payload_bytes = base64_url_decode(parts[1]).ok_or(JwtError::DecodingError)?;
+        let payload_bytes = base64_url_decode(payload_b64).ok_or(JwtError::DecodingError)?;
         let claims: JwtClaims = crate::util::bounded_json::from_slice(&payload_bytes)
             .map_err(|_| JwtError::InvalidClaims)?;
 
         // Verify signature based on algorithm declared in header.
-        let signing_input = format!("{}.{}", parts[0], parts[1]);
-        let signature_bytes = base64_url_decode(parts[2]).ok_or(JwtError::DecodingError)?;
+        let signing_input = &token.as_bytes()[..header_b64.len() + 1 + payload_b64.len()];
+        let signature_bytes = base64_url_decode(signature_b64).ok_or(JwtError::DecodingError)?;
 
         let algorithm = self.config.algorithm.ok_or(JwtError::UnboundAlgorithm)?;
         if header.alg != algorithm.header_name() {
@@ -236,11 +247,7 @@ impl JwtValidator {
                 if self.config.hmac_secret.is_empty() {
                     return Err(JwtError::UnsupportedAlgorithm);
                 }
-                if !verify_hmac_sha256(
-                    &self.config.hmac_secret,
-                    signing_input.as_bytes(),
-                    &signature_bytes,
-                ) {
+                if !verify_hmac_sha256(&self.config.hmac_secret, signing_input, &signature_bytes) {
                     return Err(JwtError::InvalidSignature);
                 }
             }
@@ -250,7 +257,7 @@ impl JwtValidator {
                 }
                 if !verify_rsa_sha256(
                     &self.config.rsa_public_key_der,
-                    signing_input.as_bytes(),
+                    signing_input,
                     &signature_bytes,
                 ) {
                     return Err(JwtError::InvalidSignature);
@@ -381,6 +388,10 @@ pub enum JwtError {
     TokenLifetimeExceeded,
     #[error("JWT status claim carries a blocked value")]
     BlockedStatus,
+    #[error("JWT token has been revoked")]
+    Revoked,
+    #[error("JWT revocation feed is unavailable")]
+    RevocationUnavailable,
     #[error("JWT base64 decoding error")]
     DecodingError,
     #[error("JWT algorithm not supported or not configured")]
@@ -705,6 +716,9 @@ mod tests {
             iss: String::new(),
             aud: Vec::new(),
             user_id: 1,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra: std::collections::HashMap::new(),
         }
