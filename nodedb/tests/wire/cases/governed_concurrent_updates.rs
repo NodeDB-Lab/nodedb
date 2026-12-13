@@ -72,10 +72,9 @@ async fn race(case: Case) {
         acked += t.await.expect("task");
     }
     let rows = server.query_text(case.read).await.expect("read");
-    let seed: usize = 0;
     assert_eq!(
         rows,
-        vec![(acked * case.rows + seed).to_string()],
+        vec![(acked * case.rows).to_string()],
         "acknowledged updates must all land"
     );
 }
@@ -201,6 +200,7 @@ async fn delete_wins(
     // A delete that meets a concurrent write answers 40001 and asks for a
     // retry. It must be acknowledged within a bounded number of tries.
     let mut acknowledged = false;
+    let mut refusal = None;
     for _ in 0..50 {
         match client.simple_query(delete).await {
             Ok(_) => {
@@ -209,12 +209,19 @@ async fn delete_wins(
             }
             Err(e) => {
                 let retryable = e.as_db_error().is_some_and(|d| d.code().code() == "40001");
-                assert!(retryable, "delete refused with a non-retryable error: {e}");
+                if !retryable {
+                    refusal = Some(e.to_string());
+                    break;
+                }
             }
         }
     }
-    assert!(acknowledged, "delete was never acknowledged");
     handle.abort();
+    assert!(
+        refusal.is_none(),
+        "delete refused with a non-retryable error: {refusal:?}"
+    );
+    assert!(acknowledged, "delete was never acknowledged");
     for t in tasks {
         t.await.expect("task");
     }
