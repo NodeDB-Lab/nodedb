@@ -19,18 +19,10 @@ pub fn check_verified_jwt_active(
     state: &SharedState,
     verified: &VerifiedJwtClaims,
 ) -> crate::Result<()> {
-    let Some(registry) = state.jwks_registry.as_ref() else {
-        return Err(crate::Error::SessionTokenExpired);
-    };
-    registry
-        .check_verified_jwt_active(verified)
-        .map_err(|err| match err {
-            crate::control::security::jwt::JwtError::Revoked
-            | crate::control::security::jwt::JwtError::RevocationUnavailable => {
-                crate::Error::SessionTokenRevoked
-            }
-            _ => crate::Error::SessionTokenExpired,
-        })
+    crate::control::security::jwks::check_verified_jwt_active(
+        state.jwks_registry.as_deref(),
+        verified,
+    )
 }
 
 /// Authenticate a bearer JWT across static `[auth.jwt]` and catalog OIDC

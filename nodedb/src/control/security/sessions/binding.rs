@@ -144,7 +144,10 @@ pub fn bind_session(
         return Err(crate::Error::SessionUserDropped);
     }
     if let Some(verified) = verified_jwt {
-        crate::control::server::session_auth::check_verified_jwt_active(state, verified)?;
+        crate::control::security::jwks::check_verified_jwt_active(
+            state.jwks_registry.as_deref(),
+            verified,
+        )?;
     }
     if let Some(database) = current_database {
         state

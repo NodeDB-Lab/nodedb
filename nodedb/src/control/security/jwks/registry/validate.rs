@@ -228,6 +228,29 @@ impl JwksRegistry {
     }
 }
 
+/// Fail-closed per-request liveness check for retained [`VerifiedJwtClaims`].
+///
+/// Returns `Err(Error::SessionTokenRevoked)` when a provider revocation feed
+/// covers the token or is fail-closed unavailable, and
+/// `Err(Error::SessionTokenExpired)` when `registry` is absent or time
+/// validation fails.
+pub(crate) fn check_verified_jwt_active(
+    registry: Option<&JwksRegistry>,
+    verified: &VerifiedJwtClaims,
+) -> crate::Result<()> {
+    let Some(registry) = registry else {
+        return Err(crate::Error::SessionTokenExpired);
+    };
+    registry
+        .check_verified_jwt_active(verified)
+        .map_err(|err| match err {
+            JwtError::Revoked | JwtError::RevocationUnavailable => {
+                crate::Error::SessionTokenRevoked
+            }
+            _ => crate::Error::SessionTokenExpired,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
