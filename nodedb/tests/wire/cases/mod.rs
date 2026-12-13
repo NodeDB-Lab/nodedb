@@ -183,6 +183,7 @@ mod fts_declared_fields;
 mod fts_query_semantics;
 mod fts_read_body_format;
 mod function_security_e2e;
+mod governed_columnar_concurrent_update;
 mod graph_analytics_authorization;
 mod graph_bitemporal_document_cut;
 mod graph_bitemporal_node_identity;

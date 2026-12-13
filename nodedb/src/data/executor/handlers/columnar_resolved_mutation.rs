@@ -80,7 +80,7 @@ pub struct CheckedColumnarResolvedDelete<'a> {
     pub rls_filters: &'a [u8],
 }
 
-fn check_resolved_drift<'a>(
+pub(in crate::data::executor) fn check_resolved_drift<'a>(
     engine: &nodedb_columnar::MutationEngine,
     pks: impl ExactSizeIterator<Item = &'a Value>,
     expected_versions: Option<&[i64]>,
