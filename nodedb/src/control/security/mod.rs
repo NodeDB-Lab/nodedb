@@ -43,6 +43,7 @@ pub mod random;
 pub mod ratelimit;
 pub mod redaction;
 pub mod request_scope;
+pub mod revocation;
 pub mod risk;
 pub mod rls;
 pub mod role;

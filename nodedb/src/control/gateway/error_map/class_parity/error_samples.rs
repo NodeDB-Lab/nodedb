@@ -395,6 +395,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
         E::UserConnectionCapExceeded { cap: 2 },
         E::SessionIdleTimeout,
         E::SessionTokenExpired,
+        E::SessionTokenRevoked,
         E::SessionKilledByAdmin,
         E::SessionUserDropped,
         E::OidcProviderTenantUnavailable { tenant_id: 1 },

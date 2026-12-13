@@ -7,6 +7,9 @@ use std::time::Instant;
 
 use tracing::{info, warn};
 
+use crate::control::security::identity::AuthMethod;
+use crate::control::security::sessions::{KillReason, SessionTokenClaims};
+use crate::control::server::session_auth::check_verified_jwt_active;
 use crate::control::state::SharedState;
 
 use super::super::security::{
@@ -42,6 +45,15 @@ impl SyncSession {
     ) -> Option<SyncFrame> {
         self.last_activity = Instant::now();
 
+        if !self.authenticated
+            || self
+                .identity
+                .as_ref()
+                .is_none_or(|identity| !matches!(identity.auth_method, AuthMethod::OidcBearer))
+        {
+            return refusal_ack("token refresh requires an authenticated OIDC session");
+        }
+
         if msg.new_token.is_empty() {
             return refusal_ack("empty token");
         }
@@ -60,6 +72,7 @@ impl SyncSession {
         match validated {
             UpgradeAuthResult::Authenticated {
                 identity: new_identity,
+                verified_jwt: new_verified_jwt,
                 expires_in_secs,
             } => {
                 if let Some(current_tenant) = self.tenant_id
@@ -100,12 +113,36 @@ impl SyncSession {
                         return refusal_ack("database mismatch");
                     }
                 }
-                self.username = Some(new_identity.username.clone());
-                if let (Some(binding), Some(expiry_ms)) =
-                    (self.binding.as_ref(), new_identity.token_expiry_ms)
-                {
-                    binding.set_token_expiry_ms(expiry_ms);
+                if let Some(binding) = self.binding.as_ref() {
+                    let prev_claims = self
+                        .verified_jwt
+                        .as_ref()
+                        .map(SessionTokenClaims::from_verified);
+                    binding.set_token_claims(SessionTokenClaims::from_verified(&new_verified_jwt));
+                    if let Some(state) = shared.map(Arc::as_ref)
+                        && let Err(err) = check_verified_jwt_active(state, &new_verified_jwt)
+                    {
+                        if let Some(prev) = prev_claims {
+                            binding.set_token_claims(prev);
+                        }
+                        if matches!(err, crate::Error::SessionTokenRevoked) {
+                            state
+                                .session_registry
+                                .kill_session_by_id(binding.session_id(), KillReason::TokenRevoked);
+                        }
+                        warn!(
+                            session = %self.session_id,
+                            error = %err,
+                            "token refresh rejected after claim binding: new token is no longer active"
+                        );
+                        return refusal_ack("invalid bearer token");
+                    }
+                    if let Some(expiry_ms) = new_identity.token_expiry_ms {
+                        binding.set_token_expiry_ms(expiry_ms);
+                    }
                 }
+                self.username = Some(new_identity.username.clone());
+                self.verified_jwt = Some(*new_verified_jwt);
                 self.identity = Some(*new_identity);
                 info!(
                     session = %self.session_id,

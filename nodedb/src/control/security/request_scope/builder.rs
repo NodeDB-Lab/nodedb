@@ -280,6 +280,9 @@ mod tests {
             iss: "nodedb-auth".into(),
             aud: vec!["nodedb".into()],
             user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser,
             extra: HashMap::new(),
         }

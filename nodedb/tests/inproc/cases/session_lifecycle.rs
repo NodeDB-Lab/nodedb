@@ -94,6 +94,7 @@ async fn kill_session_by_id_signals_kill_tx() {
         current_database: Some(DatabaseId::DEFAULT),
         token_expiry_ms: None,
         api_key_id: None,
+        token_claims: None,
     };
     let mut kill_rx = state
         .session_registry

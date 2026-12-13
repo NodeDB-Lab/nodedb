@@ -157,6 +157,9 @@ mod tests {
             issuer: issuer.into(),
             audience: audience.into(),
             tenant_id,
+            revocation_url: None,
+            revocation_poll_secs: 30,
+            revocation_fail_closed: false,
         }
     }
 

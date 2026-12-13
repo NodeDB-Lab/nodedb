@@ -3,7 +3,7 @@
 //! A dense index per `crate::Error` variant.
 
 /// The number of `crate::Error` variants [`error_variant_index`] numbers.
-pub(super) const ERROR_VARIANT_COUNT: usize = 140;
+pub(super) const ERROR_VARIANT_COUNT: usize = 141;
 
 /// A dense index per `crate::Error` variant. Exhaustive, so a new variant
 /// fails to compile here until it gets an index, and
@@ -111,6 +111,7 @@ pub(crate) fn error_variant_index(err: &crate::Error) -> usize {
         E::UserConnectionCapExceeded { .. } => 139,
         E::SessionIdleTimeout => 93,
         E::SessionTokenExpired => 94,
+        E::SessionTokenRevoked => 140,
         E::SessionKilledByAdmin => 95,
         E::SessionUserDropped => 96,
         E::OidcProviderTenantUnavailable { .. } => 98,

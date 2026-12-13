@@ -587,6 +587,9 @@ mod tests {
             iss: "nodedb-auth".into(),
             aud: vec!["nodedb".into()],
             user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra,
         };
@@ -612,6 +615,9 @@ mod tests {
             iss: "nodedb-auth".into(),
             aud: vec!["nodedb".into()],
             user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra,
         };
@@ -637,6 +643,9 @@ mod tests {
             iss: "nodedb-auth".into(),
             aud: vec!["nodedb".into()],
             user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra,
         };
@@ -668,6 +677,9 @@ mod tests {
             iss: "nodedb-auth".into(),
             aud: vec!["nodedb".into()],
             user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra,
         };
@@ -886,6 +898,9 @@ mod tests {
             iss: "nodedb-auth".into(),
             aud: vec!["nodedb".into()],
             user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra: HashMap::from([("status".into(), status_val)]),
         };
@@ -961,6 +976,9 @@ mod tests {
             iss: "provider".into(),
             aud: vec!["nodedb".into()],
             user_id: 7,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra: HashMap::from([
                 ("groups".into(), serde_json::json!(["engineering"])),
@@ -997,6 +1015,9 @@ mod tests {
             iss: "https://issuer.example".into(),
             aud: vec!["nodedb".into()],
             user_id: 0,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra: HashMap::new(),
         };
@@ -1033,6 +1054,9 @@ mod tests {
             iss: "nodedb-auth".into(),
             aud: vec!["nodedb".into()],
             user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: true,
             extra: HashMap::new(),
         };
@@ -1074,6 +1098,9 @@ mod tests {
             iss: "nodedb-auth".into(),
             aud: vec!["nodedb".into()],
             user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra,
         };

@@ -276,6 +276,9 @@ mod tests {
             iss: "test-provider".into(),
             aud: vec!["nodedb".into()],
             user_id,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra,
         }

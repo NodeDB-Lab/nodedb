@@ -171,10 +171,14 @@ impl NativeSession {
             )
         {
             if let Some(binding) = self.binding.as_ref() {
-                self.state.session_registry.kill_session_by_id(
-                    binding.session_id(),
-                    crate::control::security::sessions::KillReason::TokenExpired,
-                );
+                let reason = if matches!(e, crate::Error::SessionTokenRevoked) {
+                    crate::control::security::sessions::KillReason::TokenRevoked
+                } else {
+                    crate::control::security::sessions::KillReason::TokenExpired
+                };
+                self.state
+                    .session_registry
+                    .kill_session_by_id(binding.session_id(), reason);
             }
             return SqlOutcome::Response(Box::new(dispatch::error_to_native(seq, &e)));
         }

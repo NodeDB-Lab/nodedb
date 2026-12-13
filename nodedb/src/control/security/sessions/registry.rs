@@ -33,6 +33,8 @@ pub enum KillReason {
     IdleTimeout,
     /// Session closed because the OIDC token expired.
     TokenExpired,
+    /// Session closed because the OIDC token was revoked.
+    TokenRevoked,
     /// Session killed by an administrator via `KILL SESSION` DDL.
     AdminKill,
 }
@@ -45,6 +47,7 @@ impl KillReason {
             Self::UserDropped => Some(crate::Error::SessionUserDropped),
             Self::IdleTimeout => Some(crate::Error::SessionIdleTimeout),
             Self::TokenExpired => Some(crate::Error::SessionTokenExpired),
+            Self::TokenRevoked => Some(crate::Error::SessionTokenRevoked),
             Self::AdminKill => Some(crate::Error::SessionKilledByAdmin),
         }
     }
@@ -108,6 +111,31 @@ impl std::fmt::Display for SessionCapExceeded {
 
 impl std::error::Error for SessionCapExceeded {}
 
+/// OIDC token claims retained on a live session for revocation-feed matching.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionTokenClaims {
+    pub token_jti: Option<String>,
+    pub token_sid: Option<String>,
+    pub token_sub: String,
+    pub token_iat: u64,
+    pub token_provider: Option<String>,
+}
+
+impl SessionTokenClaims {
+    pub fn from_verified(
+        verified: &crate::control::security::jwks::registry::VerifiedJwtClaims,
+    ) -> Self {
+        let claims = verified.claims();
+        Self {
+            token_jti: claims.jti.clone(),
+            token_sid: claims.sid.clone(),
+            token_sub: claims.sub.clone(),
+            token_iat: claims.iat,
+            token_provider: verified.static_provider().map(str::to_owned),
+        }
+    }
+}
+
 /// Parameters for registering a new session.
 pub struct SessionParams {
     pub user_id: u64,
@@ -125,6 +153,8 @@ pub struct SessionParams {
     pub token_expiry_ms: Option<u64>,
     /// The API key that authenticated the session.
     pub api_key_id: Option<String>,
+    /// OIDC token claims for revocation matching.
+    pub token_claims: Option<SessionTokenClaims>,
 }
 
 /// A registered session.
@@ -137,6 +167,8 @@ pub(super) struct RegisteredSession {
     pub(super) tenant_id: u64,
     /// The API key that authenticated the session.
     pub(super) api_key_id: Option<String>,
+    /// OIDC token claims for live-session revocation matching.
+    pub(super) token_claims: parking_lot::RwLock<Option<SessionTokenClaims>>,
     connected_at: u64,
     last_active: AtomicU64,
     /// Kill signal carrying the reason for termination.
@@ -216,6 +248,7 @@ impl SessionRegistry {
             auth_method: params.auth_method.clone(),
             tenant_id: params.tenant_id,
             api_key_id: params.api_key_id.clone(),
+            token_claims: parking_lot::RwLock::new(params.token_claims.clone()),
             connected_at: now,
             last_active: AtomicU64::new(now),
             kill_tx,
@@ -327,6 +360,14 @@ impl SessionRegistry {
         let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get(session_id) {
             s.token_expiry_ms.store(exp_ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Atomically replace the OIDC token claims tracked for a session (e.g. on token refresh).
+    pub fn set_token_claims(&self, session_id: &str, claims: SessionTokenClaims) {
+        let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get(session_id) {
+            *s.token_claims.write() = Some(claims);
         }
     }
 
@@ -502,6 +543,7 @@ mod tests {
             current_database: None,
             token_expiry_ms: None,
             api_key_id: None,
+            token_claims: None,
         }
     }
 

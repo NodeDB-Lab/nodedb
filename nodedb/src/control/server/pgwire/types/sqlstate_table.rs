@@ -268,6 +268,10 @@ pub(super) fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, St
         crate::Error::SessionTokenExpired => {
             ("ERROR", sqlstate::AUTH_TOKEN_EXPIRED.0, err.to_string())
         }
+        // The session's bearer token was revoked. The client re-authenticates.
+        crate::Error::SessionTokenRevoked => {
+            ("ERROR", sqlstate::AUTH_TOKEN_EXPIRED.0, err.to_string())
+        }
         crate::Error::CloneWriteRequiresMaterialize { .. } => (
             "ERROR",
             sqlstate::CLONE_WRITE_REQUIRES_MATERIALIZE.0,

@@ -213,6 +213,9 @@ async fn catalog_provider_does_not_reuse_static_provider_cache_entry() {
             issuer: "https://static-collision-idp.example/".into(),
             audience: "static-api".into(),
             tenant_id: 1,
+            revocation_url: None,
+            revocation_poll_secs: 30,
+            revocation_fail_closed: false,
         }],
         ..loopback_jwks_config()
     })
@@ -465,6 +468,9 @@ async fn create_oidc_provider_rejects_route_collision_with_static_provider() {
             issuer: issuer.into(),
             audience: "static-api".into(),
             tenant_id: 42,
+            revocation_url: None,
+            revocation_poll_secs: 30,
+            revocation_fail_closed: false,
         }],
         ..loopback_jwks_config()
     })
@@ -542,6 +548,9 @@ async fn unified_bearer_routing_works_across_http_and_native_and_rejects_cross_s
                 issuer: static_issuer.into(),
                 audience: "static-api".into(),
                 tenant_id: 42,
+                revocation_url: None,
+                revocation_poll_secs: 30,
+                revocation_fail_closed: false,
             },
             JwtProviderConfig {
                 name: "collide_static".into(),
@@ -549,6 +558,9 @@ async fn unified_bearer_routing_works_across_http_and_native_and_rejects_cross_s
                 issuer: collide_issuer.into(),
                 audience: "shared-api".into(),
                 tenant_id: 42,
+                revocation_url: None,
+                revocation_poll_secs: 30,
+                revocation_fail_closed: false,
             },
         ],
         ..loopback_jwks_config()

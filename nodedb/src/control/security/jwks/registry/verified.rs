@@ -6,11 +6,32 @@
 use crate::control::security::jwt::JwtClaims;
 
 /// Opaque proof that claims passed JWKS signature, route, and time validation.
-pub struct VerifiedJwtClaims(pub(super) JwtClaims);
+pub struct VerifiedJwtClaims {
+    pub(super) claims: JwtClaims,
+    pub(super) static_provider: Option<String>,
+}
 
 impl VerifiedJwtClaims {
+    pub(super) fn for_static_provider(claims: JwtClaims, provider_name: String) -> Self {
+        Self {
+            claims,
+            static_provider: Some(provider_name),
+        }
+    }
+
+    pub(super) fn for_catalog_provider(claims: JwtClaims) -> Self {
+        Self {
+            claims,
+            static_provider: None,
+        }
+    }
+
     pub(crate) fn claims(&self) -> &JwtClaims {
-        &self.0
+        &self.claims
+    }
+
+    pub(crate) fn static_provider(&self) -> Option<&str> {
+        self.static_provider.as_deref()
     }
 
     /// Test-only constructor: wraps already-"verified" claims without going
@@ -20,7 +41,21 @@ impl VerifiedJwtClaims {
     /// registry.
     #[cfg(test)]
     pub(crate) fn new_for_test(claims: JwtClaims) -> Self {
-        Self(claims)
+        Self {
+            claims,
+            static_provider: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_provider(
+        claims: JwtClaims,
+        provider_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            claims,
+            static_provider: Some(provider_name.into()),
+        }
     }
 }
 

@@ -167,6 +167,7 @@ impl NativeSession {
                     &self.state,
                     SessionBindRequest {
                         session_id: Some(auth_context.session_id.clone()),
+                        verified_jwt: verified_jwt.as_ref().map(|b| &b.claims),
                         ..SessionBindRequest::new(&identity, "native", &peer).in_database(db_id)
                     },
                 ) {

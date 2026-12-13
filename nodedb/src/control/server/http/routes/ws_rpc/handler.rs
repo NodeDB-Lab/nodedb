@@ -103,6 +103,7 @@ pub async fn ws_handler(
     let mut bind_req =
         SessionBindRequest::new(&identity, "websocket", &peer_addr).in_database(database_id);
     bind_req.session_id = verified_bearer.as_ref().map(|b| b.session_id.clone());
+    bind_req.verified_jwt = verified_bearer.as_ref().map(|b| &b.claims);
     let binding = match bind_session(&state.shared, bind_req) {
         Ok(binding) => binding,
         Err(error) => {
@@ -285,9 +286,14 @@ async fn serve_ws_connection(socket: WebSocket, state: AppState, session: WsSess
                         .ok()
                         .and_then(|req| req.get("id").cloned())
                         .unwrap_or(serde_json::Value::Null);
+                    let reason = if matches!(err, crate::Error::SessionTokenRevoked) {
+                        KillReason::TokenRevoked
+                    } else {
+                        KillReason::TokenExpired
+                    };
                     shared
                         .session_registry
-                        .kill_session_by_id(binding.session_id(), KillReason::TokenExpired);
+                        .kill_session_by_id(binding.session_id(), reason);
                     let frame = format::error_response(req_id, &err.to_string());
                     let _ = live_tx.send(frame).await;
                     break;

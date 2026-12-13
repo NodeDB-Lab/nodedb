@@ -212,6 +212,7 @@ async fn kill_user_sessions_names_one_principal_for_a_shared_number() {
                 current_database: None,
                 token_expiry_ms: None,
                 api_key_id: None,
+                token_claims: None,
             },
         )
         .expect("register");

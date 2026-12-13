@@ -183,6 +183,7 @@ pub(super) fn deterministic_refusal(
         | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
+        | crate::Error::SessionTokenRevoked
         | crate::Error::SessionKilledByAdmin
         | crate::Error::SessionUserDropped
         | crate::Error::OidcProviderTenantUnavailable { .. }

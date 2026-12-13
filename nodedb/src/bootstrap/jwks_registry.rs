@@ -30,6 +30,11 @@ pub async fn wire_jwks_registry(
     let registry =
         Arc::new(JwksRegistry::init(jwt_config, Arc::clone(state.remote_sources.egress())).await?);
     registry.spawn_refresh_loop(&state.loop_registry, &state.shutdown);
+    registry.spawn_revocation_poll_loop(
+        Arc::clone(&state.session_registry),
+        &state.loop_registry,
+        &state.shutdown,
+    );
     let catalog_providers = state.credentials.catalog().list_oidc_providers()?;
     registry.sync_catalog_providers(&catalog_providers);
     state.jwks_registry = Some(registry);

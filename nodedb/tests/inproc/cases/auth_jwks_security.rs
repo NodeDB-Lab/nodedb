@@ -74,6 +74,9 @@ fn single_provider_cfg(jwks_url: &str, issuer: &str) -> JwtAuthConfig {
             issuer: issuer.into(),
             audience: String::new(),
             tenant_id: 1,
+            revocation_url: None,
+            revocation_poll_secs: 30,
+            revocation_fail_closed: false,
         }],
         ..JwtAuthConfig::default()
     }
@@ -360,6 +363,9 @@ async fn registry_init_rejects_duplicate_static_provider_issuer_audience_routes(
                 issuer: "https://auth.example.com/".into(),
                 audience: "nodedb-api".into(),
                 tenant_id: 1,
+                revocation_url: None,
+                revocation_poll_secs: 30,
+                revocation_fail_closed: false,
             },
             JwtProviderConfig {
                 name: "tenant-b".into(),
@@ -367,6 +373,9 @@ async fn registry_init_rejects_duplicate_static_provider_issuer_audience_routes(
                 issuer: "https://auth.example.com/".into(),
                 audience: "nodedb-api".into(),
                 tenant_id: 2,
+                revocation_url: None,
+                revocation_poll_secs: 30,
+                revocation_fail_closed: false,
             },
         ],
         ..JwtAuthConfig::default()

@@ -11,8 +11,10 @@ use crate::control::state::SharedState;
 
 /// Fail-closed per-request liveness check for retained [`VerifiedJwtClaims`].
 ///
-/// Returns `Err(Error::SessionTokenExpired)` if `jwks_registry` is absent or
-/// `check_not_expired` fails.
+/// Returns `Err(Error::SessionTokenRevoked)` when a provider revocation feed
+/// covers the token or is fail-closed unavailable, and
+/// `Err(Error::SessionTokenExpired)` when `jwks_registry` is absent or time
+/// validation fails.
 pub fn check_verified_jwt_active(
     state: &SharedState,
     verified: &VerifiedJwtClaims,
@@ -21,8 +23,14 @@ pub fn check_verified_jwt_active(
         return Err(crate::Error::SessionTokenExpired);
     };
     registry
-        .check_not_expired(verified)
-        .map_err(|_| crate::Error::SessionTokenExpired)
+        .check_verified_jwt_active(verified)
+        .map_err(|err| match err {
+            crate::control::security::jwt::JwtError::Revoked
+            | crate::control::security::jwt::JwtError::RevocationUnavailable => {
+                crate::Error::SessionTokenRevoked
+            }
+            _ => crate::Error::SessionTokenExpired,
+        })
 }
 
 /// Authenticate a bearer JWT across static `[auth.jwt]` and catalog OIDC
@@ -104,6 +112,9 @@ mod tests {
             iss: "https://idp.example".into(),
             aud: vec!["nodedb".into()],
             user_id: 1,
+            jti: None,
+            sid: None,
+            token_use: None,
             is_superuser: false,
             extra: HashMap::new(),
         })
@@ -137,6 +148,105 @@ mod tests {
         assert!(matches!(
             check_verified_jwt_active(&state, &expired),
             Err(crate::Error::SessionTokenExpired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn check_verified_jwt_active_enforces_revocation_feed() {
+        let (mut state, _dir) = test_state();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let policy = Arc::new(
+            EgressPolicy::from_parts(
+                true,
+                &["localhost".into()],
+                &["127.0.0.0/8".into(), "::1/128".into()],
+            )
+            .expect("loopback policy"),
+        );
+        let cfg = crate::config::auth::JwtAuthConfig {
+            providers: vec![crate::config::auth::JwtProviderConfig {
+                name: "idp".into(),
+                jwks_url: format!("http://localhost:{port}/.well-known/jwks.json"),
+                issuer: "https://auth.example.com".into(),
+                audience: "nodedb".into(),
+                tenant_id: 1,
+                revocation_url: Some(format!("http://localhost:{port}/v1/revocations")),
+                revocation_poll_secs: 30,
+                revocation_fail_closed: true,
+            }],
+            ..crate::config::auth::JwtAuthConfig::default()
+        };
+        let registry = JwksRegistry::init(cfg, policy)
+            .await
+            .expect("init registry");
+        let handle = registry
+            .revocation_index("idp")
+            .expect("revocation index present")
+            .clone();
+        Arc::get_mut(&mut state).expect("sole owner").jwks_registry = Some(Arc::new(registry));
+
+        let now = now_secs();
+        let claims = VerifiedJwtClaims::new_for_test_with_provider(
+            JwtClaims {
+                sub: "alice".into(),
+                tenant_id: 1,
+                roles: Vec::new(),
+                exp: now + 3_600,
+                nbf: 0,
+                iat: now - 10,
+                iss: "https://auth.example.com".into(),
+                aud: vec!["nodedb".into()],
+                user_id: 1,
+                jti: Some("jti-rev".into()),
+                sid: None,
+                token_use: None,
+                is_superuser: false,
+                extra: HashMap::new(),
+            },
+            "idp",
+        );
+
+        // Unprimed + fail_closed => SessionTokenRevoked.
+        assert!(matches!(
+            check_verified_jwt_active(&state, &claims),
+            Err(crate::Error::SessionTokenRevoked)
+        ));
+
+        // Prime empty => active.
+        let now_dt = crate::control::security::revocation::utc_now();
+        handle.apply_at(
+            crate::control::security::revocation::Feed {
+                as_of: now_dt,
+                entries: Vec::new(),
+                next_cursor: None,
+                complete: true,
+            },
+            now_dt,
+        );
+        assert!(check_verified_jwt_active(&state, &claims).is_ok());
+
+        // Revoke jti-rev => SessionTokenRevoked.
+        handle.apply_at(
+            crate::control::security::revocation::Feed {
+                as_of: now_dt,
+                entries: vec![crate::control::security::revocation::FeedEntry {
+                    scope: crate::control::security::revocation::RevocationScope::Token {
+                        jti: "jti-rev".into(),
+                    },
+                    reason: "compromised".into(),
+                    revoked_at: now_dt,
+                    expires_at: now_dt + chrono::Duration::minutes(15),
+                }],
+                next_cursor: None,
+                complete: true,
+            },
+            now_dt,
+        );
+        assert!(matches!(
+            check_verified_jwt_active(&state, &claims),
+            Err(crate::Error::SessionTokenRevoked)
         ));
     }
 }

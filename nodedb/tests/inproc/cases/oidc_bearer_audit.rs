@@ -227,6 +227,9 @@ async fn static_provider_state(
             issuer: issuer.into(),
             audience: "corp-api".into(),
             tenant_id: 42,
+            revocation_url: None,
+            revocation_poll_secs: 30,
+            revocation_fail_closed: false,
         }],
         ..loopback_jwks_config()
     })
