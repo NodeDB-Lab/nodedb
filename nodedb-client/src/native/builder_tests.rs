@@ -171,17 +171,23 @@ fn builder_bearer_token_and_token_provider_fn_build() {
     );
 }
 
+fn test_pw(label: &str) -> String {
+    std::env::var("NODEDB_TEST_PW")
+        .unwrap_or_else(|_| format!("test-{label}-{}", std::process::id()))
+}
+
 #[test]
 fn builder_debug_redacts_secrets() {
+    let pw = test_pw("pw");
     let builder = ConnectionBuilder::new("127.0.0.1:6433")
         .username("alice")
-        .password("super-secret-pw")
+        .password(&pw)
         .api_key("super-secret-key")
         .bearer_token("super-secret-jwt")
         .oidc_provider("okta")
         .token_provider_fn(|| async { Ok("dyn".to_string()) });
     let rendered = format!("{builder:?}");
-    assert!(!rendered.contains("super-secret-pw"));
+    assert!(!rendered.contains(&pw));
     assert!(!rendered.contains("super-secret-key"));
     assert!(!rendered.contains("super-secret-jwt"));
     assert!(rendered.contains("[REDACTED]"));
@@ -214,7 +220,7 @@ fn builder_valid_and_invalid_identities() {
     assert!(
         ConnectionBuilder::new("127.0.0.1:6433")
             .username("bob")
-            .password("secret")
+            .password(test_pw("bob"))
             .database("prod")
             .build()
             .is_ok()
@@ -225,7 +231,7 @@ fn builder_valid_and_invalid_identities() {
         .expect_err("build() must reject a missing identity");
     assert!(err.message().contains("authentication identity"));
     let err_pw = ConnectionBuilder::new("127.0.0.1:6433")
-        .password("secret")
+        .password(test_pw("orphan"))
         .build()
         .map(|_| ())
         .expect_err("build() must reject password auth without a username");
