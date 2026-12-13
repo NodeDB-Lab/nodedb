@@ -13,20 +13,6 @@ use crate::control::state::SharedState;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
 
-/// Existence check used by the `DROP SCHEDULE IF EXISTS` short-circuit in the
-/// neutral router.
-pub fn schedule_exists(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: crate::types::DatabaseId,
-    name: &str,
-) -> bool {
-    state
-        .schedule_registry
-        .get(database_id, identity.tenant_id.as_u64(), name)
-        .is_some()
-}
-
 /// Handle `DROP SCHEDULE [IF EXISTS] <name>`
 pub async fn drop_schedule(
     state: &SharedState,

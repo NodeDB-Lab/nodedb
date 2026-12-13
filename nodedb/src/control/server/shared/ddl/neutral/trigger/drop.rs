@@ -16,22 +16,6 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_owner_candidate, require_tenant_admin, status};
 use super::create::emit_trigger_put;
 
-/// Existence check used by the `DROP TRIGGER IF EXISTS` guard in the neutral
-/// router. Returns `false` when the catalog is unavailable or the read errors.
-pub fn trigger_exists(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: crate::types::DatabaseId,
-    name: &str,
-) -> bool {
-    let catalog = state.credentials.catalog();
-    let tenant_id = identity.tenant_id.as_u64();
-    matches!(
-        catalog.get_trigger_in_database(database_id, tenant_id, name),
-        Ok(Some(_))
-    )
-}
-
 /// Handle `DROP TRIGGER [IF EXISTS] <name>`
 pub async fn drop_trigger(
     state: &SharedState,

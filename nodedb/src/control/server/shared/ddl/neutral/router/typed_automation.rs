@@ -75,20 +75,7 @@ pub(super) async fn try_typed(
             .await,
         ),
 
-        NodedbStatement::Automation(AutomationStmt::DropTrigger {
-            name, if_exists, ..
-        }) => {
-            // IF EXISTS short-circuit: a DROP of a
-            // non-existing trigger returns the tag before the token handler runs
-            // (and before any catalog-read error surfaces). The `if_exists:
-            // false` case and the existing-trigger case fall through to
-            // `drop_trigger`, which re-derives the name / IF EXISTS from `parts`.
-            if *if_exists && !trigger::trigger_exists(state, identity, database_id, name) {
-                return Some(Ok(vec![DdlResult::Status {
-                    command: "DROP TRIGGER".to_string(),
-                    rows_affected: None,
-                }]));
-            }
+        NodedbStatement::Automation(AutomationStmt::DropTrigger { .. }) => {
             let parts: Vec<&str> = sql.split_whitespace().collect();
             Some(trigger::drop_trigger(state, identity, database_id, &parts).await)
         }
@@ -138,18 +125,7 @@ pub(super) async fn try_typed(
             .await,
         ),
 
-        NodedbStatement::Automation(AutomationStmt::DropSchedule { name, if_exists }) => {
-            // IF EXISTS short-circuit: a DROP of a
-            // non-existing schedule returns the tag before the token handler runs
-            // (and before the tenant-admin gate). The `if_exists: false` case and
-            // the existing-schedule case fall through to `drop_schedule`, which
-            // re-derives the name / IF EXISTS from `parts`.
-            if *if_exists && !schedule::schedule_exists(state, identity, database_id, name) {
-                return Some(Ok(vec![DdlResult::Status {
-                    command: "DROP SCHEDULE".to_string(),
-                    rows_affected: None,
-                }]));
-            }
+        NodedbStatement::Automation(AutomationStmt::DropSchedule { .. }) => {
             let parts: Vec<&str> = sql.split_whitespace().collect();
             Some(schedule::drop_schedule(state, identity, database_id, &parts).await)
         }
