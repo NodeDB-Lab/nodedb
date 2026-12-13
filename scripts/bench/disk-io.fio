@@ -1,0 +1,59 @@
+; SPDX-License-Identifier: BUSL-1.1
+; Disk baseline for the io_uring paths: a WAL append with fdatasync, random
+; reads, and sequential transfers. The same job runs on every disk.
+;
+;   fio --directory=<dir on the disk> scripts/bench/disk-io.fio
+;
+; It writes one 1 GiB file, nodedb-fio.tmp, in that directory. Remove it after.
+[global]
+ioengine=io_uring
+direct=1
+; A preallocated file reads as zeros without touching the disk.
+fallocate=none
+filename=nodedb-fio.tmp
+size=1g
+runtime=8
+time_based=1
+group_reporting=1
+unlink=0
+
+; Writes every block first, so the reads below reach the disk.
+[prefill]
+rw=write
+bs=1m
+iodepth=8
+time_based=0
+runtime=600
+end_fsync=1
+stonewall
+
+[wal-4k-fdatasync]
+rw=write
+bs=4k
+iodepth=1
+fdatasync=1
+stonewall
+
+[randread-qd1]
+rw=randread
+bs=4k
+iodepth=1
+stonewall
+
+[randread-qd32]
+rw=randread
+bs=4k
+iodepth=32
+stonewall
+
+[seqread-1m]
+rw=read
+bs=1m
+iodepth=8
+stonewall
+
+[seqwrite-1m]
+rw=write
+bs=1m
+iodepth=8
+stonewall
