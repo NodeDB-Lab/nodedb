@@ -84,3 +84,85 @@ async fn drop_alert_if_exists_refuses_a_non_admin_for_a_missing_alert() {
         "{err:?}"
     );
 }
+
+async fn assert_refused_42501(client: &tokio_postgres::Client, sql: &str) {
+    let Err(err) = client.simple_query(sql).await else {
+        panic!("a non-admin must be refused: {sql}");
+    };
+    assert_eq!(
+        err.as_db_error().map(|db| db.code().code().to_string()),
+        Some("42501".to_string()),
+        "{sql}: {err:?}"
+    );
+}
+
+/// A caller who may not drop triggers is refused whether or not the trigger
+/// exists, so `IF EXISTS` never discloses which trigger names are present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_trigger_if_exists_refuses_a_non_admin_whether_or_not_it_exists() {
+    let server = TestServer::start().await;
+    let cred = format!("ife-trg-{}-v1", std::process::id());
+    server
+        .exec("CREATE COLLECTION ife_trg_src")
+        .await
+        .expect("create collection");
+    server
+        .exec("CREATE COLLECTION ife_trg_audit")
+        .await
+        .expect("create collection");
+    server
+        .exec(
+            "CREATE TRIGGER ife_trg AFTER INSERT ON ife_trg_src FOR EACH ROW \
+             BEGIN INSERT INTO ife_trg_audit { id: NEW.id }; END",
+        )
+        .await
+        .expect("create trigger");
+    server
+        .exec(&format!(
+            "CREATE USER ife_trg_rw WITH PASSWORD '{cred}' ROLE readwrite"
+        ))
+        .await
+        .expect("create user");
+    let (client, _handle) = server
+        .connect_as("ife_trg_rw", &cred)
+        .await
+        .expect("connect");
+
+    assert_refused_42501(&client, "DROP TRIGGER IF EXISTS ife_trg").await;
+    assert_refused_42501(&client, "DROP TRIGGER IF EXISTS ife_trg_missing").await;
+
+    server
+        .exec("DROP TRIGGER ife_trg")
+        .await
+        .expect("the refused drop left the trigger in place");
+}
+
+/// A caller who may not drop schedules is refused whether or not the schedule
+/// exists, so `IF EXISTS` never discloses which schedule names are present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_schedule_if_exists_refuses_a_non_admin_whether_or_not_it_exists() {
+    let server = TestServer::start().await;
+    let cred = format!("ife-sch-{}-v1", std::process::id());
+    server
+        .exec("CREATE SCHEDULE ife_sched CRON '0 3 * * *' AS BEGIN RETURN 1; END")
+        .await
+        .expect("create schedule");
+    server
+        .exec(&format!(
+            "CREATE USER ife_sch_rw WITH PASSWORD '{cred}' ROLE readwrite"
+        ))
+        .await
+        .expect("create user");
+    let (client, _handle) = server
+        .connect_as("ife_sch_rw", &cred)
+        .await
+        .expect("connect");
+
+    assert_refused_42501(&client, "DROP SCHEDULE IF EXISTS ife_sched").await;
+    assert_refused_42501(&client, "DROP SCHEDULE IF EXISTS ife_sched_missing").await;
+
+    server
+        .exec("DROP SCHEDULE ife_sched")
+        .await
+        .expect("the refused drop left the schedule in place");
+}
