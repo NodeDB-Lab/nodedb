@@ -80,6 +80,7 @@ pub struct AuthUserRecord {
 
 impl AuthUserRecord {
     pub fn from_stored(s: &StoredAuthUser) -> Self {
+        let status = AuthStatus::from_claim_str(&s.status);
         Self {
             id: s.id.clone(),
             username: s.username.clone(),
@@ -88,8 +89,8 @@ impl AuthUserRecord {
             provider: s.provider.clone(),
             first_seen: s.first_seen,
             last_seen: s.last_seen,
-            is_active: s.is_active,
-            status: s.status.parse().unwrap_or_default(),
+            is_active: s.is_active && status.is_active_for_session(),
+            status,
             is_external: s.is_external,
             synced_claims: s.synced_claims.clone(),
             escalation_suspensions: s.escalation_suspensions,
@@ -199,18 +200,18 @@ impl AuthUserStore {
 
     /// Check if an auth user exists and is active.
     pub fn is_active(&self, id: &str) -> bool {
-        self.get(id).is_some_and(|u| u.is_active)
+        self.users.read().get(id).is_some_and(|u| u.is_active)
     }
 
     /// Check if the namespaced auth user exists and is active.
     pub fn is_active_for(&self, tenant_id: u64, provider_or_local: &str, subject_id: &str) -> bool {
-        self.get_for(tenant_id, provider_or_local, subject_id)
-            .is_some_and(|u| u.is_active)
+        let key = namespaced_auth_user_key(tenant_id, provider_or_local, subject_id);
+        self.is_active(&key)
     }
 
     /// Get the status of an auth user. Returns `None` if user doesn't exist.
     pub fn get_status(&self, id: &str) -> Option<AuthStatus> {
-        self.get(id).map(|u| u.status)
+        self.users.read().get(id).map(|u| u.status)
     }
 
     /// Get the status of an auth user by `(tenant_id, provider_or_local, subject_id)`.
@@ -220,8 +221,8 @@ impl AuthUserStore {
         provider_or_local: &str,
         subject_id: &str,
     ) -> Option<AuthStatus> {
-        self.get_for(tenant_id, provider_or_local, subject_id)
-            .map(|u| u.status)
+        let key = namespaced_auth_user_key(tenant_id, provider_or_local, subject_id);
+        self.get_status(&key)
     }
 
     /// Create or update an auth user record.
@@ -284,10 +285,7 @@ impl AuthUserStore {
             });
 
         record.status = verdict.status;
-        record.is_active = matches!(
-            verdict.status,
-            AuthStatus::Active | AuthStatus::Restricted | AuthStatus::ReadOnly
-        );
+        record.is_active = verdict.status.is_active_for_session();
         record.escalation_suspensions = record.escalation_suspensions.max(verdict.suspensions);
 
         let stored = record.to_stored();
@@ -354,10 +352,7 @@ impl AuthUserStore {
                 detail: format!("resolved auth user '{key}' disappeared under read lock"),
             })?;
         updated.status = status;
-        updated.is_active = matches!(
-            status,
-            AuthStatus::Active | AuthStatus::Restricted | AuthStatus::ReadOnly
-        );
+        updated.is_active = status.is_active_for_session();
         Ok(Some(updated.to_stored()))
     }
 
@@ -392,10 +387,7 @@ impl AuthUserStore {
         let mut users = self.users.write();
         if let Some(user) = users.get_mut(id) {
             user.status = status;
-            user.is_active = matches!(
-                status,
-                AuthStatus::Active | AuthStatus::Restricted | AuthStatus::ReadOnly
-            );
+            user.is_active = status.is_active_for_session();
             if let Some(ref catalog) = self.catalog {
                 catalog.put_auth_user(&user.to_stored())?;
             }
@@ -677,5 +669,33 @@ mod tests {
         // Full canonical key remains unambiguous.
         assert!(store.prepare_deactivate(&k1).unwrap().is_some());
         assert_eq!(store.purge_candidates(80), vec![k2]);
+    }
+
+    #[test]
+    fn from_stored_fails_closed_on_unknown_and_pending_statuses() {
+        for (raw, expected_status) in [
+            ("unknown_corrupt", AuthStatus::Suspended),
+            ("", AuthStatus::Suspended),
+            ("pending_verification", AuthStatus::PendingVerification),
+            ("pending_deletion", AuthStatus::PendingDeletion),
+        ] {
+            let stored = StoredAuthUser {
+                id: "u_bad".into(),
+                username: "bad".into(),
+                email: String::new(),
+                tenant_id: 1,
+                provider: "idp".into(),
+                first_seen: 0,
+                last_seen: 0,
+                is_active: true,
+                status: raw.into(),
+                is_external: true,
+                synced_claims: HashMap::new(),
+                escalation_suspensions: 0,
+            };
+            let record = AuthUserRecord::from_stored(&stored);
+            assert_eq!(record.status, expected_status);
+            assert!(!record.is_active);
+        }
     }
 }

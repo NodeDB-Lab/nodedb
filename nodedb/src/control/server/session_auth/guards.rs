@@ -3,7 +3,7 @@
 //! Post-identity authorization guards: blacklist, transport security, risk,
 //! and rate-limit checks.
 
-use crate::control::security::auth_context::{AuthContext, AuthStatus};
+use crate::control::security::auth_context::AuthContext;
 use crate::control::security::blacklist::store::user_entry_id;
 use crate::control::security::escalation::{
     AuthViolation, ViolationSubject, record_auth_violation,
@@ -75,7 +75,7 @@ pub fn check_blacklist(
 
     // Check auth user status (namespaced by tenant and provider/local).
     if let Some(ctx_status) = state.auth_users.get_status(&scoped_key)
-        && matches!(ctx_status, AuthStatus::Suspended | AuthStatus::Banned)
+        && ctx_status.is_blocked()
     {
         // Audit only: this rejection *is* the standing verdict being
         // enforced, so counting it would let a retry loop advance the
@@ -301,6 +301,7 @@ mod tests {
     use nodedb_types::DatabaseId;
 
     use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::auth_context::AuthStatus;
     use crate::control::security::identity::{
         AuthMethod, AuthenticatedIdentity, CatalogPrincipal, DatabaseSet, Role,
     };

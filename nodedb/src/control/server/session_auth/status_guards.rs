@@ -38,7 +38,10 @@ pub fn check_account_status_for_operation(
     let status = effective_account_status(state, identity, auth_ctx);
     match status {
         AuthStatus::Active => Ok(()),
-        AuthStatus::Suspended | AuthStatus::Banned => Err(deny_account_status(
+        AuthStatus::Suspended
+        | AuthStatus::Banned
+        | AuthStatus::PendingVerification
+        | AuthStatus::PendingDeletion => Err(deny_account_status(
             state,
             identity,
             peer_addr,
@@ -112,7 +115,7 @@ pub fn check_restricted_collection_access(
     permission: Permission,
 ) -> crate::Result<()> {
     let status = effective_account_status(state, identity, auth_ctx);
-    if matches!(status, AuthStatus::Suspended | AuthStatus::Banned) {
+    if status.is_blocked() {
         return Err(deny_account_status(
             state,
             identity,

@@ -76,9 +76,17 @@ pub fn provision_from_jwt(
 
     // Check if user already exists for this (tenant, provider, subject).
     if let Some(existing) = store.get(&scoped_id) {
-        // User exists — check if active.
+        // User exists — check if active (fail closed if `is_active` is false even
+        // when `status` is not itself a blocking variant).
         if !existing.is_active {
-            return Ok(existing.status); // Deactivated → caller denies.
+            return Ok(if existing.status.is_blocked() {
+                existing.status
+            } else {
+                AuthStatus::Suspended
+            });
+        }
+        if existing.status.is_blocked() {
+            return Ok(existing.status);
         }
 
         // Update last_seen.
@@ -87,17 +95,21 @@ pub fn provision_from_jwt(
         // Sync claims if enabled.
         if config.sync_claims {
             sync_claims(store, &scoped_id, claims)?;
+            if let Some(updated) = store.get(&scoped_id) {
+                return Ok(updated.status);
+            }
         }
 
         return Ok(existing.status);
     }
 
+    let claim_status = status_from_claims(claims);
+
     // User doesn't exist — create if JIT provisioning is enabled.
     if !config.enabled {
-        // No JIT → user must be pre-provisioned. Return Active and let
-        // the regular auth flow handle it (they'll authenticate via
-        // CredentialStore or get rejected).
-        return Ok(AuthStatus::Active);
+        // No JIT → user must be pre-provisioned. Fail closed if the token itself
+        // carries a non-active/invalid status claim.
+        return Ok(claim_status.unwrap_or(AuthStatus::Active));
     }
 
     let now = SystemTime::now()
@@ -118,6 +130,7 @@ pub fn provision_from_jwt(
         .unwrap_or("")
         .to_string();
 
+    let initial_status = claim_status.unwrap_or(AuthStatus::Active);
     let record = AuthUserRecord {
         id: scoped_id.clone(),
         username,
@@ -126,8 +139,8 @@ pub fn provision_from_jwt(
         provider: provider.into(),
         first_seen: now,
         last_seen: now,
-        is_active: true,
-        status: AuthStatus::Active,
+        is_active: initial_status.is_active_for_session(),
+        status: initial_status,
         is_external: true,
         synced_claims: extract_sync_claims(claims),
         escalation_suspensions: 0,
@@ -167,7 +180,17 @@ pub fn provision_from_jwt(
         }
     }
 
-    Ok(AuthStatus::Active)
+    Ok(initial_status)
+}
+
+fn status_from_claims(claims: &JwtClaims) -> Option<AuthStatus> {
+    claims.extra.get("status").map(|val| match val.as_str() {
+        Some(s) => AuthStatus::from_claim_str(s),
+        None => {
+            tracing::warn!("non-string JWT status claim; failing closed to suspended");
+            AuthStatus::Suspended
+        }
+    })
 }
 
 /// Sync changed claims from a JWT to an existing auth user record.
@@ -188,15 +211,10 @@ fn sync_claims(store: &AuthUserStore, user_id: &str, claims: &JwtClaims) -> crat
         user.email = email.to_string();
     }
 
-    // Update status from claim if present.
-    if let Some(status) = claims.extra.get("status").and_then(|v| v.as_str())
-        && let Ok(s) = status.parse::<AuthStatus>()
-    {
+    // Update status from claim if present (fail closed on unknown/non-string).
+    if let Some(s) = status_from_claims(claims) {
         user.status = s;
-        user.is_active = matches!(
-            s,
-            AuthStatus::Active | AuthStatus::Restricted | AuthStatus::ReadOnly
-        );
+        user.is_active = s.is_active_for_session();
     }
 
     user.synced_claims = new_claims;
@@ -211,10 +229,17 @@ fn extract_sync_claims(claims: &JwtClaims) -> HashMap<String, String> {
     if !claims.sub.is_empty() {
         map.insert("sub".into(), claims.sub.clone());
     }
-    for key in ["email", "org_id", "status", "name"] {
+    for key in ["email", "org_id", "name"] {
         if let Some(val) = claims.extra.get(key).and_then(|v| v.as_str()) {
             map.insert(key.into(), val.to_string());
         }
+    }
+    if let Some(val) = claims.extra.get("status") {
+        let rendered = match val.as_str() {
+            Some(s) => s.to_string(),
+            None => val.to_string(),
+        };
+        map.insert("status".into(), rendered);
     }
     // Serialize array claims as comma-separated.
     for key in ["roles", "groups", "permissions", "org_ids"] {
@@ -372,5 +397,59 @@ mod tests {
             provision_from_jwt(&store, &claims, "idp-a", TenantId::new(2), &config, None).unwrap(),
             AuthStatus::Active
         );
+    }
+
+    #[test]
+    fn jit_provisioning_and_sync_fail_closed_on_pending_unknown_and_non_string_status() {
+        let store = AuthUserStore::new();
+        let config = JitConfig {
+            enabled: true,
+            sync_claims: true,
+        };
+
+        let mut pending = test_claims("bob", 101);
+        pending
+            .extra
+            .insert("status".into(), serde_json::json!("pending_verification"));
+        assert_eq!(
+            provision_from_jwt(&store, &pending, "idp", TenantId::new(1), &config, None).unwrap(),
+            AuthStatus::PendingVerification
+        );
+        assert!(!store.is_active_for(1, "idp", "101"));
+
+        let mut non_string = test_claims("carol", 102);
+        non_string
+            .extra
+            .insert("status".into(), serde_json::json!(42));
+        assert_eq!(
+            provision_from_jwt(&store, &non_string, "idp", TenantId::new(1), &config, None)
+                .unwrap(),
+            AuthStatus::Suspended
+        );
+        assert!(!store.is_active_for(1, "idp", "102"));
+
+        // Existing active user receiving unknown/non-string status via sync_claims fails closed.
+        let active_claims = test_claims("dave", 103);
+        assert_eq!(
+            provision_from_jwt(
+                &store,
+                &active_claims,
+                "idp",
+                TenantId::new(1),
+                &config,
+                None
+            )
+            .unwrap(),
+            AuthStatus::Active
+        );
+        let mut updated = test_claims("dave", 103);
+        updated
+            .extra
+            .insert("status".into(), serde_json::json!("pending_deletion"));
+        assert_eq!(
+            provision_from_jwt(&store, &updated, "idp", TenantId::new(1), &config, None).unwrap(),
+            AuthStatus::PendingDeletion
+        );
+        assert!(!store.is_active_for(1, "idp", "103"));
     }
 }

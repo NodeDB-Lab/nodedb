@@ -86,10 +86,11 @@ pub fn record_auth_violation(state: &SharedState, violation: AuthViolation<'_>) 
     // requests that verdict is refusing. The next rung is reached only after
     // an operator restores the account and it re-offends — which is what
     // "N suspensions, then a ban" means.
-    if matches!(
-        state.auth_users.get_status(&subject.user_id),
-        Some(AuthStatus::Suspended | AuthStatus::Banned)
-    ) {
+    if state
+        .auth_users
+        .get_status(&subject.user_id)
+        .is_some_and(AuthStatus::is_blocked)
+    {
         return;
     }
 

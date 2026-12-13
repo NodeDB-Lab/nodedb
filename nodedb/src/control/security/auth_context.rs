@@ -38,6 +38,10 @@ pub enum AuthStatus {
     Restricted,
     /// Can read but not write. Used for billing holds / grace periods.
     ReadOnly,
+    /// Account awaiting verification — all requests denied.
+    PendingVerification,
+    /// Account scheduled for deletion — all requests denied.
+    PendingDeletion,
 }
 
 impl AuthStatus {
@@ -46,14 +50,44 @@ impl AuthStatus {
         self == Self::Active
     }
 
+    /// Whether this status allows an active session (`Active`, `ReadOnly`, `Restricted`).
+    pub fn is_active_for_session(self) -> bool {
+        matches!(self, Self::Active | Self::ReadOnly | Self::Restricted)
+    }
+
+    /// Whether this status blocks all access.
+    pub fn is_blocked(self) -> bool {
+        matches!(
+            self,
+            Self::Suspended | Self::Banned | Self::PendingVerification | Self::PendingDeletion
+        )
+    }
+
+    /// Parse a status claim or stored status string fail-closed: unknown values
+    /// log a warning and map to [`Self::Suspended`], never [`Self::Active`].
+    pub fn from_claim_str(s: &str) -> Self {
+        match s.parse::<Self>() {
+            Ok(status) => status,
+            Err(_) => {
+                tracing::warn!(
+                    raw_status = %s,
+                    "unrecognized auth status; failing closed to suspended"
+                );
+                Self::Suspended
+            }
+        }
+    }
+
     /// Return the more restrictive of `self` and `other`.
     pub fn most_restrictive(self, other: Self) -> Self {
         let severity = |s: Self| match s {
             Self::Active => 0u8,
             Self::ReadOnly => 1,
             Self::Restricted => 2,
-            Self::Suspended => 3,
-            Self::Banned => 4,
+            Self::PendingVerification => 3,
+            Self::Suspended => 4,
+            Self::PendingDeletion => 5,
+            Self::Banned => 6,
         };
         if severity(other) > severity(self) {
             other
@@ -71,6 +105,8 @@ impl std::fmt::Display for AuthStatus {
             Self::Banned => write!(f, "banned"),
             Self::Restricted => write!(f, "restricted"),
             Self::ReadOnly => write!(f, "read_only"),
+            Self::PendingVerification => write!(f, "pending_verification"),
+            Self::PendingDeletion => write!(f, "pending_deletion"),
         }
     }
 }
@@ -79,12 +115,14 @@ impl std::str::FromStr for AuthStatus {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "active" => Ok(Self::Active),
             "suspended" => Ok(Self::Suspended),
             "banned" => Ok(Self::Banned),
             "restricted" => Ok(Self::Restricted),
             "read_only" | "readonly" => Ok(Self::ReadOnly),
+            "pending_verification" => Ok(Self::PendingVerification),
+            "pending_deletion" => Ok(Self::PendingDeletion),
             other => Err(format!("unknown auth status: '{other}'")),
         }
     }
@@ -176,12 +214,16 @@ impl AuthContext {
         let groups = extract_string_array(&claims.extra, "groups");
         let permissions = extract_string_array(&claims.extra, "permissions");
 
-        let status = claims
-            .extra
-            .get("status")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<AuthStatus>().ok())
-            .unwrap_or(AuthStatus::Active);
+        let status = match claims.extra.get("status") {
+            None => AuthStatus::Active,
+            Some(val) => match val.as_str() {
+                Some(s) => AuthStatus::from_claim_str(s),
+                None => {
+                    tracing::warn!("non-string JWT status claim; failing closed to suspended");
+                    AuthStatus::Suspended
+                }
+            },
+        };
 
         // Every claim value is kept, whatever its JSON type. A claim silently
         // dropped for a non-string value is indistinguishable from one the
@@ -301,6 +343,14 @@ impl AuthContext {
             AuthStatus::Banned => Err(crate::Error::RejectedAuthz {
                 tenant_id: self.tenant_id,
                 resource: "account banned".into(),
+            }),
+            AuthStatus::PendingVerification => Err(crate::Error::RejectedAuthz {
+                tenant_id: self.tenant_id,
+                resource: "account pending verification".into(),
+            }),
+            AuthStatus::PendingDeletion => Err(crate::Error::RejectedAuthz {
+                tenant_id: self.tenant_id,
+                resource: "account pending deletion".into(),
             }),
         }
     }
@@ -735,6 +785,8 @@ mod tests {
             AuthStatus::Restricted,
             AuthStatus::Suspended,
             AuthStatus::Banned,
+            AuthStatus::PendingVerification,
+            AuthStatus::PendingDeletion,
         ] {
             assert!(!non_writable.allows_write());
             ctx.status = non_writable;
@@ -764,10 +816,116 @@ mod tests {
             AuthStatus::Banned,
             AuthStatus::Restricted,
             AuthStatus::ReadOnly,
+            AuthStatus::PendingVerification,
+            AuthStatus::PendingDeletion,
         ] {
             let s = status.to_string();
             let parsed: AuthStatus = s.parse().unwrap();
             assert_eq!(status, parsed);
+        }
+    }
+
+    #[test]
+    fn auth_status_normalizes_case_and_whitespace_and_fails_closed() {
+        assert_eq!(
+            "  PENDING_VERIFICATION \n".parse::<AuthStatus>().unwrap(),
+            AuthStatus::PendingVerification
+        );
+        assert_eq!(
+            " Pending_Deletion ".parse::<AuthStatus>().unwrap(),
+            AuthStatus::PendingDeletion
+        );
+        assert_eq!(
+            " ACTIVE ".parse::<AuthStatus>().unwrap(),
+            AuthStatus::Active
+        );
+        assert!("mystery_state".parse::<AuthStatus>().is_err());
+
+        assert_eq!(
+            AuthStatus::from_claim_str("mystery_state"),
+            AuthStatus::Suspended
+        );
+        assert_eq!(AuthStatus::from_claim_str(""), AuthStatus::Suspended);
+        assert_eq!(
+            AuthStatus::from_claim_str("pending_verification"),
+            AuthStatus::PendingVerification
+        );
+        assert_eq!(
+            AuthStatus::from_claim_str("pending_deletion"),
+            AuthStatus::PendingDeletion
+        );
+
+        for active in [
+            AuthStatus::Active,
+            AuthStatus::ReadOnly,
+            AuthStatus::Restricted,
+        ] {
+            assert!(active.is_active_for_session());
+            assert!(!active.is_blocked());
+        }
+        for blocked in [
+            AuthStatus::Suspended,
+            AuthStatus::Banned,
+            AuthStatus::PendingVerification,
+            AuthStatus::PendingDeletion,
+        ] {
+            assert!(!blocked.is_active_for_session());
+            assert!(blocked.is_blocked());
+        }
+    }
+
+    #[test]
+    fn from_verified_claims_never_coerces_invalid_or_pending_status_to_active() {
+        let make_claims = |status_val: serde_json::Value| JwtClaims {
+            sub: "alice".into(),
+            tenant_id: 1,
+            roles: vec!["readwrite".into()],
+            exp: 9_999_999_999,
+            nbf: 0,
+            iat: 0,
+            iss: "nodedb-auth".into(),
+            aud: vec!["nodedb".into()],
+            user_id: 42,
+            is_superuser: false,
+            extra: HashMap::from([("status".into(), status_val)]),
+        };
+
+        assert_eq!(
+            AuthContext::from_verified_claims(
+                &make_claims(serde_json::json!("pending_verification")),
+                &test_identity(),
+                "s1".into(),
+            )
+            .status,
+            AuthStatus::PendingVerification
+        );
+        assert_eq!(
+            AuthContext::from_verified_claims(
+                &make_claims(serde_json::json!("pending_deletion")),
+                &test_identity(),
+                "s2".into(),
+            )
+            .status,
+            AuthStatus::PendingDeletion
+        );
+        for bad in [
+            serde_json::json!("unrecognized"),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+            serde_json::json!({"nested": "active"}),
+        ] {
+            let ctx = AuthContext::from_verified_claims(
+                &make_claims(bad.clone()),
+                &test_identity(),
+                "s_bad".into(),
+            );
+            assert_eq!(
+                ctx.status,
+                AuthStatus::Suspended,
+                "status {bad:?} must fail closed"
+            );
+            assert!(ctx.check_status().is_err());
         }
     }
 

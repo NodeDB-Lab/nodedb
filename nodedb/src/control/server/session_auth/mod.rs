@@ -25,7 +25,7 @@ pub mod native;
 pub mod status_guards;
 
 pub use admission::{check_blacklist_and_status, check_request_admission, check_write_admission};
-pub use bearer_jwt::authenticate_bearer_jwt;
+pub use bearer_jwt::{authenticate_bearer_jwt, check_verified_jwt_active};
 pub use context::{
     apply_per_query_on_deny, build_auth_context, enrich_auth_context_with_scopes,
     extract_and_apply_on_deny, extract_on_deny, session_on_deny_override,

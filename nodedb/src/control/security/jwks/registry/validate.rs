@@ -6,13 +6,13 @@
 
 use tracing::debug;
 
-use crate::config::auth::JwtAuthConfig;
+use crate::config::auth::{JwtAuthConfig, JwtProviderConfig};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::jwt::{JwtClaims, JwtError, validate_time_claims};
 
 use super::cache_identity::catalog_cache_identity;
 use super::claims::{build_identity, validate_provider_claims};
-use super::state::JwksRegistry;
+use super::state::{DecodedToken, JwksRegistry};
 use super::verified::VerifiedJwtClaims;
 
 impl JwksRegistry {
@@ -38,6 +38,27 @@ impl JwksRegistry {
     ) -> Result<(AuthenticatedIdentity, VerifiedJwtClaims), JwtError> {
         let decoded = self.decode_unverified(token)?;
         let provider = self.find_provider(&decoded.claims.iss, &decoded.claims.aud)?;
+        self.validate_decoded_static_provider(provider, decoded)
+            .await
+    }
+
+    /// Validate a JWT against a pre-selected static provider, preserving static
+    /// cache isolation and static-provider identity binding.
+    pub(crate) async fn validate_static_provider(
+        &self,
+        provider: &JwtProviderConfig,
+        token: &str,
+    ) -> Result<(AuthenticatedIdentity, VerifiedJwtClaims), JwtError> {
+        let decoded = self.decode_unverified(token)?;
+        self.validate_decoded_static_provider(provider, decoded)
+            .await
+    }
+
+    async fn validate_decoded_static_provider(
+        &self,
+        provider: &JwtProviderConfig,
+        decoded: DecodedToken<'_>,
+    ) -> Result<(AuthenticatedIdentity, VerifiedJwtClaims), JwtError> {
         let key = self.resolve_key(provider, &decoded).await?;
         self.verify_signature_and_time(&decoded, &key, &provider.name)?;
         validate_provider_claims(provider, &decoded.claims)?;

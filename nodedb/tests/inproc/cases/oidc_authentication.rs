@@ -6,11 +6,13 @@ use std::sync::Arc;
 
 use base64::Engine;
 use nodedb::config::auth::{JwtAuthConfig, JwtProviderConfig};
+use nodedb::control::security::catalog::{StoredClaimMappingRule, StoredOidcProvider};
 use nodedb::control::security::jwks::registry::JwksRegistry;
 use nodedb::control::security::oidc::{claim_mapping::apply_claim_mapping, verify_bearer_token};
+use nodedb::control::server::session_auth::authenticate_bearer_jwt;
 use nodedb_test_support::jwks_fixture::{loopback_egress, loopback_sources};
 use nodedb_test_support::pgwire_auth_helpers::{
-    ddl_ok, make_state_with_catalog_configured, superuser,
+    ddl_err, ddl_ok, make_state_with_catalog_configured, superuser,
 };
 
 /// The peer address every bearer attempt in the OIDC tests comes from.
@@ -449,4 +451,170 @@ fn catalog_provider_without_tenant_binding_does_not_decode() {
 #[test]
 fn claim_mapping_apply_function_is_public() {
     let _ = apply_claim_mapping;
+}
+
+#[tokio::test]
+async fn create_oidc_provider_rejects_route_collision_with_static_provider() {
+    let issuer = "https://static-catalog-collision.example/";
+    let (jwks, _) = signed_jwt_fixture(issuer, "static-api", 1);
+    let jwks_uri = spawn_static_jwks(jwks).await;
+    let state = state_with_registry(JwtAuthConfig {
+        providers: vec![JwtProviderConfig {
+            name: "corp_static".into(),
+            jwks_url: jwks_uri.clone(),
+            issuer: issuer.into(),
+            audience: "static-api".into(),
+            tenant_id: 42,
+        }],
+        ..loopback_jwks_config()
+    })
+    .await;
+    let su = superuser();
+    ddl_ok(&state, &su, "CREATE TENANT corp ID 42").await;
+
+    // Duplicate exact (issuer, audience) collides with SQLSTATE 42710.
+    let dup = ddl_err(
+        &state,
+        &su,
+        &format!(
+            "CREATE OIDC PROVIDER dup_idp \
+             ISSUER '{issuer}' \
+             JWKS_URI '{jwks_uri}' \
+             AUDIENCE 'static-api' \
+             TENANT 42"
+        ),
+    )
+    .await;
+    assert!(dup.contains("42710"), "expected SQLSTATE 42710, got: {dup}");
+
+    // Wildcard (no audience) collides with static exact route on same issuer.
+    let wild = ddl_err(
+        &state,
+        &su,
+        &format!(
+            "CREATE OIDC PROVIDER wild_idp \
+             ISSUER '{issuer}' \
+             JWKS_URI '{jwks_uri}' \
+             TENANT 42"
+        ),
+    )
+    .await;
+    assert!(
+        wild.contains("42710"),
+        "expected SQLSTATE 42710, got: {wild}"
+    );
+
+    // Distinct non-empty audience on same issuer is permitted.
+    ddl_ok(
+        &state,
+        &su,
+        &format!(
+            "CREATE OIDC PROVIDER other_aud_idp \
+             ISSUER '{issuer}' \
+             JWKS_URI '{jwks_uri}' \
+             AUDIENCE 'catalog-api' \
+             TENANT 42 \
+             CLAIM MAPPING WHEN sub = '*' SET DEFAULT_DATABASE = 0"
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unified_bearer_routing_works_across_http_and_native_and_rejects_cross_source_collision() {
+    let static_issuer = "https://unified-static.example/";
+    let catalog_issuer = "https://unified-catalog.example/";
+    let collide_issuer = "https://unified-collide.example/";
+
+    let (static_jwks, static_token) = signed_jwt_fixture(static_issuer, "static-api", 999);
+    let (catalog_jwks, catalog_token) = signed_jwt_fixture(catalog_issuer, "catalog-api", 999);
+    let (collide_jwks, collide_token) = signed_jwt_fixture(collide_issuer, "shared-api", 999);
+
+    let static_uri = spawn_static_jwks(static_jwks).await;
+    let catalog_uri = spawn_static_jwks(catalog_jwks).await;
+    let collide_uri = spawn_static_jwks(collide_jwks).await;
+
+    let state = state_with_registry(JwtAuthConfig {
+        providers: vec![
+            JwtProviderConfig {
+                name: "static_idp".into(),
+                jwks_url: static_uri,
+                issuer: static_issuer.into(),
+                audience: "static-api".into(),
+                tenant_id: 42,
+            },
+            JwtProviderConfig {
+                name: "collide_static".into(),
+                jwks_url: collide_uri.clone(),
+                issuer: collide_issuer.into(),
+                audience: "shared-api".into(),
+                tenant_id: 42,
+            },
+        ],
+        ..loopback_jwks_config()
+    })
+    .await;
+    let su = superuser();
+    ddl_ok(&state, &su, "CREATE TENANT unified_t ID 42").await;
+    ddl_ok(
+        &state,
+        &su,
+        &format!(
+            "CREATE OIDC PROVIDER catalog_idp \
+             ISSUER '{catalog_issuer}' \
+             JWKS_URI '{catalog_uri}' \
+             AUDIENCE 'catalog-api' \
+             TENANT 42 \
+             CLAIM MAPPING WHEN sub = '*' SET DEFAULT_DATABASE = 0"
+        ),
+    )
+    .await;
+
+    // 1. Native OidcBearer verifies a static provider token.
+    let (native_static_id, _) = verify_bearer_token(&state, &static_token, PEER, SESSION)
+        .await
+        .expect("native OidcBearer must verify static provider");
+    assert_eq!(native_static_id.tenant_id.as_u64(), 42);
+
+    // 2. HTTP/WS authenticate_bearer_jwt verifies a catalog provider token.
+    let (http_catalog_id, _) = authenticate_bearer_jwt(&state, &catalog_token, PEER, SESSION)
+        .await
+        .expect("authenticate_bearer_jwt must verify catalog provider");
+    assert_eq!(http_catalog_id.tenant_id.as_u64(), 42);
+    assert_eq!(
+        http_catalog_id.default_database,
+        Some(nodedb_types::DatabaseId::DEFAULT)
+    );
+
+    // 3. Inject pre-existing cross-source duplicate (iss, aud) directly into catalog.
+    state
+        .credentials
+        .catalog()
+        .put_oidc_provider(&StoredOidcProvider {
+            provider_name: "collide_catalog".into(),
+            issuer: collide_issuer.into(),
+            jwks_uri: collide_uri,
+            audience: Some("shared-api".into()),
+            tenant_id: 42,
+            claim_mapping: vec![StoredClaimMappingRule {
+                claim_name: "sub".into(),
+                claim_value: "*".into(),
+                default_database: Some(0),
+                add_databases: Vec::new(),
+                add_roles: Vec::new(),
+            }],
+            created_at_lsn: 0,
+        })
+        .expect("seed colliding catalog provider");
+
+    assert!(
+        authenticate_bearer_jwt(&state, &collide_token, PEER, SESSION)
+            .await
+            .is_none(),
+        "authenticate_bearer_jwt must fail closed on cross-source collision"
+    );
+    let err = verify_bearer_token(&state, &collide_token, PEER, SESSION)
+        .await
+        .expect_err("verify_bearer_token must fail closed on cross-source collision");
+    assert_generic_oidc_authentication_failure(err);
 }

@@ -19,13 +19,12 @@
 //! {"id": 2, "result": "pong"}
 //! ```
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::task::JoinHandle;
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
+use axum::extract::{State, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use futures::future::BoxFuture;
@@ -34,8 +33,16 @@ use tracing::{debug, warn};
 
 use crate::control::change_stream::LiveSubscriptionSet;
 use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::sessions::{SessionBindRequest, SessionBinding, bind_session};
-use crate::control::server::http::auth::{AppState, ResolvedIdentity};
+use crate::control::security::jwks::registry::VerifiedJwtClaims;
+use crate::control::security::sessions::{
+    KillReason, SessionBindRequest, SessionBinding, bind_session,
+};
+use crate::control::server::http::auth::{
+    ApiError, AppState, build_request_scope, resolve_auth_parts,
+};
+use crate::control::server::http::peer::PeerAddr;
+use crate::control::server::http::transport::ClientTransport;
+use crate::control::server::session_auth::{check_blacklist_and_status, check_verified_jwt_active};
 use crate::control::server::shared::authorization::authorize_database;
 use crate::control::server::shared::{ConnectionFutureOutcome, isolate_connection_future};
 use crate::types::DatabaseId;
@@ -50,14 +57,18 @@ use super::process_message::{MessageContext, process_message};
 /// created. This is the only correct place to enforce auth: a post-upgrade
 /// "reject the first message" approach still pins a tenant inside the handler.
 pub async fn ws_handler(
-    identity: ResolvedIdentity,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    peer: PeerAddr,
+    transport: ClientTransport,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> axum::response::Response {
-    let identity = identity.0;
-    let peer_addr = peer.to_string();
+    let peer_addr = peer.as_str().to_owned();
+    let (identity, verified_bearer) =
+        match resolve_auth_parts(&headers, &state, &peer_addr, transport.security()).await {
+            Ok(parts) => parts,
+            Err(error) => return error.into_response(),
+        };
     let database_id = match super::super::query::resolve_database_id(
         &headers,
         &super::super::query::DatabaseQueryParam::default(),
@@ -68,42 +79,44 @@ pub async fn ws_handler(
     };
     // Blacklist + account status, no rate limit, at the upgrade: every RPC on
     // the socket runs the full gate itself (`execute_sql`), but a blacklisted
-    // or suspended/banned principal must not get as far as pinning a
-    // connection and its per-connection state. The upgrade is admitted once
-    // and is not per-query traffic, so the rate-limited door is not the one
-    // for it.
-    if let Err(error) = crate::control::server::http::admission::admit_without_rate_limit(
-        &state,
+    // or blocked principal must not pin a connection or its per-connection state.
+    let request = match build_request_scope(
         &identity,
+        verified_bearer.as_ref(),
+        &headers,
+        &state,
         database_id,
         &peer_addr,
     ) {
-        return error.into_response();
+        Ok(request) => request,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    if let Err(error) = check_blacklist_and_status(&state.shared, &request) {
+        return ApiError::from(error).into_response();
     }
+    drop(request);
     let emitter = ArcAuditEmitter(Arc::clone(&state.shared.audit));
     if let Err(error) = authorize_database(&identity, database_id, &emitter) {
-        return crate::control::server::http::auth::ApiError::Forbidden(
-            crate::Error::from(error).to_string(),
-        )
-        .into_response();
+        return ApiError::Forbidden(crate::Error::from(error).to_string()).into_response();
     }
     // The bind comes before the upgrade, so a session cap refuses the handshake.
-    let binding = match bind_session(
-        &state.shared,
-        SessionBindRequest::new(&identity, "websocket", &peer_addr).in_database(database_id),
-    ) {
+    let mut bind_req =
+        SessionBindRequest::new(&identity, "websocket", &peer_addr).in_database(database_id);
+    bind_req.session_id = verified_bearer.as_ref().map(|b| b.session_id.clone());
+    let binding = match bind_session(&state.shared, bind_req) {
         Ok(binding) => binding,
         Err(error) => {
-            return crate::control::server::http::auth::ApiError::from(error).into_response();
+            return ApiError::from(error).into_response();
         }
     };
+    let session_id = binding.session_id().to_owned();
+    let verified_jwt = verified_bearer.map(|b| b.claims);
     // The connection takes one id from the shared allocator. Every request it
     // sends runs on that id's stream.
     let connection_id = match state.shared.connection_ids.allocate() {
         Ok(id) => id,
         Err(error) => {
-            return crate::control::server::http::auth::ApiError::Internal(error.to_string())
-                .into_response();
+            return ApiError::Internal(error.to_string()).into_response();
         }
     };
     let request_stream =
@@ -122,6 +135,8 @@ pub async fn ws_handler(
                         database_id,
                         trace_id,
                         peer_addr,
+                        verified_jwt,
+                        session_id,
                     },
                 ),
             ),
@@ -196,6 +211,8 @@ struct WsSession {
     database_id: DatabaseId,
     trace_id: nodedb_types::TraceId,
     peer_addr: String,
+    verified_jwt: Option<VerifiedJwtClaims>,
+    session_id: String,
 }
 
 async fn serve_ws_connection(socket: WebSocket, state: AppState, session: WsSession) {
@@ -205,6 +222,8 @@ async fn serve_ws_connection(socket: WebSocket, state: AppState, session: WsSess
         database_id,
         trace_id,
         peer_addr,
+        verified_jwt,
+        session_id,
     } = session;
     let (mut sender, mut receiver) = socket.split();
     let shared = Arc::clone(&state.shared);
@@ -259,6 +278,20 @@ async fn serve_ws_connection(socket: WebSocket, state: AppState, session: WsSess
                     let _ = live_tx.send(frame).await;
                     break;
                 }
+                if let Some(verified) = verified_jwt.as_ref()
+                    && let Err(err) = check_verified_jwt_active(&shared, verified)
+                {
+                    let req_id = crate::util::bounded_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|req| req.get("id").cloned())
+                        .unwrap_or(serde_json::Value::Null);
+                    shared
+                        .session_registry
+                        .kill_session_by_id(binding.session_id(), KillReason::TokenExpired);
+                    let frame = format::error_response(req_id, &err.to_string());
+                    let _ = live_tx.send(frame).await;
+                    break;
+                }
                 binding.touch(text.len() as u64, 0);
                 binding.set_statement("websocket_request");
                 let context = MessageContext {
@@ -269,6 +302,8 @@ async fn serve_ws_connection(socket: WebSocket, state: AppState, session: WsSess
                     trace_id,
                     live_tx: &live_tx,
                     peer_addr: &peer_addr,
+                    verified_jwt: verified_jwt.as_ref(),
+                    session_id: &session_id,
                 };
                 let (response, authenticated) = process_message(
                     context,
