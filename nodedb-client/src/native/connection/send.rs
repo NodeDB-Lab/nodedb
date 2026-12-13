@@ -34,6 +34,10 @@ impl NativeConnection {
             .map_err(|e| NodeDbError::serialization("msgpack", format!("request encode: {e}")))?;
 
         let len = payload.len() as u32;
+        // Mark tainted before writing; cleared only once the terminal frame arrives.
+        // Drop-cancellation or framing/decode errors keep the connection tainted so
+        // the pool discards rather than reuses a desynced socket.
+        self.tainted = true;
         self.stream
             .write_all(&len.to_be_bytes())
             .await
@@ -108,6 +112,7 @@ impl NativeConnection {
             break terminal;
         };
 
+        self.tainted = false;
         Ok(final_resp)
     }
 }

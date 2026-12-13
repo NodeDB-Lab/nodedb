@@ -10,5 +10,7 @@
 
 pub mod client;
 mod sql;
+mod tls;
 
+pub use crate::tls::TlsConfig;
 pub use client::NodeDbRemote;

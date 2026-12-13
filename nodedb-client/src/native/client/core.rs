@@ -2,11 +2,11 @@
 
 //! `NativeClient` struct definition and connection/session helpers.
 
-use nodedb_types::error::{ErrorDetails, NodeDbError, NodeDbResult};
+use nodedb_types::error::{ErrorCode, ErrorDetails, NodeDbError, NodeDbResult};
 use nodedb_types::protocol::AuthMethod;
 use nodedb_types::result::QueryResult;
 
-use super::super::pool::{Pool, PoolConfig};
+use super::super::pool::{Pool, PoolConfig, PooledConnection};
 
 /// Native protocol client for NodeDB.
 ///
@@ -36,77 +36,129 @@ impl NativeClient {
         Self::new(PoolConfig::new(addr, auth))
     }
 
+    /// Recover from a pooled-connection error:
+    /// - `AUTH_EXPIRED`: refreshes the token via `Pool::refresh_and_acquire`
+    ///   (coalesced across concurrent tasks) up to `max_auth_retries`;
+    ///   otherwise discards the expired connection.
+    /// - Connection-level I/O failures: discards the broken socket and retries once.
+    pub(super) async fn recover_pooled_conn<'a>(
+        &'a self,
+        conn: PooledConnection<'_>,
+        err: NodeDbError,
+        auth_retries: &mut usize,
+        conn_retried: &mut bool,
+    ) -> NodeDbResult<PooledConnection<'a>> {
+        if err.code() == ErrorCode::AUTH_EXPIRED {
+            if self.pool.has_token_provider() && *auth_retries < self.pool.max_auth_retries() {
+                *auth_retries += 1;
+                return self.pool.refresh_and_acquire(conn).await;
+            }
+            conn.discard();
+            return Err(err);
+        }
+        if is_connection_error(&err) {
+            conn.discard();
+            if !*conn_retried {
+                *conn_retried = true;
+                return self.pool.acquire().await;
+            }
+            return Err(err);
+        }
+        Err(err)
+    }
+
     /// Execute a SQL query and return structured results.
     ///
-    /// Retries once with a fresh connection on I/O failure.
+    /// Retries once with a fresh connection on I/O failure and transparently
+    /// refreshes expired OIDC bearer tokens when a `TokenProvider` is attached.
     pub async fn query(&self, sql: &str) -> NodeDbResult<QueryResult> {
-        let mut conn = self.pool.acquire().await?;
-        match conn.execute_sql(sql).await {
-            Ok(r) => Ok(r),
-            Err(e) if is_connection_error(&e) => {
-                drop(conn);
-                let mut conn = self.pool.acquire().await?;
-                conn.execute_sql(sql).await
-            }
-            Err(e) => Err(e),
-        }
+        with_pooled_conn!(self, |conn| conn.execute_sql(sql).await)
     }
 
     /// Execute a DDL command.
     pub async fn ddl(&self, sql: &str) -> NodeDbResult<QueryResult> {
-        let mut conn = self.pool.acquire().await?;
-        match conn.execute_ddl(sql).await {
-            Ok(r) => Ok(r),
-            Err(e) if is_connection_error(&e) => {
-                drop(conn);
-                let mut conn = self.pool.acquire().await?;
-                conn.execute_ddl(sql).await
+        with_pooled_conn!(self, |conn| conn.execute_ddl(sql).await)
+    }
+
+    /// Begin a transaction.
+    pub async fn begin(&self) -> NodeDbResult<()> {
+        with_pooled_conn!(self, |conn| conn.begin().await)
+    }
+
+    /// Commit the current transaction (non-retried; discards on auth/connection error).
+    pub async fn commit(&self) -> NodeDbResult<()> {
+        let mut conn = self.pool.acquire_no_refresh().await?;
+        match conn.commit().await {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) => {
+                conn.discard();
+                Err(e)
             }
             Err(e) => Err(e),
         }
     }
 
-    /// Begin a transaction.
-    pub async fn begin(&self) -> NodeDbResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        conn.begin().await
-    }
-
-    /// Commit the current transaction.
-    pub async fn commit(&self) -> NodeDbResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        conn.commit().await
-    }
-
-    /// Rollback the current transaction.
+    /// Rollback the current transaction (non-retried; discards on auth/connection error).
     pub async fn rollback(&self) -> NodeDbResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        conn.rollback().await
+        let mut conn = self.pool.acquire_no_refresh().await?;
+        match conn.rollback().await {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) => {
+                conn.discard();
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Set a session parameter.
     pub async fn set_parameter(&self, key: &str, value: &str) -> NodeDbResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        conn.set_parameter(key, value).await
+        with_pooled_conn!(self, |conn| conn.set_parameter(key, value).await)
     }
 
     /// Show a session parameter.
     pub async fn show_parameter(&self, key: &str) -> NodeDbResult<String> {
-        let mut conn = self.pool.acquire().await?;
-        conn.show_parameter(key).await
+        with_pooled_conn!(self, |conn| conn.show_parameter(key).await)
     }
 
     /// Ping the server.
     pub async fn ping(&self) -> NodeDbResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        conn.ping().await
+        with_pooled_conn!(self, |conn| conn.ping().await)
     }
 }
 
+macro_rules! __with_pooled_conn {
+    ($client:expr, |$conn:ident| $body:expr) => {
+        match $client.pool.acquire().await {
+            Err(e) => Err(e),
+            Ok(mut $conn) => {
+                let mut auth_retries = 0usize;
+                let mut conn_retried = false;
+                loop {
+                    match { $body } {
+                        Ok(res) => break Ok(res),
+                        Err(e) => {
+                            match $client
+                                .recover_pooled_conn($conn, e, &mut auth_retries, &mut conn_retried)
+                                .await
+                            {
+                                Ok(next) => $conn = next,
+                                Err(err) => break Err(err),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+pub(super) use __with_pooled_conn as with_pooled_conn;
+
 /// Check if an error is a connection-level failure (worth retrying).
 pub(super) fn is_connection_error(e: &NodeDbError) -> bool {
-    matches!(
-        e.details(),
-        ErrorDetails::SyncConnectionFailed | ErrorDetails::Storage { .. }
-    )
+    matches!(e.details(), ErrorDetails::SyncConnectionFailed)
 }
+
+#[cfg(test)]
+#[path = "core_tests.rs"]
+mod tests;

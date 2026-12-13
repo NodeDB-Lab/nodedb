@@ -12,6 +12,8 @@
 //! # Ok::<(), nodedb_types::error::NodeDbError>(())
 //! ```
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
@@ -20,22 +22,51 @@ use nodedb_types::protocol::AuthMethod;
 use super::client::NativeClient;
 use super::connection::TlsConfig;
 use super::pool::PoolConfig;
+use super::token_provider::TokenProvider;
 
 /// Fluent builder for a [`NativeClient`] connection.
 ///
 /// Call [`build`](Self::build) to construct the client once all options
 /// have been set.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ConnectionBuilder {
     addr: Option<String>,
     username: Option<String>,
     password: Option<String>,
     api_key: Option<String>,
+    bearer_token: Option<String>,
+    oidc_provider: Option<String>,
+    token_provider: Option<Arc<dyn TokenProvider>>,
     database: Option<String>,
     max_connections: Option<usize>,
     connect_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     tls: Option<TlsConfig>,
+}
+
+impl fmt::Debug for ConnectionBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionBuilder")
+            .field("addr", &self.addr)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("oidc_provider", &self.oidc_provider)
+            .field(
+                "token_provider",
+                &self.token_provider.as_ref().map(|_| "<TokenProvider>"),
+            )
+            .field("database", &self.database)
+            .field("max_connections", &self.max_connections)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl ConnectionBuilder {
@@ -62,6 +93,35 @@ impl ConnectionBuilder {
     /// Set an API key token (enables API key authentication).
     pub fn api_key(mut self, token: impl Into<String>) -> Self {
         self.api_key = Some(token.into());
+        self
+    }
+
+    /// Set a static OIDC bearer token.
+    pub fn bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
+    }
+
+    /// Set an OIDC provider name hint alongside [`bearer_token`](Self::bearer_token)
+    /// or [`token_provider`](Self::token_provider).
+    pub fn oidc_provider(mut self, provider: impl Into<String>) -> Self {
+        self.oidc_provider = Some(provider.into());
+        self
+    }
+
+    /// Set a dynamic [`TokenProvider`] for OIDC bearer token acquisition and refresh.
+    pub fn token_provider(mut self, provider: Arc<dyn TokenProvider>) -> Self {
+        self.token_provider = Some(provider);
+        self
+    }
+
+    /// Set an async closure as the dynamic [`TokenProvider`].
+    pub fn token_provider_fn<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = NodeDbResult<String>> + Send,
+    {
+        self.token_provider = Some(Arc::new(f));
         self
     }
 
@@ -116,12 +176,22 @@ impl ConnectionBuilder {
     /// Returns an error if neither `api_key` nor `username` was set.
     pub fn build(self) -> NodeDbResult<NativeClient> {
         let addr = self.addr.unwrap_or_else(|| "127.0.0.1:6433".to_string());
-        let auth = resolve_auth(self.username, self.password, self.api_key)?;
+        let ResolvedAuth {
+            method,
+            token_provider,
+        } = resolve_auth_source(
+            self.username,
+            self.password,
+            self.api_key,
+            self.bearer_token,
+            self.oidc_provider,
+            self.token_provider,
+        )?;
 
-        // `PoolConfig::new` already carries the identity (`auth`, always
+        // `PoolConfig::new` already carries the identity (`method`, always
         // built above — never omitted) plus this crate's tuning defaults;
         // only override the tuning fields the caller actually set.
-        let default_config = PoolConfig::new(addr, auth);
+        let default_config = PoolConfig::new(addr, method);
 
         let config = PoolConfig {
             database: self.database,
@@ -131,6 +201,7 @@ impl ConnectionBuilder {
                 .unwrap_or(default_config.connect_timeout),
             idle_timeout: self.idle_timeout.unwrap_or(default_config.idle_timeout),
             tls: self.tls.unwrap_or_default(),
+            token_provider,
             ..default_config
         };
 
@@ -138,134 +209,87 @@ impl ConnectionBuilder {
     }
 }
 
-/// Resolve the builder's optional identity fields into a required
-/// [`AuthMethod`].
-///
-/// This is a disjunction, not three independent defaults: an `api_key`
-/// carries its own identity via the token, so it alone is sufficient. The
-/// trust and password branches have no such built-in identity, so they
-/// require an explicit `username` — there is no fallback for either.
-fn resolve_auth(
+struct ResolvedAuth {
+    method: AuthMethod,
+    token_provider: Option<Arc<dyn TokenProvider>>,
+}
+
+/// Resolve and validate mutually exclusive authentication inputs into an
+/// [`AuthMethod`] and optional dynamic [`TokenProvider`].
+fn resolve_auth_source(
     username: Option<String>,
     password: Option<String>,
     api_key: Option<String>,
-) -> NodeDbResult<AuthMethod> {
-    if let Some(token) = api_key {
-        return Ok(AuthMethod::ApiKey { token });
+    bearer_token: Option<String>,
+    oidc_provider: Option<String>,
+    token_provider: Option<Arc<dyn TokenProvider>>,
+) -> NodeDbResult<ResolvedAuth> {
+    let has_user_creds = username.is_some() || password.is_some();
+    let has_api_key = api_key.is_some();
+    let has_bearer = bearer_token.is_some();
+    let has_provider = token_provider.is_some();
+
+    let source_count = usize::from(has_user_creds)
+        + usize::from(has_api_key)
+        + usize::from(has_bearer)
+        + usize::from(has_provider);
+
+    if source_count > 1 {
+        return Err(NodeDbError::config(
+            "conflicting authentication methods configured: specify only one of username/password, api_key, bearer_token, or token_provider",
+        ));
     }
+
+    if oidc_provider.is_some() && !has_bearer && !has_provider {
+        return Err(NodeDbError::config(if source_count > 0 {
+            "conflicting authentication methods configured: oidc_provider requires .bearer_token(...) or .token_provider(...)"
+        } else {
+            "no authentication identity configured: oidc_provider requires .bearer_token(...) or .token_provider(...)"
+        }));
+    }
+
+    if let Some(provider) = token_provider {
+        return Ok(ResolvedAuth {
+            method: AuthMethod::OidcBearer {
+                token: String::new(),
+                provider: oidc_provider,
+            },
+            token_provider: Some(provider),
+        });
+    }
+
+    if let Some(token) = bearer_token {
+        return Ok(ResolvedAuth {
+            method: AuthMethod::OidcBearer {
+                token,
+                provider: oidc_provider,
+            },
+            token_provider: None,
+        });
+    }
+
+    if let Some(token) = api_key {
+        return Ok(ResolvedAuth {
+            method: AuthMethod::ApiKey { token },
+            token_provider: None,
+        });
+    }
+
     let username = username.ok_or_else(|| {
         NodeDbError::config(
-            "no authentication identity configured: call .username(...) or .api_key(...)",
+            "no authentication identity configured: call .username(...), .api_key(...), .bearer_token(...), or .token_provider(...)",
         )
     })?;
-    Ok(match password {
+    let method = match password {
         Some(password) => AuthMethod::Password { username, password },
         None => AuthMethod::Trust { username },
+    };
+    Ok(ResolvedAuth {
+        method,
+        token_provider: None,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_auth_with_username_carries_it_into_trust() {
-        let auth = resolve_auth(Some("alice".to_string()), None, None).expect("username given");
-        match auth {
-            AuthMethod::Trust { username } => assert_eq!(username, "alice"),
-            other => panic!("expected AuthMethod::Trust, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn resolve_auth_with_username_and_password_carries_it_into_password() {
-        let auth = resolve_auth(Some("bob".to_string()), Some("secret".to_string()), None)
-            .expect("username given");
-        match auth {
-            AuthMethod::Password { username, password } => {
-                assert_eq!(username, "bob");
-                assert_eq!(password, "secret");
-            }
-            other => panic!("expected AuthMethod::Password, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn resolve_auth_with_api_key_succeeds_without_username() {
-        let auth = resolve_auth(None, None, Some("token-123".to_string())).expect("api_key given");
-        assert!(matches!(auth, AuthMethod::ApiKey { token } if token == "token-123"));
-    }
-
-    #[test]
-    fn resolve_auth_with_no_identity_errors() {
-        // Regression lock: no username, no api_key — must fail, never
-        // silently authenticate as some default identity.
-        let err = resolve_auth(None, None, None).expect_err("must reject a missing identity");
-        assert!(err.message().contains("authentication identity"));
-    }
-
-    #[test]
-    fn resolve_auth_with_password_but_no_username_errors() {
-        let err = resolve_auth(None, Some("secret".to_string()), None)
-            .expect_err("must reject password auth without a username");
-        assert!(err.message().contains("authentication identity"));
-    }
-
-    #[test]
-    fn builder_with_username_succeeds() {
-        let client = ConnectionBuilder::new("127.0.0.1:6433")
-            .username("alice")
-            .build();
-        assert!(client.is_ok());
-    }
-
-    #[test]
-    fn builder_with_api_key_succeeds_without_username() {
-        let client = ConnectionBuilder::new("127.0.0.1:6433")
-            .api_key("token-123")
-            .build();
-        assert!(client.is_ok());
-    }
-
-    #[test]
-    fn builder_with_no_identity_errors() {
-        // Regression lock: no username, no api_key — must fail, never
-        // silently authenticate as some default identity.
-        // `NativeClient` is not `Debug` (it owns a live connection pool), so
-        // the Ok payload is discarded before `expect_err`.
-        let err = ConnectionBuilder::new("127.0.0.1:6433")
-            .build()
-            .map(|_| ())
-            .expect_err("build() must reject a missing identity");
-        assert!(err.message().contains("authentication identity"));
-    }
-
-    #[test]
-    fn builder_password_without_username_errors() {
-        let err = ConnectionBuilder::new("127.0.0.1:6433")
-            .password("secret")
-            .build()
-            .map(|_| ())
-            .expect_err("build() must reject password auth without a username");
-        assert!(err.message().contains("authentication identity"));
-    }
-
-    #[test]
-    fn builder_with_database() {
-        let _client = ConnectionBuilder::new("127.0.0.1:6433")
-            .username("alice")
-            .database("analytics")
-            .build()
-            .expect("username was supplied, build() must succeed");
-    }
-
-    #[test]
-    fn builder_password_auth() {
-        let _client = ConnectionBuilder::new("127.0.0.1:6433")
-            .username("bob")
-            .password("secret")
-            .database("prod")
-            .build()
-            .expect("username was supplied, build() must succeed");
-    }
-}
+#[path = "builder_tests.rs"]
+mod tests;
