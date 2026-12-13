@@ -84,6 +84,9 @@ pub(in crate::data::executor) struct StageColumnarResolvedUpdateParams<'a> {
     /// `(primary key, full post-image)` for each row the Control Plane
     /// resolved and the write policy admitted.
     pub rows: &'a [(Value, Vec<Value>)],
+    /// The live `sys_from` of each shipped row when the Control Plane read it.
+    /// Empty when the write names no versions to hold.
+    pub expected_versions: &'a [i64],
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     pub returning: Option<StageReturning<'a>>,
 }
@@ -95,7 +98,38 @@ pub(in crate::data::executor) struct StageColumnarResolvedDeleteParams<'a> {
     pub txn_id: TxnId,
     pub collection: &'a str,
     pub pks: &'a [Value],
+    /// The live `sys_from` of each shipped row when the Control Plane read it.
+    /// Empty when the write names no versions to hold.
+    pub expected_versions: &'a [i64],
     pub returning: Option<StageReturning<'a>>,
+}
+
+impl CoreLoop {
+    /// Hold a staged resolved write to the row versions its Control Plane
+    /// resolve read. A write that names none (a write inside a transaction
+    /// block, a sync frame) holds no version. A row another write changed
+    /// since the resolve answers `OllpRetryRequired`, so the caller resolves
+    /// again against the newer row.
+    fn staged_row_versions_hold<'a>(
+        &self,
+        coll_key: &(nodedb_types::DatabaseId, TenantId, String),
+        pks: impl ExactSizeIterator<Item = &'a Value>,
+        expected_versions: &[i64],
+        op_name: &str,
+    ) -> Result<(), ErrorCode> {
+        if expected_versions.is_empty() {
+            return Ok(());
+        }
+        let Some(engine) = self.columnar_engines.get(coll_key) else {
+            return Err(ErrorCode::OllpRetryRequired);
+        };
+        crate::data::executor::handlers::columnar_resolved_mutation::check_resolved_drift(
+            engine,
+            pks,
+            Some(expected_versions),
+            op_name,
+        )
+    }
 }
 
 impl CoreLoop {
@@ -114,6 +148,7 @@ impl CoreLoop {
             txn_id,
             collection,
             rows,
+            expected_versions,
             rls_write_check,
             returning,
         } = params;
@@ -139,6 +174,14 @@ impl CoreLoop {
             Ok(cols) => cols,
             Err(e) => return self.response_error(task, e),
         };
+        if let Err(code) = self.staged_row_versions_hold(
+            &coll_key,
+            rows.iter().map(|(pk, _)| pk),
+            expected_versions,
+            "UPDATE",
+        ) {
+            return self.response_error(task, code);
+        }
 
         let shipped_pks: Vec<Value> = rows.iter().map(|(pk, _)| pk.clone()).collect();
         let filter = match key_columns.key_filter(&schema, &shipped_pks, collection) {
@@ -304,6 +347,7 @@ impl CoreLoop {
             txn_id,
             collection,
             pks,
+            expected_versions,
             returning,
         } = params;
 
@@ -328,6 +372,11 @@ impl CoreLoop {
             Ok(cols) => cols,
             Err(e) => return self.response_error(task, e),
         };
+        if let Err(code) =
+            self.staged_row_versions_hold(&coll_key, pks.iter(), expected_versions, "DELETE")
+        {
+            return self.response_error(task, code);
+        }
 
         let filter = match key_columns.key_filter(&schema, pks, collection) {
             Ok(filter) => filter,

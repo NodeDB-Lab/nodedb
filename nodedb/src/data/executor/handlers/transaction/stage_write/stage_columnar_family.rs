@@ -99,7 +99,7 @@ impl CoreLoop {
             ColumnarOp::ResolvedUpdate {
                 collection,
                 rows,
-                expected_versions: _,
+                expected_versions,
                 system_from: _,
                 rls_write_check,
                 returning,
@@ -110,13 +110,14 @@ impl CoreLoop {
                 txn_id,
                 collection: collection.as_str(),
                 rows,
+                expected_versions,
                 rls_write_check,
                 returning: super::stage_returning::StageReturning::of(returning, rls_filters),
             }),
             ColumnarOp::ResolvedDelete {
                 collection,
                 pks,
-                expected_versions: _,
+                expected_versions,
                 system_from: _,
                 rls_write_check: _,
                 // Sync frames dispatch outside any transaction, so a staged
@@ -130,6 +131,7 @@ impl CoreLoop {
                 txn_id,
                 collection: collection.as_str(),
                 pks,
+                expected_versions,
                 returning: super::stage_returning::StageReturning::of(returning, rls_filters),
             }),
             // An overlay marker hides every base row; COMMIT replays the
