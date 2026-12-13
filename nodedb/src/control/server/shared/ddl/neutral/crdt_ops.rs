@@ -96,6 +96,8 @@ pub async fn crdt_state(
             // default (see `DmlTxnCtx::linearizable_reads`).
             linearizable: true,
             txn_id: None,
+            verified_jwt: None,
+            session_id: None,
         },
     )
     .await

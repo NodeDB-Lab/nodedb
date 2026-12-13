@@ -76,6 +76,8 @@ pub(super) async fn dispatch_engine_frame(
     };
 
     let dispatcher_identity = session.identity.clone();
+    let dispatcher_verified_jwt = session.verified_jwt.clone();
+    let dispatcher_session_id = session.session_id.clone();
     let dispatcher_database = session.database_id();
     let dispatcher_peer = session.device_metadata.remote_addr.clone();
 
@@ -105,6 +107,8 @@ pub(super) async fn dispatch_engine_frame(
                 columnar_handler::SharedStateColumnarDispatcher::from_session(
                     shared,
                     dispatcher_identity.as_ref(),
+                    dispatcher_verified_jwt.as_ref(),
+                    Some(dispatcher_session_id.as_str()),
                     dispatcher_database,
                 )
             },
@@ -120,6 +124,8 @@ pub(super) async fn dispatch_engine_frame(
             |s| columnar_delete_handler::SharedStateColumnarDeleteDispatcher {
                 shared: s,
                 identity: dispatcher_identity.as_ref(),
+                verified_jwt: dispatcher_verified_jwt.as_ref(),
+                session_id: Some(dispatcher_session_id.as_str()),
                 database_id: dispatcher_database,
                 peer_addr: &dispatcher_peer,
             },
@@ -135,6 +141,8 @@ pub(super) async fn dispatch_engine_frame(
             |s| vector_handler::SharedStateVectorDispatcher {
                 shared: s,
                 identity: dispatcher_identity.as_ref(),
+                verified_jwt: dispatcher_verified_jwt.as_ref(),
+                session_id: Some(dispatcher_session_id.as_str()),
                 database_id: dispatcher_database,
             },
             vector_handler::NoOpVectorDispatcher
@@ -149,6 +157,8 @@ pub(super) async fn dispatch_engine_frame(
             |s| vector_handler::SharedStateVectorDispatcher {
                 shared: s,
                 identity: dispatcher_identity.as_ref(),
+                verified_jwt: dispatcher_verified_jwt.as_ref(),
+                session_id: Some(dispatcher_session_id.as_str()),
                 database_id: dispatcher_database,
             },
             vector_handler::NoOpVectorDispatcher
@@ -163,6 +173,8 @@ pub(super) async fn dispatch_engine_frame(
             |s| fts_handler::SharedStateFtsDispatcher {
                 shared: s,
                 identity: dispatcher_identity.as_ref(),
+                verified_jwt: dispatcher_verified_jwt.as_ref(),
+                session_id: Some(dispatcher_session_id.as_str()),
                 database_id: dispatcher_database,
             },
             fts_handler::NoOpFtsDispatcher
@@ -177,6 +189,8 @@ pub(super) async fn dispatch_engine_frame(
             |s| fts_handler::SharedStateFtsDispatcher {
                 shared: s,
                 identity: dispatcher_identity.as_ref(),
+                verified_jwt: dispatcher_verified_jwt.as_ref(),
+                session_id: Some(dispatcher_session_id.as_str()),
                 database_id: dispatcher_database,
             },
             fts_handler::NoOpFtsDispatcher
@@ -191,6 +205,8 @@ pub(super) async fn dispatch_engine_frame(
             |s| spatial_handler::SharedStateSpatialDispatcher {
                 shared: s,
                 identity: dispatcher_identity.as_ref(),
+                verified_jwt: dispatcher_verified_jwt.as_ref(),
+                session_id: Some(dispatcher_session_id.as_str()),
                 database_id: dispatcher_database,
             },
             spatial_handler::NoOpSpatialDispatcher
@@ -205,6 +221,8 @@ pub(super) async fn dispatch_engine_frame(
             |s| spatial_handler::SharedStateSpatialDispatcher {
                 shared: s,
                 identity: dispatcher_identity.as_ref(),
+                verified_jwt: dispatcher_verified_jwt.as_ref(),
+                session_id: Some(dispatcher_session_id.as_str()),
                 database_id: dispatcher_database,
             },
             spatial_handler::NoOpSpatialDispatcher
@@ -219,6 +237,8 @@ pub(super) async fn dispatch_engine_frame(
             |s| kv_handler::SharedStateKvDispatcher {
                 shared: s,
                 identity: dispatcher_identity.as_ref(),
+                verified_jwt: dispatcher_verified_jwt.as_ref(),
+                session_id: Some(dispatcher_session_id.as_str()),
                 database_id: dispatcher_database,
                 peer_addr: &dispatcher_peer,
             },

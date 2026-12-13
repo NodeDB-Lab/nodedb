@@ -94,6 +94,8 @@ pub async fn refresh_continuous_aggregate(
         admission: RequestAdmission::AlreadyAdmitted,
         linearizable: false,
         txn_id: None,
+        verified_jwt: None,
+        session_id: None,
     })
     .await
     .map_err(|e| DdlError::from_error(&e))?;

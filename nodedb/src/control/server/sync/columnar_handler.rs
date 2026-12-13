@@ -56,6 +56,8 @@ pub trait ColumnarDispatcher: SyncRefusalDispatcher {
 pub struct SharedStateColumnarDispatcher<'a> {
     shared: &'a crate::control::state::SharedState,
     identity: Option<&'a crate::control::security::identity::AuthenticatedIdentity>,
+    verified_jwt: Option<&'a crate::control::security::jwks::registry::VerifiedJwtClaims>,
+    session_id: Option<&'a str>,
     database_id: DatabaseId,
 }
 
@@ -67,17 +69,21 @@ impl<'a> SharedStateColumnarDispatcher<'a> {
         identity: &'a crate::control::security::identity::AuthenticatedIdentity,
         database_id: DatabaseId,
     ) -> Self {
-        Self::from_session(shared, Some(identity), database_id)
+        Self::from_session(shared, Some(identity), None, None, database_id)
     }
 
     pub(crate) fn from_session(
         shared: &'a crate::control::state::SharedState,
         identity: Option<&'a crate::control::security::identity::AuthenticatedIdentity>,
+        verified_jwt: Option<&'a crate::control::security::jwks::registry::VerifiedJwtClaims>,
+        session_id: Option<&'a str>,
         database_id: DatabaseId,
     ) -> Self {
         Self {
             shared,
             identity,
+            verified_jwt,
+            session_id,
             database_id,
         }
     }
@@ -254,7 +260,15 @@ impl<'a> ColumnarDispatcher for SharedStateColumnarDispatcher<'a> {
             rls_filters: Vec::new(),
         });
 
-        super::raft_dispatch::authorize_and_dispatch(self.shared, self.identity, owner, plan).await
+        super::raft_dispatch::authorize_and_dispatch(
+            self.shared,
+            self.identity,
+            self.verified_jwt,
+            self.session_id,
+            owner,
+            plan,
+        )
+        .await
     }
 }
 

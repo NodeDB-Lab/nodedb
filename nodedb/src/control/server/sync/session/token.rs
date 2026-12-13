@@ -144,6 +144,7 @@ impl SyncSession {
                 self.username = Some(new_identity.username.clone());
                 self.verified_jwt = Some(*new_verified_jwt);
                 self.identity = Some(*new_identity);
+                self.refresh_hinted_expiry_ms = None;
                 info!(
                     session = %self.session_id,
                     "JWT token refreshed successfully"
@@ -224,10 +225,14 @@ mod tests {
         assert_eq!(body.expires_in_secs, 60);
         assert!(session.token_refresh_hint(WINDOW_SECS, NOW_MS).is_none());
 
-        // A rotation onto a token that also nears its expiry hints again.
+        // A rotation onto a token that also nears its expiry hints again, even
+        // when the replacement token shares the same expiry window.
         if let Some(identity) = session.identity.as_mut() {
             identity.token_expiry_ms = Some(NOW_MS + 120_000);
         }
+        assert!(session.token_refresh_hint(WINDOW_SECS, NOW_MS).is_some());
+
+        session.refresh_hinted_expiry_ms = None;
         assert!(session.token_refresh_hint(WINDOW_SECS, NOW_MS).is_some());
     }
 

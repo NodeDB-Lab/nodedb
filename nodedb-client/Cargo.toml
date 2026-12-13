@@ -34,6 +34,7 @@ native = [
     "tokio",
     "zerompk",
     "serde_json",
+    "base64",
     "tokio-rustls",
     "rustls-pemfile",
     "rustls-native-certs",
