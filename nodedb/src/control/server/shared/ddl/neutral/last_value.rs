@@ -84,6 +84,8 @@ pub async fn query_last_values(
             // default (see `DmlTxnCtx::linearizable_reads`).
             linearizable: true,
             txn_id: None,
+            verified_jwt: None,
+            session_id: None,
         },
     )
     .await
@@ -155,6 +157,8 @@ pub async fn query_last_value(
             // default (see `DmlTxnCtx::linearizable_reads`).
             linearizable: true,
             txn_id: None,
+            verified_jwt: None,
+            session_id: None,
         },
     )
     .await

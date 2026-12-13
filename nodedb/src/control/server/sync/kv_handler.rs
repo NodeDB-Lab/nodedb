@@ -72,6 +72,9 @@ pub trait KvPushDispatcher: SyncRefusalDispatcher {
 pub struct SharedStateKvDispatcher<'a> {
     pub shared: &'a crate::control::state::SharedState,
     pub(crate) identity: Option<&'a crate::control::security::identity::AuthenticatedIdentity>,
+    pub(crate) verified_jwt:
+        Option<&'a crate::control::security::jwks::registry::VerifiedJwtClaims>,
+    pub(crate) session_id: Option<&'a str>,
     pub(crate) database_id: DatabaseId,
     /// The session's remote address, for the blacklist and risk checks.
     pub(crate) peer_addr: &'a str,
@@ -94,12 +97,16 @@ impl KvPushDispatcher for SharedStateKvDispatcher<'_> {
             database_id,
             &write.collection,
         )?;
-        let request = crate::control::security::request_scope::ClientRequestScope::for_database(
+        let mut scope_builder = crate::control::security::request_scope::RequestAuthScope::builder(
             identity,
             self.shared.auth_stores(),
-            database_id,
-            self.peer_addr,
-        )?;
+        )
+        .with_session_database(Some(database_id))
+        .with_optional_verified_jwt(self.verified_jwt);
+        if let Some(session_id) = self.session_id {
+            scope_builder = scope_builder.with_session_id(session_id);
+        }
+        let request = scope_builder.build_for_client(self.peer_addr)?;
         crate::control::server::session_auth::check_write_admission(self.shared, &request)?;
         self.shared.check_tenant_quota(tenant_id)?;
 
@@ -379,6 +386,8 @@ mod tests {
         let dispatcher = SharedStateKvDispatcher {
             shared: &state,
             identity: Some(&identity),
+            verified_jwt: None,
+            session_id: None,
             database_id: db,
             peer_addr: "127.0.0.1:4000",
         };

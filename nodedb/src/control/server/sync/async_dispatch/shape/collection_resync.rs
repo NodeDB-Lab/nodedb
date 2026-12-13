@@ -125,6 +125,8 @@ pub(in crate::control::server::sync) async fn collection_resync(
         identity,
         database_id,
         peer_addr: &session.device_metadata.remote_addr,
+        session_id: &session.session_id,
+        verified_jwt: session.verified_jwt(),
     })
     .await
     .map_err(|failure| CollectionResyncFailure::Failed(failure.detail))?;

@@ -22,7 +22,9 @@ struct MockServerState {
     expire_next_sql: AtomicBool,
     storage_err_next_sql: AtomicBool,
     stall_next_sql: AtomicBool,
+    auth_failed_on_mismatch: AtomicBool,
     sql_calls: AtomicUsize,
+    auth_calls: AtomicUsize,
 }
 
 async fn spawn_mock_server(initial_token: &str) -> (String, Arc<MockServerState>) {
@@ -34,7 +36,9 @@ async fn spawn_mock_server(initial_token: &str) -> (String, Arc<MockServerState>
         expire_next_sql: AtomicBool::new(false),
         storage_err_next_sql: AtomicBool::new(false),
         stall_next_sql: AtomicBool::new(false),
+        auth_failed_on_mismatch: AtomicBool::new(false),
         sql_calls: AtomicUsize::new(0),
+        auth_calls: AtomicUsize::new(0),
     });
     let srv_state = Arc::clone(&state);
 
@@ -88,6 +92,7 @@ async fn spawn_mock_server(initial_token: &str) -> (String, Arc<MockServerState>
                     };
                     let resp = match req.op {
                         OpCode::Auth => {
+                            st.auth_calls.fetch_add(1, Ordering::SeqCst);
                             let tok = match fields.auth {
                                 Some(AuthMethod::OidcBearer { token, .. }) => token,
                                 _ => String::new(),
@@ -95,6 +100,14 @@ async fn spawn_mock_server(initial_token: &str) -> (String, Arc<MockServerState>
                             if tok == active_token {
                                 conn_token = Some(tok);
                                 NativeResponse::ok(req.seq)
+                            } else if st.auth_failed_on_mismatch.load(Ordering::SeqCst) {
+                                NativeResponse::error_with_code(
+                                    req.seq,
+                                    "28000",
+                                    "authentication failed",
+                                    ErrorCode::AUTHENTICATION_FAILED.0,
+                                )
+                                .with_error_details(ErrorDetails::AuthenticationFailed)
                             } else {
                                 expired_resp(req.seq)
                             }
@@ -406,4 +419,59 @@ async fn cancelled_in_flight_rpc_discards_tainted_connection() {
         0,
         "cancelled in-flight connection must not return to idle"
     );
+}
+
+#[tokio::test]
+async fn auth_failed_on_handshake_refreshes_and_coalesces_8_tasks() {
+    let (addr, srv) = spawn_mock_server("tok-2").await;
+    srv.auth_failed_on_mismatch.store(true, Ordering::SeqCst);
+    let provider = Arc::new(CountingProvider {
+        current: TokioMutex::new("tok-1".into()),
+        next_token: TokioMutex::new("tok-2".into()),
+        refresh_calls: AtomicUsize::new(0),
+        delay: Some(std::time::Duration::from_millis(40)),
+    });
+    let client = Arc::new(
+        ConnectionBuilder::new(addr)
+            .token_provider(Arc::clone(&provider) as Arc<dyn TokenProvider>)
+            .max_connections(8)
+            .build()
+            .expect("build"),
+    );
+
+    let mut handles = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let c = Arc::clone(&client);
+        handles.push(tokio::spawn(async move { c.query("SELECT 1").await }));
+    }
+    for h in handles {
+        let res = h.await.expect("join").expect("query must succeed");
+        assert_eq!(res.rows[0][0].as_i64(), Some(1));
+    }
+    assert_eq!(provider.refresh_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn permanent_auth_failed_stops_after_one_refresh() {
+    let (addr, srv) = spawn_mock_server("tok-server-only").await;
+    srv.auth_failed_on_mismatch.store(true, Ordering::SeqCst);
+    let provider = Arc::new(CountingProvider {
+        current: TokioMutex::new("tok-bad-1".into()),
+        next_token: TokioMutex::new("tok-bad-2".into()),
+        refresh_calls: AtomicUsize::new(0),
+        delay: None,
+    });
+    let client = ConnectionBuilder::new(addr)
+        .token_provider(Arc::clone(&provider) as Arc<dyn TokenProvider>)
+        .build()
+        .expect("build");
+
+    let err = client
+        .query("SELECT 1")
+        .await
+        .expect_err("permanent AUTHENTICATION_FAILED must fail after 1 refresh");
+    assert_eq!(err.code(), ErrorCode::AUTHENTICATION_FAILED);
+    assert_eq!(provider.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.auth_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(client.pool.idle_len(), 0);
 }

@@ -81,6 +81,9 @@ pub trait FtsDispatcher: SyncRefusalDispatcher {
 pub struct SharedStateFtsDispatcher<'a> {
     pub shared: &'a crate::control::state::SharedState,
     pub(crate) identity: Option<&'a crate::control::security::identity::AuthenticatedIdentity>,
+    pub(crate) verified_jwt:
+        Option<&'a crate::control::security::jwks::registry::VerifiedJwtClaims>,
+    pub(crate) session_id: Option<&'a str>,
     pub(crate) database_id: DatabaseId,
 }
 
@@ -120,7 +123,15 @@ impl<'a> FtsDispatcher for SharedStateFtsDispatcher<'a> {
             provenance: Some(prov),
         });
 
-        super::raft_dispatch::authorize_and_dispatch(self.shared, self.identity, owner, plan).await
+        super::raft_dispatch::authorize_and_dispatch(
+            self.shared,
+            self.identity,
+            self.verified_jwt,
+            self.session_id,
+            owner,
+            plan,
+        )
+        .await
     }
 
     async fn dispatch_delete(
@@ -155,7 +166,15 @@ impl<'a> FtsDispatcher for SharedStateFtsDispatcher<'a> {
             provenance: Some(prov),
         });
 
-        super::raft_dispatch::authorize_and_dispatch(self.shared, self.identity, owner, plan).await
+        super::raft_dispatch::authorize_and_dispatch(
+            self.shared,
+            self.identity,
+            self.verified_jwt,
+            self.session_id,
+            owner,
+            plan,
+        )
+        .await
     }
 
     async fn assign_surrogate(

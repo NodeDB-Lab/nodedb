@@ -8,131 +8,22 @@
 //! handing them out.
 
 use std::collections::VecDeque;
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use nodedb_types::error::{ErrorCode, NodeDbError, NodeDbResult};
-use nodedb_types::protocol::{AuthMethod, Limits};
+use nodedb_types::protocol::AuthMethod;
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
 use super::connection::NativeConnection;
-use super::token_provider::TokenProvider;
+pub use super::pool_config::{NegotiatedMeta, PoolConfig};
+use super::token_provider::{now_unix_secs, parse_jwt_exp};
 use crate::tls::build_tls_client_config;
-
-/// Configuration for the connection pool.
-///
-/// There is no `Default` impl — construct via [`PoolConfig::new`], which
-/// requires an explicit `auth` identity. See that constructor's doc comment
-/// for why a defaulted identity is unsafe.
-#[derive(Clone)]
-pub struct PoolConfig {
-    /// Server address (host:port).
-    pub addr: String,
-    /// Maximum number of connections.
-    pub max_size: usize,
-    /// Connection timeout.
-    pub connect_timeout: Duration,
-    /// Idle connection timeout (connections idle longer than this are dropped).
-    pub idle_timeout: Duration,
-    /// Authentication method. Required — no default identity (see
-    /// [`PoolConfig::new`]).
-    pub auth: AuthMethod,
-    /// Target database name sent in the auth handshake frame.
-    ///
-    /// `None` means the server default (`"default"` / `DatabaseId::DEFAULT`).
-    pub database: Option<String>,
-    /// TLS configuration. Default: disabled.
-    pub tls: super::connection::TlsConfig,
-    /// Optional dynamic token provider for OIDC bearer refresh.
-    pub token_provider: Option<Arc<dyn TokenProvider>>,
-    /// Maximum auth-refresh retries per operation on `AUTH_EXPIRED` (default: 1).
-    pub max_auth_retries: usize,
-}
-
-impl fmt::Debug for PoolConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct RedactedAuth<'a>(&'a AuthMethod);
-        impl fmt::Debug for RedactedAuth<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self.0 {
-                    AuthMethod::Trust { username } => {
-                        f.debug_struct("Trust").field("username", username).finish()
-                    }
-                    AuthMethod::Password { username, .. } => f
-                        .debug_struct("Password")
-                        .field("username", username)
-                        .field("password", &"[REDACTED]")
-                        .finish(),
-                    AuthMethod::ApiKey { .. } => f
-                        .debug_struct("ApiKey")
-                        .field("token", &"[REDACTED]")
-                        .finish(),
-                    AuthMethod::OidcBearer { provider, .. } => f
-                        .debug_struct("OidcBearer")
-                        .field("token", &"[REDACTED]")
-                        .field("provider", provider)
-                        .finish(),
-                    _ => f.write_str("[REDACTED]"),
-                }
-            }
-        }
-
-        let tp_dbg = self.token_provider.as_ref().map(|_| "<TokenProvider>");
-        f.debug_struct("PoolConfig")
-            .field("addr", &self.addr)
-            .field("max_size", &self.max_size)
-            .field("connect_timeout", &self.connect_timeout)
-            .field("idle_timeout", &self.idle_timeout)
-            .field("auth", &RedactedAuth(&self.auth))
-            .field("database", &self.database)
-            .field("tls", &self.tls)
-            .field("token_provider", &tp_dbg)
-            .field("max_auth_retries", &self.max_auth_retries)
-            .finish()
-    }
-}
-
-impl PoolConfig {
-    /// Construct a pool configuration with an explicit address and auth identity.
-    ///
-    /// Intentionally has no `Default` impl: trust auth is passwordless, so a
-    /// defaulted username would allow privilege escalation by omission.
-    pub fn new(addr: impl Into<String>, auth: AuthMethod) -> Self {
-        Self {
-            addr: addr.into(),
-            max_size: 10,
-            connect_timeout: Duration::from_secs(5),
-            idle_timeout: Duration::from_secs(300),
-            auth,
-            database: None,
-            tls: Default::default(),
-            token_provider: None,
-            max_auth_retries: 1,
-        }
-    }
-
-    /// Attach a dynamic [`TokenProvider`] for OIDC bearer token acquisition
-    /// and automatic refresh on `AUTH_EXPIRED`.
-    pub fn with_token_provider(mut self, provider: Arc<dyn TokenProvider>) -> Self {
-        self.token_provider = Some(provider);
-        self
-    }
-}
-
-/// Negotiated connection metadata from the first handshake performed by this pool.
-#[derive(Debug, Clone, Default)]
-pub struct NegotiatedMeta {
-    pub proto_version: u16,
-    pub capabilities: u64,
-    pub server_version: String,
-    pub limits: Limits,
-}
 
 struct IdleConn {
     conn: NativeConnection,
     auth_gen: u64,
+    token_exp: Option<u64>,
 }
 
 /// Shared state for idle connection return and auth-generation tracking.
@@ -147,8 +38,8 @@ struct PoolInner {
     auth_gen: AtomicU64,
     /// Serialises token refresh and records the latest refreshed generation.
     refresh_lock: tokio::sync::Mutex<u64>,
-    /// Latest `(token, auth_gen)` obtained from `token_provider`.
-    cached_token: Mutex<Option<(String, u64)>>,
+    /// Latest `(token, auth_gen, token_exp)` obtained from `token_provider`.
+    cached_token: Mutex<Option<(String, u64, Option<u64>)>>,
     /// Cached TLS client config so CA/system roots are parsed once per pool.
     tls_config: OnceCell<Arc<tokio_rustls::rustls::ClientConfig>>,
 }
@@ -244,6 +135,8 @@ impl Pool {
             .map_err(|_| NodeDbError::sync_connection_failed("pool acquire timeout"))?
             .map_err(|_| NodeDbError::sync_connection_failed("pool closed"))?;
 
+        let mut auth_refreshed = false;
+
         loop {
             let current_gen = self.inner.auth_gen.load(Ordering::Acquire);
             let idle_conn = {
@@ -262,20 +155,34 @@ impl Pool {
                 break;
             };
 
+            if entry.token_exp.is_some_and(|exp| exp <= now_unix_secs())
+                && allow_auth_refresh
+                && !auth_refreshed
+                && self.config.token_provider.is_some()
+            {
+                drop(entry.conn);
+                auth_refreshed = true;
+                self.refresh_token_if_stale(entry.auth_gen).await?;
+                continue;
+            }
+
             match entry.conn.ping().await {
                 Ok(()) => {
                     return Ok(PooledConnection {
                         conn: Some(entry.conn),
                         auth_gen: entry.auth_gen,
+                        token_exp: entry.token_exp,
                         inner: Arc::clone(&self.inner),
                         _permit: permit,
                     });
                 }
                 Err(e) if e.code() == ErrorCode::AUTH_EXPIRED => {
                     drop(entry.conn);
-                    if allow_auth_refresh && self.config.token_provider.is_some() {
+                    if allow_auth_refresh && !auth_refreshed && self.config.token_provider.is_some()
+                    {
                         self.refresh_token_if_stale(entry.auth_gen).await?;
                         allow_auth_refresh = false;
+                        auth_refreshed = true;
                         continue;
                     }
                     return Err(e);
@@ -298,9 +205,10 @@ impl Pool {
             None
         };
 
-        let mut auth_refreshed = false;
-        let (conn, conn_gen) = loop {
-            let (auth_method, conn_gen) = self.resolve_connect_auth().await?;
+        let (conn, conn_gen, token_exp) = loop {
+            let (auth_method, conn_gen, token_exp) = self
+                .resolve_connect_auth(allow_auth_refresh, &mut auth_refreshed)
+                .await?;
             let addr = self.config.addr.clone();
             let server_name = self.config.tls.server_name.clone();
             let tls_cfg = tls_client_config.clone();
@@ -321,9 +229,10 @@ impl Pool {
                 .authenticate(auth_method, self.config.database.as_deref())
                 .await
             {
-                Ok(()) => break (conn, conn_gen),
+                Ok(()) => break (conn, conn_gen, token_exp),
                 Err(e)
-                    if e.code() == ErrorCode::AUTH_EXPIRED
+                    if (e.code() == ErrorCode::AUTH_EXPIRED
+                        || e.code() == ErrorCode::AUTHENTICATION_FAILED)
                         && allow_auth_refresh
                         && !auth_refreshed
                         && self.config.token_provider.is_some() =>
@@ -352,38 +261,54 @@ impl Pool {
         Ok(PooledConnection {
             conn: Some(conn),
             auth_gen: conn_gen,
+            token_exp,
             inner: Arc::clone(&self.inner),
             _permit: permit,
         })
     }
 
-    async fn resolve_connect_auth(&self) -> NodeDbResult<(AuthMethod, u64)> {
+    async fn resolve_connect_auth(
+        &self,
+        allow_auth_refresh: bool,
+        auth_refreshed: &mut bool,
+    ) -> NodeDbResult<(AuthMethod, u64, Option<u64>)> {
         let Some(provider) = &self.config.token_provider else {
             let auth_gen = self.inner.auth_gen.load(Ordering::Acquire);
-            return Ok((self.config.auth.clone(), auth_gen));
+            return Ok((self.config.auth.clone(), auth_gen, None));
         };
 
-        if let Some((token, auth_gen)) = self.cached_token() {
-            return Ok((self.oidc_auth(token), auth_gen));
+        let (mut token, mut auth_gen, mut exp) = if let Some(cached) = self.cached_token() {
+            cached
+        } else {
+            let mut guard = self.inner.refresh_lock.lock().await;
+            if let Some(cached) = self.cached_token() {
+                cached
+            } else {
+                let token = provider.token().await?;
+                let exp = parse_jwt_exp(&token);
+                let auth_gen = self.inner.auth_gen.load(Ordering::Acquire);
+                *guard = auth_gen;
+                *self
+                    .inner
+                    .cached_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), auth_gen, exp));
+                (token, auth_gen, exp)
+            }
+        };
+
+        if exp.is_some_and(|e| e <= now_unix_secs()) && allow_auth_refresh && !*auth_refreshed {
+            *auth_refreshed = true;
+            self.refresh_token_if_stale(auth_gen).await?;
+            if let Some(fresh) = self.cached_token() {
+                (token, auth_gen, exp) = fresh;
+            }
         }
 
-        let mut guard = self.inner.refresh_lock.lock().await;
-        if let Some((token, auth_gen)) = self.cached_token() {
-            return Ok((self.oidc_auth(token), auth_gen));
-        }
-
-        let token = provider.token().await?;
-        let auth_gen = self.inner.auth_gen.load(Ordering::Acquire);
-        *guard = auth_gen;
-        *self
-            .inner
-            .cached_token
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), auth_gen));
-        Ok((self.oidc_auth(token), auth_gen))
+        Ok((self.oidc_auth(token), auth_gen, exp))
     }
 
-    fn cached_token(&self) -> Option<(String, u64)> {
+    fn cached_token(&self) -> Option<(String, u64, Option<u64>)> {
         self.inner
             .cached_token
             .lock()
@@ -403,12 +328,13 @@ impl Pool {
         }
 
         let new_token = provider.refresh_token().await?;
+        let exp = parse_jwt_exp(&new_token);
         let new_gen = current_gen + 1;
         *self
             .inner
             .cached_token
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((new_token, new_gen));
+            .unwrap_or_else(|e| e.into_inner()) = Some((new_token, new_gen, exp));
         self.inner.auth_gen.store(new_gen, Ordering::Release);
         *guard = new_gen;
         self.inner
@@ -436,6 +362,7 @@ impl Pool {
 pub struct PooledConnection<'a> {
     conn: Option<NativeConnection>,
     auth_gen: u64,
+    token_exp: Option<u64>,
     inner: Arc<PoolInner>,
     _permit: SemaphorePermit<'a>,
 }
@@ -483,6 +410,7 @@ impl Drop for PooledConnection<'_> {
                 idle.push_back(IdleConn {
                     conn,
                     auth_gen: self.auth_gen,
+                    token_exp: self.token_exp,
                 });
             }
             // else: too many idle connections — drop this one.

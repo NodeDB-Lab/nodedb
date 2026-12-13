@@ -8,6 +8,7 @@ use nodedb_types::sync::shape::{ShapeDefinition, ShapeType};
 use nodedb_types::sync::wire::{ShapeSnapshotRefusal, ShapeSnapshotRejectMsg};
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::jwks::registry::VerifiedJwtClaims;
 use crate::control::server::sync::shape::handler::ShapeSnapshotData;
 use crate::control::server::sync::wire::{SyncFrame, SyncMessageType};
 use crate::control::state::SharedState;
@@ -55,6 +56,7 @@ pub(super) struct SnapshotRequest<'a> {
     /// `dispatch_for_identity` call this snapshot path makes, for the
     /// IP-blacklist half of `check_request_admission`.
     pub peer_addr: &'a str,
+    pub verified_jwt: Option<&'a VerifiedJwtClaims>,
 }
 
 /// Produce the initial snapshot payload for a shape definition.
@@ -80,6 +82,7 @@ pub(super) async fn take_shape_snapshot(
         tenant_id,
         database_id,
         peer_addr,
+        verified_jwt,
     } = req;
 
     let _request = shared.tenant_request_guard(tenant_id);
@@ -96,6 +99,8 @@ pub(super) async fn take_shape_snapshot(
                 identity,
                 database_id,
                 peer_addr,
+                session_id,
+                verified_jwt,
             })
             .await
         }
@@ -149,6 +154,8 @@ pub(super) struct DocumentSnapshot<'a> {
     pub identity: &'a AuthenticatedIdentity,
     pub database_id: DatabaseId,
     pub peer_addr: &'a str,
+    pub session_id: &'a str,
+    pub verified_jwt: Option<&'a VerifiedJwtClaims>,
 }
 
 /// Scan a document or key-value collection for the subscription's initial
@@ -232,7 +239,14 @@ pub(super) async fn document_snapshot(
     // Resolved once for the whole snapshot, before `plan` is moved into the
     // dispatch, and from the subscriber's own identity — every row of this
     // payload is delivered under it.
-    let redaction = match snapshot_redaction(req.shared, req.identity, req.database_id, &plan) {
+    let redaction = match snapshot_redaction(
+        req.shared,
+        req.identity,
+        req.database_id,
+        req.verified_jwt,
+        Some(req.session_id),
+        &plan,
+    ) {
         Ok(redaction) => redaction,
         Err(error) => {
             tracing::error!(
@@ -293,6 +307,8 @@ pub(super) async fn document_snapshot(
             // takes the strong default.
             linearizable: true,
             txn_id: None,
+            verified_jwt: req.verified_jwt,
+            session_id: Some(req.session_id),
         },
     )
     .await

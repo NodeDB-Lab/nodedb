@@ -6,6 +6,7 @@
 use crate::control::security::jwt::JwtClaims;
 
 /// Opaque proof that claims passed JWKS signature, route, and time validation.
+#[derive(Clone)]
 pub struct VerifiedJwtClaims {
     pub(super) claims: JwtClaims,
     pub(super) static_provider: Option<String>,

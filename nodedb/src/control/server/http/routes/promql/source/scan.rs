@@ -64,6 +64,8 @@ pub(crate) async fn scan_metric(
         // A read after a remote write must see that write.
         linearizable: true,
         txn_id: None,
+        verified_jwt: None,
+        session_id: None,
     })
     .await?;
     let rows = decode_rows(&metric.name, &payload)?;

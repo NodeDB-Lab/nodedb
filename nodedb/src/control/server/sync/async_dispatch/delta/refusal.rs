@@ -5,7 +5,10 @@
 use super::super::super::wire::{
     CompensationHint, DeltaPushMsg, DeltaRejectMsg, SyncFrame, SyncMessageType,
 };
+use tracing::warn;
+
 use super::apply::DeltaDispatchOutcome;
+use super::compensation::compensation_hint_for_dispatch_error;
 
 /// Refuse retryably: nothing was applied and the identical delta at the same
 /// sequence must be re-pushed once the binding can be established.
@@ -42,4 +45,40 @@ pub(super) fn terminal_reject(
         compensation: Some(compensation),
     };
     DeltaDispatchOutcome::refused(SyncFrame::try_encode(SyncMessageType::DeltaReject, &reject))
+}
+
+/// Convert a pre-dispatch `assign_surrogate_routed` failure into either a
+/// retryable `Gap` ack (when retryable or when commit outcome is unknown) or a
+/// terminal `DeltaReject`.
+pub(super) fn surrogate_error_outcome(
+    delta_msg: &DeltaPushMsg,
+    error: &crate::Error,
+) -> DeltaDispatchOutcome {
+    use super::super::super::refusal::{is_retryable_dispatch_error, is_unknown_commit_outcome};
+
+    if (is_retryable_dispatch_error(error) || is_unknown_commit_outcome(error))
+        && !matches!(
+            compensation_hint_for_dispatch_error(error),
+            CompensationHint::RateLimited { .. }
+        )
+    {
+        warn!(
+            error = %error,
+            collection = %delta_msg.collection,
+            doc = %delta_msg.document_id,
+            "sync: surrogate assignment failed retryably; refusing the delta retryably"
+        );
+        return DeltaDispatchOutcome::refused(retryable_binding_refusal(delta_msg));
+    }
+
+    warn!(error = %error, "sync: surrogate assignment failed");
+    let detail = error.to_string();
+    let compensation = match compensation_hint_for_dispatch_error(error) {
+        hint @ CompensationHint::RateLimited { .. } => hint,
+        _ => CompensationHint::Custom {
+            constraint: "surrogate".into(),
+            detail: detail.clone(),
+        },
+    };
+    terminal_reject(delta_msg, detail, compensation)
 }

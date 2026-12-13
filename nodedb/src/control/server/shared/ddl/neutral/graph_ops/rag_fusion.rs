@@ -169,6 +169,8 @@ pub async fn rag_fusion(
         admission: user_dispatch::RequestAdmission::AlreadyAdmitted,
         linearizable,
         txn_id,
+        verified_jwt: None,
+        session_id: None,
     })
     .await
     .map_err(|e| match &e {
