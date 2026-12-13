@@ -8,7 +8,7 @@ use crate::control::security::identity::AuthMethod;
 use crate::control::security::redaction::RedactionStore;
 use crate::types::TenantId;
 
-use super::super::row_redaction::RowPushRedaction;
+use super::super::super::row_redaction::RowPushRedaction;
 use super::*;
 
 fn row(owner: &str, status: &str) -> Vec<u8> {

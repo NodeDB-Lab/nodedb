@@ -8,7 +8,7 @@ use crate::control::security::risk::RiskConfig;
 use crate::types::TenantId;
 use crate::wal::WalManager;
 
-use super::super::super::wire::{DeltaRejectMsg, SyncMessageType};
+use super::super::super::super::wire::{DeltaRejectMsg, SyncMessageType};
 use super::*;
 
 const PEER_ADDR: &str = "10.0.0.7:44321";
