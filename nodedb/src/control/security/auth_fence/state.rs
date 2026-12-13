@@ -39,6 +39,9 @@ pub struct AuthorizationFence {
     timing: OnceLock<LeaseTiming>,
     /// The leader-side lease service, installed with the Raft loop.
     leader: OnceLock<Arc<LeaderLeaseService>>,
+    /// Wakes the local node's lease renewal loop when `hold_barrier` enters
+    /// `BarrierState::Waiting` and this node's coverage is needed.
+    renewal_wake: Arc<Notify>,
     /// A Raft snapshot was installed since the permission cache last
     /// reloaded for one.
     snapshot_installed: AtomicBool,
@@ -57,6 +60,7 @@ impl AuthorizationFence {
             holder: LeaseHolder::default(),
             timing: OnceLock::new(),
             leader: OnceLock::new(),
+            renewal_wake: Arc::new(Notify::new()),
             snapshot_installed: AtomicBool::new(false),
         }
     }
@@ -131,6 +135,12 @@ impl AuthorizationFence {
     /// The leader-side lease service, once installed.
     pub fn leader(&self) -> Option<&Arc<LeaderLeaseService>> {
         self.leader.get()
+    }
+
+    /// The wake-up `LeaderLeaseService::hold_barrier` signals so
+    /// `run_renew_loop` renews immediately.
+    pub fn renewal_wake(&self) -> &Arc<Notify> {
+        &self.renewal_wake
     }
 
     /// The read-index coalescer of `group_id`.

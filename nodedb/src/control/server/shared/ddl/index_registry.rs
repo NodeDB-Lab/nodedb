@@ -26,6 +26,12 @@ pub struct IndexRegistration<'a> {
     pub state: IndexRecordState,
 }
 
+/// Build a [`CatalogEntry::PutIndexRecord`] for `registration` without
+/// proposing it, so callers can combine it with other entries in a batch.
+pub fn index_record_entry(registration: &IndexRegistration<'_>) -> CatalogEntry {
+    CatalogEntry::PutIndexRecord(Box::new(record_of(registration)))
+}
+
 /// Register an index so it is listable and droppable by name.
 pub async fn propose_index_record(
     state: &SharedState,

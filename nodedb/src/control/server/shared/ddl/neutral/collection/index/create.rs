@@ -15,20 +15,26 @@
 //!
 //! [`StoredCollection`]: crate::control::security::catalog::StoredCollection
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_entry::collection_limits::check_collection_limits;
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::security::audit::AuditEvent;
-use crate::control::security::catalog::{IndexBuildState, IndexKind, StoredIndex};
+use crate::control::security::catalog::{
+    IndexBuildState, IndexKind, IndexRecordState, StoredIndex,
+};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::index_registry::{
-    IndexRegistration, index_name_holder, propose_index_record,
+    IndexRegistration, index_name_holder, index_record_entry,
 };
+use crate::control::server::shared::ddl::owner::owner_entry;
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::{DeferredDdlEffect, SecondaryIndexBuild};
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::super::result::{DdlError, DdlResult};
-use super::build::build_secondary_index;
-use super::commit::{commit_collection_mutation, err};
+use super::build::{backfill_secondary_index, mark_ready};
+use super::commit::err;
 
 /// Normalize a user-supplied field reference into the canonical JSON path
 /// used by the sparse-index extraction (`$.field` / `$.nested.field`).
@@ -105,12 +111,12 @@ pub async fn create_index(
         _ => format!("idx_{}_{}", collection, field),
     };
 
-    let where_condition = where_condition.map(|s| s.to_string());
+    let where_condition = where_condition.map(str::to_string);
     let tenant_id = identity.tenant_id;
 
     // Verify collection exists, capture it, and check CREATE permission.
     let catalog = state.credentials.catalog();
-    let mut coll = match catalog.get_collection(database_id, tenant_id.as_u64(), collection) {
+    let coll = match catalog.get_collection(database_id, tenant_id.as_u64(), collection) {
         Ok(Some(c)) if c.is_active => c,
         _ => {
             return Err(err(
@@ -197,14 +203,12 @@ pub async fn create_index(
         )?;
     }
 
-    // Building→Ready pipeline. The `Building` entry commits first, and
-    // readers skip the index (the planner filters to Ready). The build then
-    // backfills existing rows on every replica, fails on UNIQUE violations,
-    // and makes each replica maintain the index from its log position on. A
-    // second PutCollection flips it to `Ready`. A replica that serves a read
-    // through the index before it applied the build refuses the read as
-    // retryable, so the index is never observable in a half-built state.
-    coll.indexes.push(StoredIndex {
+    // Building→Ready pipeline. Phase 1 commits the `Building` descriptor, the
+    // index identity record, and the ownership row in one metadata batch so a
+    // failed backfill (such as SQLSTATE 23505) or crash leaves a droppable
+    // `Building` index rather than an unindexed orphan on the collection.
+    // Readers skip `Building` indexes (the planner filters to `Ready`).
+    let mut building_index = Some(StoredIndex {
         name: index_name.clone(),
         field: canonical_field.clone(),
         unique: is_unique,
@@ -213,54 +217,119 @@ pub async fn create_index(
         state: IndexBuildState::Building,
         owner: index_owner.clone(),
     });
-
-    commit_collection_mutation(state, &coll).await?;
-
-    // Phase 2 and 3: backfill on every node, then flip to Ready. Inside an
-    // explicit transaction the build waits for COMMIT, after the Building
-    // entry lands; a ROLLBACK discards it with the entry.
-    let build = SecondaryIndexBuild {
-        tenant_id,
+    let mut index_record = Some(index_record_entry(&IndexRegistration {
         database_id,
-        collection: collection.to_string(),
-        index_name: index_name.clone(),
-        extraction_path: extraction_path.clone(),
-        is_array,
-        unique: is_unique,
-        case_insensitive,
-        predicate: where_condition.clone(),
-    };
-    if !ddl_buffer::defer_effect(DeferredDdlEffect::SecondaryIndexBuild(build.clone())) {
-        build_secondary_index(state, &build).await?;
-    }
-
-    // Identity record: what SHOW INDEXES lists and DROP INDEX resolves.
-    propose_index_record(
-        state,
-        &IndexRegistration {
-            database_id,
-            tenant_id,
-            name: &index_name,
-            kind: IndexKind::Secondary,
-            collection,
-            fields: vec![canonical_field.clone()],
-            // A secondary index tracks its build state on the collection's
-            // `StoredIndex` entry.
-            state: crate::control::security::catalog::IndexRecordState::Ready,
-        },
-    )
-    .await?;
-
-    // Ownership record backs authorization for later ALTER / DROP.
-    crate::control::server::shared::ddl::owner::propose_owner(
-        state,
+        tenant_id,
+        name: &index_name,
+        kind: IndexKind::Secondary,
+        collection,
+        fields: vec![canonical_field.clone()],
+        // A secondary index tracks its build state on the collection's
+        // `StoredIndex` entry.
+        state: IndexRecordState::Ready,
+    }));
+    let mut owner_record = Some(owner_entry(
         IndexKind::Secondary.owner_object_type(),
         database_id.as_u64(),
         tenant_id,
         &index_name,
         &index_owner,
-    )
-    .await?;
+    ));
+
+    let phase1 = propose_catalog_batch_async(state, |catalog| {
+        let Some(mut current) = catalog
+            .get_collection(database_id, tenant_id.as_u64(), collection)?
+            .filter(|c| c.is_active)
+        else {
+            return Ok(Vec::new());
+        };
+        if current.indexes.iter().any(|i| i.name == index_name) {
+            return Ok(Vec::new());
+        }
+        if let Some(holder) =
+            catalog.get_index_record(database_id.as_u64(), tenant_id.as_u64(), &index_name)?
+        {
+            let committed_dropping = holder.state == IndexRecordState::Dropping
+                && catalog
+                    .get_committed_index_record(
+                        database_id.as_u64(),
+                        tenant_id.as_u64(),
+                        &index_name,
+                    )?
+                    .is_some_and(|c| c.state == IndexRecordState::Dropping);
+            if holder.state != IndexRecordState::Dropping || committed_dropping {
+                return Ok(Vec::new());
+            }
+        }
+        let (Some(idx), Some(rec), Some(own)) = (
+            building_index.take(),
+            index_record.take(),
+            owner_record.take(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        current.indexes.push(idx);
+        let put_coll = CatalogEntry::PutCollection(Box::new(current));
+        check_collection_limits(&put_coll)?;
+        Ok(vec![put_coll, rec, own])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+
+    if phase1.outcome == BatchOutcome::Empty {
+        let current = catalog
+            .get_collection(database_id, tenant_id.as_u64(), collection)
+            .map_err(|e| DdlError::from_error(&e))?
+            .filter(|c| c.is_active)
+            .ok_or_else(|| err("42P01", format!("collection '{collection}' does not exist")))?;
+        if current.indexes.iter().any(|i| i.name == index_name) {
+            if if_not_exists {
+                return Ok(create_index_ok());
+            }
+            return Err(err(
+                "42710",
+                format!("index '{index_name}' already exists on '{collection}'"),
+            ));
+        }
+        if let Some(existing) =
+            index_name_holder(state, database_id, tenant_id, &index_name, "CREATE INDEX")?
+        {
+            if if_not_exists {
+                return Ok(create_index_ok());
+            }
+            return Err(err(
+                "42710",
+                format!(
+                    "index '{index_name}' already exists on '{}' ({})",
+                    existing.collection,
+                    existing.kind.display_type()
+                ),
+            ));
+        }
+        return Err(err(
+            "42P01",
+            format!("collection '{collection}' does not exist"),
+        ));
+    }
+
+    // Phase 2 and 3: backfill on every node, then flip the index to `Ready`.
+    // Inside an explicit transaction the build waits for COMMIT after the
+    // buffered entries land; a ROLLBACK discards all three together.
+    let build = SecondaryIndexBuild {
+        tenant_id,
+        database_id,
+        collection: collection.to_string(),
+        index_name: index_name.clone(),
+        extraction_path,
+        is_array,
+        unique: is_unique,
+        case_insensitive,
+        predicate: where_condition.clone(),
+    };
+    let deferred = ddl_buffer::defer_effect(DeferredDdlEffect::SecondaryIndexBuild(build.clone()));
+    if !deferred && backfill_secondary_index(state, &build).await? {
+        mark_ready(state, &build).await?;
+    }
 
     let kind = if is_unique { "unique index" } else { "index" };
     let ci = if case_insensitive {
@@ -345,5 +414,78 @@ mod tests {
             .expect_err("columnar-family secondary index must be refused");
             assert_eq!(err.sqlstate, "0A000", "{name}: {err:?}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_index_batches_ready_record_and_owner() {
+        let cluster = crate::control::cluster::test_one_node::boot().await;
+        let state = &cluster.state;
+        let identity = AuthenticatedIdentity::new_internal_service(
+            1,
+            "owner",
+            TenantId::new(1),
+            vec![Role::ReadWrite],
+            false,
+            None,
+            DatabaseSet::All,
+        );
+        let coll = StoredCollection::new(1, "items", "owner");
+        crate::control::metadata_proposer::propose_catalog_entry_async(
+            state,
+            &CatalogEntry::PutCollection(Box::new(coll)),
+        )
+        .await
+        .expect("create collection");
+
+        create_index(
+            state,
+            &identity,
+            &CreateIndexRequest {
+                is_unique: false,
+                index_name_opt: Some("idx_items_sku"),
+                collection: "items",
+                field: "sku",
+                case_insensitive: false,
+                where_condition: None,
+                database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
+            },
+        )
+        .await
+        .expect("create index");
+
+        let catalog = state.credentials.catalog();
+        let stored = catalog
+            .get_committed_collection(DatabaseId::DEFAULT, 1, "items")
+            .expect("read collection")
+            .expect("collection exists");
+        let idx = stored
+            .indexes
+            .iter()
+            .find(|i| i.name == "idx_items_sku")
+            .expect("index exists on collection");
+        assert_eq!(idx.state, IndexBuildState::Ready);
+
+        let record = catalog
+            .get_committed_index_record(DatabaseId::DEFAULT.as_u64(), 1, "idx_items_sku")
+            .expect("read index record")
+            .expect("index record exists");
+        assert_eq!(record.kind, IndexKind::Secondary);
+        assert_eq!(record.collection, "items");
+
+        assert_eq!(
+            state
+                .permissions
+                .get_owner(
+                    IndexKind::Secondary.owner_object_type(),
+                    DatabaseId::DEFAULT.as_u64(),
+                    TenantId::new(1),
+                    "idx_items_sku",
+                )
+                .as_deref(),
+            Some("owner")
+        );
+
+        cluster.shutdown().await;
     }
 }

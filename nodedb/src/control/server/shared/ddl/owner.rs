@@ -25,6 +25,28 @@ use crate::types::TenantId;
 
 use super::result::DdlError;
 
+/// Build a [`CatalogEntry::PutOwner`] without proposing it, so callers can
+/// combine it with other entries in a batch.
+///
+/// `database_id` must name the database the object lives in. The owner row is
+/// keyed by it, and every authorization check looks it up database-scoped.
+pub fn owner_entry(
+    object_type: &str,
+    database_id: u64,
+    tenant_id: TenantId,
+    object_name: &str,
+    owner_username: &str,
+) -> CatalogEntry {
+    let stored = prepare_owner(
+        object_type,
+        database_id,
+        tenant_id,
+        object_name,
+        owner_username,
+    );
+    CatalogEntry::PutOwner(Box::new(stored))
+}
+
 /// Propose `PutOwner`.
 ///
 /// `database_id` must name the database the object lives in. The owner row is
@@ -37,14 +59,13 @@ pub async fn propose_owner(
     object_name: &str,
     owner_username: &str,
 ) -> Result<(), DdlError> {
-    let stored = prepare_owner(
+    let entry = owner_entry(
         object_type,
         database_id,
         tenant_id,
         object_name,
         owner_username,
     );
-    let entry = CatalogEntry::PutOwner(Box::new(stored));
     propose_catalog_entry_async(state, &entry)
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
