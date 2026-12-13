@@ -68,6 +68,18 @@ pub async fn transfer(
         return Err(ddl_err("42601", "TRANSFER: amount must be positive"));
     }
 
+    // The debit and the credit are two images of two rows. On one row the
+    // credit overwrites the debit and creates the amount.
+    if source_key == dest_key {
+        return Err(ddl_err(
+            "22023",
+            format!(
+                "TRANSFER: source_key and dest_key are both '{source_key}'. \
+                 Pass two different keys."
+            ),
+        ));
+    }
+
     let vshard = nodedb_types::CollectionKey::from_bare(database_id, &collection).vshard();
 
     // Dispatch to Data Plane — entire read+validate+write is atomic (single TPC
