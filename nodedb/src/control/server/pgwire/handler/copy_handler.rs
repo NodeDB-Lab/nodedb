@@ -339,6 +339,7 @@ impl CopyHandler for NodeDbCopyHandler {
                 &self.sessions,
                 session_id,
                 pending,
+                &client.socket_addr().to_string(),
             ))
             .await?;
             return complete_copy_in(client, Tag::new("COPY").with_rows(rows as usize)).await;

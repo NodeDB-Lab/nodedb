@@ -202,14 +202,19 @@ pub async fn unlock_with_key(
         ));
     }
 
-    // 7. A different superuser than the one who set the lockdown.
+    // 7. A different superuser than the one who set the lockdown. The rule
+    // holds only while an eligible superuser outside the setters exists, so
+    // a lockdown set by both of two superusers can still be lifted.
+    let setters: Vec<&str> = info.set_by.split(',').collect();
+    let another_eligible = census
+        .eligible
+        .iter()
+        .any(|user| !setters.contains(&user.as_str()));
     if cfg.recovery_distinct_actor
         && two_eligible
+        && another_eligible
         && !info.set_by.is_empty()
-        && info
-            .set_by
-            .split(',')
-            .any(|actor| actor == identity.username)
+        && setters.contains(&identity.username.as_str())
     {
         refuse_audit(state, identity, "same superuser as the lockdown");
         return Err(err(

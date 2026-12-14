@@ -182,10 +182,19 @@ pub async fn emergency_unlock(
         "EMERGENCY UNLOCK",
     )?;
     // A persisted lockdown is a catalog row. The clear reaches every node.
-    if state
-        .emergency
-        .lockdown_info()
-        .is_some_and(|info| info.persistent)
+    // After a one-boot override the node is open but the row remains, so the
+    // row decides, not the in-memory state.
+    let row_stored = state
+        .credentials
+        .catalog()
+        .load_emergency_lockdown()
+        .map(|row| row.is_some())
+        .unwrap_or(true);
+    if row_stored
+        || state
+            .emergency
+            .lockdown_info()
+            .is_some_and(|info| info.persistent)
     {
         propose_and_apply_async(state, &CatalogEntry::ClearEmergencyLockdown).await?;
     }
