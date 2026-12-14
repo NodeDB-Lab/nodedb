@@ -3,7 +3,7 @@
 //! Emergency & incident response: lockdown, break-glass, bulk suspend, two-party auth.
 
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ pub struct EmergencyState {
     settings: EmergencySettings,
     /// Whether two-person mode (latch 1) is on.
     two_person_enrolled: AtomicBool,
+    two_person_enrolled_at_secs: AtomicU64,
     /// Failed recovery-key tries per user.
     recovery_attempts: RecoveryAttempts,
     /// Whether this boot ignored a stored lockdown.
@@ -110,6 +111,7 @@ impl EmergencyState {
             break_glass,
             settings,
             two_person_enrolled: AtomicBool::new(false),
+            two_person_enrolled_at_secs: AtomicU64::new(0),
             recovery_attempts: RecoveryAttempts::default(),
             boot_override: AtomicBool::new(false),
             two_party: TwoPartyTracker {
@@ -142,6 +144,18 @@ impl EmergencyState {
     /// Turn the in-memory latch on or off. The catalog row is the caller's job.
     pub fn set_two_person_enrolled(&self, on: bool) {
         self.two_person_enrolled.store(on, Ordering::SeqCst);
+    }
+
+    /// Unix seconds when this node enrolled in two-person mode. `0` means
+    /// unknown: no superuser is exempt from the cooling period.
+    pub fn two_person_enrolled_at_secs(&self) -> u64 {
+        self.two_person_enrolled_at_secs.load(Ordering::SeqCst)
+    }
+
+    /// Record when this node enrolled. The catalog row is the caller's job.
+    pub fn set_two_person_enrolled_at_secs(&self, secs: u64) {
+        self.two_person_enrolled_at_secs
+            .store(secs, Ordering::SeqCst);
     }
 
     /// The cooling period of a new or promoted superuser, in seconds.
