@@ -154,6 +154,11 @@ mod tests {
         assert_eq!(parse_duration_secs("120").unwrap(), 120);
 
         for bad in [
+            "",
+            "   ",
+            "hours",
+            "minutes",
+            "days",
             "5124095576030432 hours",
             "18446744073709551615 hours",
             "307445734561825861 minutes",

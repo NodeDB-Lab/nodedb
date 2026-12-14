@@ -676,6 +676,7 @@ mod timeseries_partitions;
 mod timeseries_read_row_level_security;
 mod timeseries_rejected_lines;
 mod timeseries_write_row_level_security;
+mod topic_retention;
 mod transactional_ddl_atomicity;
 mod transactional_ddl_compensation;
 mod transactional_ddl_index_families;
