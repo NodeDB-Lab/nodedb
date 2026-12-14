@@ -53,6 +53,11 @@ pub(super) fn plan_select_query(
     // `ORDER BY 2`, `GROUP BY 2` and `DISTINCT ON (2)` name the second
     // SELECT-list column, and a `*` counts as the columns it lists. Each
     // positional key becomes that column before any plan reads the clause.
+    // A `*` with no table expands to nothing, so it is refused before the
+    // grouped expansion drops it.
+    if select.from.is_empty() {
+        crate::planner::select::constant_select::refuse_wildcard(&select.projection)?;
+    }
     let mut stars = StarColumns::new(&select.from, catalog, functions, temporal);
     // A grouped SELECT lists a star's columns one by one, each a GROUP BY key.
     let expanded = expand_grouped_stars(select, functions, &mut stars)?;
