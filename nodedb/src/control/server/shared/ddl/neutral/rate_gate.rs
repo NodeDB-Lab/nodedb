@@ -69,15 +69,12 @@ pub async fn rate_check(
     if max_count <= 0 {
         return Err(ddl_err("42601", "RATE_CHECK: max_count must be positive"));
     }
-    if window_secs == 0 {
-        return Err(ddl_err("42601", "RATE_CHECK: window_secs must be positive"));
-    }
+    let ttl_ms = window_secs_to_ttl_ms(window_secs)?;
 
     let rate_key = format!("_rate:{gate_name}:{key}");
     let tenant_id = identity.tenant_id;
     let vshard =
         nodedb_types::CollectionKey::from_bare(DatabaseId::DEFAULT, RATE_COLLECTION).vshard();
-    let ttl_ms = window_secs * 1000;
 
     // Fixed-window semantics: TTL is set ONLY on the first call (new key).
     // Subsequent calls within the window increment without resetting TTL.
@@ -464,6 +461,18 @@ fn parse_u64(s: &str, func: &str, param: &str) -> Result<u64, DdlError> {
 
 fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
+}
+
+fn window_secs_to_ttl_ms(window_secs: u64) -> Result<u64, DdlError> {
+    if window_secs == 0 {
+        return Err(ddl_err("42601", "RATE_CHECK: window_secs must be positive"));
+    }
+    window_secs.checked_mul(1000).ok_or_else(|| {
+        ddl_err(
+            "22003",
+            format!("RATE_CHECK: window_secs '{window_secs}' overflows millisecond range"),
+        )
+    })
 }
 
 #[cfg(test)]
