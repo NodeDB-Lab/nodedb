@@ -109,7 +109,7 @@ impl Pool {
     }
 
     /// Acquire an owned idle or fresh connection (blocking if `max_size` are busy).
-    pub async fn acquire_owned(&self) -> NodeDbResult<OwnedPooledConnection> {
+    pub(super) async fn acquire_owned(&self) -> NodeDbResult<OwnedPooledConnection> {
         let permit = tokio::time::timeout(
             self.config.connect_timeout,
             Arc::clone(&self.semaphore).acquire_owned(),
@@ -453,7 +453,7 @@ impl Drop for PooledConnection<'_> {
 ///
 /// Used to pin a connection across transaction or session-parameter lifetime
 /// on [`super::client::NativeClient`].
-pub struct OwnedPooledConnection {
+pub(super) struct OwnedPooledConnection {
     conn: Option<NativeConnection>,
     auth_gen: u64,
     token_exp: Option<u64>,

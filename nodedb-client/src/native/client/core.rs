@@ -10,9 +10,61 @@ use super::super::pool::{OwnedPooledConnection, Pool, PoolConfig, PooledConnecti
 
 #[derive(Default)]
 pub(super) struct PinnedSession {
-    conn: Option<OwnedPooledConnection>,
-    in_tx: bool,
-    has_session_params: bool,
+    pub(super) conn: Option<OwnedPooledConnection>,
+    pub(super) in_tx: bool,
+    pub(super) has_session_params: bool,
+    pub(super) tx_lost: bool,
+}
+
+impl PinnedSession {
+    /// Discard a pinned connection left tainted (e.g. cancelled RPC or framing error).
+    pub(super) fn purge_if_tainted(&mut self) {
+        if self.conn.as_ref().is_some_and(|c| c.is_tainted()) {
+            if let Some(c) = self.conn.take() {
+                c.discard();
+            }
+            if self.in_tx {
+                self.tx_lost = true;
+            }
+            self.in_tx = false;
+            self.has_session_params = false;
+        }
+    }
+
+    /// Discard the pinned connection and reset session tracking on auth, connection, or taint errors.
+    pub(super) fn discard_if_fatal(&mut self, e: &NodeDbError) {
+        let tainted = self.conn.as_ref().is_some_and(|c| c.is_tainted());
+        if tainted || e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(e) {
+            if let Some(c) = self.conn.take() {
+                c.discard();
+            }
+            if self.in_tx {
+                self.tx_lost = true;
+            }
+            self.in_tx = false;
+            self.has_session_params = false;
+        }
+    }
+
+    /// Update pinning state after a transaction-terminating `commit` or `rollback`.
+    pub(super) fn finish_tx(&mut self, res: NodeDbResult<()>) -> NodeDbResult<()> {
+        self.in_tx = false;
+        match res {
+            Ok(()) => {
+                if !self.has_session_params {
+                    self.conn = None;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.discard_if_fatal(&e);
+                if !self.has_session_params {
+                    self.conn = None;
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Native protocol client for NodeDB.
@@ -92,23 +144,22 @@ impl NativeClient {
     /// Begin a transaction on the pinned session connection.
     pub async fn begin(&self) -> NodeDbResult<()> {
         let mut pinned = self.pinned.lock().await;
-        if pinned.conn.is_none() {
-            pinned.conn = Some(self.pool.acquire_owned().await?);
+        pinned.purge_if_tainted();
+        pinned.tx_lost = false;
+        let res = match pinned.conn.as_mut() {
+            Some(c) => c,
+            None => pinned.conn.insert(self.pool.acquire_owned().await?),
         }
-        let res = pinned.conn.as_mut().expect("pinned conn").begin().await;
+        .begin()
+        .await;
         match res {
             Ok(()) => {
                 pinned.in_tx = true;
                 Ok(())
             }
             Err(e) => {
-                if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) {
-                    if let Some(c) = pinned.conn.take() {
-                        c.discard();
-                    }
-                    pinned.in_tx = false;
-                    pinned.has_session_params = false;
-                } else if !pinned.in_tx && !pinned.has_session_params {
+                pinned.discard_if_fatal(&e);
+                if !pinned.in_tx && !pinned.has_session_params {
                     pinned.conn = None;
                 }
                 Err(e)
@@ -119,25 +170,16 @@ impl NativeClient {
     /// Commit the current transaction on the pinned session connection (non-retried; discards on auth/connection error).
     pub async fn commit(&self) -> NodeDbResult<()> {
         let mut pinned = self.pinned.lock().await;
+        pinned.purge_if_tainted();
+        if pinned.tx_lost {
+            pinned.tx_lost = false;
+            return Err(NodeDbError::sync_connection_failed(
+                "pinned transaction connection was lost",
+            ));
+        }
         if let Some(ref mut conn) = pinned.conn {
             let res = conn.commit().await;
-            pinned.in_tx = false;
-            match res {
-                Ok(()) => {
-                    if !pinned.has_session_params {
-                        pinned.conn = None;
-                    }
-                    return Ok(());
-                }
-                Err(e) if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) => {
-                    if let Some(c) = pinned.conn.take() {
-                        c.discard();
-                    }
-                    pinned.has_session_params = false;
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
+            return pinned.finish_tx(res);
         }
         drop(pinned);
         let mut conn = self.pool.acquire_no_refresh().await?;
@@ -154,25 +196,14 @@ impl NativeClient {
     /// Rollback the current transaction on the pinned session connection (non-retried; discards on auth/connection error).
     pub async fn rollback(&self) -> NodeDbResult<()> {
         let mut pinned = self.pinned.lock().await;
+        pinned.purge_if_tainted();
+        if pinned.tx_lost {
+            pinned.tx_lost = false;
+            return Ok(());
+        }
         if let Some(ref mut conn) = pinned.conn {
             let res = conn.rollback().await;
-            pinned.in_tx = false;
-            match res {
-                Ok(()) => {
-                    if !pinned.has_session_params {
-                        pinned.conn = None;
-                    }
-                    return Ok(());
-                }
-                Err(e) if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) => {
-                    if let Some(c) = pinned.conn.take() {
-                        c.discard();
-                    }
-                    pinned.has_session_params = false;
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
+            return pinned.finish_tx(res);
         }
         drop(pinned);
         let mut conn = self.pool.acquire_no_refresh().await?;
@@ -189,28 +220,26 @@ impl NativeClient {
     /// Set a session parameter on the pinned session connection.
     pub async fn set_parameter(&self, key: &str, value: &str) -> NodeDbResult<()> {
         let mut pinned = self.pinned.lock().await;
-        if pinned.conn.is_none() {
-            pinned.conn = Some(self.pool.acquire_owned().await?);
+        pinned.purge_if_tainted();
+        if pinned.tx_lost {
+            return Err(NodeDbError::sync_connection_failed(
+                "pinned transaction connection was lost",
+            ));
         }
-        let res = pinned
-            .conn
-            .as_mut()
-            .expect("pinned conn")
-            .set_parameter(key, value)
-            .await;
+        let res = match pinned.conn.as_mut() {
+            Some(c) => c,
+            None => pinned.conn.insert(self.pool.acquire_owned().await?),
+        }
+        .set_parameter(key, value)
+        .await;
         match res {
             Ok(()) => {
                 pinned.has_session_params = true;
                 Ok(())
             }
             Err(e) => {
-                if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) {
-                    if let Some(c) = pinned.conn.take() {
-                        c.discard();
-                    }
-                    pinned.in_tx = false;
-                    pinned.has_session_params = false;
-                } else if !pinned.in_tx && !pinned.has_session_params {
+                pinned.discard_if_fatal(&e);
+                if !pinned.in_tx && !pinned.has_session_params {
                     pinned.conn = None;
                 }
                 Err(e)
@@ -232,17 +261,16 @@ impl NativeClient {
 macro_rules! __with_pooled_conn {
     ($client:expr, |$conn:ident| $body:expr) => {{
         let mut pinned_guard = $client.pinned.lock().await;
-        if let Some(ref mut $conn) = pinned_guard.conn {
+        pinned_guard.purge_if_tainted();
+        if pinned_guard.tx_lost {
+            Err(::nodedb_types::error::NodeDbError::sync_connection_failed(
+                "pinned transaction connection was lost",
+            ))
+        } else if let Some(ref mut $conn) = pinned_guard.conn {
             match { $body } {
                 Ok(res) => Ok(res),
                 Err(e) => {
-                    if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) {
-                        if let Some(conn) = pinned_guard.conn.take() {
-                            conn.discard();
-                        }
-                        pinned_guard.in_tx = false;
-                        pinned_guard.has_session_params = false;
-                    }
+                    pinned_guard.discard_if_fatal(&e);
                     Err(e)
                 }
             }
