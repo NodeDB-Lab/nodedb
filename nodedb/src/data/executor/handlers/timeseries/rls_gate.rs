@@ -58,25 +58,27 @@ pub(in crate::data::executor) struct MsgpackBatch<'a> {
     )],
 }
 
-/// Decide a structured MessagePack row batch against the compiled write
-/// policy, normalized into line protocol first — same as the ingest handler
-/// — so the policy sees STORED values, not submitted ones. A payload that
-/// fails to decode or normalize is refused rather than admitted.
-pub(in crate::data::executor) fn normalize_msgpack_to_ilp(
+/// Normalize a structured MessagePack row batch into line protocol and return
+/// the per-input-row emitted line index (`None` when a row emitted no line).
+pub(in crate::data::executor) fn normalize_msgpack_to_ilp_with_lines(
     batch: &MsgpackBatch<'_>,
-) -> Result<String, crate::Error> {
+) -> Result<(String, Vec<Option<usize>>), crate::Error> {
     let rows = msgpack_decode::decode_msgpack_rows(batch.payload).map_err(|e| {
         crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::DataException {
             detail: format!("timeseries msgpack rows decode failed: {e}"),
         })
     })?;
-    normalize::msgpack_rows_to_ilp(&rows, batch.measurement, batch.time_key, batch.exact).map_err(
-        |e| {
-            crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::DataException {
-                detail: format!("timeseries msgpack rows normalize failed: {e}"),
-            })
-        },
+    normalize::msgpack_rows_to_ilp_with_lines(
+        &rows,
+        batch.measurement,
+        batch.time_key,
+        batch.exact,
     )
+    .map_err(|e| {
+        crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::DataException {
+            detail: format!("timeseries msgpack rows normalize failed: {e}"),
+        })
+    })
 }
 
 pub(in crate::data::executor) fn admit_msgpack_rows(
