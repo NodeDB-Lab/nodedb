@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::config::server::{EmergencySettings, LockdownDefaultMode};
+use crate::control::security::break_glass::BreakGlassGuard;
+
 /// Emergency lockdown state.
 pub struct EmergencyState {
     /// Whether the system is in lockdown mode.
@@ -17,8 +20,12 @@ pub struct EmergencyState {
     lockdown_reason: RwLock<String>,
     /// Who set the lockdown, when, and whether it survives a restart.
     lockdown_info: RwLock<Option<LockdownInfo>>,
-    /// Break-glass key file path (from config).
-    break_glass_key_path: Option<String>,
+    /// The break-glass key check, peer allow list and lockout.
+    break_glass: BreakGlassGuard,
+    /// Whether a statement with no mode persists (from config).
+    default_persist: bool,
+    /// Whether this boot ignored a stored lockdown.
+    boot_override: AtomicBool,
     /// Two-party authorization tracker.
     two_party: TwoPartyTracker,
 }
@@ -63,16 +70,71 @@ impl Default for TwoPartyConfig {
 
 impl EmergencyState {
     pub fn new(break_glass_key_path: Option<String>, two_party_config: TwoPartyConfig) -> Self {
+        let defaults = EmergencySettings::default();
+        Self::assemble(
+            BreakGlassGuard::new(
+                break_glass_key_path,
+                &defaults.break_glass_allow_from,
+                defaults.break_glass_max_failures,
+            ),
+            true,
+            two_party_config,
+        )
+    }
+
+    /// State from the `[emergency]` section.
+    pub fn from_settings(settings: &EmergencySettings) -> Self {
+        Self::assemble(
+            BreakGlassGuard::from_settings(settings),
+            settings.lockdown_default_mode == LockdownDefaultMode::Persist,
+            TwoPartyConfig {
+                require_for: settings.two_party_require_for.clone(),
+            },
+        )
+    }
+
+    fn assemble(
+        break_glass: BreakGlassGuard,
+        default_persist: bool,
+        two_party_config: TwoPartyConfig,
+    ) -> Self {
         Self {
             locked_down: AtomicBool::new(false),
             lockdown_reason: RwLock::new(String::new()),
             lockdown_info: RwLock::new(None),
-            break_glass_key_path,
+            break_glass,
+            default_persist,
+            boot_override: AtomicBool::new(false),
             two_party: TwoPartyTracker {
                 required_operations: two_party_config.require_for,
                 pending: RwLock::new(std::collections::HashMap::new()),
             },
         }
+    }
+
+    /// The break-glass guard.
+    pub fn break_glass(&self) -> &BreakGlassGuard {
+        &self.break_glass
+    }
+
+    /// Whether `EMERGENCY LOCKDOWN` with no mode persists.
+    pub fn default_persist(&self) -> bool {
+        self.default_persist
+    }
+
+    /// The operations that need two superusers.
+    pub fn two_party_operations(&self) -> &[String] {
+        &self.two_party.required_operations
+    }
+
+    /// Record that this boot ignored a stored lockdown.
+    pub fn mark_boot_override(&self) {
+        self.boot_override.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this boot ignored a stored lockdown.
+    pub fn boot_override(&self) -> bool {
+        self.boot_override.load(Ordering::SeqCst)
     }
 
     /// Activate a lockdown held in memory on this node only. A restart clears it.
@@ -150,30 +212,9 @@ impl EmergencyState {
             .clone()
     }
 
-    /// Validate break-glass key from file.
-    ///
-    /// Returns `true` if the provided key matches the key in the configured file.
-    /// Used for emergency access when normal auth is unavailable.
+    /// Validate a break-glass key against the key file.
     pub fn validate_break_glass(&self, provided_key: &str) -> bool {
-        let Some(ref path) = self.break_glass_key_path else {
-            return false;
-        };
-        let Ok(stored_key) = std::fs::read_to_string(path) else {
-            warn!(path = %path, "break-glass key file not readable");
-            return false;
-        };
-        let stored_trimmed = stored_key.trim();
-        if stored_trimmed.is_empty() {
-            return false;
-        }
-        // Constant-time comparison.
-        provided_key.len() == stored_trimmed.len()
-            && provided_key
-                .as_bytes()
-                .iter()
-                .zip(stored_trimmed.as_bytes())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0
+        self.break_glass.key_matches(provided_key)
     }
 
     /// Check if an operation requires two-party authorization.

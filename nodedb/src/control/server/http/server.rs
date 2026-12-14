@@ -86,6 +86,11 @@ pub(super) fn build_router(state: AppState) -> Router {
     let mut json_routes = Router::new()
         .route("/v1/query", post(routes::query::query))
         .route("/v1/status", get(routes::status::status))
+        // Break-glass: takes no identity, gated by its own key file.
+        .route(
+            "/v1/emergency/unlock",
+            post(routes::emergency::break_glass_unlock),
+        )
         .route("/v1/cluster/status", get(routes::cluster::cluster_status))
         .route(
             "/v1/cluster/debug/raft/{group_id}",

@@ -14,6 +14,7 @@ use super::super::auth_key;
 use super::super::auth_user;
 use super::super::blacklist;
 use super::super::emergency_ddl;
+use super::super::emergency_status;
 use super::super::role;
 use super::super::service_account;
 use super::super::system_ddl;
@@ -48,6 +49,7 @@ enum Arm {
     PurgeTenant,
     EmergencyLockdown,
     EmergencyUnlock,
+    ShowEmergency,
     BulkBlacklist,
     AlterSystem,
 }
@@ -128,6 +130,9 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("EMERGENCY UNLOCK") {
         return Some(Arm::EmergencyUnlock);
     }
+    if upper == "SHOW EMERGENCY" {
+        return Some(Arm::ShowEmergency);
+    }
     if upper.starts_with("BLACKLIST AUTH USERS WHERE") {
         return Some(Arm::BulkBlacklist);
     }
@@ -171,6 +176,7 @@ fn read_only_command(arm: Arm) -> Option<&'static str> {
         | Arm::ShowApiKeys
         | Arm::ListAuthKeys
         | Arm::ShowAuthUsers
+        | Arm::ShowEmergency
         | Arm::ShowBlacklist => None,
     }
 }
@@ -223,6 +229,7 @@ pub(super) async fn try_string(
         Arm::PurgeTenant => tenant::purge_tenant(state, identity, database_id, &parts).await,
         Arm::EmergencyLockdown => emergency_ddl::emergency_lockdown(state, identity, &parts).await,
         Arm::EmergencyUnlock => emergency_ddl::emergency_unlock(state, identity, &parts).await,
+        Arm::ShowEmergency => emergency_status::show_emergency(state, identity),
         Arm::BulkBlacklist => emergency_ddl::bulk_blacklist(state, identity, &parts),
         Arm::AlterSystem => system_ddl::alter_system(state, identity, &parts),
     })

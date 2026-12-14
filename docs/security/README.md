@@ -9,6 +9,7 @@ NodeDB has a defense-in-depth security model covering authentication, authorizat
 - [Roles & Permissions (RBAC)](rbac.md) — CREATE ROLE, GRANT, REVOKE, permission hierarchy, ClusterAdmin
 - [Session Management](sessions.md) — SHOW SESSIONS, KILL SESSION, idle timeout, lockout, rate limiting
 - [Row-Level Security (RLS)](rls.md) — Per-row filtering based on auth context
+- [Emergency Lockdown](emergency.md) — EMERGENCY LOCKDOWN and UNLOCK, persisted lockdown, break-glass, one-boot override
 - [Audit Log](audit.md) — Hash-chained audit trail, database-scoped events, DML audit, SIEM export
 - [Multi-Tenancy](tenants.md) — Database vs Tenant, tenant isolation, quotas, purge
 - [Encryption](encryption.md) — At-rest cipher per storage tier, key management, TLS

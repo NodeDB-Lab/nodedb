@@ -82,6 +82,7 @@ pub(crate) async fn open_and_wire_state(
                 .cluster
                 .as_ref()
                 .map_or(0, |cluster| cluster.max_active_sessions),
+            emergency: config.emergency.clone(),
         },
         config.tuning.clone(),
         is_cluster,
