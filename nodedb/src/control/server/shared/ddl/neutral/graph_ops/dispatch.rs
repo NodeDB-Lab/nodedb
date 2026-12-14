@@ -64,9 +64,18 @@ pub async fn dispatch_graph(
             node_id,
             labels,
             remove,
-        }) => {
-            Some(edge::set_node_labels(state, identity, database_id, node_id, labels, remove).await)
-        }
+        }) => Some(
+            edge::set_node_labels(
+                state,
+                identity,
+                database_id,
+                node_id,
+                labels,
+                remove,
+                txn_ctx,
+            )
+            .await,
+        ),
         NodedbStatement::Graph(GraphStmt::GraphTraverse {
             collection,
             start,

@@ -15,8 +15,11 @@ use crate::types::{DatabaseId, VShardId};
 use nodedb_physical::physical_plan::GraphOp;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::edge_stage::stage_edge_write_in_txn;
+use super::edge_unit::in_transaction_block;
 use super::support::ddl_err;
 use crate::control::server::shared::ddl::neutral::refusal::response_verdict;
+use crate::control::server::shared::session::DmlTxnCtx;
 
 /// Read the affected count off a Data-Plane response. A missing count is an
 /// error, never a default.
@@ -67,6 +70,7 @@ pub async fn set_node_labels(
     node_id: String,
     labels: Vec<String>,
     remove: bool,
+    txn_ctx: &DmlTxnCtx<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
     if node_id.is_empty() {
         return Err(ddl_err(
@@ -89,6 +93,18 @@ pub async fn set_node_labels(
         PhysicalPlan::Graph(GraphOp::SetNodeLabels { node_id, labels })
     };
 
+    let tag = if remove { "UNLABEL" } else { "LABEL" };
+    // Inside a block the write stages with the transaction, so ROLLBACK drops it.
+    if in_transaction_block(txn_ctx) {
+        let affected =
+            stage_edge_write_in_txn(state, tenant_id, database_id, vshard_id, plan, txn_ctx)
+                .await?;
+        return Ok(vec![DdlResult::Status {
+            command: tag.to_string(),
+            rows_affected: Some(affected),
+        }]);
+    }
+
     // Single-keyed on `node_id`, so single-home: route to `from_key(node_id)`.
     // The propose seam runs the write as a Calvin transaction, so every
     // replica writes the label version at the transaction's ordinal.
@@ -105,7 +121,6 @@ pub async fn set_node_labels(
         .map_err(|e| DdlError::from_error(&e))?;
     response_verdict(&response)?;
 
-    let tag = if remove { "UNLABEL" } else { "LABEL" };
     Ok(vec![DdlResult::Status {
         command: tag.to_string(),
         rows_affected: Some(response_affected(&response)?),
