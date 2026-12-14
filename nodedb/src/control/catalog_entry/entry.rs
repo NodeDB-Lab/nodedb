@@ -790,7 +790,9 @@ pub enum CatalogEntry {
         kill_sessions: bool,
     },
     /// Lifts a ban on every node.
-    DeleteBlacklistEntry { key: String },
+    DeleteBlacklistEntry {
+        key: String,
+    },
     /// Removes the recovery key on every node. A successful unlock with the
     /// key proposes it, so the key works once.
     ClearRecoveryKey,

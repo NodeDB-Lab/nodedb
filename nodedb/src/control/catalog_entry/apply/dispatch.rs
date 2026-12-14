@@ -322,14 +322,16 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             created_at,
             expires_at,
             ..
-        } => catalog.put_blacklist_entry(&crate::control::security::catalog::StoredBlacklistEntry {
-            key: key.clone(),
-            kind: kind.clone(),
-            reason: reason.clone(),
-            created_by: created_by.clone(),
-            created_at: *created_at,
-            expires_at: *expires_at,
-        }),
+        } => {
+            catalog.put_blacklist_entry(&crate::control::security::catalog::StoredBlacklistEntry {
+                key: key.clone(),
+                kind: kind.clone(),
+                reason: reason.clone(),
+                created_by: created_by.clone(),
+                created_at: *created_at,
+                expires_at: *expires_at,
+            })
+        }
         CatalogEntry::DeleteBlacklistEntry { key } => {
             catalog.delete_blacklist_entry(key).map(|_| ())
         }

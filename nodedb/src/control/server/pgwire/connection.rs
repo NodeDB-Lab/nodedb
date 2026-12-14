@@ -116,17 +116,15 @@ pub(crate) fn run(
     // scope puts every request of the connection on its own stream.
     let request_stream = factory.request_stream(context.id);
     let peer = context.peer_addr.ip();
-    Box::pin(
-        crate::control::server::shared::session::peer_scope::scoped(
-            peer,
-            crate::control::server::shared::session::connection_stream::scoped(
-                request_stream,
-                crate::control::server::shared::session::conn_scope::scoped(
-                    isolate_connection_future(run_inner(stream, tls_acceptor, factory, context)),
-                ),
-            ),
+    Box::pin(crate::control::server::shared::session::peer_scope::scoped(
+        peer,
+        crate::control::server::shared::session::connection_stream::scoped(
+            request_stream,
+            crate::control::server::shared::session::conn_scope::scoped(isolate_connection_future(
+                run_inner(stream, tls_acceptor, factory, context),
+            )),
         ),
-    )
+    ))
 }
 
 async fn isolate_connection_future<F>(future: F) -> ConnectionOutcome

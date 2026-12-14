@@ -259,10 +259,7 @@ mod tests {
         let (guard, _dir) = guard(2);
         let t = Instant::now();
         for _ in 0..10 {
-            assert_eq!(
-                guard.probe(ip("127.0.0.1"), t),
-                BreakGlassOutcome::BadKey
-            );
+            assert_eq!(guard.probe(ip("127.0.0.1"), t), BreakGlassOutcome::BadKey);
         }
         assert_eq!(
             guard.check(ip("127.0.0.1"), KEY, t),
