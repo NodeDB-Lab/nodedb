@@ -23,6 +23,14 @@ pub async fn create_synonym_group(
 ) -> Result<Vec<DdlResult>, DdlError> {
     super::super::auth_support::require_tenant_admin(identity, "create synonym groups")?;
 
+    // The full-text index keeps its list of group names under this key.
+    if name == "_index" {
+        return Err(err(
+            "42602",
+            "synonym group name '_index' is reserved; choose another name".into(),
+        ));
+    }
+
     let tenant_id_u64 = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
