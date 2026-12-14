@@ -9,6 +9,7 @@
 mod config_toml;
 mod connect;
 mod ddl_authorization;
+mod emergency;
 mod lifecycle;
 mod metering;
 mod process;

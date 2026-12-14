@@ -108,6 +108,7 @@ mod descriptor_lease_planner_integration;
 mod descriptor_replay_incarnation;
 mod descriptor_versioning_cross_node;
 mod doc_index_lifecycle_cluster;
+mod emergency_lockdown_cluster;
 mod gateway_execute;
 mod gateway_hung_node_budget;
 mod gather_join_in_txn_occ;
