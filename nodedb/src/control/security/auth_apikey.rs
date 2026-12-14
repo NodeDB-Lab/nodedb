@@ -141,7 +141,12 @@ impl AuthApiKeyStore {
         let secret_hash = hash_secret(&secret);
         let now = now_secs();
         let expires_at = if expires_days > 0 {
-            now + expires_days * 86_400
+            expires_days
+                .checked_mul(86_400)
+                .and_then(|secs| now.checked_add(secs))
+                .ok_or_else(|| crate::Error::BadRequest {
+                    detail: "expires_days overflows timestamp".into(),
+                })?
         } else {
             0
         };
@@ -247,6 +252,13 @@ impl AuthApiKeyStore {
     ///
     /// Returns `Ok(None)` when the old key is missing, invalid, or already superseded.
     pub fn rotate(&self, old_key_id: &str, overlap_hours: u64) -> crate::Result<Option<String>> {
+        let overlap_secs =
+            overlap_hours
+                .checked_mul(3_600)
+                .ok_or_else(|| crate::Error::BadRequest {
+                    detail: "overlap_hours overflows timestamp".into(),
+                })?;
+
         // Generate the replacement before acquiring the write lock, but do not
         // publish it. The source is re-read and validated under that one lock
         // before either index is mutated.
@@ -279,11 +291,19 @@ impl AuthApiKeyStore {
         if !old.is_valid(now) || old.superseded_by.is_some() {
             return Ok(None);
         }
+        let superseded_at = if overlap_hours == 0 {
+            0
+        } else {
+            now.checked_add(overlap_secs)
+                .ok_or_else(|| crate::Error::BadRequest {
+                    detail: "overlap_hours overflows timestamp".into(),
+                })?
+        };
         old.superseded_by = Some(replacement_id.clone());
         if overlap_hours == 0 {
             old.is_revoked = true;
         } else {
-            old.superseded_at = now + overlap_hours * 3600;
+            old.superseded_at = superseded_at;
         }
         Self::insert_key(&mut state, replacement, hash_hex);
 
@@ -710,5 +730,43 @@ mod tests {
 
         assert_eq!(store.list_for_user("u1").len(), 2);
         assert_eq!(store.list_for_user("u2").len(), 1);
+    }
+
+    #[test]
+    fn create_key_rejects_overflowing_expires_days() {
+        let store = AuthApiKeyStore::new();
+        for days in [u64::MAX, u64::MAX / 86_400 + 1, u64::MAX / 86_400] {
+            let err = store
+                .create_key("u1", 1, vec![], 0, 0, days)
+                .expect_err("overflowing expires_days must fail");
+            assert!(
+                matches!(err, crate::Error::BadRequest { .. }),
+                "expected BadRequest for expires_days={days}, got {err:?}"
+            );
+        }
+        assert!(store.list_all().is_empty());
+    }
+
+    #[test]
+    fn rotate_rejects_overflowing_overlap_hours() {
+        let store = AuthApiKeyStore::new();
+        let token = store.create_key("u1", 1, vec![], 0, 0, 0).unwrap();
+        let key_id = store.verify(&token).unwrap().key_id;
+
+        for hours in [u64::MAX, u64::MAX / 3_600 + 1, u64::MAX / 3_600] {
+            let err = store
+                .rotate(&key_id, hours)
+                .expect_err("overflowing overlap_hours must fail");
+            assert!(
+                matches!(err, crate::Error::BadRequest { .. }),
+                "expected BadRequest for overlap_hours={hours}, got {err:?}"
+            );
+        }
+
+        assert!(
+            store.verify(&token).is_some(),
+            "original key must stay valid after rejected rotate"
+        );
+        assert_eq!(store.list_all().len(), 1);
     }
 }
