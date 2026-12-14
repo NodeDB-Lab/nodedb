@@ -40,10 +40,11 @@ pub(crate) async fn handle_direct_op(
     };
     let tenant_id = ctx.tenant_id();
 
-    // CRDT Apply allocates a surrogate while planning, and a KV counter plans
-    // its fresh row from the catalog, which can evaluate a DEFAULT. Authorize
-    // the exact collection first.
-    if matches!(op, OpCode::CrdtApply | OpCode::KvIncr | OpCode::KvIncrFloat) {
+    // The writes below allocate surrogates while planning, and a KV counter
+    // plans its fresh row from the catalog, which can evaluate a DEFAULT.
+    // Authorize the exact collection first, so a refused caller binds no
+    // surrogate.
+    if super::direct_ops_policy::binds_surrogate(op) {
         let audit = crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(
             &ctx.state.audit,
         ));
