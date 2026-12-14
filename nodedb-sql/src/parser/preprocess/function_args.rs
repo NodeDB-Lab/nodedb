@@ -4,7 +4,7 @@
 //! argument positions to JSON string literals: `'{"key": val}'`.
 
 use super::lex::{SqlSegment, segments};
-use crate::parser::object_literal::parse_object_literal;
+use crate::parser::object_literal::{object_literal_end, parse_object_literal};
 
 /// Detect patterns like `func(arg1, arg2, { key: val })` and rewrite the
 /// `{ }` to a single-quoted JSON string. Only rewrites `{ }` that appear
@@ -14,6 +14,10 @@ pub(super) fn rewrite_object_literal_args(sql: &str) -> Option<String> {
     let mut found = false;
     let mut paren_depth: i32 = 0;
 
+    // A rewritten literal spans quoted segments too. Bytes before `skip_until`
+    // are already written.
+    let mut skip_until = 0;
+
     for seg in segments(sql) {
         match seg {
             // Non-text segments (string literals, quoted idents, comments) are
@@ -22,52 +26,41 @@ pub(super) fn rewrite_object_literal_args(sql: &str) -> Option<String> {
             | SqlSegment::QuotedIdent(s)
             | SqlSegment::LineComment(s)
             | SqlSegment::BlockComment(s) => {
-                result.push_str(s);
+                let base = s.as_ptr() as usize - sql.as_ptr() as usize;
+                if base >= skip_until {
+                    result.push_str(s);
+                } else if let Some(rest) = s.get(skip_until - base..) {
+                    result.push_str(rest);
+                }
             }
             SqlSegment::Text(t) => {
-                // Walk the text segment character-by-character so we can track
-                // paren depth and detect `{` only inside function calls.
-                let chars: Vec<char> = t.chars().collect();
-                let mut i = 0;
-                let mut seg_result = String::with_capacity(t.len());
-
-                while i < chars.len() {
-                    match chars[i] {
-                        '(' => {
-                            paren_depth += 1;
-                            seg_result.push('(');
-                            i += 1;
-                        }
-                        ')' => {
-                            paren_depth = paren_depth.saturating_sub(1);
-                            seg_result.push(')');
-                            i += 1;
-                        }
+                let base = t.as_ptr() as usize - sql.as_ptr() as usize;
+                for (offset, c) in t.char_indices() {
+                    let at = base + offset;
+                    if at < skip_until {
+                        continue;
+                    }
+                    match c {
+                        '(' => paren_depth += 1,
+                        ')' => paren_depth = paren_depth.saturating_sub(1),
                         '{' if paren_depth > 0 => {
-                            // Reconstruct the remaining text from position `i`
-                            // in this segment and attempt to parse an object
-                            // literal.
-                            let remaining: String = chars[i..].iter().collect();
-                            if let Some(Ok(fields)) = parse_object_literal(&remaining)
-                                && let Some(end) = find_matching_brace(&chars, i)
+                            // The literal can hold quoted keys and values, so
+                            // it is read from the whole statement.
+                            let rest = &sql[at..];
+                            if let Some(end) = object_literal_end(rest)
+                                && let Some(Ok(fields)) = parse_object_literal(&rest[..end])
                             {
                                 let json = value_map_to_json(&fields);
-                                seg_result.push_str(&nodedb_types::sql_quote::quote_literal(&json));
-                                i = end + 1;
+                                result.push_str(&nodedb_types::sql_quote::quote_literal(&json));
+                                skip_until = at + end;
                                 found = true;
                                 continue;
                             }
-                            seg_result.push('{');
-                            i += 1;
                         }
-                        c => {
-                            seg_result.push(c);
-                            i += 1;
-                        }
+                        _ => {}
                     }
+                    result.push(c);
                 }
-
-                result.push_str(&seg_result);
             }
         }
     }
@@ -142,30 +135,6 @@ fn json_string(text: &str) -> String {
     out
 }
 
-/// Find the index of the matching `}` for a `{` at position `start` within
-/// `chars`. Operates only on the characters supplied; string literals inside
-/// braces are handled by the outer `segments()` pass (the brace matcher here
-/// only runs on `Text` segments, which contain no quoted literals by
-/// construction).
-fn find_matching_brace(chars: &[char], start: usize) -> Option<usize> {
-    let mut depth = 0;
-    let mut i = start;
-    while i < chars.len() {
-        match chars[i] {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +152,12 @@ mod tests {
         let result = rewrite_object_literal_args(sql).unwrap();
         assert!(result.contains("\"fuzzy\""), "got: {result}");
         assert!(!result.contains("{ fuzzy"), "got: {result}");
+    }
+
+    #[test]
+    fn object_literal_with_quoted_keys_and_values_rewritten() {
+        let sql = "SELECT f(x, { \"mode\": 'a}b)' }) FROM t";
+        let result = rewrite_object_literal_args(sql).unwrap();
+        assert_eq!(result, "SELECT f(x, '{\"mode\":\"a}b)\"}') FROM t");
     }
 }
