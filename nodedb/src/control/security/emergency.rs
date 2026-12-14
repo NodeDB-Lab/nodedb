@@ -31,7 +31,7 @@ pub struct EmergencyState {
     /// Failed recovery-key tries per user.
     recovery_attempts: RecoveryAttempts,
     /// Whether this boot ignored a stored lockdown.
-    boot_override: AtomicBool,
+    boot_override_ms: AtomicU64,
     /// Two-party authorization tracker.
     two_party: TwoPartyTracker,
 }
@@ -52,6 +52,8 @@ struct TwoPartyTracker {
     required_operations: Vec<String>,
     /// Pending approvals: operation → (first_approver, timestamp).
     pending: RwLock<std::collections::HashMap<String, (String, u64)>>,
+    /// The first approver of the last satisfied approval, per operation.
+    satisfied_first: RwLock<std::collections::HashMap<String, String>>,
 }
 
 /// Two-party authorization config.
@@ -113,10 +115,11 @@ impl EmergencyState {
             two_person_enrolled: AtomicBool::new(false),
             two_person_enrolled_at_secs: AtomicU64::new(0),
             recovery_attempts: RecoveryAttempts::default(),
-            boot_override: AtomicBool::new(false),
+            boot_override_ms: AtomicU64::new(0),
             two_party: TwoPartyTracker {
                 required_operations: two_party_config.require_for,
                 pending: RwLock::new(std::collections::HashMap::new()),
+                satisfied_first: RwLock::new(std::collections::HashMap::new()),
             },
         }
     }
@@ -175,20 +178,43 @@ impl EmergencyState {
 
     /// Record that this boot ignored a stored lockdown.
     pub fn mark_boot_override(&self) {
-        self.boot_override.store(true, Ordering::SeqCst);
+        self.boot_override_ms
+            .store(now_ms().max(1), Ordering::SeqCst);
     }
 
     /// Whether this boot ignored a stored lockdown.
     pub fn boot_override(&self) -> bool {
-        self.boot_override.load(Ordering::SeqCst)
+        self.boot_override_ms.load(Ordering::SeqCst) != 0
+    }
+
+    /// Whether a stored lockdown set at `set_at_ms` falls under this boot's
+    /// override. A lockdown set after the boot is a new decision and applies.
+    pub fn boot_override_covers(&self, set_at_ms: u64) -> bool {
+        let boot_ms = self.boot_override_ms.load(Ordering::SeqCst);
+        boot_ms != 0 && set_at_ms <= boot_ms
+    }
+
+    /// The first approver of the approval that `submit_two_party_approval`
+    /// satisfied last for `operation`. It is taken once.
+    pub fn take_two_party_first_approver(&self, operation: &str) -> Option<String> {
+        self.two_party
+            .satisfied_first
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&operation.to_uppercase())
     }
 
     /// Activate a lockdown held in memory on this node only. A restart clears it.
     pub fn lockdown(&self, reason: &str) {
+        self.lockdown_by(reason, "");
+    }
+
+    /// As [`Self::lockdown`], recording who set it.
+    pub fn lockdown_by(&self, reason: &str, set_by: &str) {
         self.activate(LockdownInfo {
             reason: reason.to_string(),
-            set_by: String::new(),
-            set_at_ms: now_secs().saturating_mul(1000),
+            set_by: set_by.to_string(),
+            set_at_ms: now_ms(),
             persistent: false,
         });
     }
@@ -210,11 +236,13 @@ impl EmergencyState {
     /// unreadable row locks the node. The one-boot override keeps the node
     /// open.
     pub fn reload_from_catalog(&self, catalog: &super::catalog::SystemCatalog) {
-        if self.boot_override() {
-            return;
-        }
         match catalog.load_emergency_lockdown() {
+            // The override covers a lockdown set before this boot. One set
+            // after it is a new decision.
+            Ok(Some(row)) if self.boot_override_covers(row.set_at_ms) => {}
             Ok(Some(row)) => self.install_persistent(&row.reason, &row.set_by, row.set_at_ms),
+            Ok(None) if self.boot_override() => {}
+            Err(_) if self.boot_override() => {}
             Ok(None) => {
                 if self.lockdown_info().is_some_and(|info| info.persistent) {
                     self.unlock();
@@ -320,6 +348,11 @@ impl EmergencyState {
             }
             // Different approver — two-party satisfied.
             pending.remove(&op_key);
+            self.two_party
+                .satisfied_first
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(op_key.clone(), first_approver.clone());
             info!(
                 operation = %operation,
                 first = %first_approver,
@@ -341,6 +374,13 @@ impl Default for EmergencyState {
     }
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -350,6 +390,32 @@ fn now_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_boot_override_covers_only_a_lockdown_set_before_the_boot() {
+        let state = EmergencyState::default();
+        assert!(!state.boot_override_covers(1));
+        state.mark_boot_override();
+        assert!(state.boot_override_covers(1));
+        assert!(!state.boot_override_covers(u64::MAX));
+    }
+
+    #[test]
+    fn a_satisfied_approval_names_its_first_approver_once() {
+        let state = EmergencyState::default();
+        assert!(state.submit_two_party_approval("EMERGENCY LOCKDOWN", "a"));
+        assert!(!state.submit_two_party_approval("EMERGENCY LOCKDOWN", "b"));
+        assert_eq!(
+            state
+                .take_two_party_first_approver("EMERGENCY LOCKDOWN")
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            state.take_two_party_first_approver("EMERGENCY LOCKDOWN"),
+            None
+        );
+    }
     use super::*;
 
     #[test]
