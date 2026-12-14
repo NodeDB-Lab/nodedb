@@ -101,7 +101,7 @@ pub(super) fn convert_function_depth(
         return Err(SqlError::SequencePerRowUnsupported { name });
     }
 
-    let args = collect_function_args(func, depth, scope)?;
+    let args = collect_function_args(&name, func, depth, scope)?;
 
     let distinct = match &func.args {
         ast::FunctionArguments::List(arg_list) => {
@@ -146,7 +146,7 @@ fn intercept_fts_function(
     ) {
         return Ok(None);
     }
-    let args = collect_function_args(func, depth, scope)?;
+    let args = collect_function_args(name, func, depth, scope)?;
     match name {
         "to_tsvector" => Ok(Some(SqlExpr::Function {
             name: "pg_to_tsvector".into(),
@@ -194,7 +194,7 @@ fn intercept_catalog_function(
     depth: &mut usize,
     scope: &ColumnScope<'_>,
 ) -> Result<Option<SqlExpr>> {
-    let args = collect_function_args(func, depth, scope)?;
+    let args = collect_function_args(name, func, depth, scope)?;
     match name {
         "current_schemas" => {
             // Determine whether to include implicit schemas (pg_catalog).
@@ -215,34 +215,94 @@ fn intercept_catalog_function(
     }
 }
 
+/// Functions whose raw `ast::Function` arguments are parsed by a downstream
+/// planner pass that consumes named `key => value` options.
+fn callee_consumes_named_args(name: &str) -> bool {
+    name.eq_ignore_ascii_case("text_match")
+        || name.eq_ignore_ascii_case("search")
+        || name.eq_ignore_ascii_case("bm25_score")
+        || name.eq_ignore_ascii_case("search_score")
+        || name.eq_ignore_ascii_case("vector_distance")
+        || name.eq_ignore_ascii_case("vector_cosine_distance")
+        || name.eq_ignore_ascii_case("vector_neg_inner_product")
+        || name.eq_ignore_ascii_case("__search_vector_distance__")
+        || name.eq_ignore_ascii_case("graph_score")
+}
+
+/// Functions that accept a qualified wildcard (`table.*`) as a target field.
+fn callee_accepts_qualified_wildcard(name: &str) -> bool {
+    name.eq_ignore_ascii_case("text_match")
+        || name.eq_ignore_ascii_case("search")
+        || name.eq_ignore_ascii_case("bm25_score")
+        || name.eq_ignore_ascii_case("search_score")
+}
+
 /// Collect function call arguments, converting each `Expr` to `SqlExpr`.
 fn collect_function_args(
+    name: &str,
     func: &ast::Function,
     depth: &mut usize,
     scope: &ColumnScope<'_>,
 ) -> Result<Vec<SqlExpr>> {
+    if let Some(treatment) = &func.null_treatment {
+        return Err(SqlError::Unsupported {
+            detail: format!("{treatment} modifier in function '{name}()' is not supported"),
+        });
+    }
+    if !func.within_group.is_empty() {
+        return Err(SqlError::Unsupported {
+            detail: format!("WITHIN GROUP clause in function '{name}()' is not supported"),
+        });
+    }
     match &func.args {
         ast::FunctionArguments::None => Ok(Vec::new()),
         ast::FunctionArguments::Subquery(_) => Err(SqlError::Unsupported {
             detail: "subquery in function args".into(),
         }),
-        ast::FunctionArguments::List(arg_list) => arg_list
-            .args
-            .iter()
-            .filter_map(|a| match a {
-                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
-                    Some(convert_expr_depth(e, depth, scope))
+        ast::FunctionArguments::List(arg_list) => {
+            if let Some(clause) = arg_list.clauses.first() {
+                return Err(SqlError::Unsupported {
+                    detail: format!(
+                        "argument clause '{clause}' in function '{name}()' is not supported"
+                    ),
+                });
+            }
+            let allow_named = callee_consumes_named_args(name);
+            let allow_qualified_wildcard = callee_accepts_qualified_wildcard(name);
+            let mut parsed = Vec::with_capacity(arg_list.args.len());
+            for a in &arg_list.args {
+                match a {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
+                        parsed.push(convert_expr_depth(e, depth, scope)?);
+                    }
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => {
+                        parsed.push(SqlExpr::Wildcard);
+                    }
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::QualifiedWildcard(_))
+                        if allow_qualified_wildcard =>
+                    {
+                        parsed.push(SqlExpr::Wildcard);
+                    }
+                    ast::FunctionArg::Named {
+                        arg: ast::FunctionArgExpr::Expr(e),
+                        ..
+                    }
+                    | ast::FunctionArg::ExprNamed {
+                        name: ast::Expr::Identifier(_),
+                        arg: ast::FunctionArgExpr::Expr(e),
+                        ..
+                    } if allow_named => {
+                        parsed.push(convert_expr_depth(e, depth, scope)?);
+                    }
+                    other => {
+                        return Err(SqlError::Unsupported {
+                            detail: format!("argument form in function '{name}()': {other:?}"),
+                        });
+                    }
                 }
-                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => {
-                    Some(Ok(SqlExpr::Wildcard))
-                }
-                ast::FunctionArg::Named {
-                    arg: ast::FunctionArgExpr::Expr(e),
-                    ..
-                } => Some(convert_expr_depth(e, depth, scope)),
-                _ => None,
-            })
-            .collect::<Result<Vec<_>>>(),
+            }
+            Ok(parsed)
+        }
     }
 }
 
@@ -441,5 +501,80 @@ mod tests {
                 "{sql}: {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn unsupported_scalar_function_arg_forms_are_rejected() {
+        let pg_func = |sql: &str| {
+            let stmts = crate::parser::statement::parse_sql(sql).unwrap();
+            match stmts.into_iter().next().unwrap() {
+                ast::Statement::Query(q) => match *q.body {
+                    ast::SetExpr::Select(s) => match s.projection.into_iter().next().unwrap() {
+                        ast::SelectItem::UnnamedExpr(ast::Expr::Function(f)) => f,
+                        other => panic!("expected function expr, got {other:?}"),
+                    },
+                    _ => panic!("expected SELECT"),
+                },
+                _ => panic!("expected query"),
+            }
+        };
+
+        for sql in [
+            "SELECT upper(nosuch => 'x')",
+            "SELECT abs(a := 1)",
+            "SELECT upper(t.*)",
+            "SELECT upper('x' ORDER BY y)",
+            "SELECT ts_headline(doc => 'a', query => 'b')",
+        ] {
+            let func = pg_func(sql);
+            let mut depth = 0;
+            let err = convert_function_depth(&func, &mut depth, &ColumnScope::Unchecked)
+                .unwrap_err();
+            assert!(
+                matches!(err, SqlError::Unsupported { .. }),
+                "{sql}: expected SqlError::Unsupported, got {err:?}"
+            );
+        }
+
+        // Functions whose downstream planners consume named options or qualified
+        // wildcards still pass resolver arg collection.
+        for sql in [
+            "SELECT bm25_score(body, 'x', mode => 'and', fuzzy => true)",
+            "SELECT bm25_score(docs.*, 'x')",
+            "SELECT graph_score(id, 'n1', depth => 2)",
+        ] {
+            let func = pg_func(sql);
+            let mut depth = 0;
+            convert_function_depth(&func, &mut depth, &ColumnScope::Unchecked)
+                .unwrap_or_else(|e| panic!("{sql}: expected Ok, got {e:?}"));
+        }
+    }
+
+    #[test]
+    fn a_null_treatment_on_a_scalar_call_is_refused() {
+        let func = function_ast("SELECT upper(x) IGNORE NULLS");
+        let mut depth = 0;
+        let err = convert_function_depth(&func, &mut depth, &ColumnScope::Unchecked).unwrap_err();
+        let SqlError::Unsupported { detail } = err else {
+            panic!("expected Unsupported, got {err:?}");
+        };
+        assert_eq!(
+            detail,
+            "IGNORE NULLS modifier in function 'upper()' is not supported"
+        );
+    }
+
+    #[test]
+    fn a_within_group_clause_on_a_scalar_call_is_refused() {
+        let func = function_ast("SELECT upper(x) WITHIN GROUP (ORDER BY x)");
+        let mut depth = 0;
+        let err = convert_function_depth(&func, &mut depth, &ColumnScope::Unchecked).unwrap_err();
+        let SqlError::Unsupported { detail } = err else {
+            panic!("expected Unsupported, got {err:?}");
+        };
+        assert_eq!(
+            detail,
+            "WITHIN GROUP clause in function 'upper()' is not supported"
+        );
     }
 }

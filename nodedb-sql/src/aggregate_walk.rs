@@ -310,9 +310,42 @@ fn function_args_and_distinct(
     f: &ast::Function,
     scope: &TableScope,
 ) -> Result<(Vec<SqlExpr>, bool)> {
-    let ast::FunctionArguments::List(args) = &f.args else {
-        return Ok((Vec::new(), false));
+    if let Some(treatment) = &f.null_treatment {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "{treatment} modifier in aggregate function '{}()' is not supported",
+                function_name(f)
+            ),
+        });
+    }
+    if !f.within_group.is_empty() {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "WITHIN GROUP clause in aggregate function '{}()' is not supported",
+                function_name(f)
+            ),
+        });
+    }
+    let args = match &f.args {
+        ast::FunctionArguments::None => return Ok((Vec::new(), false)),
+        ast::FunctionArguments::Subquery(_) => {
+            return Err(SqlError::Unsupported {
+                detail: format!(
+                    "subquery argument in aggregate function '{}()' is not supported",
+                    function_name(f)
+                ),
+            });
+        }
+        ast::FunctionArguments::List(args) => args,
     };
+    if let Some(clause) = args.clauses.first() {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "argument clause '{clause}' in aggregate function '{}()' is not supported",
+                function_name(f)
+            ),
+        });
+    }
     let mut parsed = Vec::with_capacity(args.args.len());
     for a in &args.args {
         match a {
@@ -323,7 +356,14 @@ fn function_args_and_distinct(
             ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => {
                 parsed.push(SqlExpr::Wildcard);
             }
-            _ => {}
+            other => {
+                return Err(SqlError::Unsupported {
+                    detail: format!(
+                        "argument form in aggregate function '{}()': {other:?}",
+                        function_name(f)
+                    ),
+                });
+            }
         }
     }
     let distinct = matches!(
@@ -641,6 +681,31 @@ mod tests {
         );
     }
 
+    fn refused_detail(sql: &str) -> String {
+        let err =
+            extract_aggregates(&first_expr(sql), "r", &functions(), &open_scope()).expect_err(sql);
+        let SqlError::Unsupported { detail } = err else {
+            panic!("expected Unsupported for {sql}, got {err:?}");
+        };
+        detail
+    }
+
+    #[test]
+    fn a_null_treatment_on_an_aggregate_is_refused() {
+        assert_eq!(
+            refused_detail("SELECT SUM(x) IGNORE NULLS FROM t"),
+            "IGNORE NULLS modifier in aggregate function 'sum()' is not supported"
+        );
+    }
+
+    #[test]
+    fn a_within_group_clause_on_an_aggregate_is_refused() {
+        assert_eq!(
+            refused_detail("SELECT SUM(x) WITHIN GROUP (ORDER BY x) FROM t"),
+            "WITHIN GROUP clause in aggregate function 'sum()' is not supported"
+        );
+    }
+
     /// Nested aggregate buried under an intermediate non-aggregate
     /// (`AVG(x)` wrapped in `CAST(...)` inside `SUM(...)`) must also
     /// be caught — the depth counter tracks the ancestor aggregate,
@@ -687,5 +752,49 @@ mod tests {
         .unwrap();
         assert_eq!(aggs.len(), 1);
         assert!(aggs[0].distinct);
+    }
+
+    #[test]
+    fn unsupported_aggregate_arg_forms_are_rejected() {
+        for sql in [
+            "SELECT COUNT(nosuch => nothing) FROM t",
+            "SELECT COUNT(a := 1) FROM t",
+            "SELECT SUM(t.*) FROM t",
+            "SELECT SUM(x ORDER BY y) FROM t",
+        ] {
+            let err = extract_aggregates(
+                &first_expr(sql),
+                "r",
+                &functions(),
+                &open_scope(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SqlError::Unsupported { .. }),
+                "{sql}: expected SqlError::Unsupported, got {err:?}"
+            );
+        }
+
+        // Subquery argument form (`FunctionArguments::Subquery`) must also fail.
+        let mut subquery_fn = match first_expr("SELECT COUNT(x) FROM t") {
+            ast::Expr::Function(f) => f,
+            other => panic!("expected Function, got {other:?}"),
+        };
+        let ast::Statement::Query(subq) = parse_sql("SELECT 1").unwrap().into_iter().next().unwrap()
+        else {
+            panic!("expected Query");
+        };
+        subquery_fn.args = ast::FunctionArguments::Subquery(subq);
+        let err = extract_aggregates(
+            &ast::Expr::Function(subquery_fn),
+            "r",
+            &functions(),
+            &open_scope(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SqlError::Unsupported { .. }),
+            "expected SqlError::Unsupported for FunctionArguments::Subquery, got {err:?}"
+        );
     }
 }
