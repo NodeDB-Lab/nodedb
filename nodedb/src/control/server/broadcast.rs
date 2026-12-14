@@ -43,7 +43,7 @@ pub(crate) fn broadcast_call_count_increment() {
 /// owns, so a core that ran out of time reports the statement's deadline and
 /// a constraint refusal keeps its own SQLSTATE. A `{code:?}` dump into a
 /// generic dispatch failure made every one of them read as internal.
-fn typed_core_error(resp: &Response) -> crate::Error {
+pub(crate) fn typed_core_error(resp: &Response) -> crate::Error {
     match crate::control::local_dispatch::reject_data_plane_error(resp) {
         Err(error) => error,
         // `NotFound` is an empty observation elsewhere. A barrier takes any
