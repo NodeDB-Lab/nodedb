@@ -117,6 +117,8 @@ pub(crate) fn describe_entry(e: &catalog_entry::CatalogEntry) -> (String, u64, S
         ),
         E::PutDatabaseQuota { db_id, .. } => (format!("quota:db:{db_id}"), 0, String::new()),
         E::DeleteDatabaseQuota { db_id } => (format!("quota:db:{db_id}"), 0, String::new()),
+        E::PutEmergencyLockdown { .. } => ("emergency:lockdown".to_string(), 0, String::new()),
+        E::ClearEmergencyLockdown => ("emergency:lockdown".to_string(), 0, String::new()),
         E::PutTenantQuota {
             db_id, tenant_id, ..
         } => (

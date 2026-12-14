@@ -32,6 +32,7 @@ impl CatalogEntry {
             | Self::PutCollectionIfAbsent(_)
             | Self::DeactivateCollection { .. }
             | Self::PurgeCollection { .. } => true,
+            Self::PutEmergencyLockdown { .. } | Self::ClearEmergencyLockdown => true,
             Self::PutUser(_)
             | Self::DropUser { .. }
             | Self::PutRole(_)

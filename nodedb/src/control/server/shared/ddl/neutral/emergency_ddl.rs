@@ -3,7 +3,7 @@
 //! Protocol-neutral emergency & incident response DDL commands.
 //!
 //! ```sql
-//! EMERGENCY LOCKDOWN REASON 'security incident'
+//! EMERGENCY LOCKDOWN REASON 'security incident' [PERSIST | TRANSIENT]
 //! EMERGENCY UNLOCK
 //! BLACKLIST AUTH USERS WHERE email LIKE '%@compromised.com' WITH KILL SESSIONS
 //! ```
@@ -13,10 +13,12 @@
 //! is the protocol-neutral [`DdlResult`] with its SQLSTATE codes, messages,
 //! and command tags.
 
+use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
+use super::replicate::propose_and_apply_async;
 
 /// Construct a [`DdlError`] from a SQLSTATE code and a message.
 fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
@@ -31,8 +33,11 @@ fn status(command: impl Into<String>) -> Vec<DdlResult> {
     }]
 }
 
-/// EMERGENCY LOCKDOWN REASON '...'
-pub fn emergency_lockdown(
+/// EMERGENCY LOCKDOWN REASON '...' [PERSIST | TRANSIENT]
+///
+/// `PERSIST` (the default) stores the lockdown in the catalog on every node,
+/// so it survives a restart. `TRANSIENT` holds it in this node's memory only.
+pub async fn emergency_lockdown(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -53,26 +58,56 @@ pub fn emergency_lockdown(
         ));
     }
 
+    let (persist, parts) = split_lockdown_mode(parts);
     let reason = parts
         .iter()
         .position(|p| p.to_uppercase() == "REASON")
         .map(|i| parts[i + 1..].join(" ").trim_matches('\'').to_string())
         .unwrap_or_else(|| "no reason provided".into());
 
-    state.emergency.lockdown(&reason);
+    if persist {
+        let set_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        propose_and_apply_async(
+            state,
+            &CatalogEntry::PutEmergencyLockdown {
+                reason: reason.clone(),
+                set_by: identity.username.clone(),
+                set_at_ms,
+            },
+        )
+        .await?;
+    } else {
+        state.emergency.lockdown(&reason);
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
         Some(identity.tenant_id),
         &identity.username,
-        &format!("EMERGENCY LOCKDOWN: {reason}"),
+        &format!(
+            "EMERGENCY LOCKDOWN ({}): {reason}",
+            if persist { "persist" } else { "transient" }
+        ),
     );
 
     Ok(status("EMERGENCY LOCKDOWN"))
 }
 
+/// Split a trailing `PERSIST` or `TRANSIENT` off the statement words.
+/// A statement with neither persists.
+fn split_lockdown_mode<'a>(parts: &'a [&'a str]) -> (bool, &'a [&'a str]) {
+    match parts.last().map(|p| p.to_uppercase()).as_deref() {
+        Some("TRANSIENT") => (false, &parts[..parts.len() - 1]),
+        Some("PERSIST") => (true, &parts[..parts.len() - 1]),
+        _ => (true, parts),
+    }
+}
+
 /// EMERGENCY UNLOCK
-pub fn emergency_unlock(
+pub async fn emergency_unlock(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     _parts: &[&str],
@@ -89,6 +124,14 @@ pub fn emergency_unlock(
         Some(identity.tenant_id),
         "EMERGENCY UNLOCK",
     )?;
+    // A persisted lockdown is a catalog row. The clear reaches every node.
+    if state
+        .emergency
+        .lockdown_info()
+        .is_some_and(|info| info.persistent)
+    {
+        propose_and_apply_async(state, &CatalogEntry::ClearEmergencyLockdown).await?;
+    }
     state.emergency.unlock();
 
     state.audit_record(

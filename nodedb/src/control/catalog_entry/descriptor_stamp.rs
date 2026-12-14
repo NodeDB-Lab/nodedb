@@ -283,6 +283,8 @@ pub fn stamp(
         | CatalogEntry::DeleteDatabaseQuota { .. }
         | CatalogEntry::PutTenantQuota { .. }
         | CatalogEntry::DeleteTenantQuota { .. }
+        | CatalogEntry::PutEmergencyLockdown { .. }
+        | CatalogEntry::ClearEmergencyLockdown
         | CatalogEntry::PutScopeQuota(_)
         | CatalogEntry::DeleteScopeQuota { .. }
         | CatalogEntry::PutRetentionPolicy(_)

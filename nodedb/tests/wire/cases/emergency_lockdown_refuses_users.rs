@@ -53,16 +53,18 @@ async fn a_lockdown_refuses_a_user_and_an_unlock_restores_it() {
         .await
         .expect_err("a user on an open connection is refused");
     assert!(
-        refused.to_string().contains("emergency lockdown"),
-        "{refused}"
+        db_message(&refused).contains("emergency lockdown"),
+        "{}",
+        db_message(&refused)
     );
     let refused = user
         .simple_query("INSERT INTO lock_t (id, n) VALUES (2, 20)")
         .await
         .expect_err("a user write is refused");
     assert!(
-        refused.to_string().contains("emergency lockdown"),
-        "{refused}"
+        db_message(&refused).contains("emergency lockdown"),
+        "{}",
+        db_message(&refused)
     );
 
     let rows = server
@@ -80,4 +82,13 @@ async fn a_lockdown_refuses_a_user_and_an_unlock_restores_it() {
         .expect("a user reads after the unlock");
     handle.abort();
     admin_handle.abort();
+}
+
+/// The server message of a refused statement. `Error::to_string()` only says
+/// "db error".
+fn db_message(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(db) => db.message().to_string(),
+        None => e.to_string(),
+    }
 }

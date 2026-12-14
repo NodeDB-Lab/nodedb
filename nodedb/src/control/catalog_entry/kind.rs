@@ -76,6 +76,8 @@ impl CatalogEntry {
             Self::CloneDatabase { .. } => "clone_database",
             Self::PutDatabaseQuota { .. } => "put_database_quota",
             Self::DeleteDatabaseQuota { .. } => "delete_database_quota",
+            Self::PutEmergencyLockdown { .. } => "put_emergency_lockdown",
+            Self::ClearEmergencyLockdown => "clear_emergency_lockdown",
             Self::PutTenantQuota { .. } => "put_tenant_quota",
             Self::DeleteTenantQuota { .. } => "delete_tenant_quota",
             Self::PutScopeQuota(_) => "put_scope_quota",

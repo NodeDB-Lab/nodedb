@@ -15,10 +15,22 @@ pub struct EmergencyState {
     locked_down: AtomicBool,
     /// Reason for lockdown (set on EMERGENCY LOCKDOWN).
     lockdown_reason: RwLock<String>,
+    /// Who set the lockdown, when, and whether it survives a restart.
+    lockdown_info: RwLock<Option<LockdownInfo>>,
     /// Break-glass key file path (from config).
     break_glass_key_path: Option<String>,
     /// Two-party authorization tracker.
     two_party: TwoPartyTracker,
+}
+
+/// Who set the lockdown, when, and whether it is stored in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockdownInfo {
+    pub reason: String,
+    pub set_by: String,
+    pub set_at_ms: u64,
+    /// `true` when the lockdown is a catalog row and survives a restart.
+    pub persistent: bool,
 }
 
 /// Two-party authorization: requires two separate admins to approve.
@@ -54,6 +66,7 @@ impl EmergencyState {
         Self {
             locked_down: AtomicBool::new(false),
             lockdown_reason: RwLock::new(String::new()),
+            lockdown_info: RwLock::new(None),
             break_glass_key_path,
             two_party: TwoPartyTracker {
                 required_operations: two_party_config.require_for,
@@ -62,15 +75,51 @@ impl EmergencyState {
         }
     }
 
-    /// Activate emergency lockdown. All non-superuser access is suspended.
+    /// Activate a lockdown held in memory on this node only. A restart clears it.
     pub fn lockdown(&self, reason: &str) {
+        self.activate(LockdownInfo {
+            reason: reason.to_string(),
+            set_by: String::new(),
+            set_at_ms: now_secs().saturating_mul(1000),
+            persistent: false,
+        });
+    }
+
+    /// Activate the lockdown a catalog row holds. Every node runs this when
+    /// the entry applies, and at boot when the row exists.
+    pub fn install_persistent(&self, reason: &str, set_by: &str, set_at_ms: u64) {
+        self.activate(LockdownInfo {
+            reason: reason.to_string(),
+            set_by: set_by.to_string(),
+            set_at_ms,
+            persistent: true,
+        });
+    }
+
+    fn activate(&self, info: LockdownInfo) {
         self.locked_down.store(true, Ordering::SeqCst);
         let mut r = self
             .lockdown_reason
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        *r = reason.to_string();
-        warn!(reason = %reason, "EMERGENCY LOCKDOWN ACTIVATED");
+        *r = info.reason.clone();
+        warn!(
+            reason = %info.reason,
+            persistent = info.persistent,
+            "EMERGENCY LOCKDOWN ACTIVATED"
+        );
+        *self
+            .lockdown_info
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(info);
+    }
+
+    /// The lockdown now in force, or `None`.
+    pub fn lockdown_info(&self) -> Option<LockdownInfo> {
+        self.lockdown_info
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Deactivate emergency lockdown.
@@ -81,6 +130,10 @@ impl EmergencyState {
             .write()
             .unwrap_or_else(|p| p.into_inner());
         r.clear();
+        *self
+            .lockdown_info
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         info!("EMERGENCY LOCKDOWN DEACTIVATED");
     }
 
@@ -228,5 +281,29 @@ mod tests {
         assert!(state.requires_two_party("EMERGENCY LOCKDOWN REASON 'test'"));
         assert!(state.requires_two_party("IMPERSONATE AUTH USER 'x'"));
         assert!(!state.requires_two_party("SELECT * FROM users"));
+    }
+
+    #[test]
+    fn a_persistent_lockdown_keeps_who_set_it_and_clears_on_unlock() {
+        let state = EmergencyState::default();
+        state.install_persistent("incident", "root", 99);
+        assert!(state.is_locked_down());
+        let info = state.lockdown_info().expect("lockdown info");
+        assert!(info.persistent);
+        assert_eq!(info.set_by, "root");
+        assert_eq!(info.set_at_ms, 99);
+        assert_eq!(state.lockdown_reason(), "incident");
+
+        state.unlock();
+        assert!(!state.is_locked_down());
+        assert!(state.lockdown_info().is_none());
+    }
+
+    #[test]
+    fn a_transient_lockdown_is_not_persistent() {
+        let state = EmergencyState::default();
+        state.lockdown("drill");
+        let info = state.lockdown_info().expect("lockdown info");
+        assert!(!info.persistent);
     }
 }

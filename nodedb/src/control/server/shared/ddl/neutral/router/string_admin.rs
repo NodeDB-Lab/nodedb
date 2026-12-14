@@ -221,8 +221,8 @@ pub(super) async fn try_string(
         Arm::AlterTenant => tenant::alter_tenant(state, identity, database_id, &parts).await,
         Arm::DropTenant => tenant::drop_tenant(state, identity, &parts).await,
         Arm::PurgeTenant => tenant::purge_tenant(state, identity, database_id, &parts).await,
-        Arm::EmergencyLockdown => emergency_ddl::emergency_lockdown(state, identity, &parts),
-        Arm::EmergencyUnlock => emergency_ddl::emergency_unlock(state, identity, &parts),
+        Arm::EmergencyLockdown => emergency_ddl::emergency_lockdown(state, identity, &parts).await,
+        Arm::EmergencyUnlock => emergency_ddl::emergency_unlock(state, identity, &parts).await,
         Arm::BulkBlacklist => emergency_ddl::bulk_blacklist(state, identity, &parts),
         Arm::AlterSystem => system_ddl::alter_system(state, identity, &parts),
     })

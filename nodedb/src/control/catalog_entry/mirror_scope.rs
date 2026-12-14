@@ -148,7 +148,9 @@ impl CatalogEntry {
             | Self::PutDatabaseQuota { .. }
             | Self::DeleteDatabaseQuota { .. }
             | Self::PutTenantQuota { .. }
-            | Self::DeleteTenantQuota { .. } => UNSCOPED,
+            | Self::DeleteTenantQuota { .. }
+            | Self::PutEmergencyLockdown { .. }
+            | Self::ClearEmergencyLockdown => UNSCOPED,
 
             // How far the mirror followed its source: the applier's own row.
             Self::PutMirrorCutState { .. } => UNSCOPED,
