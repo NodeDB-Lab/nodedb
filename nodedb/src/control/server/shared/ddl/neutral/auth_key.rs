@@ -184,6 +184,8 @@ pub fn list_auth_keys(
     identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
+    super::auth_support::require_tenant_admin(identity, "list auth keys")?;
+
     let user_filter = parts
         .iter()
         .position(|p| p.to_uppercase() == "USER")
@@ -263,13 +265,13 @@ mod tests {
         (state, dir)
     }
 
-    fn regular(tenant_id: u64) -> AuthenticatedIdentity {
+    fn with_role(tenant_id: u64, role: Role) -> AuthenticatedIdentity {
         AuthenticatedIdentity::new_regular(
             100,
             "viewer",
             TenantId::new(tenant_id),
             AuthMethod::Trust,
-            vec![Role::ReadWrite],
+            vec![role],
             None,
             DatabaseSet::All,
         )
@@ -315,8 +317,8 @@ mod tests {
             .create_key("u_t2", 2, vec!["read".into()], 0, 0, 0)
             .expect("t2 key");
 
-        let t1 = regular(1);
-        let t2 = regular(2);
+        let t1 = with_role(1, Role::TenantAdmin);
+        let t2 = with_role(2, Role::TenantAdmin);
         let su = superuser();
 
         let all_t1 = row_users(list_auth_keys(&state, &t1, &["LIST", "AUTH", "KEYS"]).expect("t1"));
@@ -339,5 +341,17 @@ mod tests {
         assert_eq!(all_su.len(), 2);
         assert!(all_su.contains(&"u_t1".to_string()));
         assert!(all_su.contains(&"u_t2".to_string()));
+
+        for role in [Role::ReadWrite, Role::ReadOnly, Role::Custom("analyst".into())] {
+            let caller = with_role(1, role);
+            for cmd in [
+                &["LIST", "AUTH", "KEYS"][..],
+                &["LIST", "AUTH", "KEYS", "FOR", "AUTH", "USER", "'u_t1'"][..],
+            ] {
+                let err = list_auth_keys(&state, &caller, cmd)
+                    .expect_err("non-admin caller must be denied");
+                assert_eq!(err.sqlstate, "42501");
+            }
+        }
     }
 }

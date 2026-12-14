@@ -223,6 +223,11 @@ async fn ddl_enforces_superuser_and_tenant_boundaries() {
             .await
             .is_empty()
     );
+    assert_eq!(err_sqlstate(&rw, "LIST AUTH KEYS").await, "42501");
+    assert_eq!(
+        err_sqlstate(&rw, "LIST AUTH KEYS FOR AUTH USER 'au_alpha'").await,
+        "42501"
+    );
 
     // SHOW ORGS & SHOW SCOPE GRANTS filter out tenant 3.
     let orgs = rows_joined(&admin, "SHOW ORGS").await;
