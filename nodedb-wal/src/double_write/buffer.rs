@@ -19,7 +19,9 @@ use super::layout::{
 };
 use super::metrics;
 use super::mode::DwbMode;
-use super::raw_io::{full_capacity_slice, pwrite_all, zero_tail};
+use super::raw_io::{
+    full_capacity_slice, full_capacity_slice_mut, pread_exact, pwrite_all, zero_tail,
+};
 use super::staging::StagedRing;
 use super::status::{DwbMirror, DwbSkipReason};
 
@@ -100,20 +102,33 @@ impl DoubleWriteBuffer {
         };
 
         // Try to read existing header (first DWB_HEADER_FIELDS bytes of block 0).
-        let file_len = dwb.file.metadata().map(|m| m.len()).unwrap_or(0);
+        let file_len = dwb.file.metadata().map_err(WalError::Io)?.len();
         if file_len >= DWB_HEADER_STRIDE as u64 {
-            let mut block = vec![0u8; DWB_HEADER_STRIDE];
-            dwb.file.seek(SeekFrom::Start(0)).map_err(WalError::Io)?;
-            if dwb.file.read_exact(&mut block).is_ok() {
-                let mut arr4 = [0u8; 4];
-                arr4.copy_from_slice(&block[0..4]);
-                let magic = u32::from_le_bytes(arr4);
-                if magic == DWB_MAGIC {
-                    arr4.copy_from_slice(&block[4..8]);
-                    dwb.count = u32::from_le_bytes(arr4);
-                    arr4.copy_from_slice(&block[8..12]);
-                    dwb.write_pos = u32::from_le_bytes(arr4);
+            let header = match dwb.mode {
+                DwbMode::Off => return Err(WalError::DwbOffNotOpenable),
+                DwbMode::Buffered => {
+                    let mut block = [0u8; DWB_HEADER_STRIDE];
+                    dwb.file.seek(SeekFrom::Start(0)).map_err(WalError::Io)?;
+                    dwb.file.read_exact(&mut block).map_err(WalError::Io)?;
+                    parse_header(&block)
                 }
+                DwbMode::Direct => {
+                    let Some(buf) = dwb.header_buf.as_mut() else {
+                        return Err(WalError::AlignmentViolation {
+                            context: "DWB Direct mode without an aligned header buffer",
+                            required: DWB_HEADER_STRIDE,
+                            actual: 0,
+                        });
+                    };
+                    let slice = full_capacity_slice_mut(buf);
+                    debug_assert_eq!(slice.len(), DWB_HEADER_STRIDE);
+                    pread_exact(&dwb.file, slice, 0)?;
+                    parse_header(slice)
+                }
+            };
+            if let Some((count, write_pos)) = header {
+                dwb.count = count;
+                dwb.write_pos = write_pos;
             }
         }
 
@@ -308,6 +323,16 @@ impl DoubleWriteBuffer {
     }
 }
 
+fn parse_header(block: &[u8]) -> Option<(u32, u32)> {
+    let magic = u32::from_le_bytes(block.get(0..4)?.try_into().ok()?);
+    if magic != DWB_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(block.get(4..8)?.try_into().ok()?);
+    let write_pos = u32::from_le_bytes(block.get(8..12)?.try_into().ok()?);
+    Some((count, write_pos))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +522,36 @@ mod tests {
         mirror(&mut dwb, &record(1, b"counted"));
 
         assert!(wal_dwb_bytes_written_total() > before);
+    }
+
+    #[test]
+    fn reopen_preserves_count_and_write_pos() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffered_path = dir.path().join("reopen_meta_buf.dwb");
+        {
+            let mut dwb = open_buffered(&buffered_path);
+            for lsn in 1..=3u64 {
+                mirror_deferred(&mut dwb, &record(lsn, b"buf"));
+            }
+            dwb.flush().unwrap();
+        }
+        let reopened = open_buffered(&buffered_path);
+        assert_eq!(reopened.count, 3);
+        assert_eq!(reopened.write_pos, 3);
+
+        let direct_path = dir.path().join("reopen_meta_direct.dwb");
+        {
+            let mut dwb = match DoubleWriteBuffer::open(&direct_path, DwbMode::Direct) {
+                Ok(d) => d,
+                Err(_) => return, // O_DIRECT unsupported on this filesystem; skip.
+            };
+            for lsn in 1..=3u64 {
+                mirror_deferred(&mut dwb, &record(lsn, b"direct"));
+            }
+            dwb.flush().unwrap();
+        }
+        let reopened_direct = DoubleWriteBuffer::open(&direct_path, DwbMode::Direct).unwrap();
+        assert_eq!(reopened_direct.count, 3);
+        assert_eq!(reopened_direct.write_pos, 3);
     }
 }
