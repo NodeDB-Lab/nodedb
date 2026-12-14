@@ -22,6 +22,54 @@ fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
 }
 
+/// The new grants and includes. `None` leaves that list as it is.
+type ScopeChanges = (Option<Vec<(String, String)>>, Option<Vec<String>>);
+
+/// Parse the clauses after `SET`. An unread token is refused, because the
+/// store replaces the grant list with what this returns.
+fn parse_scope_changes(def_parts: &[&str]) -> Result<ScopeChanges, DdlError> {
+    let name = |token: &str| token.trim_end_matches(',').trim_matches('\'').to_string();
+    let mut grants = Vec::new();
+    let mut includes = Vec::new();
+
+    let mut i = 0;
+    while i < def_parts.len() {
+        let token = def_parts[i].trim_matches(',').to_uppercase();
+        match token.as_str() {
+            "" | "GRANTS" => i += 1,
+            "INCLUDE" => {
+                let scope = def_parts
+                    .get(i + 1)
+                    .ok_or_else(|| err("42601", "INCLUDE requires a scope name"))?;
+                includes.push(name(scope));
+                i += 2;
+            }
+            "READ" | "WRITE" | "CREATE" | "DROP" | "ALTER" | "ADMIN" | "BACKUP" => {
+                if i + 2 >= def_parts.len() || !def_parts[i + 1].eq_ignore_ascii_case("ON") {
+                    return Err(err("42601", "expected <perm> ON <collection>"));
+                }
+                grants.push((token.to_lowercase(), name(def_parts[i + 2])));
+                i += 3;
+            }
+            _ => {
+                return Err(err(
+                    "42601",
+                    format!("unexpected token in ALTER SCOPE: {}", def_parts[i]),
+                ));
+            }
+        }
+    }
+
+    // `SET GRANTS` with no grant names nothing to store.
+    if grants.is_empty() && includes.is_empty() {
+        return Err(err("42601", "ALTER SCOPE requires a grant or an INCLUDE"));
+    }
+    Ok((
+        (!grants.is_empty()).then_some(grants),
+        (!includes.is_empty()).then_some(includes),
+    ))
+}
+
 /// ALTER SCOPE '<name>' SET GRANTS <perm> ON <coll> [, ...] [INCLUDE '<scope>']
 pub fn alter_scope(
     state: &SharedState,
@@ -44,56 +92,7 @@ pub fn alter_scope(
         .position(|p| p.to_uppercase() == "SET")
         .ok_or_else(|| err("42601", "missing SET keyword"))?;
 
-    let def_parts = &parts[set_idx + 1..];
-    let mut grants = Vec::new();
-    let mut includes = Vec::new();
-    let mut has_grants = false;
-
-    let mut i = 0;
-    while i < def_parts.len() {
-        let token = def_parts[i].to_uppercase();
-        match token.as_str() {
-            "GRANTS" => {
-                has_grants = true;
-                i += 1;
-            }
-            "INCLUDE" if i + 1 < def_parts.len() => {
-                includes.push(
-                    def_parts[i + 1]
-                        .trim_matches('\'')
-                        .trim_end_matches(',')
-                        .to_string(),
-                );
-                i += 2;
-            }
-            "READ" | "WRITE" | "CREATE" | "DROP" | "ALTER" | "ADMIN"
-                if i + 2 < def_parts.len() && def_parts[i + 1].to_uppercase() == "ON" =>
-            {
-                grants.push((
-                    token.to_lowercase(),
-                    def_parts[i + 2]
-                        .trim_matches('\'')
-                        .trim_end_matches(',')
-                        .to_string(),
-                ));
-                i += 3;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    let grants_opt = if has_grants || !grants.is_empty() {
-        Some(grants)
-    } else {
-        None
-    };
-    let includes_opt = if !includes.is_empty() {
-        Some(includes)
-    } else {
-        None
-    };
+    let (grants_opt, includes_opt) = parse_scope_changes(&parts[set_idx + 1..])?;
 
     super::audit_intent::record_action_intent(
         state,
@@ -209,4 +208,32 @@ pub fn show_scopes_for(
         .collect();
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_grant_is_kept() {
+        let (grants, includes) =
+            parse_scope_changes(&["GRANTS", "BACKUP", "ON", "'tenant:1',"]).unwrap();
+        assert_eq!(
+            grants,
+            Some(vec![("backup".to_string(), "tenant:1".to_string())])
+        );
+        assert_eq!(includes, None);
+    }
+
+    #[test]
+    fn unread_clause_does_not_clear_the_grants() {
+        for parts in [
+            &["GRANTS"][..],
+            &["GRANTS", "BOGUS", "ON", "c"][..],
+            &["GRANTS", "READ", "c"][..],
+            &["INCLUDE"][..],
+        ] {
+            assert_eq!(parse_scope_changes(parts).unwrap_err().sqlstate, "42601");
+        }
+    }
 }
