@@ -651,3 +651,157 @@ async fn superuser_can_drop_tenant_homed_collection_after_set_tenant() {
         .expect_err("dropped collection must no longer resolve");
     let _ = remaining;
 }
+
+/// `pg_authid` must scope rows to the caller's tenant for tenant admins,
+/// while superusers see every tenant's users with accurate `rolsuper` flags.
+#[tokio::test]
+async fn pg_authid_is_tenant_scoped_for_non_superusers() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE TENANT acme ID 2")
+        .await
+        .expect("CREATE TENANT");
+    server
+        .exec("CREATE USER t1_peer WITH PASSWORD 'x' ROLE tenant_admin TENANT 1")
+        .await
+        .expect("CREATE USER t1_peer");
+    server
+        .exec("CREATE USER t2_alice WITH PASSWORD 'x' ROLE tenant_admin TENANT 2")
+        .await
+        .expect("CREATE USER t2_alice");
+    server
+        .exec("CREATE USER t2_bob WITH PASSWORD 'x' ROLE readonly TENANT 2")
+        .await
+        .expect("CREATE USER t2_bob");
+
+    // Non-superuser in tenant 2 sees only tenant-2 users.
+    let (client, _h) = server
+        .connect_as("t2_alice", "x")
+        .await
+        .expect("connect t2_alice");
+    let msgs = client
+        .simple_query("SELECT rolname, rolsuper FROM pg_authid")
+        .await
+        .expect("SELECT FROM pg_authid as tenant-2 user");
+    let t2_rows: Vec<(String, String)> = msgs
+        .iter()
+        .filter_map(|m| {
+            if let tokio_postgres::SimpleQueryMessage::Row(r) = m {
+                Some((
+                    r.get(0).unwrap_or("").to_string(),
+                    r.get(1).unwrap_or("").to_string(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let t2_names: Vec<&str> = t2_rows.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(
+        t2_names.contains(&"t2_alice") && t2_names.contains(&"t2_bob"),
+        "tenant-2 user must see own-tenant users in pg_authid; got {t2_names:?}"
+    );
+    assert!(
+        !t2_names.contains(&"t1_peer") && !t2_names.contains(&"nodedb"),
+        "tenant-2 user must not see tenant-1 users in pg_authid; got {t2_names:?}"
+    );
+    assert!(
+        t2_rows.iter().all(|(_, s)| s == "f"),
+        "non-superuser pg_authid query must report rolsuper=f; got {t2_rows:?}"
+    );
+
+    // Non-superuser in tenant 1 sees tenant-1 users only, with rolsuper masked to false.
+    let (t1_client, _h1) = server
+        .connect_as("t1_peer", "x")
+        .await
+        .expect("connect t1_peer");
+    let t1_msgs = t1_client
+        .simple_query("SELECT rolname, rolsuper FROM pg_authid")
+        .await
+        .expect("SELECT FROM pg_authid as tenant-1 non-superuser");
+    let t1_rows: Vec<(String, String)> = t1_msgs
+        .iter()
+        .filter_map(|m| {
+            if let tokio_postgres::SimpleQueryMessage::Row(r) = m {
+                Some((
+                    r.get(0).unwrap_or("").to_string(),
+                    r.get(1).unwrap_or("").to_string(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let t1_names: Vec<&str> = t1_rows.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(
+        t1_names.contains(&"t1_peer") && t1_names.contains(&"nodedb"),
+        "tenant-1 user must see tenant-1 users in pg_authid; got {t1_names:?}"
+    );
+    assert!(
+        !t1_names.contains(&"t2_alice") && !t1_names.contains(&"t2_bob"),
+        "tenant-1 user must not see tenant-2 users in pg_authid; got {t1_names:?}"
+    );
+    assert!(
+        t1_rows.iter().all(|(_, s)| s == "f"),
+        "non-superuser pg_authid query must mask rolsuper to f; got {t1_rows:?}"
+    );
+
+    // Superuser sees users across every tenant and accurate rolsuper flags.
+    let su_rows = server
+        .query_named_rows("SELECT rolname, rolsuper FROM pg_authid")
+        .await
+        .expect("SELECT FROM pg_authid as superuser");
+    let su_names: Vec<&str> = su_rows
+        .iter()
+        .filter_map(|r| r.get("rolname").map(String::as_str))
+        .collect();
+    for expected in ["nodedb", "t1_peer", "t2_alice", "t2_bob"] {
+        assert!(
+            su_names.contains(&expected),
+            "superuser must see {expected} in pg_authid; got {su_names:?}"
+        );
+    }
+    let nodedb_row = su_rows
+        .iter()
+        .find(|r| r.get("rolname").map(String::as_str) == Some("nodedb"))
+        .expect("nodedb row in pg_authid");
+    assert_eq!(
+        nodedb_row.get("rolsuper").map(String::as_str),
+        Some("t"),
+        "superuser must see rolsuper=t for nodedb; row={nodedb_row:?}"
+    );
+    let alice_row = su_rows
+        .iter()
+        .find(|r| r.get("rolname").map(String::as_str) == Some("t2_alice"))
+        .expect("t2_alice row in pg_authid");
+    assert_eq!(
+        alice_row.get("rolsuper").map(String::as_str),
+        Some("f"),
+        "superuser must see rolsuper=f for non-superuser; row={alice_row:?}"
+    );
+}
+
+/// `pg_authid` and `SHOW ROLES` list accounts, so they need the same
+/// tenant_admin bar as `SHOW USERS`.
+#[tokio::test]
+async fn pg_authid_and_show_roles_require_tenant_admin() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE TENANT acme ID 2")
+        .await
+        .expect("CREATE TENANT");
+    server
+        .exec("CREATE USER t2_plain WITH PASSWORD 'x' ROLE readwrite TENANT 2")
+        .await
+        .expect("CREATE USER t2_plain");
+
+    for sql in ["SELECT rolname FROM pg_authid", "SHOW ROLES", "SHOW USERS"] {
+        let err = query_as(&server, "t2_plain", sql)
+            .await
+            .expect_err("a non-admin must not list accounts");
+        assert!(
+            err.contains("42501") || err.to_lowercase().contains("permission"),
+            "{sql}: expected a permission error; got {err}"
+        );
+    }
+}

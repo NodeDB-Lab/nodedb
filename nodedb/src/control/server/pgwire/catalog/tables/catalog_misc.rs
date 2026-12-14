@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use nodedb_types::Value;
 
-use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::state::SharedState;
 
 use super::collections::encode_row;
@@ -40,14 +40,24 @@ pub fn pg_authid(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
 ) -> crate::Result<Vec<Vec<u8>>> {
+    if !identity.is_superuser && !identity.has_role(&Role::TenantAdmin) {
+        return Err(crate::Error::RejectedAuthz {
+            tenant_id: identity.tenant_id,
+            resource: "pg_authid:read".to_string(),
+        });
+    }
     let mut rows = Vec::new();
-    let users = state.credentials.list_users();
-    for (i, user) in users.iter().enumerate() {
+    let users = state.credentials.list_user_details();
+    for (i, user) in users
+        .iter()
+        .filter(|u| identity.is_superuser || u.tenant_id == identity.tenant_id)
+        .enumerate()
+    {
         let oid = 10i64 + i as i64;
-        let is_super = identity.is_superuser && user == &identity.username;
+        let is_super = identity.is_superuser && user.is_superuser;
         let mut r: HashMap<String, Value> = HashMap::with_capacity(4);
         r.insert("oid".into(), Value::Integer(oid));
-        r.insert("rolname".into(), Value::String(user.clone()));
+        r.insert("rolname".into(), Value::String(user.username.clone()));
         r.insert("rolsuper".into(), Value::Bool(is_super));
         r.insert("rolcanlogin".into(), Value::Bool(true));
         rows.push(encode_row(r)?);
