@@ -795,9 +795,18 @@ mod tests {
 
         let sp = overlay.journal_len();
         overlay.mark_truncated(cache.clone()).unwrap();
-        assert_eq!(overlay.get_ttl(&cache, 5).unwrap(), Some(StagedTtl::Persist));
-        assert_eq!(overlay.get_ttl(&cache, 6).unwrap(), Some(StagedTtl::Persist));
-        assert_eq!(overlay.get(&cache, 6).unwrap().as_deref(), Some(&Staged::Tombstone));
+        assert_eq!(
+            overlay.get_ttl(&cache, 5).unwrap(),
+            Some(StagedTtl::Persist)
+        );
+        assert_eq!(
+            overlay.get_ttl(&cache, 6).unwrap(),
+            Some(StagedTtl::Persist)
+        );
+        assert_eq!(
+            overlay.get(&cache, 6).unwrap().as_deref(),
+            Some(&Staged::Tombstone)
+        );
 
         overlay.rollback_to(sp).unwrap();
         assert_eq!(

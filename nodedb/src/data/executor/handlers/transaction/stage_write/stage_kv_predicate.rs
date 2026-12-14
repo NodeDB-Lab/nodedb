@@ -149,8 +149,7 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
-            if let Err(e) =
-                self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
+            if let Err(e) = self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
             {
                 return self.response_error(task, e);
             }
@@ -230,8 +229,7 @@ impl CoreLoop {
 
         let deleted = matched.len();
         for row in &matched {
-            if let Err(e) =
-                self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
+            if let Err(e) = self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
             {
                 return self.response_error(task, e);
             }
@@ -650,7 +648,10 @@ mod tests {
                 ttl_ms: 50_000,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             };
-            assert_eq!(core.execute_stage_kv(&task, 1, txn_id, &exp).status, Status::Ok);
+            assert_eq!(
+                core.execute_stage_kv(&task, 1, txn_id, &exp).status,
+                Status::Ok
+            );
         }
         let sp = core.txn_overlays.get(&txn_id).unwrap().journal_len();
 

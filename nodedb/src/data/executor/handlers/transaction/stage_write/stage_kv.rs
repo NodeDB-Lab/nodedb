@@ -822,15 +822,14 @@ mod tests {
         let task = make_task(txn_id);
         let resp = core.execute_kv_get_ttl(&task, DatabaseId::DEFAULT.as_u64(), 1, collection, key);
         assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
-        let v: serde_json::Value = nodedb_types::json_from_msgpack(resp.payload.as_bytes()).unwrap();
+        let v: serde_json::Value =
+            nodedb_types::json_from_msgpack(resp.payload.as_bytes()).unwrap();
         v["ttl_ms"].as_i64().unwrap()
     }
 
     #[test]
     fn put_with_zero_ttl_and_delete_insert_clear_prior_staged_ttl_and_rollback() {
-        use nodedb_physical::physical_plan::{
-            KvBatchIntent, KvDeclaredColumns, PhysicalPlan,
-        };
+        use nodedb_physical::physical_plan::{KvBatchIntent, KvDeclaredColumns, PhysicalPlan};
         use nodedb_types::{QualifiedCollection, RlsWriteCheck};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -867,19 +866,29 @@ mod tests {
             rls_filters: Vec::new(),
         });
         assert_eq!(
-            core.execute_stage_kv(&stage_task, 1, txn_id, match &put_ttl {
-                PhysicalPlan::Kv(op) => op,
-                _ => unreachable!(),
-            })
+            core.execute_stage_kv(
+                &stage_task,
+                1,
+                txn_id,
+                match &put_ttl {
+                    PhysicalPlan::Kv(op) => op,
+                    _ => unreachable!(),
+                }
+            )
             .status,
             Status::Ok
         );
         let sp = core.txn_overlays.get(&txn_id).unwrap().journal_len();
         assert_eq!(
-            core.execute_stage_kv(&stage_task, 1, txn_id, match &put_clear {
-                PhysicalPlan::Kv(op) => op,
-                _ => unreachable!(),
-            })
+            core.execute_stage_kv(
+                &stage_task,
+                1,
+                txn_id,
+                match &put_clear {
+                    PhysicalPlan::Kv(op) => op,
+                    _ => unreachable!(),
+                }
+            )
             .status,
             Status::Ok
         );
@@ -928,7 +937,10 @@ mod tests {
             let PhysicalPlan::Kv(op) = plan else {
                 unreachable!();
             };
-            assert_eq!(core.execute_stage_kv(&stage_task, 1, txn_id, op).status, Status::Ok);
+            assert_eq!(
+                core.execute_stage_kv(&stage_task, 1, txn_id, op).status,
+                Status::Ok
+            );
         }
         assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k1"), -1);
 
@@ -983,7 +995,10 @@ mod tests {
             let PhysicalPlan::Kv(op) = plan else {
                 unreachable!();
             };
-            assert_eq!(core.execute_stage_kv(&stage_task, 1, txn_id, op).status, Status::Ok);
+            assert_eq!(
+                core.execute_stage_kv(&stage_task, 1, txn_id, op).status,
+                Status::Ok
+            );
         }
         assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k2"), -1);
         assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k3"), -1);

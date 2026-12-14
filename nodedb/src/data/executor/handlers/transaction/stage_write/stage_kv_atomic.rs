@@ -512,9 +512,9 @@ impl CoreLoop {
         if has_staged_value || has_staged_ttl || !base_visible {
             return Ok(());
         }
-        let Some(meta) =
-            self.kv_engine
-                .get_ttl_meta(ctx.database_id, ctx.tid, ctx.collection, key)
+        let Some(meta) = self
+            .kv_engine
+            .get_ttl_meta(ctx.database_id, ctx.tid, ctx.collection, key)
         else {
             return Ok(());
         };
@@ -557,9 +557,11 @@ mod tests {
         let mut req = make_default_task().request;
         req.txn_id = txn_id;
         let task = ExecutionTask::new(req);
-        let resp = core.execute_kv_get_ttl(&task, DatabaseId::DEFAULT.as_u64(), TID, collection, key);
+        let resp =
+            core.execute_kv_get_ttl(&task, DatabaseId::DEFAULT.as_u64(), TID, collection, key);
         assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
-        let v: serde_json::Value = nodedb_types::json_from_msgpack(resp.payload.as_bytes()).unwrap();
+        let v: serde_json::Value =
+            nodedb_types::json_from_msgpack(resp.payload.as_bytes()).unwrap();
         v["ttl_ms"].as_i64().unwrap()
     }
 
@@ -696,7 +698,12 @@ mod tests {
 
         // Also verify full commit_plans_for_test path preserves expire_at_ms in place.
         let commit_resp = core.commit_plans_for_test(&stage_task, TID, &ops, 50);
-        assert_eq!(commit_resp.status, Status::Ok, "{:?}", commit_resp.error_code);
+        assert_eq!(
+            commit_resp.status,
+            Status::Ok,
+            "{:?}",
+            commit_resp.error_code
+        );
         for k in [b"k_incr".as_slice(), b"k_float", b"k_cas", b"k_getset"] {
             let meta = core
                 .kv_engine
