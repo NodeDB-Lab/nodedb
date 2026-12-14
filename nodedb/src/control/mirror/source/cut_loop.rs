@@ -182,6 +182,10 @@ fn compact_released_logs(state: &SharedState) {
     }
 }
 
+fn filter_pin_statuses(statuses: &mut Vec<nodedb_cluster::GroupStatus>) {
+    statuses.retain(|status| status.group_id != SEQUENCER_GROUP_ID);
+}
+
 /// One pin pass: bind new groups, expire what passed a bound, free what a pin
 /// released, and on the metadata leader remove what stopped holding long ago.
 pub async fn pin_pass(state: &SharedState) {
@@ -190,10 +194,11 @@ pub async fn pin_pass(state: &SharedState) {
     let Some(multi_raft) = state.multi_raft.get() else {
         return;
     };
-    let statuses = multi_raft
+    let mut statuses = multi_raft
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .group_statuses();
+    filter_pin_statuses(&mut statuses);
     let pins = state.mirror.pins.all();
     let now_ms = nodedb_types::wall_now_ns() / 1_000_000;
     let tuning = &state.tuning.mirror;
@@ -325,5 +330,59 @@ mod tests {
         assert_ne!(first, second, "two mirror cuts share one marker");
         assert!(first >= lead && second.abs_diff(lead) < 1_000_000);
         assert_eq!(state.calvin.cuts.lagging(second), vec![1]);
+    }
+
+    #[test]
+    fn pin_pass_filters_sequencer_group_from_statuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = nodedb_cluster::routing::RoutingTable::uniform(1, &[1], 1);
+        let mut mr = nodedb_cluster::MultiRaft::new(1, rt, dir.path().join("raft"));
+        mr.add_group(METADATA_GROUP_ID, vec![])
+            .expect("add metadata group");
+        mr.add_group(SEQUENCER_GROUP_ID, vec![])
+            .expect("add sequencer group");
+
+        let mut statuses = mr.group_statuses();
+        assert!(statuses.iter().any(|s| s.group_id == SEQUENCER_GROUP_ID));
+        filter_pin_statuses(&mut statuses);
+        assert!(statuses.iter().all(|s| s.group_id != SEQUENCER_GROUP_ID));
+        assert!(statuses.iter().any(|s| s.group_id == METADATA_GROUP_ID));
+
+        let pins = [MirrorPin {
+            link_id: 1,
+            client: "dr".to_string(),
+            database: 1024,
+            positions: vec![nodedb_types::MirrorGroupPosition {
+                group_id: 1,
+                log_index: 100,
+            }],
+            acked_ms: 100_000,
+            state: MirrorPinState::Live,
+            mode: nodedb_types::MirrorMode::Async,
+            acked_ordinal: 0,
+        }];
+        let mut oversized = vec![nodedb_cluster::GroupStatus {
+            group_id: SEQUENCER_GROUP_ID,
+            role: "Leader".to_string(),
+            leader_id: 1,
+            term: 1,
+            commit_index: 100,
+            last_applied: 100,
+            last_log_index: 100,
+            snapshot_index: 0,
+            retained_bytes: 2_000,
+            replica_state: nodedb_raft::ReplicaState::Whole,
+            member_count: 1,
+            learner_count: 0,
+            vshard_count: 1,
+        }];
+        filter_pin_statuses(&mut oversized);
+        let tuning = nodedb_types::config::tuning::MirrorTuning {
+            cut_interval_ms: 1_000,
+            max_pinned_bytes_per_group: 1_000,
+            max_pin_age_secs: 100,
+            sync_timeout_ms: 1_000,
+        };
+        assert!(pins_to_expire(&pins, &oversized, 100_000, &tuning).is_empty());
     }
 }
