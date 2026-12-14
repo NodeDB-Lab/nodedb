@@ -15,7 +15,7 @@ use crate::control::security::catalog::{StoredCollection, StoredMaterializedView
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
-use super::super::super::catalog::propose_and_apply_async;
+use super::super::super::catalog::propose_batch_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
 
 fn err(sqlstate: &str, message: String) -> DdlError {
@@ -137,14 +137,6 @@ pub async fn create_materialized_view(
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
 
-    // Propose through the metadata raft group. Every node's
-    // applier writes the definition to local `SystemCatalog` redb
-    // so the view is visible cluster-wide. The refresh loop picks
-    // it up on its next tick.
-    let entry =
-        crate::control::catalog_entry::CatalogEntry::PutMaterializedView(Box::new(view.clone()));
-    propose_and_apply_async(state, &entry).await?;
-
     // Create the implementation-owned target collection so REFRESH can insert
     // into it and clients can SELECT from it. The pre-check rejects every
     // same-name collection; DROP can therefore purge this target without ever
@@ -196,9 +188,14 @@ pub async fn create_materialized_view(
         has_implicit_edges: false,
         declared_primary_key: Vec::new(),
     };
-    let coll_entry =
-        crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(target.clone()));
-    let outcome = propose_and_apply_async(state, &coll_entry).await?;
+    // The definition and its target commit together. A view with no target
+    // blocks a re-CREATE and cannot refresh. Every node's applier writes both,
+    // and the refresh loop picks the view up on its next tick.
+    let entries = vec![
+        crate::control::catalog_entry::CatalogEntry::PutMaterializedView(Box::new(view)),
+        crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(target.clone())),
+    ];
+    let outcome = propose_batch_and_apply_async(state, entries).await?;
     super::super::collection::register_proposed_collection(state, outcome, &target)
         .await
         .map_err(|e| DdlError::from_error(&e))?;
