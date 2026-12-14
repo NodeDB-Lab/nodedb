@@ -168,12 +168,12 @@ impl CsrIndex {
         }
         let eid_id = self.ensure_edge_id(edge_id);
 
+        let edge_key = (src_id, label_id, dst_id, collection_id, eid_id);
         if self.buffer_has_out_edge(src_id, label_id, dst_id, collection_id, eid_id) {
             return Ok(());
         }
-        if self.dense_has_edge(src_id, label_id, dst_id, collection_id, eid_id) {
-            self.deleted_edges
-                .remove(&(src_id, label_id, dst_id, collection_id, eid_id));
+        let in_dense = self.dense_has_edge(src_id, label_id, dst_id, collection_id, eid_id);
+        if in_dense && !self.deleted_edges.contains(&edge_key) {
             return Ok(());
         }
 
@@ -182,8 +182,10 @@ impl CsrIndex {
         }
 
         self.push_buffer_edge(src_id, dst_id, label_id, collection_id, eid_id, weight);
-        self.deleted_edges
-            .remove(&(src_id, label_id, dst_id, collection_id, eid_id));
+        // Keep the deleted dense copy tombstoned so the buffer entry is the sole live copy.
+        if !in_dense {
+            self.deleted_edges.remove(&edge_key);
+        }
         Ok(())
     }
 

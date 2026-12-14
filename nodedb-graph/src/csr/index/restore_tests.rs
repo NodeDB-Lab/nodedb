@@ -223,3 +223,50 @@ fn parallel_edges_coexist_and_delete_independently() {
         Some(2.5)
     );
 }
+
+#[test]
+fn re_adding_a_deleted_compacted_weighted_edge_uses_new_weight() {
+    let mut csr = CsrIndex::new(test_memory());
+    csr.add_edge_weighted_in_collection("a", "L", "b", "c", 2.5)
+        .expect("weighted add");
+    csr.compact().expect("compact");
+    csr.remove_edge_in_collection("a", "L", "b", "c");
+    assert_eq!(csr.edge_weight_in_collection("a", "L", "b", "c"), None);
+
+    csr.add_edge_weighted_in_collection("a", "L", "b", "c", 9.0)
+        .expect("re-add with new weight");
+    assert_eq!(csr.edge_weight_in_collection("a", "L", "b", "c"), Some(9.0));
+    assert_eq!(csr.neighbors("a", &[], Direction::Out).len(), 1);
+
+    csr.compact().expect("re-compact");
+    assert_eq!(csr.edge_weight_in_collection("a", "L", "b", "c"), Some(9.0));
+    assert_eq!(csr.neighbors("a", &[], Direction::Out).len(), 1);
+
+    // Deleting a weighted compacted edge and re-adding via unweighted add_edge resets weight to 1.0.
+    csr.remove_edge_in_collection("a", "L", "b", "c");
+    csr.add_edge_in_collection("a", "L", "b", "c")
+        .expect("re-add unweighted");
+    assert_eq!(csr.edge_weight_in_collection("a", "L", "b", "c"), Some(1.0));
+    assert_eq!(csr.neighbors("a", &[], Direction::Out).len(), 1);
+
+    csr.compact().expect("compact unweighted");
+    assert_eq!(csr.edge_weight_in_collection("a", "L", "b", "c"), Some(1.0));
+    assert_eq!(csr.neighbors("a", &[], Direction::Out).len(), 1);
+}
+
+#[test]
+fn re_adding_a_deleted_unweighted_compacted_edge_with_weight_enables_weights() {
+    let mut csr = CsrIndex::new(test_memory());
+    csr.add_edge("a", "L", "b").expect("unweighted add");
+    csr.compact().expect("compact");
+    csr.remove_edge("a", "L", "b");
+
+    csr.add_edge_weighted("a", "L", "b", 7.5)
+        .expect("re-add weighted");
+    assert_eq!(csr.edge_weight("a", "L", "b"), Some(7.5));
+    assert_eq!(csr.neighbors("a", &[], Direction::Out).len(), 1);
+
+    csr.compact().expect("re-compact");
+    assert_eq!(csr.edge_weight("a", "L", "b"), Some(7.5));
+    assert_eq!(csr.neighbors("a", &[], Direction::Out).len(), 1);
+}
