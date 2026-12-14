@@ -85,7 +85,7 @@ pub struct KvEngine {
 impl KvEngine {
     /// Create a new KV engine with the given tuning parameters.
     pub fn new(
-        now_ms: u64,
+        _now_ms: u64,
         default_capacity: usize,
         load_factor_threshold: f32,
         rehash_batch_size: usize,
@@ -99,7 +99,7 @@ impl KvEngine {
             hash_to_tenant: HashMap::new(),
             hash_to_database: HashMap::new(),
             hash_to_collection: HashMap::new(),
-            expiry: ExpiryWheel::new(now_ms, expiry_tick_ms, expiry_reap_budget),
+            expiry: ExpiryWheel::new(expiry_tick_ms, expiry_reap_budget),
             due: std::collections::BTreeSet::new(),
             default_capacity,
             load_factor_threshold,
