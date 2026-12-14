@@ -62,6 +62,42 @@ pub(super) struct ResponsePhaseInput {
     pub late_parts: Option<super::late_parts::LateParts>,
 }
 
+struct LatePartsGuard {
+    late_parts: Option<super::late_parts::LateParts>,
+    deferred_guards: super::dispatch::DeferredGuards,
+}
+
+impl LatePartsGuard {
+    fn new(
+        late_parts: Option<super::late_parts::LateParts>,
+        deferred_guards: super::dispatch::DeferredGuards,
+    ) -> Self {
+        Self {
+            late_parts,
+            deferred_guards,
+        }
+    }
+
+    fn take(
+        &mut self,
+    ) -> (
+        Option<super::late_parts::LateParts>,
+        super::dispatch::DeferredGuards,
+    ) {
+        (self.late_parts.take(), self.deferred_guards.take())
+    }
+}
+
+impl Drop for LatePartsGuard {
+    fn drop(&mut self) {
+        if let Some(late) = self.late_parts.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            late.spawn(self.deferred_guards.take());
+        }
+    }
+}
+
 /// The origin a successful user data write records on the tenant's observed
 /// write-HLC.
 pub(super) struct UserWriteMark {
@@ -109,6 +145,7 @@ pub(super) async fn collect_classify_and_finish(
         user_write,
         late_parts,
     } = input;
+    let mut late_guard = LatePartsGuard::new(late_parts, deferred_guards);
 
     let vshard_u32 = vshard_id.as_u32();
     let observe = |shared: &SharedState| {
@@ -132,18 +169,10 @@ pub(super) async fn collect_classify_and_finish(
         }
         OwnedResponse::DeadlineExceeded => {
             observe(shared);
-            // The core can still apply the write: its guards stay held until
-            // its parts are journalled.
-            if let Some(late) = late_parts {
-                late.spawn(deferred_guards);
-            }
             return Err(crate::Error::DeadlineExceeded { request_id });
         }
         OwnedResponse::OverBudget { bytes } => {
             observe(shared);
-            if let Some(late) = late_parts {
-                late.spawn(deferred_guards);
-            }
             return Err(crate::Error::ExecutionLimitExceeded {
                 detail: format!(
                     "query result exceeded max_query_result_bytes \
@@ -153,9 +182,7 @@ pub(super) async fn collect_classify_and_finish(
         }
         OwnedResponse::Unmergeable { error, closed } => {
             observe(shared);
-            if let Some(late) = late_parts {
-                late.spawn(deferred_guards);
-            }
+            drop(late_guard);
             // A failed cancel holds the window and fails the write here.
             closed?;
             return Err(error);
@@ -173,6 +200,9 @@ pub(super) async fn collect_classify_and_finish(
             });
         }
     };
+
+    let (late_parts, deferred_guards) = late_guard.take();
+    drop(late_parts);
 
     // Journal every row the write reported, as the parts of its record
     // group, while its guards and its order fence are still held, then
