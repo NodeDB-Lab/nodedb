@@ -13,6 +13,8 @@
 //! engine gate, schema (de)serialization, propose + register + version-bump
 //! ordering, and the SQLSTATE codes / messages run here.
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::server::shared::ddl::catalog::propose_batch_and_apply_async;
 use nodedb_types::DatabaseId;
 
 use crate::control::security::catalog::StoredCollection;
@@ -133,9 +135,19 @@ pub(super) async fn persist_schema_change(
     state: &SharedState,
     updated: &StoredCollection,
 ) -> Result<(), DdlError> {
-    let entry =
-        crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(updated.clone()));
-    let outcome = super::support::propose_and_apply_async(state, entry).await?;
+    persist_schema_change_with(state, updated, Vec::new()).await
+}
+
+/// [`persist_schema_change`] with the other catalog rows the change needs,
+/// committed in the same entry as the collection.
+pub(super) async fn persist_schema_change_with(
+    state: &SharedState,
+    updated: &StoredCollection,
+    companions: Vec<CatalogEntry>,
+) -> Result<(), DdlError> {
+    let mut entries = vec![CatalogEntry::PutCollection(Box::new(updated.clone()))];
+    entries.extend(companions);
+    let outcome = propose_batch_and_apply_async(state, entries).await?;
 
     super::super::register::register_proposed_collection(state, outcome, updated)
         .await

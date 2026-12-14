@@ -12,40 +12,37 @@
 //! none, so a plain non-vector column never puts an entry through the metadata
 //! raft group.
 
+use crate::control::catalog_entry::CatalogEntry;
 use nodedb_types::DatabaseId;
 
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
 
-use super::super::super::vector_replicate::{propose_delete_model, propose_put_model};
-
-/// Drop `column`'s embedding-model row on every node.
-pub(super) async fn drop_vector_model_row(
+/// The entry that drops `column`'s embedding-model row, when it has one.
+pub(super) fn vector_model_drop_entries(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: u64,
     collection: &str,
     column: &str,
-) -> Result<(), DdlError> {
+) -> Result<Vec<CatalogEntry>, DdlError> {
     let db = database_id.as_u64();
     if !model_row_exists(state, db, tenant_id, collection, column)? {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    propose_delete_model(state, db, tenant_id, collection, column).await
+    Ok(vec![delete_entry(db, tenant_id, collection, column)])
 }
 
-/// Re-key `old_column`'s embedding-model row onto `new_column` on every node.
-///
-/// The write lands before the delete, so an interrupted rename leaves the row
-/// readable under one of the two names. The reverse order can lose it.
-pub(super) async fn move_vector_model_row(
+/// The entries that re-key `old_column`'s embedding-model row onto
+/// `new_column`. None when the column has no row.
+pub(super) fn vector_model_move_entries(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: u64,
     collection: &str,
     old_column: &str,
     new_column: &str,
-) -> Result<(), DdlError> {
+) -> Result<Vec<CatalogEntry>, DdlError> {
     let db = database_id.as_u64();
     let Some(mut entry) = state
         .credentials
@@ -53,12 +50,23 @@ pub(super) async fn move_vector_model_row(
         .get_vector_model(db, tenant_id, collection, old_column)
         .map_err(|e| DdlError::from_error_in_context("read vector model", &e))?
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
 
     entry.column = new_column.to_string();
-    propose_put_model(state, &entry).await?;
-    propose_delete_model(state, db, tenant_id, collection, old_column).await
+    Ok(vec![
+        CatalogEntry::PutVectorModel(Box::new(entry)),
+        delete_entry(db, tenant_id, collection, old_column),
+    ])
+}
+
+fn delete_entry(database_id: u64, tenant_id: u64, collection: &str, column: &str) -> CatalogEntry {
+    CatalogEntry::DeleteVectorModel {
+        database_id,
+        tenant_id,
+        collection: collection.to_string(),
+        column: column.to_string(),
+    }
 }
 
 fn model_row_exists(
@@ -114,46 +122,38 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_rename_moves_the_model_row_instead_of_duplicating_it() {
-        let cluster = crate::control::cluster::test_one_node::boot().await;
-        let state = &cluster.state;
-        let catalog = state.credentials.catalog();
-        catalog.put_vector_model(&model("embedding")).expect("seed");
+    #[tokio::test]
+    async fn a_rename_moves_the_model_row_in_one_batch() {
+        let (_dir, state) = test_state("vector-model-move.wal");
+        state
+            .credentials
+            .catalog()
+            .put_vector_model(&model("embedding"))
+            .expect("seed");
 
-        move_vector_model_row(
-            state,
+        let entries = vector_model_move_entries(
+            &state,
             DatabaseId::DEFAULT,
             TENANT,
             COLLECTION,
             "embedding",
             "vector",
         )
-        .await
-        .expect("move the row");
+        .expect("build the move");
 
-        let db = DatabaseId::DEFAULT.as_u64();
-        assert!(
-            catalog
-                .get_vector_model(db, TENANT, COLLECTION, "embedding")
-                .expect("read old")
-                .is_none(),
-            "the old key is gone, so nothing inherits it"
-        );
-        let moved = catalog
-            .get_vector_model(db, TENANT, COLLECTION, "vector")
-            .expect("read new")
-            .expect("the row lands under the new column");
-        assert_eq!(moved.metadata.dimensions, 384);
-        assert_eq!(moved.column, "vector");
-        cluster.shutdown().await;
+        assert!(matches!(
+            entries.as_slice(),
+            [
+                CatalogEntry::PutVectorModel(moved),
+                CatalogEntry::DeleteVectorModel { column, .. },
+            ] if moved.column == "vector" && moved.metadata.dimensions == 384 && column == "embedding"
+        ));
     }
 
     #[tokio::test]
-    async fn a_rename_of_a_column_without_a_model_row_writes_nothing() {
+    async fn a_column_without_a_model_row_builds_no_entry() {
         let (_dir, state) = test_state("vector-model-absent.wal");
-
-        move_vector_model_row(
+        let moved = vector_model_move_entries(
             &state,
             DatabaseId::DEFAULT,
             TENANT,
@@ -161,41 +161,10 @@ mod tests {
             "quantity",
             "amount",
         )
-        .await
         .expect("no row to move");
-
-        let db = DatabaseId::DEFAULT.as_u64();
-        let catalog = state.credentials.catalog();
-        assert!(
-            catalog
-                .get_vector_model(db, TENANT, COLLECTION, "amount")
-                .expect("read new")
-                .is_none()
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_drop_removes_the_model_row() {
-        let cluster = crate::control::cluster::test_one_node::boot().await;
-        let state = &cluster.state;
-        let catalog = state.credentials.catalog();
-        catalog.put_vector_model(&model("embedding")).expect("seed");
-
-        drop_vector_model_row(state, DatabaseId::DEFAULT, TENANT, COLLECTION, "embedding")
-            .await
-            .expect("drop the row");
-
-        assert!(
-            catalog
-                .get_vector_model(
-                    DatabaseId::DEFAULT.as_u64(),
-                    TENANT,
-                    COLLECTION,
-                    "embedding"
-                )
-                .expect("read")
-                .is_none()
-        );
-        cluster.shutdown().await;
+        let dropped =
+            vector_model_drop_entries(&state, DatabaseId::DEFAULT, TENANT, COLLECTION, "quantity")
+                .expect("no row to drop");
+        assert!(moved.is_empty() && dropped.is_empty());
     }
 }
