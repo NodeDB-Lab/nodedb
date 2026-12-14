@@ -379,6 +379,7 @@ fn plan_statements_with_eligibility(
                 plans.append(&mut delete_plans);
             }
             StatementKind::Truncate(stmt) => {
+                valid_time::refuse_temporal_clause("TRUNCATE", &stmt.to_string(), temporal)?;
                 let mut trunc_plans = planner::dml::plan_truncate_stmt(stmt, &tracking)?;
                 plans.append(&mut trunc_plans);
             }
@@ -389,9 +390,12 @@ fn plan_statements_with_eligibility(
                 plans.append(&mut merge_plans);
             }
             StatementKind::CreateIndex(ci) => {
+                let target = ci.table_name.to_string();
+                valid_time::refuse_temporal_clause("CREATE INDEX", &target, temporal)?;
                 plans.push(planner::index_ddl::plan_create_index(ci)?);
             }
             StatementKind::DropIndex(stmt) => {
+                valid_time::refuse_temporal_clause("DROP INDEX", &stmt.to_string(), temporal)?;
                 plans.push(planner::index_ddl::plan_drop_index(stmt)?);
             }
             StatementKind::Other => {
