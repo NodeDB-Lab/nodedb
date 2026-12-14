@@ -6,6 +6,7 @@ pub(in crate::data::executor) mod atomic;
 pub(in crate::data::executor) mod batch;
 pub(in crate::data::executor) mod batch_plan;
 pub(in crate::data::executor) mod batch_put;
+mod budget;
 pub(in crate::data::executor) mod conflict_merge;
 pub(in crate::data::executor) mod crud;
 pub(crate) mod declared_body;
@@ -38,3 +39,5 @@ pub(in crate::data::executor) mod transfer_compute;
 
 #[cfg(test)]
 pub(in crate::data::executor) use scan::KvScanHandlerParams;
+
+pub(in crate::data::executor) use budget::over_budget_refusal;

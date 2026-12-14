@@ -47,7 +47,7 @@ impl CoreLoop {
             declared,
         } = ctx;
         if self.kv_engine.is_over_budget() {
-            return Err(ErrorCode::ResourcesExhausted);
+            return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         let now_ms = self.kv_ttl_now_ms(task);
         let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
@@ -111,7 +111,7 @@ impl CoreLoop {
             ..
         } = ctx;
         if self.kv_engine.is_over_budget() {
-            return Err(ErrorCode::ResourcesExhausted);
+            return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         let now_ms = self.kv_read_now_ms();
         let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
@@ -177,7 +177,7 @@ impl CoreLoop {
             ..
         } = ctx;
         if self.kv_engine.is_over_budget() {
-            return Err(ErrorCode::ResourcesExhausted);
+            return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         let now_ms = self.kv_read_now_ms();
         let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
@@ -255,7 +255,7 @@ impl CoreLoop {
             ..
         } = ctx;
         if self.kv_engine.is_over_budget() {
-            return Err(ErrorCode::ResourcesExhausted);
+            return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         let now_ms = self.kv_read_now_ms();
         let old = self.kv_resolve_read(did, tid, collection, key, now_ms);

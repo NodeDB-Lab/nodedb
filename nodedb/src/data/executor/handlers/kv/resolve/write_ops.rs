@@ -49,9 +49,7 @@ impl CoreLoop {
         } = params;
 
         if self.kv_engine.is_over_budget() {
-            return Err(ErrorCode::Internal {
-                detail: "KV memory budget exceeded, retry later".into(),
-            });
+            return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
 
         let now_ms = self.kv_ttl_now_ms(task);

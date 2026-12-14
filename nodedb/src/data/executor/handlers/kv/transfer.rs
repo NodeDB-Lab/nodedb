@@ -87,7 +87,10 @@ impl CoreLoop {
         debug!(core = self.core_id, %collection, %field, %amount, "kv transfer");
 
         if self.kv_engine.is_over_budget() {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
+            return self.response_error(
+                task,
+                crate::data::executor::handlers::kv::over_budget_refusal(),
+            );
         }
 
         let now_ms = current_ms();
@@ -277,7 +280,10 @@ impl CoreLoop {
         debug!(core = self.core_id, %source_collection, %dest_collection, "kv transfer item");
 
         if self.kv_engine.is_over_budget() {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
+            return self.response_error(
+                task,
+                crate::data::executor::handlers::kv::over_budget_refusal(),
+            );
         }
 
         let now_ms = current_ms();

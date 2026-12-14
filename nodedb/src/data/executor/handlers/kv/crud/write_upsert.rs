@@ -6,7 +6,7 @@ use tracing::debug;
 
 use super::super::search_index::KvSearchTarget;
 use super::types::KvInsertOnConflictUpdateParams;
-use crate::bridge::envelope::{ErrorCode, Response};
+use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
 
@@ -40,9 +40,7 @@ impl CoreLoop {
         if self.kv_engine.is_over_budget() {
             return self.response_error(
                 task,
-                ErrorCode::Internal {
-                    detail: "KV memory budget exceeded, retry later".into(),
-                },
+                crate::data::executor::handlers::kv::over_budget_refusal(),
             );
         }
 
