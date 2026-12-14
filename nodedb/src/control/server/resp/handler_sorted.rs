@@ -20,6 +20,34 @@ use super::redaction::resp_redaction;
 use super::session::RespSession;
 use crate::control::server::response_shape::redaction::redact_envelope_row;
 
+/// A ZADD score: a finite float or an infinity. NaN is refused, as Redis does.
+fn parse_score(text: &str) -> Result<f64, RespValue> {
+    match text.parse::<f64>() {
+        Ok(score) if !score.is_nan() => Ok(score),
+        _ => Err(RespValue::err("ERR value is not a valid float")),
+    }
+}
+
+/// A sorted set member is a string in storage. Other bytes are refused, so no
+/// command stores a different member than the one it was sent.
+fn utf8_member(bytes: &[u8], command: &str) -> Result<String, RespValue> {
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| RespValue::err(format!("ERR invalid UTF-8 member for '{command}' command")))
+}
+
+/// The stored value of one ZADD entry. Infinite scores keep their value.
+fn encode_entry(score: f64, member: &str) -> Result<Vec<u8>, RespValue> {
+    let entry = nodedb_types::Value::Object(std::collections::HashMap::from([
+        ("score".to_string(), nodedb_types::Value::Float(score)),
+        (
+            "member".to_string(),
+            nodedb_types::Value::String(member.to_string()),
+        ),
+    ]));
+    nodedb_types::value_to_msgpack(&entry)
+        .map_err(|e| RespValue::err(format!("ERR cannot encode sorted set entry: {e}")))
+}
+
 /// ZADD key score member [score member ...]
 ///
 /// Adds members with scores to a sorted index. The "key" is the sorted index name.
@@ -33,8 +61,8 @@ pub(super) async fn handle_zadd(
     session: &RespSession,
     state: &SharedState,
 ) -> RespValue {
-    // ZADD needs at least: key score member
-    if cmd.argc() < 3 || !cmd.argc().is_multiple_of(2) {
+    // ZADD needs at least: score member
+    if cmd.argc() < 2 || !cmd.argc().is_multiple_of(2) {
         return RespValue::err("ERR wrong number of arguments for 'zadd' command");
     }
 
@@ -44,25 +72,29 @@ pub(super) async fn handle_zadd(
 
     // Every pair is parsed before any write, so an invalid score refuses the
     // whole command.
-    let mut members: Vec<(f64, Vec<u8>)> = Vec::with_capacity(cmd.argc() / 2);
+    let mut members: Vec<(f64, String)> = Vec::with_capacity(cmd.argc() / 2);
     let mut i = 0;
     while i + 1 < cmd.argc() {
         let score_str = match cmd.arg_str(i) {
             Some(s) => s,
             None => return RespValue::err("ERR value is not a valid float"),
         };
-        let score: f64 = match score_str.parse() {
-            Ok(v) => v,
-            Err(_) => return RespValue::err("ERR value is not a valid float"),
+        let score = match parse_score(score_str) {
+            Ok(score) => score,
+            Err(reply) => return reply,
         };
-        members.push((score, cmd.args[i + 1].clone()));
+        let member = match utf8_member(&cmd.args[i + 1], "zadd") {
+            Ok(member) => member,
+            Err(reply) => return reply,
+        };
+        members.push((score, member));
         i += 2;
     }
 
     // Every member's identity, in one batch at the index collection's home.
     let keys: Vec<&[u8]> = members
         .iter()
-        .map(|(_, member)| member.as_slice())
+        .map(|(_, member)| member.as_bytes())
         .collect();
     let surrogates = match crate::control::server::surrogate_exchange::assign_surrogates_routed(
         state,
@@ -82,17 +114,16 @@ pub(super) async fn handle_zadd(
         // Write to the underlying KV collection as a MessagePack document
         // containing the score and member. The sorted index auto-maintenance
         // in KvEngine::put will update the order-statistic tree.
-        let value = nodedb_types::json_to_msgpack(&serde_json::json!({
-            "score": score,
-            "member": String::from_utf8_lossy(&member),
-        }))
-        .unwrap_or_default();
+        let value = match encode_entry(score, &member) {
+            Ok(value) => value,
+            Err(reply) => return reply,
+        };
 
         let plan = PhysicalPlan::Kv(KvOp::Put {
             collection: QualifiedCollection::new(crate::types::DatabaseId::DEFAULT, &index_name),
             // Resolved from the catalog before the write is journaled.
             declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
-            key: member,
+            key: member.into_bytes(),
             value,
             ttl_ms: 0,
             surrogate,
@@ -174,6 +205,16 @@ pub(super) async fn handle_zrank(
     }
 }
 
+/// The `start` and `stop` of ZRANGE. A non-integer is refused, never read as 0.
+fn parse_range(cmd: &RespCommand) -> Result<(i64, i64), RespValue> {
+    match (cmd.arg_i64(0), cmd.arg_i64(1)) {
+        (Some(start), Some(stop)) => Ok((start, stop)),
+        _ => Err(RespValue::err(
+            "ERR value is not an integer or out of range",
+        )),
+    }
+}
+
 /// ZRANGE key start stop — returns members in rank range [start, stop] (0-based).
 pub(super) async fn handle_zrange(
     cmd: &RespCommand,
@@ -190,17 +231,15 @@ pub(super) async fn handle_zrange(
         Err(e) => return RespValue::from_error(&e),
     };
 
-    let start = cmd.arg_i64(0).unwrap_or(0);
-    let stop = cmd.arg_i64(1).unwrap_or(-1);
+    let (start, stop) = match parse_range(cmd) {
+        Ok(range) => range,
+        Err(reply) => return reply,
+    };
 
     // Fetch enough entries to cover the range.
     // ZRANGE uses 0-based inclusive indices; negative means from end.
     // We'll fetch top_k with k = stop + 1 (or all if stop is negative).
-    let k = if stop < 0 {
-        u32::MAX
-    } else {
-        (stop + 1) as u32
-    };
+    let k = top_k_for_stop(stop);
 
     let plan = PhysicalPlan::Kv(KvOp::SortedIndexTopK {
         index_name: session.collection.clone(),
@@ -318,5 +357,78 @@ pub(super) async fn handle_zscore(
         }
         Ok(_) => RespValue::nil(),
         Err(e) => RespValue::from_error(&e),
+    }
+}
+
+/// The number of leading entries an inclusive ZRANGE `stop` needs. A negative
+/// stop counts from the end, so it needs every entry.
+fn top_k_for_stop(stop: i64) -> u32 {
+    if stop < 0 {
+        return u32::MAX;
+    }
+    u32::try_from(stop.saturating_add(1)).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nan_score_is_refused_and_infinities_are_kept() {
+        for text in ["nan", "NaN", "-nan", "x", ""] {
+            assert!(parse_score(text).is_err(), "{text}");
+        }
+        assert_eq!(parse_score("inf").ok(), Some(f64::INFINITY));
+        assert_eq!(parse_score("-inf").ok(), Some(f64::NEG_INFINITY));
+        assert_eq!(parse_score("1.5").ok(), Some(1.5));
+    }
+
+    #[test]
+    fn non_integer_range_bound_is_refused() {
+        let cmd = |a: &[&[u8]]| RespCommand {
+            name: "ZRANGE".to_string(),
+            args: a.iter().map(|x| x.to_vec()).collect(),
+        };
+        assert!(parse_range(&cmd(&[b"x", b"1"])).is_err());
+        assert!(parse_range(&cmd(&[b"0", b"y"])).is_err());
+        assert_eq!(parse_range(&cmd(&[b"0", b"-1"])).ok(), Some((0, -1)));
+    }
+
+    #[test]
+    fn non_utf8_member_is_refused() {
+        assert!(utf8_member(&[0xff, 0xfe], "zadd").is_err());
+        assert_eq!(utf8_member(b"m", "zadd").ok().as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn entry_keeps_an_infinite_score_and_the_member() {
+        let bytes = encode_entry(f64::INFINITY, "m").expect("encode");
+        let nodedb_types::Value::Object(fields) =
+            nodedb_types::value_from_msgpack(&bytes).expect("decode")
+        else {
+            panic!("entry is not a map");
+        };
+        assert_eq!(
+            fields.get("score"),
+            Some(&nodedb_types::Value::Float(f64::INFINITY))
+        );
+        assert_eq!(
+            fields.get("member"),
+            Some(&nodedb_types::Value::String("m".to_string()))
+        );
+    }
+
+    #[test]
+    fn large_stop_saturates() {
+        assert_eq!(top_k_for_stop(0), 1);
+        assert_eq!(top_k_for_stop(-1), u32::MAX);
+        for stop in [
+            i64::from(u32::MAX) - 1,
+            i64::from(u32::MAX),
+            i64::from(u32::MAX) + 1,
+            i64::MAX,
+        ] {
+            assert_eq!(top_k_for_stop(stop), u32::MAX);
+        }
     }
 }
