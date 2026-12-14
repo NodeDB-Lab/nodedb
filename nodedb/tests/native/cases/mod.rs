@@ -10,6 +10,7 @@ mod native_create_then_dml;
 mod native_database_collection_key_placement;
 mod native_direct_op_block_routing;
 mod native_direct_op_txn_overlay;
+mod native_direct_write_authorizes_before_binding;
 mod native_dml_affected_counts;
 mod native_dml_outcome_conformance;
 mod native_document_identity_update;
