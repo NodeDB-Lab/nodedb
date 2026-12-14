@@ -24,7 +24,11 @@ pub(super) async fn prepare_insert_row(
 ) -> Result<HashMap<String, Value>, DdlError> {
     let tenant_id = identity.tenant_id;
     let catalog = state.credentials.catalog();
-    let Ok(Some(coll_def)) = catalog.get_collection(database_id, tenant_id.as_u64(), coll_name)
+    // A read error fails the write: without the definition no default, CHECK
+    // or enum rule runs.
+    let Some(coll_def) = catalog
+        .get_collection(database_id, tenant_id.as_u64(), coll_name)
+        .map_err(|e| DdlError::from_error_in_context("read collection metadata", &e))?
     else {
         return Ok(fields);
     };

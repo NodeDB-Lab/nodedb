@@ -89,9 +89,11 @@ pub async fn enforce_statement_checks(
     }
 
     let catalog = state.credentials.catalog();
-    let coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &coll_name) {
-        Ok(Some(c)) => c,
-        _ => return Ok(()),
+    let Some(coll) = catalog
+        .get_collection(database_id, tenant_id.as_u64(), &coll_name)
+        .map_err(|e| DdlError::from_error_in_context("read collection metadata", &e))?
+    else {
+        return Ok(());
     };
     if !coll.check_constraints.iter().any(|c| c.has_subquery) {
         return Ok(());
@@ -168,9 +170,11 @@ pub fn enforce_statement_enum_labels(
     };
 
     let catalog = state.credentials.catalog();
-    let coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &coll_name) {
-        Ok(Some(c)) => c,
-        _ => return Ok(()),
+    let Some(coll) = catalog
+        .get_collection(database_id, tenant_id.as_u64(), &coll_name)
+        .map_err(|e| DdlError::from_error_in_context("read collection metadata", &e))?
+    else {
+        return Ok(());
     };
     // Quick path: no user-defined types means nothing to validate.
     if coll.fields.is_empty() {

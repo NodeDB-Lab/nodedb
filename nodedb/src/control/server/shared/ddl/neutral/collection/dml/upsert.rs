@@ -111,8 +111,9 @@ async fn upsert_parsed(
     // fires a row body, after its BEFORE bodies. Typeguards are enforced on
     // the Data Plane, on the body every write form stores.
     let catalog = state.credentials.catalog();
-    if let Ok(Some(coll_def)) =
-        catalog.get_collection(database_id, tenant_id.as_u64(), &parsed.coll_name)
+    if let Some(coll_def) = catalog
+        .get_collection(database_id, tenant_id.as_u64(), &parsed.coll_name)
+        .map_err(|e| DdlError::from_error_in_context("read collection metadata", &e))?
     {
         // Subquery CHECK constraints (Control Plane enforcement). Simple
         // CHECKs run on the Data Plane against the actual post-image.
@@ -368,7 +369,6 @@ mod tests {
             ("\"MixedCase\"", "MixedCase"),
             ("\"select\"", "select"),
             ("\"my coll\"", "my coll"),
-            ("\"a\"\"b\"", "a\"b"),
         ] {
             let parsed = super::parse_write_statement(
                 &state,
@@ -389,5 +389,26 @@ mod tests {
             };
             assert_eq!(up.collection, expected_name);
         }
+
+        // A doubled quote inside a quoted name reaches the planner as one name,
+        // which the planner refuses as an invalid identifier.
+        let parsed = super::parse_write_statement(
+            &state,
+            &identity,
+            DatabaseId::DEFAULT,
+            "UPSERT INTO \"a\"\"b\" { id: 'r1', val: 7 }",
+            "UPSERT INTO ",
+        )
+        .expect("recognized")
+        .expect("parses");
+        assert_eq!(parsed.coll_name, "a\"b");
+        let rows: Vec<HashMap<String, nodedb_types::Value>> =
+            parsed.rows.into_iter().map(|r| r.fields).collect();
+        let sqls = super::fields_to_upsert_sqls(&parsed.coll_name, &rows).expect("renders");
+        let refusal = nodedb_sql::plan_sql(&sqls[0], &QuotedCatalog).expect_err("refused");
+        assert!(
+            matches!(refusal, nodedb_sql::SqlError::InvalidIdentifier { ref name, .. } if name == "a\"b"),
+            "{refusal:?}"
+        );
     }
 }

@@ -53,12 +53,13 @@ pub(super) async fn insert_row_vectors(
         } else {
             field_name.as_str()
         };
-        if let Ok(Some(entry)) = state.credentials.catalog().get_vector_model(
-            database_id.as_u64(),
-            tenant_id.as_u64(),
-            coll_name,
-            column,
-        ) && entry.metadata.strict_dimensions
+        let model = state
+            .credentials
+            .catalog()
+            .get_vector_model(database_id.as_u64(), tenant_id.as_u64(), coll_name, column)
+            .map_err(|e| DdlError::from_error_in_context("read vector model", &e))?;
+        if let Some(entry) = model
+            && entry.metadata.strict_dimensions
             && entry.metadata.dimensions != dim
         {
             return Err(DdlError::new(
