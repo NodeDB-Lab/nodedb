@@ -80,6 +80,33 @@ pub async fn drop_collection(
     } = *req;
     let tenant_id = identity.tenant_id;
 
+    // Check ownership or admin before inspecting dependents or existence so
+    // unauthorized callers cannot probe collection or dependent existence.
+    let is_owner = state
+        .permissions
+        .get_owner("collection", database_id.as_u64(), tenant_id, name)
+        .as_deref()
+        == Some(&identity.username);
+
+    let is_admin = identity.is_superuser
+        || identity.has_role(&crate::control::security::identity::Role::TenantAdmin);
+
+    if !is_owner && !is_admin {
+        return Err(err(
+            "42501",
+            "permission denied: only owner, superuser, or tenant_admin can drop collections",
+        ));
+    }
+
+    // PURGE requires admin — it bypasses the retention safety net,
+    // which an owner alone cannot invoke.
+    if purge && !is_admin {
+        return Err(err(
+            "42501",
+            "permission denied: only superuser or tenant_admin may DROP COLLECTION ... PURGE",
+        ));
+    }
+
     // Dependent-object check. When CASCADE is NOT specified we refuse
     // the drop if anything points at this collection. The cascade-
     // proposal path (atomic batched Delete* + PurgeCollection) has not
@@ -136,35 +163,6 @@ pub async fn drop_collection(
         ));
     }
     let _ = cascade_force; // same gate
-
-    // Check ownership or admin.
-    let is_owner = state
-        .permissions
-        .get_owner("collection", database_id.as_u64(), tenant_id, name)
-        .as_deref()
-        == Some(&identity.username);
-
-    let is_admin = identity.is_superuser
-        || identity.has_role(&crate::control::security::identity::Role::TenantAdmin);
-
-    if !is_owner && !is_admin {
-        // See the security invariant in the docstring: returned
-        // unconditionally, before the existence check, so the response
-        // does not depend on whether the target exists.
-        return Err(err(
-            "42501",
-            "permission denied: only owner, superuser, or tenant_admin can drop collections",
-        ));
-    }
-
-    // PURGE requires admin — it bypasses the retention safety net,
-    // which an owner alone cannot invoke.
-    if purge && !is_admin {
-        return Err(err(
-            "42501",
-            "permission denied: only superuser or tenant_admin may DROP COLLECTION ... PURGE",
-        ));
-    }
 
     // Hard purge irreversibly reclaims Data Plane storage across replicas.
     if purge && crate::control::server::shared::session::ddl_buffer::is_active() {
