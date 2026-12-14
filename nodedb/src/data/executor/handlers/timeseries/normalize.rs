@@ -54,7 +54,7 @@ fn instant_to_iso8601(micros: i64) -> String {
 /// Is `column` the time column of the row being ingested? Matches only the
 /// declared `TIME_KEY` when DDL exists; falls back to conventional names
 /// (`ts`/`timestamp`/`time`) only for a measurement with no DDL behind it.
-pub(super) fn is_time_column(column: &str, declared: Option<&str>) -> bool {
+pub(in crate::data::executor) fn is_time_column(column: &str, declared: Option<&str>) -> bool {
     match declared {
         Some(time_key) => column.eq_ignore_ascii_case(time_key),
         None => {

@@ -70,6 +70,7 @@ mod truncate_purge;
 
 pub(in crate::data::executor) use ingest_dispatch::{TimeseriesApplyMode, TimeseriesIngestExec};
 pub(in crate::data::executor) use install_flush::InstallFlushError;
+pub(in crate::data::executor) use normalize::is_time_column;
 pub(in crate::data::executor) use parsed_batch::ParsedTsBatch;
 pub(in crate::data::executor) use resolve_ingest::{StampedIngest, carry_source_ordinals};
 pub(in crate::data::executor) use resolve_rows::TsResolveInput;

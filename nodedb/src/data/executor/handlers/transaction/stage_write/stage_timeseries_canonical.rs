@@ -209,22 +209,25 @@ impl CoreLoop {
                 };
                 object.insert(name.to_string(), value);
             }
-            if let Some(timestamp) = row.timestamp_ns {
-                let cell = match time_kind.cell_value(timestamp / 1_000_000) {
-                    Ok(cell) => cell,
-                    Err(error) => {
-                        return self.response_error(
-                            task,
-                            ErrorCode::Internal {
-                                detail: format!(
-                                    "canonical ILP overlay row time cell {}: {error}",
-                                    timestamp / 1_000_000
-                                ),
-                            },
-                        );
-                    }
-                };
+            // An untimed line takes the batch stamp, as COMMIT installs it.
+            let millis = row.timestamp_ns.map_or(now_ms, |ns| ns / 1_000_000);
+            let cell = match time_kind.cell_value(millis) {
+                Ok(cell) => cell,
+                Err(error) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!(
+                                "canonical ILP overlay row time cell {millis}: {error}"
+                            ),
+                        },
+                    );
+                }
+            };
+            if row.timestamp_ns.is_some() {
                 object.insert(time_column.clone(), cell);
+            } else {
+                object.entry(time_column.clone()).or_insert(cell);
             }
             images.push(Value::Object(object));
         }
@@ -415,6 +418,48 @@ mod tests {
             row.get("timestamp"),
             Some(&nodedb_types::Value::Integer(1_700_000_000_000)),
             "overlay timestamp must use the engine's millisecond representation"
+        );
+    }
+
+    #[test]
+    fn canonical_ilp_stage_stamps_an_untimed_line_with_the_batch_time() {
+        let (mut core, _dir) = make_core();
+        core.epoch_system_ms = Some(1_700_000_000_123);
+        let task = task();
+        let payload = zerompk::to_msgpack_vec(&vec!["metrics value=1i".to_string()])
+            .expect("canonical ILP payload");
+        let txn_id = TxnId::new(81);
+        let text = canonical_text(&core, &payload);
+        let batch = ParsedTsBatch::parse(&text).expect("parse canonical ILP");
+
+        let response = core.stage_canonical_ilp_rows(
+            super::CanonicalIlpStage {
+                task: &task,
+                tid: 1,
+                txn_id,
+                collection: "metrics",
+                payload: &payload,
+                surrogates: &[Surrogate::new(703)],
+                rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            },
+            &batch,
+        );
+        assert_ne!(response.status, crate::bridge::envelope::Status::Error);
+        let Some(Staged::Put(body)) = core
+            .staged_row(txn_id, &coll_key("metrics"), 703)
+            .expect("read")
+        else {
+            panic!("the untimed canonical ILP row must stage as a put");
+        };
+        let nodedb_types::Value::Object(row) =
+            nodedb_types::decode_object(&body).expect("decode staged row")
+        else {
+            panic!("staged row must be an object");
+        };
+        assert_eq!(
+            row.get("timestamp"),
+            Some(&nodedb_types::Value::Integer(1_700_000_000_123)),
+            "an untimed line takes the batch stamp in its staged body"
         );
     }
 
