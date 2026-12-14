@@ -55,6 +55,8 @@ pub async fn kv_incr(
     let ttl_ms = parse_optional_ttl(&args[3..])?;
 
     let vshard = nodedb_types::CollectionKey::from_bare(database_id, &collection).vshard();
+    // A refused caller binds no surrogate.
+    authorize_atomic_write(state, identity, database_id, &collection)?;
     let surrogate = crate::control::server::surrogate_exchange::assign_surrogate_routed(
         state,
         nodedb_types::CollectionKey::from_bare(database_id, &collection),
@@ -136,6 +138,8 @@ pub async fn kv_incr_float(
     }
 
     let vshard = nodedb_types::CollectionKey::from_bare(database_id, &collection).vshard();
+    // A refused caller binds no surrogate.
+    authorize_atomic_write(state, identity, database_id, &collection)?;
     let surrogate = crate::control::server::surrogate_exchange::assign_surrogate_routed(
         state,
         nodedb_types::CollectionKey::from_bare(database_id, &collection),
@@ -179,6 +183,23 @@ pub async fn kv_incr_float(
     .await
 }
 
+/// The grants an atomic needs: it writes, and it reports the value it
+/// replaced or computed.
+fn authorize_atomic_write(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    collection: &str,
+) -> Result<(), DdlError> {
+    let gate =
+        super::super::read_gate::CollectionReadGate::for_request(state, identity, database_id)?;
+    gate.authorize(collection)?;
+    gate.authorize_permission(
+        collection,
+        crate::control::security::identity::Permission::Write,
+    )
+}
+
 /// The row an absent `key` in `collection` becomes, planned from the catalog.
 ///
 /// The caller's grants are checked first, the same pair `dispatch_and_respond`
@@ -192,13 +213,7 @@ fn counter_shape(
     key: &str,
     kind: KvCounterKind,
 ) -> Result<KvCounterShape, DdlError> {
-    let gate =
-        super::super::read_gate::CollectionReadGate::for_request(state, identity, database_id)?;
-    gate.authorize(collection)?;
-    gate.authorize_permission(
-        collection,
-        crate::control::security::identity::Permission::Write,
-    )?;
+    authorize_atomic_write(state, identity, database_id, collection)?;
     crate::control::planner::sql_plan_convert::kv_counter_shape::kv_counter_shape(
         state,
         identity.tenant_id,
@@ -239,6 +254,8 @@ pub async fn kv_cas(
     let new_value = unquote(&args[3]);
 
     let vshard = nodedb_types::CollectionKey::from_bare(database_id, &collection).vshard();
+    // A refused caller binds no surrogate.
+    authorize_atomic_write(state, identity, database_id, &collection)?;
     let surrogate = crate::control::server::surrogate_exchange::assign_surrogate_routed(
         state,
         nodedb_types::CollectionKey::from_bare(database_id, &collection),
@@ -298,6 +315,8 @@ pub async fn kv_getset(
     let new_value = unquote(&args[2]);
 
     let vshard = nodedb_types::CollectionKey::from_bare(database_id, &collection).vshard();
+    // A refused caller binds no surrogate.
+    authorize_atomic_write(state, identity, database_id, &collection)?;
     let surrogate = crate::control::server::surrogate_exchange::assign_surrogate_routed(
         state,
         nodedb_types::CollectionKey::from_bare(database_id, &collection),
