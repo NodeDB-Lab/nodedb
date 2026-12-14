@@ -35,6 +35,10 @@ use crate::data::io::aligned_buf::{ALIGNMENT, AlignedBuf};
 /// Queue depth for the dedicated Vamana io_uring instance.
 const VAMANA_QUEUE_DEPTH: u32 = 128;
 
+/// Sentinel SQE `user_data` tagging synchronous fallback reads in [`IoUringNodeFetcher::read_sync`].
+/// Disjoint from valid `u32` node indices (`0..=u32::MAX as u64`).
+const SYNC_READ_USER_DATA: u64 = u64::MAX;
+
 /// io_uring-backed node fetcher for a single Vamana index file.
 ///
 /// `!Send` — lives on one TPC Data Plane core.
@@ -103,54 +107,61 @@ impl IoUringNodeFetcher {
         })
     }
 
+    fn pop_cqe(&mut self) -> Option<(u64, i32)> {
+        self.ring
+            .completion()
+            .next()
+            .map(|cqe| (cqe.user_data(), cqe.result()))
+    }
+
+    /// Account for one prefetched CQE, decoding into `completed` on success and
+    /// returning its pool slot to `free_bufs`.
+    fn process_prefetch_cqe(&mut self, user_data: u64, result: i32) {
+        if user_data == SYNC_READ_USER_DATA {
+            return;
+        }
+        self.in_flight = self.in_flight.saturating_sub(1);
+
+        let node_idx = user_data as u32;
+        let Some(slot) = self.pending.remove(&node_idx) else {
+            return;
+        };
+
+        if result >= 0 {
+            let expected = self.layout.dim as usize * 4;
+            let actual = result as usize;
+            if actual >= expected {
+                let floats = decode_f32_le(
+                    // SAFETY: io_uring wrote `actual` bytes into buf_pool[slot].
+                    // We only decode `expected` bytes (dim * 4).
+                    unsafe { self.buf_pool[slot].as_slice(expected) },
+                    self.layout.dim as usize,
+                );
+                self.completed.insert(node_idx, floats);
+            }
+        }
+        // Return pool slot regardless of success/failure.
+        self.free_bufs.push(slot);
+    }
+
     /// Drain all pending completions into `self.completed`.
     ///
     /// Decodes each buffer as `dim` little-endian `f32` values and stores
-    /// the result keyed by node index.  Pool buffers are returned to
+    /// the result keyed by node index. Pool buffers are returned to
     /// `free_bufs`.
     fn drain_completions(&mut self) {
         if self.in_flight == 0 {
             return;
         }
 
-        // Collect all available CQEs.
-        let mut drained = 0u32;
-        loop {
-            // Drain whatever is available without blocking.
-            let _ = self.ring.submit();
-            let Some(cqe) = self.ring.completion().next() else {
-                break;
-            };
-
-            let node_idx = cqe.user_data() as u32;
-            let result = cqe.result();
-            drained += 1;
-
-            let Some(slot) = self.pending.remove(&node_idx) else {
-                continue;
-            };
-
-            if result >= 0 {
-                let expected = self.layout.dim as usize * 4;
-                let actual = result as usize;
-                if actual >= expected {
-                    let floats = decode_f32_le(
-                        // SAFETY: io_uring wrote `actual` bytes into buf_pool[slot].
-                        // We only decode `expected` bytes (dim * 4).
-                        unsafe { self.buf_pool[slot].as_slice(expected) },
-                        self.layout.dim as usize,
-                    );
-                    self.completed.insert(node_idx, floats);
-                }
-            }
-            // Return pool slot regardless of success/failure.
-            self.free_bufs.push(slot);
+        let _ = self.ring.submit();
+        while let Some((user_data, result)) = self.pop_cqe() {
+            self.process_prefetch_cqe(user_data, result);
         }
-
-        self.in_flight = self.in_flight.saturating_sub(drained);
     }
 
-    /// Submit a single synchronous read for `node_idx` and wait for it.
+    /// Submit a single synchronous read for `node_idx` and wait specifically for
+    /// its completion, demuxing any unrelated prefetch CQEs along the way.
     ///
     /// Used as a fallback when `fetch_fp32` is called for a node that was
     /// never pre-fetched (e.g. the entry-point seed on first query).
@@ -165,22 +176,62 @@ impl IoUringNodeFetcher {
         let op = io_uring::opcode::Read::new(fd, buf.as_mut_ptr(), buf_size as u32)
             .offset(off)
             .build()
-            .user_data(node_idx as u64);
+            .user_data(SYNC_READ_USER_DATA);
 
-        // SAFETY: `buf` outlives the SQE submission and the wait.
+        if self.ring.submission().is_full() {
+            let _ = self.ring.submit();
+        }
+        // SAFETY: `buf` stays alive and pinned on heap until the SQE with
+        // `SYNC_READ_USER_DATA` completes (or is forgotten on fatal ring error).
         unsafe {
             self.ring.submission().push(&op).ok()?;
         }
-        self.ring.submit_and_wait(1).ok()?;
 
-        let cqe = self.ring.completion().next()?;
-        if cqe.result() < needed as i32 {
+        let sync_result = 'wait: loop {
+            while let Some((user_data, result)) = self.pop_cqe() {
+                if user_data == SYNC_READ_USER_DATA {
+                    break 'wait result;
+                }
+                self.process_prefetch_cqe(user_data, result);
+            }
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    // Kernel may still reference `buf` for the submitted SQE.
+                    std::mem::forget(buf);
+                    return None;
+                }
+            }
+        };
+
+        if sync_result < needed as i32 {
             return None;
         }
 
         // SAFETY: io_uring wrote at least `needed` bytes into `buf`.
         let floats = decode_f32_le(unsafe { buf.as_slice(needed) }, dim);
         Some(floats)
+    }
+}
+
+impl Drop for IoUringNodeFetcher {
+    fn drop(&mut self) {
+        while self.in_flight > 0 || !self.pending.is_empty() {
+            self.drain_completions();
+            if self.in_flight == 0 && self.pending.is_empty() {
+                break;
+            }
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    // Prevent freeing pool buffers while kernel SQEs remain un-reaped.
+                    std::mem::forget(std::mem::take(&mut self.buf_pool));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -251,17 +302,24 @@ impl NodeFetcher for IoUringNodeFetcher {
             return Some(v);
         }
 
-        // If still in-flight, wait for it specifically.
-        if self.pending.contains_key(&idx) {
-            // Wait until at least one completion arrives and drain.
-            let _ = self.ring.submit_and_wait(1);
-            self.drain_completions();
+        // Wait specifically until `idx` finishes if it is already in flight.
+        while self.pending.contains_key(&idx) {
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => self.drain_completions(),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    self.drain_completions();
+                }
+                Err(_) => break,
+            }
             if let Some(v) = self.completed.remove(&idx) {
                 return Some(v);
             }
         }
+        if self.pending.contains_key(&idx) {
+            return None;
+        }
 
-        // Fallback: index was never pre-fetched (entry-point seed).
+        // Fallback: index was never pre-fetched (entry-point seed) or its prefetch failed.
         if idx < self.layout.num_nodes as u32 {
             return self.read_sync(idx);
         }
@@ -412,5 +470,62 @@ mod tests {
         let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
         let decoded = decode_f32_le(&bytes, values.len());
         assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn read_sync_with_pending_prefetches_preserves_prefetched_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let vecs: Vec<Vec<f32>> = (0..8u32)
+            .map(|i| vec![i as f32, (i + 1) as f32, (i + 2) as f32, (i + 3) as f32])
+            .collect();
+        let layout = VamanaStorageLayout {
+            dim: 4,
+            r: 0,
+            alpha: 1.2,
+            num_nodes: vecs.len() as u64,
+            entry: 0,
+            adjacency_offset: 0,
+            vectors_offset: 0,
+        };
+        let path = dir.path().join("vamana.vec");
+        write_vectors_file(&path, &vecs);
+
+        let mut fetcher = IoUringNodeFetcher::open(&path, layout, 8).unwrap();
+        fetcher.prefetch_batch(&[0, 1, 2, 3]);
+
+        // Un-prefetched sync fallback while prefetches are in flight must not
+        // consume prefetch CQEs or leak buffer pool slots.
+        let sync_got = fetcher.fetch_fp32(7).unwrap();
+        assert_eq!(sync_got, vecs[7]);
+
+        for i in 0u32..4 {
+            let got = fetcher.fetch_fp32(i).unwrap();
+            assert_eq!(got, vecs[i as usize], "prefetched node {i}");
+        }
+        assert!(fetcher.pending.is_empty());
+        assert_eq!(fetcher.free_bufs.len(), 8);
+    }
+
+    #[test]
+    fn drop_with_pending_prefetches_drains_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let vecs: Vec<Vec<f32>> = (0..8u32)
+            .map(|i| vec![i as f32, (i + 1) as f32, (i + 2) as f32, (i + 3) as f32])
+            .collect();
+        let layout = VamanaStorageLayout {
+            dim: 4,
+            r: 0,
+            alpha: 1.2,
+            num_nodes: vecs.len() as u64,
+            entry: 0,
+            adjacency_offset: 0,
+            vectors_offset: 0,
+        };
+        let path = dir.path().join("vamana.vec");
+        write_vectors_file(&path, &vecs);
+
+        let mut fetcher = IoUringNodeFetcher::open(&path, layout, 8).unwrap();
+        fetcher.prefetch_batch(&[0, 1, 2, 3]);
+        drop(fetcher);
     }
 }
