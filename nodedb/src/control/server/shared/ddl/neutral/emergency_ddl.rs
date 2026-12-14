@@ -54,6 +54,7 @@ pub async fn emergency_lockdown(
     let census = census(state);
     let two_party =
         state.emergency.requires_two_party("EMERGENCY LOCKDOWN") && two_party_applies(&census);
+    let mut set_by = identity.username.clone();
     if two_party {
         if state.emergency.two_person_enrolled() && !census.is_eligible(&identity.username) {
             return Err(err(
@@ -69,6 +70,13 @@ pub async fn emergency_lockdown(
                 "42000",
                 "two-party authorization required: waiting for second admin approval",
             ));
+        }
+        // Both approvers set the lockdown, so neither can use the key alone.
+        if let Some(first) = state
+            .emergency
+            .take_two_party_first_approver("EMERGENCY LOCKDOWN")
+        {
+            set_by = format!("{set_by},{first}");
         }
     }
 
@@ -88,13 +96,13 @@ pub async fn emergency_lockdown(
             state,
             &CatalogEntry::PutEmergencyLockdown {
                 reason: reason.clone(),
-                set_by: identity.username.clone(),
+                set_by: set_by.clone(),
                 set_at_ms,
             },
         )
         .await?;
     } else {
-        state.emergency.lockdown(&reason);
+        state.emergency.lockdown_by(&reason, &set_by);
     }
 
     state.audit_record(

@@ -68,6 +68,14 @@ pub async fn set_recovery_key(
     identity: &AuthenticatedIdentity,
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_superuser_login(identity)?;
+    // A key set during a lockdown would let the superuser who holds the
+    // session unlock it with a key nobody else has seen.
+    if state.emergency.lockdown_info().is_some() {
+        return Err(err(
+            "55000",
+            "EMERGENCY SET RECOVERY KEY is refused while a lockdown is active",
+        ));
+    }
     let key = recovery_key::generate_key().map_err(|e| DdlError::from_error(&e))?;
     let hash = recovery_key::hash_key(&key).map_err(|e| DdlError::from_error(&e))?;
     propose_and_apply_async(
@@ -171,6 +179,15 @@ pub async fn unlock_with_key(
     let two_eligible = two_party_applies(&census);
     let now_ms = now_ms();
 
+    // 5b. The key was set before the lockdown began.
+    if stored.set_at_ms > info.set_at_ms {
+        refuse_audit(state, identity, "key set after the lockdown began");
+        return Err(err(
+            "55000",
+            "the recovery key was set after the lockdown began: set a key before the next lockdown",
+        ));
+    }
+
     // 6. The lockdown has lasted long enough.
     let lasted_ms = now_ms.saturating_sub(info.set_at_ms);
     let needed_ms = cfg.recovery_min_lock_secs.saturating_mul(1000);
@@ -189,7 +206,10 @@ pub async fn unlock_with_key(
     if cfg.recovery_distinct_actor
         && two_eligible
         && !info.set_by.is_empty()
-        && info.set_by == identity.username
+        && info
+            .set_by
+            .split(',')
+            .any(|actor| actor == identity.username)
     {
         refuse_audit(state, identity, "same superuser as the lockdown");
         return Err(err(
@@ -241,8 +261,16 @@ pub async fn unlock_with_key(
         propose_and_apply_async(state, &CatalogEntry::ClearEmergencyLockdown).await?;
     }
     emergency.unlock();
-    // 5. Single use.
-    propose_and_apply_async(state, &CatalogEntry::ClearRecoveryKey).await?;
+    // 5. Single use. A failure leaves the key valid, so the audit says so.
+    if let Err(error) = propose_and_apply_async(state, &CatalogEntry::ClearRecoveryKey).await {
+        state.audit_record(
+            AuditEvent::AdminAction,
+            Some(identity.tenant_id),
+            &identity.username,
+            "EMERGENCY UNLOCK WITH KEY: the lockdown is lifted but the recovery key could not be cleared: set a new key",
+        );
+        return Err(error);
+    }
     emergency.recovery_attempts().clear(&identity.username);
     state.audit_record(
         AuditEvent::AdminAction,
