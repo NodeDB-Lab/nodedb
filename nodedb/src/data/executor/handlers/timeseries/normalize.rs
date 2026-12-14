@@ -133,9 +133,15 @@ fn json_temporal_field(key: &str, val: &sonic_rs::Value) -> Option<String> {
 }
 
 /// One line's accumulated fields and timestamp, rendered into `buf`.
-fn push_line(buf: &mut String, measurement: &str, fields: &[String], timestamp_ns: Option<i64>) {
+/// Returns `true` when a line was written, `false` when `fields` was empty.
+fn push_line(
+    buf: &mut String,
+    measurement: &str,
+    fields: &[String],
+    timestamp_ns: Option<i64>,
+) -> bool {
     if fields.is_empty() {
-        return;
+        return false;
     }
     buf.push_str(measurement);
     buf.push(' ');
@@ -145,6 +151,7 @@ fn push_line(buf: &mut String, measurement: &str, fields: &[String], timestamp_n
         buf.push_str(&ts.to_string());
     }
     buf.push('\n');
+    true
 }
 
 /// Normalize decoded MessagePack rows into line protocol.
@@ -160,7 +167,21 @@ pub(in crate::data::executor) fn msgpack_rows_to_ilp(
     time_key: Option<&str>,
     exact: &ExactColumns,
 ) -> Result<String, IlpError> {
+    msgpack_rows_to_ilp_with_lines(rows, measurement, time_key, exact).map(|(ilp, _)| ilp)
+}
+
+/// Normalize decoded MessagePack rows into line protocol and report, for each
+/// input row, the emitted 0-based ILP line index (`None` when `push_line`
+/// skipped the row because it had no non-null fields).
+pub(in crate::data::executor) fn msgpack_rows_to_ilp_with_lines(
+    rows: &[Vec<(String, MsgpackValue)>],
+    measurement: &str,
+    time_key: Option<&str>,
+    exact: &ExactColumns,
+) -> Result<(String, Vec<Option<usize>>), IlpError> {
     let mut ilp_buf = String::new();
+    let mut line_indices = Vec::with_capacity(rows.len());
+    let mut next_line = 0usize;
     for (line_number, row) in rows.iter().enumerate() {
         let mut fields = Vec::new();
         let mut timestamp_ns: Option<i64> = None;
@@ -214,9 +235,14 @@ pub(in crate::data::executor) fn msgpack_rows_to_ilp(
             }
         }
 
-        push_line(&mut ilp_buf, measurement, &fields, timestamp_ns);
+        if push_line(&mut ilp_buf, measurement, &fields, timestamp_ns) {
+            line_indices.push(Some(next_line));
+            next_line += 1;
+        } else {
+            line_indices.push(None);
+        }
     }
-    Ok(ilp_buf)
+    Ok((ilp_buf, line_indices))
 }
 
 /// The nanosecond timestamp a time-column cell denotes: `None` when the cell
