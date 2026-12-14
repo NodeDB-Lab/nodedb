@@ -111,64 +111,107 @@ pub fn stop_impersonation(
     Ok(status("STOP IMPERSONATION"))
 }
 
+const DELEGATE_SYNTAX: &str = "syntax: DELEGATE AUTH USER '<delegate>' AS AUTH USER '<delegator>' SCOPES '...' [EXPIRES <dur>] [REASON '...']";
+
+/// The clauses of one `DELEGATE` statement.
+#[derive(Debug)]
+struct Delegation<'a> {
+    delegate_id: &'a str,
+    delegator_id: &'a str,
+    scopes: Vec<String>,
+    expires_secs: u64,
+    reason: String,
+}
+
+fn parse_delegation<'a>(parts: &[&'a str]) -> Result<Delegation<'a>, DdlError> {
+    let syntax = || err("42601", DELEGATE_SYNTAX);
+    let keyword =
+        |at: usize, word: &str| parts.get(at).is_some_and(|p| p.eq_ignore_ascii_case(word));
+    let shape = [
+        (1, "AUTH"),
+        (2, "USER"),
+        (4, "AS"),
+        (5, "AUTH"),
+        (6, "USER"),
+        (8, "SCOPES"),
+    ];
+    if !shape.iter().all(|(at, word)| keyword(*at, word)) {
+        return Err(syntax());
+    }
+    let id = |at: usize| {
+        parts
+            .get(at)
+            .map(|s| s.trim_matches('\''))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(syntax)
+    };
+
+    let mut at = 9;
+    let mut scopes = Vec::new();
+    while let Some(token) = parts.get(at) {
+        if token.eq_ignore_ascii_case("EXPIRES") || token.eq_ignore_ascii_case("REASON") {
+            break;
+        }
+        let scope = token.trim_end_matches(',').trim_matches('\'');
+        if !scope.is_empty() {
+            scopes.push(scope.to_string());
+        }
+        at += 1;
+    }
+    if scopes.is_empty() {
+        return Err(syntax());
+    }
+
+    let mut expires_secs = 86_400; // Default 1 day.
+    if keyword(at, "EXPIRES") {
+        let value = parts.get(at + 1).ok_or_else(syntax)?;
+        expires_secs =
+            crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(value)
+                .ok_or_else(|| err("42601", format!("invalid EXPIRES duration: {value}")))?;
+        at += 2;
+    }
+
+    let mut reason = String::new();
+    if keyword(at, "REASON") {
+        reason = parts[at + 1..].join(" ").trim_matches('\'').to_string();
+    } else if at < parts.len() {
+        return Err(syntax());
+    }
+
+    Ok(Delegation {
+        delegate_id: id(3)?,
+        delegator_id: id(7)?,
+        scopes,
+        expires_secs,
+        reason,
+    })
+}
+
 /// DELEGATE AUTH USER '<delegate>' AS AUTH USER '<delegator>' SCOPES '...' EXPIRES <dur> REASON '...'
 pub fn delegate(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
-    // DELEGATE AUTH USER '<b>' AS AUTH USER '<a>' SCOPES '...' EXPIRES <d> REASON '...'
-    if parts.len() < 8 {
-        return Err(err(
-            "42601",
-            "syntax: DELEGATE AUTH USER '<delegate>' AS AUTH USER '<delegator>' SCOPES '...' [EXPIRES <dur>] [REASON '...']",
-        ));
-    }
-    let delegate_id = parts[3].trim_matches('\'');
-    // Find AS keyword.
-    let as_idx = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "AS")
-        .ok_or_else(|| err("42601", "missing AS keyword"))?;
-    let delegator_id = parts
-        .get(as_idx + 3)
-        .map(|s| s.trim_matches('\''))
-        .unwrap_or("");
+    let Delegation {
+        delegate_id,
+        delegator_id,
+        scopes,
+        expires_secs,
+        reason,
+    } = parse_delegation(parts)?;
 
     // Only the delegator or a superuser can create delegations.
     if !is_delegator_or_superuser(identity, delegator_id) {
         return Err(err("42501", "can only delegate your own scopes"));
     }
 
-    let scopes: Vec<String> = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "SCOPES")
-        .map(|i| {
-            parts[i + 1..]
-                .iter()
-                .take_while(|p| {
-                    let u = p.to_uppercase();
-                    u != "EXPIRES" && u != "REASON"
-                })
-                .map(|s| s.trim_matches('\'').trim_end_matches(',').to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let expires_secs = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "EXPIRES")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| {
-            crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(s)
-        })
-        .unwrap_or(86_400); // Default 1 day.
-
-    let reason = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "REASON")
-        .map(|i| parts[i + 1..].join(" ").trim_matches('\'').to_string())
-        .unwrap_or_default();
+    use super::tenant_visibility::auth_user_visible;
+    if !auth_user_visible(state, identity, delegator_id)
+        || !auth_user_visible(state, identity, delegate_id)
+    {
+        return Err(err("42704", "auth user not found"));
+    }
 
     // A delegation grants scopes, so its record comes first.
     super::audit_intent::record_action_intent(
@@ -180,7 +223,7 @@ pub fn delegate(
     state
         .impersonation
         .delegate(delegator_id, delegate_id, scopes, expires_secs, &reason)
-        .map_err(|e| err("42000", e.to_string()))?;
+        .map_err(DdlError::from)?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::PrivilegeChange,
@@ -280,4 +323,37 @@ pub fn show_delegations(
         .collect();
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use super::parse_delegation;
+
+    fn parts(statement: &str) -> Vec<&str> {
+        statement.split_whitespace().collect()
+    }
+
+    #[test]
+    fn reads_a_full_statement() {
+        let tokens = parts(
+            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 'x', 'y' EXPIRES 1h REASON 'on leave'",
+        );
+        let parsed = parse_delegation(&tokens).unwrap();
+        assert_eq!((parsed.delegate_id, parsed.delegator_id), ("b", "a"));
+        assert_eq!(parsed.scopes, vec!["x", "y"]);
+        assert_eq!(parsed.expires_secs, 3600);
+        assert_eq!(parsed.reason, "on leave");
+    }
+
+    #[test]
+    fn refuses_malformed_statements() {
+        for statement in [
+            "DELEGATE AUTH USER 'b' AS 'x' 'y' 'a' SCOPES 's'",
+            "DELEGATE AUTH USER 'b' AS AUTH USER '' SCOPES 's'",
+            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' REASON 'none'",
+            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' EXPIRES soon",
+        ] {
+            assert!(parse_delegation(&parts(statement)).is_err(), "{statement}");
+        }
+    }
 }
