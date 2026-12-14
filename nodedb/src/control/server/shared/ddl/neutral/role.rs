@@ -41,22 +41,34 @@ pub async fn create_role(
         &super::auth_support::parse_role(name),
     )?;
 
-    // The roles this statement sees: committed ones, and inside a
-    // transaction those it created earlier, so a parent created in the same
-    // transaction resolves. COMMIT checks the whole batch again.
-    let visible = super::role_checks::visible_roles(state);
-
-    // `IF NOT EXISTS`: re-creating an existing role is a no-op success.
-    if if_not_exists && visible.contains_key(name) {
-        return Ok(status("CREATE ROLE"));
-    }
-
-    let parent = if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("INHERIT") {
+    let parent_arg = if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("INHERIT") {
         let p = parts[4];
         super::auth_support::require_superuser_for_role(
             identity,
             &super::auth_support::parse_role(p),
         )?;
+        Some(p)
+    } else {
+        None
+    };
+
+    // The roles this statement sees: committed ones, and inside a
+    // transaction those it created earlier, so a parent created in the same
+    // transaction resolves. COMMIT checks the whole batch again.
+    let visible = super::role_checks::visible_roles(state);
+
+    // `IF NOT EXISTS`: re-creating an existing role visible in the caller's
+    // tenant is a no-op success. Roles in other tenants fall through so the
+    // global name collision is refused with SQLSTATE 42710.
+    if if_not_exists
+        && visible
+            .get(name)
+            .is_some_and(|r| identity.is_superuser || r.tenant_id == identity.tenant_id)
+    {
+        return Ok(status("CREATE ROLE"));
+    }
+
+    let parent = if let Some(p) = parent_arg {
         if !crate::control::security::role_assignment::is_builtin_role_name(p)
             && !super::role_checks::role_in_caller_tenant(state, identity, p)
         {

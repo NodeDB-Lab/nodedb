@@ -337,3 +337,88 @@ async fn backup_and_restore_rejects_cross_tenant_over_wire() {
     drop(bk);
     h_bk.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_if_not_exists_is_tenant_scoped_for_roles_users_and_service_accounts() {
+    let server = TestServer::start().await;
+    server.exec("CREATE TENANT alpha ID 2").await.unwrap();
+    server.exec("CREATE TENANT beta ID 3").await.unwrap();
+
+    server
+        .exec(&format!(
+            "CREATE USER ta_alpha WITH PASSWORD '{PW}' ROLE tenant_admin TENANT 2"
+        ))
+        .await
+        .unwrap();
+    server
+        .exec(&format!(
+            "CREATE USER u_alpha WITH PASSWORD '{PW}' ROLE readwrite TENANT 2"
+        ))
+        .await
+        .unwrap();
+    server
+        .exec(&format!(
+            "CREATE USER u_beta WITH PASSWORD '{PW}' ROLE readonly TENANT 3"
+        ))
+        .await
+        .unwrap();
+
+    server.exec("SET TENANT = 'alpha'").await.unwrap();
+    server.exec("CREATE ROLE r_alpha").await.unwrap();
+    server
+        .exec("CREATE SERVICE ACCOUNT sa_alpha ROLE readonly")
+        .await
+        .unwrap();
+    server.exec("SET TENANT = 'beta'").await.unwrap();
+    server.exec("CREATE ROLE r_beta").await.unwrap();
+    server
+        .exec("CREATE SERVICE ACCOUNT sa_beta ROLE readonly")
+        .await
+        .unwrap();
+    server.exec("RESET TENANT").await.unwrap();
+
+    let (admin, h_admin) = server.connect_as("ta_alpha", PW).await.unwrap();
+
+    // Own-tenant IF NOT EXISTS remains a no-op success.
+    admin
+        .simple_query("CREATE ROLE IF NOT EXISTS r_alpha")
+        .await
+        .expect("own-tenant CREATE ROLE IF NOT EXISTS");
+    admin
+        .simple_query(&format!(
+            "CREATE USER IF NOT EXISTS u_alpha WITH PASSWORD '{PW}'"
+        ))
+        .await
+        .expect("own-tenant CREATE USER IF NOT EXISTS");
+    admin
+        .simple_query("CREATE SERVICE ACCOUNT IF NOT EXISTS sa_alpha")
+        .await
+        .expect("own-tenant CREATE SERVICE ACCOUNT IF NOT EXISTS");
+
+    // INHERIT privilege check runs before the IF NOT EXISTS short-circuit.
+    assert_eq!(
+        err_sqlstate(&admin, "CREATE ROLE IF NOT EXISTS r_alpha INHERIT superuser").await,
+        "42501"
+    );
+
+    // Cross-tenant IF NOT EXISTS must fail with 42710 rather than returning Ok.
+    assert_eq!(
+        err_sqlstate(&admin, "CREATE ROLE IF NOT EXISTS r_beta").await,
+        "42710"
+    );
+    assert_eq!(
+        err_sqlstate(
+            &admin,
+            &format!("CREATE USER IF NOT EXISTS u_beta WITH PASSWORD '{PW}'")
+        )
+        .await,
+        "42710"
+    );
+    assert_eq!(
+        err_sqlstate(&admin, "CREATE SERVICE ACCOUNT IF NOT EXISTS sa_beta").await,
+        "42710"
+    );
+
+    drop(admin);
+    h_admin.abort();
+}

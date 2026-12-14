@@ -148,9 +148,10 @@ pub async fn create_service_account(
 
     // The name is taken when the statement sees the account: created
     // earlier in its transaction counts, dropped earlier in it frees it.
-    // `IF NOT EXISTS`: re-creating an existing service account is a no-op.
-    if super::role_checks::visible_user(state, name).is_some() {
-        if if_not_exists {
+    // `IF NOT EXISTS`: re-creating an existing service account in the target
+    // tenant is a no-op; a collision with another tenant is refused with 42710.
+    if let Some(existing) = super::role_checks::visible_user(state, name) {
+        if if_not_exists && existing.tenant_id == tenant_id.as_u64() {
             return Ok(status("CREATE SERVICE ACCOUNT"));
         }
         return Err(DdlError::new(
