@@ -107,7 +107,7 @@ pub(super) fn write_header_with_flags(
 
 pub(super) fn write_section(out: &mut Vec<u8>, section: &Section) {
     out.extend_from_slice(&section.origin_node_id.to_le_bytes());
-    out.extend_from_slice(&(section.body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(section.body.len() as u64).to_le_bytes());
     out.extend_from_slice(&section.body);
     let body_crc = crc32c::crc32c(&section.body);
     out.extend_from_slice(&body_crc.to_le_bytes());
