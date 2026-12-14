@@ -17,6 +17,7 @@
 //! effects run here. The result is the protocol-neutral [`DdlResult`] with its
 //! SQLSTATE codes, messages, and command tags.
 
+use nodedb_sql::parser::preprocess::lex::keyword_position_outside_literals;
 use nodedb_types::DatabaseId;
 
 use crate::control::catalog_entry::persist_collection_replicated;
@@ -200,13 +201,16 @@ fn parse_table_pk(spec: &str) -> Result<(String, String), DdlError> {
 
 /// Parse `ALLOW WRITE WHEN status IN ('OPEN', 'ADJUSTING')`.
 fn parse_allowed_statuses(upper: &str) -> Result<Vec<String>, DdlError> {
-    // Find "IN" keyword followed by "(" with optional whitespace.
-    let in_kw = upper.find("IN").ok_or_else(|| {
-        err(
-            "42601",
-            "ADD PERIOD LOCK requires ALLOW WRITE WHEN ... IN ('status1', ...)",
-        )
-    })?;
+    // The standalone `IN` after `WHEN`. An identifier can hold the letters.
+    let when = keyword_position_outside_literals(upper, "WHEN").unwrap_or(0);
+    let in_kw = keyword_position_outside_literals(&upper[when..], "IN")
+        .map(|at| when + at)
+        .ok_or_else(|| {
+            err(
+                "42601",
+                "ADD PERIOD LOCK requires ALLOW WRITE WHEN ... IN ('status1', ...)",
+            )
+        })?;
     let after_in = upper[in_kw + 2..].trim_start();
     let after = after_in
         .strip_prefix('(')
@@ -229,4 +233,14 @@ fn parse_allowed_statuses(upper: &str) -> Result<Vec<String>, DdlError> {
     }
 
     Ok(statuses)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn in_inside_an_identifier_is_not_the_keyword() {
+        let upper = "ALTER COLLECTION INVOICES ADD PERIOD LOCK ON POSTING_DATE \
+                     REFERENCES PERIODS(P) STATUS S ALLOW WRITE WHEN ACCOUNTING IN ('OPEN')";
+        assert_eq!(super::parse_allowed_statuses(upper).unwrap(), vec!["OPEN"]);
+    }
 }
