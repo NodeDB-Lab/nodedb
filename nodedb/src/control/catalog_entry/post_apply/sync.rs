@@ -338,6 +338,8 @@ pub fn apply_post_apply_side_effects_sync(entry: &CatalogEntry, shared: &Arc<Sha
             // resolve it by name without waiting for a read-round-trip to redb.
             database::put((**target_descriptor).clone(), Arc::clone(shared));
             collection::clone_shadows_sync(target_descriptor.id, shared);
+            synonym_group::register_database(target_descriptor.id.as_u64(), shared);
+            custom_type::register_database(target_descriptor.id.as_u64(), shared);
         }
         CatalogEntry::RecordWalTombstone { .. } => {
             // WAL replay barrier only; no in-memory cache to refresh.

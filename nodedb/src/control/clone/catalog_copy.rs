@@ -19,12 +19,12 @@
 //! - continuous aggregates
 //! - materialized views
 //! - streaming materialized views
+//! - synonym groups
+//! - custom types
 //!
-//! Synonym groups and custom types are database-scoped too, and are
-//! deliberately absent. Each needs effects this module cannot reach: the
-//! in-memory registry `SHOW` reads, and for a synonym group the per-node FTS
-//! backend. The clone handler proposes one catalog entry per row instead, so
-//! the applier and both post-apply lanes run for it on every node.
+//! Synonym groups and custom types also live in memory. The `CloneDatabase`
+//! post-apply lanes register them, and install each group into the FTS
+//! backend of every core.
 //!
 //! Each row is keyed by `database_id` and stays in the source unless this
 //! module copies it.
@@ -47,7 +47,7 @@ use std::collections::{HashMap, HashSet};
 use nodedb_types::{DatabaseId, QualifiedCollection};
 
 use crate::control::security::catalog::auth_types::object_type;
-use crate::control::security::catalog::{StoredOwner, SystemCatalog};
+use crate::control::security::catalog::{StoredOwner, SystemCatalog, UNASSIGNED_OID};
 
 /// The collection names a clone stamps a descriptor for, per tenant.
 ///
@@ -181,6 +181,23 @@ fn copy_scoped_objects(
 ) -> crate::Result<()> {
     let source_id = source.as_u64();
     let target_id = target.as_u64();
+
+    for mut group in catalog.load_synonym_groups_in_database(source_id)? {
+        group.database_id = target_id;
+        catalog
+            .put_synonym_group(&group)
+            .map_err(|e| copy_err("synonym group", &group.name, target, e))?;
+    }
+
+    for mut custom_type in catalog.load_custom_types_in_database(source_id)? {
+        custom_type.database_id = target_id;
+        // The copy takes its own OID. A shared one holds only while both
+        // definitions match, and `ALTER TYPE ADD VALUE` ends that.
+        custom_type.oid = UNASSIGNED_OID;
+        catalog
+            .put_custom_type_assigning_oid(&custom_type)
+            .map_err(|e| copy_err("custom type", &custom_type.name, target, e))?;
+    }
 
     for mut trigger in catalog.load_triggers_for_database(source)? {
         trigger.database_id = target;
@@ -779,13 +796,9 @@ mod tests {
         }
     }
 
-    /// Synonym groups and custom types stay with the source here. Each needs
-    /// the in-memory registry and, for a group, the per-node FTS backend —
-    /// neither of which this module can reach. The clone handler proposes a
-    /// catalog entry per row instead, and the clone handler's own test covers
-    /// that they arrive.
+    /// Synonym groups and custom types commit with the clone's own entry.
     #[test]
-    fn synonym_groups_and_custom_types_stay_with_the_source() {
+    fn synonym_groups_and_custom_types_travel_to_the_target() {
         use crate::control::security::catalog::{
             CustomTypeDef, StoredCustomType, StoredSynonymGroup,
         };
@@ -821,16 +834,13 @@ mod tests {
             catalog
                 .get_synonym_group(TARGET.as_u64(), TENANT, "db_terms")
                 .expect("read target group")
-                .is_none(),
-            "a catalog-only copy would list a group whose expansion does nothing"
+                .is_some()
         );
-        assert!(
-            catalog
-                .get_custom_type(TARGET.as_u64(), TENANT, "mood")
-                .expect("read target type")
-                .is_none(),
-            "a catalog-only copy would leave the type unresolvable until restart"
-        );
+        let copied = catalog
+            .get_custom_type(TARGET.as_u64(), TENANT, "mood")
+            .expect("read target type")
+            .expect("type travels");
+        assert_ne!(copied.oid, 70_005, "the copy has its own OID");
         assert!(
             catalog
                 .get_synonym_group(SOURCE.as_u64(), TENANT, "db_terms")
