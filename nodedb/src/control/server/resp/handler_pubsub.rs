@@ -69,6 +69,7 @@ pub async fn handle_subscribe(
         .await;
     };
     let tenant_id = identity.tenant_id.as_u64();
+    let is_superuser = identity.is_superuser;
     if let Some(channel) = channels.iter().find(|channel| {
         state
             .ep_topic_registry
@@ -128,6 +129,14 @@ pub async fn handle_subscribe(
         };
         match received {
             Ok(message) => {
+                if state.emergency.is_locked_down() && !is_superuser {
+                    let _ = write_value(
+                        stream,
+                        RespValue::err("ERR emergency lockdown: connection closed"),
+                    )
+                    .await;
+                    break;
+                }
                 let msg = RespValue::array(vec![
                     RespValue::bulk_str("message"),
                     RespValue::bulk_str(&message.topic),
@@ -184,6 +193,7 @@ pub async fn handle_psubscribe(
     // Pattern matching needs a shared bus, but that bus remains isolated to
     // this database and tenant.
     let tenant_id = identity.tenant_id.as_u64();
+    let is_superuser = identity.is_superuser;
     let mut subscription = state
         .ep_topic_registry
         .subscribe_scope(DatabaseId::DEFAULT, tenant_id);
@@ -211,6 +221,14 @@ pub async fn handle_psubscribe(
         };
         match received {
             Ok(message) => {
+                if state.emergency.is_locked_down() && !is_superuser {
+                    let _ = write_value(
+                        stream,
+                        RespValue::err("ERR emergency lockdown: connection closed"),
+                    )
+                    .await;
+                    break;
+                }
                 let Some(pattern) = matching_topic_pattern(&message, tenant_id, &patterns) else {
                     continue;
                 };
@@ -363,6 +381,9 @@ fn authorize_channels<'a>(
     permission: Permission,
 ) -> Option<&'a AuthenticatedIdentity> {
     let identity = session.identity.as_ref()?;
+    if state.emergency.is_locked_down() && !identity.is_superuser {
+        return None;
+    }
     let emitter = ArcAuditEmitter(Arc::clone(&state.audit));
     session_permitted(
         Some(identity),

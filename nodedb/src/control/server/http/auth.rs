@@ -102,6 +102,7 @@ pub async fn resolve_identity(
 ) -> Result<AuthenticatedIdentity, ApiError> {
     let (identity, _) = resolve_credentials_unchecked(headers, state, peer_addr).await?;
     enforce_transport_policy(state, &identity, transport, peer_addr)?;
+    session_auth::check_lockdown(&state.shared, &identity, peer_addr)?;
     Ok(identity)
 }
 
@@ -224,6 +225,7 @@ pub(crate) async fn resolve_auth_parts(
 ) -> Result<(AuthenticatedIdentity, Option<VerifiedBearer>), ApiError> {
     let (identity, bearer) = resolve_credentials_unchecked(headers, state, peer_addr).await?;
     enforce_transport_policy(state, &identity, transport, peer_addr)?;
+    session_auth::check_lockdown(&state.shared, &identity, peer_addr)?;
     Ok((identity, bearer))
 }
 

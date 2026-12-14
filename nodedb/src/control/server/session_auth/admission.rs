@@ -47,6 +47,7 @@ pub fn check_request_admission(
     let database_id: DatabaseId = scope.database_id();
     super::admitted_database::note(database_id);
     check_blacklist(state, scope.identity(), peer_addr)?;
+    super::lockdown_guard::check_lockdown(state, scope.identity(), peer_addr)?;
     check_account_status_for_operation(
         state,
         scope.identity(),
@@ -82,6 +83,7 @@ pub fn check_blacklist_and_status(
 
     super::admitted_database::note(scope.database_id());
     check_blacklist(state, scope.identity(), peer_addr)?;
+    super::lockdown_guard::check_lockdown(state, scope.identity(), peer_addr)?;
     check_account_status_for_operation(
         state,
         scope.identity(),
@@ -110,6 +112,7 @@ pub fn check_write_admission(
 
     super::admitted_database::note(scope.database_id());
     check_blacklist(state, scope.identity(), peer_addr)?;
+    super::lockdown_guard::check_lockdown(state, scope.identity(), peer_addr)?;
     check_account_status_for_operation(state, scope.identity(), scope.auth(), peer_addr, "write")?;
     check_api_key_scope_admission(scope.identity(), "write")?;
     check_risk(state, scope.identity(), scope.auth(), peer_addr)?;

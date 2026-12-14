@@ -45,7 +45,7 @@ const FEATURE_NOT_SUPPORTED: &str = "0A000";
 /// Re-validate an authenticated identity before delivering an event on an open
 /// change feed, returning the current live identity or `None` to halt delivery.
 ///
-/// Enforces user blacklist, account/org suspension, OIDC bearer token expiry,
+/// Enforces the emergency lockdown, user blacklist, account/org suspension, OIDC bearer token expiry,
 /// API key validity, and live role/database-grant resolution from the credential
 /// store. Preserves a superuser's active `SET TENANT` override across refresh.
 pub fn current_delivery_identity(
@@ -54,6 +54,11 @@ pub fn current_delivery_identity(
 ) -> Option<AuthenticatedIdentity> {
     if identity.is_internal_service() {
         return Some(identity.clone());
+    }
+
+    // An emergency lockdown ends every feed a non-superuser holds open.
+    if state.emergency.is_locked_down() && !identity.is_superuser {
+        return None;
     }
 
     let entry_id = user_entry_id(identity.user_id, &identity.username);

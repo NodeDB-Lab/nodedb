@@ -47,6 +47,19 @@ pub(super) async fn handle_frame(ws: &mut Ws, ctx: InboundCtx<'_>, frame: &SyncF
         session_id,
     } = ctx;
 
+    // An emergency lockdown ends the session of any identity that is not a
+    // superuser, before a frame reaches a handler.
+    if let (Some(shared), Some(identity)) = (shared.as_ref(), session.identity.as_ref())
+        && crate::control::server::session_auth::check_lockdown(
+            shared,
+            identity,
+            &session.device_metadata.remote_addr,
+        )
+        .is_err()
+    {
+        return Flow::Break;
+    }
+
     // Shape frames read collection data, so they require an authenticated
     // session exactly as the engine and CRDT frames below do.
     // `handle_shape_subscribe_async` refuses without an identity too, but the
