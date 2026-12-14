@@ -308,8 +308,17 @@ async fn two_party_auth_enforced_for_impersonation_and_drop_tenant_with_two_supe
         .exec("IMPERSONATE AUTH USER 'bob'")
         .await
         .expect_err("first impersonation approval must be pending");
-    assert!(err1.contains("42000"), "expected SQLSTATE 42000, got: {err1}");
-    assert!(server.shared.impersonation.get_impersonation(&su1_id).is_none());
+    assert!(
+        err1.contains("42000"),
+        "expected SQLSTATE 42000, got: {err1}"
+    );
+    assert!(
+        server
+            .shared
+            .impersonation
+            .get_impersonation(&su1_id)
+            .is_none()
+    );
 
     // Repeating by the same superuser remains pending (42000).
     let err_repeat = server
@@ -320,7 +329,13 @@ async fn two_party_auth_enforced_for_impersonation_and_drop_tenant_with_two_supe
         err_repeat.contains("42000"),
         "expected SQLSTATE 42000, got: {err_repeat}"
     );
-    assert!(server.shared.impersonation.get_impersonation(&su1_id).is_none());
+    assert!(
+        server
+            .shared
+            .impersonation
+            .get_impersonation(&su1_id)
+            .is_none()
+    );
 
     // Second distinct superuser completes the two-party approval.
     su2_client

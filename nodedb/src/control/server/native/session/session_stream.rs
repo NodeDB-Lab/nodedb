@@ -484,13 +484,9 @@ mod tests {
             read_vshards: crate::types::ReadShards::new(),
         });
 
-        let frames = run_emit_with_redaction(
-            vec![batch(0, 5), corrupt_batch],
-            usize::MAX,
-            state,
-            None,
-        )
-        .await;
+        let frames =
+            run_emit_with_redaction(vec![batch(0, 5), corrupt_batch], usize::MAX, state, None)
+                .await;
 
         assert_eq!(frames.len(), 2, "one Partial frame plus terminal Error");
         assert_eq!(frames[0].status, ResponseStatus::Partial);
