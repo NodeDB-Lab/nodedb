@@ -245,12 +245,12 @@ fn collect_function_args(
     scope: &ColumnScope<'_>,
 ) -> Result<Vec<SqlExpr>> {
     if let Some(treatment) = &func.null_treatment {
-        return Err(SqlError::Unsupported {
+        return Err(SqlError::FeatureNotSupported {
             detail: format!("{treatment} modifier in function '{name}()' is not supported"),
         });
     }
     if !func.within_group.is_empty() {
-        return Err(SqlError::Unsupported {
+        return Err(SqlError::FeatureNotSupported {
             detail: format!("WITHIN GROUP clause in function '{name}()' is not supported"),
         });
     }
@@ -261,7 +261,7 @@ fn collect_function_args(
         }),
         ast::FunctionArguments::List(arg_list) => {
             if let Some(clause) = arg_list.clauses.first() {
-                return Err(SqlError::Unsupported {
+                return Err(SqlError::FeatureNotSupported {
                     detail: format!(
                         "argument clause '{clause}' in function '{name}()' is not supported"
                     ),
@@ -295,7 +295,7 @@ fn collect_function_args(
                         parsed.push(convert_expr_depth(e, depth, scope)?);
                     }
                     other => {
-                        return Err(SqlError::Unsupported {
+                        return Err(SqlError::FeatureNotSupported {
                             detail: format!("argument form in function '{name}()': {other:?}"),
                         });
                     }
@@ -528,11 +528,11 @@ mod tests {
         ] {
             let func = pg_func(sql);
             let mut depth = 0;
-            let err = convert_function_depth(&func, &mut depth, &ColumnScope::Unchecked)
-                .unwrap_err();
+            let err =
+                convert_function_depth(&func, &mut depth, &ColumnScope::Unchecked).unwrap_err();
             assert!(
-                matches!(err, SqlError::Unsupported { .. }),
-                "{sql}: expected SqlError::Unsupported, got {err:?}"
+                matches!(err, SqlError::FeatureNotSupported { .. }),
+                "{sql}: expected SqlError::FeatureNotSupported, got {err:?}"
             );
         }
 
@@ -555,8 +555,8 @@ mod tests {
         let func = function_ast("SELECT upper(x) IGNORE NULLS");
         let mut depth = 0;
         let err = convert_function_depth(&func, &mut depth, &ColumnScope::Unchecked).unwrap_err();
-        let SqlError::Unsupported { detail } = err else {
-            panic!("expected Unsupported, got {err:?}");
+        let SqlError::FeatureNotSupported { detail } = err else {
+            panic!("expected FeatureNotSupported, got {err:?}");
         };
         assert_eq!(
             detail,
@@ -569,8 +569,8 @@ mod tests {
         let func = function_ast("SELECT upper(x) WITHIN GROUP (ORDER BY x)");
         let mut depth = 0;
         let err = convert_function_depth(&func, &mut depth, &ColumnScope::Unchecked).unwrap_err();
-        let SqlError::Unsupported { detail } = err else {
-            panic!("expected Unsupported, got {err:?}");
+        let SqlError::FeatureNotSupported { detail } = err else {
+            panic!("expected FeatureNotSupported, got {err:?}");
         };
         assert_eq!(
             detail,

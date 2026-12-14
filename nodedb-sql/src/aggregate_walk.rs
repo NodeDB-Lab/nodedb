@@ -311,7 +311,7 @@ fn function_args_and_distinct(
     scope: &TableScope,
 ) -> Result<(Vec<SqlExpr>, bool)> {
     if let Some(treatment) = &f.null_treatment {
-        return Err(SqlError::Unsupported {
+        return Err(SqlError::FeatureNotSupported {
             detail: format!(
                 "{treatment} modifier in aggregate function '{}()' is not supported",
                 function_name(f)
@@ -319,7 +319,7 @@ fn function_args_and_distinct(
         });
     }
     if !f.within_group.is_empty() {
-        return Err(SqlError::Unsupported {
+        return Err(SqlError::FeatureNotSupported {
             detail: format!(
                 "WITHIN GROUP clause in aggregate function '{}()' is not supported",
                 function_name(f)
@@ -329,7 +329,7 @@ fn function_args_and_distinct(
     let args = match &f.args {
         ast::FunctionArguments::None => return Ok((Vec::new(), false)),
         ast::FunctionArguments::Subquery(_) => {
-            return Err(SqlError::Unsupported {
+            return Err(SqlError::FeatureNotSupported {
                 detail: format!(
                     "subquery argument in aggregate function '{}()' is not supported",
                     function_name(f)
@@ -339,7 +339,7 @@ fn function_args_and_distinct(
         ast::FunctionArguments::List(args) => args,
     };
     if let Some(clause) = args.clauses.first() {
-        return Err(SqlError::Unsupported {
+        return Err(SqlError::FeatureNotSupported {
             detail: format!(
                 "argument clause '{clause}' in aggregate function '{}()' is not supported",
                 function_name(f)
@@ -357,7 +357,7 @@ fn function_args_and_distinct(
                 parsed.push(SqlExpr::Wildcard);
             }
             other => {
-                return Err(SqlError::Unsupported {
+                return Err(SqlError::FeatureNotSupported {
                     detail: format!(
                         "argument form in aggregate function '{}()': {other:?}",
                         function_name(f)
@@ -684,8 +684,8 @@ mod tests {
     fn refused_detail(sql: &str) -> String {
         let err =
             extract_aggregates(&first_expr(sql), "r", &functions(), &open_scope()).expect_err(sql);
-        let SqlError::Unsupported { detail } = err else {
-            panic!("expected Unsupported for {sql}, got {err:?}");
+        let SqlError::FeatureNotSupported { detail } = err else {
+            panic!("expected FeatureNotSupported for {sql}, got {err:?}");
         };
         detail
     }
@@ -762,16 +762,11 @@ mod tests {
             "SELECT SUM(t.*) FROM t",
             "SELECT SUM(x ORDER BY y) FROM t",
         ] {
-            let err = extract_aggregates(
-                &first_expr(sql),
-                "r",
-                &functions(),
-                &open_scope(),
-            )
-            .unwrap_err();
+            let err =
+                extract_aggregates(&first_expr(sql), "r", &functions(), &open_scope()).unwrap_err();
             assert!(
-                matches!(err, SqlError::Unsupported { .. }),
-                "{sql}: expected SqlError::Unsupported, got {err:?}"
+                matches!(err, SqlError::FeatureNotSupported { .. }),
+                "{sql}: expected SqlError::FeatureNotSupported, got {err:?}"
             );
         }
 
@@ -780,7 +775,8 @@ mod tests {
             ast::Expr::Function(f) => f,
             other => panic!("expected Function, got {other:?}"),
         };
-        let ast::Statement::Query(subq) = parse_sql("SELECT 1").unwrap().into_iter().next().unwrap()
+        let ast::Statement::Query(subq) =
+            parse_sql("SELECT 1").unwrap().into_iter().next().unwrap()
         else {
             panic!("expected Query");
         };
@@ -793,8 +789,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, SqlError::Unsupported { .. }),
-            "expected SqlError::Unsupported for FunctionArguments::Subquery, got {err:?}"
+            matches!(err, SqlError::FeatureNotSupported { .. }),
+            "expected SqlError::FeatureNotSupported for FunctionArguments::Subquery, got {err:?}"
         );
     }
 }
