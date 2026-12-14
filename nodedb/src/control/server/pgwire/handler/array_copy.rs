@@ -287,7 +287,15 @@ pub(super) async fn finish_array_copy(
     sessions: &SessionStore,
     session_id: SessionId,
     pending: ArrayCopyPending,
+    peer_addr: &str,
 ) -> PgWireResult<u64> {
+    // The lockdown can start after the COPY opened and before it ends.
+    if let Err(e) =
+        crate::control::server::session_auth::check_lockdown(state, &pending.identity, peer_addr)
+    {
+        pending.rollback().await;
+        return Err(super::super::types::error_to_pg(&e));
+    }
     let ArrayCopyPending {
         identity,
         database_id,

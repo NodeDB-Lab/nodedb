@@ -59,6 +59,10 @@ pub(super) async fn reload_registries(
 ) -> crate::Result<()> {
     let catalog = shared.credentials.catalog();
 
+    // The lockdown row loads first: an error in a later registry must not
+    // leave a node open that the cluster has locked.
+    shared.emergency.reload_from_catalog(catalog);
+
     // Auth and tenancy.
     credential::repair_credentials(&shared.credentials, catalog)?;
     api_keys::repair_api_keys(&shared.api_keys, catalog)?;
@@ -66,9 +70,6 @@ pub(super) async fn reload_registries(
     permissions::repair_permissions(&shared.permissions, catalog)?;
     rls_policy::repair_rls_policies(&shared.rls, catalog)?;
     redaction_policy::repair_redaction_policies(&shared.redaction, catalog)?;
-    // The lockdown row loads first: an error in a later registry must not
-    // leave a node open that the cluster has locked.
-    shared.emergency.reload_from_catalog(catalog);
     shared.blacklist.clear_and_reload(catalog)?;
     // An image carries a ban as finished state, so no post-apply ended the
     // banned sessions on this node.
