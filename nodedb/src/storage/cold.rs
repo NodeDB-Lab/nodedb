@@ -302,58 +302,67 @@ impl ColdStorage {
     }
 }
 
-/// One record batch of `rows`, typed by the schema of the first row. A field
-/// a later row lacks is null.
+/// One record batch of `rows`: `_id`, then one nullable column per field of
+/// any row. A field a row lacks is null.
 fn rows_to_batch(rows: &[(String, serde_json::Value)]) -> crate::Result<RecordBatch> {
-    let Some((_, first)) = rows.first() else {
+    if rows.is_empty() {
         return Err(crate::Error::BadRequest {
             detail: "no rows to encode".into(),
         });
-    };
-    let first_obj = first.as_object().ok_or_else(|| crate::Error::ColdStorage {
-        detail: "first row is not an object".into(),
-    })?;
-    let schema = Arc::new(infer_schema(first_obj));
-
-    let field_names: Vec<String> = first_obj.keys().cloned().collect();
+    }
     let mut ids: Vec<String> = Vec::with_capacity(rows.len());
-    let mut columns: Vec<Vec<serde_json::Value>> =
-        vec![Vec::with_capacity(rows.len()); field_names.len()];
+    let mut objects = Vec::with_capacity(rows.len());
+    let mut field_names: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (doc_id, data) in rows {
-        ids.push(doc_id.clone());
-        let obj = data.as_object();
-        for (column, name) in columns.iter_mut().zip(&field_names) {
-            let val = obj
-                .and_then(|o| o.get(name))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            column.push(val);
+        let object = data.as_object().ok_or_else(|| crate::Error::ColdStorage {
+            detail: format!("row '{doc_id}' is not an object"),
+        })?;
+        for name in object.keys() {
+            if seen.insert(name.as_str()) {
+                field_names.push(name.clone());
+            }
         }
+        ids.push(doc_id.clone());
+        objects.push(object);
     }
 
+    let mut fields = vec![Field::new("_id", DataType::Utf8, false)];
     let mut arrays: Vec<ArrayRef> = vec![Arc::new(StringArray::from(ids))];
-    for (field, values) in schema.fields().iter().skip(1).zip(&columns) {
-        arrays.push(column_array(field.data_type(), values));
+    for name in &field_names {
+        let values: Vec<serde_json::Value> = objects
+            .iter()
+            .map(|object| object.get(name).cloned().unwrap_or(serde_json::Value::Null))
+            .collect();
+        let data_type = column_type(&values);
+        arrays.push(column_array(&data_type, &values));
+        fields.push(Field::new(name, data_type, true));
     }
-    RecordBatch::try_new(schema, arrays).map_err(|e| crate::Error::ColdStorage {
-        detail: format!("build RecordBatch: {e}"),
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|e| {
+        crate::Error::ColdStorage {
+            detail: format!("build RecordBatch: {e}"),
+        }
     })
 }
 
-/// The Arrow schema of a row: `_id` first, then one nullable column per field
-/// of `first_obj`. An integer is `Int64`, any other number `Float64`, and
-/// every other value `Utf8`.
-fn infer_schema(first_obj: &serde_json::Map<String, serde_json::Value>) -> Schema {
-    let mut fields = vec![Field::new("_id", DataType::Utf8, false)];
-    for (key, value) in first_obj {
-        let dt = match value {
+/// The type that holds every non-null value of a column: `Int64` for
+/// integers, `Float64` for integers beside floats, `Utf8` for anything else
+/// and for an all-null column.
+fn column_type(values: &[serde_json::Value]) -> DataType {
+    let mut widest = None;
+    for value in values {
+        let next = match value {
+            serde_json::Value::Null => continue,
             serde_json::Value::Number(n) if n.is_i64() => DataType::Int64,
-            serde_json::Value::Number(_) => DataType::Float64,
-            _ => DataType::Utf8,
+            serde_json::Value::Number(n) if n.is_f64() => DataType::Float64,
+            _ => return DataType::Utf8,
         };
-        fields.push(Field::new(key, dt, true));
+        widest = match widest {
+            Some(DataType::Float64) => Some(DataType::Float64),
+            _ => Some(next),
+        };
     }
-    Schema::new(fields)
+    widest.unwrap_or(DataType::Utf8)
 }
 
 /// One Arrow column of `values` as `data_type`. A value that does not fit the
@@ -487,5 +496,22 @@ mod tests {
         };
         assert_ne!(kms_no_key, kms_with_key);
         assert_ne!(kms_no_key, SseMode::Aes256);
+    }
+
+    #[test]
+    fn schema_covers_every_row() {
+        let rows = vec![
+            ("d1".into(), serde_json::json!({"n": 1, "s": null})),
+            (
+                "d2".into(),
+                serde_json::json!({"n": 2.5, "s": 7, "late": "x"}),
+            ),
+        ];
+        let batch = rows_to_batch(&rows).unwrap();
+        let schema = batch.schema();
+        let type_of = |name: &str| schema.field_with_name(name).unwrap().data_type().clone();
+        assert_eq!(type_of("n"), DataType::Float64);
+        assert_eq!(type_of("s"), DataType::Int64);
+        assert_eq!(type_of("late"), DataType::Utf8);
     }
 }
