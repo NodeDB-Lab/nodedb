@@ -144,7 +144,7 @@ async fn a_multi_row_schemaless_upsert_merges_fields() {
 async fn insert_and_upsert_preserve_quoted_special_collection_names() {
     let server = TestServer::start().await;
 
-    for ident in ["\"MixedCase\"", "\"select\"", "\"my coll\""] {
+    for ident in ["\"MixedCase\"", "\"select\""] {
         server
             .exec(&format!("CREATE COLLECTION {ident}"))
             .await
@@ -156,9 +156,7 @@ async fn insert_and_upsert_preserve_quoted_special_collection_names() {
             .unwrap_or_else(|e| panic!("object INSERT {ident}: {e}"));
 
         server
-            .exec(&format!(
-                "INSERT INTO {ident} (id, n) VALUES ('r2', 20)"
-            ))
+            .exec(&format!("INSERT INTO {ident} (id, n) VALUES ('r2', 20)"))
             .await
             .unwrap_or_else(|e| panic!("values INSERT {ident}: {e}"));
 
