@@ -248,8 +248,16 @@ pub(super) async fn try_string(
     }
     let arm = classify(sql, upper)?;
     Some(match arm {
-        Arm::WeightedPick => weighted_pick::weighted_pick(state, identity, database_id, sql).await,
-        Arm::RateCheck => rate_gate::rate_check(state, identity, sql).await,
+        Arm::WeightedPick => {
+            weighted_pick::weighted_pick_with_mode(state, identity, database_id, sql, read_only)
+                .await
+        }
+        Arm::RateCheck => {
+            if read_only {
+                return Some(Err(read_only_ddl_error("rate_check()")));
+            }
+            rate_gate::rate_check(state, identity, sql).await
+        }
         Arm::RateRemaining => rate_gate::rate_remaining(state, identity, sql).await,
         Arm::RateReset => rate_gate::rate_reset(state, identity, sql).await,
         Arm::Transfer => {
