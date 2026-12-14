@@ -116,7 +116,7 @@ async fn handle_blacklist_user(
 
     let user_id = parts[3].trim_matches('\'');
 
-    let expires_at = extract_until(parts);
+    let expires_at = extract_until(parts)?;
     let reason = extract_reason(parts).unwrap_or("admin blacklist".into());
 
     // WITH KILL SESSIONS ends the sessions on every node when the entry
@@ -154,7 +154,7 @@ async fn handle_blacklist_ip(
     }
 
     let addr = parts[2].trim_matches('\'');
-    let expires_at = extract_until(parts);
+    let expires_at = extract_until(parts)?;
     let reason = extract_reason(parts).unwrap_or("admin blacklist".into());
 
     // WITH KILL SESSIONS ends the sessions the entry refuses, on every node
@@ -352,18 +352,46 @@ pub fn show_blacklist(
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
 
-/// Extract UNTIL timestamp from parts. Returns 0 (permanent) if not present.
-fn extract_until(parts: &[&str]) -> u64 {
-    parts
-        .iter()
-        .position(|p| p.to_uppercase() == "UNTIL")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| {
-            let s = s.trim_matches('\'');
-            // Try parsing as Unix timestamp first, then ISO 8601.
-            s.parse::<u64>().ok()
-        })
-        .unwrap_or(0)
+/// The `UNTIL` expiry in epoch seconds, or 0 (permanent) with no `UNTIL`.
+///
+/// Accepts epoch seconds or an ISO 8601 timestamp. Any other value is refused,
+/// because 0 makes the entry permanent.
+fn extract_until(parts: &[&str]) -> Result<u64, DdlError> {
+    // A keyword inside a quoted reason is text, not a clause.
+    let mut quotes = 0;
+    let at = parts.iter().position(|p| {
+        let keyword = quotes % 2 == 0 && p.eq_ignore_ascii_case("UNTIL");
+        quotes += p.matches('\'').count();
+        keyword
+    });
+    let Some(at) = at else {
+        return Ok(0);
+    };
+    let rest = &parts[at + 1..];
+    let first = rest
+        .first()
+        .ok_or_else(|| err("42601", "UNTIL requires a timestamp"))?;
+    // A quoted timestamp with a space spans two tokens or more.
+    let mut value = (*first).to_string();
+    if first.starts_with('\'') {
+        let mut tokens = rest.iter().skip(1);
+        while value.len() < 2 || !value.ends_with('\'') {
+            let next = tokens
+                .next()
+                .ok_or_else(|| err("42601", "unterminated UNTIL timestamp"))?;
+            value.push(' ');
+            value.push_str(next);
+        }
+    }
+    let value = value.trim_matches('\'');
+    let seconds = match value.parse::<u64>() {
+        Ok(seconds) => Some(seconds),
+        Err(_) => nodedb_types::NdbDateTime::parse(value)
+            .and_then(|at| u64::try_from(at.micros / 1_000_000).ok()),
+    };
+    seconds
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| err("22007", format!("invalid UNTIL timestamp: {value}")))
 }
 
 /// Extract REASON string from parts.
@@ -381,5 +409,32 @@ fn extract_reason(parts: &[&str]) -> Option<String> {
         None
     } else {
         Some(rest.join(" ").trim_matches('\'').to_string())
+    }
+}
+
+#[cfg(test)]
+mod until_tests {
+    use super::extract_until;
+
+    fn until(statement: &str) -> Result<u64, String> {
+        let parts: Vec<&str> = statement.split_whitespace().collect();
+        extract_until(&parts).map_err(|e| e.sqlstate.to_string())
+    }
+
+    #[test]
+    fn reads_epoch_seconds_and_iso_8601() {
+        assert_eq!(until("REASON 'spam'"), Ok(0));
+        assert_eq!(until("UNTIL 1700000000 REASON 'x'"), Ok(1_700_000_000));
+        assert_eq!(until("UNTIL '1970-01-02T00:00:00Z'"), Ok(86_400));
+        assert_eq!(until("UNTIL '1970-01-02 00:00:00' REASON 'x'"), Ok(86_400));
+        assert_eq!(until("REASON 'wait until monday'"), Ok(0));
+    }
+
+    #[test]
+    fn a_bad_timestamp_is_not_a_permanent_ban() {
+        for statement in ["UNTIL '0'", "UNTIL 'tomorrow'", "UNTIL '-5'"] {
+            assert_eq!(until(statement), Err("22007".into()), "{statement}");
+        }
+        assert_eq!(until("UNTIL"), Err("42601".into()));
     }
 }
