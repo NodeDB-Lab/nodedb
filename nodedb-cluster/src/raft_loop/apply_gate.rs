@@ -99,6 +99,16 @@ impl GroupApplyGates {
         }
     }
 
+    /// Exclusive hold of `group_id`'s gate without waiting. `None` while an
+    /// apply or an install holds it.
+    pub fn try_install(self: &Arc<Self>, group_id: u64) -> Option<InstallPermit> {
+        let guard = self.gate(group_id).try_write_owned().ok()?;
+        Some(InstallPermit {
+            guard: Some(guard),
+            gates: Arc::clone(self),
+        })
+    }
+
     /// A receiver whose value changes each time an install releases a gate.
     pub fn subscribe_released(&self) -> watch::Receiver<u64> {
         self.released.subscribe()
@@ -168,6 +178,18 @@ mod tests {
 
         let permit = gates.try_apply(1).expect("released gate admits");
         assert_eq!(permit.installed_through(), 9);
+    }
+
+    #[tokio::test]
+    async fn an_exclusive_hold_is_refused_while_an_apply_runs() {
+        let gates = Arc::new(GroupApplyGates::new());
+        gates.mount(1);
+        let apply = gates.try_apply(1).expect("open gate admits");
+        assert!(gates.try_install(1).is_none(), "an apply holds the gate");
+        drop(apply);
+        let hold = gates.try_install(1).expect("free gate");
+        assert!(gates.try_apply(1).is_none(), "the hold excludes appliers");
+        drop(hold);
     }
 
     #[tokio::test]
