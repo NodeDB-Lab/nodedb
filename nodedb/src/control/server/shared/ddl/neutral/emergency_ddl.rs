@@ -161,7 +161,10 @@ pub async fn emergency_unlock(
         let Some(key) = recovery_key_argument(parts) else {
             return Err(err("42601", "syntax: EMERGENCY UNLOCK [WITH KEY '<key>']"));
         };
-        return super::emergency_recovery::unlock_with_key(state, identity, key).await;
+        return Box::pin(super::emergency_recovery::unlock_with_key(
+            state, identity, key,
+        ))
+        .await;
     }
     if state.emergency.settings().unlock_requires == UnlockRequires::SuperuserAndRecoveryKey {
         return Err(err(

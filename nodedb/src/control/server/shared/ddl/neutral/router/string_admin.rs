@@ -233,9 +233,15 @@ pub(super) async fn try_string(
         Arm::AlterTenant => tenant::alter_tenant(state, identity, database_id, &parts).await,
         Arm::DropTenant => tenant::drop_tenant(state, identity, &parts).await,
         Arm::PurgeTenant => tenant::purge_tenant(state, identity, database_id, &parts).await,
-        Arm::EmergencyLockdown => emergency_ddl::emergency_lockdown(state, identity, &parts).await,
-        Arm::EmergencyUnlock => emergency_ddl::emergency_unlock(state, identity, &parts).await,
-        Arm::EmergencySetRecoveryKey => emergency_recovery::set_recovery_key(state, identity).await,
+        Arm::EmergencyLockdown => {
+            Box::pin(emergency_ddl::emergency_lockdown(state, identity, &parts)).await
+        }
+        Arm::EmergencyUnlock => {
+            Box::pin(emergency_ddl::emergency_unlock(state, identity, &parts)).await
+        }
+        Arm::EmergencySetRecoveryKey => {
+            Box::pin(emergency_recovery::set_recovery_key(state, identity)).await
+        }
         Arm::ShowEmergency => emergency_status::show_emergency(state, identity),
         Arm::BulkBlacklist => emergency_ddl::bulk_blacklist(state, identity, &parts).await,
         Arm::AlterSystem => system_ddl::alter_system(state, identity, &parts),
