@@ -62,7 +62,7 @@ pub async fn create_topic(
                 .split('\'')
                 .next()
                 .unwrap_or("");
-            retention.max_age_secs = parse_duration_secs(val);
+            retention.max_age_secs = parse_duration_secs(val)?;
         }
     }
 
@@ -109,20 +109,61 @@ pub async fn create_topic(
 }
 
 /// Parse a human-friendly duration string into seconds.
-fn parse_duration_secs(s: &str) -> u64 {
-    let s = s.trim().to_lowercase();
-    if let Some(h) = s.strip_suffix("hour").or_else(|| s.strip_suffix("hours")) {
-        return h.trim().parse::<u64>().unwrap_or(1) * 3600;
-    }
-    if let Some(m) = s
-        .strip_suffix("minute")
-        .or_else(|| s.strip_suffix("minutes"))
+fn parse_duration_secs(s: &str) -> Result<u64, DdlError> {
+    let trimmed = s.trim();
+    let lower = trimmed.to_lowercase();
+    let (num_str, factor) = if let Some(h) = lower
+        .strip_suffix("hours")
+        .or_else(|| lower.strip_suffix("hour"))
     {
-        return m.trim().parse::<u64>().unwrap_or(1) * 60;
+        (h.trim(), 3_600u64)
+    } else if let Some(m) = lower
+        .strip_suffix("minutes")
+        .or_else(|| lower.strip_suffix("minute"))
+    {
+        (m.trim(), 60u64)
+    } else if let Some(d) = lower
+        .strip_suffix("days")
+        .or_else(|| lower.strip_suffix("day"))
+    {
+        (d.trim(), 86_400u64)
+    } else {
+        (lower.as_str(), 1u64)
+    };
+    let n: u64 = num_str.parse().map_err(|_| {
+        DdlError::new("42601", format!("invalid retention duration: '{trimmed}'"))
+    })?;
+    n.checked_mul(factor).ok_or_else(|| {
+        DdlError::new(
+            "42601",
+            format!("retention duration overflows u64 seconds: '{trimmed}'"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_duration_secs;
+
+    #[test]
+    fn parse_duration_secs_valid_and_overflow() {
+        assert_eq!(parse_duration_secs("1 hour").unwrap(), 3_600);
+        assert_eq!(parse_duration_secs("2 hours").unwrap(), 7_200);
+        assert_eq!(parse_duration_secs("15 minutes").unwrap(), 900);
+        assert_eq!(parse_duration_secs("1 day").unwrap(), 86_400);
+        assert_eq!(parse_duration_secs("120").unwrap(), 120);
+
+        for bad in [
+            "5124095576030432 hours",
+            "18446744073709551615 hours",
+            "307445734561825861 minutes",
+            "18446744073709551615 minutes",
+            "213503982334602 days",
+            "18446744073709551615 days",
+            "not_a_duration",
+        ] {
+            let err = parse_duration_secs(bad).expect_err(bad);
+            assert_eq!(err.sqlstate, "42601", "unexpected sqlstate for {bad}");
+        }
     }
-    if let Some(d) = s.strip_suffix("day").or_else(|| s.strip_suffix("days")) {
-        return d.trim().parse::<u64>().unwrap_or(1) * 86_400;
-    }
-    // Try raw seconds.
-    s.parse::<u64>().unwrap_or(3_600)
 }
