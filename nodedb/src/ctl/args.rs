@@ -74,8 +74,12 @@ pub fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
         .map_err(|_| format!("bad duration number: {s}"))?;
     let secs = match unit {
         "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
+        "m" => n
+            .checked_mul(60)
+            .ok_or_else(|| format!("duration overflows u64 seconds: {s}"))?,
+        "h" => n
+            .checked_mul(3600)
+            .ok_or_else(|| format!("duration overflows u64 seconds: {s}"))?,
         other => return Err(format!("unknown duration unit {other:?} (expected s/m/h)")),
     };
     Ok(std::time::Duration::from_secs(secs))
@@ -135,5 +139,13 @@ mod tests {
         assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
         assert!(parse_duration("10x").is_err());
         assert!(parse_duration("10").is_err());
+    }
+
+    #[test]
+    fn duration_rejects_u64_overflow() {
+        assert!(parse_duration("307445734561825861m").is_err());
+        assert!(parse_duration("18446744073709551615m").is_err());
+        assert!(parse_duration("5124095576030432h").is_err());
+        assert!(parse_duration("18446744073709551615h").is_err());
     }
 }

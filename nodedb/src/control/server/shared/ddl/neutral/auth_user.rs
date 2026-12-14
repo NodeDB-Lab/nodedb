@@ -275,10 +275,10 @@ fn parse_duration_secs(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(n) = s.strip_suffix('d') {
         let n: u64 = n.parse().ok()?;
-        Some(n * 86_400)
+        n.checked_mul(86_400)
     } else if let Some(n) = s.strip_suffix('h') {
         let n: u64 = n.parse().ok()?;
-        Some(n * 3_600)
+        n.checked_mul(3_600)
     } else if let Some(n) = s.strip_suffix('s') {
         n.parse().ok()
     } else {
@@ -429,5 +429,28 @@ mod tests {
         assert!(cluster.state.auth_users.get(&key_t2).is_some());
 
         cluster.shutdown().await;
+    }
+
+    #[test]
+    fn parse_duration_secs_rejects_u64_overflow() {
+        assert_eq!(parse_duration_secs("90d"), Some(90 * 86_400));
+        assert_eq!(parse_duration_secs("24h"), Some(24 * 3_600));
+        assert_eq!(parse_duration_secs("3600s"), Some(3_600));
+        assert_eq!(parse_duration_secs("42"), Some(42));
+
+        // Exact boundary and first overflowing values for days and hours.
+        assert_eq!(
+            parse_duration_secs("213503982334601d"),
+            Some(213_503_982_334_601 * 86_400)
+        );
+        assert_eq!(parse_duration_secs("213503982334602d"), None);
+        assert_eq!(parse_duration_secs("18446744073709551615d"), None);
+
+        assert_eq!(
+            parse_duration_secs("5124095576030431h"),
+            Some(5_124_095_576_030_431 * 3_600)
+        );
+        assert_eq!(parse_duration_secs("5124095576030432h"), None);
+        assert_eq!(parse_duration_secs("18446744073709551615h"), None);
     }
 }
