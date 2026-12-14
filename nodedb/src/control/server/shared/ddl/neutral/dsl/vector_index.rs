@@ -172,16 +172,6 @@ pub async fn create_vector_index(
         ));
     }
 
-    crate::control::server::shared::ddl::owner::propose_owner(
-        state,
-        IndexKind::Vector.owner_object_type(),
-        database_id.as_u64(),
-        tenant_id,
-        index_name,
-        &identity.username,
-    )
-    .await?;
-
     let set_params_plan = PhysicalPlan::Vector(VectorOp::SetParams {
         collection: nodedb_types::QualifiedCollection::new(database_id, collection),
         field_name: field_name.clone(),
@@ -229,6 +219,16 @@ pub async fn create_vector_index(
         )
         .await?;
     }
+
+    crate::control::server::shared::ddl::owner::propose_owner(
+        state,
+        IndexKind::Vector.owner_object_type(),
+        database_id.as_u64(),
+        tenant_id,
+        index_name,
+        &identity.username,
+    )
+    .await?;
 
     // Only now make it durable. The replicated catalog row re-registers the
     // index at boot via `seed_vector_index_params`, and each node's post-apply
