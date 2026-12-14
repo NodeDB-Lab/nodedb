@@ -10,7 +10,7 @@
 
 use nodedb_types::Value;
 
-use crate::bridge::expr_eval::SqlExpr;
+use crate::bridge::expr_eval::{BinaryOp, SqlExpr};
 use crate::control::sequence::SequenceAccess;
 
 /// Resolve every sequence accessor call in `expr` against `row`, returning
@@ -26,6 +26,27 @@ pub(crate) fn resolve_accessors(
         | SqlExpr::Literal(_)
         | SqlExpr::OldColumn(_)
         | SqlExpr::ExcludedColumn(_) => Ok(expr.clone()),
+        // An operand, branch or item the result does not depend on keeps its
+        // accessors unrun. A value read to decide that stays as a literal, so
+        // it is computed once.
+        SqlExpr::BinaryOp {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => {
+            let left = resolve_accessors(left, row, access, crs)?.eval(row, crs)?;
+            if matches!(
+                (op, &left),
+                (BinaryOp::And, Value::Bool(false)) | (BinaryOp::Or, Value::Bool(true))
+            ) {
+                return Ok(SqlExpr::Literal(left));
+            }
+            Ok(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Literal(left)),
+                op: *op,
+                right: Box::new(resolve_accessors(right, row, access, crs)?),
+            })
+        }
         SqlExpr::BinaryOp { left, op, right } => Ok(SqlExpr::BinaryOp {
             left: Box::new(resolve_accessors(left, row, access, crs)?),
             op: *op,
@@ -53,20 +74,31 @@ pub(crate) fn resolve_accessors(
             operand,
             when_thens,
             else_expr,
-        } => Ok(SqlExpr::Case {
-            operand: resolve_boxed(operand.as_deref(), row, access, crs)?,
-            when_thens: when_thens
-                .iter()
-                .map(|(when, then)| {
-                    Ok((
-                        resolve_accessors(when, row, access, crs)?,
-                        resolve_accessors(then, row, access, crs)?,
-                    ))
-                })
-                .collect::<crate::Result<Vec<_>>>()?,
-            else_expr: resolve_boxed(else_expr.as_deref(), row, access, crs)?,
-        }),
-        SqlExpr::Coalesce(items) => Ok(SqlExpr::Coalesce(resolve_list(items, row, access, crs)?)),
+        } => {
+            let operand = match operand {
+                Some(operand) => Some(Box::new(SqlExpr::Literal(
+                    resolve_accessors(operand, row, access, crs)?.eval(row, crs)?,
+                ))),
+                None => None,
+            };
+            for (when, then) in when_thens {
+                let when = resolve_accessors(when, row, access, crs)?.eval(row, crs)?;
+                // The evaluator decides the match, over this arm alone.
+                let probe = SqlExpr::Case {
+                    operand: operand.clone(),
+                    when_thens: vec![(SqlExpr::Literal(when), SqlExpr::Literal(Value::Bool(true)))],
+                    else_expr: None,
+                };
+                if probe.eval(row, crs)? == Value::Bool(true) {
+                    return resolve_accessors(then, row, access, crs);
+                }
+            }
+            match else_expr {
+                Some(else_expr) => resolve_accessors(else_expr, row, access, crs),
+                None => Ok(SqlExpr::Literal(Value::Null)),
+            }
+        }
+        SqlExpr::Coalesce(items) => first_non_null(items, row, access, crs),
         SqlExpr::NullIf(left, right) => Ok(SqlExpr::NullIf(
             Box::new(resolve_accessors(left, row, access, crs)?),
             Box::new(resolve_accessors(right, row, access, crs)?),
@@ -75,6 +107,9 @@ pub(crate) fn resolve_accessors(
             expr: Box::new(resolve_accessors(expr, row, access, crs)?),
             negated: *negated,
         }),
+        SqlExpr::Function { name, args } if name.eq_ignore_ascii_case("coalesce") => {
+            first_non_null(args, row, access, crs)
+        }
         SqlExpr::Function { name, args } => {
             let args = resolve_list(args, row, access, crs)?;
             let lowered = name.to_ascii_lowercase();
@@ -102,14 +137,20 @@ pub(crate) fn resolve_accessors(
     }
 }
 
-fn resolve_boxed(
-    expr: Option<&SqlExpr>,
+/// `COALESCE` over `items`, resolving no item after the first non-null one.
+fn first_non_null(
+    items: &[SqlExpr],
     row: &Value,
     access: &dyn SequenceAccess,
     crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<Option<Box<SqlExpr>>> {
-    expr.map(|e| resolve_accessors(e, row, access, crs).map(Box::new))
-        .transpose()
+) -> crate::Result<SqlExpr> {
+    for item in items {
+        let value = resolve_accessors(item, row, access, crs)?.eval(row, crs)?;
+        if value != Value::Null {
+            return Ok(SqlExpr::Literal(value));
+        }
+    }
+    Ok(SqlExpr::Literal(Value::Null))
 }
 
 fn resolve_list(
@@ -404,10 +445,10 @@ mod tests {
     #[test]
     fn other_functions_and_leaves_pass_through_with_resolved_arguments() {
         let access = FakeAccess::new();
-        let expr = SqlExpr::Coalesce(vec![
-            SqlExpr::Column("x".to_string()),
-            call("abs", vec![call("nextval", vec![text("s")])]),
-        ]);
+        let expr = SqlExpr::NullIf(
+            Box::new(SqlExpr::Column("x".to_string())),
+            Box::new(call("abs", vec![call("nextval", vec![text("s")])])),
+        );
         let out = resolve_accessors(
             &expr,
             &row(),
@@ -417,10 +458,40 @@ mod tests {
         .expect("resolve");
         assert_eq!(
             out,
-            SqlExpr::Coalesce(vec![
-                SqlExpr::Column("x".to_string()),
-                call("abs", vec![SqlExpr::Literal(Value::Integer(1))]),
-            ])
+            SqlExpr::NullIf(
+                Box::new(SqlExpr::Column("x".to_string())),
+                Box::new(call("abs", vec![SqlExpr::Literal(Value::Integer(1))])),
+            )
         );
+    }
+
+    #[test]
+    fn a_branch_that_is_not_taken_runs_no_accessor() {
+        let access = FakeAccess::new();
+        let next = || call("nextval", vec![text("s")]);
+        let literal = |v: Value| SqlExpr::Literal(v);
+        let exprs = [
+            SqlExpr::Coalesce(vec![literal(Value::Integer(1)), next()]),
+            SqlExpr::Case {
+                operand: None,
+                when_thens: vec![(literal(Value::Bool(false)), next())],
+                else_expr: None,
+            },
+            SqlExpr::BinaryOp {
+                left: Box::new(literal(Value::Bool(false))),
+                op: BinaryOp::And,
+                right: Box::new(next()),
+            },
+        ];
+        for expr in exprs {
+            resolve_accessors(
+                &expr,
+                &row(),
+                &access,
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .expect("resolve");
+        }
+        assert!(access.calls.borrow().is_empty());
     }
 }
