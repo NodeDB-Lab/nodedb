@@ -89,7 +89,8 @@ impl NodeDbPgHandler {
                 *distributed_reads = caps;
                 return Ok(resp);
             }
-            Resolved::Plan(resolved_plan) => {
+            Resolved::Plan(resolved_plan, caps) => {
+                *distributed_reads = caps;
                 let resolved_plan = *resolved_plan;
                 spill_guard.collect_from_plan(&resolved_plan);
                 task.plan = resolved_plan;

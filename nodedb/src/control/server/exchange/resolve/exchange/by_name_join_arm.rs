@@ -169,5 +169,5 @@ pub(super) async fn resolve_by_name_join(
         }
         other => other,
     };
-    Ok(Resolved::Plan(Box::new(resolved)))
+    Ok(Resolved::Plan(Box::new(resolved), Vec::new()))
 }

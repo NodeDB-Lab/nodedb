@@ -461,7 +461,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
         )
         .await?;
         match resolved {
-            crate::control::server::exchange::Resolved::Plan(p)
+            crate::control::server::exchange::Resolved::Plan(p, _)
                 if read_route == ReadRoute::Owned =>
             {
                 spill_guard.collect_from_plan(&p);
@@ -478,7 +478,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
                     super::owner_read::OwnedRead::Served(response) => return Ok(response),
                 }
             }
-            crate::control::server::exchange::Resolved::Plan(p) => {
+            crate::control::server::exchange::Resolved::Plan(p, _) => {
                 spill_guard.collect_from_plan(&p);
                 *p
             }

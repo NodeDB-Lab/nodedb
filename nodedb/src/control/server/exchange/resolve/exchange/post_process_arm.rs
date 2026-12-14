@@ -311,15 +311,16 @@ pub(in crate::control::server::exchange::resolve) async fn materialize_child_row
     let orig_meta = hit_meta(&child);
     let mut child_captures = Vec::new();
     let child = match Box::pin(resolve_exchange(state, ctx, child, &mut child_captures)).await? {
-        Resolved::Plan(p) => {
+        Resolved::Plan(p, caps) => {
             captures.extend(child_captures);
+            captures.extend(caps);
             match Box::pin(super::txn_source_arm::txn_aggregate(
                 state, ctx, captures, *p,
             ))
             .await?
             {
                 super::txn_source_arm::TxnRewrite::Unchanged(plan) => *plan,
-                super::txn_source_arm::TxnRewrite::Resolved(Resolved::Plan(plan)) => *plan,
+                super::txn_source_arm::TxnRewrite::Resolved(Resolved::Plan(plan, _)) => *plan,
                 super::txn_source_arm::TxnRewrite::Resolved(Resolved::Gathered(
                     resp,
                     _wms,
@@ -432,8 +433,8 @@ pub(super) async fn resolve_post_process(
     } = fields;
 
     let ChildRows { rows, sources } = materialize_child_rows(state, ctx, captures, *input).await?;
-    Ok(Resolved::Plan(Box::new(PhysicalPlan::Query(
-        QueryOp::ProviderScan {
+    Ok(Resolved::Plan(
+        Box::new(PhysicalPlan::Query(QueryOp::ProviderScan {
             provider: None,
             rows,
             sources,
@@ -449,6 +450,7 @@ pub(super) async fn resolve_post_process(
             // Filled rows: the child was read at its own cuts.
             system_time: nodedb_types::SystemTimeScope::Current,
             spill_path: None,
-        },
-    ))))
+        })),
+        Vec::new(),
+    ))
 }

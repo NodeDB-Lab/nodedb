@@ -83,7 +83,7 @@ pub(super) async fn dispatch_remote_stream(
     ))
     .await?
     {
-        crate::control::server::exchange::Resolved::Plan(p) => *p,
+        crate::control::server::exchange::Resolved::Plan(p, _) => *p,
         // A streamable child whose Exchange resolved at the coordinator into a
         // ready response/stream — re-emit it as a single-batch / forwarded
         // stream. These do not occur for the streamable-scan plans routed here,

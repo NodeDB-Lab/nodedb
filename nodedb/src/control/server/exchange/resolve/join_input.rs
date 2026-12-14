@@ -192,10 +192,11 @@ async fn resolve_child_for_join(
 ) -> crate::Result<Resolved> {
     let mut child_captures = Vec::new();
     match Box::pin(resolve_exchange(state, scope, child, &mut child_captures)).await? {
-        Resolved::Plan(p) => {
+        Resolved::Plan(p, caps) => {
             captures.extend(child_captures);
+            captures.extend(caps);
             match Box::pin(txn_aggregate(state, scope, captures, *p)).await? {
-                TxnRewrite::Unchanged(plan) => Ok(Resolved::Plan(plan)),
+                TxnRewrite::Unchanged(plan) => Ok(Resolved::Plan(plan, Vec::new())),
                 TxnRewrite::Resolved(resolved) => Ok(resolved),
             }
         }
@@ -221,7 +222,7 @@ async fn embed_ready_resolved(
     let payload = match resolved {
         Resolved::Gathered(resp, _, _) => resp.payload.to_vec(),
         Resolved::Stream(stream) => stream_to_response(stream).await?.payload.to_vec(),
-        Resolved::Plan(_) => {
+        Resolved::Plan(..) => {
             return Err(crate::Error::Internal {
                 detail: "join input resolution expected a ready payload".into(),
             });
@@ -251,7 +252,7 @@ async fn resolve_and_gather_join_child(
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
     let orig = OrigChildShape::from_plan(&child, scope.database_id)?;
     let resolved_child = match resolve_child_for_join(state, scope, captures, child).await? {
-        Resolved::Plan(p) => *p,
+        Resolved::Plan(p, _) => *p,
         other @ (Resolved::Gathered(..) | Resolved::Stream(..)) => {
             return embed_ready_resolved(state, scope, orig, other, opts.can_spill).await;
         }
@@ -306,7 +307,7 @@ async fn resolve_direct_query_input(
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
     let orig = OrigChildShape::from_plan(&side, scope.database_id)?;
     match resolve_child_for_join(state, scope, captures, side).await? {
-        Resolved::Plan(p) => Ok(Some(p)),
+        Resolved::Plan(p, _) => Ok(Some(p)),
         other @ (Resolved::Gathered(..) | Resolved::Stream(..)) => {
             embed_ready_resolved(state, scope, orig, other, can_spill).await
         }

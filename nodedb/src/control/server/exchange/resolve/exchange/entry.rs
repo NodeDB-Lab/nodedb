@@ -38,8 +38,9 @@ pub enum Resolved {
     /// AGGREGATE which carries its read vShards on the response).
     Gathered(Response, Vec<(VShardId, Lsn)>, Vec<DistributedReadCapture>),
     /// The plan (possibly mutated by catalog materialization or Broadcast
-    /// embedding) is self-contained and is dispatched normally.
-    Plan(Box<PhysicalPlan>),
+    /// embedding) is self-contained and is dispatched normally, carrying any
+    /// in-transaction base-collection captures materialized while resolving it.
+    Plan(Box<PhysicalPlan>, Vec<DistributedReadCapture>),
     /// The plan was a single-node, unordered, non-aggregate scan eligible for
     /// streaming. The coordinator has eagerly dispatched it to all cores; the
     /// carried [`ResultStream`] yields row batches as they arrive. The pgwire
@@ -69,10 +70,24 @@ pub async fn resolve_and_materialize(
     resolve_array_prefilters(state, scope.txn_id, &mut plan).await?;
 
     // Pass 2: resolve Exchange nodes. The captures accumulator is filled at every
-    // base-collection gather point beneath the plan root and consumed (taken)
-    // once at the root arm that returns `Resolved::Gathered`.
+    // base-collection gather point beneath the plan root and consumed once at
+    // the root return (`Resolved::Gathered` or `Resolved::Plan`).
+    resolve_with_captures(state, scope, plan).await
+}
+
+async fn resolve_with_captures(
+    state: &SharedState,
+    scope: ReadScope<'_>,
+    plan: PhysicalPlan,
+) -> crate::Result<Resolved> {
     let mut captures = Vec::new();
-    resolve_exchange(state, scope, plan, &mut captures).await
+    match resolve_exchange(state, scope, plan, &mut captures).await? {
+        Resolved::Plan(plan, mut plan_captures) => {
+            plan_captures.extend(captures);
+            Ok(Resolved::Plan(plan, plan_captures))
+        }
+        other => Ok(other),
+    }
 }
 
 /// Resolve only `Exchange` nodes (pass 2), without catalog provider
@@ -91,6 +106,5 @@ pub async fn resolve_exchange_in_plan(
     scope: ReadScope<'_>,
 ) -> crate::Result<Resolved> {
     resolve_array_prefilters(state, scope.txn_id, &mut plan).await?;
-    let mut captures = Vec::new();
-    resolve_exchange(state, scope, plan, &mut captures).await
+    resolve_with_captures(state, scope, plan).await
 }

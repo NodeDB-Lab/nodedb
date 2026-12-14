@@ -102,9 +102,10 @@ pub(super) async fn resolve_set_op(
     };
     // The merged rows carry the requirements of every branch.
     let merged = merge_set_op_rows(&payloads, op, &merge_columns)?;
-    Ok(Resolved::Plan(Box::new(provider_scan_of_rows(
-        merged, sources,
-    ))))
+    Ok(Resolved::Plan(
+        Box::new(provider_scan_of_rows(merged, sources)),
+        Vec::new(),
+    ))
 }
 
 /// Positional branches project onto the first branch's keys, or `None`

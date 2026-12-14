@@ -54,9 +54,10 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
     match plan {
         PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => {
             match Box::pin(resolve_exchange(state, ctx, *inner, captures)).await? {
-                Resolved::Plan(p) => Ok(Resolved::Plan(Box::new(PhysicalPlan::Query(
-                    QueryOp::UnbudgetedScan(p),
-                )))),
+                Resolved::Plan(p, caps) => Ok(Resolved::Plan(
+                    Box::new(PhysicalPlan::Query(QueryOp::UnbudgetedScan(p))),
+                    caps,
+                )),
                 other @ (Resolved::Gathered(..) | Resolved::Stream(..)) => Ok(other),
             }
         }
@@ -265,6 +266,6 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
         }
 
         // All other plan variants: pass through unchanged.
-        other => Ok(Resolved::Plan(Box::new(other))),
+        other => Ok(Resolved::Plan(Box::new(other), Vec::new())),
     }
 }

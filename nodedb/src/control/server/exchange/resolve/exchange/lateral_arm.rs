@@ -57,7 +57,7 @@ pub(super) async fn resolve_lateral_outer(
             materialize_rows_of(state, ctx, captures, &mut on.plan, "an ON subquery").await?;
         }
     }
-    Ok(Resolved::Plan(Box::new(plan)))
+    Ok(Resolved::Plan(Box::new(plan), Vec::new()))
 }
 
 /// Replace `side`, a plan the LATERAL join runs in process, with a
@@ -237,7 +237,7 @@ mod tests {
         );
 
         let plan = lateral(filled_outer(), "events");
-        let Ok(Resolved::Plan(resolved)) = resolve(&state, plan.clone()).await else {
+        let Ok(Resolved::Plan(resolved, _)) = resolve(&state, plan.clone()).await else {
             panic!("a filled outer passes through");
         };
         assert_eq!(*resolved, plan);
