@@ -50,27 +50,75 @@ impl CompileContext {
     }
 }
 
+/// Statements and loop bindings the compiler walks in order.
+enum Step<'a> {
+    Run(&'a Statement),
+    /// Set a loop variable, or restore what it shadowed.
+    Bind(String, Option<String>),
+}
+
+/// A compiled value. A `CASE` stays open so a later branch chain joins its
+/// `WHEN` list instead of nesting.
+enum Compiled {
+    Plain(String),
+    Case {
+        whens: Vec<String>,
+        otherwise: String,
+    },
+}
+
+impl Compiled {
+    fn into_sql(self) -> String {
+        match self {
+            Compiled::Plain(sql) => sql,
+            Compiled::Case { whens, otherwise } => {
+                format!("CASE {} ELSE {otherwise} END", whens.join(" "))
+            }
+        }
+    }
+}
+
+/// Upper bound on the statements one body expands to. Each branch carries the
+/// statements after it, so sequential branches multiply.
+const MAX_COMPILED_STEPS: usize = 10_000;
+
 /// Compile a list of statements into a single SQL expression.
 ///
-/// The last RETURN in the control flow determines the expression's value.
-/// If no RETURN is reached, the expression evaluates to NULL.
+/// The first RETURN reached in control flow sets the value. A branch or loop
+/// that returns nothing falls through to the statements after it. If no RETURN
+/// is reached, the expression evaluates to NULL.
 fn compile_statements(
     stmts: &[Statement],
     ctx: &mut CompileContext,
 ) -> Result<String, ProceduralError> {
-    // Strategy: process statements sequentially. DECLARE and ASSIGN update
-    // the variable context. IF and FOR produce CASE WHEN expressions.
-    // RETURN sets the final expression value.
-    //
-    // For a sequence like:
-    //   DECLARE x INT := 1;
-    //   x := x + 1;
-    //   IF x > 1 THEN RETURN 'yes'; ELSE RETURN 'no'; END IF;
-    //
-    // This compiles to:
-    //   CASE WHEN ((1) + 1) > 1 THEN 'yes' ELSE 'no' END
+    let steps: Vec<Step<'_>> = stmts.iter().map(Step::Run).collect();
+    let mut budget = MAX_COMPILED_STEPS;
+    Ok(compile_steps(&steps, ctx, &mut budget)?.into_sql())
+}
 
-    for stmt in stmts {
+fn compile_steps(
+    steps: &[Step<'_>],
+    ctx: &mut CompileContext,
+    budget: &mut usize,
+) -> Result<Compiled, ProceduralError> {
+    for (index, step) in steps.iter().enumerate() {
+        *budget = budget.checked_sub(1).ok_or_else(|| {
+            ProceduralError::compile(format!(
+                "function body expands to more than {MAX_COMPILED_STEPS} statements. \
+                 Use CREATE PROCEDURE"
+            ))
+        })?;
+        let stmt = match step {
+            Step::Run(stmt) => *stmt,
+            Step::Bind(name, value) => {
+                match value {
+                    Some(value) => ctx.variables.insert(name.clone(), value.clone()),
+                    None => ctx.variables.remove(name),
+                };
+                continue;
+            }
+        };
+        let rest = &steps[index + 1..];
         match stmt {
             Statement::Declare { name, default, .. } => {
                 let expr = match default {
@@ -89,10 +137,32 @@ fn compile_statements(
                 elsif_branches,
                 else_block,
             } => {
-                return compile_if(condition, then_block, elsif_branches, else_block, ctx);
+                let branches = std::iter::once((condition, then_block)).chain(
+                    elsif_branches
+                        .iter()
+                        .map(|branch| (&branch.condition, &branch.body)),
+                );
+                let mut whens = Vec::new();
+                for (condition, body) in branches {
+                    let condition = ctx.substitute(&condition.sql);
+                    let value = compile_branch(body, rest, ctx, budget)?.into_sql();
+                    whens.push(format!("WHEN {condition} THEN {value}"));
+                }
+                let otherwise = else_block.as_deref().unwrap_or_default();
+                let otherwise = match compile_branch(otherwise, rest, ctx, budget)? {
+                    Compiled::Plain(sql) => sql,
+                    Compiled::Case {
+                        whens: more,
+                        otherwise,
+                    } => {
+                        whens.extend(more);
+                        otherwise
+                    }
+                };
+                return Ok(Compiled::Case { whens, otherwise });
             }
             Statement::Return { expr } => {
-                return Ok(ctx.substitute(&expr.sql));
+                return Ok(Compiled::Plain(ctx.substitute(&expr.sql)));
             }
             Statement::For {
                 var,
@@ -101,7 +171,9 @@ fn compile_statements(
                 reverse,
                 body,
             } => {
-                return compile_for(var, start, end, *reverse, body, ctx);
+                let mut unrolled = unroll_for(var, start, end, *reverse, body, ctx)?;
+                unrolled.extend(rest.iter().map(Step::again));
+                return compile_steps(&unrolled, ctx, budget);
             }
             Statement::Raise {
                 level: RaiseLevel::Exception,
@@ -119,7 +191,7 @@ fn compile_statements(
                 // RETURN QUERY compiles to a subquery expression.
                 // This enables table-valued functions: the function body becomes
                 // `(SELECT ... FROM ... WHERE ...)` which DataFusion can inline.
-                return Ok(format!("({})", ctx.substitute(query)));
+                return Ok(Compiled::Plain(format!("({})", ctx.substitute(query))));
             }
             // LOOP/WHILE rejected by validator for function bodies.
             Statement::Loop { .. } | Statement::While { .. } => {
@@ -148,63 +220,45 @@ fn compile_statements(
         }
     }
 
-    // If we reach here with no RETURN, the function returns NULL.
-    Ok("NULL".into())
+    // No RETURN on this path: the function returns NULL.
+    Ok(Compiled::Plain("NULL".into()))
 }
 
-/// Compile IF/ELSIF/ELSE to CASE WHEN expression.
-fn compile_if(
-    condition: &SqlExpr,
-    then_block: &[Statement],
-    elsif_branches: &[ElsIfBranch],
-    else_block: &Option<Vec<Statement>>,
-    ctx: &mut CompileContext,
-) -> Result<String, ProceduralError> {
-    let mut parts = Vec::new();
-
-    // WHEN condition THEN result
-    let cond_sql = ctx.substitute(&condition.sql);
-    let then_sql = compile_statements(then_block, &mut ctx.clone_vars())?;
-    parts.push(format!("WHEN {cond_sql} THEN {then_sql}"));
-
-    // ELSIF branches.
-    for branch in elsif_branches {
-        let cond = ctx.substitute(&branch.condition.sql);
-        let body = compile_statements(&branch.body, &mut ctx.clone_vars())?;
-        parts.push(format!("WHEN {cond} THEN {body}"));
+impl<'a> Step<'a> {
+    fn again(&self) -> Step<'a> {
+        match self {
+            Step::Run(stmt) => Step::Run(stmt),
+            Step::Bind(name, value) => Step::Bind(name.clone(), value.clone()),
+        }
     }
-
-    // ELSE clause.
-    let else_sql = if let Some(else_stmts) = else_block {
-        compile_statements(else_stmts, &mut ctx.clone_vars())?
-    } else {
-        "NULL".into()
-    };
-    parts.push(format!("ELSE {else_sql}"));
-
-    Ok(format!("CASE {} END", parts.join(" ")))
 }
 
-/// Compile FOR loop by unrolling into a nested CASE WHEN chain.
-///
-/// `FOR i IN 1..3 LOOP RETURN i * 2; END LOOP;`
-/// compiles to: `CASE WHEN true THEN (1) * 2 END`
-///
-/// Since function FOR loops must contain a RETURN (otherwise value is undefined),
-/// and the first iteration's RETURN determines the value, unrolling just evaluates
-/// the body with each iteration's variable binding.
-///
-/// For FOR loops with conditional RETURNs:
-/// `FOR i IN 1..3 LOOP IF arr[i] > threshold THEN RETURN i; END IF; END LOOP;`
-/// → unrolled as nested CASE WHEN for each iteration.
-fn compile_for(
+/// Compile one branch body followed by the statements after its `IF`.
+/// Assignments stay local to the branch.
+fn compile_branch(
+    body: &[Statement],
+    rest: &[Step<'_>],
+    ctx: &CompileContext,
+    budget: &mut usize,
+) -> Result<Compiled, ProceduralError> {
+    let steps: Vec<Step<'_>> = body
+        .iter()
+        .map(Step::Run)
+        .chain(rest.iter().map(Step::again))
+        .collect();
+    compile_steps(&steps, &mut ctx.clone_vars(), budget)
+}
+
+/// Unroll a `FOR` over literal bounds into its body once per value, with the
+/// loop variable bound, then restore what the variable shadowed.
+fn unroll_for<'a>(
     var: &str,
     start: &SqlExpr,
     end: &SqlExpr,
     reverse: bool,
-    body: &[Statement],
-    ctx: &mut CompileContext,
-) -> Result<String, ProceduralError> {
+    body: &'a [Statement],
+    ctx: &CompileContext,
+) -> Result<Vec<Step<'a>>, ProceduralError> {
     let start_val = start.sql.trim().parse::<i64>().map_err(|_| {
         ProceduralError::compile("FOR loop start must be integer literal in function bodies")
     })?;
@@ -219,43 +273,20 @@ fn compile_for(
         )));
     }
 
-    if count == 0 {
-        return Ok("NULL".into());
-    }
-
-    // Unroll: for each iteration, bind the variable and compile the body.
-    // Use nested CASE WHEN to try each iteration in order.
-    // The first RETURN hit determines the value.
-    let mut case_parts = Vec::new();
+    let name = var.to_lowercase();
+    let shadowed = ctx.variables.get(&name).cloned();
+    let mut steps = Vec::new();
     for step in 0..count {
-        let val = if reverse {
+        let value = if reverse {
             start_val - step as i64
         } else {
             start_val + step as i64
         };
-        let mut iter_ctx = ctx.clone_vars();
-        iter_ctx
-            .variables
-            .insert(var.to_lowercase(), val.to_string());
-        let body_sql = compile_statements(body, &mut iter_ctx)?;
-        // Each iteration becomes a WHEN clause. If the body is unconditional
-        // (always returns), it's `WHEN true THEN <body>`. If conditional,
-        // the inner CASE WHEN handles it.
-        if body_sql != "NULL" {
-            case_parts.push(format!("WHEN true THEN {body_sql}"));
-            // For unconditional returns, first iteration wins.
-            if !body.iter().any(|s| matches!(s, Statement::If { .. })) {
-                break;
-            }
-        }
+        steps.push(Step::Bind(name.clone(), Some(value.to_string())));
+        steps.extend(body.iter().map(Step::Run));
     }
-
-    if case_parts.is_empty() {
-        return Ok("NULL".into());
-    }
-
-    case_parts.push("ELSE NULL".into());
-    Ok(format!("CASE {} END", case_parts.join(" ")))
+    steps.push(Step::Bind(name, shadowed));
+    Ok(steps)
 }
 
 impl CompileContext {
@@ -520,6 +551,46 @@ mod tests {
         let sql = compile_to_sql(&block).unwrap();
         // First iteration: i=1, body = "(1) * 2" (variable inlined with parens).
         assert!(sql.contains("(1) * 2"), "actual: {sql}");
+    }
+
+    fn ret(sql: &str) -> Statement {
+        Statement::Return {
+            expr: SqlExpr::new(sql),
+        }
+    }
+
+    fn if_then(condition: &str, then_block: Vec<Statement>) -> Statement {
+        Statement::If {
+            condition: SqlExpr::new(condition),
+            then_block,
+            elsif_branches: vec![],
+            else_block: None,
+        }
+    }
+
+    #[test]
+    fn statements_after_an_if_run_when_no_branch_returns() {
+        let block = make_block(vec![if_then("x > 0", vec![ret("1")]), ret("0")]);
+        assert_eq!(
+            compile_to_sql(&block).unwrap(),
+            "CASE WHEN x > 0 THEN 1 ELSE 0 END"
+        );
+    }
+
+    #[test]
+    fn a_later_iteration_of_a_conditional_for_is_reached() {
+        let block = make_block(vec![Statement::For {
+            var: "i".into(),
+            start: SqlExpr::new("1"),
+            end: SqlExpr::new("3"),
+            reverse: false,
+            body: vec![if_then("i = 2", vec![ret("'two'")])],
+        }]);
+        assert_eq!(
+            compile_to_sql(&block).unwrap(),
+            "CASE WHEN (1) = 2 THEN 'two' WHEN (2) = 2 THEN 'two' \
+             WHEN (3) = 2 THEN 'two' ELSE NULL END"
+        );
     }
 
     #[test]
