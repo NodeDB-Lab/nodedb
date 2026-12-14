@@ -402,7 +402,11 @@ async fn create_if_not_exists_is_tenant_scoped_for_roles_users_and_service_accou
 
     // INHERIT privilege check runs before the IF NOT EXISTS short-circuit.
     assert_eq!(
-        err_sqlstate(&admin, "CREATE ROLE IF NOT EXISTS r_alpha INHERIT superuser").await,
+        err_sqlstate(
+            &admin,
+            "CREATE ROLE IF NOT EXISTS r_alpha INHERIT superuser"
+        )
+        .await,
         "42501"
     );
 

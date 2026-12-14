@@ -342,7 +342,11 @@ mod tests {
         assert!(all_su.contains(&"u_t1".to_string()));
         assert!(all_su.contains(&"u_t2".to_string()));
 
-        for role in [Role::ReadWrite, Role::ReadOnly, Role::Custom("analyst".into())] {
+        for role in [
+            Role::ReadWrite,
+            Role::ReadOnly,
+            Role::Custom("analyst".into()),
+        ] {
             let caller = with_role(1, role);
             for cmd in [
                 &["LIST", "AUTH", "KEYS"][..],
