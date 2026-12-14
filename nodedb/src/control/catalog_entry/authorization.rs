@@ -35,7 +35,9 @@ impl CatalogEntry {
             Self::PutEmergencyLockdown { .. }
             | Self::ClearEmergencyLockdown
             | Self::PutRecoveryKey { .. }
-            | Self::ClearRecoveryKey => true,
+            | Self::ClearRecoveryKey
+            | Self::PutBlacklistEntry { .. }
+            | Self::DeleteBlacklistEntry { .. } => true,
             Self::PutUser(_)
             | Self::DropUser { .. }
             | Self::PutRole(_)

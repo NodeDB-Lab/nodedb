@@ -72,6 +72,13 @@ impl BlacklistEntry {
     }
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Thread-safe blacklist store with O(1) exact-match lookup and CIDR-range
 /// matching for IP entries.
 pub struct BlacklistStore {
@@ -369,6 +376,118 @@ impl BlacklistStore {
 
         let mut cidrs = self.cidr_entries.write().unwrap_or_else(|p| p.into_inner());
         Ok(cidrs.remove(key))
+    }
+
+    /// The entry a ban of user `user_id` makes. Nothing is stored. The entry
+    /// goes through the metadata Raft group, and every node installs it.
+    pub fn user_entry(
+        user_id: &str,
+        reason: &str,
+        created_by: &str,
+        expires_at: u64,
+    ) -> BlacklistEntry {
+        BlacklistEntry {
+            key: format!("user:{user_id}"),
+            kind: "user".into(),
+            reason: reason.into(),
+            created_by: created_by.into(),
+            created_at: now_secs(),
+            expires_at,
+        }
+    }
+
+    /// The entry a ban of address or range `addr` makes, validated and keyed
+    /// as [`Self::blacklist_ip`] keys it. Nothing is stored.
+    pub fn ip_entry(
+        addr: &str,
+        reason: &str,
+        created_by: &str,
+        expires_at: u64,
+    ) -> crate::Result<BlacklistEntry> {
+        let key = if addr.contains('/') {
+            Cidr::parse(addr).ok_or_else(|| crate::Error::BadRequest {
+                detail: format!(
+                    "invalid CIDR range '{addr}': expected e.g. '10.0.0.0/8' or a valid IPv6 prefix"
+                ),
+            })?;
+            format!("ip:{addr}")
+        } else {
+            let parsed: IpAddr = addr.parse().map_err(|_| crate::Error::BadRequest {
+                detail: format!("invalid IP address '{addr}'"),
+            })?;
+            format!("ip:{}", parsed.to_canonical())
+        };
+        Ok(BlacklistEntry {
+            key,
+            kind: "ip".into(),
+            reason: reason.into(),
+            created_by: created_by.into(),
+            created_at: now_secs(),
+            expires_at,
+        })
+    }
+
+    /// The key an `UNBLACKLIST IP` of `addr` removes, or `None` when `addr` is
+    /// not an address or range.
+    pub fn ip_key(addr: &str) -> Option<String> {
+        if addr.contains('/') {
+            return Some(format!("ip:{addr}"));
+        }
+        addr.parse::<IpAddr>()
+            .ok()
+            .map(|parsed| format!("ip:{}", parsed.to_canonical()))
+    }
+
+    /// Whether an entry with `key` is held, expired or not.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(key)
+            || self
+                .cidr_entries
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|e| e.key == key)
+    }
+
+    /// Put `entry` in the cache. The catalog row is the apply step's job, so
+    /// this never writes. Every node runs it when a `PutBlacklistEntry`
+    /// applies.
+    pub fn install(&self, entry: BlacklistEntry) {
+        match cidr_addr_part(&entry).map(Cidr::parse) {
+            Some(Some(range)) => {
+                let mut cidrs = self.cidr_entries.write().unwrap_or_else(|p| p.into_inner());
+                cidrs.upsert(entry.key.clone(), range, entry);
+            }
+            Some(None) => {
+                warn!(key = %entry.key, "ignoring unparsable CIDR blacklist entry");
+            }
+            None => {
+                self.entries
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(entry.key.clone(), entry);
+            }
+        }
+    }
+
+    /// Drop `key` from the cache and report whether it was there. The catalog
+    /// row is the apply step's job, so this never writes.
+    pub fn forget(&self, key: &str) -> bool {
+        let removed_exact = self
+            .entries
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key)
+            .is_some();
+        removed_exact
+            || self
+                .cidr_entries
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(key)
     }
 
     /// Remove a user from the blacklist.

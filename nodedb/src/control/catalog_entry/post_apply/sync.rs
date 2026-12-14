@@ -367,6 +367,42 @@ pub fn apply_post_apply_side_effects_sync(entry: &CatalogEntry, shared: &Arc<Sha
         CatalogEntry::PutRecoveryKey { .. } | CatalogEntry::ClearRecoveryKey => {
             // no-op: the key is read from the catalog row at each unlock.
         }
+        CatalogEntry::PutBlacklistEntry {
+            key,
+            kind,
+            reason,
+            created_by,
+            created_at,
+            expires_at,
+            kill_sessions,
+        } => {
+            use crate::control::security::blacklist::store::BlacklistEntry;
+            use crate::control::security::sessions::KillReason;
+            shared.blacklist.install(BlacklistEntry {
+                key: key.clone(),
+                kind: kind.clone(),
+                reason: reason.clone(),
+                created_by: created_by.clone(),
+                created_at: *created_at,
+                expires_at: *expires_at,
+            });
+            if *kill_sessions {
+                if let Some(user_id) = key.strip_prefix("user:") {
+                    shared
+                        .session_registry
+                        .kill_sessions_for_blacklisted_user(user_id, KillReason::AdminKill);
+                } else {
+                    shared
+                        .session_registry
+                        .kill_sessions_for_ip(KillReason::AdminKill, |ip| {
+                            shared.blacklist.check_ip(ip).is_some()
+                        });
+                }
+            }
+        }
+        CatalogEntry::DeleteBlacklistEntry { key } => {
+            shared.blacklist.forget(key);
+        }
         CatalogEntry::PutTenantQuota {
             db_id,
             tenant_id,

@@ -341,6 +341,8 @@ fn classify(entry: &CatalogEntry) -> VariantClass {
         CatalogEntry::PutEmergencyLockdown { .. }
         | CatalogEntry::ClearEmergencyLockdown
         | CatalogEntry::PutRecoveryKey { .. }
-        | CatalogEntry::ClearRecoveryKey => VariantClass::Exempt,
+        | CatalogEntry::ClearRecoveryKey
+        | CatalogEntry::PutBlacklistEntry { .. }
+        | CatalogEntry::DeleteBlacklistEntry { .. } => VariantClass::Exempt,
     }
 }

@@ -321,7 +321,9 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         CatalogEntry::PutEmergencyLockdown { .. }
         | CatalogEntry::ClearEmergencyLockdown
         | CatalogEntry::PutRecoveryKey { .. }
-        | CatalogEntry::ClearRecoveryKey => {
+        | CatalogEntry::ClearRecoveryKey
+        | CatalogEntry::PutBlacklistEntry { .. }
+        | CatalogEntry::DeleteBlacklistEntry { .. } => {
             // no-op: a lockdown gates admission, not plan shape.
         }
         CatalogEntry::PutTenantQuota { .. } | CatalogEntry::DeleteTenantQuota { .. } => {

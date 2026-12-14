@@ -15,6 +15,7 @@
 
 use crate::config::server::UnlockRequires;
 use crate::control::catalog_entry::entry::CatalogEntry;
+use crate::control::security::blacklist::store::BlacklistStore;
 use crate::control::security::emergency_latch::{census, two_party_applies};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
@@ -190,7 +191,7 @@ pub async fn emergency_unlock(
 }
 
 /// BLACKLIST AUTH USERS WHERE email LIKE '%@compromised.com' [WITH KILL SESSIONS]
-pub fn bulk_blacklist(
+pub async fn bulk_blacklist(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -214,31 +215,25 @@ pub fn bulk_blacklist(
     // Find matching auth users.
     let all_users = state.auth_users.list(false);
     let mut blacklisted_count = 0u32;
-    let mut killed_count = 0usize;
     let mut write_error = None;
 
     for user in &all_users {
         let matches = crate::bridge::scan_filter::sql_like_match(&user.email, pattern, false)
             || crate::bridge::scan_filter::sql_like_match(&user.username, pattern, false);
         if matches {
-            let written = state.blacklist.blacklist_user(
+            let entry = BlacklistStore::user_entry(
                 &user.id,
                 &format!("bulk blacklist: pattern '{pattern}'"),
                 &identity.username,
                 0, // Permanent.
             );
-            if let Err(error) = written {
+            if let Err(error) =
+                super::blacklist::propose_blacklist_entry(state, entry, kill_sessions).await
+            {
                 write_error = Some(error);
                 break;
             }
             blacklisted_count += 1;
-
-            if kill_sessions {
-                killed_count += state.session_registry.kill_sessions_for_blacklisted_user(
-                    &user.id,
-                    crate::control::security::sessions::KillReason::AdminKill,
-                );
-            }
         }
     }
 
@@ -247,13 +242,18 @@ pub fn bulk_blacklist(
         Some(identity.tenant_id),
         &identity.username,
         &format!(
-            "bulk blacklist: pattern '{pattern}', {blacklisted_count} users, {killed_count} sessions killed"
+            "bulk blacklist: pattern '{pattern}', {blacklisted_count} users{}",
+            if kill_sessions {
+                ", sessions killed on every node"
+            } else {
+                ""
+            }
         ),
     );
 
     // The audit record covers the entries written before a write error.
     if let Some(error) = write_error {
-        return Err(DdlError::from_error(&error));
+        return Err(error);
     }
 
     Ok(status(format!("BLACKLIST {blacklisted_count}")))

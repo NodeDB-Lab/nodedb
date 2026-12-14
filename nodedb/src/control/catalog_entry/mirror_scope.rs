@@ -152,7 +152,9 @@ impl CatalogEntry {
             | Self::PutEmergencyLockdown { .. }
             | Self::ClearEmergencyLockdown
             | Self::PutRecoveryKey { .. }
-            | Self::ClearRecoveryKey => UNSCOPED,
+            | Self::ClearRecoveryKey
+            | Self::PutBlacklistEntry { .. }
+            | Self::DeleteBlacklistEntry { .. } => UNSCOPED,
 
             // How far the mirror followed its source: the applier's own row.
             Self::PutMirrorCutState { .. } => UNSCOPED,

@@ -287,6 +287,8 @@ pub fn stamp(
         | CatalogEntry::ClearEmergencyLockdown
         | CatalogEntry::PutRecoveryKey { .. }
         | CatalogEntry::ClearRecoveryKey
+        | CatalogEntry::PutBlacklistEntry { .. }
+        | CatalogEntry::DeleteBlacklistEntry { .. }
         | CatalogEntry::PutScopeQuota(_)
         | CatalogEntry::DeleteScopeQuota { .. }
         | CatalogEntry::PutRetentionPolicy(_)

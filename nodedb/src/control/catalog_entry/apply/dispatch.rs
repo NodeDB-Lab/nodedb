@@ -314,6 +314,25 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             set_at_ms,
         } => super::emergency::put_recovery_key(hash, set_by, *set_at_ms, catalog),
         CatalogEntry::ClearRecoveryKey => super::emergency::clear_recovery_key(catalog),
+        CatalogEntry::PutBlacklistEntry {
+            key,
+            kind,
+            reason,
+            created_by,
+            created_at,
+            expires_at,
+            ..
+        } => catalog.put_blacklist_entry(&crate::control::security::catalog::StoredBlacklistEntry {
+            key: key.clone(),
+            kind: kind.clone(),
+            reason: reason.clone(),
+            created_by: created_by.clone(),
+            created_at: *created_at,
+            expires_at: *expires_at,
+        }),
+        CatalogEntry::DeleteBlacklistEntry { key } => {
+            catalog.delete_blacklist_entry(key).map(|_| ())
+        }
         CatalogEntry::PutTenantQuota {
             db_id,
             tenant_id,
