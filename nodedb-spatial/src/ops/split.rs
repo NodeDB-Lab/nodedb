@@ -146,8 +146,11 @@ fn split_line(line: &[[f64; 2]], blade: &Blade) -> Vec<Vec<[f64; 2]>> {
     }
     cuts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     cuts.dedup();
+    let Some(&first) = line.first() else {
+        return Vec::new();
+    };
     let mut pieces = Vec::new();
-    let mut current = vec![line[0]];
+    let mut current = vec![first];
     let mut cut_iter = cuts.into_iter().peekable();
     for (i, w) in line.windows(2).enumerate() {
         while let Some(&(ci, t)) = cut_iter.peek() {
@@ -399,6 +402,16 @@ mod tests {
             Geometry::GeometryCollection { geometries } => geometries,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn an_empty_member_of_a_multi_line_is_skipped() {
+        let input = Geometry::MultiLineString {
+            coordinates: vec![vec![], vec![[0.0, 0.0], [1.0, 0.0]]],
+        };
+        let blade = Geometry::point(0.5, 0.0);
+        let parts = members(split(&input, &blade).unwrap());
+        assert_eq!(parts.len(), 2, "{parts:?}");
     }
 
     #[test]
