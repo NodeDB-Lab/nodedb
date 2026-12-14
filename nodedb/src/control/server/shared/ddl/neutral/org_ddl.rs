@@ -37,6 +37,20 @@ fn status(command: impl Into<String>) -> Vec<DdlResult> {
     }]
 }
 
+/// The value after `TENANT`, or `None` when the statement names no tenant.
+fn tenant_clause(parts: &[&str]) -> Result<Option<u64>, DdlError> {
+    let Some(at) = parts.iter().position(|p| p.eq_ignore_ascii_case("TENANT")) else {
+        return Ok(None);
+    };
+    let value = parts
+        .get(at + 1)
+        .ok_or_else(|| err("42601", "TENANT requires a tenant id"))?;
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| err("42601", format!("invalid tenant id: {value}")))
+}
+
 /// Route org DDL commands.
 pub fn handle_org(
     state: &SharedState,
@@ -69,12 +83,11 @@ fn create_org(
         return Err(err("42601", "syntax: CREATE ORG '<name>' [IN TENANT <id>]"));
     }
     let org_id = parts[2].trim_matches('\'');
-    let tenant_id = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "TENANT")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or_else(|| identity.tenant_id.as_u64());
+    if org_id.trim().is_empty() {
+        return Err(err("42601", "organization id must not be empty"));
+    }
+    // `parts[2]` is the name, so an org named `tenant` is not read as a clause.
+    let tenant_id = tenant_clause(&parts[3..])?.unwrap_or_else(|| identity.tenant_id.as_u64());
 
     super::audit_intent::record_action_intent(
         state,
@@ -188,11 +201,7 @@ pub fn show_orgs(
     identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let tenant_filter = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "TENANT")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| s.parse::<u64>().ok());
+    let tenant_filter = tenant_clause(parts)?;
     // A caller without the superuser flag lists its own tenant only.
     let tenant_filter = if identity.is_superuser {
         tenant_filter
@@ -270,4 +279,18 @@ pub fn show_members(
         .collect();
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_clause_refuses_a_missing_or_non_numeric_id() {
+        assert_eq!(tenant_clause(&["IN", "TENANT", "7"]).unwrap(), Some(7));
+        assert_eq!(tenant_clause(&[]).unwrap(), None);
+        for parts in [&["IN", "TENANT"][..], &["IN", "TENANT", "abc"][..]] {
+            assert_eq!(tenant_clause(parts).unwrap_err().sqlstate, "42601");
+        }
+    }
 }
