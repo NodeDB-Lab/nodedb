@@ -38,7 +38,7 @@ impl CoreLoop {
             declared,
         } = params;
         if self.kv_engine.is_over_budget() {
-            return Err(ErrorCode::ResourcesExhausted);
+            return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
 
         let now_ms = current_ms();
@@ -149,7 +149,7 @@ impl CoreLoop {
             declared,
         } = params;
         if self.kv_engine.is_over_budget() {
-            return Err(ErrorCode::ResourcesExhausted);
+            return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         if let Err(e) = self
             .kv_engine
