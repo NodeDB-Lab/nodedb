@@ -246,11 +246,9 @@ async fn drop_then_recreate_discards_predecessor_grouped_aggregates() {
 async fn unauthorized_drop_collection_with_dependents_returns_42501_without_disclosure() {
     let srv = TestServer::start().await;
     let password = "drop-auth-secret-123";
-    srv.exec(&format!(
-        "CREATE USER drop_non_owner PASSWORD '{password}'"
-    ))
-    .await
-    .unwrap();
+    srv.exec(&format!("CREATE USER drop_non_owner PASSWORD '{password}'"))
+        .await
+        .unwrap();
     srv.exec("GRANT ROLE readwrite TO drop_non_owner")
         .await
         .unwrap();
@@ -265,10 +263,7 @@ async fn unauthorized_drop_collection_with_dependents_returns_42501_without_disc
     .await
     .unwrap();
 
-    let (client, handle) = srv
-        .connect_as("drop_non_owner", password)
-        .await
-        .unwrap();
+    let (client, handle) = srv.connect_as("drop_non_owner", password).await.unwrap();
 
     for sql in [
         "DROP COLLECTION protected_src",
