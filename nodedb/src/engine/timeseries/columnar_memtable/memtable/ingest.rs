@@ -51,7 +51,10 @@ impl ColumnarMemtable {
                     if let ColumnData::Timestamp(ref mut v) = self.columns[i] {
                         v.push(*t);
                     }
-                    ts = *t;
+                    // Partition bounds follow the designated time column only.
+                    if i == self.schema.timestamp_idx {
+                        ts = *t;
+                    }
                     row_bytes += 8;
                 }
                 (ColumnValue::Float64(f), ColumnType::Float64) => {
@@ -415,5 +418,26 @@ mod tests {
         );
         assert!(r.is_err());
         assert_eq!(mt.row_count(), 0); // Rolled back.
+    }
+
+    /// Partition bounds follow the time column, not a later timestamp column.
+    #[test]
+    fn bounds_follow_the_designated_time_column() {
+        let mut schema = ColumnarSchema::metric_default();
+        schema
+            .columns
+            .push(("seen_at".into(), ColumnType::Timestamp(TimeKind::Millis)));
+        schema.codecs.push(nodedb_codec::ColumnCodec::Auto);
+        let mut mt = ColumnarMemtable::new(schema, default_config());
+        mt.ingest_row(
+            1,
+            &[
+                ColumnValue::Timestamp(1000),
+                ColumnValue::Float64(1.0),
+                ColumnValue::Timestamp(9000),
+            ],
+        )
+        .expect("a row fits its schema");
+        assert_eq!((mt.min_ts(), mt.max_ts()), (1000, 1000));
     }
 }
