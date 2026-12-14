@@ -191,7 +191,7 @@ fn collection_on_nonzero_core(prefix: &str) -> String {
             let vshard = nodedb_types::CollectionKey::from_bare(DatabaseId::DEFAULT, name)
                 .vshard()
                 .as_u32();
-            vshard % 4 != 0
+            !vshard.is_multiple_of(4)
         })
         .unwrap_or_else(|| panic!("no {prefix} candidate hashed off core 0"))
 }
