@@ -16,6 +16,24 @@ use super::redaction::resp_redaction;
 use super::session::RespSession;
 use crate::control::server::response_shape::redaction::redact_envelope_row;
 
+/// A hash field name is a string in storage. Other bytes are refused, so no
+/// command reads or writes a different field than the one it was sent.
+fn utf8_field(bytes: &[u8], command: &str) -> Result<String, RespValue> {
+    std::str::from_utf8(bytes).map(str::to_string).map_err(|_| {
+        RespValue::err(format!(
+            "ERR invalid UTF-8 field name for '{command}' command"
+        ))
+    })
+}
+
+/// A hash value is a string in storage. Other bytes are refused, so HSET
+/// never stores a value different from the one it was sent.
+fn utf8_value(bytes: &[u8], command: &str) -> Result<String, RespValue> {
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| RespValue::err(format!("ERR invalid UTF-8 value for '{command}' command")))
+}
+
 pub(super) async fn handle_hget(
     cmd: &RespCommand,
     session: &RespSession,
@@ -26,7 +44,10 @@ pub(super) async fn handle_hget(
     }
 
     let key = cmd.args[0].clone();
-    let field = cmd.arg_str(1).unwrap_or("").to_string();
+    let field = match utf8_field(&cmd.args[1], "hget") {
+        Ok(field) => field,
+        Err(reply) => return reply,
+    };
 
     // Resolved once for this command, before the dispatch whose field it covers.
     let redaction = match resp_redaction(state, session) {
@@ -77,10 +98,14 @@ pub(super) async fn handle_hmget(
     }
 
     let key = cmd.args[0].clone();
-    let fields: Vec<String> = cmd.args[1..]
+    let fields: Vec<String> = match cmd.args[1..]
         .iter()
-        .filter_map(|a| std::str::from_utf8(a).ok().map(|s| s.to_string()))
-        .collect();
+        .map(|a| utf8_field(a, "hmget"))
+        .collect()
+    {
+        Ok(fields) => fields,
+        Err(reply) => return reply,
+    };
 
     // Resolved once for the whole command, not once per requested field.
     let redaction = match resp_redaction(state, session) {
@@ -136,18 +161,25 @@ pub(super) async fn handle_hset(
     let key = cmd.args[0].clone();
     // Each value is msgpack-encoded: the field-set merge decodes every
     // update as msgpack, the same encoding the SQL UPDATE lowering emits.
-    let updates: Vec<(String, nodedb_physical::physical_plan::UpdateValue)> = cmd.args[1..]
-        .chunks(2)
-        .filter_map(|pair| {
-            let field = std::str::from_utf8(&pair[0]).ok()?.to_string();
-            let value = nodedb_types::Value::String(String::from_utf8_lossy(&pair[1]).into_owned());
-            let encoded = nodedb_types::value_to_msgpack(&value).ok()?;
-            Some((
-                field,
-                nodedb_physical::physical_plan::UpdateValue::Literal(encoded),
-            ))
-        })
-        .collect();
+    let mut updates = Vec::with_capacity((cmd.argc() - 1) / 2);
+    for pair in cmd.args[1..].chunks(2) {
+        let field = match utf8_field(&pair[0], "hset") {
+            Ok(field) => field,
+            Err(reply) => return reply,
+        };
+        let value = match utf8_value(&pair[1], "hset") {
+            Ok(value) => nodedb_types::Value::String(value),
+            Err(reply) => return reply,
+        };
+        let encoded = match nodedb_types::value_to_msgpack(&value) {
+            Ok(encoded) => encoded,
+            Err(e) => return RespValue::err(format!("ERR cannot encode hash value: {e}")),
+        };
+        updates.push((
+            field,
+            nodedb_physical::physical_plan::UpdateValue::Literal(encoded),
+        ));
+    }
 
     // Content-addressed cross-engine identity so the merged row keeps the
     // surrogate its original insert assigned.
@@ -212,5 +244,22 @@ pub(super) async fn handle_flushdb(session: &RespSession, state: &SharedState) -
     match dispatch_kv_write(state, session, plan).await {
         Ok(_) => RespValue::ok(),
         Err(e) => RespValue::from_error(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_utf8_field_name_is_refused() {
+        assert!(utf8_field(&[0xff, 0xfe], "hset").is_err());
+        assert_eq!(utf8_field(b"name", "hset").ok().as_deref(), Some("name"));
+    }
+
+    #[test]
+    fn non_utf8_value_is_refused() {
+        assert!(utf8_value(&[0xff, 0xfe], "hset").is_err());
+        assert_eq!(utf8_value(b"v", "hset").ok().as_deref(), Some("v"));
     }
 }
