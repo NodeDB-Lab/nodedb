@@ -125,12 +125,12 @@ impl<'a> StatementExecutor<'a> {
         plan: &SelectIntoPlan,
         bindings: &RowBindings,
     ) -> crate::Result<()> {
-        if self.identity.is_internal_service() {
+        if self.identity.is_internal_service() || self.body.is_some() {
             super::body_statements::require_body_statement(&plan.plain_sql, self.tenant_id)?;
         }
         let effective = self.effective_bindings(bindings);
         let bound_sql = fold_literal_string_concat(&effective.substitute(&plan.plain_sql));
-        if self.identity.is_internal_service() {
+        if self.identity.is_internal_service() || self.body.is_some() {
             super::body_statements::require_body_statement(&bound_sql, self.tenant_id)?;
         }
 

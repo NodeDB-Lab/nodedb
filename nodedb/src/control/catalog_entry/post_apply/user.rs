@@ -22,4 +22,7 @@ pub fn put(
 
 pub fn drop_user(username: String, shared: Arc<SharedState>) {
     shared.credentials.install_replicated_drop(&username);
+    shared
+        .permissions
+        .remove_grants_for_grantee(&format!("user:{username}"));
 }
