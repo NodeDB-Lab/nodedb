@@ -155,8 +155,33 @@ pub(super) fn security_stores_with_catalog(
     let mut stores = security_stores(metering_config);
     stores.emergency = EmergencyState::from_settings(emergency_settings);
     stores.scope_defs = ScopeStore::open(catalog.clone())?;
+    restore_two_person_latch(&stores.emergency, catalog);
     restore_persisted_lockdown(&stores.emergency, catalog, boot_override_requested());
     Ok(stores)
+}
+
+/// Read the two-person record. With `require_two_superusers` set, a stored
+/// record turns the mode on, and an unreadable one turns it on as well: an
+/// unreadable record must not open a mode an operator closed. With the tick
+/// removed, the boot clears the record. That is the only way off.
+fn restore_two_person_latch(
+    emergency: &EmergencyState,
+    catalog: &crate::control::security::catalog::SystemCatalog,
+) {
+    if !emergency.settings().require_two_superusers {
+        if let Err(error) = catalog.clear_two_person_latch() {
+            tracing::error!(error = %error, "could not clear the two-person record");
+        }
+        return;
+    }
+    match catalog.load_two_person_latch() {
+        Ok(Some(_)) => emergency.set_two_person_enrolled(true),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(error = %error, "two-person record is unreadable, two-person mode stays on");
+            emergency.set_two_person_enrolled(true);
+        }
+    }
 }
 
 /// The environment variable that starts one boot without the stored lockdown.

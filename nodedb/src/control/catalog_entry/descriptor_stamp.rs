@@ -285,6 +285,8 @@ pub fn stamp(
         | CatalogEntry::DeleteTenantQuota { .. }
         | CatalogEntry::PutEmergencyLockdown { .. }
         | CatalogEntry::ClearEmergencyLockdown
+        | CatalogEntry::PutRecoveryKey { .. }
+        | CatalogEntry::ClearRecoveryKey
         | CatalogEntry::PutScopeQuota(_)
         | CatalogEntry::DeleteScopeQuota { .. }
         | CatalogEntry::PutRetentionPolicy(_)

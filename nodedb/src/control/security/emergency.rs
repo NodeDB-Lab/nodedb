@@ -11,6 +11,7 @@ use tracing::{info, warn};
 
 use crate::config::server::{EmergencySettings, LockdownDefaultMode};
 use crate::control::security::break_glass::BreakGlassGuard;
+use crate::control::security::recovery_key::RecoveryAttempts;
 
 /// Emergency lockdown state.
 pub struct EmergencyState {
@@ -22,8 +23,12 @@ pub struct EmergencyState {
     lockdown_info: RwLock<Option<LockdownInfo>>,
     /// The break-glass key check, peer allow list and lockout.
     break_glass: BreakGlassGuard,
-    /// Whether a statement with no mode persists (from config).
-    default_persist: bool,
+    /// The `[emergency]` section this node runs with.
+    settings: EmergencySettings,
+    /// Whether two-person mode (latch 1) is on.
+    two_person_enrolled: AtomicBool,
+    /// Failed recovery-key tries per user.
+    recovery_attempts: RecoveryAttempts,
     /// Whether this boot ignored a stored lockdown.
     boot_override: AtomicBool,
     /// Two-party authorization tracker.
@@ -77,7 +82,7 @@ impl EmergencyState {
                 &defaults.break_glass_allow_from,
                 defaults.break_glass_max_failures,
             ),
-            true,
+            defaults,
             two_party_config,
         )
     }
@@ -86,7 +91,7 @@ impl EmergencyState {
     pub fn from_settings(settings: &EmergencySettings) -> Self {
         Self::assemble(
             BreakGlassGuard::from_settings(settings),
-            settings.lockdown_default_mode == LockdownDefaultMode::Persist,
+            settings.clone(),
             TwoPartyConfig {
                 require_for: settings.two_party_require_for.clone(),
             },
@@ -95,7 +100,7 @@ impl EmergencyState {
 
     fn assemble(
         break_glass: BreakGlassGuard,
-        default_persist: bool,
+        settings: EmergencySettings,
         two_party_config: TwoPartyConfig,
     ) -> Self {
         Self {
@@ -103,7 +108,9 @@ impl EmergencyState {
             lockdown_reason: RwLock::new(String::new()),
             lockdown_info: RwLock::new(None),
             break_glass,
-            default_persist,
+            settings,
+            two_person_enrolled: AtomicBool::new(false),
+            recovery_attempts: RecoveryAttempts::default(),
             boot_override: AtomicBool::new(false),
             two_party: TwoPartyTracker {
                 required_operations: two_party_config.require_for,
@@ -119,7 +126,32 @@ impl EmergencyState {
 
     /// Whether `EMERGENCY LOCKDOWN` with no mode persists.
     pub fn default_persist(&self) -> bool {
-        self.default_persist
+        self.settings.lockdown_default_mode == LockdownDefaultMode::Persist
+    }
+
+    /// The `[emergency]` section this node runs with.
+    pub fn settings(&self) -> &EmergencySettings {
+        &self.settings
+    }
+
+    /// Whether two-person mode (latch 1) is on.
+    pub fn two_person_enrolled(&self) -> bool {
+        self.two_person_enrolled.load(Ordering::SeqCst)
+    }
+
+    /// Turn the in-memory latch on or off. The catalog row is the caller's job.
+    pub fn set_two_person_enrolled(&self, on: bool) {
+        self.two_person_enrolled.store(on, Ordering::SeqCst);
+    }
+
+    /// The cooling period of a new or promoted superuser, in seconds.
+    pub fn cooling_secs(&self) -> u64 {
+        u64::from(self.settings.superuser_cooling_hours) * 3600
+    }
+
+    /// Failed recovery-key tries per user.
+    pub fn recovery_attempts(&self) -> &RecoveryAttempts {
+        &self.recovery_attempts
     }
 
     /// The operations that need two superusers.

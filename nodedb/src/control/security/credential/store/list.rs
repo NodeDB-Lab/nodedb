@@ -297,6 +297,7 @@ mod tests {
                 password_changed_at: 1,
                 default_database_id: 0,
                 accessible_databases: vec![],
+                superuser_since: 0,
             })
             .expect("seed valid persisted regular user");
         let salt = generate_scram_salt().expect("generate scram salt");
@@ -321,6 +322,7 @@ mod tests {
                 password_changed_at: 1,
                 default_database_id: 0,
                 accessible_databases: vec![],
+                superuser_since: 0,
             })
             .expect("seed invalid persisted regular user");
 

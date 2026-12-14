@@ -50,6 +50,7 @@ The check runs before engine dispatch, so it covers every engine through every d
 | Way | Needs |
 |---|---|
 | `EMERGENCY UNLOCK` | A superuser login. A persisted unlock needs a Raft commit. |
+| `EMERGENCY UNLOCK WITH KEY '<key>'` | A superuser login and the recovery key. |
 | `POST /v1/emergency/unlock` | The break-glass key. No login. Works without quorum on that node. |
 | `NODEDB_EMERGENCY_IGNORE_LOCKDOWN=1` | Host access. One boot only. |
 | Restart | Host access. `TRANSIENT` only. |
@@ -73,9 +74,50 @@ curl -X POST -H "Authorization: BreakGlass $(cat /etc/nodedb/break-glass.key)" \
 - Each call writes an audit record with the peer address. The key is never logged.
 - The release works on the node you call. It clears the node first, then asks the cluster for up to 5 seconds. The response field `replicated` says whether the cluster took it. With no quorum, call each remaining node.
 
+### Recovery key
+
+`EMERGENCY SET RECOVERY KEY` generates 32 random bytes, shows them once as 64 hex characters, and stores only an Argon2id hash on every node. A new key replaces the old one. Store the key offline, with someone other than the superuser who set it.
+
+`EMERGENCY UNLOCK WITH KEY '<key>'` unlocks. These conditions hold.
+
+| # | Condition | Default |
+|---|---|---|
+| 1 | The caller is a superuser login, not an API key | On |
+| 2 | A lockdown is active | On |
+| 3 | The key matches | On |
+| 4 | Five wrong keys from one user lock that user for 15 minutes, and each is audited | On |
+| 5 | A successful unlock removes the key | On |
+| 6 | The lockdown has lasted `recovery_min_lock_secs` | Off (`0`) |
+| 7 | The unlocker is not the superuser who set the lockdown (`recovery_distinct_actor`) | Off |
+| 8 | The key is no older than `recovery_key_max_age_days` | Off (`0`) |
+| 9 | A second eligible superuser repeats the statement (`recovery_require_second_approver`) | Off |
+
+Conditions 7 and 9 need two eligible superusers. With fewer, the unlock runs without them and the audit record says so.
+
+With `unlock_requires = "superuser+recovery_key"`, a plain `EMERGENCY UNLOCK` is refused.
+
 ### One-boot override
 
 Start the node with `NODEDB_EMERGENCY_IGNORE_LOCKDOWN=1`. The node starts open for that boot and writes an audit record. The stored lockdown stays in the catalog, so the next boot without the variable locks the node again. Clear the lockdown with `EMERGENCY UNLOCK` once the node is up.
+
+## One superuser and two superusers
+
+A fresh install has one superuser, and a lockdown works with that one superuser. The audit record says "degraded: fewer than two eligible superusers". A lockdown asks for a second superuser only when two eligible superusers exist.
+
+A superuser who is the only guard can be forced to lock or unlock. For production, create a second superuser whose credentials are sealed and kept offline.
+
+### Two-person mode
+
+Two-person mode turns on when `require_two_superusers = true` AND two eligible superusers exist. With the tick set and one superuser, the node starts, logs a warning and `SHOW EMERGENCY` reports "tick set, only N eligible superuser(s), two-person mode inactive".
+
+While two-person mode is on:
+- A lockdown needs two eligible superusers.
+- Dropping, demoting or revoking a superuser is refused when fewer than two eligible superusers would remain.
+- A new or promoted superuser is pending for `superuser_cooling_hours` (default 24). It has full powers. It does not count as eligible: not as a second approver, not for the last-two rule.
+
+No SQL statement turns two-person mode off. Remove the tick from the config and restart the node. That needs host access, so a rogue superuser cannot switch it off by removing the other superusers.
+
+The cooling period starts at the instant the superuser role is first granted, a value that is replicated with the user record. Each node compares it with its own clock.
 
 ## Config
 
@@ -86,6 +128,20 @@ break_glass_key_file     = ""                           # empty: break-glass is 
 break_glass_allow_from   = ["127.0.0.1/32", "::1/128"]
 break_glass_max_failures = 5
 two_party_require_for    = ["EMERGENCY LOCKDOWN", "IMPERSONATE", "DROP TENANT"]
+require_two_superusers   = false
+superuser_cooling_hours  = 24
+unlock_requires          = "superuser"                  # or "superuser+recovery_key"
+recovery_min_lock_secs   = 0
+recovery_distinct_actor  = false
+recovery_key_max_age_days = 0
+recovery_require_second_approver = false
 ```
 
-`SHOW EMERGENCY` prints the state, the reason, the mode, who set it and when, the configured defaults, and a warning when this boot ignored a stored lockdown.
+Suggested setup for one superuser:
+1. Create the break-glass file and keep a copy offline.
+2. Run `EMERGENCY SET RECOVERY KEY` and store the key offline with someone else.
+3. Set `unlock_requires = "superuser+recovery_key"`, `recovery_min_lock_secs = 300` and `recovery_key_max_age_days = 180`.
+4. Run `SHOW EMERGENCY`.
+5. Drill: `EMERGENCY LOCKDOWN REASON 'drill' TRANSIENT`, then unlock.
+
+`SHOW EMERGENCY` prints the state, the reason, the mode, who set it and when, the configured defaults, the eligible superusers, two-person mode, the recovery key owner, and warnings (a pending superuser, an unmet tick, a boot that ignored a stored lockdown).

@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::entry::CatalogEntry;
+use crate::control::security::emergency_latch::census;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
@@ -99,6 +100,7 @@ fn emergency_items(state: &SharedState) -> Vec<(&'static str, String)> {
         },
     ));
     items.push(("two_party_for", emergency.two_party_operations().join(", ")));
+    push_latch_items(state, &mut items);
     if emergency.boot_override() {
         items.push((
             "warning",
@@ -107,6 +109,72 @@ fn emergency_items(state: &SharedState) -> Vec<(&'static str, String)> {
         ));
     }
     items
+}
+
+/// The superusers, the latches, the recovery key and their warnings.
+fn push_latch_items(state: &SharedState, items: &mut Vec<(&'static str, String)>) {
+    let emergency = &state.emergency;
+    let cfg = emergency.settings();
+    let census = census(state);
+    items.push((
+        "eligible_superusers",
+        format!("{} ({})", census.eligible.len(), census.eligible.join(", ")),
+    ));
+    items.push((
+        "two_person_mode",
+        if emergency.two_person_enrolled() {
+            "on"
+        } else {
+            "off"
+        }
+        .to_string(),
+    ));
+    items.push((
+        "require_two_superusers",
+        cfg.require_two_superusers.to_string(),
+    ));
+    items.push((
+        "unlock_requires",
+        match cfg.unlock_requires {
+            crate::config::server::UnlockRequires::Superuser => "superuser",
+            crate::config::server::UnlockRequires::SuperuserAndRecoveryKey => {
+                "superuser+recovery_key"
+            }
+        }
+        .to_string(),
+    ));
+    items.push((
+        "recovery_key",
+        match state.credentials.catalog().load_recovery_key() {
+            Ok(Some(row)) => format!("set by {} at {} ms", row.set_by, row.set_at_ms),
+            Ok(None) => "not set".to_string(),
+            Err(_) => "unreadable".to_string(),
+        },
+    ));
+    if census.eligible.len() < 2 {
+        items.push((
+            "warning",
+            format!(
+                "only {} eligible superuser(s): a lockdown runs with one superuser",
+                census.eligible.len()
+            ),
+        ));
+    }
+    if cfg.require_two_superusers && !emergency.two_person_enrolled() {
+        items.push((
+            "warning",
+            format!(
+                "tick set, only {} eligible superuser(s), two-person mode inactive",
+                census.eligible.len()
+            ),
+        ));
+    }
+    for (name, eligible_at) in &census.pending {
+        items.push((
+            "warning",
+            format!("pending superuser '{name}', eligible at {eligible_at} (Unix seconds)"),
+        ));
+    }
 }
 
 /// What a break-glass release did.

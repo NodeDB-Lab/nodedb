@@ -13,7 +13,9 @@
 //! is the protocol-neutral [`DdlResult`] with its SQLSTATE codes, messages,
 //! and command tags.
 
+use crate::config::server::UnlockRequires;
 use crate::control::catalog_entry::entry::CatalogEntry;
+use crate::control::security::emergency_latch::{census, two_party_applies};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
@@ -46,16 +48,27 @@ pub async fn emergency_lockdown(
         return Err(err("42501", "permission denied: requires superuser"));
     }
 
-    // Check two-party authorization if configured.
-    if state.emergency.requires_two_party("EMERGENCY LOCKDOWN")
-        && state
+    // Two-party approval applies while two eligible superusers exist. With
+    // fewer, the lockdown runs with one and the audit record says so.
+    let census = census(state);
+    let two_party =
+        state.emergency.requires_two_party("EMERGENCY LOCKDOWN") && two_party_applies(&census);
+    if two_party {
+        if state.emergency.two_person_enrolled() && !census.is_eligible(&identity.username) {
+            return Err(err(
+                "42501",
+                "this superuser is still pending and cannot start a two-party lockdown yet",
+            ));
+        }
+        if state
             .emergency
             .submit_two_party_approval("EMERGENCY LOCKDOWN", &identity.username)
-    {
-        return Err(err(
-            "42000",
-            "two-party authorization required: waiting for second admin approval",
-        ));
+        {
+            return Err(err(
+                "42000",
+                "two-party authorization required: waiting for second admin approval",
+            ));
+        }
     }
 
     let (persist, parts) = split_lockdown_mode(parts, state.emergency.default_persist());
@@ -88,8 +101,13 @@ pub async fn emergency_lockdown(
         Some(identity.tenant_id),
         &identity.username,
         &format!(
-            "EMERGENCY LOCKDOWN ({}): {reason}",
-            if persist { "persist" } else { "transient" }
+            "EMERGENCY LOCKDOWN ({}): {reason}{}",
+            if persist { "persist" } else { "transient" },
+            if two_party {
+                ""
+            } else {
+                " (degraded: fewer than two eligible superusers)"
+            }
         ),
     );
 
@@ -107,14 +125,40 @@ fn split_lockdown_mode<'a>(parts: &'a [&'a str], default_persist: bool) -> (bool
     }
 }
 
-/// EMERGENCY UNLOCK
+/// The `'<key>'` of `EMERGENCY UNLOCK WITH KEY '<key>'`, or `None` when the
+/// statement has no `WITH KEY`.
+fn recovery_key_argument<'a>(parts: &[&'a str]) -> Option<&'a str> {
+    if parts.len() != 5
+        || !parts[2].eq_ignore_ascii_case("WITH")
+        || !parts[3].eq_ignore_ascii_case("KEY")
+    {
+        return None;
+    }
+    let key = parts[4].trim_matches('\'');
+    (!key.is_empty()).then_some(key)
+}
+
+/// EMERGENCY UNLOCK [WITH KEY '<key>']
 pub async fn emergency_unlock(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
-    _parts: &[&str],
+    parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     if !identity.is_superuser {
         return Err(err("42501", "permission denied: requires superuser"));
+    }
+    // `EMERGENCY UNLOCK WITH KEY '<key>'` takes the recovery key path.
+    if parts.len() > 2 {
+        let Some(key) = recovery_key_argument(parts) else {
+            return Err(err("42601", "syntax: EMERGENCY UNLOCK [WITH KEY '<key>']"));
+        };
+        return super::emergency_recovery::unlock_with_key(state, identity, key).await;
+    }
+    if state.emergency.settings().unlock_requires == UnlockRequires::SuperuserAndRecoveryKey {
+        return Err(err(
+            "42501",
+            "this node needs the recovery key to unlock: run EMERGENCY UNLOCK WITH KEY '<key>'",
+        ));
     }
 
     // An unlock restores access, so its record comes first.

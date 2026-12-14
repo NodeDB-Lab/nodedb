@@ -364,6 +364,9 @@ pub fn apply_post_apply_side_effects_sync(entry: &CatalogEntry, shared: &Arc<Sha
         CatalogEntry::ClearEmergencyLockdown => {
             shared.emergency.unlock();
         }
+        CatalogEntry::PutRecoveryKey { .. } | CatalogEntry::ClearRecoveryKey => {
+            // no-op: the key is read from the catalog row at each unlock.
+        }
         CatalogEntry::PutTenantQuota {
             db_id,
             tenant_id,

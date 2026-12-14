@@ -151,6 +151,42 @@ pub(super) fn ensure_another_active_superuser(
             format!("cannot {action} '{target_username}': it is the last active superuser"),
         ));
     }
+    ensure_two_eligible_remain(state, &view, target_username, action)
+}
+
+/// While two-person mode is on, refuse a change that leaves fewer than two
+/// eligible superusers. A pending superuser does not count, and removing one
+/// does not lower the count.
+fn ensure_two_eligible_remain(
+    state: &SharedState,
+    view: &RoleView,
+    target_username: &str,
+    action: &str,
+) -> Result<(), DdlError> {
+    if !state.emergency.two_person_enrolled() {
+        return Ok(());
+    }
+    let census = crate::control::security::emergency_latch::census(state);
+    if !census.is_eligible(target_username) {
+        return Ok(());
+    }
+    let eligible_after = view
+        .users
+        .iter()
+        .filter(|(name, user)| {
+            user.is_superuser
+                && name.as_str() != target_username
+                && census.is_eligible(name.as_str())
+        })
+        .count();
+    if eligible_after < 2 {
+        return Err(DdlError::new(
+            "55006",
+            format!(
+                "cannot {action} '{target_username}': two-person mode needs two eligible superusers and only {eligible_after} would remain"
+            ),
+        ));
+    }
     Ok(())
 }
 

@@ -338,8 +338,9 @@ fn classify(entry: &CatalogEntry) -> VariantClass {
         CatalogEntry::AdoptDeactivationTime { .. } => VariantClass::Exempt,
         // The lockdown flag is cluster-wide state. It names no owned catalog
         // object.
-        CatalogEntry::PutEmergencyLockdown { .. } | CatalogEntry::ClearEmergencyLockdown => {
-            VariantClass::Exempt
-        }
+        CatalogEntry::PutEmergencyLockdown { .. }
+        | CatalogEntry::ClearEmergencyLockdown
+        | CatalogEntry::PutRecoveryKey { .. }
+        | CatalogEntry::ClearRecoveryKey => VariantClass::Exempt,
     }
 }

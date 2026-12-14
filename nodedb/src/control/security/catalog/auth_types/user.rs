@@ -22,4 +22,8 @@ pub struct StoredUser {
     pub password_changed_at: u64,
     pub default_database_id: u64,
     pub accessible_databases: Vec<u64>,
+    /// Unix seconds when the user became a superuser. `0` means unknown: the
+    /// user counts as eligible. A new or promoted superuser carries its own
+    /// start, which the cooling period reads.
+    pub superuser_since: u64,
 }
