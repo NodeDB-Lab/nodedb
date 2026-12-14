@@ -87,6 +87,19 @@ pub fn extract_on_deny(sql: &str) -> (&str, Option<crate::control::security::den
         return (sql, None);
     };
 
+    // An `on deny` inside a comment is text, not the clause: cutting there
+    // would drop the rest of the statement.
+    let line_start = sql[..idx].rfind('\n').map_or(0, |i| i + 1);
+    let in_line_comment = sql[line_start..idx].contains("--");
+    let in_block_comment = match (sql[..idx].rfind("/*"), sql[..idx].rfind("*/")) {
+        (Some(open), Some(close)) => open > close,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if in_line_comment || in_block_comment {
+        return (sql, None);
+    }
+
     let on_deny_part = &sql[idx + "on deny ".len()..];
     let parts: Vec<&str> = on_deny_part.split_whitespace().collect();
     match crate::control::security::deny::parse_on_deny(&parts) {
@@ -120,6 +133,19 @@ pub fn apply_per_query_on_deny<'a, 'b>(
 mod tests {
     use super::*;
     use crate::control::security::deny::DenyMode;
+
+    #[test]
+    fn an_on_deny_inside_a_comment_is_not_the_clause() {
+        for sql in [
+            "SELECT * FROM accounts -- on deny silent\nWHERE id = 7",
+            "SELECT * FROM accounts /* on deny silent */ WHERE id = 7",
+            "SELECT * FROM accounts WHERE id = 7 -- on deny error 'X' message 'm'",
+        ] {
+            let (clean, mode) = extract_on_deny(sql);
+            assert!(std::ptr::eq(clean, sql), "{sql}");
+            assert!(mode.is_none(), "{sql}");
+        }
+    }
 
     #[test]
     fn extract_on_deny_plain_select_is_zero_copy() {

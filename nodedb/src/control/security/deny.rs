@@ -127,7 +127,13 @@ pub fn parse_on_deny(parts: &[&str]) -> crate::Result<DenyMode> {
 
     let mode = parts[0].to_uppercase();
     match mode.as_str() {
-        "SILENT" => Ok(DenyMode::Silent),
+        "SILENT" if parts.len() == 1 => Ok(DenyMode::Silent),
+        "SILENT" => Err(crate::Error::BadRequest {
+            detail: format!(
+                "ON DENY SILENT takes no further text, found: {}",
+                parts[1..].join(" ")
+            ),
+        }),
         "ERROR" => {
             if parts.len() < 2 {
                 return Err(crate::Error::BadRequest {
@@ -187,6 +193,12 @@ pub fn parse_on_deny(parts: &[&str]) -> crate::Result<DenyMode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_takes_no_further_text() {
+        assert!(parse_on_deny(&["SILENT", "WHERE", "id", "=", "7"]).is_err());
+        assert_eq!(parse_on_deny(&["silent"]).unwrap(), DenyMode::Silent);
+    }
 
     #[test]
     fn parse_silent() {
