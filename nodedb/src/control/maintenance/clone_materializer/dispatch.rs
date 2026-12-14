@@ -24,8 +24,8 @@ use nodedb_physical::physical_plan::PhysicalPlan;
 /// owner's shard, and a write goes through the owner's replicated write
 /// path, so every replica of the shard applies it.
 ///
-/// A `NotFound` verdict returns an empty payload. A plan that fans out to
-/// several shards is refused: a materializer cursor walks one shard.
+/// A `NotFound` verdict is an error. A plan that fans out to several shards
+/// is refused: a materializer cursor walks one shard.
 pub(crate) async fn dispatch_to_owner(
     state: &SharedState,
     tenant_id: TenantId,
