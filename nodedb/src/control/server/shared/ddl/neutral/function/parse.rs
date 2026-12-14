@@ -9,7 +9,7 @@
 //! is inlined here to keep this family self-contained.
 
 use arrow::datatypes::DataType;
-use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
+use nodedb_sql::parser::preprocess::lex::keyword_position_outside_literals;
 
 use crate::control::security::catalog::FunctionParam;
 
@@ -184,33 +184,27 @@ pub(super) fn parse_function_header(
     // RETURNS <type>
     let after_params = after.get(paren_close + 1..).unwrap_or_default().trim();
     if !after_params
-        .get(.."RETURNS ".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("RETURNS "))
+        .get(.."RETURNS".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("RETURNS"))
+        || !after_params
+            .as_bytes()
+            .get("RETURNS".len())
+            .is_some_and(u8::is_ascii_whitespace)
     {
         return Err(DdlError::new("42601", "expected RETURNS <type>"));
     }
     let after_returns = after_params
-        .get("RETURNS ".len()..)
+        .get("RETURNS".len()..)
         .unwrap_or_default()
         .trim();
 
-    // Find the earliest terminator keyword to delimit the return type.
-    let mut earliest = after_returns.len();
-    for term in terminators {
-        if let Some(pos) = find_ascii_case_insensitive(after_returns, term) {
-            earliest = earliest.min(pos);
-        }
-        // Handle keyword at end of string (no trailing space).
-        let trimmed_term = term.trim();
-        if after_returns.len() >= trimmed_term.len()
-            && after_returns
-                .get(after_returns.len() - trimmed_term.len()..)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(trimmed_term))
-        {
-            let pos = after_returns.len() - trimmed_term.len();
-            earliest = earliest.min(pos);
-        }
-    }
+    // Find the earliest terminator keyword to delimit the return type. A
+    // keyword inside a literal or a comment belongs to the body.
+    let earliest = terminators
+        .iter()
+        .filter_map(|term| keyword_position_outside_literals(after_returns, term))
+        .min()
+        .unwrap_or(after_returns.len());
 
     let return_type = after_returns
         .get(..earliest)
