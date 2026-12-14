@@ -215,10 +215,10 @@ fn polygon_contains_polygon(rings_a: &[Vec<[f64; 2]>], rings_b: &[Vec<[f64; 2]>]
         }
     }
 
-    // B's exterior must not be inside any hole of A.
+    // B's exterior vertices must not be strictly inside any hole of A.
     for hole in &rings_a[1..] {
         for pt in ext_b {
-            if point_in_polygon(pt[0], pt[1], hole) {
+            if point_in_polygon(pt[0], pt[1], hole) && !point_on_ring_boundary(*pt, hole) {
                 return false;
             }
         }
@@ -230,6 +230,42 @@ fn polygon_contains_polygon(rings_a: &[Vec<[f64; 2]>], rings_b: &[Vec<[f64; 2]>]
     for &(a1, a2) in &a_edges {
         for &(b1, b2) in &b_edges {
             if edges_properly_cross(a1, a2, b1, b2) {
+                return false;
+            }
+        }
+    }
+
+    // Check B's edge midpoints against A's exterior and holes.
+    for &(b1, b2) in &b_edges {
+        let mid = [(b1[0] + b2[0]) * 0.5, (b1[1] + b2[1]) * 0.5];
+        if !point_in_polygon(mid[0], mid[1], ext_a) && !point_on_ring_boundary(mid, ext_a) {
+            return false;
+        }
+        for hole in &rings_a[1..] {
+            if point_in_polygon(mid[0], mid[1], hole) && !point_on_ring_boundary(mid, hole) {
+                return false;
+            }
+        }
+    }
+
+    // Reject hole edge crossings and hole enclosure/overlap by B.
+    for hole in &rings_a[1..] {
+        let hole_edges = ring_edges(hole);
+        for &(h1, h2) in &hole_edges {
+            for &(b1, b2) in &b_edges {
+                if edges_properly_cross(h1, h2, b1, b2) {
+                    return false;
+                }
+            }
+        }
+        for pt in hole {
+            if polygon_contains_point(rings_b, *pt) {
+                return false;
+            }
+        }
+        for &(h1, h2) in &hole_edges {
+            let mid = [(h1[0] + h2[0]) * 0.5, (h1[1] + h2[1]) * 0.5];
+            if polygon_contains_point(rings_b, mid) {
                 return false;
             }
         }
@@ -383,5 +419,80 @@ mod tests {
             coordinates: vec![[2.0, 2.0], [15.0, 15.0]],
         };
         assert!(!st_contains(&square_poly(), &mp));
+    }
+
+    #[test]
+    fn polygon_with_hole_does_not_contain_polygon_crossing_hole_edges() {
+        let crossing = Geometry::polygon(vec![vec![
+            [2.0, 8.0],
+            [18.0, 8.0],
+            [18.0, 12.0],
+            [2.0, 12.0],
+            [2.0, 8.0],
+        ]]);
+        assert!(!st_contains(&poly_with_hole(), &crossing));
+    }
+
+    #[test]
+    fn polygon_with_hole_does_not_contain_solid_polygon_enclosing_hole() {
+        let enclosing = Geometry::polygon(vec![vec![
+            [2.0, 2.0],
+            [18.0, 2.0],
+            [18.0, 18.0],
+            [2.0, 18.0],
+            [2.0, 2.0],
+        ]]);
+        assert!(!st_contains(&poly_with_hole(), &enclosing));
+    }
+
+    #[test]
+    fn polygon_with_hole_does_not_contain_chord_across_hole() {
+        let chord = Geometry::polygon(vec![vec![
+            [1.0, 1.0],
+            [5.0, 5.0],
+            [15.0, 15.0],
+            [1.0, 15.0],
+            [1.0, 1.0],
+        ]]);
+        assert!(!st_contains(&poly_with_hole(), &chord));
+    }
+
+    #[test]
+    fn polygon_with_hole_contains_polygon_with_covering_hole() {
+        let with_larger_hole = Geometry::polygon(vec![
+            vec![
+                [2.0, 2.0],
+                [18.0, 2.0],
+                [18.0, 18.0],
+                [2.0, 18.0],
+                [2.0, 2.0],
+            ],
+            vec![
+                [4.0, 4.0],
+                [16.0, 4.0],
+                [16.0, 16.0],
+                [4.0, 16.0],
+                [4.0, 4.0],
+            ],
+        ]);
+        assert!(st_contains(&poly_with_hole(), &with_larger_hole));
+
+        let with_smaller_hole = Geometry::polygon(vec![
+            vec![
+                [2.0, 2.0],
+                [18.0, 2.0],
+                [18.0, 18.0],
+                [2.0, 18.0],
+                [2.0, 2.0],
+            ],
+            vec![
+                [6.0, 6.0],
+                [14.0, 6.0],
+                [14.0, 14.0],
+                [6.0, 14.0],
+                [6.0, 6.0],
+            ],
+        ]);
+        assert!(!st_contains(&poly_with_hole(), &with_smaller_hole));
     }
 }
