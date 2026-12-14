@@ -192,6 +192,14 @@ impl CoreLoop {
                 target_version_json,
             ),
 
+            CrdtOp::BuildMergeDelta {
+                collection,
+                source_id,
+                target_id,
+            } => {
+                self.execute_crdt_build_merge_delta(task, collection.as_str(), source_id, target_id)
+            }
+
             CrdtOp::CompactAtVersion {
                 collection,
                 target_version_json,

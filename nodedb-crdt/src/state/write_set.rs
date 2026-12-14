@@ -401,7 +401,12 @@ impl CrdtState {
     /// [`Self::import`] that also reports the `(collection, row_id)` pairs
     /// the import wrote.
     pub fn import_with_write_set(&self, data: &[u8]) -> WriteSetImport {
-        let (outcome, write_set) = collect_write_set(&self.doc, || self.import(data));
+        let (outcome, write_set) = collect_write_set(&self.doc, || self.import_raw(data));
+        if let Ok(rows) = &write_set {
+            for (coll, row_id) in rows {
+                self.record_row_lamport(coll, row_id);
+            }
+        }
         WriteSetImport { outcome, write_set }
     }
 
@@ -412,7 +417,12 @@ impl CrdtState {
     /// collection snapshot. Sync deltas from a peer go through
     /// [`Self::import_with_write_set`], which keeps the peer ceilings.
     pub fn import_local_with_write_set(&self, data: &[u8]) -> WriteSetImport {
-        let (outcome, write_set) = collect_write_set(&self.doc, || self.import_local(data));
+        let (outcome, write_set) = collect_write_set(&self.doc, || self.import_local_raw(data));
+        if let Ok(rows) = &write_set {
+            for (coll, row_id) in rows {
+                self.record_row_lamport(coll, row_id);
+            }
+        }
         WriteSetImport { outcome, write_set }
     }
 

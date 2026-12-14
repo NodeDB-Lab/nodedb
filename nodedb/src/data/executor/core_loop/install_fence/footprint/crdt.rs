@@ -24,6 +24,7 @@ pub(super) fn crdt_footprint(op: &CrdtOp, scope: &Scope<'_>) -> Footprint {
         | CrdtOp::ReadAtVersion { collection, .. }
         | CrdtOp::GetVersionVector { collection }
         | CrdtOp::ExportDelta { collection, .. }
+        | CrdtOp::BuildMergeDelta { collection, .. }
         // A restore previews its delta and writes nothing.
         | CrdtOp::RestoreToVersion { collection, .. } => read_of(collection, scope),
         CrdtOp::PreviewApply { collection, .. } => {

@@ -68,6 +68,7 @@ fn classify_crdt(op: &CrdtOp) -> (PlanKind, Option<&'static str>) {
         | CrdtOp::ReadConstraints { .. }
         | CrdtOp::GetVersionVector { .. }
         | CrdtOp::ExportDelta { .. }
-        | CrdtOp::PreviewApply { .. } => (PlanKind::Execution, None),
+        | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. } => (PlanKind::Execution, None),
     }
 }

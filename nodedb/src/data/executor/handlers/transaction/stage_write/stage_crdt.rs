@@ -118,7 +118,8 @@ impl CoreLoop {
             | CrdtOp::ListInsert { .. }
             | CrdtOp::ListDelete { .. }
             | CrdtOp::ListMove { .. }
-            | CrdtOp::PreviewApply { .. } => self.stage_not_point_write(task),
+            | CrdtOp::PreviewApply { .. }
+            | CrdtOp::BuildMergeDelta { .. } => self.stage_not_point_write(task),
         }
     }
 

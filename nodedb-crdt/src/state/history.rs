@@ -180,6 +180,7 @@ impl CrdtState {
         let vv_before = self.doc.oplog_vv();
         self.doc
             .mutate(|doc| apply_restore_to_document(doc, collection, row_id, &historical))?;
+        self.record_row_lamport(collection, row_id);
         self.doc
             .export(loro::ExportMode::updates(&vv_before))
             .map_err(|e| CrdtError::Loro(format!("restore delta export: {e}")))

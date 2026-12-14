@@ -2,7 +2,7 @@
 
 //! Per-collection read capture for the distributed read resolvers.
 
-use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp, TextOp, VectorOp};
+use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
 
 use crate::control::server::exchange::full_scan::{ScanSide, read_set_scan_plan};
 use crate::control::server::exchange::read_scope::ReadScope;
@@ -71,15 +71,6 @@ pub(in crate::control::server::exchange::resolve) fn unmaterialized_probe_collec
             | QueryOp::PartialAggregateState { input: Some(_), .. }
             | QueryOp::ProviderScan { .. },
         ) => None,
-        PhysicalPlan::Vector(
-            VectorOp::Search { collection, .. }
-            | VectorOp::MultiSearch { collection, .. }
-            | VectorOp::SparseSearch { collection, .. }
-            | VectorOp::MultiVectorScoreSearch { collection, .. },
-        )
-        | PhysicalPlan::Text(
-            TextOp::HybridSearch { collection, .. } | TextOp::HybridSearchTriple { collection, .. },
-        ) => (!collection.as_str().is_empty()).then(|| collection.to_string()),
         other => other
             .collection()
             .filter(|c| !c.is_empty())

@@ -307,6 +307,7 @@ pub(crate) fn encode_crdt_op_record(
         // NotAWrite — reads / query ops / DDL that produces no engine mutation here
         CrdtOp::Read { .. }
         | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. }
         | CrdtOp::ReadConstraints { .. }
         | CrdtOp::GetPolicy { .. }
         | CrdtOp::SetPolicy { .. }

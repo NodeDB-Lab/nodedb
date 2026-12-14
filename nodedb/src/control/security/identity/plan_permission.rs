@@ -44,6 +44,7 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
         PhysicalPlan::Crdt(
             CrdtOp::Read { .. }
             | CrdtOp::PreviewApply { .. }
+            | CrdtOp::BuildMergeDelta { .. }
             | CrdtOp::ReadAtVersion { .. }
             | CrdtOp::GetVersionVector { .. }
             | CrdtOp::ReadConstraints { .. }

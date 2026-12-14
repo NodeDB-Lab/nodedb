@@ -35,12 +35,12 @@ pub struct TrackedImport {
 impl CrdtState {
     /// [`Self::import`] that also reports the rows of `collection` it changed.
     pub fn import_tracked(&self, collection: &str, data: &[u8]) -> TrackedImport {
-        self.track_changed_rows(collection, || self.import(data))
+        self.track_changed_rows(collection, || self.import_raw(data))
     }
 
     /// [`Self::import_local`] that also reports the rows of `collection` it changed.
     pub fn import_local_tracked(&self, collection: &str, data: &[u8]) -> TrackedImport {
-        self.track_changed_rows(collection, || self.import_local(data))
+        self.track_changed_rows(collection, || self.import_local_raw(data))
     }
 
     /// Run `import` and collect the rows of `collection` it wrote.
@@ -52,6 +52,9 @@ impl CrdtState {
         // Shape faults are the write-set's concern. A derived index follows
         // every row the import moved, whatever shape the delta wrote.
         let (outcome, imported) = collect_imported_rows(&self.doc, Some(collection), import);
+        for (coll, row_id) in &imported.rows {
+            self.record_row_lamport(coll, row_id);
+        }
         TrackedImport {
             outcome,
             changed_rows: imported

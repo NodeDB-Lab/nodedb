@@ -315,7 +315,8 @@ fn crdt_plan_pressure_engines(
         | CrdtOp::ExportDelta { .. }
         | CrdtOp::RestoreToVersion { .. }
         | CrdtOp::CompactAtVersion { .. }
-        | CrdtOp::PreviewApply { .. } => {}
+        | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. } => {}
     }
     Ok(())
 }

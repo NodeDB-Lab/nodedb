@@ -207,6 +207,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
         CrdtOp::CompactAtVersion { .. } => return None,
         CrdtOp::Read { .. }
         | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. }
         | CrdtOp::ReadConstraints { .. }
         | CrdtOp::SetPolicy { .. }
         | CrdtOp::GetPolicy { .. }

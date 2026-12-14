@@ -76,7 +76,8 @@ impl CrdtChangeTargets {
             | CrdtOp::ExportDelta { .. }
             | CrdtOp::RestoreToVersion { .. }
             | CrdtOp::CompactAtVersion { .. }
-            | CrdtOp::PreviewApply { .. } => {}
+            | CrdtOp::PreviewApply { .. }
+            | CrdtOp::BuildMergeDelta { .. } => {}
         }
     }
 }

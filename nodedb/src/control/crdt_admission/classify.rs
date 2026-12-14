@@ -22,6 +22,7 @@ pub fn changes_crdt_frontier(op: &CrdtOp) -> bool {
         | CrdtOp::RestoreToVersion { .. } => true,
         CrdtOp::Read { .. }
         | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. }
         | CrdtOp::GetVersionVector { .. }
         | CrdtOp::ExportDelta { .. }
         | CrdtOp::CompactAtVersion { .. }
@@ -144,6 +145,11 @@ mod tests {
             document_id: "id".into(),
             delta: Vec::new(),
             interval_only: false,
+        });
+        assert_frontier_read(CrdtOp::BuildMergeDelta {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
+            source_id: "a".into(),
+            target_id: "b".into(),
         });
         assert_frontier_read(CrdtOp::GetVersionVector {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),

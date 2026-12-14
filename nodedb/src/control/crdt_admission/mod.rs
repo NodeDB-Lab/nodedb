@@ -6,6 +6,7 @@ pub(crate) mod apply;
 mod classify;
 mod fence;
 mod legs;
+mod merge;
 mod policy;
 mod request;
 mod restore;
@@ -18,6 +19,7 @@ pub use apply::{
     dispatch_authorized_crdt_apply_admitted, dispatch_authorized_crdt_apply_admitted_outcome,
 };
 pub use classify::changes_crdt_frontier;
+pub(crate) use merge::{CrdtMergeAdmissionRequest, dispatch_crdt_merge_admitted};
 pub use policy::{CrdtPostImagePolicy, TrustedInternalCrdtPolicy};
 pub use request::{
     AuthorizedCrdtApplyAdmissionRequest, CrdtAdmissionOutcome, CrdtApplyAdmissionRequest,

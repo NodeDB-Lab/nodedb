@@ -30,6 +30,7 @@ impl CrdtState {
         Ok(Self {
             doc: DocumentCell::new(fork),
             peer_id: self.peer_id,
+            row_last_lamport: std::cell::RefCell::new(self.row_last_lamport.borrow().clone()),
             _single_owner: std::marker::PhantomData,
         })
     }

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use nodedb_array::types::ArrayId;
 use nodedb_types::QualifiedCollection;
 
-use super::{GraphOp, MetaOp, PhysicalPlan, PinnedWrite, SpatialOp, VectorOp, document_pin_needs};
+use super::{GraphOp, MetaOp, PhysicalPlan, PinnedWrite, document_pin_needs};
 
 /// The written collections of `plans`, sorted and deduplicated.
 pub fn written_collections(plans: &[PhysicalPlan]) -> Vec<String> {
@@ -24,19 +24,10 @@ pub fn written_collections(plans: &[PhysicalPlan]) -> Vec<String> {
 }
 
 fn collect_plan(plan: &PhysicalPlan, out: &mut BTreeSet<String>) {
-    // Ops whose single target `PhysicalPlan::collection` does not report.
-    if let PhysicalPlan::Spatial(
-        SpatialOp::Insert { collection, .. } | SpatialOp::Delete { collection, .. },
-    )
-    | PhysicalPlan::Graph(
+    // Edge plans are key-homed on their endpoints rather than `collection()`,
+    // so collect their written collection here.
+    if let PhysicalPlan::Graph(
         GraphOp::EdgePut { collection, .. } | GraphOp::EdgeDelete { collection, .. },
-    )
-    | PhysicalPlan::Vector(
-        VectorOp::DeleteBySurrogate { collection, .. }
-        | VectorOp::SparseInsert { collection, .. }
-        | VectorOp::SparseDelete { collection, .. }
-        | VectorOp::MultiVectorInsert { collection, .. }
-        | VectorOp::MultiVectorDelete { collection, .. },
     ) = plan
     {
         out.insert(collection.to_string());
@@ -118,7 +109,7 @@ fn array_name(array_id: &ArrayId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physical_plan::ArrayOp;
+    use crate::physical_plan::{ArrayOp, SpatialOp};
     use nodedb_types::{DatabaseId, TenantId};
 
     /// A write note resolves every name here against its database, so an array

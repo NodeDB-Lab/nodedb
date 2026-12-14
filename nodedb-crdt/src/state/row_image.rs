@@ -120,7 +120,9 @@ impl CrdtState {
                     Ok(())
                 }
             }
-        })
+        })?;
+        self.record_row_lamport(collection, row_id);
+        Ok(())
     }
 }
 

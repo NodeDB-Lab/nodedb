@@ -6,8 +6,8 @@
 //! single declaration of the wire shape and nothing else.
 
 use super::{
-    ColumnarOp, DocumentOp, GraphOp, MetaOp, PhysicalPlan, QueryOp, SpatialOp, TextOp,
-    TimeseriesOp, VectorOp,
+    ClusterEventOp, ColumnarOp, DocumentOp, GraphOp, MetaOp, PhysicalPlan, QueryOp, SpatialOp,
+    TextOp, TimeseriesOp, VectorOp,
 };
 
 impl PhysicalPlan {
@@ -20,144 +20,19 @@ impl PhysicalPlan {
     /// variants than this accessor does.
     pub fn collection(&self) -> Option<&str> {
         match self {
-            PhysicalPlan::Document(DocumentOp::PointGet { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::Search { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::RangeScan { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::Insert { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::BatchInsert { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::MultiSearch { collection, .. })
-            // A vector-primary row lives here only; `None` left it with no
-            // collection to key a redaction policy on.
-            | PhysicalPlan::Vector(VectorOp::DirectUpsert { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::DirectInsert { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::DirectInsertIfAbsent { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::DirectBatchWrite { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::DirectDelete { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::DirectTruncate { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::DirectUpdate { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::ResolvedDirectWrite { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::Delete { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::BatchInsert { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::PointPut { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::PointInsert { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::PointDelete { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::PointUpdate { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::Scan { collection, .. })
-            | PhysicalPlan::Query(QueryOp::Aggregate { collection, .. })
-            | PhysicalPlan::Query(QueryOp::HashJoin {
-                left_collection: collection,
-                ..
-            })
-            | PhysicalPlan::Query(QueryOp::NestedLoopJoin {
-                left_collection: collection,
-                ..
-            })
-            | PhysicalPlan::Graph(GraphOp::RagFusion { collection, .. })
-            | PhysicalPlan::Vector(VectorOp::SetParams { collection, .. })
-            | PhysicalPlan::Text(TextOp::Search { collection, .. })
-            | PhysicalPlan::Text(TextOp::PhraseSearch { collection, .. })
-            | PhysicalPlan::Text(TextOp::HybridSearch { collection, .. })
-            | PhysicalPlan::Text(TextOp::HybridSearchTriple { collection, .. })
-            | PhysicalPlan::Text(TextOp::BM25ScoreScan { collection, .. })
-            | PhysicalPlan::Text(TextOp::FtsIndexDoc { collection, .. })
-            | PhysicalPlan::Text(TextOp::FtsDeleteDoc { collection, .. })
-            | PhysicalPlan::Text(TextOp::SetTextConfig { collection, .. })
-            | PhysicalPlan::Text(TextOp::RebuildIndex { collection, .. })
-            | PhysicalPlan::Query(QueryOp::PartialAggregate { collection, .. })
-            | PhysicalPlan::Query(QueryOp::FacetCounts { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::BulkUpdate { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::BulkDelete { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::Upsert { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::BatchUpsert { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::InsertSelect {
-                target_collection: collection,
-                ..
-            })
-            | PhysicalPlan::Document(DocumentOp::Truncate { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::EstimateCount { collection, .. })
-            | PhysicalPlan::Columnar(ColumnarOp::Scan { collection, .. })
-            | PhysicalPlan::Columnar(ColumnarOp::Insert { collection, .. })
-            | PhysicalPlan::Columnar(ColumnarOp::Update { collection, .. })
-            | PhysicalPlan::Columnar(ColumnarOp::Delete { collection, .. })
-            | PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate { collection, .. })
-            | PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete { collection, .. })
-            | PhysicalPlan::Columnar(ColumnarOp::Truncate { collection, .. })
-            | PhysicalPlan::Timeseries(TimeseriesOp::Scan { collection, .. })
-            | PhysicalPlan::Timeseries(TimeseriesOp::Ingest { collection, .. })
-            | PhysicalPlan::Timeseries(TimeseriesOp::Truncate { collection, .. })
-            | PhysicalPlan::Timeseries(TimeseriesOp::RefreshAggregate { collection, .. })
-            | PhysicalPlan::Timeseries(TimeseriesOp::Partitions { collection, .. })
-            | PhysicalPlan::Timeseries(TimeseriesOp::ReadAggregate { collection, .. })
-            | PhysicalPlan::Spatial(SpatialOp::Scan { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::Register { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::IndexLookup { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::IndexedFetch { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::DropIndex { collection, .. })
-            | PhysicalPlan::Meta(MetaOp::SyncRefuse { collection, .. }) => {
-                Some(collection.as_str())
-            }
-            // Read-only resolve wrapper: it reports the wrapped ingest's
-            // collection, which is what the propose step routes on.
-            PhysicalPlan::Timeseries(TimeseriesOp::ResolveIngest(inner)) => match &inner.ingest {
-                TimeseriesOp::Scan { collection, .. }
-                | TimeseriesOp::Ingest { collection, .. }
-                | TimeseriesOp::Truncate { collection, .. }
-                | TimeseriesOp::RefreshAggregate { collection, .. }
-                | TimeseriesOp::Partitions { collection, .. }
-                | TimeseriesOp::ReadAggregate { collection, .. } => Some(collection.as_str()),
-                TimeseriesOp::ResolveIngest(_) => None,
-            },
-            // Same shape on the graph side, and `EdgeDelete` itself reports
-            // `None` here: an edge plan is key-homed on its endpoints.
-            PhysicalPlan::Graph(GraphOp::ResolveEdgeDelete(_)) => None,
-            PhysicalPlan::Graph(GraphOp::EdgePut { .. })
-            | PhysicalPlan::Graph(GraphOp::EdgeDelete { .. })
-            | PhysicalPlan::Graph(GraphOp::Hop { .. })
-            | PhysicalPlan::Graph(GraphOp::Neighbors { .. })
-            | PhysicalPlan::Graph(GraphOp::Path { .. })
-            | PhysicalPlan::Graph(GraphOp::Subgraph { .. })
-            | PhysicalPlan::Meta(MetaOp::WalAppend { .. })
-            | PhysicalPlan::Meta(MetaOp::Cancel { .. })
-            | PhysicalPlan::Meta(MetaOp::TransactionBatch { .. })
-            | PhysicalPlan::Meta(MetaOp::CreateSnapshot)
-            | PhysicalPlan::Meta(MetaOp::Compact)
-            | PhysicalPlan::Meta(MetaOp::Checkpoint)
-            | PhysicalPlan::Graph(GraphOp::Algo { .. })
-            | PhysicalPlan::Graph(GraphOp::Match { .. })
-            | PhysicalPlan::Graph(GraphOp::MatchContinuation { .. })
-            | PhysicalPlan::Graph(GraphOp::MatchVarLenResume { .. })
-            | PhysicalPlan::Graph(GraphOp::BspSuperstep(_))
-            | PhysicalPlan::Graph(GraphOp::WccSuperstep(_)) => None,
-            // Read-only resolve wrapper: it reports the wrapped write's collection.
-            PhysicalPlan::Vector(VectorOp::ResolveDirectWrite(inner)) => {
-                inner.direct_write_collection()
-            }
-            // UnbudgetedScan / Exchange: recurse into the child plan to extract the collection.
-            PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => inner.collection(),
-            PhysicalPlan::Query(QueryOp::Exchange(op)) => op.child.collection(),
-            // PostProcess: recurse into the materialized input plan.
-            PhysicalPlan::Query(QueryOp::PostProcess { input, .. }) => input.collection(),
-            // SetOp merges N branches; no single collection names the node.
-            PhysicalPlan::Query(QueryOp::SetOp { .. }) => None,
-            // ProviderScan is a catalog/constant source — no user collection.
-            PhysicalPlan::Query(QueryOp::ProviderScan { .. }) => None,
-            // KV ops carry their own collection (sorted-index-only ops → None).
+            PhysicalPlan::Document(op) => document_collection(op),
+            PhysicalPlan::Vector(op) => vector_collection(op),
+            PhysicalPlan::Text(op) => text_collection(op),
+            PhysicalPlan::Graph(op) => graph_collection(op),
+            PhysicalPlan::Columnar(op) => columnar_collection(op),
+            PhysicalPlan::Timeseries(op) => timeseries_collection(op),
+            PhysicalPlan::Spatial(op) => spatial_collection(op),
+            PhysicalPlan::Query(op) => query_collection(op),
+            PhysicalPlan::Meta(op) => meta_collection(op),
+            PhysicalPlan::ClusterEvent(op) => cluster_event_collection(op),
             PhysicalPlan::Kv(op) => op.collection(),
-            // Every CRDT op is scoped to one collection's Loro document, so the
-            // accessor is total over all 20 variants. Listing a subset here let
-            // a history read or a constraint install report `None` and lose the
-            // collection its policy, clone and metering scoping keys on.
+            // Every CRDT op is scoped to one collection's Loro document.
             PhysicalPlan::Crdt(op) => Some(op.collection().as_str()),
-            // Remaining ops carry no extractable collection. Exhaustive so a
-            // new variant forces a decision rather than silently returning None.
-            PhysicalPlan::Document(_)
-            | PhysicalPlan::Vector(_)
-            | PhysicalPlan::Graph(_)
-            | PhysicalPlan::Columnar(_)
-            | PhysicalPlan::Spatial(_)
-            | PhysicalPlan::Query(_)
-            | PhysicalPlan::Meta(_)
-            | PhysicalPlan::ClusterEvent(_) => None,
             // An array is a collection for read-set tracking and the commit
             // validator's own-write exclusion: a same-transaction slice after a
             // staged put must key on the name the put's write note records.
@@ -182,6 +57,216 @@ impl PhysicalPlan {
             }
             _ => self.collection().into_iter().collect(),
         }
+    }
+}
+
+fn document_collection(op: &DocumentOp) -> Option<&str> {
+    use DocumentOp::*;
+    match op {
+        PointGet { collection, .. }
+        | PointPut { collection, .. }
+        | PointInsert { collection, .. }
+        | PointDelete { collection, .. }
+        | PointUpdate { collection, .. }
+        | Scan { collection, .. }
+        | BatchInsert { collection, .. }
+        | RangeScan { collection, .. }
+        | Register { collection, .. }
+        | IndexLookup { collection, .. }
+        | IndexedFetch { collection, .. }
+        | DropIndex { collection, .. }
+        | BackfillIndex { collection, .. }
+        | Truncate { collection, .. }
+        | EstimateCount { collection, .. }
+        | Upsert { collection, .. }
+        | BatchUpsert { collection, .. }
+        | BulkUpdate { collection, .. }
+        | BulkDelete { collection, .. }
+        | MaterializeScan { collection, .. }
+        | ApplyBalanceDelta { collection, .. } => Some(collection.as_str()),
+        InsertSelect {
+            target_collection, ..
+        }
+        | UpdateFromJoin {
+            target_collection, ..
+        }
+        | Merge {
+            target_collection, ..
+        } => Some(target_collection.as_str()),
+        ResolveWrite(inner) => document_collection(inner),
+        ResolvedWrite { .. } => None,
+    }
+}
+
+fn vector_collection(op: &VectorOp) -> Option<&str> {
+    use VectorOp::*;
+    match op {
+        Search { collection, .. }
+        | Insert { collection, .. }
+        | BatchInsert { collection, .. }
+        | MultiSearch { collection, .. }
+        | Delete { collection, .. }
+        | DeleteBySurrogate { collection, .. }
+        | SetParams { collection, .. }
+        | DropIndex { collection, .. }
+        | QueryStats { collection, .. }
+        | Seal { collection, .. }
+        | CompactIndex { collection, .. }
+        | Rebuild { collection, .. }
+        | SparseInsert { collection, .. }
+        | SparseSearch { collection, .. }
+        | SparseDelete { collection, .. }
+        | MultiVectorInsert { collection, .. }
+        | MultiVectorDelete { collection, .. }
+        | MultiVectorScoreSearch { collection, .. }
+        | DirectUpsert { collection, .. }
+        | DirectInsert { collection, .. }
+        | DirectInsertIfAbsent { collection, .. }
+        | DirectBatchWrite { collection, .. }
+        | DirectDelete { collection, .. }
+        | DirectTruncate { collection, .. }
+        | DirectUpdate { collection, .. }
+        | ResolvedDirectWrite { collection, .. } => Some(collection.as_str()),
+        ResolveDirectWrite(inner) => inner.direct_write_collection(),
+    }
+}
+
+fn text_collection(op: &TextOp) -> Option<&str> {
+    use TextOp::*;
+    match op {
+        Search { collection, .. }
+        | BM25ScoreScan { collection, .. }
+        | PhraseSearch { collection, .. }
+        | HybridSearch { collection, .. }
+        | FtsIndexDoc { collection, .. }
+        | FtsDeleteDoc { collection, .. }
+        | HybridSearchTriple { collection, .. }
+        | SetTextConfig { collection, .. }
+        | RebuildIndex { collection, .. } => Some(collection.as_str()),
+    }
+}
+
+fn graph_collection(op: &GraphOp) -> Option<&str> {
+    use GraphOp::*;
+    match op {
+        RagFusion { collection, .. } => Some(collection.as_str()),
+        // Endpoint/node-homed, optional-collection traversals, batches, or node labels.
+        EdgePut { .. } | EdgePutBatch { .. } | EdgeDelete { .. } | EdgeDeleteBatch { .. } => None,
+        ResolveEdgeDelete(_) | Hop { .. } | Neighbors { .. } | NeighborsMulti { .. } => None,
+        Path { .. } | Subgraph { .. } | Algo { .. } | Match { .. } => None,
+        MatchContinuation { .. } | MatchVarLenResume { .. } => None,
+        BspSuperstep(_) | WccSuperstep(_) | SetNodeLabels { .. } | RemoveNodeLabels { .. } => None,
+        TemporalNeighbors { .. } | Stats { .. } | NodeEdgeGuard { .. } => None,
+        NodePresenceGuard { .. } | TruncateEdges { .. } | NodePresenceRead { .. } => None,
+    }
+}
+
+fn columnar_collection(op: &ColumnarOp) -> Option<&str> {
+    use ColumnarOp::*;
+    match op {
+        Scan { collection, .. }
+        | Insert { collection, .. }
+        | Update { collection, .. }
+        | Delete { collection, .. }
+        | ResolvedUpdate { collection, .. }
+        | ResolvedDelete { collection, .. }
+        | ResolveDml { collection, .. }
+        | MaterializeScan { collection, .. }
+        | Truncate { collection, .. } => Some(collection.as_str()),
+    }
+}
+
+fn timeseries_collection(op: &TimeseriesOp) -> Option<&str> {
+    use TimeseriesOp::*;
+    match op {
+        Scan { collection, .. }
+        | Ingest { collection, .. }
+        | Truncate { collection, .. }
+        | RefreshAggregate { collection, .. }
+        | Partitions { collection, .. }
+        | ReadAggregate { collection, .. } => Some(collection.as_str()),
+        ResolveIngest(inner) => timeseries_collection(&inner.ingest),
+    }
+}
+
+fn spatial_collection(op: &SpatialOp) -> Option<&str> {
+    use SpatialOp::*;
+    match op {
+        Insert { collection, .. } | Delete { collection, .. } | Scan { collection, .. } => {
+            Some(collection.as_str())
+        }
+    }
+}
+
+fn query_collection(op: &QueryOp) -> Option<&str> {
+    use QueryOp::*;
+    match op {
+        Aggregate { collection, .. }
+        | PartialAggregate { collection, .. }
+        | PartialAggregateState { collection, .. }
+        | FacetCounts { collection, .. }
+        | RecursiveScan { collection, .. } => Some(collection.as_str()),
+        HashJoin {
+            left_collection, ..
+        }
+        | NestedLoopJoin {
+            left_collection, ..
+        }
+        | SortMergeJoin {
+            left_collection, ..
+        } => Some(left_collection.as_str()),
+        LateralTopK {
+            inner_collection, ..
+        }
+        | LateralLoop {
+            inner_collection, ..
+        } => Some(inner_collection.as_str()),
+        Exchange(op) => op.child.collection(),
+        UnbudgetedScan(inner) => inner.collection(),
+        PostProcess { input, .. } => input.collection(),
+        SetOp { .. } | ProviderScan { .. } | RecursiveValue { .. } => None,
+        ShuffleJoinConsume { .. } | ShuffleAggregateConsume { .. } => None,
+    }
+}
+
+fn meta_collection(op: &MetaOp) -> Option<&str> {
+    use MetaOp::*;
+    match op {
+        SyncRefuse { collection, .. } => Some(collection.as_str()),
+        WalAppend { .. } | Cancel { .. } | TransactionBatch { .. } => None,
+        CreateSnapshot | Compact | Checkpoint => None,
+        RegisterContinuousAggregate { .. } | InstallAggregateImage { .. } => None,
+        UnregisterContinuousAggregate { .. } | ListContinuousAggregates => None,
+        ContinuousAggregatesRegistered | AwaitContinuousAggregateRefresh { .. } => None,
+        ConvertCollection { .. } | CreateTenantSnapshot { .. } | RestoreTenantSnapshot { .. } => {
+            None
+        }
+        PurgeDepartedVShards { .. } | PurgeTenant { .. } | ListTenantCollections { .. } => None,
+        UnregisterCollection { .. } | UnregisterMaterializedView { .. } => None,
+        QueryCollectionSize { .. } | VerifyHashChain { .. } => None,
+        EnforceTimeseriesRetention { .. } | TemporalPurgeEdgeStore { .. } => None,
+        TemporalPurgeDocumentStrict { .. } | TemporalPurgeColumnar { .. } => None,
+        TemporalPurgeCrdt { .. } | TemporalPurgeArray { .. } | AlterArray { .. } => None,
+        ApplyContinuousAggRetention { .. } | QueryAggregateWatermark { .. } => None,
+        QueryLastValues { .. } | QueryLastValue { .. } | RebuildIndex { .. } => None,
+        CalvinExecuteStatic { .. } | CalvinExecutePassive { .. } | CalvinExecuteActive { .. } => {
+            None
+        }
+        PutSynonymGroup { .. } | DeleteSynonymGroup { .. } | SetCustomCrsSet { .. } => None,
+        StageWrite { .. } | DropTxnOverlay { .. } | MarkSavepoint { .. } => None,
+        RollbackToSavepoint { .. } | CalvinDrop { .. } | ResolveTxnPart { .. } => None,
+        CalvinResolve { .. } | ReadRedoStreamPage { .. } | ApplyTransactionRedo { .. } => None,
+        RestoreRedo(_) | PurgeVersionsBelow { .. } | KvDueExpiries { .. } => None,
+        RefreshGraphCount { .. } | QueryStorageBytes { .. } | StageSourcePage { .. } => None,
+        ClassifyStagedWrite { .. } | CalvinStagePart { .. } | CalvinStageFinish { .. } => None,
+    }
+}
+
+fn cluster_event_collection(op: &ClusterEventOp) -> Option<&str> {
+    use ClusterEventOp::*;
+    match op {
+        ConsumeStream { .. } | TenantWriteMarks { .. } | SurrogateBinds { .. } => None,
+        MetadataApplied { .. } | SurrogateHolders { .. } => None,
     }
 }
 
@@ -224,5 +309,163 @@ mod tests {
                 .named_collections()
                 .is_empty()
         );
+    }
+
+    fn post_process(input: PhysicalPlan) -> PhysicalPlan {
+        PhysicalPlan::Query(QueryOp::PostProcess {
+            input: Box::new(input),
+            filters: Vec::new(),
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+        })
+    }
+
+    fn empty_provider_scan() -> PhysicalPlan {
+        PhysicalPlan::Query(QueryOp::ProviderScan {
+            provider: None,
+            rows: Vec::new(),
+            sources: Vec::new(),
+            filters: Vec::new(),
+            rls_filters: Vec::new(),
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
+        })
+    }
+
+    #[test]
+    fn single_collection_search_and_query_plans_report_their_collection() {
+        let items = QualifiedCollection::new(DatabaseId::DEFAULT, "items");
+        let other = QualifiedCollection::new(DatabaseId::DEFAULT, "other");
+
+        let cases: Vec<(&str, PhysicalPlan)> = vec![
+            (
+                "VectorOp::SparseSearch",
+                PhysicalPlan::Vector(VectorOp::SparseSearch {
+                    collection: items.clone(),
+                    field_name: "terms".to_string(),
+                    query_entries: Vec::new(),
+                    top_k: 10,
+                    filters: Vec::new(),
+                    rls_filters: Vec::new(),
+                    system_time: nodedb_types::SystemTimeScope::Current,
+                }),
+            ),
+            (
+                "VectorOp::MultiVectorScoreSearch",
+                PhysicalPlan::Vector(VectorOp::MultiVectorScoreSearch {
+                    collection: items.clone(),
+                    field_name: "emb".to_string(),
+                    query_vector: Vec::new(),
+                    top_k: 10,
+                    ef_search: 0,
+                    mode: "max_sim".to_string(),
+                    system_time: nodedb_types::SystemTimeScope::Current,
+                }),
+            ),
+            (
+                "QueryOp::SortMergeJoin",
+                PhysicalPlan::Query(QueryOp::SortMergeJoin {
+                    left_collection: items.clone(),
+                    right_collection: other,
+                    on: Vec::new(),
+                    join_type: "inner".to_string(),
+                    limit: 0,
+                    pre_sorted: false,
+                    left_rls_filters: Vec::new(),
+                    right_rls_filters: Vec::new(),
+                    left_input: None,
+                    right_input: None,
+                    system_time: nodedb_types::SystemTimeScope::Current,
+                }),
+            ),
+            (
+                "QueryOp::RecursiveScan",
+                PhysicalPlan::Query(QueryOp::RecursiveScan {
+                    collection: items.clone(),
+                    rls_filters: Vec::new(),
+                    base_filters: Vec::new(),
+                    recursive_filters: Vec::new(),
+                    join_link: None,
+                    max_iterations: 100,
+                    distinct: false,
+                    limit: usize::MAX,
+                    system_time: nodedb_types::SystemTimeScope::Current,
+                }),
+            ),
+            (
+                "QueryOp::LateralTopK",
+                PhysicalPlan::Query(QueryOp::LateralTopK {
+                    outer_plan: Box::new(empty_provider_scan()),
+                    outer_alias: "u".to_string(),
+                    inner_collection: items.clone(),
+                    inner_filters: Vec::new(),
+                    inner_rls_filters: Vec::new(),
+                    inner_order_by: Vec::new(),
+                    inner_limit: 1,
+                    inner_computed: Vec::new(),
+                    correlation_keys: Vec::new(),
+                    lateral_alias: "best".to_string(),
+                    projection: Vec::new(),
+                    join_filters: Vec::new(),
+                    on_subqueries: Vec::new(),
+                    left_join: false,
+                    inner_system_time: nodedb_types::SystemTimeScope::Current,
+                }),
+            ),
+            (
+                "QueryOp::LateralLoop",
+                PhysicalPlan::Query(QueryOp::LateralLoop {
+                    outer_plan: Box::new(empty_provider_scan()),
+                    outer_alias: "u".to_string(),
+                    inner_collection: items.clone(),
+                    inner_filters: Vec::new(),
+                    inner_rls_filters: Vec::new(),
+                    inner_order_by: Vec::new(),
+                    inner_limit: 1,
+                    inner_computed: Vec::new(),
+                    correlation_predicates: Vec::new(),
+                    lateral_alias: "recent".to_string(),
+                    projection: Vec::new(),
+                    join_filters: Vec::new(),
+                    on_subqueries: Vec::new(),
+                    left_join: false,
+                    outer_row_cap: 1000,
+                    inner_system_time: nodedb_types::SystemTimeScope::Current,
+                }),
+            ),
+            (
+                "QueryOp::PartialAggregateState",
+                PhysicalPlan::Query(QueryOp::PartialAggregateState {
+                    collection: items,
+                    input: None,
+                    group_by: Vec::new(),
+                    aggregates: Vec::new(),
+                    filters: Vec::new(),
+                    rls_filters: Vec::new(),
+                    system_time: nodedb_types::SystemTimeScope::Current,
+                }),
+            ),
+        ];
+
+        for (label, plan) in cases {
+            assert_eq!(plan.collection(), Some("items"), "{label}");
+            assert_eq!(
+                post_process(plan).collection(),
+                Some("items"),
+                "PostProcess({label})"
+            );
+        }
     }
 }

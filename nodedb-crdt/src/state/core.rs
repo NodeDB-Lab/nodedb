@@ -2,8 +2,8 @@
 
 //! CrdtState core: document handle, row CRUD, uniqueness probes.
 
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
@@ -32,6 +32,7 @@ pub struct CrdtState {
     /// raw Loro handle around the preview's pending-check/fork critical section.
     pub(in crate::state) doc: DocumentCell,
     pub(super) peer_id: u64,
+    pub(in crate::state) row_last_lamport: RefCell<HashMap<(String, String), u64>>,
     /// Loro auto-commit state must stay single-owner. This makes accidental
     /// cross-thread sharing of a `CrdtState` a compile error.
     pub(super) _single_owner: PhantomData<Cell<()>>,
@@ -43,6 +44,7 @@ impl CrdtState {
         Ok(Self {
             doc: DocumentCell::new(Self::new_doc(peer_id)?),
             peer_id,
+            row_last_lamport: RefCell::new(HashMap::new()),
             _single_owner: PhantomData,
         })
     }
@@ -59,6 +61,7 @@ impl CrdtState {
     pub fn from_local_snapshot(peer_id: u64, snapshot: &[u8]) -> Result<Self> {
         let state = Self::new(peer_id)?;
         state.import_local(snapshot)?;
+        state.seed_all_row_lamports();
         Ok(state)
     }
 
@@ -168,7 +171,9 @@ impl CrdtState {
     ) -> Result<()> {
         refuse_reserved_fields(collection, fields.iter().map(|(field, _)| *field))?;
         self.doc
-            .mutate(|doc| Self::replace_row_fields(doc, collection, row_id, fields))
+            .mutate(|doc| Self::replace_row_fields(doc, collection, row_id, fields))?;
+        self.record_row_lamport(collection, row_id);
+        Ok(())
     }
 
     /// Partial-merge write: set exactly the provided scalar `fields` on a row
@@ -188,7 +193,9 @@ impl CrdtState {
         self.doc.mutate(|doc| {
             let row_container = Self::row_container(doc, collection, row_id)?;
             Self::write_scalar_fields(&row_container, collection, row_id, fields)
-        })
+        })?;
+        self.record_row_lamport(collection, row_id);
+        Ok(())
     }
 
     /// Delete a row from a collection. The delete commits on return.
@@ -197,7 +204,9 @@ impl CrdtState {
             doc.get_map(collection)
                 .delete(row_id)
                 .map_err(|e| CrdtError::Loro(e.to_string()))
-        })
+        })?;
+        self.record_row_lamport(collection, row_id);
+        Ok(())
     }
 
     /// Insert a block-map into one row's movable list and populate scalar fields.
@@ -220,7 +229,9 @@ impl CrdtState {
                     .map_err(|error| CrdtError::Loro(error.to_string()))?;
             }
             Ok(())
-        })
+        })?;
+        self.record_row_lamport(collection, row_id);
+        Ok(())
     }
 
     /// Delete one block from a row-owned movable list. The delete commits on
@@ -232,8 +243,11 @@ impl CrdtState {
         list_path: &str,
         index: usize,
     ) -> Result<()> {
-        self.doc
-            .mutate(|doc| crate::list_ops::list_delete(doc, collection, row_id, list_path, index))
+        self.doc.mutate(|doc| {
+            crate::list_ops::list_delete(doc, collection, row_id, list_path, index)
+        })?;
+        self.record_row_lamport(collection, row_id);
+        Ok(())
     }
 
     /// Move one block within a row-owned movable list. The move commits on
@@ -248,7 +262,9 @@ impl CrdtState {
     ) -> Result<()> {
         self.doc.mutate(|doc| {
             crate::list_ops::list_move(doc, collection, row_id, list_path, from_index, to_index)
-        })
+        })?;
+        self.record_row_lamport(collection, row_id);
+        Ok(())
     }
 
     /// Return one row-owned movable list's length.
@@ -270,7 +286,7 @@ impl CrdtState {
     /// Delete all rows in a collection. Returns the number of rows deleted.
     /// The deletes commit on return, on success and on error.
     pub fn clear_collection(&self, collection: &str) -> Result<usize> {
-        self.doc.mutate(|doc| {
+        let count = self.doc.mutate(|doc| {
             let coll = doc.get_map(collection);
             let keys: Vec<String> = coll.keys().map(|k| k.to_string()).collect();
             for key in &keys {
@@ -278,7 +294,9 @@ impl CrdtState {
                     .map_err(|e| CrdtError::Loro(e.to_string()))?;
             }
             Ok(keys.len())
-        })
+        })?;
+        self.clear_collection_lamports(collection);
+        Ok(count)
     }
 
     /// Read a single row's fields as a `LoroValue::Map`.

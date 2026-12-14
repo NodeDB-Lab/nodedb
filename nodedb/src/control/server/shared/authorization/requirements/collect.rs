@@ -83,6 +83,7 @@ fn collect_requirements(plan: &PhysicalPlan, out: &mut Vec<AuthorizationRequirem
                 | CrdtOp::DropConstraints { collection, .. }
                 | CrdtOp::ReadConstraints { collection, .. }
                 | CrdtOp::PreviewApply { collection, .. }
+                | CrdtOp::BuildMergeDelta { collection, .. }
                 | CrdtOp::GetVersionVector { collection, .. }
                 | CrdtOp::ExportDelta { collection, .. }
                 | CrdtOp::CompactAtVersion { collection, .. },
