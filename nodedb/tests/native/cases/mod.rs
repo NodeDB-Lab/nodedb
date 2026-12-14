@@ -14,6 +14,7 @@ mod native_dml_affected_counts;
 mod native_dml_outcome_conformance;
 mod native_document_identity_update;
 mod native_error_code_classification;
+mod native_explain_ddl;
 mod native_gateway_txn_overlay;
 mod native_graph_edge_batch;
 mod native_index_ddl_opcodes;
