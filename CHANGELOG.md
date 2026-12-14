@@ -7,6 +7,33 @@ NodeDB uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.7.1] - 2026-12-14
+
+Security, identity-provider parity, CRDT SQL, and query correctness patch release.
+
+### Added
+
+- **Identity provider & revocation parity:** unified static and catalog JWT provider routing, `/v1/ws` per-message expiry/revocation checks, native `/v1/revocations` feed poller with active session termination across HTTP, WebSocket, native, and sync sessions, and fail-closed `AuthStatus`.
+- **Rust client (`nodedb-client`):** `TokenProvider` and `ConnectionBuilder` OIDC bearer support, single-flight `Pool` token refresh on `AUTH_EXPIRED` / `AUTHENTICATION_FAILED` with proactive JWT `exp` checks, and `NodeDbRemote` pgwire rustls TLS with RFC 5929 channel binding.
+
+### Fixed
+
+- **Security:**
+  - `DROP ROLE` and `DROP USER` atomically cascade-revoke all grants held by the dropped grantee;
+  - scheduled jobs resolve the owner's live roles and RLS scope at execution time and fail closed when the owner is demoted, inactive, or dropped;
+  - `EXPLAIN PERMISSION` and `EXPLAIN SCOPE` stay scoped to the caller's tenant;
+  - `DROP TRIGGER IF EXISTS`, `DROP SCHEDULE IF EXISTS`, and `DROP ALERT IF EXISTS` enforce `require_tenant_admin` before existence checks;
+  - sync sessions propagate verified JWT claims across CRDT post-image checks, push gates, shape snapshots, and non-CRDT dispatchers.
+- **CRDT SQL:** `crdt_state(collection, id)` exports a per-document lowercase-hex Loro snapshot (no sibling leakage or UTF-8 corruption), `crdt_apply` rejects malformed hex strictly, and `CRDT MERGE INTO col FROM src TO dst` merges source fields into the target row under read/write RLS.
+- **Query, DDL, and engines:**
+  - `PostProcess` wrapping `SparseSearch` and other single-collection search ops routes to the collection's vShard instead of vShard 0;
+  - `ntile` bucket splitting matches PostgreSQL;
+  - `VALUES` row arity, unindexed vector `SEARCH`, `BEFORE`/`INSTEAD OF FOR EACH STATEMENT` triggers, 32-bit tenant quota overflow, and self-key `KV TRANSFER` are rejected cleanly;
+  - governed columnar updates retain read row versions inside staged writes;
+  - `AuthorizationFence` wakes immediately on renewal completion.
+
+---
+
 ## [0.7.0] - 2026-12-12
 
 A correctness and capability release. It adds parallel graph edges with weights, unified three-valued SQL `NULL` logic, enforced `CHECK` constraints, `READ ONLY` transactions, and sequential multi-statement execution across every protocol.
@@ -421,6 +448,7 @@ NodeDB 0.4.0 is a substantial distributed-correctness and durability release. It
 
 ---
 
+[0.7.1]: https://github.com/NodeDB-Lab/nodedb/releases/tag/v0.7.1
 [0.7.0]: https://github.com/NodeDB-Lab/nodedb/releases/tag/v0.7.0
 [0.6.2]: https://github.com/NodeDB-Lab/nodedb/releases/tag/v0.6.2
 [0.6.1]: https://github.com/NodeDB-Lab/nodedb/releases/tag/v0.6.1
