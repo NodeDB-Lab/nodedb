@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Issue #446: enforce `READ ONLY` transactions across pgwire (simple + extended),
+//! `READ ONLY` transactions across pgwire (simple + extended),
 //! Native (SQL + direct ops), and stateless HTTP / NDJSON / WebSocket requests
 //! with SQLSTATE `25006`.
 
@@ -525,4 +525,75 @@ async fn stateless_http_ndjson_ws_read_only_transactions() {
             .expect("verify ro_http"),
         ["ok:2", "seed:1"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pgwire_read_only_refuses_rate_check_and_audited_weighted_pick() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE COLLECTION ro_wp (key TEXT PRIMARY KEY, w FLOAT) WITH (engine='kv')")
+        .await
+        .expect("create ro_wp");
+    server
+        .exec("INSERT INTO ro_wp (key, w) VALUES ('a', 1.0)")
+        .await
+        .expect("seed ro_wp");
+
+    for rate_sql in [
+        "SELECT RATE_CHECK('ro_gate', 'k1', 5, 60)",
+        "SELECT RATE_CHECK ('ro_gate', 'k1', 5, 60)",
+    ] {
+        server
+            .client
+            .simple_query("BEGIN READ ONLY")
+            .await
+            .expect("begin read only");
+        let err = server
+            .client
+            .simple_query(rate_sql)
+            .await
+            .expect_err("RATE_CHECK in READ ONLY txn must fail");
+        assert_pg_sqlstate(&err, READ_ONLY_SQLSTATE, rate_sql);
+        server
+            .client
+            .simple_query("ROLLBACK")
+            .await
+            .expect("rollback");
+    }
+
+    let remaining_rows = server
+        .query_text("SELECT RATE_REMAINING('ro_gate', 'k1', 5, 60)")
+        .await
+        .expect("read RATE_REMAINING");
+    let remaining: Value =
+        serde_json::from_str(&remaining_rows[0]).expect("parse RATE_REMAINING json");
+    assert_eq!(
+        remaining["current"], 0,
+        "refused RATE_CHECK must leave counter untouched: {remaining}"
+    );
+
+    // Non-audited WEIGHTED_PICK is read-only; AUDIT => TRUE must fail with 25006.
+    server
+        .client
+        .simple_query("BEGIN READ ONLY")
+        .await
+        .expect("begin read only");
+    server
+        .client
+        .simple_query("SELECT * FROM WEIGHTED_PICK('ro_wp', weight => 'w', count => 1)")
+        .await
+        .expect("non-audited WEIGHTED_PICK in READ ONLY txn must succeed");
+    let wp_err = server
+        .client
+        .simple_query(
+            "SELECT * FROM WEIGHTED_PICK('ro_wp', weight => 'w', count => 1, AUDIT => TRUE)",
+        )
+        .await
+        .expect_err("audited WEIGHTED_PICK in READ ONLY txn must fail");
+    assert_pg_sqlstate(&wp_err, READ_ONLY_SQLSTATE, "audited WEIGHTED_PICK");
+    server
+        .client
+        .simple_query("ROLLBACK")
+        .await
+        .expect("rollback");
 }
