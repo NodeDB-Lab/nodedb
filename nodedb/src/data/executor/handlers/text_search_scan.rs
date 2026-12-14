@@ -2,6 +2,7 @@
 
 //! Phrase search and BM25-score-scan handlers for the Data Plane CoreLoop.
 
+use crate::data::executor::handlers::transaction::overlay::staged_vector_sidecar;
 use std::ops::ControlFlow;
 
 use tracing::debug;
@@ -352,9 +353,21 @@ impl CoreLoop {
                     return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
                 }
                 let (surrogate, staged) = item?;
-                if let Staged::Put(body) = &*staged
-                    && emit(&StorageKey::for_surrogate(Surrogate::new(surrogate)), body)?.is_break()
-                {
+                let Staged::Put(body) = &*staged else {
+                    continue;
+                };
+                let key = StorageKey::for_surrogate(Surrogate::new(surrogate));
+                // A staged vector-primary put holds its sidecar inside the
+                // staged row.
+                let flow = if matches!(
+                    body_format,
+                    crate::data::executor::sparse_body_format::SparseBodyFormatRef::VectorSidecar
+                ) {
+                    emit(&key, &staged_vector_sidecar(body)?)?
+                } else {
+                    emit(&key, body)?
+                };
+                if flow.is_break() {
                     break;
                 }
             }

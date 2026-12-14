@@ -9,7 +9,9 @@
 //! so a staged document is tokenized identically whether it is still staged
 //! or already committed.
 
+use super::staged_vector_sidecar;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::doc_format::vector_sidecar_to_msgpack_cow;
 use crate::data::executor::fts_text::extract_fts_fields;
 use crate::types::{DatabaseId, TenantId};
 use nodedb_fts::IndexScope;
@@ -39,6 +41,19 @@ impl CoreLoop {
         if text_fields.is_empty() {
             return Ok(None);
         }
+        // A staged vector-primary put holds its sidecar inside the staged row.
+        let sidecar;
+        let body = if self
+            .doc_configs
+            .get(config_key)
+            .is_some_and(|config| config.vector_primary.is_some())
+        {
+            let staged = staged_vector_sidecar(body)?;
+            sidecar = vector_sidecar_to_msgpack_cow(&staged)?.into_owned();
+            sidecar.as_slice()
+        } else {
+            body
+        };
         let Some(doc) = self.decode_indexed_body(config_key, body)? else {
             return Ok(None);
         };
