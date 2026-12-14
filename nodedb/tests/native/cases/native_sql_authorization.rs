@@ -829,3 +829,52 @@ async fn native_lazy_sql_rejects_collection_without_permission_before_stream_ope
         "native lazy denial must report insufficient privilege: {response:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_explain_accepts_lowercase_and_mixed_case() {
+    let server = NativeTestServer::start_authenticated().await;
+    seed_private_collection(&server, "native_explain_case").await;
+    let admin_token = create_api_key(
+        &server.shared,
+        "native_explain_case_admin",
+        vec![Role::Superuser],
+    );
+    let mut stream = authenticated_stream(&server, admin_token).await;
+
+    let lower = send_sql(
+        &mut stream,
+        2,
+        "explain SELECT * FROM native_explain_case",
+    )
+    .await;
+    let mixed = send_sql(
+        &mut stream,
+        3,
+        "ExPlAiN aNaLyZe SELECT * FROM native_explain_case",
+    )
+    .await;
+    drop(stream);
+    server.shutdown().await;
+
+    assert_eq!(
+        lower.status,
+        ResponseStatus::Ok,
+        "lowercase explain must succeed over native protocol: {lower:?}"
+    );
+    assert_eq!(lower.columns.as_deref(), Some(&["plan".to_string()][..]));
+    assert!(
+        lower.rows.as_ref().is_some_and(|rows| !rows.is_empty()),
+        "lowercase explain must return plan rows: {lower:?}"
+    );
+
+    assert_eq!(
+        mixed.status,
+        ResponseStatus::Ok,
+        "mixed-case EXPLAIN ANALYZE must succeed over native protocol: {mixed:?}"
+    );
+    assert_eq!(mixed.columns.as_deref(), Some(&["plan".to_string()][..]));
+    assert!(
+        mixed.rows.as_ref().is_some_and(|rows| !rows.is_empty()),
+        "mixed-case EXPLAIN ANALYZE must return plan rows: {mixed:?}"
+    );
+}

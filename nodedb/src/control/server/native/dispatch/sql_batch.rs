@@ -27,7 +27,9 @@ use crate::control::server::shared::statement_exec::StatementAt;
 use crate::types::TenantId;
 
 use super::sql::{aborted_block_error, handle_txn_control};
-use super::sql_admin::{handle_explain, handle_set_sql, handle_show_sql, is_session_show};
+use super::sql_admin::{
+    handle_explain, handle_set_sql, handle_show_sql, is_explain_plan, is_session_show,
+};
 use super::sql_fold::{NativeFold, statement_error_to_native};
 use super::sql_planned::execute_planned;
 use super::transaction::{NativeTxnDp, commit_abort_to_native};
@@ -178,7 +180,7 @@ async fn execute_one_session_stmt(
         return error_to_native(seq, &crate::Error::from(error));
     }
 
-    if upper.starts_with("EXPLAIN ") && !upper.starts_with("EXPLAIN TIERS ") {
+    if is_explain_plan(sql_trimmed) {
         let frame = handle_explain(ctx, seq, sql_trimmed).await;
         if frame.status == ResponseStatus::Error {
             ctx.sessions.fail_transaction(ctx.peer_addr);
@@ -246,7 +248,7 @@ fn is_native_session_stmt(sql: &str) -> bool {
     upper.starts_with("SET ")
         || upper.starts_with("RESET ")
         || nodedb_sql::classify_discard(trimmed).is_some()
-        || (upper.starts_with("EXPLAIN ") && !upper.starts_with("EXPLAIN TIERS "))
+        || is_explain_plan(trimmed)
         || (upper.starts_with("SHOW ") && is_session_show(&upper))
 }
 
