@@ -186,3 +186,24 @@ fn a_stored_write_set_at_the_row_limit_completes_and_boot_proceeds() {
         "replay installs the row"
     );
 }
+
+#[test]
+fn second_boot_after_crash_before_clear_does_not_duplicate_cut_write() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+    let plan = update_plan();
+    let origin_lsn = wal.next_lsn().as_u64();
+    let mut stored = stored_write_set(&plan, origin_lsn, &body_of_len(64));
+    stored.origin_append.change_position = Some((1, 0, 1));
+
+    let first = settle_against(&wal, &[], std::slice::from_ref(&stored)).expect("first boot");
+    assert!(first.appended, "first boot journals the cut-write group");
+    wal.sync().expect("sync");
+
+    let records = wal.replay().expect("replay");
+    let second = settle_against(&wal, &records, &[stored]).expect("second boot");
+    assert!(
+        !second.appended,
+        "second boot must not journal a duplicate group when crash happened before clear"
+    );
+}

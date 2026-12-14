@@ -216,6 +216,10 @@ fn complete_group(
     scanned: &WalGroups,
     capture: &WriteSetCapture,
 ) -> crate::Result<bool> {
+    if !scanned.groups.contains_key(&capture.origin) && !scanned.committed.contains(&capture.origin)
+    {
+        return Ok(false);
+    }
     let appender = part_appender(wal, &capture.origin_append)?;
     let target = target(capture, Lsn::new(capture.origin));
     let write_set = capture.write_set()?;
