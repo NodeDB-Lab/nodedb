@@ -98,8 +98,10 @@ impl<A: CommitApplier, P: PlanExecutor> RaftLoop<A, P> {
             };
             let batch: Vec<LogEntry> = pending.iter().cloned().collect();
             let delivered = self.apply_metadata_commits(&batch).await;
-            drop(permit);
+            // Held until the applied index moves, so a snapshot capture never
+            // reads state above the index it is labelled with.
             self.finish_metadata_apply(delivered);
+            drop(permit);
             pending.retain(|entry| entry.index > delivered);
             if delivered < through
                 && wait_or_shutdown(&mut shutdown, self.tick_interval * RETRY_TICKS).await

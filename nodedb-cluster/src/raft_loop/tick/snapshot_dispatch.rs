@@ -121,12 +121,27 @@ impl<A: CommitApplier, P: PlanExecutor> RaftLoop<A, P> {
     }
 
     /// Capture `group_id`'s state machine at its applied index and ship it to
-    /// every peer in `peers`. Metadata group 0 and the Calvin sequencer group
-    /// hold their state in a state machine the tick thread applies, so the
-    /// capture holds exactly the entries through the applied index.
+    /// every peer in `peers`. The tick thread applies the Calvin sequencer
+    /// group. The metadata lane applies group 0, so its capture holds the
+    /// apply gate and holds exactly the entries through the applied index.
     fn dispatch_applied_snapshots(&self, group_id: u64, peers: Vec<u64>) {
         let Some(builder) = self.snapshot_builder.clone() else {
             return;
+        };
+        // A batch mid-apply has written state above the applied index. The
+        // next heartbeat retries.
+        let _apply_hold = if group_id == METADATA_GROUP_ID {
+            let gates = self
+                .multi_raft
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .apply_gates();
+            let Some(hold) = gates.try_install(group_id) else {
+                return;
+            };
+            Some(hold)
+        } else {
+            None
         };
         let (term, applied, applied_term, inflight) = {
             let mr = self.multi_raft.lock().unwrap_or_else(|p| p.into_inner());
