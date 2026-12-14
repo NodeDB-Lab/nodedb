@@ -77,9 +77,10 @@ pub async fn create_user(
 
     // The name is taken when the statement sees the user: created earlier
     // in its transaction counts, dropped earlier in it frees the name.
-    // `IF NOT EXISTS`: re-creating an existing user is a no-op success.
-    if super::super::role_checks::visible_user(state, username).is_some() {
-        if if_not_exists {
+    // `IF NOT EXISTS`: re-creating an existing user in the target tenant is
+    // a no-op success; a collision with another tenant is refused with 42710.
+    if let Some(existing) = super::super::role_checks::visible_user(state, username) {
+        if if_not_exists && existing.tenant_id == tenant_id.as_u64() {
             return Ok(status("CREATE USER"));
         }
         return Err(DdlError::new(
@@ -208,5 +209,53 @@ mod tests {
         .await
         .expect_err("tenant_admin cannot assign foreign tenant");
         assert_eq!(err.sqlstate, "42501");
+    }
+
+    #[tokio::test]
+    async fn if_not_exists_compares_the_target_tenant() {
+        let (state, _dir) = test_state();
+        state
+            .credentials
+            .create_user(
+                "shared_name",
+                "strong-secret-pw-123",
+                TenantId::new(1),
+                vec![Role::ReadWrite],
+            )
+            .expect("seed tenant 1 user");
+        let superuser = AuthenticatedIdentity::new_internal_service(
+            0,
+            "root",
+            TenantId::new(1),
+            vec![Role::Superuser],
+            true,
+            None,
+            DatabaseSet::All,
+        );
+
+        create_user(
+            &state,
+            &superuser,
+            "shared_name",
+            "strong-secret-pw-123",
+            None,
+            Some(&TenantSelector::Id(1)),
+            true,
+        )
+        .await
+        .expect("same tenant is a no-op");
+
+        let err = create_user(
+            &state,
+            &superuser,
+            "shared_name",
+            "strong-secret-pw-123",
+            None,
+            Some(&TenantSelector::Id(2)),
+            true,
+        )
+        .await
+        .expect_err("a user of another tenant holds the name");
+        assert_eq!(err.sqlstate, "42710");
     }
 }
