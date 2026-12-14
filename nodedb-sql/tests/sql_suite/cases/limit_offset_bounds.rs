@@ -422,3 +422,17 @@ fn update_without_limit_plans() {
 fn delete_without_limit_plans() {
     let _ = plan_one("DELETE FROM articles WHERE id = '1'");
 }
+
+/// `ORDER BY ALL` carries no key expressions, so it is refused instead of
+/// returning unsorted rows.
+#[test]
+fn order_by_all_is_rejected() {
+    expect_rejected("SELECT id, name FROM articles ORDER BY ALL");
+}
+
+/// `ORDER BY ALL` is refused inside a subquery and a UNION branch too.
+#[test]
+fn order_by_all_is_rejected_in_nested_queries() {
+    expect_rejected("SELECT id FROM (SELECT id FROM articles ORDER BY ALL) t");
+    expect_rejected("SELECT id FROM articles UNION ALL (SELECT id FROM authors ORDER BY ALL)");
+}
