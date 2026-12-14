@@ -35,9 +35,10 @@ use crate::data::io::aligned_buf::{ALIGNMENT, AlignedBuf};
 /// Queue depth for the dedicated Vamana io_uring instance.
 const VAMANA_QUEUE_DEPTH: u32 = 128;
 
-/// Sentinel SQE `user_data` tagging synchronous fallback reads in [`IoUringNodeFetcher::read_sync`].
-/// Disjoint from valid `u32` node indices (`0..=u32::MAX as u64`).
-const SYNC_READ_USER_DATA: u64 = u64::MAX;
+/// Base SQE `user_data` tag for synchronous fallback reads in [`IoUringNodeFetcher::read_sync`].
+/// Disjoint from valid `u32` node indices (`0..=u32::MAX as u64`); monotonically incremented per
+/// fallback read so an orphaned completion cannot alias a later `read_sync` buffer.
+const SYNC_TAG_BASE: u64 = 1u64 << 32;
 
 /// io_uring-backed node fetcher for a single Vamana index file.
 ///
@@ -58,6 +59,8 @@ pub struct IoUringNodeFetcher {
     /// Mapping from SQE user_data (node index) → pool slot, so completions
     /// know which buffer to decode.
     pending: HashMap<u32, usize>,
+    /// Monotonic tag allocator (`>= SYNC_TAG_BASE`) for synchronous fallback SQEs.
+    next_sync_tag: u64,
 }
 
 impl IoUringNodeFetcher {
@@ -73,8 +76,12 @@ impl IoUringNodeFetcher {
         let file = std::fs::OpenOptions::new().read(true).open(path)?;
         let ring = io_uring::IoUring::new(VAMANA_QUEUE_DEPTH).map_err(std::io::Error::other)?;
 
-        let vector_bytes = layout.dim as usize * 4; // f32 = 4 bytes
-        let buf_size = align_up(vector_bytes, ALIGNMENT);
+        let (_, buf_size) = vector_buffer_sizes(layout.dim).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "IoUringNodeFetcher: vector buffer size overflow",
+            )
+        })?;
 
         let mut buf_pool = Vec::with_capacity(pool_size);
         let mut free_bufs = Vec::with_capacity(pool_size);
@@ -104,7 +111,28 @@ impl IoUringNodeFetcher {
             buf_pool,
             free_bufs,
             pending: HashMap::new(),
+            next_sync_tag: SYNC_TAG_BASE,
         })
+    }
+
+    fn alloc_sync_tag(&mut self) -> u64 {
+        let tag = self.next_sync_tag;
+        self.next_sync_tag = if tag == u64::MAX {
+            SYNC_TAG_BASE
+        } else {
+            tag + 1
+        };
+        tag
+    }
+
+    fn submit_ring_retry_eintr(&mut self) -> std::io::Result<usize> {
+        loop {
+            match self.ring.submit() {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn pop_cqe(&mut self) -> Option<(u64, i32)> {
@@ -117,27 +145,30 @@ impl IoUringNodeFetcher {
     /// Account for one prefetched CQE, decoding into `completed` on success and
     /// returning its pool slot to `free_bufs`.
     fn process_prefetch_cqe(&mut self, user_data: u64, result: i32) {
-        if user_data == SYNC_READ_USER_DATA {
+        if user_data >= SYNC_TAG_BASE {
             return;
         }
         self.in_flight = self.in_flight.saturating_sub(1);
 
-        let node_idx = user_data as u32;
+        let Ok(node_idx) = u32::try_from(user_data) else {
+            return;
+        };
         let Some(slot) = self.pending.remove(&node_idx) else {
             return;
         };
 
         if result >= 0 {
-            let expected = self.layout.dim as usize * 4;
-            let actual = result as usize;
-            if actual >= expected {
-                let floats = decode_f32_le(
-                    // SAFETY: io_uring wrote `actual` bytes into buf_pool[slot].
-                    // We only decode `expected` bytes (dim * 4).
-                    unsafe { self.buf_pool[slot].as_slice(expected) },
-                    self.layout.dim as usize,
-                );
-                self.completed.insert(node_idx, floats);
+            if let Some((expected, _)) = vector_buffer_sizes(self.layout.dim) {
+                let actual = result as usize;
+                if actual >= expected {
+                    let floats = decode_f32_le(
+                        // SAFETY: io_uring wrote `actual` bytes into buf_pool[slot].
+                        // We only decode `expected` bytes (dim * 4).
+                        unsafe { self.buf_pool[slot].as_slice(expected) },
+                        self.layout.dim as usize,
+                    );
+                    self.completed.insert(node_idx, floats);
+                }
             }
         }
         // Return pool slot regardless of success/failure.
@@ -150,11 +181,9 @@ impl IoUringNodeFetcher {
     /// the result keyed by node index. Pool buffers are returned to
     /// `free_bufs`.
     fn drain_completions(&mut self) {
-        if self.in_flight == 0 {
-            return;
+        if !self.ring.submission().is_empty() {
+            let _ = self.submit_ring_retry_eintr();
         }
-
-        let _ = self.ring.submit();
         while let Some((user_data, result)) = self.pop_cqe() {
             self.process_prefetch_cqe(user_data, result);
         }
@@ -168,28 +197,37 @@ impl IoUringNodeFetcher {
     fn read_sync(&mut self, node_idx: u32) -> Option<Vec<f32>> {
         let off = vector_offset(&self.layout, node_idx as u64);
         let dim = self.layout.dim as usize;
-        let needed = dim * 4;
-        let buf_size = align_up(needed, ALIGNMENT);
+        let (needed, buf_size) = vector_buffer_sizes(self.layout.dim)?;
+        let buf_size_u32 = u32::try_from(buf_size).ok()?;
+        let needed_i32 = i32::try_from(needed).ok()?;
 
         let mut buf = AlignedBuf::new(buf_size).ok()?;
+        let sync_tag = self.alloc_sync_tag();
         let fd = io_uring::types::Fd(self.file.as_raw_fd());
-        let op = io_uring::opcode::Read::new(fd, buf.as_mut_ptr(), buf_size as u32)
+        let op = io_uring::opcode::Read::new(fd, buf.as_mut_ptr(), buf_size_u32)
             .offset(off)
             .build()
-            .user_data(SYNC_READ_USER_DATA);
+            .user_data(sync_tag);
 
         if self.ring.submission().is_full() {
-            let _ = self.ring.submit();
+            self.submit_ring_retry_eintr().ok()?;
+            while let Some((user_data, result)) = self.pop_cqe() {
+                self.process_prefetch_cqe(user_data, result);
+            }
+            if self.ring.submission().is_full() {
+                return None;
+            }
         }
         // SAFETY: `buf` stays alive and pinned on heap until the SQE with
-        // `SYNC_READ_USER_DATA` completes (or is forgotten on fatal ring error).
+        // `sync_tag` completes (or is forgotten on fatal ring error). Unique
+        // sync tags prevent stale completions from aliasing a later call.
         unsafe {
             self.ring.submission().push(&op).ok()?;
         }
 
         let sync_result = 'wait: loop {
             while let Some((user_data, result)) = self.pop_cqe() {
-                if user_data == SYNC_READ_USER_DATA {
+                if user_data == sync_tag {
                     break 'wait result;
                 }
                 self.process_prefetch_cqe(user_data, result);
@@ -205,7 +243,7 @@ impl IoUringNodeFetcher {
             }
         };
 
-        if sync_result < needed as i32 {
+        if sync_result < needed_i32 {
             return None;
         }
 
@@ -249,12 +287,21 @@ impl NodeFetcher for IoUringNodeFetcher {
         // Drain any already-completed CQEs to free pool slots.
         self.drain_completions();
 
-        let dim = self.layout.dim as usize;
-        let needed = dim * 4;
-        let buf_size = align_up(needed, ALIGNMENT);
+        let Some((_, buf_size)) = vector_buffer_sizes(self.layout.dim) else {
+            return;
+        };
+        let Ok(buf_size_u32) = u32::try_from(buf_size) else {
+            return;
+        };
         let fd = io_uring::types::Fd(self.file.as_raw_fd());
 
         for &node_idx in indices {
+            if self.in_flight >= VAMANA_QUEUE_DEPTH {
+                break;
+            }
+            if (node_idx as u64) >= self.layout.num_nodes {
+                continue;
+            }
             // Skip: already completed, already in-flight.
             if self.completed.contains_key(&node_idx) || self.pending.contains_key(&node_idx) {
                 continue;
@@ -272,7 +319,7 @@ impl NodeFetcher for IoUringNodeFetcher {
 
             let off = vector_offset(&self.layout, node_idx as u64);
             let op =
-                io_uring::opcode::Read::new(fd, self.buf_pool[slot].as_mut_ptr(), buf_size as u32)
+                io_uring::opcode::Read::new(fd, self.buf_pool[slot].as_mut_ptr(), buf_size_u32)
                     .offset(off)
                     .build()
                     .user_data(node_idx as u64);
@@ -284,13 +331,14 @@ impl NodeFetcher for IoUringNodeFetcher {
                 self.pending.insert(node_idx, slot);
                 self.in_flight += 1;
             } else {
-                // SQ full — return the slot.
+                // SQ full — return the slot and flush before retrying later.
                 self.free_bufs.push(slot);
+                break;
             }
         }
 
         // Flush the submission queue to the kernel without waiting.
-        let _ = self.ring.submit();
+        let _ = self.submit_ring_retry_eintr();
     }
 
     fn fetch_fp32(&mut self, idx: u32) -> Option<Vec<f32>> {
@@ -320,7 +368,7 @@ impl NodeFetcher for IoUringNodeFetcher {
         }
 
         // Fallback: index was never pre-fetched (entry-point seed) or its prefetch failed.
-        if idx < self.layout.num_nodes as u32 {
+        if (idx as u64) < self.layout.num_nodes {
             return self.read_sync(idx);
         }
 
@@ -328,10 +376,14 @@ impl NodeFetcher for IoUringNodeFetcher {
     }
 }
 
-/// Round `value` up to the next multiple of `align` (must be a power of two).
+/// Returns `(needed_bytes, aligned_buf_size)` for `dim` `f32` elements, or
+/// `None` if `dim * 4` or alignment overflows.
 #[inline]
-fn align_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
+fn vector_buffer_sizes(dim: u32) -> Option<(usize, usize)> {
+    let needed = (dim as usize).checked_mul(4)?;
+    let align_mask = ALIGNMENT - 1;
+    let buf_size = needed.checked_add(align_mask)? & !align_mask;
+    Some((needed, buf_size))
 }
 
 /// Decode `dim` little-endian `f32` values from a byte slice.
@@ -527,5 +579,100 @@ mod tests {
         let mut fetcher = IoUringNodeFetcher::open(&path, layout, 8).unwrap();
         fetcher.prefetch_batch(&[0, 1, 2, 3]);
         drop(fetcher);
+    }
+
+    #[test]
+    fn alloc_sync_tag_generates_unique_disjoint_tags_and_wraps() {
+        let dir = tempfile::tempdir().unwrap();
+        let vecs = vec![vec![1.0_f32, 2.0]];
+        let layout = VamanaStorageLayout {
+            dim: 2,
+            r: 0,
+            alpha: 1.2,
+            num_nodes: 1,
+            entry: 0,
+            adjacency_offset: 0,
+            vectors_offset: 0,
+        };
+        let path = dir.path().join("v.vec");
+        write_vectors_file(&path, &vecs);
+
+        let mut fetcher = IoUringNodeFetcher::open(&path, layout, 2).unwrap();
+        assert_eq!(fetcher.alloc_sync_tag(), SYNC_TAG_BASE);
+        assert_eq!(fetcher.alloc_sync_tag(), SYNC_TAG_BASE + 1);
+
+        fetcher.next_sync_tag = u64::MAX;
+        assert_eq!(fetcher.alloc_sync_tag(), u64::MAX);
+        assert_eq!(fetcher.alloc_sync_tag(), SYNC_TAG_BASE);
+    }
+
+    #[test]
+    fn stale_sync_cqe_tag_is_ignored_without_affecting_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let vecs: Vec<Vec<f32>> = (0..4u32)
+            .map(|i| vec![i as f32, (i + 1) as f32, (i + 2) as f32, (i + 3) as f32])
+            .collect();
+        let layout = VamanaStorageLayout {
+            dim: 4,
+            r: 0,
+            alpha: 1.2,
+            num_nodes: vecs.len() as u64,
+            entry: 0,
+            adjacency_offset: 0,
+            vectors_offset: 0,
+        };
+        let path = dir.path().join("vamana.vec");
+        write_vectors_file(&path, &vecs);
+
+        let mut fetcher = IoUringNodeFetcher::open(&path, layout, 4).unwrap();
+        fetcher.prefetch_batch(&[0, 1]);
+        let before = fetcher.in_flight;
+
+        fetcher.process_prefetch_cqe(SYNC_TAG_BASE, 16);
+        fetcher.process_prefetch_cqe(u64::MAX, -5);
+        assert_eq!(fetcher.in_flight, before);
+
+        assert_eq!(fetcher.fetch_fp32(0).unwrap(), vecs[0]);
+        assert_eq!(fetcher.fetch_fp32(1).unwrap(), vecs[1]);
+        assert_eq!(fetcher.fetch_fp32(3).unwrap(), vecs[3]);
+    }
+
+    #[test]
+    fn prefetch_batch_caps_in_flight_at_queue_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = VAMANA_QUEUE_DEPTH + 32;
+        let vecs: Vec<Vec<f32>> = (0..count)
+            .map(|i| vec![i as f32, (i + 1) as f32, (i + 2) as f32, (i + 3) as f32])
+            .collect();
+        let layout = VamanaStorageLayout {
+            dim: 4,
+            r: 0,
+            alpha: 1.2,
+            num_nodes: vecs.len() as u64,
+            entry: 0,
+            adjacency_offset: 0,
+            vectors_offset: 0,
+        };
+        let path = dir.path().join("vamana.vec");
+        write_vectors_file(&path, &vecs);
+
+        let mut fetcher = IoUringNodeFetcher::open(&path, layout, count as usize).unwrap();
+        let batch: Vec<u32> = (0..count).collect();
+        fetcher.prefetch_batch(&batch);
+        assert!(fetcher.in_flight <= VAMANA_QUEUE_DEPTH);
+        assert!(fetcher.pending.len() <= VAMANA_QUEUE_DEPTH as usize);
+
+        for i in 0..count {
+            assert_eq!(fetcher.fetch_fp32(i).unwrap(), vecs[i as usize]);
+        }
+    }
+
+    #[test]
+    fn vector_buffer_sizes_rejects_overflow() {
+        assert!(vector_buffer_sizes(u32::MAX).is_none());
+        let (needed, aligned) = vector_buffer_sizes(4).unwrap();
+        assert_eq!(needed, 16);
+        assert_eq!(aligned % ALIGNMENT, 0);
+        assert!(aligned >= needed);
     }
 }
