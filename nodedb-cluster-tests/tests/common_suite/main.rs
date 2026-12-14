@@ -6,6 +6,9 @@
 //! crate root, not in `cases/mod.rs`, because every case addresses it via
 //! the absolute path `crate::common::...`.
 
+// The server's request futures nest deeper than the default layout depth.
+#![recursion_limit = "256"]
+
 #[path = "../common/mod.rs"]
 mod common;
 
