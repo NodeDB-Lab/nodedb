@@ -28,6 +28,7 @@ pub mod checkpoint_keyed_frame;
 pub mod continuity;
 pub mod decrypt;
 pub mod discovery;
+pub(crate) mod empty_reset;
 pub mod meta;
 pub mod orphan;
 pub mod retained;
