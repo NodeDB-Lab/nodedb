@@ -352,6 +352,18 @@ pub fn apply_post_apply_side_effects_sync(entry: &CatalogEntry, shared: &Arc<Sha
         CatalogEntry::DeleteDatabaseQuota { db_id } => {
             quota::delete_database(DatabaseId::new(*db_id), shared);
         }
+        CatalogEntry::PutEmergencyLockdown {
+            reason,
+            set_by,
+            set_at_ms,
+        } => {
+            shared
+                .emergency
+                .install_persistent(reason, set_by, *set_at_ms);
+        }
+        CatalogEntry::ClearEmergencyLockdown => {
+            shared.emergency.unlock();
+        }
         CatalogEntry::PutTenantQuota {
             db_id,
             tenant_id,

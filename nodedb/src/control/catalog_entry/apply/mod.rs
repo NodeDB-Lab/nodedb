@@ -22,6 +22,7 @@ pub mod credential;
 pub mod custom_type;
 pub mod database;
 mod dispatch;
+pub mod emergency;
 pub mod function;
 pub mod index_registry;
 pub mod materialized_view;

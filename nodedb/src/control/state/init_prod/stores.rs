@@ -153,7 +153,25 @@ pub(super) fn security_stores_with_catalog(
 ) -> crate::Result<SecurityStores> {
     let mut stores = security_stores(metering_config);
     stores.scope_defs = ScopeStore::open(catalog.clone())?;
+    restore_persisted_lockdown(&stores.emergency, catalog);
     Ok(stores)
+}
+
+/// Lock the node again when the catalog holds a persisted lockdown. This runs
+/// before any listener accepts a connection. A row that cannot be read starts
+/// the node locked: an unreadable row must not open a node an operator locked.
+fn restore_persisted_lockdown(
+    emergency: &EmergencyState,
+    catalog: &crate::control::security::catalog::SystemCatalog,
+) {
+    match catalog.load_emergency_lockdown() {
+        Ok(Some(row)) => emergency.install_persistent(&row.reason, &row.set_by, row.set_at_ms),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(error = %error, "emergency lockdown row is unreadable, starting locked");
+            emergency.install_persistent("the stored lockdown could not be read", "boot", 0);
+        }
+    }
 }
 
 /// Build the security stores. The usage store takes its bounds from the
@@ -193,5 +211,42 @@ pub(super) fn session_controls(
     SessionControls {
         rate_limiter: RateLimiter::new(rate_limit_config.clone()),
         session_handles: SessionHandleStore::from_config(&auth_config.session),
+    }
+}
+
+#[cfg(test)]
+mod lockdown_restore_tests {
+    use super::*;
+    use crate::control::security::catalog::SystemCatalog;
+    use crate::control::security::catalog::emergency::StoredEmergencyLockdown;
+
+    fn catalog() -> (SystemCatalog, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("create test directory");
+        let catalog = SystemCatalog::open(&dir.path().join("system.redb")).expect("open catalog");
+        (catalog, dir)
+    }
+
+    #[test]
+    fn a_stored_lockdown_locks_the_node_at_boot() {
+        let (catalog, _dir) = catalog();
+        catalog
+            .put_emergency_lockdown(&StoredEmergencyLockdown {
+                reason: "incident".into(),
+                set_by: "root".into(),
+                set_at_ms: 7,
+            })
+            .expect("put");
+        let emergency = EmergencyState::default();
+        restore_persisted_lockdown(&emergency, &catalog);
+        assert!(emergency.is_locked_down());
+        assert!(emergency.lockdown_info().expect("info").persistent);
+    }
+
+    #[test]
+    fn no_stored_lockdown_leaves_the_node_open() {
+        let (catalog, _dir) = catalog();
+        let emergency = EmergencyState::default();
+        restore_persisted_lockdown(&emergency, &catalog);
+        assert!(!emergency.is_locked_down());
     }
 }

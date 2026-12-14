@@ -318,6 +318,9 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
             // no-op: quotas gate admission and memory at exec time; they do
             // not change plan shape.
         }
+        CatalogEntry::PutEmergencyLockdown { .. } | CatalogEntry::ClearEmergencyLockdown => {
+            // no-op: a lockdown gates admission, not plan shape.
+        }
         CatalogEntry::PutTenantQuota { .. } | CatalogEntry::DeleteTenantQuota { .. } => {
             // no-op: same as the database-scoped quota variants.
         }

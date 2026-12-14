@@ -755,4 +755,14 @@ pub enum CatalogEntry {
         target_hlc: nodedb_types::Hlc,
         deactivated_at_ns: u64,
     },
+    /// A lockdown that survives a restart. Every node writes the row and
+    /// locks out every request of a user that is not a superuser.
+    PutEmergencyLockdown {
+        reason: String,
+        set_by: String,
+        /// Frozen at propose time, so every replica holds the same instant.
+        set_at_ms: u64,
+    },
+    /// `EMERGENCY UNLOCK` of a persisted lockdown. Removes the row on every node.
+    ClearEmergencyLockdown,
 }

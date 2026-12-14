@@ -302,6 +302,12 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             quota::put_database(*db_id, record, catalog)
         }
         CatalogEntry::DeleteDatabaseQuota { db_id } => quota::delete_database(*db_id, catalog),
+        CatalogEntry::PutEmergencyLockdown {
+            reason,
+            set_by,
+            set_at_ms,
+        } => super::emergency::put(reason, set_by, *set_at_ms, catalog),
+        CatalogEntry::ClearEmergencyLockdown => super::emergency::clear(catalog),
         CatalogEntry::PutTenantQuota {
             db_id,
             tenant_id,
