@@ -3,7 +3,7 @@
 //! Global Secondary Indexes (GSI) for cross-shard index lookups.
 //!
 //! A GSI is a hidden redb table sharded by the indexed column's value.
-//! It maps `{index_name}:{value}` → `Vec<(tenant_id, collection, doc_id, shard_location)>`.
+//! It maps `{tenant_id}:{collection}:{index_name}:{value}` → `Vec<(tenant_id, collection, doc_id, shard_location)>`.
 //!
 //! This allows queries like `WHERE email = 'alice@example.com'` to be
 //! resolved via a single index lookup instead of scanning all shards.
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use tracing::debug;
 
-/// GSI table: key = "{index_name}:{value}" → MessagePack Vec<GsiEntry>.
+/// GSI table: key = "{tenant}:{collection}:{index_name}:{value}" → MessagePack Vec<GsiEntry>.
 const GSI_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("gsi.entries");
 
 /// GSI metadata: key = "{tenant}:{collection}:{index_name}" → MessagePack GsiMeta.
@@ -184,6 +184,9 @@ impl GsiStore {
                 })?;
 
             for idx_meta in indexes {
+                if idx_meta.tenant_id != tenant_id || idx_meta.collection != collection {
+                    continue;
+                }
                 let value = doc.get(&idx_meta.field).and_then(|v| match v {
                     serde_json::Value::String(s) => Some(s.clone()),
                     serde_json::Value::Number(n) => Some(n.to_string()),
@@ -192,7 +195,7 @@ impl GsiStore {
                 });
                 let Some(value_str) = value else { continue };
 
-                let key = format!("{}:{}", idx_meta.index_name, value_str);
+                let key = Self::entry_key(tenant_id, collection, &idx_meta.index_name, &value_str);
                 let mut entries: Vec<GsiEntry> = match table.get(key.as_str()) {
                     Ok(Some(guard)) => match zerompk::from_msgpack(guard.value()) {
                         Ok(v) => v,
@@ -205,7 +208,11 @@ impl GsiStore {
                 };
 
                 // Remove existing entry for this doc (update case).
-                entries.retain(|e| e.document_id != document_id);
+                entries.retain(|e| {
+                    !(e.tenant_id == tenant_id
+                        && e.collection == collection
+                        && e.document_id == document_id)
+                });
                 entries.push(GsiEntry {
                     tenant_id,
                     collection: collection.to_string(),
@@ -233,9 +240,19 @@ impl GsiStore {
         Ok(())
     }
 
+    fn entry_key(tenant_id: u64, collection: &str, index_name: &str, value: &str) -> String {
+        format!("{tenant_id}:{collection}:{index_name}:{value}")
+    }
+
     /// Look up documents by GSI value. Returns entries pointing to primary locations.
-    pub fn lookup(&self, index_name: &str, value: &str) -> crate::Result<Vec<GsiEntry>> {
-        let key = format!("{index_name}:{value}");
+    pub fn lookup(
+        &self,
+        tenant_id: u64,
+        collection: &str,
+        index_name: &str,
+        value: &str,
+    ) -> crate::Result<Vec<GsiEntry>> {
+        let key = Self::entry_key(tenant_id, collection, index_name, value);
         let read_txn = self.db.begin_read().map_err(|e| crate::Error::Storage {
             engine: "gsi".into(),
             detail: format!("read: {e}"),
@@ -352,7 +369,9 @@ mod tests {
             .index_document(1, "users", "u1", 0, &doc, &indexes)
             .unwrap();
 
-        let results = store.lookup("email_idx", "alice@example.com").unwrap();
+        let results = store
+            .lookup(1, "users", "email_idx", "alice@example.com")
+            .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].document_id, "u1");
     }
@@ -414,10 +433,55 @@ mod tests {
 
         // Old value still has the stale entry because we only deduplicate
         // within the same key. A separate cleanup handles stale entries.
-        let _old = store.lookup("email_idx", "old@example.com").unwrap();
+        let _old = store
+            .lookup(1, "users", "email_idx", "old@example.com")
+            .unwrap();
         // The new value should have the entry.
-        let new = store.lookup("email_idx", "new@example.com").unwrap();
+        let new = store
+            .lookup(1, "users", "email_idx", "new@example.com")
+            .unwrap();
         assert_eq!(new.len(), 1);
         assert_eq!(new[0].document_id, "u1");
+    }
+
+    #[test]
+    fn tenant_isolation_for_same_index_and_value() {
+        let (store, _dir) = open_store();
+        store
+            .create_index(1, "users", "email_idx", "email", vec![])
+            .unwrap();
+        store
+            .create_index(2, "users", "email_idx", "email", vec![])
+            .unwrap();
+
+        let idx1 = store.list_indexes(1, "users").unwrap();
+        let idx2 = store.list_indexes(2, "users").unwrap();
+
+        let doc = serde_json::json!({"email": "shared@example.com"});
+        store
+            .index_document(1, "users", "u1", 0, &doc, &idx1)
+            .unwrap();
+        store
+            .index_document(2, "users", "u2", 1, &doc, &idx2)
+            .unwrap();
+
+        let t1 = store
+            .lookup(1, "users", "email_idx", "shared@example.com")
+            .unwrap();
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0].tenant_id, 1);
+        assert_eq!(t1[0].document_id, "u1");
+
+        let t2 = store
+            .lookup(2, "users", "email_idx", "shared@example.com")
+            .unwrap();
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].tenant_id, 2);
+        assert_eq!(t2[0].document_id, "u2");
+
+        let t3 = store
+            .lookup(3, "users", "email_idx", "shared@example.com")
+            .unwrap();
+        assert!(t3.is_empty());
     }
 }
