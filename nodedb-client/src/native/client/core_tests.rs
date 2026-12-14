@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -21,10 +22,14 @@ struct MockServerState {
     drop_next_sql: AtomicBool,
     expire_next_sql: AtomicBool,
     storage_err_next_sql: AtomicBool,
+    fail_next_commit: AtomicBool,
+    fail_next_rollback: AtomicBool,
     stall_next_sql: AtomicBool,
     auth_failed_on_mismatch: AtomicBool,
     sql_calls: AtomicUsize,
     auth_calls: AtomicUsize,
+    next_conn_id: AtomicUsize,
+    events: TokioMutex<Vec<(usize, OpCode)>>,
 }
 
 async fn spawn_mock_server(initial_token: &str) -> (String, Arc<MockServerState>) {
@@ -35,16 +40,21 @@ async fn spawn_mock_server(initial_token: &str) -> (String, Arc<MockServerState>
         drop_next_sql: AtomicBool::new(false),
         expire_next_sql: AtomicBool::new(false),
         storage_err_next_sql: AtomicBool::new(false),
+        fail_next_commit: AtomicBool::new(false),
+        fail_next_rollback: AtomicBool::new(false),
         stall_next_sql: AtomicBool::new(false),
         auth_failed_on_mismatch: AtomicBool::new(false),
         sql_calls: AtomicUsize::new(0),
         auth_calls: AtomicUsize::new(0),
+        next_conn_id: AtomicUsize::new(0),
+        events: TokioMutex::new(Vec::new()),
     });
     let srv_state = Arc::clone(&state);
 
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let st = Arc::clone(&srv_state);
+            let conn_id = st.next_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
             tokio::spawn(async move {
                 let mut hello = [0u8; HelloFrame::WIRE_SIZE];
                 if sock.read_exact(&mut hello).await.is_err() {
@@ -62,6 +72,7 @@ async fn spawn_mock_server(initial_token: &str) -> (String, Arc<MockServerState>
                 let _ = sock.flush().await;
 
                 let mut conn_token: Option<String> = None;
+                let mut session_params: HashMap<String, String> = HashMap::new();
                 loop {
                     let mut len_buf = [0u8; FRAME_HEADER_LEN];
                     if sock.read_exact(&mut len_buf).await.is_err() {
@@ -115,46 +126,110 @@ async fn spawn_mock_server(initial_token: &str) -> (String, Arc<MockServerState>
                         _ if conn_token.as_deref() != Some(active_token.as_str()) => {
                             expired_resp(req.seq)
                         }
-                        OpCode::Sql => {
-                            st.sql_calls.fetch_add(1, Ordering::SeqCst);
-                            if st.drop_next_sql.swap(false, Ordering::SeqCst) {
-                                return;
-                            }
-                            if st.stall_next_sql.swap(false, Ordering::SeqCst) {
-                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                                return;
-                            }
-                            if st.storage_err_next_sql.swap(false, Ordering::SeqCst) {
-                                NativeResponse::error_with_code(
-                                    req.seq,
-                                    "XX000",
-                                    "disk full",
-                                    ErrorCode::STORAGE.0,
-                                )
-                                .with_error_details(
-                                    ErrorDetails::Storage {
-                                        component: "engine".into(),
-                                        op: "put".into(),
-                                        detail: "disk full".into(),
-                                    },
-                                )
-                            } else if st.expire_next_sql.swap(false, Ordering::SeqCst) {
-                                *st.valid_token.lock().await = "tok-2".into();
-                                expired_resp(req.seq)
-                            } else {
-                                NativeResponse::from_query_result(
-                                    req.seq,
-                                    QueryResult {
-                                        columns: vec!["ok".into()],
-                                        rows: vec![vec![Value::Integer(1)]],
-                                        rows_affected: 0,
-                                        command: None,
-                                    },
-                                    0,
-                                )
+                        op => {
+                            st.events.lock().await.push((conn_id, op));
+                            match op {
+                                OpCode::Sql => {
+                                    st.sql_calls.fetch_add(1, Ordering::SeqCst);
+                                    if st.drop_next_sql.swap(false, Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    if st.stall_next_sql.swap(false, Ordering::SeqCst) {
+                                        tokio::time::sleep(std::time::Duration::from_millis(200))
+                                            .await;
+                                        return;
+                                    }
+                                    if st.storage_err_next_sql.swap(false, Ordering::SeqCst) {
+                                        NativeResponse::error_with_code(
+                                            req.seq,
+                                            "XX000",
+                                            "disk full",
+                                            ErrorCode::STORAGE.0,
+                                        )
+                                        .with_error_details(
+                                            ErrorDetails::Storage {
+                                                component: "engine".into(),
+                                                op: "put".into(),
+                                                detail: "disk full".into(),
+                                            },
+                                        )
+                                    } else if st.expire_next_sql.swap(false, Ordering::SeqCst) {
+                                        *st.valid_token.lock().await = "tok-2".into();
+                                        expired_resp(req.seq)
+                                    } else {
+                                        NativeResponse::from_query_result(
+                                            req.seq,
+                                            QueryResult {
+                                                columns: vec!["ok".into()],
+                                                rows: vec![vec![Value::Integer(1)]],
+                                                rows_affected: 0,
+                                                command: None,
+                                            },
+                                            0,
+                                        )
+                                    }
+                                }
+                                OpCode::Commit
+                                    if st.fail_next_commit.swap(false, Ordering::SeqCst) =>
+                                {
+                                    NativeResponse::error_with_code(
+                                        req.seq,
+                                        "XX000",
+                                        "commit failed",
+                                        ErrorCode::STORAGE.0,
+                                    )
+                                    .with_error_details(
+                                        ErrorDetails::Storage {
+                                            component: "engine".into(),
+                                            op: "commit".into(),
+                                            detail: "commit failed".into(),
+                                        },
+                                    )
+                                }
+                                OpCode::Rollback
+                                    if st.fail_next_rollback.swap(false, Ordering::SeqCst) =>
+                                {
+                                    NativeResponse::error_with_code(
+                                        req.seq,
+                                        "XX000",
+                                        "rollback failed",
+                                        ErrorCode::STORAGE.0,
+                                    )
+                                    .with_error_details(
+                                        ErrorDetails::Storage {
+                                            component: "engine".into(),
+                                            op: "rollback".into(),
+                                            detail: "rollback failed".into(),
+                                        },
+                                    )
+                                }
+                                OpCode::Set => {
+                                    if let (Some(k), Some(v)) = (fields.key, fields.value) {
+                                        session_params.insert(k, v);
+                                    }
+                                    NativeResponse::ok(req.seq)
+                                }
+                                OpCode::Show => {
+                                    let val = fields
+                                        .key
+                                        .as_deref()
+                                        .and_then(|k| session_params.get(k))
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    NativeResponse::from_query_result(
+                                        req.seq,
+                                        QueryResult {
+                                            columns: vec!["value".into()],
+                                            rows: vec![vec![Value::String(val)]],
+                                            rows_affected: 0,
+                                            command: None,
+                                        },
+                                        0,
+                                    )
+                                }
+                                _ => NativeResponse::ok(req.seq),
                             }
                         }
-                        _ => NativeResponse::ok(req.seq),
                     };
                     let bytes = zerompk::to_msgpack_vec(&resp).expect("encode resp");
                     let hdr = (bytes.len() as u32).to_be_bytes();
@@ -474,4 +549,162 @@ async fn permanent_auth_failed_stops_after_one_refresh() {
     assert_eq!(provider.refresh_calls.load(Ordering::SeqCst), 1);
     assert_eq!(srv.auth_calls.load(Ordering::SeqCst), 2);
     assert_eq!(client.pool.idle_len(), 0);
+}
+
+#[tokio::test]
+async fn transaction_pins_single_connection_and_unpins_on_commit_and_rollback() {
+    let (addr, srv) = spawn_mock_server("tok-1").await;
+    let client = ConnectionBuilder::new(addr)
+        .bearer_token("tok-1")
+        .max_connections(2)
+        .build()
+        .expect("build");
+
+    client.begin().await.expect("begin");
+    assert_eq!(client.pool.idle_len(), 0);
+    client.query("SELECT 1").await.expect("q1");
+    client.query("SELECT 2").await.expect("q2");
+    client.commit().await.expect("commit");
+    assert_eq!(client.pool.idle_len(), 1);
+
+    client.begin().await.expect("begin 2");
+    assert_eq!(client.pool.idle_len(), 0);
+    client.query("SELECT 3").await.expect("q3");
+    client.rollback().await.expect("rollback");
+    assert_eq!(client.pool.idle_len(), 1);
+
+    let events = srv.events.lock().await;
+    assert_eq!(events.len(), 7);
+    let first_conn = events[0].0;
+    assert!(events.iter().all(|(id, _)| *id == first_conn));
+    assert_eq!(
+        events.iter().map(|(_, op)| *op).collect::<Vec<_>>(),
+        vec![
+            OpCode::Begin,
+            OpCode::Sql,
+            OpCode::Sql,
+            OpCode::Commit,
+            OpCode::Begin,
+            OpCode::Sql,
+            OpCode::Rollback,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn set_parameter_pins_connection_across_show_and_transactions() {
+    let (addr, srv) = spawn_mock_server("tok-1").await;
+    let client = ConnectionBuilder::new(addr)
+        .bearer_token("tok-1")
+        .max_connections(2)
+        .build()
+        .expect("build");
+
+    // Warm two idle connections in the pool.
+    let c1 = client.pool.acquire().await.expect("c1");
+    let c2 = client.pool.acquire().await.expect("c2");
+    drop((c1, c2));
+    assert_eq!(client.pool.idle_len(), 2);
+
+    client.set_parameter("timezone", "UTC").await.expect("set");
+    assert_eq!(client.pool.idle_len(), 1);
+    assert_eq!(client.show_parameter("timezone").await.expect("show"), "UTC");
+
+    client.begin().await.expect("begin");
+    client.query("SELECT 1").await.expect("sql");
+    client.commit().await.expect("commit");
+    assert_eq!(
+        client.show_parameter("timezone").await.expect("show after tx"),
+        "UTC"
+    );
+    assert_eq!(client.pool.idle_len(), 1);
+
+    let ops: Vec<_> = srv
+        .events
+        .lock()
+        .await
+        .iter()
+        .copied()
+        .filter(|(_, op)| *op != OpCode::Ping)
+        .collect();
+    assert_eq!(ops.len(), 6);
+    let pinned_id = ops[0].0;
+    assert!(ops.iter().all(|(id, _)| *id == pinned_id));
+}
+
+#[tokio::test]
+async fn commit_and_rollback_server_error_unpins_healthy_connection() {
+    let (addr, srv) = spawn_mock_server("tok-1").await;
+    let client = ConnectionBuilder::new(addr)
+        .bearer_token("tok-1")
+        .max_connections(1)
+        .build()
+        .expect("build");
+
+    client.begin().await.expect("begin 1");
+    srv.fail_next_commit.store(true, Ordering::SeqCst);
+    let err = client.commit().await.expect_err("commit error");
+    assert!(matches!(err.details(), ErrorDetails::Storage { .. }));
+    assert_eq!(client.pool.idle_len(), 1);
+    client.query("SELECT 1").await.expect("post-commit query");
+
+    client.begin().await.expect("begin 2");
+    srv.fail_next_rollback.store(true, Ordering::SeqCst);
+    let err = client.rollback().await.expect_err("rollback error");
+    assert!(matches!(err.details(), ErrorDetails::Storage { .. }));
+    assert_eq!(client.pool.idle_len(), 1);
+    client.query("SELECT 1").await.expect("post-rollback query");
+}
+
+#[tokio::test]
+async fn cancelled_pinned_rpc_discards_tainted_conn_and_marks_tx_lost() {
+    let (addr, srv) = spawn_mock_server("tok-1").await;
+    let client = ConnectionBuilder::new(addr)
+        .bearer_token("tok-1")
+        .max_connections(1)
+        .build()
+        .expect("build");
+
+    client.begin().await.expect("begin");
+    srv.stall_next_sql.store(true, Ordering::SeqCst);
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        client.query("SELECT 1"),
+    )
+    .await;
+    assert!(timed_out.is_err(), "pinned query must time out");
+
+    let lost_q = client.query("SELECT 2").await.expect_err("lost tx refuses query");
+    assert_eq!(lost_q.code(), ErrorCode::SYNC_CONNECTION_FAILED);
+    let lost_commit = client.commit().await.expect_err("lost tx fails commit");
+    assert_eq!(lost_commit.code(), ErrorCode::SYNC_CONNECTION_FAILED);
+
+    assert_eq!(client.pool.idle_len(), 0);
+    let res = client.query("SELECT 3").await.expect("fresh conn after permit release");
+    assert_eq!(res.rows[0][0].as_i64(), Some(1));
+    assert_eq!(client.pool.idle_len(), 1);
+}
+
+#[tokio::test]
+async fn connection_drop_inside_tx_discards_pinned_conn_and_fails_commit() {
+    let (addr, srv) = spawn_mock_server("tok-1").await;
+    let client = ConnectionBuilder::new(addr)
+        .bearer_token("tok-1")
+        .max_connections(1)
+        .build()
+        .expect("build");
+
+    client.begin().await.expect("begin");
+    srv.drop_next_sql.store(true, Ordering::SeqCst);
+    let q_err = client.query("SELECT 1").await.expect_err("tx must not retry silently");
+    assert_eq!(q_err.code(), ErrorCode::SYNC_CONNECTION_FAILED);
+
+    let commit_err = client.commit().await.expect_err("commit after dropped tx fails");
+    assert_eq!(commit_err.code(), ErrorCode::SYNC_CONNECTION_FAILED);
+    assert_eq!(client.pool.idle_len(), 0);
+
+    client.begin().await.expect("new begin");
+    client.query("SELECT 2").await.expect("new sql");
+    client.commit().await.expect("new commit");
+    assert_eq!(client.pool.idle_len(), 1);
 }
