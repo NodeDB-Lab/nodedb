@@ -371,3 +371,22 @@ async fn an_inner_relation_named_like_the_outer_one_reads_its_own_rows() {
         "{expression}"
     );
 }
+
+/// The join evaluates the inner SELECT list per stored row, so a grouped
+/// subquery has no group to fold. Each grouped shape refuses at plan time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_or_aggregate_subquery_is_refused() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+
+    for inner in [
+        "SELECT COUNT(o.k) AS n FROM lie_orders o WHERE o.cust_id = u.id",
+        "SELECT o.cust_id AS n FROM lie_orders o WHERE o.cust_id = u.id GROUP BY o.cust_id",
+        "SELECT o.cust_id AS n FROM lie_orders o WHERE o.cust_id = u.id \
+         GROUP BY o.cust_id HAVING COUNT(o.k) > 1",
+    ] {
+        let sql = format!("SELECT u.id, x.n FROM lie_users u JOIN LATERAL ({inner}) x ON true");
+        srv.expect_error(&sql, "GROUP BY, HAVING or an aggregate")
+            .await;
+    }
+}

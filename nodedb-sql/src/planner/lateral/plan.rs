@@ -18,6 +18,7 @@ use super::subquery::{
 };
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
+use crate::planner::select::has_aggregation;
 use crate::resolver::columns::TableScope;
 use crate::temporal::TemporalScope;
 use crate::types::*;
@@ -116,6 +117,20 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
             });
         }
     };
+
+    // The join evaluates the inner SELECT list once per stored row, so no
+    // group state exists. A grouped subquery would answer row by row.
+    let grouped = !matches!(
+        &written.group_by,
+        ast::GroupByExpr::Expressions(exprs, _) if exprs.is_empty()
+    );
+    if grouped || written.having.is_some() || has_aggregation(written, functions) {
+        return Err(SqlError::Unsupported {
+            detail: "LATERAL subquery with GROUP BY, HAVING or an aggregate is not supported. \
+                     Aggregate in the outer query, or join a grouped subquery"
+                .into(),
+        });
+    }
 
     // Names resolve inner-first. Each outer reference takes its relation's
     // marked qualifier, so an inner relation named like an outer one stays
