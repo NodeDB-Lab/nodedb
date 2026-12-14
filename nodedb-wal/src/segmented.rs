@@ -23,6 +23,7 @@ use tracing::info;
 use crate::crypto::KeyRing;
 use crate::error::{Result, WalError};
 use crate::record::{RecordTarget, WalRecord};
+use crate::segment::empty_reset::reset_empty_segment;
 use crate::segment::orphan::discard_unused_segment;
 use crate::segment::{
     DEFAULT_SEGMENT_TARGET_SIZE, SegmentMeta, TruncateResult, check_resume_above_previous,
@@ -220,7 +221,9 @@ impl SegmentedWal {
         apply_key: u64,
     ) -> Result<u64> {
         // Check if we need to roll to a new segment.
-        if self.writer.file_offset() >= self.segment_target_size {
+        if self.writer.next_lsn() > self.active_first_lsn
+            && self.writer.file_offset() >= self.segment_target_size
+        {
             self.roll_segment()?;
         }
 
@@ -242,7 +245,7 @@ impl SegmentedWal {
         let offset = self.writer.file_offset();
         let holds_record = self.writer.next_lsn() > self.active_first_lsn;
         let no_room = holds_record && offset.saturating_add(run_bytes) > self.segment_target_size;
-        if offset >= self.segment_target_size || no_room {
+        if (holds_record && offset >= self.segment_target_size) || no_room {
             self.roll_segment()?;
         }
         Ok(())
@@ -420,6 +423,22 @@ impl SegmentedWal {
         // left to append, and the LSN read here is the one it leaves behind.
         self.writer.sync()?;
         let new_first_lsn = self.writer.next_lsn();
+        if new_first_lsn <= self.active_first_lsn {
+            return match next_ring {
+                None => Ok(()),
+                Some(ring) if self.writer.can_set_encryption_ring() => {
+                    self.set_encryption_ring(ring)
+                }
+                Some(ring) => {
+                    let path = segment_path(&self.wal_dir, self.active_first_lsn);
+                    let lsn = self.active_first_lsn;
+                    let cfg = &self.writer_config;
+                    reset_empty_segment(&mut self.writer, &path, cfg, lsn, ring.clone())?;
+                    self.encryption_ring = Some(ring);
+                    Ok(())
+                }
+            };
+        }
         let new_path = segment_path(&self.wal_dir, new_first_lsn);
         // Every failure from here on removes the new file before returning.
         // Left on disk, it names LSNs the still-active old segment goes on to
@@ -1356,5 +1375,112 @@ mod tests {
         let (records, _) = replay_from_limit_dir(dir.path(), 0, usize::MAX, None)
             .expect("the resumed log replays without a gap");
         assert_eq!(records.len(), 2, "both records replay");
+    }
+
+    #[test]
+    fn roll_and_key_rotation_on_empty_segment_keep_active_segment_and_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("wal");
+
+        // Unencrypted empty segment with target size 0: roll_segment / roll_for_run /
+        // append_keyed must not reopen or discard the active segment.
+        {
+            let mut config = test_config(&wal_dir);
+            config.segment_target_size = 0;
+            let mut wal = SegmentedWal::open(config.clone()).unwrap();
+            let active_path = segment_path(&wal_dir, wal.active_segment_first_lsn());
+            assert!(active_path.exists());
+
+            wal.roll_segment().unwrap();
+            wal.roll_for_run(64).unwrap();
+            assert!(active_path.exists());
+
+            // Installing an encryption ring via rotate_encryption_ring on an
+            // unencrypted empty segment installs in-place without rolling.
+            let key_a = crate::crypto::WalEncryptionKey::from_bytes(&[0x11u8; 32]).unwrap();
+            let ring_a = crate::crypto::KeyRing::new(key_a.clone());
+            wal.rotate_encryption_ring(ring_a.clone()).unwrap();
+            assert!(active_path.exists());
+            assert_eq!(wal.active_segment_first_lsn(), 1);
+
+            // Rotating again while the segment still holds no records re-keys
+            // it in place: the file stays, and nothing is lost.
+            let key_b = crate::crypto::WalEncryptionKey::from_bytes(&[0x22u8; 32]).unwrap();
+            let ring_b = crate::crypto::KeyRing::with_previous(key_b.clone(), key_a.clone());
+            wal.rotate_encryption_ring(ring_b).unwrap();
+            assert!(active_path.exists());
+            assert_eq!(wal.active_segment_first_lsn(), 1);
+
+            let lsn = wal
+                .append(RecordType::Put as u32, 1, 0, 0, b"survives")
+                .unwrap();
+            assert_eq!(lsn, 1);
+            wal.sync().unwrap();
+            drop(wal);
+
+            let mut reopened = SegmentedWal::open(config).unwrap();
+            reopened
+                .configure_encryption_ring(crate::crypto::KeyRing::with_previous(key_b, key_a))
+                .unwrap();
+            let records = reopened.replay().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].payload, b"survives");
+        }
+    }
+
+    #[test]
+    fn reopening_an_idle_encrypted_wal_with_the_same_ring_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("wal");
+        let config = test_config(&wal_dir);
+        let key = crate::crypto::WalEncryptionKey::from_bytes(&[0x11u8; 32]).unwrap();
+        let ring = crate::crypto::KeyRing::new(key);
+
+        let mut wal = SegmentedWal::open(config.clone()).unwrap();
+        wal.configure_encryption_ring(ring.clone()).unwrap();
+        wal.sync().unwrap();
+        drop(wal);
+
+        let mut reopened = SegmentedWal::open(config).unwrap();
+        reopened.configure_encryption_ring(ring).unwrap();
+        let lsn = reopened
+            .append(RecordType::Put as u32, 1, 0, 0, b"after idle restart")
+            .unwrap();
+        reopened.sync().unwrap();
+        assert_eq!(lsn, 1);
+        assert_eq!(reopened.replay().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn failed_roll_or_rotation_on_empty_segment_preserves_active_file_and_recovery() {
+        use nodedb_types::fail_point::FailGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("wal");
+        let mut config = test_config(&wal_dir);
+        config.segment_target_size = 0;
+        let mut wal = SegmentedWal::open(config.clone()).unwrap();
+        let active_path = segment_path(&wal_dir, wal.active_segment_first_lsn());
+
+        {
+            let _guard = FailGuard::fail("wal::roll_before_seal", "injected");
+            wal.roll_segment().unwrap();
+            let key = crate::crypto::WalEncryptionKey::from_bytes(&[0x33u8; 32]).unwrap();
+            wal.rotate_encryption_ring(crate::crypto::KeyRing::new(key))
+                .unwrap();
+        }
+        assert!(active_path.exists());
+
+        wal.append(RecordType::Put as u32, 1, 0, 0, b"after-failpoint")
+            .unwrap();
+        wal.sync().unwrap();
+        drop(wal);
+
+        let key = crate::crypto::WalEncryptionKey::from_bytes(&[0x33u8; 32]).unwrap();
+        let ring = crate::crypto::KeyRing::new(key);
+        let records = replay_all_segments(&wal_dir, Some(&ring)).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].payload, b"after-failpoint");
     }
 }
