@@ -80,6 +80,16 @@ async fn register_array_catalog_entry(
         {
             return Ok(Vec::new());
         }
+        // A synced array takes no name a collection holds, as CREATE ARRAY
+        // takes none.
+        if catalog
+            .get_collection(database_id, tenant_id.as_u64(), array)?
+            .is_some()
+        {
+            return Err(crate::Error::PlanError {
+                detail: format!("synced array '{array}': a collection holds this name"),
+            });
+        }
         Ok(vec![CatalogEntry::PutArray(Box::new(entry))])
     })
     .await
