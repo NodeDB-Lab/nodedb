@@ -99,6 +99,12 @@ Condition 8 reads the client address of the pgwire, native or HTTP connection. A
 
 With `unlock_requires = "superuser+recovery_key"`, a plain `EMERGENCY UNLOCK` is refused.
 
+The recovery key has two limits:
+- `EMERGENCY SET RECOVERY KEY` is refused while a lockdown is active, and a key set after a lockdown began cannot unlock it. Set the key before the lockdown.
+- Any superuser login can replace the key outside a lockdown. The change needs no old key and no second approver.
+
+When the node needs the key and no usable key exists (none set, or older than `recovery_key_max_age_days`), the exit is break-glass or the one-boot override. A plain `EMERGENCY UNLOCK` stays refused.
+
 ### One-boot override
 
 Start the node with `NODEDB_EMERGENCY_IGNORE_LOCKDOWN=1`. The node starts open for that boot and writes an audit record. The stored lockdown stays in the catalog, so the next boot without the variable locks the node again. Clear the lockdown with `EMERGENCY UNLOCK` once the node is up.
