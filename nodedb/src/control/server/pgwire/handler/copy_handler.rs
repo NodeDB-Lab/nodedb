@@ -362,6 +362,13 @@ impl CopyHandler for NodeDbCopyHandler {
             database_id,
         )
         .map_err(typed)?;
+        // The lockdown can start after the COPY opened and before it ends.
+        crate::control::server::session_auth::check_lockdown(
+            &self.state,
+            &pending.identity,
+            &client.socket_addr().to_string(),
+        )
+        .map_err(typed)?;
         admit_backup_restore_quota(&self.state, &scope, pending.tenant_id).map_err(typed)?;
 
         let tid = TenantId::new(pending.tenant_id);
