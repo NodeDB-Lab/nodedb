@@ -473,13 +473,16 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
-        if let Err(e) = self.stage_kv_ttl_side_effect(&source_ctx, 0).and_then(|()| {
-            self.txn_overlay_mut(cx.txn_id).insert_tombstone(
-                source_ctx.coll_key.clone(),
-                source_ctx.surrogate.0,
-                &source_ctx.document_id,
-            )
-        }) {
+        if let Err(e) = self
+            .stage_kv_ttl_side_effect(&source_ctx, 0)
+            .and_then(|()| {
+                self.txn_overlay_mut(cx.txn_id).insert_tombstone(
+                    source_ctx.coll_key.clone(),
+                    source_ctx.surrogate.0,
+                    &source_ctx.document_id,
+                )
+            })
+        {
             return self.response_error(task, e);
         }
 
@@ -506,9 +509,7 @@ impl CoreLoop {
 
 #[cfg(test)]
 mod tests {
-    use nodedb_physical::physical_plan::{
-        KvDeclaredColumns, PhysicalPlan, TransferAmount,
-    };
+    use nodedb_physical::physical_plan::{KvDeclaredColumns, PhysicalPlan, TransferAmount};
     use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Value};
 
     use super::*;
@@ -577,7 +578,10 @@ mod tests {
                 ttl_ms: 60_000,
                 rls_write_check: RlsWriteCheck::NoPolicyApplies,
             };
-            assert_eq!(core.execute_stage_kv(&task, TID, txn_id, &exp).status, Status::Ok);
+            assert_eq!(
+                core.execute_stage_kv(&task, TID, txn_id, &exp).status,
+                Status::Ok
+            );
         }
 
         let sp = core.txn_overlays.get(&txn_id).unwrap().journal_len();
