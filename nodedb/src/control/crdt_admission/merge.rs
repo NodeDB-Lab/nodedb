@@ -6,20 +6,17 @@
 use nodedb_physical::physical_plan::CrdtOp;
 
 use super::policy::CrdtPostImagePolicy;
-use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Status};
+use crate::bridge::envelope::{ErrorCode, PhysicalPlan};
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::server::shared::authorization::authorize_collection;
-use crate::control::server::shared::ddl::sync_dispatch::{
-    SystemReason, SystemTask, dispatch_system_response_with_source,
-};
 use crate::control::server::shared::session::StatementDeadline;
 use crate::control::state::SharedState;
 use crate::event::EventSource;
 use crate::types::{DatabaseId, TenantId};
 
 use super::fence::{apply_fenced, stamp_fence};
-use super::legs::preview;
+use super::legs::{generate_merge_delta, preview};
 use super::request::CrdtAdmissionOutcome;
 use super::workflow::{CrdtAdmissionWorkflow, FRONTIER_RETRY_LIMIT};
 
@@ -181,44 +178,4 @@ async fn merge_locked(
         vshard_id: workflow.vshard_id,
         attempts: FRONTIER_RETRY_LIMIT,
     })
-}
-
-async fn generate_merge_delta(
-    workflow: &CrdtAdmissionWorkflow<'_>,
-    source_id: &str,
-    target_id: &str,
-) -> crate::Result<Vec<u8>> {
-    let response = dispatch_system_response_with_source(
-        workflow.state,
-        SystemTask::new(
-            SystemReason::AdmittedContinuation,
-            workflow.tenant_id,
-            nodedb_types::CollectionKey::from_qualified_str(
-                workflow.database_id,
-                workflow.collection,
-            )?,
-            PhysicalPlan::Crdt(CrdtOp::BuildMergeDelta {
-                collection: nodedb_types::QualifiedCollection::from_stored(
-                    workflow.database_id,
-                    workflow.collection.to_owned(),
-                )?,
-                source_id: source_id.to_owned(),
-                target_id: target_id.to_owned(),
-            }),
-        ),
-        workflow.deadline,
-        workflow.event_source,
-    )
-    .await
-    .map_err(|error| workflow.before_propose(error))?;
-
-    if response.status != Status::Ok {
-        return Err(match response.error_code.as_deref() {
-            Some(code) => crate::Error::DataPlane(code.clone()),
-            None => crate::Error::Internal {
-                detail: String::from_utf8_lossy(&response.payload).into_owned(),
-            },
-        });
-    }
-    Ok(response.payload.to_vec())
 }
