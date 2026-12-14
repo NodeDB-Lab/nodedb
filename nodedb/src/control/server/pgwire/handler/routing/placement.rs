@@ -154,6 +154,8 @@ fn fold_task_groups(
     needs_confirmed_leader: bool,
 ) -> TaskPlacement {
     let mut led_here = false;
+    // A task that runs here on no proof of leadership: local or unmapped.
+    let mut unproven = false;
     let mut remote_unhosted = false;
     let mut remote_leader: Option<u64> = None;
     let mut split_leaders = false;
@@ -168,10 +170,16 @@ fn fold_task_groups(
             if needs_confirmed_leader {
                 return TaskPlacement::NoLeader;
             }
-            return TaskPlacement::Local;
+            // Keep reading: a later task can still have no leader.
+            led_here = true;
+            unproven = true;
+            continue;
         };
         match placement {
-            GroupPlacement::Local if !needs_confirmed_leader => return TaskPlacement::Local,
+            GroupPlacement::Local if !needs_confirmed_leader => {
+                led_here = true;
+                unproven = true;
+            }
             GroupPlacement::Local | GroupPlacement::LocalLeader => led_here = true,
             GroupPlacement::NoLeader => return TaskPlacement::NoLeader,
             GroupPlacement::RemoteLeader { leader } => {
@@ -188,6 +196,7 @@ fn fold_task_groups(
     match (led_here, remote_leader) {
         (false, None) => TaskPlacement::Local,
         (false, Some(_)) if !split_leaders => TaskPlacement::Gateway,
+        (true, None) if unproven => TaskPlacement::Local,
         (true, None) => TaskPlacement::LocalConfirmed,
         // Several leaders, or leaders here and elsewhere: the gateway forwards
         // to one node, so the set runs here.
@@ -446,5 +455,22 @@ mod tests {
             TaskPlacement::Local
         );
         assert_eq!(write(vec![TaskGroup::Unmapped]), TaskPlacement::Local);
+    }
+
+    #[test]
+    fn a_later_task_with_no_leader_is_not_hidden_by_a_local_one() {
+        let local = || TaskGroup::Placed {
+            placement: GroupPlacement::Local,
+            hosts_replica: true,
+        };
+        let none = || TaskGroup::Placed {
+            placement: GroupPlacement::NoLeader,
+            hosts_replica: false,
+        };
+        for first in [local(), TaskGroup::Unmapped] {
+            let placement = fold_task_groups([first, none()], false);
+            assert_eq!(placement, TaskPlacement::NoLeader);
+        }
+        assert_eq!(fold_task_groups([local()], false), TaskPlacement::Local);
     }
 }
