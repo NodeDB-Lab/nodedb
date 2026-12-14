@@ -6,7 +6,7 @@
 //! two eligible superusers exist. A superuser made while it is on stays
 //! pending for `superuser_cooling_hours` and does not count as eligible.
 
-use crate::harness::TestServer;
+use crate::harness::{TestDataDir, TestServer};
 
 const PASSWORD: &str = "Pw0rd-Pw0rd-1";
 const TICKED: &str = "require_two_superusers = true\nsuperuser_cooling_hours = 24\n";
@@ -31,12 +31,20 @@ async fn superuser(server: &TestServer, name: &str) {
         .unwrap_or_else(|e| panic!("create {name}: {e}"));
 }
 
-/// Restart the node on the same data with the same `[emergency]` table.
-async fn restart(server: TestServer, body: &str) -> TestServer {
-    let (server, dir) = server.take_dir();
+/// Restart the node on the same data with the same `[emergency]` table. The
+/// first call passes `None` and takes the directory from the server. The
+/// caller keeps the returned directory alive and passes it to the next call.
+async fn restart(
+    server: TestServer,
+    dir: Option<TestDataDir>,
+    body: &str,
+) -> (TestServer, TestDataDir) {
+    let (server, dir) = match dir {
+        Some(dir) => (server, dir),
+        None => server.take_dir(),
+    };
     server.graceful_shutdown().await;
-    let (server, _dir) = TestServer::open_on_path_with_emergency(dir, body).await;
-    server
+    TestServer::open_on_path_with_emergency(dir, body).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -62,7 +70,7 @@ async fn two_eligible_superusers_turn_the_mode_on_at_boot() {
         "off",
         "the mode turns on at boot, not at the first extra superuser"
     );
-    let server = restart(server, TICKED).await;
+    let (server, _dir) = restart(server, None, TICKED).await;
     assert_eq!(item(&server, "two_person_mode").await, "on");
 }
 
@@ -70,9 +78,11 @@ async fn two_eligible_superusers_turn_the_mode_on_at_boot() {
 async fn a_new_superuser_is_pending_and_the_last_two_stay() {
     let server = TestServer::start_with_emergency(TICKED).await;
     superuser(&server, "tp_b").await;
-    let server = restart(server, TICKED).await;
+    let (server, _dir) = restart(server, None, TICKED).await;
     assert_eq!(item(&server, "two_person_mode").await, "on");
 
+    // The cooling period counts from the second the superuser is made.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     superuser(&server, "tp_c").await;
     let eligible = item(&server, "eligible_superusers").await;
     assert!(eligible.starts_with("2 "), "{eligible}");
@@ -87,10 +97,9 @@ async fn a_new_superuser_is_pending_and_the_last_two_stay() {
         .simple_query("EMERGENCY LOCKDOWN REASON 'pending' TRANSIENT")
         .await
         .expect_err("a pending superuser is refused");
-    let message = error.as_db_error().map_or_else(
-        || error.to_string(),
-        |db| db.message().to_string(),
-    );
+    let message = error
+        .as_db_error()
+        .map_or_else(|| error.to_string(), |db| db.message().to_string());
     assert!(message.contains("still pending"), "{message}");
     handle.abort();
 
@@ -117,13 +126,13 @@ async fn a_new_superuser_is_pending_and_the_last_two_stay() {
 async fn only_removing_the_tick_and_restarting_turns_the_mode_off() {
     let server = TestServer::start_with_emergency(TICKED).await;
     superuser(&server, "tp_b").await;
-    let server = restart(server, TICKED).await;
+    let (server, dir) = restart(server, None, TICKED).await;
     assert_eq!(item(&server, "two_person_mode").await, "on");
 
     // The mode stays on while the tick stays.
-    let server = restart(server, TICKED).await;
+    let (server, dir) = restart(server, Some(dir), TICKED).await;
     assert_eq!(item(&server, "two_person_mode").await, "on");
 
-    let server = restart(server, "require_two_superusers = false\n").await;
+    let (server, _dir) = restart(server, Some(dir), "require_two_superusers = false\n").await;
     assert_eq!(item(&server, "two_person_mode").await, "off");
 }

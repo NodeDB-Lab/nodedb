@@ -22,10 +22,7 @@ impl TestServer {
 
     /// Reopen `dir` with the `[emergency]` table a server started by
     /// [`Self::start_with_emergency`] used.
-    pub async fn open_on_path_with_emergency(
-        dir: TestDataDir,
-        body: &str,
-    ) -> (Self, TestDataDir) {
+    pub async fn open_on_path_with_emergency(dir: TestDataDir, body: &str) -> (Self, TestDataDir) {
         let spawned = process::spawn(
             dir.path(),
             AuthMode::Trust,

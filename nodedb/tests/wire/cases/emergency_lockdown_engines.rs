@@ -45,11 +45,11 @@ const ENGINES: &[(&str, &[&str], &str)] = &[
     (
         "vector",
         &[
-            "CREATE COLLECTION eng_vec (id TEXT PRIMARY KEY, emb VECTOR(3)) WITH (engine='document_strict')",
-            "CREATE VECTOR INDEX eng_vec_idx ON eng_vec (emb) WITH (metric='cosine')",
-            "INSERT INTO eng_vec (id, emb) VALUES ('1', '[1.0, 0.0, 0.0]')",
+            "CREATE COLLECTION eng_vec TYPE document",
+            "CREATE VECTOR INDEX eng_vec_idx ON eng_vec (emb) METRIC cosine DIM 3",
+            "INSERT INTO eng_vec (id, emb) VALUES ('1', ARRAY[1.0, 0.0, 0.0])",
         ],
-        "SELECT id FROM eng_vec ORDER BY COSINE_DISTANCE(emb, '[1.0, 0.0, 0.0]') LIMIT 1",
+        "SELECT id FROM eng_vec ORDER BY vector_distance(emb, ARRAY[1.0, 0.0, 0.0]) LIMIT 1",
     ),
     (
         "graph",
@@ -70,7 +70,7 @@ const ENGINES: &[(&str, &[&str], &str)] = &[
     (
         "array",
         &["CREATE ARRAY eng_arr DIMS (y INT64 [0..7]) ATTRS (payload STRING) TILE_EXTENTS (4)"],
-        "SELECT * FROM eng_arr",
+        "SELECT * FROM ARRAY_SLICE('eng_arr', '{\"y\":[0,7]}', '*', 10)",
     ),
     (
         "spatial",

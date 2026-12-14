@@ -166,7 +166,10 @@ async fn a_source_outside_the_list_cannot_use_the_key() {
         .exec(&format!("EMERGENCY UNLOCK WITH KEY '{key}'"))
         .await
         .expect_err("the source is not listed");
-    assert!(message.contains("not allowed from this source"), "{message}");
+    assert!(
+        message.contains("not allowed from this source"),
+        "{message}"
+    );
     assert!(locked(&server).await);
 }
 
@@ -199,7 +202,12 @@ async fn the_superuser_who_locked_cannot_use_the_key() {
         .expect("rk_a locks the node");
     handle.abort();
 
-    let message = refusal_as(&server, "rk_a", &format!("EMERGENCY UNLOCK WITH KEY '{key}'")).await;
+    let message = refusal_as(
+        &server,
+        "rk_a",
+        &format!("EMERGENCY UNLOCK WITH KEY '{key}'"),
+    )
+    .await;
     assert!(message.contains("another superuser"), "{message}");
 
     let (b, handle) = server
