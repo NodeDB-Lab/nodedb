@@ -91,6 +91,8 @@ pub(super) struct TuningOverrides {
     pub(super) metering: bool,
     /// Overrides `[server.sql] txn_wrapper_stateless`.
     pub(super) txn_wrapper_stateless: Option<bool>,
+    /// The body of an `[emergency]` table, as TOML key lines.
+    pub(super) emergency: Option<&'static str>,
 }
 
 impl TuningOverrides {
@@ -217,6 +219,15 @@ impl TuningOverrides {
         }
     }
 
+    /// Boot with an `[emergency]` table made of `body`, TOML key lines.
+    /// The text lives for the test run, so the override stays `Copy`.
+    pub(super) fn emergency(body: String) -> Self {
+        Self {
+            emergency: Some(Box::leak(body.into_boxed_str())),
+            ..Self::default()
+        }
+    }
+
     /// Boot with `[auth] ddl_authorization` set to `mode`.
     pub(super) fn ddl_authorization(mode: &'static str) -> Self {
         Self {
@@ -268,6 +279,11 @@ pub(super) fn write_config(dir: &Path, auth_mode: AuthMode, tuning: TuningOverri
     ));
     if let Some(mode) = tuning.ddl_authorization {
         toml.push_str(&format!("ddl_authorization = \"{mode}\"\n"));
+    }
+    if let Some(body) = tuning.emergency {
+        // A table that follows `[auth]` keys would swallow them, so it is
+        // written after the metering table and before `[tuning.*]`.
+        toml.push_str(&format!("\n[emergency]\n{body}\n"));
     }
     if tuning.metering {
         toml.push_str("\n[auth.metering]\nenabled = true\n");
