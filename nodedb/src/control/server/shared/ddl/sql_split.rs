@@ -91,6 +91,16 @@ pub(crate) fn split_values(s: &str) -> Result<Vec<&str>, String> {
 /// `('a', 1), ('b', f(2))` → `["'a', 1", "'b', f(2)"]`. Text between tuples
 /// other than one comma is an error, and so is text after the last tuple.
 pub(crate) fn split_value_tuples(s: &str) -> Result<Vec<&str>, String> {
+    value_tuples(s, true)
+}
+
+/// [`split_value_tuples`] for a row list that a clause such as `ON CONFLICT`
+/// or `RETURNING` can follow. It stops at the first text after a tuple.
+pub(crate) fn leading_value_tuples(s: &str) -> Result<Vec<&str>, String> {
+    value_tuples(s, false)
+}
+
+fn value_tuples(s: &str, whole: bool) -> Result<Vec<&str>, String> {
     let mut tuples = Vec::new();
     let mut depth = 0usize;
     let mut open_at = 0usize;
@@ -121,6 +131,7 @@ pub(crate) fn split_value_tuples(s: &str) -> Result<Vec<&str>, String> {
                 depth = 1;
                 open_at = at;
             }
+            _ if !whole && expect_comma => break,
             _ => {
                 return Err(format!(
                     "unexpected text in VALUES list at '{}'",
