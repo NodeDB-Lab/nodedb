@@ -67,12 +67,9 @@ pub async fn define_field(
     .map_err(|error| err("42501", &format!("permission denied: {}", error.resource())))?;
 
     // Parse optional clauses from the remaining SQL.
-    let remainder = if sql.len() > parts[..5].iter().map(|p| p.len() + 1).sum::<usize>() {
-        &sql[parts[..5].iter().map(|p| p.len() + 1).sum::<usize>()..]
-    } else {
-        ""
-    };
-    let upper_rem = remainder.to_uppercase();
+    let remainder = after_token(sql, parts[4]);
+    // ASCII case folding keeps every byte offset of `remainder`.
+    let upper_rem = remainder.to_ascii_uppercase();
 
     let field_type = extract_clause(&upper_rem, remainder, "TYPE", FIELD_KEYWORDS);
     let default_expr = extract_clause(&upper_rem, remainder, "DEFAULT", FIELD_KEYWORDS);
@@ -337,6 +334,12 @@ pub async fn remove_event(
 /// Parse `DEFINE EVENT <name> ON <collection> WHEN <condition> THEN <action>`
 /// preserving case inside `<condition>` and `<action>` without splitting
 /// `CASE WHEN ... THEN` inside the action body.
+/// The text of `sql` after `token`, a slice of `sql` from its own split.
+fn after_token<'a>(sql: &'a str, token: &str) -> &'a str {
+    let end = token.as_ptr() as usize - sql.as_ptr() as usize + token.len();
+    sql.get(end..).unwrap_or_default().trim_start()
+}
+
 fn parse_define_event_sql(sql: &str) -> Result<(String, String, String, String), DdlError> {
     use nodedb_sql::parser::preprocess::lex::{SqlSegment, segments};
 
@@ -495,5 +498,12 @@ mod tests {
         assert!(parse_define_event_sql("DEFINE EVENT e ON c WHEN INSERT").is_err());
         assert!(parse_define_event_sql("DEFINE EVENT e ON c WHEN THEN SELECT 1").is_err());
         assert!(parse_define_event_sql("DEFINE EVENT e ON c WHEN INSERT THEN   ").is_err());
+    }
+
+    #[test]
+    fn the_clause_text_starts_after_the_fifth_token() {
+        let sql = "DEFINE   FIELD  é ON  café   TYPE int";
+        let parts: Vec<&str> = sql.split_whitespace().collect();
+        assert_eq!(super::after_token(sql, parts[4]), "TYPE int");
     }
 }
