@@ -29,6 +29,50 @@ pub(crate) fn full_capacity_slice(buf: &AlignedBuf) -> &[u8] {
     unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.capacity()) }
 }
 
+/// View the entire allocated capacity of `buf` as a mutable byte slice.
+pub(crate) fn full_capacity_slice_mut(buf: &mut AlignedBuf) -> &mut [u8] {
+    // SAFETY: AlignedBuf guarantees `as_mut_ptr` points to `capacity()` valid
+    // bytes for the lifetime of the buffer.
+    unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.capacity()) }
+}
+
+/// `pread`-retry helper that fills `buf` or fails on EOF or I/O error.
+pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    let mut remaining = buf;
+    let mut read_offset = offset;
+    while !remaining.is_empty() {
+        // SAFETY: `remaining` is a live mutable slice of `remaining.len()`
+        // bytes and `fd` is owned by the borrowed `file`.
+        let n = unsafe {
+            libc::pread(
+                fd,
+                remaining.as_mut_ptr() as *mut libc::c_void,
+                remaining.len(),
+                read_offset as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(WalError::Io(err));
+        }
+        if n == 0 {
+            return Err(WalError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading double-write buffer",
+            )));
+        }
+        let n = n as usize;
+        remaining = &mut remaining[n..];
+        read_offset += n as u64;
+    }
+    Ok(())
+}
+
 /// `pwrite`-retry helper that handles short writes.
 pub(crate) fn pwrite_all(file: &File, data: &[u8], offset: u64) -> Result<()> {
     use std::os::unix::io::AsRawFd as _;

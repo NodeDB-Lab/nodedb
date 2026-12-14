@@ -156,6 +156,70 @@ fn dwb_direct_mode_write_and_recover() {
     }
 }
 
+#[test]
+fn dwb_direct_mode_reopen_preserves_write_pos_and_prior_slots() {
+    let path = target_dir().join("dwb_direct_reopen.dwb");
+    let _ = std::fs::remove_file(&path);
+
+    {
+        let mut dwb = match DoubleWriteBuffer::open(&path, DwbMode::Direct) {
+            Ok(d) => d,
+            Err(_) => return, // O_DIRECT unsupported on this filesystem; skip.
+        };
+        for lsn in 1..=3u64 {
+            let rec = WalRecord::new(WalRecordArgs {
+                record_type: RecordType::Put as u32,
+                lsn,
+                tenant_id: 1,
+                vshard_id: 0,
+                database_id: 0,
+                payload: format!("initial-{lsn}").into_bytes(),
+                encryption_key: None,
+                preamble_bytes: None,
+            })
+            .unwrap();
+            assert_eq!(
+                dwb.write_record_deferred(&rec).unwrap(),
+                DwbMirror::Mirrored
+            );
+        }
+        dwb.flush().unwrap();
+    }
+
+    {
+        let mut dwb = DoubleWriteBuffer::open(&path, DwbMode::Direct).unwrap();
+        for lsn in 4..=64u64 {
+            let rec = WalRecord::new(WalRecordArgs {
+                record_type: RecordType::Put as u32,
+                lsn,
+                tenant_id: 1,
+                vshard_id: 0,
+                database_id: 0,
+                payload: format!("reopened-{lsn}").into_bytes(),
+                encryption_key: None,
+                preamble_bytes: None,
+            })
+            .unwrap();
+            assert_eq!(
+                dwb.write_record_deferred(&rec).unwrap(),
+                DwbMirror::Mirrored
+            );
+        }
+        dwb.flush().unwrap();
+    }
+
+    let mut dwb = DoubleWriteBuffer::open(&path, DwbMode::Direct).unwrap();
+    for lsn in 1..=3u64 {
+        let rec = dwb
+            .recover_record(lsn)
+            .unwrap()
+            .unwrap_or_else(|| panic!("lsn {lsn} must survive reopen without being overwritten"));
+        assert_eq!(rec.payload, format!("initial-{lsn}").into_bytes());
+    }
+    let rec64 = dwb.recover_record(64).unwrap().expect("lsn 64 recoverable");
+    assert_eq!(rec64.payload, b"reopened-64");
+}
+
 /// A crash tears only the padding of the last batch, whose final record ends
 /// mid-block. The reopened io_uring writer resumes on the block boundary and
 /// its next write keeps the record's tail.
