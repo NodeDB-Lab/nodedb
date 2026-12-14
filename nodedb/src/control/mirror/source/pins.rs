@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use nodedb_cluster::GroupStatus;
+use nodedb_cluster::calvin::SEQUENCER_GROUP_ID;
 use nodedb_raft::message::LogEntry;
 use nodedb_types::config::tuning::MirrorTuning;
 use nodedb_types::{MirrorPin, MirrorPinState};
@@ -64,7 +65,9 @@ pub fn pins_to_expire(
         .map(|pin| pin.link_id)
         .collect();
     for status in statuses {
-        if retained_cost(status) <= tuning.max_pinned_bytes_per_group {
+        if status.group_id == SEQUENCER_GROUP_ID
+            || retained_cost(status) <= tuning.max_pinned_bytes_per_group
+        {
             continue;
         }
         let lowest = live()
@@ -414,5 +417,14 @@ mod tests {
         table.load_from_catalog(&catalog).expect("load");
         assert!(table.get(9).is_none());
         assert_eq!(ceiling.load(Ordering::Acquire), 40);
+    }
+
+    #[test]
+    fn an_oversized_sequencer_group_never_expires_live_pins() {
+        let pins = [pin(1, &[(1, 100)], 100_000)];
+        let oversized_sequencer = status(SEQUENCER_GROUP_ID, 2_000, 100, 100);
+        assert!(
+            pins_to_expire(&pins, &[oversized_sequencer], 100_000, &tuning(1_000)).is_empty()
+        );
     }
 }
