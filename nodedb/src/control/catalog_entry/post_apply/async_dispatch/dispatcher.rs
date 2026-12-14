@@ -412,6 +412,8 @@ pub async fn run_post_apply_async_side_effects(
         | CatalogEntry::ClearEmergencyLockdown
         | CatalogEntry::PutRecoveryKey { .. }
         | CatalogEntry::ClearRecoveryKey
+        | CatalogEntry::PutBlacklistEntry { .. }
+        | CatalogEntry::DeleteBlacklistEntry { .. }
         | CatalogEntry::PutScopeQuota(_)
         | CatalogEntry::DeleteScopeQuota { .. }
         // Registry install happens in `sync.rs`.

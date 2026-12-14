@@ -773,6 +773,24 @@ pub enum CatalogEntry {
         /// Frozen at propose time, so every replica holds the same instant.
         set_at_ms: u64,
     },
+    /// A ban of a user, an address or a range. Every node writes the row,
+    /// installs the entry and, when `kill_sessions` is set, ends the sessions
+    /// the entry refuses.
+    PutBlacklistEntry {
+        /// `"user:{id}"` or `"ip:{addr}"`.
+        key: String,
+        /// `"user"` or `"ip"`.
+        kind: String,
+        reason: String,
+        created_by: String,
+        /// Frozen at propose time, so every replica holds the same instant.
+        created_at: u64,
+        /// Epoch seconds. `0` is permanent.
+        expires_at: u64,
+        kill_sessions: bool,
+    },
+    /// Lifts a ban on every node.
+    DeleteBlacklistEntry { key: String },
     /// Removes the recovery key on every node. A successful unlock with the
     /// key proposes it, so the key works once.
     ClearRecoveryKey,

@@ -119,6 +119,10 @@ No SQL statement turns two-person mode off. Remove the tick from the config and 
 
 The cooling period starts at the instant the superuser role is first granted, a value that is replicated with the user record. Each node compares it with its own clock.
 
+## Bans reach every node
+
+`BLACKLIST AUTH USER`, `BLACKLIST IP`, `BLACKLIST AUTH USERS WHERE ...` and `UNBLACKLIST` go through the metadata Raft group. Every node writes the ban row, installs the entry and, with `WITH KILL SESSIONS`, ends the matching sessions on its own connections. A node that joins late reads the bans from the catalog image.
+
 ## Config
 
 ```toml

@@ -226,8 +226,8 @@ pub(super) async fn try_string(
         Arm::AlterAuthUser => auth_user::handle_auth_user(state, identity, &parts).await,
         Arm::PurgeAuthUsers => auth_user::purge_auth_users(state, identity, &parts).await,
         Arm::ShowAuthUsers => auth_user::show_auth_users(state, identity, &parts),
-        Arm::Blacklist => blacklist::handle_blacklist(state, identity, &parts),
-        Arm::Unblacklist => blacklist::handle_unblacklist(state, identity, &parts),
+        Arm::Blacklist => blacklist::handle_blacklist(state, identity, &parts).await,
+        Arm::Unblacklist => blacklist::handle_unblacklist(state, identity, &parts).await,
         Arm::ShowBlacklist => blacklist::show_blacklist(state, identity, &parts),
         Arm::CreateTenant => tenant::create_tenant(state, identity, &parts).await,
         Arm::AlterTenant => tenant::alter_tenant(state, identity, database_id, &parts).await,
@@ -237,7 +237,7 @@ pub(super) async fn try_string(
         Arm::EmergencyUnlock => emergency_ddl::emergency_unlock(state, identity, &parts).await,
         Arm::EmergencySetRecoveryKey => emergency_recovery::set_recovery_key(state, identity).await,
         Arm::ShowEmergency => emergency_status::show_emergency(state, identity),
-        Arm::BulkBlacklist => emergency_ddl::bulk_blacklist(state, identity, &parts),
+        Arm::BulkBlacklist => emergency_ddl::bulk_blacklist(state, identity, &parts).await,
         Arm::AlterSystem => system_ddl::alter_system(state, identity, &parts),
     })
 }

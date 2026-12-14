@@ -25,6 +25,8 @@
 //! session termination, and `audit_record` side effects run here. The result
 //! is the protocol-neutral [`DdlResult`] over [`ShapedRows`].
 
+use crate::control::catalog_entry::entry::CatalogEntry;
+use crate::control::security::blacklist::store::{BlacklistEntry, BlacklistStore};
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
@@ -34,6 +36,28 @@ use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
+use super::replicate::propose_and_apply_async;
+
+/// Propose a ban. Every node writes the row and installs the entry.
+pub(super) async fn propose_blacklist_entry(
+    state: &SharedState,
+    entry: BlacklistEntry,
+    kill_sessions: bool,
+) -> Result<(), DdlError> {
+    propose_and_apply_async(
+        state,
+        &CatalogEntry::PutBlacklistEntry {
+            key: entry.key,
+            kind: entry.kind,
+            reason: entry.reason,
+            created_by: entry.created_by,
+            created_at: entry.created_at,
+            expires_at: entry.expires_at,
+            kill_sessions,
+        },
+    )
+    .await
+}
 
 /// Construct a [`DdlError`] from a SQLSTATE code and a message.
 fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
@@ -49,7 +73,7 @@ fn status(command: &str) -> Vec<DdlResult> {
 }
 
 /// Handle BLACKLIST commands (AUTH USER or IP).
-pub fn handle_blacklist(
+pub async fn handle_blacklist(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -67,8 +91,8 @@ pub fn handle_blacklist(
 
     let upper1 = parts[1].to_uppercase();
     match upper1.as_str() {
-        "AUTH" => handle_blacklist_user(state, identity, parts),
-        "IP" => handle_blacklist_ip(state, identity, parts),
+        "AUTH" => handle_blacklist_user(state, identity, parts).await,
+        "IP" => handle_blacklist_ip(state, identity, parts).await,
         _ => Err(err(
             "42601",
             "expected: BLACKLIST AUTH USER ... or BLACKLIST IP ...",
@@ -77,7 +101,7 @@ pub fn handle_blacklist(
 }
 
 /// BLACKLIST AUTH USER '<user_id>' [UNTIL '<timestamp>'] REASON '<reason>'
-fn handle_blacklist_user(
+async fn handle_blacklist_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -95,25 +119,16 @@ fn handle_blacklist_user(
     let expires_at = extract_until(parts);
     let reason = extract_reason(parts).unwrap_or("admin blacklist".into());
 
-    state
-        .blacklist
-        .blacklist_user(user_id, &reason, &identity.username, expires_at)
-        .map_err(|e| DdlError::from_error(&e))?;
-
-    // WITH KILL SESSIONS — terminate active sessions immediately.
+    // WITH KILL SESSIONS ends the sessions on every node when the entry
+    // applies there.
     let kill_sessions = parts.iter().any(|p| p.to_uppercase() == "KILL");
-    let mut killed = 0;
-    if kill_sessions {
-        killed = state.session_registry.kill_sessions_for_blacklisted_user(
-            user_id,
-            crate::control::security::sessions::KillReason::AdminKill,
-        );
-    }
+    let entry = BlacklistStore::user_entry(user_id, &reason, &identity.username, expires_at);
+    propose_blacklist_entry(state, entry, kill_sessions).await?;
 
-    let kill_msg = if killed > 0 {
-        format!(", killed {killed} session(s)")
+    let kill_msg = if kill_sessions {
+        ", sessions killed on every node"
     } else {
-        String::new()
+        ""
     };
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -126,7 +141,7 @@ fn handle_blacklist_user(
 }
 
 /// BLACKLIST IP '<addr_or_cidr>' REASON '<reason>'
-fn handle_blacklist_ip(
+async fn handle_blacklist_ip(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -142,34 +157,33 @@ fn handle_blacklist_ip(
     let expires_at = extract_until(parts);
     let reason = extract_reason(parts).unwrap_or("admin blacklist".into());
 
-    state
-        .blacklist
-        .blacklist_ip(addr, &reason, &identity.username, expires_at)
+    // WITH KILL SESSIONS ends the sessions the entry refuses, on every node
+    // when the entry applies there. An expired entry never matches, and a CIDR
+    // entry matches its whole range.
+    let kill_sessions = parts.iter().any(|p| p.eq_ignore_ascii_case("KILL"));
+    let entry = BlacklistStore::ip_entry(addr, &reason, &identity.username, expires_at)
         .map_err(|e| DdlError::from_error(&e))?;
-
-    // WITH KILL SESSIONS ends the sessions the entry refuses. An expired entry
-    // never matches, and a CIDR entry matches its whole range.
-    let killed = if parts.iter().any(|p| p.eq_ignore_ascii_case("KILL")) {
-        state.session_registry.kill_sessions_for_ip(
-            crate::control::security::sessions::KillReason::AdminKill,
-            |ip| state.blacklist.check_ip(ip).is_some(),
-        )
-    } else {
-        0
-    };
+    propose_blacklist_entry(state, entry, kill_sessions).await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
         Some(identity.tenant_id),
         &identity.username,
-        &format!("blacklisted IP '{addr}': {reason}, killed {killed} session(s)"),
+        &format!(
+            "blacklisted IP '{addr}': {reason}{}",
+            if kill_sessions {
+                ", sessions killed on every node"
+            } else {
+                ""
+            }
+        ),
     );
 
     Ok(status("BLACKLIST"))
 }
 
 /// Handle UNBLACKLIST commands (AUTH USER or IP).
-pub fn handle_unblacklist(
+pub async fn handle_unblacklist(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -186,8 +200,8 @@ pub fn handle_unblacklist(
     }
 
     match parts[1].to_uppercase().as_str() {
-        "AUTH" => handle_unblacklist_user(state, identity, parts),
-        "IP" => handle_unblacklist_ip(state, identity, parts),
+        "AUTH" => handle_unblacklist_user(state, identity, parts).await,
+        "IP" => handle_unblacklist_ip(state, identity, parts).await,
         _ => Err(err(
             "42601",
             "expected: UNBLACKLIST AUTH USER ... or UNBLACKLIST IP ...",
@@ -196,7 +210,7 @@ pub fn handle_unblacklist(
 }
 
 /// UNBLACKLIST AUTH USER '<user_id>'
-fn handle_unblacklist_user(
+async fn handle_unblacklist_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -206,21 +220,17 @@ fn handle_unblacklist_user(
     }
 
     let user_id = parts[3].trim_matches('\'');
-    lift(state, identity, "user", user_id, |store| {
-        store.unblacklist_user(user_id)
-    })
+    lift(state, identity, "user", user_id, Some(format!("user:{user_id}"))).await
 }
 
 /// UNBLACKLIST IP '<addr_or_cidr>'
-fn handle_unblacklist_ip(
+async fn handle_unblacklist_ip(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     let addr = parts[2].trim_matches('\'');
-    lift(state, identity, "IP", addr, |store| {
-        store.unblacklist_ip(addr)
-    })
+    lift(state, identity, "IP", addr, BlacklistStore::ip_key(addr)).await
 }
 
 /// Run a removal, audit it, and report whether an entry was actually lifted.
@@ -228,15 +238,14 @@ fn handle_unblacklist_ip(
 /// A removal that matched nothing is an error rather than a silent success:
 /// the operator's next belief is "that ban is gone", and a typo'd address
 /// leaving the real entry in place must never be reported as `UNBLACKLIST`.
-fn lift(
+async fn lift(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     kind: &str,
-    key: &str,
-    remove: impl FnOnce(
-        &crate::control::security::blacklist::store::BlacklistStore,
-    ) -> crate::Result<bool>,
+    name: &str,
+    entry_key: Option<String>,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    let key = name;
     // Lifting a block restores access, so its record comes first.
     super::audit_intent::record_action_intent(
         state,
@@ -244,7 +253,15 @@ fn lift(
         Some(identity.tenant_id),
         &format!("UNBLACKLIST {kind} '{key}'"),
     )?;
-    let removed = remove(&state.blacklist).map_err(|e| DdlError::from_error(&e))?;
+    let removed = match entry_key {
+        Some(entry_key) if state.blacklist.contains_key(&entry_key) => {
+            // The lift reaches every node.
+            propose_and_apply_async(state, &CatalogEntry::DeleteBlacklistEntry { key: entry_key })
+                .await?;
+            true
+        }
+        _ => false,
+    };
     if !removed {
         return Err(err(
             "42704",

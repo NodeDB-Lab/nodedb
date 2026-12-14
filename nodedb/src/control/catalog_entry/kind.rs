@@ -80,6 +80,8 @@ impl CatalogEntry {
             Self::ClearEmergencyLockdown => "clear_emergency_lockdown",
             Self::PutRecoveryKey { .. } => "put_recovery_key",
             Self::ClearRecoveryKey => "clear_recovery_key",
+            Self::PutBlacklistEntry { .. } => "put_blacklist_entry",
+            Self::DeleteBlacklistEntry { .. } => "delete_blacklist_entry",
             Self::PutTenantQuota { .. } => "put_tenant_quota",
             Self::DeleteTenantQuota { .. } => "delete_tenant_quota",
             Self::PutScopeQuota(_) => "put_scope_quota",
