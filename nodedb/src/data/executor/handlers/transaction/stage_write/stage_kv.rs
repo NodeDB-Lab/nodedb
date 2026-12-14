@@ -817,4 +817,193 @@ mod tests {
             Some(crate::bridge::envelope::ErrorCode::RejectedAuthz { .. })
         ));
     }
+
+    fn kv_ttl_ms(core: &CoreLoop, txn_id: Option<TxnId>, collection: &str, key: &[u8]) -> i64 {
+        let task = make_task(txn_id);
+        let resp = core.execute_kv_get_ttl(&task, DatabaseId::DEFAULT.as_u64(), 1, collection, key);
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        let v: serde_json::Value = nodedb_types::json_from_msgpack(resp.payload.as_bytes()).unwrap();
+        v["ttl_ms"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn put_with_zero_ttl_and_delete_insert_clear_prior_staged_ttl_and_rollback() {
+        use nodedb_physical::physical_plan::{
+            KvBatchIntent, KvDeclaredColumns, PhysicalPlan,
+        };
+        use nodedb_types::{QualifiedCollection, RlsWriteCheck};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let did = DatabaseId::DEFAULT.as_u64();
+        core.epoch_system_ms = Some(1_000_000);
+        let coll = QualifiedCollection::new(DatabaseId::DEFAULT, "cache");
+        let stage_task = make_task(None);
+        let txn_id = TxnId::new(15);
+
+        // 1) Put with TTL -> Put without TTL -> GetTtl == -1, Commit is persistent.
+        let put_ttl = PhysicalPlan::Kv(KvOp::Put {
+            collection: coll.clone(),
+            declared_columns: KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            value: b"v1".to_vec(),
+            ttl_ms: 60_000,
+            surrogate: Surrogate::new(1),
+            provenance: None,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let put_clear = PhysicalPlan::Kv(KvOp::Put {
+            collection: coll.clone(),
+            declared_columns: KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            value: b"v2".to_vec(),
+            ttl_ms: 0,
+            surrogate: Surrogate::new(1),
+            provenance: None,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert_eq!(
+            core.execute_stage_kv(&stage_task, 1, txn_id, match &put_ttl {
+                PhysicalPlan::Kv(op) => op,
+                _ => unreachable!(),
+            })
+            .status,
+            Status::Ok
+        );
+        let sp = core.txn_overlays.get(&txn_id).unwrap().journal_len();
+        assert_eq!(
+            core.execute_stage_kv(&stage_task, 1, txn_id, match &put_clear {
+                PhysicalPlan::Kv(op) => op,
+                _ => unreachable!(),
+            })
+            .status,
+            Status::Ok
+        );
+        assert_eq!(
+            core.txn_overlays
+                .get(&txn_id)
+                .unwrap()
+                .get_ttl(&cache_coll_key(1), 1)
+                .unwrap(),
+            Some(StagedTtl::Persist)
+        );
+        assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k1"), -1);
+
+        // Rollback to savepoint restores the prior staged ExpireAt.
+        core.txn_overlay_mut(txn_id).rollback_to(sp).unwrap();
+        assert_eq!(
+            core.txn_overlays
+                .get(&txn_id)
+                .unwrap()
+                .get_ttl(&cache_coll_key(1), 1)
+                .unwrap(),
+            Some(StagedTtl::ExpireAt(1_060_000))
+        );
+
+        // 2) Put with TTL -> Delete -> Insert(ttl_ms=0) -> Get returns new body, GetTtl == -1.
+        let del_k1 = PhysicalPlan::Kv(KvOp::Delete {
+            collection: coll.clone(),
+            keys: vec![b"k1".to_vec()],
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            provenance: None,
+        });
+        let ins_k1 = PhysicalPlan::Kv(KvOp::Insert {
+            collection: coll.clone(),
+            declared_columns: KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            value: b"v3".to_vec(),
+            ttl_ms: 0,
+            surrogate: Surrogate::new(1),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        });
+        for plan in [&del_k1, &ins_k1] {
+            let PhysicalPlan::Kv(op) = plan else {
+                unreachable!();
+            };
+            assert_eq!(core.execute_stage_kv(&stage_task, 1, txn_id, op).status, Status::Ok);
+        }
+        assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k1"), -1);
+
+        // 3) BatchPut with TTL -> BatchPut(ttl_ms=0) -> InsertOnConflictUpdate(ttl_ms=0).
+        let batch_ttl = PhysicalPlan::Kv(KvOp::BatchPut {
+            collection: coll.clone(),
+            declared_columns: KvDeclaredColumns::none(),
+            entries: vec![(b"k2".to_vec(), b"b1".to_vec())],
+            entry_ttls_ms: vec![45_000],
+            intent: KvBatchIntent::Put,
+            surrogates: vec![Surrogate::new(2)],
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        });
+        let batch_clear = PhysicalPlan::Kv(KvOp::BatchPut {
+            collection: coll.clone(),
+            declared_columns: KvDeclaredColumns::none(),
+            entries: vec![(b"k2".to_vec(), b"b2".to_vec())],
+            entry_ttls_ms: vec![0],
+            intent: KvBatchIntent::Put,
+            surrogates: vec![Surrogate::new(2)],
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        });
+        let upsert_ttl = PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
+            collection: coll.clone(),
+            declared_columns: KvDeclaredColumns::none(),
+            key: b"k3".to_vec(),
+            value: b"u1".to_vec(),
+            ttl_ms: 30_000,
+            updates: Vec::new(),
+            surrogate: Surrogate::new(3),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let upsert_clear = PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
+            collection: coll,
+            declared_columns: KvDeclaredColumns::none(),
+            key: b"k3".to_vec(),
+            value: b"u2".to_vec(),
+            ttl_ms: 0,
+            updates: Vec::new(),
+            surrogate: Surrogate::new(3),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        for plan in [&batch_ttl, &batch_clear, &upsert_ttl, &upsert_clear] {
+            let PhysicalPlan::Kv(op) = plan else {
+                unreachable!();
+            };
+            assert_eq!(core.execute_stage_kv(&stage_task, 1, txn_id, op).status, Status::Ok);
+        }
+        assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k2"), -1);
+        assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k3"), -1);
+
+        // Commit end-to-end and verify all committed keys are persistent.
+        let commit_plans = vec![
+            put_ttl,
+            put_clear,
+            del_k1,
+            ins_k1,
+            batch_ttl,
+            batch_clear,
+            upsert_ttl,
+            upsert_clear,
+        ];
+        let resp = core.commit_plans_for_test(&stage_task, 1, &commit_plans, 77);
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        for k in [b"k1".as_slice(), b"k2", b"k3"] {
+            let meta = core.kv_engine.get_ttl_meta(did, 1, "cache", k).unwrap();
+            assert!(!meta.has_ttl, "committed key {k:?} must be persistent");
+        }
+    }
 }

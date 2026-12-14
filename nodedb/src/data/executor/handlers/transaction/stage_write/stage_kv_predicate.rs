@@ -149,6 +149,11 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
+            if let Err(e) =
+                self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
+            {
+                return self.response_error(task, e);
+            }
             let staged_res = match row.wal_surrogate {
                 Some(wal) => self.txn_overlay_mut(txn_id).insert_put_with_wal_surrogate(
                     coll_key.clone(),
@@ -225,6 +230,11 @@ impl CoreLoop {
 
         let deleted = matched.len();
         for row in &matched {
+            if let Err(e) =
+                self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
+            {
+                return self.response_error(task, e);
+            }
             if let Err(e) = self.txn_overlay_mut(txn_id).insert_tombstone(
                 coll_key.clone(),
                 row.surrogate,
@@ -616,5 +626,88 @@ mod tests {
             system_as_of: None,
         });
         assert_eq!(count_field(&resp, "deleted"), 2, "current `a` and `b`");
+    }
+
+    #[test]
+    fn predicate_update_and_delete_clear_prior_staged_ttls_and_respect_rollback() {
+        use crate::data::executor::handlers::transaction::overlay::StagedTtl;
+        use nodedb_physical::physical_plan::{KvOp, UpdateValue};
+        use nodedb_types::QualifiedCollection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        core.epoch_system_ms = Some(1_000_000);
+        put_base(&mut core, b"a", 10, 10);
+        put_base(&mut core, b"b", 20, 11);
+        let task = make_task();
+        let txn_id = TxnId::new(41);
+        let coll = QualifiedCollection::new(DatabaseId::DEFAULT, "c");
+
+        for k in [b"a".as_slice(), b"b"] {
+            let exp = KvOp::Expire {
+                collection: coll.clone(),
+                key: k.to_vec(),
+                ttl_ms: 50_000,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            };
+            assert_eq!(core.execute_stage_kv(&task, 1, txn_id, &exp).status, Status::Ok);
+        }
+        let sp = core.txn_overlays.get(&txn_id).unwrap().journal_len();
+
+        let updates = vec![(
+            "n".to_string(),
+            UpdateValue::Literal(nodedb_types::json_to_msgpack(&serde_json::json!(15)).unwrap()),
+        )];
+        let upd_resp = core.stage_kv_predicate_update(StageKvPredicateUpdateParams {
+            task: &task,
+            tid: 1,
+            txn_id,
+            collection: "c",
+            filter_bytes: &filters_n_gt(15),
+            updates: &updates,
+            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            system_as_of: None,
+            declared: &[],
+        });
+        assert_eq!(upd_resp.status, Status::Ok);
+        assert_eq!(count_field(&upd_resp, "affected"), 1);
+
+        let del_resp = core.stage_kv_predicate_delete(StageKvPredicateDeleteParams {
+            task: &task,
+            tid: 1,
+            txn_id,
+            collection: "c",
+            filter_bytes: &filters_n_gt(12),
+            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            system_as_of: None,
+        });
+        assert_eq!(del_resp.status, Status::Ok);
+        assert_eq!(count_field(&del_resp, "deleted"), 1);
+
+        let overlay = core.txn_overlays.get(&txn_id).unwrap();
+        assert_eq!(
+            overlay
+                .get_ttl_by_doc_id(&coll_key(), &kv_row_identity(b"b"))
+                .unwrap(),
+            Some(StagedTtl::Persist)
+        );
+        // `a` did not match `n > 15` and remains `ExpireAt`.
+        assert_eq!(
+            overlay
+                .get_ttl_by_doc_id(&coll_key(), &kv_row_identity(b"a"))
+                .unwrap(),
+            Some(StagedTtl::ExpireAt(1_050_000))
+        );
+
+        // Savepoint rollback restores `b`'s ExpireAt.
+        core.txn_overlay_mut(txn_id).rollback_to(sp).unwrap();
+        assert_eq!(
+            core.txn_overlays
+                .get(&txn_id)
+                .unwrap()
+                .get_ttl_by_doc_id(&coll_key(), &kv_row_identity(b"b"))
+                .unwrap(),
+            Some(StagedTtl::ExpireAt(1_050_000))
+        );
     }
 }
