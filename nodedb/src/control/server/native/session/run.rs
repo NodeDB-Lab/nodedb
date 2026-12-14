@@ -204,8 +204,10 @@ impl NativeSession {
     pub fn run(self) -> BoxFuture<'static, crate::Result<()>> {
         // The connection-scoped slots wrap the cleanup guard too, so its
         // synchronous take still reaches this connection's DDL buffer.
-        Box::pin(crate::control::server::shared::session::conn_scope::scoped(
-            self.run_guarded(),
+        let peer = self.peer_addr.ip();
+        Box::pin(crate::control::server::shared::session::peer_scope::scoped(
+            peer,
+            crate::control::server::shared::session::conn_scope::scoped(self.run_guarded()),
         ))
     }
 

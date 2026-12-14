@@ -89,10 +89,13 @@ curl -X POST -H "Authorization: BreakGlass $(cat /etc/nodedb/break-glass.key)" \
 | 5 | A successful unlock removes the key | On |
 | 6 | The lockdown has lasted `recovery_min_lock_secs` | Off (`0`) |
 | 7 | The unlocker is not the superuser who set the lockdown (`recovery_distinct_actor`) | Off |
-| 8 | The key is no older than `recovery_key_max_age_days` | Off (`0`) |
-| 9 | A second eligible superuser repeats the statement (`recovery_require_second_approver`) | Off |
+| 8 | The statement comes from an address in `recovery_allow_from` | Off (empty list) |
+| 9 | The key is no older than `recovery_key_max_age_days` | Off (`0`) |
+| 10 | A second eligible superuser repeats the statement (`recovery_require_second_approver`) | Off |
 
-Conditions 7 and 9 need two eligible superusers. With fewer, the unlock runs without them and the audit record says so.
+Conditions 7 and 10 need two eligible superusers. With fewer, the unlock runs without them and the audit record says so.
+
+Condition 8 reads the client address of the pgwire, native or HTTP connection. A non-empty list refuses a statement whose address is unknown, such as one sent over a WebSocket after the upgrade. A refusal is audited with the address.
 
 With `unlock_requires = "superuser+recovery_key"`, a plain `EMERGENCY UNLOCK` is refused.
 
@@ -139,6 +142,7 @@ recovery_min_lock_secs   = 0
 recovery_distinct_actor  = false
 recovery_key_max_age_days = 0
 recovery_require_second_approver = false
+recovery_allow_from      = []                           # empty: any source
 ```
 
 Suggested setup for one superuser:
@@ -149,3 +153,11 @@ Suggested setup for one superuser:
 5. Drill: `EMERGENCY LOCKDOWN REASON 'drill' TRANSIENT`, then unlock.
 
 `SHOW EMERGENCY` prints the state, the reason, the mode, who set it and when, the configured defaults, the eligible superusers, two-person mode, the recovery key owner, and warnings (a pending superuser, an unmet tick, a boot that ignored a stored lockdown).
+
+## Snapshots and joining nodes
+
+A node that installs a metadata snapshot reloads the ban list and the lockdown row from the new catalog. A stored row locks the node. No row lifts a lockdown that came from a row and leaves a `TRANSIENT` one. The one-boot override keeps the node open.
+
+The two-person record is local to each node. Each node reads `require_two_superusers` and its own eligible-superuser count at boot, so a node that joins later enrolls itself.
+
+A plain `EMERGENCY UNLOCK` does not need a second superuser unless `two_party_require_for` lists it.

@@ -25,6 +25,7 @@
 //! recovery_distinct_actor = false
 //! recovery_key_max_age_days = 0
 //! recovery_require_second_approver = false
+//! recovery_allow_from = []
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,10 @@ pub struct EmergencySettings {
     /// Skipped with fewer than two eligible superusers.
     #[serde(default)]
     pub recovery_require_second_approver: bool,
+    /// Sources that can run `EMERGENCY UNLOCK WITH KEY`. Empty means any
+    /// source. A list refuses a connection whose address is unknown.
+    #[serde(default)]
+    pub recovery_allow_from: Vec<String>,
 }
 
 fn default_break_glass_allow_from() -> Vec<String> {
@@ -140,6 +145,7 @@ impl Default for EmergencySettings {
             recovery_distinct_actor: false,
             recovery_key_max_age_days: 0,
             recovery_require_second_approver: false,
+            recovery_allow_from: Vec::new(),
         }
     }
 }
@@ -157,6 +163,13 @@ impl EmergencySettings {
             if Cidr::parse(entry).is_none() {
                 return Err(config_error(format!(
                     "`[emergency] break_glass_allow_from` entry '{entry}' is not an address or CIDR block. Use a form such as '10.0.0.0/8' or '::1/128'."
+                )));
+            }
+        }
+        for entry in &self.recovery_allow_from {
+            if Cidr::parse(entry).is_none() {
+                return Err(config_error(format!(
+                    "`[emergency] recovery_allow_from` entry '{entry}' is not an address or CIDR block. Use a form such as '10.0.0.0/8' or '::1/128'."
                 )));
             }
         }

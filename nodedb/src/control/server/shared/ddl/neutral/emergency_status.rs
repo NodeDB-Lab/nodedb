@@ -144,6 +144,14 @@ fn push_latch_items(state: &SharedState, items: &mut Vec<(&'static str, String)>
         .to_string(),
     ));
     items.push((
+        "recovery_allow_from",
+        if cfg.recovery_allow_from.is_empty() {
+            "any source".to_string()
+        } else {
+            cfg.recovery_allow_from.join(", ")
+        },
+    ));
+    items.push((
         "recovery_key",
         match state.credentials.catalog().load_recovery_key() {
             Ok(Some(row)) => format!("set by {} at {} ms", row.set_by, row.set_at_ms),

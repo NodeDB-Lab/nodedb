@@ -115,12 +115,16 @@ pub(crate) fn run(
     // so the DDL buffer must follow the task across every await. The stream
     // scope puts every request of the connection on its own stream.
     let request_stream = factory.request_stream(context.id);
+    let peer = context.peer_addr.ip();
     Box::pin(
-        crate::control::server::shared::session::connection_stream::scoped(
-            request_stream,
-            crate::control::server::shared::session::conn_scope::scoped(isolate_connection_future(
-                run_inner(stream, tls_acceptor, factory, context),
-            )),
+        crate::control::server::shared::session::peer_scope::scoped(
+            peer,
+            crate::control::server::shared::session::connection_stream::scoped(
+                request_stream,
+                crate::control::server::shared::session::conn_scope::scoped(
+                    isolate_connection_future(run_inner(stream, tls_acceptor, factory, context)),
+                ),
+            ),
         ),
     )
 }
