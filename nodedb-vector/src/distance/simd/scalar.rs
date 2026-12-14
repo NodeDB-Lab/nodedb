@@ -23,11 +23,7 @@ pub fn scalar_cosine(a: &[f32], b: &[f32]) -> f32 {
         nb += b[i] * b[i];
     }
     let denom = (na * nb).sqrt();
-    if denom < f32::EPSILON {
-        1.0
-    } else {
-        (1.0 - dot / denom).max(0.0)
-    }
+    crate::distance::finalize_cosine_distance(dot, denom)
 }
 
 pub fn scalar_ip(a: &[f32], b: &[f32]) -> f32 {

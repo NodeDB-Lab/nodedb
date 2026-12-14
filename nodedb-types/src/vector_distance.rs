@@ -80,6 +80,28 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Finalizes `1.0 - (numer / denom)` for cosine and Pearson distances.
+///
+/// Non-finite intermediates return `f32::INFINITY` so non-finite vectors rank
+/// strictly last instead of collapsing `NaN.max(0.0)` to `0.0`.
+#[inline]
+fn finalize_unit_distance(numer: f32, denom: f32) -> f32 {
+    if !numer.is_finite() || !denom.is_finite() {
+        return f32::INFINITY;
+    }
+    if denom < f32::EPSILON {
+        return 1.0;
+    }
+    let d = 1.0 - (numer / denom);
+    if !d.is_finite() {
+        f32::INFINITY
+    } else if d < 0.0 {
+        0.0
+    } else {
+        d
+    }
+}
+
 /// Cosine distance: 1.0 - cosine_similarity(a, b).
 ///
 /// Returns 0.0 for identical directions, 2.0 for opposite directions.
@@ -97,10 +119,7 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     }
 
     let denom = (norm_a * norm_b).sqrt();
-    if denom < f32::EPSILON {
-        return 1.0;
-    }
-    (1.0 - (dot / denom)).max(0.0)
+    finalize_unit_distance(dot, denom)
 }
 
 /// Negative inner product (for max-inner-product search via min-heap).
@@ -210,10 +229,7 @@ pub fn pearson(a: &[f32], b: &[f32]) -> f32 {
         var_b += db * db;
     }
     let denom = (var_a * var_b).sqrt();
-    if denom < f32::EPSILON {
-        return 1.0;
-    }
-    (1.0 - cov / denom).max(0.0)
+    finalize_unit_distance(cov, denom)
 }
 
 /// Compute distance using the specified metric (scalar dispatch).
@@ -228,5 +244,49 @@ pub fn distance(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
         DistanceMetric::Hamming => hamming_f32(a, b),
         DistanceMetric::Jaccard => jaccard(a, b),
         DistanceMetric::Pearson => pearson(a, b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cosine_non_finite_returns_infinity() {
+        let valid = [1.0f32, 2.0, 3.0];
+        let nan_vec = [1.0f32, f32::NAN, 3.0];
+        let inf_vec = [1.0f32, f32::INFINITY, 3.0];
+        let neg_inf_vec = [f32::NEG_INFINITY, 2.0, 3.0];
+
+        assert_eq!(cosine_distance(&nan_vec, &valid), f32::INFINITY);
+        assert_eq!(cosine_distance(&valid, &nan_vec), f32::INFINITY);
+        assert_eq!(cosine_distance(&inf_vec, &valid), f32::INFINITY);
+        assert_eq!(cosine_distance(&valid, &neg_inf_vec), f32::INFINITY);
+        assert_eq!(cosine_distance(&inf_vec, &inf_vec), f32::INFINITY);
+    }
+
+    #[test]
+    fn pearson_non_finite_returns_infinity() {
+        let valid = [1.0f32, 2.0, 3.0, 4.0];
+        let nan_vec = [1.0f32, f32::NAN, 3.0, 4.0];
+        let inf_vec = [1.0f32, f32::INFINITY, 3.0, 4.0];
+
+        assert_eq!(pearson(&nan_vec, &valid), f32::INFINITY);
+        assert_eq!(pearson(&valid, &nan_vec), f32::INFINITY);
+        assert_eq!(pearson(&inf_vec, &valid), f32::INFINITY);
+        assert_eq!(pearson(&inf_vec, &inf_vec), f32::INFINITY);
+    }
+
+    #[test]
+    fn cosine_and_pearson_preserve_zero_and_clamp_rounding() {
+        let zero = [0.0f32, 0.0, 0.0];
+        let unit = [1.0f32, 0.0, 0.0];
+        assert_eq!(cosine_distance(&zero, &unit), 1.0);
+        assert_eq!(cosine_distance(&unit, &unit), 0.0);
+
+        let constant = [2.0f32, 2.0, 2.0];
+        let ramp = [1.0f32, 2.0, 3.0];
+        assert_eq!(pearson(&constant, &ramp), 1.0);
+        assert!(pearson(&ramp, &ramp) < 1e-6);
     }
 }

@@ -102,4 +102,15 @@ mod tests {
         let b = [5.0, 4.0, 3.0, 2.0, 1.0];
         assert!(pearson(&a, &b) > 1.5);
     }
+
+    #[test]
+    fn cosine_and_pearson_non_finite_return_infinity() {
+        let valid = [1.0, 2.0, 3.0, 4.0];
+        let nan_v = [1.0, f32::NAN, 3.0, 4.0];
+        let inf_v = [1.0, f32::INFINITY, 3.0, 4.0];
+        assert_eq!(cosine_distance(&nan_v, &valid), f32::INFINITY);
+        assert_eq!(cosine_distance(&inf_v, &inf_v), f32::INFINITY);
+        assert_eq!(pearson(&nan_v, &valid), f32::INFINITY);
+        assert_eq!(pearson(&inf_v, &inf_v), f32::INFINITY);
+    }
 }

@@ -49,10 +49,7 @@ pub(crate) fn cosine_f16(a: &[u8], b: &[u8], dim: usize) -> f32 {
         norm_b += bv * bv;
     }
     let denom = (norm_a * norm_b).sqrt();
-    if denom < f32::EPSILON {
-        return 1.0;
-    }
-    (1.0 - (dot / denom)).max(0.0)
+    crate::distance::finalize_cosine_distance(dot, denom)
 }
 
 /// Negative inner product between two F16-encoded byte slices.
@@ -110,10 +107,7 @@ pub(crate) fn cosine_bf16(a: &[u8], b: &[u8], dim: usize) -> f32 {
         norm_b += bv * bv;
     }
     let denom = (norm_a * norm_b).sqrt();
-    if denom < f32::EPSILON {
-        return 1.0;
-    }
-    (1.0 - (dot / denom)).max(0.0)
+    crate::distance::finalize_cosine_distance(dot, denom)
 }
 
 /// Negative inner product between two BF16-encoded byte slices.
@@ -286,5 +280,27 @@ mod tests {
             1.0,
             "bf16 cosine against zero vector must be 1.0"
         );
+    }
+
+    #[test]
+    fn f16_non_finite_cosine_returns_infinity() {
+        let valid = cast_from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], VectorStorageDtype::F16);
+        let nan_bytes = cast_from_f32(&[1.0, f32::NAN, 3.0, 4.0, 5.0], VectorStorageDtype::F16);
+        let inf_bytes = cast_from_f32(&[1.0, f32::INFINITY, 3.0, 4.0, 5.0], VectorStorageDtype::F16);
+        assert_eq!(cosine_f16(&nan_bytes, &valid, 5), f32::INFINITY);
+        assert_eq!(cosine_f16(&valid, &nan_bytes, 5), f32::INFINITY);
+        assert_eq!(cosine_f16(&inf_bytes, &valid, 5), f32::INFINITY);
+        assert_eq!(cosine_f16(&inf_bytes, &inf_bytes, 5), f32::INFINITY);
+    }
+
+    #[test]
+    fn bf16_non_finite_cosine_returns_infinity() {
+        let valid = cast_from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], VectorStorageDtype::BF16);
+        let nan_bytes = cast_from_f32(&[1.0, f32::NAN, 3.0, 4.0, 5.0], VectorStorageDtype::BF16);
+        let inf_bytes = cast_from_f32(&[1.0, f32::INFINITY, 3.0, 4.0, 5.0], VectorStorageDtype::BF16);
+        assert_eq!(cosine_bf16(&nan_bytes, &valid, 5), f32::INFINITY);
+        assert_eq!(cosine_bf16(&valid, &nan_bytes, 5), f32::INFINITY);
+        assert_eq!(cosine_bf16(&inf_bytes, &valid, 5), f32::INFINITY);
+        assert_eq!(cosine_bf16(&inf_bytes, &inf_bytes, 5), f32::INFINITY);
     }
 }

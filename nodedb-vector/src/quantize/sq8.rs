@@ -184,10 +184,7 @@ impl Sq8Codec {
             norm_c += dequant * dequant;
         }
         let denom = (norm_q * norm_c).sqrt();
-        if denom < f32::EPSILON {
-            return 1.0;
-        }
-        (1.0 - dot / denom).max(0.0)
+        crate::distance::finalize_cosine_distance(dot, denom)
     }
 
     /// Asymmetric negative inner product: query (FP32) vs candidate (INT8).
@@ -397,5 +394,23 @@ mod tests {
                 got: 2
             })
         ));
+    }
+
+    #[test]
+    fn asymmetric_cosine_non_finite_query_returns_infinity() {
+        let codec = make_codec();
+        let candidate = codec.quantize(&[1.0, 0.5, 0.5]);
+        assert_eq!(
+            codec.asymmetric_cosine(&[1.0, f32::NAN, 0.5], &candidate),
+            f32::INFINITY
+        );
+        assert_eq!(
+            codec.asymmetric_cosine(&[1.0, f32::INFINITY, 0.5], &candidate),
+            f32::INFINITY
+        );
+        assert_eq!(
+            codec.asymmetric_cosine(&[1.0, f32::NEG_INFINITY, 0.5], &candidate),
+            f32::INFINITY
+        );
     }
 }

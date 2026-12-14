@@ -95,11 +95,7 @@ unsafe fn cosine_impl(a: &[f32], b: &[f32]) -> f32 {
         nb += b[i] * b[i];
     }
     let denom = (na * nb).sqrt();
-    if denom < f32::EPSILON {
-        1.0
-    } else {
-        (1.0 - dot / denom).max(0.0)
-    }
+    crate::distance::finalize_cosine_distance(dot, denom)
 }
 
 /// Negative inner product between two F32 slices using WASM SIMD128.
@@ -204,11 +200,7 @@ mod tests {
         let na: f32 = a.iter().map(|x| x * x).sum();
         let nb: f32 = b.iter().map(|x| x * x).sum();
         let denom = (na * nb).sqrt();
-        if denom < f32::EPSILON {
-            1.0
-        } else {
-            (1.0 - dot / denom).max(0.0)
-        }
+        crate::distance::finalize_cosine_distance(dot, denom)
     }
 
     fn ref_nip(a: &[f32], b: &[f32]) -> f32 {
@@ -287,5 +279,14 @@ mod tests {
         let a = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(cosine_distance(&z, &a), 1.0);
         assert_eq!(cosine_distance(&a, &z), 1.0);
+    }
+
+    #[test]
+    fn cosine_non_finite_returns_infinity() {
+        let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let nan_v = [1.0f32, f32::NAN, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let inf_v = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, f32::INFINITY, 8.0];
+        assert_eq!(cosine_distance(&nan_v, &a), f32::INFINITY);
+        assert_eq!(cosine_distance(&a, &inf_v), f32::INFINITY);
     }
 }
