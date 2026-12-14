@@ -66,11 +66,13 @@ pub(super) async fn reload_registries(
     permissions::repair_permissions(&shared.permissions, catalog)?;
     rls_policy::repair_rls_policies(&shared.rls, catalog)?;
     redaction_policy::repair_redaction_policies(&shared.redaction, catalog)?;
+    // The lockdown row loads first: an error in a later registry must not
+    // leave a node open that the cluster has locked.
+    shared.emergency.reload_from_catalog(catalog);
     shared.blacklist.clear_and_reload(catalog)?;
     // An image carries a ban as finished state, so no post-apply ended the
     // banned sessions on this node.
     end_banned_sessions(shared);
-    shared.emergency.reload_from_catalog(catalog);
     shared.auth_users.reload_from_catalog(catalog)?;
     shared.scope_grants.reload_from_catalog(catalog)?;
     shared.quota_manager.load_from(catalog)?;
