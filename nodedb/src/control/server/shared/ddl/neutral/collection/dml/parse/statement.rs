@@ -66,7 +66,16 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
     let mut coll_type: Option<nodedb_types::CollectionType> = None;
     let mut defaulted_cols: Vec<String> = Vec::new();
     let catalog = state.credentials.catalog();
-    if let Ok(Some(coll)) = catalog.get_collection(database_id, tenant_id.as_u64(), &coll_name) {
+    let found = match catalog.get_collection(database_id, tenant_id.as_u64(), &coll_name) {
+        Ok(found) => found,
+        Err(e) => {
+            return Some(Err(DdlError::from_error_in_context(
+                "read collection metadata",
+                &e,
+            )));
+        }
+    };
+    if let Some(coll) = found {
         // Skip non-schemaless collections for standard VALUES INSERT (let SQL path handle).
         // But always handle here for: UPSERT, { } / [{ }] object literal (any collection type).
         if !is_upsert && !is_object_literal && !coll.collection_type.is_schemaless() {
