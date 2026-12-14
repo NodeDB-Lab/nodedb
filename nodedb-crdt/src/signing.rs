@@ -101,18 +101,29 @@ impl DeviceRegistry {
         Ok(last_seen)
     }
 
-    /// Update last_seen for `(user_id, device_id)` after a successful accept.
+    /// Claim `seq_no` for `(user_id, device_id)` after a successful verify.
     ///
-    /// Only updates if `seq_no > current`, to guard against races.
+    /// The comparison and the update share one lock, so two callers that both
+    /// passed `check_seq` cannot both accept one `seq_no`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CrdtError::ReplayDetected` if `seq_no <= last_seen`.
     pub fn commit_seq(&self, user_id: u64, device_id: u64, seq_no: u64) -> Result<()> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| CrdtError::DeltaApplyFailed("device registry lock poisoned".into()))?;
         let entry = guard.entry((user_id, device_id)).or_default();
-        if seq_no > entry.last_seq_no {
-            entry.last_seq_no = seq_no;
+        if seq_no <= entry.last_seq_no {
+            return Err(CrdtError::ReplayDetected {
+                user_id,
+                device_id,
+                seq_no,
+                last_seen: entry.last_seq_no,
+            });
         }
+        entry.last_seq_no = seq_no;
         Ok(())
     }
 
@@ -592,5 +603,18 @@ mod tests {
             ..signed
         };
         assert!(signer.verify_sync_delta(1, 2, 7, &flipped, &sig).is_err());
+    }
+
+    #[test]
+    fn second_commit_of_one_seq_is_a_replay() {
+        let registry = DeviceRegistry::new();
+        registry.check_seq(1, 2, 7).unwrap();
+        registry.check_seq(1, 2, 7).unwrap();
+        registry.commit_seq(1, 2, 7).unwrap();
+        assert!(matches!(
+            registry.commit_seq(1, 2, 7),
+            Err(CrdtError::ReplayDetected { last_seen: 7, .. })
+        ));
+        assert_eq!(registry.last_seen(1, 2), 7);
     }
 }
