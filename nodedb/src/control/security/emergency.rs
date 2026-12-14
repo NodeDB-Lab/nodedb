@@ -470,6 +470,7 @@ mod tests {
         let state = EmergencyState::default();
         assert!(state.requires_two_party("EMERGENCY LOCKDOWN REASON 'test'"));
         assert!(state.requires_two_party("IMPERSONATE AUTH USER 'x'"));
+        assert!(state.requires_two_party("DROP TENANT 42"));
         assert!(!state.requires_two_party("SELECT * FROM users"));
     }
 

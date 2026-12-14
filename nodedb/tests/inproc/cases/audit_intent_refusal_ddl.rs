@@ -258,3 +258,134 @@ async fn a_failed_record_refuses_a_session_tenant_override() {
     exec(&server, set_tenant).await;
     assert_eq!(intent_rows(&server, "tenant switched"), before + 1);
 }
+
+/// `IMPERSONATE AUTH USER` and `DROP TENANT` enforce two-party approval once two
+/// active superusers exist, while single-superuser clusters do not deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_party_auth_enforced_for_impersonation_and_drop_tenant_with_two_superusers() {
+    let server = TestServer::start().await;
+
+    // Single active superuser: DROP TENANT proceeds without waiting for a second admin.
+    exec(&server, "CREATE TENANT single_su_t ID 900").await;
+    exec(&server, "DROP TENANT single_su_t").await;
+    assert!(
+        server
+            .shared
+            .credentials
+            .catalog()
+            .find_tenant_by_name("single_su_t")
+            .expect("catalog read")
+            .is_none()
+    );
+
+    // Add a second active superuser; two-party approval is now required.
+    exec(
+        &server,
+        "CREATE USER su2 WITH PASSWORD 'su2-secret-password' ROLE SUPERUSER",
+    )
+    .await;
+    let su1_id = server
+        .shared
+        .credentials
+        .get_user("nodedb")
+        .expect("nodedb user")
+        .user_id
+        .to_string();
+    let su2_id = server
+        .shared
+        .credentials
+        .get_user("su2")
+        .expect("su2 user")
+        .user_id
+        .to_string();
+    let (su2_client, su2_conn) = server
+        .connect_as("su2", "su2-secret-password")
+        .await
+        .expect("connect as su2");
+
+    // First approval for IMPERSONATE AUTH USER 'bob' from su1 returns 42000 and starts nothing.
+    let err1 = server
+        .exec("IMPERSONATE AUTH USER 'bob'")
+        .await
+        .expect_err("first impersonation approval must be pending");
+    assert!(err1.contains("42000"), "expected SQLSTATE 42000, got: {err1}");
+    assert!(server.shared.impersonation.get_impersonation(&su1_id).is_none());
+
+    // Repeating by the same superuser remains pending (42000).
+    let err_repeat = server
+        .exec("IMPERSONATE AUTH USER 'bob'")
+        .await
+        .expect_err("repeat by same admin must remain pending");
+    assert!(
+        err_repeat.contains("42000"),
+        "expected SQLSTATE 42000, got: {err_repeat}"
+    );
+    assert!(server.shared.impersonation.get_impersonation(&su1_id).is_none());
+
+    // Second distinct superuser completes the two-party approval.
+    su2_client
+        .simple_query("IMPERSONATE AUTH USER 'bob'")
+        .await
+        .expect("second superuser approval must succeed");
+    assert_eq!(
+        server
+            .shared
+            .impersonation
+            .get_impersonation(&su2_id)
+            .expect("active impersonation")
+            .target_user_id,
+        "bob"
+    );
+    su2_client
+        .simple_query("STOP IMPERSONATION")
+        .await
+        .expect("stop impersonation");
+
+    // First approval for DROP TENANT from su1 returns 42000 and leaves the tenant intact.
+    exec(&server, "CREATE TENANT two_party_t ID 901").await;
+    let drop_err1 = server
+        .exec("DROP TENANT two_party_t")
+        .await
+        .expect_err("first drop tenant approval must be pending");
+    assert!(
+        drop_err1.contains("42000"),
+        "expected SQLSTATE 42000, got: {drop_err1}"
+    );
+    assert!(
+        server
+            .shared
+            .credentials
+            .catalog()
+            .find_tenant_by_name("two_party_t")
+            .expect("catalog read")
+            .is_some()
+    );
+
+    // Repeating by the same superuser remains pending (42000).
+    let drop_repeat = server
+        .exec("DROP TENANT two_party_t")
+        .await
+        .expect_err("repeat drop by same admin must remain pending");
+    assert!(
+        drop_repeat.contains("42000"),
+        "expected SQLSTATE 42000, got: {drop_repeat}"
+    );
+
+    // Second distinct superuser (even using the numeric id) completes the drop.
+    su2_client
+        .simple_query("DROP TENANT 901")
+        .await
+        .expect("second superuser approval must drop tenant");
+    assert!(
+        server
+            .shared
+            .credentials
+            .catalog()
+            .find_tenant_by_name("two_party_t")
+            .expect("catalog read")
+            .is_none()
+    );
+
+    drop(su2_client);
+    su2_conn.abort();
+}

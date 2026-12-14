@@ -127,7 +127,7 @@ pub async fn emergency_lockdown(
 }
 
 /// The outcome of a satisfied or skipped two-party check.
-struct TwoPartyGate {
+pub(super) struct TwoPartyGate {
     /// Whether two approvers were required and both approved.
     applied: bool,
     /// The approver who started the approval, when one applied.
@@ -138,7 +138,7 @@ struct TwoPartyGate {
 /// the parameters both approvers confirm. It applies when `operation` is listed
 /// in `two_party_require_for` and two eligible superusers exist. With fewer,
 /// the operation runs with one. A first approval returns `42000` and waits.
-fn two_party_gate(
+pub(super) fn two_party_gate(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     operation: &str,
