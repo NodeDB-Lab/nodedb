@@ -210,13 +210,16 @@ pub fn decode_bytes_pipeline(data: &[u8], codec: ColumnCodec) -> Result<Vec<u8>,
         ColumnCodec::Raw => crate::raw::decode(data),
         ColumnCodec::Lz4 => crate::lz4::decode(data),
         ColumnCodec::Zstd => crate::zstd_codec::decode(data),
-        ColumnCodec::FastLanesLz4 => {
-            let i64_vals = decode_fastlanes_lz4_i64(data)?;
-            Ok(i64_vals
+        ColumnCodec::FastLanesLz4 => match decode_fastlanes_lz4_i64(data) {
+            Ok(i64_vals) => Ok(i64_vals
                 .iter()
                 .flat_map(|&v| (v as u32).to_le_bytes())
-                .collect())
-        }
+                .collect()),
+            Err(err) => match crate::raw::decode(data) {
+                Ok(raw) if raw.len() + 4 == data.len() && !raw.len().is_multiple_of(4) => Ok(raw),
+                _ => Err(err),
+            },
+        },
         _ => crate::raw::decode(data).or_else(|_| Ok(data.to_vec())),
     }
 }
@@ -512,5 +515,33 @@ mod tests {
             let decoded = decode_bytes_pipeline(&encoded, codec).unwrap();
             assert_eq!(decoded, raw, "bytes pipeline {codec} failed");
         }
+    }
+
+    #[test]
+    fn bytes_pipeline_fastlanes_lz4_aligned_unaligned_and_corrupt() {
+        for len in [1usize, 2, 3, 5, 13, 4, 8, 64] {
+            let raw: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7)).collect();
+            let encoded = encode_bytes_pipeline(&raw, ColumnCodec::FastLanesLz4).unwrap();
+            let decoded = decode_bytes_pipeline(&encoded, ColumnCodec::FastLanesLz4).unwrap();
+            assert_eq!(decoded, raw, "FastLanesLz4 bytes roundtrip failed for len={len}");
+        }
+
+        // Corrupt inputs must be rejected.
+        assert!(decode_bytes_pipeline(&[1, 2, 3], ColumnCodec::FastLanesLz4).is_err());
+
+        // A raw frame for a 4-byte-aligned payload must not be accepted as FastLanesLz4 fallback.
+        let aligned_raw_frame = crate::raw::encode(&[1, 2, 3, 4]);
+        assert!(decode_bytes_pipeline(&aligned_raw_frame, ColumnCodec::FastLanesLz4).is_err());
+
+        // Trailing bytes beyond the declared raw frame length must be rejected.
+        let mut padded_raw_frame = crate::raw::encode(&[1, 2, 3]);
+        padded_raw_frame.push(0);
+        assert!(decode_bytes_pipeline(&padded_raw_frame, ColumnCodec::FastLanesLz4).is_err());
+
+        // Corrupted compressed frame must be rejected.
+        let mut corrupt_lz4 = encode_bytes_pipeline(&[1, 2, 3, 4, 5, 6, 7, 8], ColumnCodec::FastLanesLz4).unwrap();
+        let last = corrupt_lz4.len() - 1;
+        corrupt_lz4[last] ^= 0xFF;
+        assert!(decode_bytes_pipeline(&corrupt_lz4, ColumnCodec::FastLanesLz4).is_err());
     }
 }
