@@ -92,7 +92,9 @@ pub async fn emergency_lockdown(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        propose_and_apply_async(
+        // A lockdown runs even when the store refuses the row, such as during an
+        // audit outage. The node locks locally and the reply names the gap.
+        if let Err(e) = propose_and_apply_async(
             state,
             &CatalogEntry::PutEmergencyLockdown {
                 reason: reason.clone(),
@@ -100,7 +102,23 @@ pub async fn emergency_lockdown(
                 set_at_ms,
             },
         )
-        .await?;
+        .await
+        {
+            state.emergency.lockdown_by(&reason, &set_by);
+            state.audit_record(
+                crate::control::security::audit::AuditEvent::AdminAction,
+                Some(identity.tenant_id),
+                &identity.username,
+                &format!(
+                    "EMERGENCY LOCKDOWN (local only, could not persist): {reason}: {}",
+                    e.message
+                ),
+            );
+            return Ok(status(format!(
+                "EMERGENCY LOCKDOWN (this node only, not persisted: {})",
+                e.message
+            )));
+        }
     } else {
         state.emergency.lockdown_by(&reason, &set_by);
     }
