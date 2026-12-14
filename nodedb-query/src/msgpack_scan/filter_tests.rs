@@ -763,3 +763,173 @@ fn rls_then_where_binary_gates_errors_to_visible_rows() {
         .unwrap()
     );
 }
+
+#[test]
+fn non_scalar_fields_match_value_evaluator() {
+    use nodedb_types::Value as V;
+    use nodedb_types::geometry::{Geometry, SridGeometry};
+
+    let arr = V::Array(vec![V::Integer(1), V::Integer(2)]);
+    let arr_hi = V::Array(vec![V::Integer(1), V::Integer(3)]);
+    let bytes = V::Bytes(vec![0x01, 0x02]);
+    let bytes_hi = V::Bytes(vec![0x01, 0x03]);
+    let obj = V::Object([("k".to_string(), V::Integer(1))].into_iter().collect());
+    let obj_other = V::Object([("k".to_string(), V::Integer(2))].into_iter().collect());
+    let geom = V::Geometry(SridGeometry::wgs84(Geometry::point(1.0, 2.0)));
+    let geom_other = V::Geometry(SridGeometry::wgs84(Geometry::point(3.0, 4.0)));
+
+    let val_doc = V::Object(
+        [
+            ("arr".to_string(), arr.clone()),
+            ("arr_same".to_string(), arr.clone()),
+            ("arr_hi".to_string(), arr_hi.clone()),
+            ("bytes".to_string(), bytes.clone()),
+            ("bytes_same".to_string(), bytes.clone()),
+            ("bytes_hi".to_string(), bytes_hi.clone()),
+            ("obj".to_string(), obj.clone()),
+            ("obj_same".to_string(), obj.clone()),
+            ("geom".to_string(), geom.clone()),
+            ("geom_same".to_string(), geom.clone()),
+            (
+                "nested_arr".to_string(),
+                V::Array(vec![arr.clone(), V::Array(vec![V::Integer(9)])]),
+            ),
+            (
+                "nested_bytes".to_string(),
+                V::Array(vec![bytes.clone(), V::Bytes(vec![0x09])]),
+            ),
+            ("nested_obj".to_string(), V::Array(vec![obj.clone()])),
+            ("nested_geom".to_string(), V::Array(vec![geom.clone()])),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let bin_doc = nodedb_types::value_to_msgpack(&val_doc).expect("encode");
+    let idx = FieldIndex::build(&bin_doc, 0).expect("index");
+
+    let cases = [
+        // Array
+        (filter("arr", "eq", arr.clone()), true),
+        (filter("arr", "eq", arr_hi.clone()), false),
+        (filter("arr", "ne", arr_hi.clone()), true),
+        (filter("arr", "ne", arr.clone()), false),
+        (filter("arr", "lt", arr_hi.clone()), true),
+        (filter("arr_hi", "lt", arr.clone()), false),
+        (
+            filter("arr", "in", V::Array(vec![arr_hi.clone(), arr.clone()])),
+            true,
+        ),
+        (
+            filter("arr", "not_in", V::Array(vec![arr_hi.clone()])),
+            true,
+        ),
+        (
+            filter("arr", "not_in", V::Array(vec![arr.clone()])),
+            false,
+        ),
+        (
+            filter("arr", "eq_col", V::String("arr_same".into())),
+            true,
+        ),
+        (filter("arr", "eq_col", V::String("arr_hi".into())), false),
+        (filter("nested_arr", "array_contains", arr.clone()), true),
+        (filter("nested_arr", "array_contains", arr_hi.clone()), false),
+        // Bytes
+        (filter("bytes", "eq", bytes.clone()), true),
+        (filter("bytes", "eq", bytes_hi.clone()), false),
+        (filter("bytes", "ne", bytes_hi.clone()), true),
+        (filter("bytes", "ne", bytes.clone()), false),
+        (filter("bytes", "lt", bytes_hi.clone()), true),
+        (
+            filter("bytes", "in", V::Array(vec![bytes.clone()])),
+            true,
+        ),
+        (
+            filter("bytes", "not_in", V::Array(vec![bytes_hi.clone()])),
+            true,
+        ),
+        (
+            filter("bytes", "eq_col", V::String("bytes_same".into())),
+            true,
+        ),
+        (
+            filter("bytes", "eq_col", V::String("bytes_hi".into())),
+            false,
+        ),
+        (
+            filter("nested_bytes", "array_contains", bytes.clone()),
+            true,
+        ),
+        (
+            filter("nested_bytes", "array_contains", bytes_hi.clone()),
+            false,
+        ),
+        // Object (unordered under SQL semantics -> Unknown -> false)
+        (filter("obj", "eq", obj.clone()), false),
+        (filter("obj", "ne", obj_other.clone()), false),
+        (filter("obj", "lt", obj_other.clone()), false),
+        (filter("obj", "in", V::Array(vec![obj.clone()])), false),
+        (
+            filter("obj", "not_in", V::Array(vec![obj_other.clone()])),
+            false,
+        ),
+        (
+            filter("obj", "eq_col", V::String("obj_same".into())),
+            false,
+        ),
+        (filter("nested_obj", "array_contains", obj), false),
+        // Geometry (unordered under SQL semantics -> Unknown -> false)
+        (filter("geom", "eq", geom.clone()), false),
+        (filter("geom", "ne", geom_other.clone()), false),
+        (filter("geom", "lt", geom_other.clone()), false),
+        (filter("geom", "in", V::Array(vec![geom.clone()])), false),
+        (
+            filter("geom", "not_in", V::Array(vec![geom_other])),
+            false,
+        ),
+        (
+            filter("geom", "eq_col", V::String("geom_same".into())),
+            false,
+        ),
+        (filter("nested_geom", "array_contains", geom), false),
+    ];
+
+    for (f, expected) in &cases {
+        let vt = f.eval_truth(&val_doc, &crs()).unwrap();
+        assert_eq!(
+            vt,
+            f.eval_binary_truth(&bin_doc, &crs()).unwrap(),
+            "eval_binary_truth mismatch for {} {:?}",
+            f.field,
+            f.op
+        );
+        assert_eq!(
+            vt,
+            f.eval_binary_truth_indexed(&bin_doc, &idx, &crs()).unwrap(),
+            "eval_binary_truth_indexed mismatch for {} {:?}",
+            f.field,
+            f.op
+        );
+        assert_eq!(
+            f.matches_value(&val_doc, &crs()).unwrap(),
+            *expected,
+            "matches_value mismatch for {} {:?}",
+            f.field,
+            f.op
+        );
+        assert_eq!(
+            f.matches_binary(&bin_doc, &crs()).unwrap(),
+            *expected,
+            "matches_binary mismatch for {} {:?}",
+            f.field,
+            f.op
+        );
+        assert_eq!(
+            f.matches_binary_indexed(&bin_doc, &idx, &crs()).unwrap(),
+            *expected,
+            "matches_binary_indexed mismatch for {} {:?}",
+            f.field,
+            f.op
+        );
+    }
+}
