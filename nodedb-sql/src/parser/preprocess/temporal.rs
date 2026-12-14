@@ -37,8 +37,8 @@
 //! naming the unsupported form.
 
 use super::lex::{
-    find_ascii_case_insensitive, find_ascii_case_insensitive_from,
-    keyword_position_outside_literals,
+    find_ascii_case_insensitive_from, keyword_position_outside_literals,
+    keyword_positions_outside_literals,
 };
 use crate::temporal::{TemporalScope, ValidTime};
 use nodedb_types::SystemTimeScope;
@@ -98,6 +98,11 @@ pub fn extract_bounded(
         working = rewritten;
         scope.system_time = SystemTimeScope::AsOf(ms);
         any = true;
+        if strip_system_as_of_function(&working)?.is_some() {
+            return Err(TemporalParseError(
+                "multiple __system_as_of__ clauses in one statement".into(),
+            ));
+        }
     }
     // AS OF SYSTEM TIME <expr> (array read style, CockroachDB-inspired)
     if let Some((rewritten, sys_scope)) = strip_as_of_system_time(&working, boundary)? {
@@ -202,17 +207,25 @@ fn strip_system_time_as_of(sql: &str) -> Result<Option<(String, i64)>, TemporalP
     Ok(Some((replace_span(sql, start, end_abs, " ", false), ms)))
 }
 
-/// Match `__system_as_of__(<int>)` anywhere in the statement and strip the
+/// Match `__system_as_of__(<int>)` outside literals and comments and strip the
 /// call by replacing it with the literal `TRUE` so the surrounding
 /// expression still parses (e.g. `SELECT __system_as_of__(100), x` →
 /// `SELECT TRUE, x`). Returning `TRUE` keeps the projection column count
 /// stable; the planner ignores the synthetic column because the temporal
 /// scope is carried out-of-band.
 fn strip_system_as_of_function(sql: &str) -> Result<Option<(String, i64)>, TemporalParseError> {
-    let Some(start) = find_ascii_case_insensitive(sql, "__SYSTEM_AS_OF__(") else {
+    const NAME: &str = "__SYSTEM_AS_OF__";
+    let Some(start) = keyword_positions_outside_literals(sql, NAME)
+        .into_iter()
+        .find(|position| {
+            sql.get(position + NAME.len()..)
+                .is_some_and(|rest| rest.starts_with('('))
+        })
+    else {
         return Ok(None);
     };
-    let after_open = start + "__SYSTEM_AS_OF__(".len();
+    let name_end = start + NAME.len();
+    let after_open = name_end + 1;
     let Some(close_rel) = sql.get(after_open..).and_then(|s| s.find(')')) else {
         return Err(TemporalParseError(
             "__system_as_of__(...) missing closing paren".into(),
@@ -803,5 +816,43 @@ mod tests {
         ] {
             let _ = extract(sql);
         }
+    }
+}
+
+#[cfg(test)]
+mod system_as_of_tests {
+    use super::{extract, strip_system_as_of_function};
+
+    #[test]
+    fn literals_comments_and_longer_names_are_left_alone() {
+        for sql in [
+            "SELECT '__system_as_of__(100)'",
+            "SELECT \"__system_as_of__(100)\" FROM t",
+            "SELECT 1 -- __system_as_of__(100)",
+            "SELECT 1 /* __system_as_of__(100) */",
+            "SELECT foo__system_as_of__(100)",
+        ] {
+            assert!(strip_system_as_of_function(sql).unwrap().is_none(), "{sql}");
+        }
+        let (_, ms) = strip_system_as_of_function("SELECT __system_as_of__(100)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ms, 100);
+    }
+
+    #[test]
+    fn a_call_after_a_bare_name_is_found() {
+        let (rewritten, ms) =
+            strip_system_as_of_function("SELECT __system_as_of__ AS a, __system_as_of__(100)")
+                .unwrap()
+                .unwrap();
+        assert_eq!(ms, 100);
+        assert_eq!(rewritten, "SELECT __system_as_of__ AS a, TRUE");
+    }
+
+    #[test]
+    fn two_calls_in_one_statement_are_refused() {
+        let err = extract("SELECT __system_as_of__(1), __system_as_of__(2) FROM t").unwrap_err();
+        assert_eq!(err.0, "multiple __system_as_of__ clauses in one statement");
     }
 }
