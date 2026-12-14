@@ -267,7 +267,7 @@ fn eval_missing_field_truth(filter: &ScanFilter) -> Truth {
 }
 
 /// Shared filter op evaluation returning [`Truth`].
-fn eval_op_truth(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> Truth {
+fn eval_op_truth(filter: &ScanFilter, doc: &[u8], start: usize, end: usize) -> Truth {
     match filter.op {
         FilterOp::IsNull => Truth::from_bool(read_null(doc, start)),
         FilterOp::IsNotNull => Truth::from_bool(!read_null(doc, start)),
@@ -276,7 +276,7 @@ fn eval_op_truth(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> 
         | FilterOp::Gt
         | FilterOp::Gte
         | FilterOp::Lt
-        | FilterOp::Lte => order_truth(filter.op, cmp_value(doc, start, &filter.value)),
+        | FilterOp::Lte => order_truth(filter.op, cmp_value(doc, start, end, &filter.value)),
         FilterOp::Contains => {
             if read_null(doc, start) || filter.value.is_null() {
                 Truth::Unknown
@@ -291,10 +291,10 @@ fn eval_op_truth(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> 
         FilterOp::Ilike => str_match_truth(doc, start, &filter.value, true, false),
         FilterOp::NotIlike => str_match_truth(doc, start, &filter.value, true, true),
         FilterOp::In => in_truth_with(&filter.value, read_null(doc, start), |v| {
-            order_truth(FilterOp::Eq, cmp_value(doc, start, v))
+            order_truth(FilterOp::Eq, cmp_value(doc, start, end, v))
         }),
         FilterOp::NotIn => not_in_truth_with(&filter.value, read_null(doc, start), |v| {
-            order_truth(FilterOp::Eq, cmp_value(doc, start, v))
+            order_truth(FilterOp::Eq, cmp_value(doc, start, end, v))
         }),
         FilterOp::ArrayContains => array_contains_binary_truth(doc, start, &filter.value),
         FilterOp::ArrayContainsAll => {
@@ -347,11 +347,15 @@ fn eval_op_truth(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> 
                 let suffix = format!(".{other_col}");
                 find_field_by_suffix(doc, &suffix)
             });
-            let Some((other_start, _)) = other_range else {
+            let Some((other_start, other_end)) = other_range else {
                 return Truth::Unknown;
             };
-            let left = read_value(doc, start).unwrap_or(nodedb_types::Value::Null);
-            let right = read_value(doc, other_start).unwrap_or(nodedb_types::Value::Null);
+            let Some(left) = read_field_value(doc, start, end) else {
+                return Truth::Unknown;
+            };
+            let Some(right) = read_field_value(doc, other_start, other_end) else {
+                return Truth::Unknown;
+            };
             column_compare_truth(filter.op, &left, &right)
         }
         FilterOp::MatchAll | FilterOp::Exists | FilterOp::NotExists => Truth::True,
@@ -378,11 +382,24 @@ fn find_field_by_suffix(doc: &[u8], suffix: &str) -> Option<(usize, usize)> {
 }
 
 #[inline]
-fn cmp_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> Option<Ordering> {
+fn read_field_value(buf: &[u8], start: usize, end: usize) -> Option<nodedb_types::Value> {
+    if let Some(v) = read_value(buf, start) {
+        return Some(v);
+    }
+    nodedb_types::json_msgpack::value_from_msgpack(buf.get(start..end)?).ok()
+}
+
+#[inline]
+fn cmp_value(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    filter_val: &nodedb_types::Value,
+) -> Option<Ordering> {
     if filter_val.is_null() {
         return None;
     }
-    read_value(buf, offset)?.sql_order(filter_val)
+    read_field_value(buf, start, end)?.sql_order(filter_val)
 }
 
 #[inline]
@@ -411,15 +428,15 @@ fn array_contains_binary_truth(buf: &[u8], start: usize, needle: &nodedb_types::
     };
     let mut saw_unknown = false;
     for _ in 0..count {
-        match order_truth(FilterOp::Eq, cmp_value(buf, pos, needle)) {
+        let Some(elem_end) = skip_value(buf, pos) else {
+            return Truth::False;
+        };
+        match order_truth(FilterOp::Eq, cmp_value(buf, pos, elem_end, needle)) {
             Truth::True => return Truth::True,
             Truth::False => {}
             Truth::Unknown => saw_unknown = true,
         }
-        let Some(next) = skip_value(buf, pos) else {
-            return Truth::False;
-        };
-        pos = next;
+        pos = elem_end;
     }
     if saw_unknown {
         Truth::Unknown
