@@ -94,6 +94,41 @@ pub(super) async fn generate_restore_delta(
     Ok(response.payload.to_vec())
 }
 
+/// The delta that merges `source_id`'s document state into `target_id`.
+pub(super) async fn generate_merge_delta(
+    workflow: &CrdtAdmissionWorkflow<'_>,
+    source_id: &str,
+    target_id: &str,
+) -> crate::Result<Vec<u8>> {
+    let response = dispatch_system_response_with_source(
+        workflow.state,
+        SystemTask::new(
+            SystemReason::AdmittedContinuation,
+            workflow.tenant_id,
+            nodedb_types::CollectionKey::from_qualified_str(
+                workflow.database_id,
+                workflow.collection,
+            )?,
+            PhysicalPlan::Crdt(CrdtOp::BuildMergeDelta {
+                collection: nodedb_types::QualifiedCollection::from_stored(
+                    workflow.database_id,
+                    workflow.collection.to_owned(),
+                )?,
+                source_id: source_id.to_owned(),
+                target_id: target_id.to_owned(),
+            }),
+        ),
+        workflow.deadline,
+        workflow.event_source,
+    )
+    .await
+    .map_err(|error| workflow.before_propose(error))?;
+    if response.status != Status::Ok {
+        return Err(response_error(&response));
+    }
+    Ok(response.payload.to_vec())
+}
+
 fn response_error(response: &crate::bridge::envelope::Response) -> crate::Error {
     match response.error_code.as_deref() {
         Some(code) => crate::Error::DataPlane(code.clone()),
