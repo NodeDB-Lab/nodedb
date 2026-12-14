@@ -87,6 +87,9 @@ pub async fn drop_tenant(
         ));
     }
 
+    let op_key = format!("DROP TENANT {tid}");
+    super::super::emergency_ddl::two_party_gate(state, identity, "DROP TENANT", &op_key)?;
+
     // Reconcile the tenant's users before removing the tenant row.
     //
     // `SHOW TENANTS` derives its row set from the union of catalog

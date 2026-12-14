@@ -59,6 +59,9 @@ pub fn impersonate(
     }
     let target_id = parts[3].trim_matches('\'');
 
+    let op_key = format!("IMPERSONATE AUTH USER '{target_id}'");
+    super::emergency_ddl::two_party_gate(state, identity, "IMPERSONATE AUTH USER", &op_key)?;
+
     super::audit_intent::record_action_intent(
         state,
         identity,
