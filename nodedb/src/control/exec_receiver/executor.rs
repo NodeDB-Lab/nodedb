@@ -24,7 +24,7 @@ use crate::types::DatabaseId;
 
 use super::backup_cut::take_backup_cut;
 use super::plan_decode::decode_plan;
-use super::read_leg::confirm_read_leg;
+use super::read_leg::read_gate;
 use super::request_validation::validate_request;
 use super::stream_scope::on_request_stream;
 use super::support::{PLAN_DECODE_FAILED, SinkOutcome, execution_error_to_typed};
@@ -321,33 +321,8 @@ impl LocalPlanExecutor {
         // coordinator's remaining budget.
         let hop_deadline =
             crate::control::server::shared::session::StatementDeadline::after(deadline);
-        if let Err(error) = confirm_read_leg(
-            &self.state,
-            database_id,
-            &plan,
-            &req.read_groups,
-            hop_deadline.remaining(),
-        )
-        .await
-        {
+        if let Err(error) = read_gate(&self.state, database_id, &plan, &req, hop_deadline).await {
             return ExecuteResponse::err(error);
-        }
-        // A historical read runs only once this node installed every
-        // version at or below its cut.
-        let cut_groups = match crate::control::read_cut::cut_read_groups(
-            &self.state,
-            database_id,
-            &plan,
-            req.vshard_id.map(|vshard| vshard.as_u32()),
-        ) {
-            Ok(groups) => groups,
-            Err(error) => return ExecuteResponse::err(execution_error_to_typed(error)),
-        };
-        if let Err(error) =
-            crate::control::read_cut::await_read_cut(&self.state, &plan, &cut_groups, hop_deadline)
-                .await
-        {
-            return ExecuteResponse::err(execution_error_to_typed(error));
         }
         // A vShard-scoped plan runs on its one owning core. Every other plan
         // fans across all local cores.
@@ -428,9 +403,9 @@ impl LocalPlanExecutor {
             });
         }
 
-        if let Err(error) =
-            confirm_read_leg(&self.state, database_id, &plan, &req.read_groups, deadline).await
-        {
+        let hop_deadline =
+            crate::control::server::shared::session::StatementDeadline::after(deadline);
+        if let Err(error) = read_gate(&self.state, database_id, &plan, &req, hop_deadline).await {
             return Some(error);
         }
         let tenant_id = crate::types::TenantId::new(req.tenant_id);
@@ -510,5 +485,95 @@ mod tests {
             reject_unadmitted_crdt_apply(&plan),
             Err(TypedClusterError::Internal { .. })
         ));
+    }
+
+    struct NoopSink;
+
+    impl ChunkSink for NoopSink {
+        async fn send_chunk(
+            &mut self,
+            _payload: Vec<u8>,
+            _watermark_lsn: u64,
+            _read_vshards: Vec<u32>,
+        ) -> nodedb_cluster::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_execution_awaits_read_cut_before_scanning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("exec_stream.wal"))
+                .expect("open wal"),
+        );
+        let (dispatcher, mut data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let mut side = data_sides.pop().expect("one data side");
+        let state = SharedState::new(dispatcher, wal).expect("shared state");
+        let core_state = Arc::clone(&state);
+        let core_handle = tokio::spawn(async move {
+            loop {
+                while let Ok(request) = side.request_rx.try_pop() {
+                    let _ = side
+                        .response_tx
+                        .try_push(crate::bridge::dispatch::BridgeResponse {
+                            inner: crate::bridge::envelope::Response {
+                                request_id: request.inner.request_id,
+                                status: crate::bridge::Status::Ok,
+                                attempt: 1,
+                                partial: false,
+                                payload: vec![0x90].into(),
+                                watermark_lsn: nodedb_types::Lsn::ZERO,
+                                error_code: None,
+                                stage_vote: None,
+                                read_vshards: crate::types::ReadShards::new(),
+                                write_set: Vec::new(),
+                            },
+                        });
+                }
+                core_state.poll_and_route_responses();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let plan = PhysicalPlan::Query(nodedb_physical::physical_plan::QueryOp::ProviderScan {
+            provider: None,
+            rows: vec![0x90],
+            sources: Vec::new(),
+            filters: Vec::new(),
+            rls_filters: Vec::new(),
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            system_time: nodedb_types::SystemTimeScope::Pinned {
+                ordinal: 5,
+                cut_marker: 999,
+            },
+            spill_path: None,
+        });
+        let req = ExecuteRequest {
+            plan_bytes: zerompk::to_msgpack_vec(&plan).expect("encode plan"),
+            tenant_id: 1,
+            database_id: 0,
+            deadline_remaining_ms: 50,
+            trace_id: [0u8; 16],
+            descriptor_versions: Vec::new(),
+            txn_id: None,
+            vshard_id: None,
+            read_groups: Vec::new(),
+            user_roles: Vec::new(),
+            stream: None,
+        };
+        let executor = LocalPlanExecutor::new(state);
+        let err = executor.execute_plan_streaming_inner(req, NoopSink).await;
+        core_handle.abort();
+        assert!(
+            err.is_some(),
+            "streaming execution must await uninstalled read cut before scanning"
+        );
     }
 }
