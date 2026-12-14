@@ -216,9 +216,9 @@ fn check_conflict_target(
         expected.push(pk);
     }
     let names_primary_key = match target {
-        // No declared primary key at all (e.g. timeseries): `EngineRules::plan_upsert`
-        // refuses every timeseries `UPSERT`/`ON CONFLICT DO UPDATE` with its own error.
-        ast::ConflictTarget::Columns(_) if expected.is_empty() => true,
+        // A collection with no primary key has no column a conflict can be
+        // decided by, so every column list is refused.
+        ast::ConflictTarget::Columns(_) if expected.is_empty() => false,
         ast::ConflictTarget::Columns(cols) => {
             let named: Vec<String> = cols.iter().map(normalize_ident).collect();
             named.len() == expected.len()
@@ -414,14 +414,14 @@ mod tests {
             Err(SqlError::FeatureNotSupported { .. })
         ));
         let ts_cols = [col("ts", false), col("v", false)];
-        assert!(
+        assert!(matches!(
             check_conflict_target(
                 conflict_target("INSERT INTO t (ts) VALUES (1) ON CONFLICT (ts) DO NOTHING")
                     .as_ref(),
                 &ts_cols,
                 None,
-            )
-            .is_ok()
-        );
+            ),
+            Err(SqlError::FeatureNotSupported { .. })
+        ));
     }
 }

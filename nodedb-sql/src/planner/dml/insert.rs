@@ -16,7 +16,7 @@ use super::target::{
 };
 use super::upsert::plan_upsert_with_on_conflict;
 use crate::engine_rules::{self, InsertParams, InsertSelectParams};
-use crate::error::Result;
+use crate::error::{Result, SqlError};
 use crate::types::*;
 
 /// Plan an INSERT statement.
@@ -76,12 +76,33 @@ fn plan_insert_rows(
         }
     };
 
+    // The Data Plane decides a skip by the primary key of the stored row. A
+    // columnar-family collection with no key has none to compare.
+    if if_absent
+        && matches!(info.engine, EngineType::Columnar | EngineType::Spatial)
+        && info.primary_key.is_none()
+        && !info.columns.iter().any(|c| c.is_primary_key)
+    {
+        return Err(SqlError::FeatureNotSupported {
+            detail: format!(
+                "INSERT ... ON CONFLICT DO NOTHING is not supported on collection \
+                 '{table_name}' without a primary key"
+            ),
+        });
+    }
+
     let columns = insert_columns(&ins.columns, &target_scope)?;
 
     // Check for INSERT...SELECT.
     if let Some(source) = &ins.source
         && let ast::SetExpr::Select(select) = &*source.body
     {
+        // The copy plan carries no conflict rule.
+        if if_absent {
+            return Err(SqlError::FeatureNotSupported {
+                detail: "INSERT ... SELECT ... ON CONFLICT DO NOTHING is not supported".into(),
+            });
+        }
         return plan_insert_select(
             InsertSelectTarget {
                 table_name,
@@ -551,6 +572,84 @@ mod tests {
             !plan.cache_eligibility().is_cacheable(),
             "a plan carrying a volatile DEFAULT is never cached"
         );
+    }
+
+    fn refusal_detail(sql: &str, catalog: &dyn SqlCatalog) -> String {
+        match plan(sql, catalog) {
+            Err(SqlError::FeatureNotSupported { detail }) => detail,
+            other => panic!("expected FeatureNotSupported for {sql}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn do_nothing_on_a_timeseries_collection_is_refused() {
+        let catalog = OneCollection(collection(
+            EngineType::Timeseries,
+            vec![
+                column("ts", SqlDataType::Timestamp, None),
+                column("v", SqlDataType::Int64, None),
+            ],
+        ));
+        assert_eq!(
+            refusal_detail(
+                "INSERT INTO t (ts, v) VALUES (1, 2) ON CONFLICT DO NOTHING",
+                &catalog
+            ),
+            "INSERT ... ON CONFLICT DO NOTHING is not supported on timeseries collections \
+             (append-only)"
+        );
+    }
+
+    #[test]
+    fn do_nothing_on_an_insert_select_is_refused() {
+        let mut id = column("id", SqlDataType::String, None);
+        id.is_primary_key = true;
+        let catalog = OneCollection(collection(
+            EngineType::DocumentSchemaless,
+            vec![id, column("v", SqlDataType::Int64, None)],
+        ));
+        assert_eq!(
+            refusal_detail(
+                "INSERT INTO t (id, v) SELECT id, v FROM t ON CONFLICT DO NOTHING",
+                &catalog
+            ),
+            "INSERT ... SELECT ... ON CONFLICT DO NOTHING is not supported"
+        );
+    }
+
+    #[test]
+    fn do_nothing_on_a_keyless_columnar_family_collection_is_refused() {
+        for engine in [EngineType::Columnar, EngineType::Spatial] {
+            let catalog = OneCollection(collection(
+                engine,
+                vec![column("a", SqlDataType::Int64, None)],
+            ));
+            assert_eq!(
+                refusal_detail(
+                    "INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING",
+                    &catalog
+                ),
+                "INSERT ... ON CONFLICT DO NOTHING is not supported on collection 't' \
+                 without a primary key",
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn do_nothing_on_a_keyed_columnar_collection_skips_by_key() {
+        let mut id = column("id", SqlDataType::Int64, None);
+        id.is_primary_key = true;
+        let catalog = OneCollection(collection(EngineType::Columnar, vec![id]));
+        let plan = plan(
+            "INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING",
+            &catalog,
+        )
+        .expect("a keyed columnar collection plans");
+        let SqlPlan::Insert(insert) = plan else {
+            panic!("expected Insert, got {plan:?}");
+        };
+        assert!(insert.if_absent);
     }
 }
 
