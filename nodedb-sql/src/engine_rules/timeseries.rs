@@ -16,6 +16,14 @@ pub struct TimeseriesRules;
 impl EngineRules for TimeseriesRules {
     fn plan_insert(&self, p: InsertParams) -> Result<Vec<SqlPlan>> {
         // Timeseries INSERT routes to TimeseriesIngest — append-only semantics.
+        // Ingest keeps every row, so it cannot skip a conflicting one.
+        if p.if_absent {
+            return Err(SqlError::FeatureNotSupported {
+                detail: "INSERT ... ON CONFLICT DO NOTHING is not supported on timeseries \
+                         collections (append-only)"
+                    .into(),
+            });
+        }
         Ok(vec![SqlPlan::TimeseriesIngest(TimeseriesIngestPlan {
             returning: None,
             collection: p.collection,
