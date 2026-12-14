@@ -6,7 +6,14 @@ use nodedb_types::error::{ErrorCode, ErrorDetails, NodeDbError, NodeDbResult};
 use nodedb_types::protocol::AuthMethod;
 use nodedb_types::result::QueryResult;
 
-use super::super::pool::{Pool, PoolConfig, PooledConnection};
+use super::super::pool::{OwnedPooledConnection, Pool, PoolConfig, PooledConnection};
+
+#[derive(Default)]
+pub(super) struct PinnedSession {
+    conn: Option<OwnedPooledConnection>,
+    in_tx: bool,
+    has_session_params: bool,
+}
 
 /// Native protocol client for NodeDB.
 ///
@@ -14,6 +21,7 @@ use super::super::pool::{Pool, PoolConfig, PooledConnection};
 /// SQL, DDL, direct Data Plane ops, transactions, session parameters.
 pub struct NativeClient {
     pub(in crate::native) pool: Pool,
+    pub(super) pinned: tokio::sync::Mutex<PinnedSession>,
 }
 
 impl NativeClient {
@@ -21,6 +29,7 @@ impl NativeClient {
     pub fn new(config: PoolConfig) -> Self {
         Self {
             pool: Pool::new(config),
+            pinned: tokio::sync::Mutex::new(PinnedSession::default()),
         }
     }
 
@@ -80,13 +89,57 @@ impl NativeClient {
         with_pooled_conn!(self, |conn| conn.execute_ddl(sql).await)
     }
 
-    /// Begin a transaction.
+    /// Begin a transaction on the pinned session connection.
     pub async fn begin(&self) -> NodeDbResult<()> {
-        with_pooled_conn!(self, |conn| conn.begin().await)
+        let mut pinned = self.pinned.lock().await;
+        if pinned.conn.is_none() {
+            pinned.conn = Some(self.pool.acquire_owned().await?);
+        }
+        let res = pinned.conn.as_mut().expect("pinned conn").begin().await;
+        match res {
+            Ok(()) => {
+                pinned.in_tx = true;
+                Ok(())
+            }
+            Err(e) => {
+                if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) {
+                    if let Some(c) = pinned.conn.take() {
+                        c.discard();
+                    }
+                    pinned.in_tx = false;
+                    pinned.has_session_params = false;
+                } else if !pinned.in_tx && !pinned.has_session_params {
+                    pinned.conn = None;
+                }
+                Err(e)
+            }
+        }
     }
 
-    /// Commit the current transaction (non-retried; discards on auth/connection error).
+    /// Commit the current transaction on the pinned session connection (non-retried; discards on auth/connection error).
     pub async fn commit(&self) -> NodeDbResult<()> {
+        let mut pinned = self.pinned.lock().await;
+        if let Some(ref mut conn) = pinned.conn {
+            let res = conn.commit().await;
+            pinned.in_tx = false;
+            match res {
+                Ok(()) => {
+                    if !pinned.has_session_params {
+                        pinned.conn = None;
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) => {
+                    if let Some(c) = pinned.conn.take() {
+                        c.discard();
+                    }
+                    pinned.has_session_params = false;
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        drop(pinned);
         let mut conn = self.pool.acquire_no_refresh().await?;
         match conn.commit().await {
             Ok(()) => Ok(()),
@@ -98,8 +151,30 @@ impl NativeClient {
         }
     }
 
-    /// Rollback the current transaction (non-retried; discards on auth/connection error).
+    /// Rollback the current transaction on the pinned session connection (non-retried; discards on auth/connection error).
     pub async fn rollback(&self) -> NodeDbResult<()> {
+        let mut pinned = self.pinned.lock().await;
+        if let Some(ref mut conn) = pinned.conn {
+            let res = conn.rollback().await;
+            pinned.in_tx = false;
+            match res {
+                Ok(()) => {
+                    if !pinned.has_session_params {
+                        pinned.conn = None;
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) => {
+                    if let Some(c) = pinned.conn.take() {
+                        c.discard();
+                    }
+                    pinned.has_session_params = false;
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        drop(pinned);
         let mut conn = self.pool.acquire_no_refresh().await?;
         match conn.rollback().await {
             Ok(()) => Ok(()),
@@ -111,9 +186,36 @@ impl NativeClient {
         }
     }
 
-    /// Set a session parameter.
+    /// Set a session parameter on the pinned session connection.
     pub async fn set_parameter(&self, key: &str, value: &str) -> NodeDbResult<()> {
-        with_pooled_conn!(self, |conn| conn.set_parameter(key, value).await)
+        let mut pinned = self.pinned.lock().await;
+        if pinned.conn.is_none() {
+            pinned.conn = Some(self.pool.acquire_owned().await?);
+        }
+        let res = pinned
+            .conn
+            .as_mut()
+            .expect("pinned conn")
+            .set_parameter(key, value)
+            .await;
+        match res {
+            Ok(()) => {
+                pinned.has_session_params = true;
+                Ok(())
+            }
+            Err(e) => {
+                if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) {
+                    if let Some(c) = pinned.conn.take() {
+                        c.discard();
+                    }
+                    pinned.in_tx = false;
+                    pinned.has_session_params = false;
+                } else if !pinned.in_tx && !pinned.has_session_params {
+                    pinned.conn = None;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Show a session parameter.
@@ -128,29 +230,52 @@ impl NativeClient {
 }
 
 macro_rules! __with_pooled_conn {
-    ($client:expr, |$conn:ident| $body:expr) => {
-        match $client.pool.acquire().await {
-            Err(e) => Err(e),
-            Ok(mut $conn) => {
-                let mut auth_retries = 0usize;
-                let mut conn_retried = false;
-                loop {
-                    match { $body } {
-                        Ok(res) => break Ok(res),
-                        Err(e) => {
-                            match $client
-                                .recover_pooled_conn($conn, e, &mut auth_retries, &mut conn_retried)
-                                .await
-                            {
-                                Ok(next) => $conn = next,
-                                Err(err) => break Err(err),
+    ($client:expr, |$conn:ident| $body:expr) => {{
+        let mut pinned_guard = $client.pinned.lock().await;
+        if let Some(ref mut $conn) = pinned_guard.conn {
+            match { $body } {
+                Ok(res) => Ok(res),
+                Err(e) => {
+                    if e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(&e) {
+                        if let Some(conn) = pinned_guard.conn.take() {
+                            conn.discard();
+                        }
+                        pinned_guard.in_tx = false;
+                        pinned_guard.has_session_params = false;
+                    }
+                    Err(e)
+                }
+            }
+        } else {
+            drop(pinned_guard);
+            match $client.pool.acquire().await {
+                Err(e) => Err(e),
+                Ok(mut $conn) => {
+                    let mut auth_retries = 0usize;
+                    let mut conn_retried = false;
+                    loop {
+                        match { $body } {
+                            Ok(res) => break Ok(res),
+                            Err(e) => {
+                                match $client
+                                    .recover_pooled_conn(
+                                        $conn,
+                                        e,
+                                        &mut auth_retries,
+                                        &mut conn_retried,
+                                    )
+                                    .await
+                                {
+                                    Ok(next) => $conn = next,
+                                    Err(err) => break Err(err),
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    };
+    }};
 }
 pub(super) use __with_pooled_conn as with_pooled_conn;
 
