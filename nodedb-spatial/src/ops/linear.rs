@@ -168,7 +168,9 @@ fn rebuild_inner<'p>(
         Ok::<_, SpatialError>(out)
     };
     Ok(match geom {
-        g if g.is_empty() && !matches!(g, Geometry::GeometryCollection { .. }) => g.clone(),
+        // `pieces` emits nothing for an empty point and one piece for every other
+        // empty path, so only the point is skipped here.
+        Geometry::Point { .. } if geom.is_empty() => geom.clone(),
         Geometry::Point { .. } => {
             let c = next_points(1, iter, asm)?;
             c.first()
@@ -492,5 +494,27 @@ mod tests {
         for w in coords.windows(2) {
             assert!(m.segment_length(w[0], w[1]) <= 10_000.0 + 1e-6);
         }
+    }
+
+    #[test]
+    fn segmentize_keeps_members_after_an_empty_one() {
+        let geom = SridGeometry::new(
+            Srid::new(32648).unwrap(),
+            Geometry::GeometryCollection {
+                geometries: vec![
+                    Geometry::empty_point(),
+                    Geometry::line_string(vec![]),
+                    Geometry::line_string(vec![[0.0, 0.0], [10.0, 0.0]]),
+                ],
+            },
+        );
+        let dense = segmentize(&geom, 5.0, &planar()).unwrap();
+        let Geometry::GeometryCollection { geometries } = dense.geometry() else {
+            panic!("expected a collection");
+        };
+        assert_eq!(
+            geometries[2],
+            Geometry::line_string(vec![[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]])
+        );
     }
 }
