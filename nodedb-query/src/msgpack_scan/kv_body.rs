@@ -91,8 +91,13 @@ impl ClassifiedBody {
 /// header stay raw.
 pub(crate) fn classify_body(body: &[u8]) -> ClassifiedBody {
     // RESP `SET` and a raw value column store any bytes. Bytes that only
-    // look like a map, with a key that is not text, stay opaque.
-    if map_header(body, 0).is_some() && nodedb_types::find_non_string_key(body).is_none() {
+    // look like a map — truncated, trailing bytes, non-text keys, or invalid
+    // UTF-8 strings — stay opaque.
+    if map_header(body, 0).is_some()
+        && nodedb_types::msgpack_span::skip_value(body, 0) == Some(body.len())
+        && nodedb_types::find_non_string_key(body).is_none()
+        && nodedb_types::value_from_msgpack(body).is_ok()
+    {
         return ClassifiedBody::Map;
     }
     let Ok(view) = nodedb_types::ObjectView::new(body) else {
@@ -375,9 +380,23 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_map_body_is_a_decode_error() {
-        // fixmap header claiming one entry, then nothing.
-        assert!(kv_body_to_row(&[0x81]).is_err());
+    fn corrupt_map_body_is_raw_in_kv_body_to_row() {
+        for body in [
+            &[0x81][..],
+            &[0x81, 0xa1, b'n'],
+            &[0x80, 0x01],
+            &[0x81, 0xa1, b'n', 0x01, 0xff],
+            &[0x81, 0xa1, b'n', 0xa1, 0xff],
+        ] {
+            assert_eq!(kv_body_shape(body), KvBodyShape::Raw, "body={body:x?}");
+            let (row, shape) = kv_body_to_row(body).expect("raw fallback");
+            assert_eq!(shape, KvBodyShape::Raw, "body={body:x?}");
+            assert_eq!(
+                value_of(&row),
+                &Value::String(String::from_utf8_lossy(body).into_owned()),
+                "body={body:x?}"
+            );
+        }
     }
 
     /// An opaque value that parses as a map with an integer key reads as

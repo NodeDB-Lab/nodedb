@@ -420,4 +420,47 @@ mod tests {
         );
         assert_eq!(view.get("k").expect("k"), Some(Value::String("n1".into())));
     }
+
+    #[test]
+    fn truncated_and_trailing_map_bytes_shape_as_raw() {
+        use super::{KvRowShape, kv_row_msgpack_with_shape, reshape_kv_row};
+        use nodedb_types::Value;
+
+        let shape = KvRowShape {
+            declared_pk: Some("pk"),
+            single_value_col: Some("val"),
+        };
+
+        for body in [
+            &[0x81][..],
+            &[0x81, 0xa1, b'n'],
+            &[0x80, 0x01],
+            &[0x81, 0xa1, b'n', 0x01, 0xff],
+            &[0x81, 0xa1, b'n', 0xa1, 0xff],
+        ] {
+            let expected_val = Value::String(String::from_utf8_lossy(body).into_owned());
+
+            let presented = kv_row_msgpack("k1", body).expect("kv_row_msgpack");
+            let decoded = nodedb_types::value_from_msgpack(&presented).expect("valid msgpack");
+            assert_eq!(decoded.get("key"), Some(&Value::String("k1".into())));
+            assert_eq!(decoded.get("value"), Some(&expected_val));
+
+            let shaped =
+                kv_row_msgpack_with_shape("k1", body, shape).expect("kv_row_msgpack_with_shape");
+            let decoded_shaped = nodedb_types::value_from_msgpack(&shaped).expect("valid msgpack");
+            assert_eq!(decoded_shaped.get("key"), Some(&Value::String("k1".into())));
+            assert_eq!(decoded_shaped.get("pk"), Some(&Value::String("k1".into())));
+            assert_eq!(decoded_shaped.get("val"), Some(&expected_val));
+
+            let reshaped = reshape_kv_row("k1", body, shape).expect("reshape_kv_row");
+            let decoded_reshaped =
+                nodedb_types::value_from_msgpack(&reshaped).expect("valid msgpack");
+            assert_eq!(
+                decoded_reshaped.get("key"),
+                Some(&Value::String("k1".into()))
+            );
+            assert_eq!(decoded_reshaped.get("pk"), Some(&Value::String("k1".into())));
+            assert_eq!(decoded_reshaped.get("val"), Some(&expected_val));
+        }
+    }
 }

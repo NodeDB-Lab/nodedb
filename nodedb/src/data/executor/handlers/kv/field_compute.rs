@@ -314,7 +314,8 @@ mod tests {
 
     #[test]
     fn corrupt_map_body_is_an_error_not_an_empty_document() {
-        // fixmap header claiming one entry, then nothing.
+        // fixmap header claiming one entry, then nothing: an opaque value,
+        // which a field merge refuses instead of merging onto an empty map.
         let err = merge_field_updates(
             "c",
             b"k",
@@ -325,6 +326,6 @@ mod tests {
             &crs(),
         )
         .expect_err("a truncated body must not merge onto an empty map");
-        assert!(!matches!(err, ErrorCode::TypeMismatch { .. }), "{err:?}");
+        assert!(matches!(err, ErrorCode::TypeMismatch { .. }), "{err:?}");
     }
 }
