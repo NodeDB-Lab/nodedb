@@ -172,21 +172,16 @@ mod tests {
 
     fn test_auth_source() -> (NodeDbAuthSource, Arc<CredentialStore>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wal = Arc::new(
-            WalManager::open_for_testing(&dir.path().join("auth.wal")).expect("open wal"),
-        );
+        let wal =
+            Arc::new(WalManager::open_for_testing(&dir.path().join("auth.wal")).expect("open wal"));
         let mut store =
             CredentialStore::open(&dir.path().join("system.redb")).expect("open credentials");
         store.set_lockout_policy(5, 300, 0);
         let credentials = Arc::new(store);
         let (dispatcher, _sides) = Dispatcher::new(1, 8);
-        let state = SharedState::new_with_credentials(
-            dispatcher,
-            wal,
-            Arc::clone(&credentials),
-            false,
-        )
-        .expect("shared state");
+        let state =
+            SharedState::new_with_credentials(dispatcher, wal, Arc::clone(&credentials), false)
+                .expect("shared state");
         state.rate_limiter.set_login_capacities(10_000, 10_000);
         let auth_source = NodeDbAuthSource::new(Arc::clone(&credentials), state);
         (auth_source, credentials, dir)

@@ -472,7 +472,12 @@ mod tests {
         assert_eq!(applier.apply(&[(2, partial_fail)]).await, 2);
 
         let catalog = state.credentials.catalog();
-        assert!(catalog.get_mirror_cut_state(mirror_id()).expect("read").is_none());
+        assert!(
+            catalog
+                .get_mirror_cut_state(mirror_id())
+                .expect("read")
+                .is_none()
+        );
 
         assert_eq!(
             applier
