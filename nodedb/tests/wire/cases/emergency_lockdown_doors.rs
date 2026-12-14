@@ -89,5 +89,8 @@ async fn a_resp_command_is_refused_during_a_lockdown() {
         .await
         .expect("unlock the node");
     let reply = resp.cmd(&["GET", "k"]).await;
-    assert!(!reply.is_error(), "a read works after the unlock: {reply:?}");
+    assert!(
+        !reply.is_error(),
+        "a read works after the unlock: {reply:?}"
+    );
 }

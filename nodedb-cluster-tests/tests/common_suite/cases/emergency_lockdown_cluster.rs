@@ -31,9 +31,7 @@ fn locked(node: &TestClusterNode) -> bool {
 async fn a_lockdown_and_a_ban_reach_every_node_and_lift_everywhere() {
     let cluster = TestCluster::spawn_three().await.expect("3-node cluster");
     cluster
-        .exec_ddl_on_any_leader(&format!(
-            "BLACKLIST IP '{BANNED_BLOCK}' REASON 'drill'"
-        ))
+        .exec_ddl_on_any_leader(&format!("BLACKLIST IP '{BANNED_BLOCK}' REASON 'drill'"))
         .await
         .expect("ban a block on the leader");
     cluster
@@ -42,19 +40,10 @@ async fn a_lockdown_and_a_ban_reach_every_node_and_lift_everywhere() {
         .expect("lock the cluster on the leader");
 
     for node in &cluster.nodes {
-        wait_for(
-            "the node enforces the ban",
-            DEADLINE,
-            POLL,
-            || banned(node),
-        )
-        .await;
-        wait_for(
-            "the node enforces the lockdown",
-            DEADLINE,
-            POLL,
-            || locked(node),
-        )
+        wait_for("the node enforces the ban", DEADLINE, POLL, || banned(node)).await;
+        wait_for("the node enforces the lockdown", DEADLINE, POLL, || {
+            locked(node)
+        })
         .await;
     }
 
@@ -67,12 +56,9 @@ async fn a_lockdown_and_a_ban_reach_every_node_and_lift_everywhere() {
         .await
         .expect("lift the ban on the leader");
     for node in &cluster.nodes {
-        wait_for(
-            "the node lifts the lockdown",
-            DEADLINE,
-            POLL,
-            || !locked(node),
-        )
+        wait_for("the node lifts the lockdown", DEADLINE, POLL, || {
+            !locked(node)
+        })
         .await;
         wait_for("the node lifts the ban", DEADLINE, POLL, || !banned(node)).await;
     }
@@ -94,9 +80,7 @@ async fn a_node_that_was_down_enforces_the_lockdown_and_the_ban_after_it_rejoins
         .await
         .expect("stop a replica");
     cluster
-        .exec_ddl_on_any_leader(&format!(
-            "BLACKLIST IP '{BANNED_BLOCK}' REASON 'drill'"
-        ))
+        .exec_ddl_on_any_leader(&format!("BLACKLIST IP '{BANNED_BLOCK}' REASON 'drill'"))
         .await
         .expect("ban a block while the replica is down");
     cluster
@@ -113,12 +97,9 @@ async fn a_node_that_was_down_enforces_the_lockdown_and_the_ban_after_it_rejoins
         .iter()
         .find(|node| node.node_id == lagging_id)
         .expect("the replica is back");
-    wait_for(
-        "the rejoined node enforces the ban",
-        DEADLINE,
-        POLL,
-        || banned(rejoined),
-    )
+    wait_for("the rejoined node enforces the ban", DEADLINE, POLL, || {
+        banned(rejoined)
+    })
     .await;
     wait_for(
         "the rejoined node enforces the lockdown",
