@@ -328,3 +328,62 @@ async fn framed_aggregate_over_expression_argument_averages_evaluated_values() {
         assert_eq!(rows[i][1], *want, "row {i}; rows={rows:?}");
     }
 }
+
+// ── ORDER BY ... DESC with RANGE numeric offsets ──────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn range_desc_preceding_following_sum_and_count() {
+    let server = TestServer::start().await;
+    create_tied(&server).await;
+    create_nums(&server).await;
+
+    // tied n (DESC): [30, 30, 20, 10, 10]
+    // RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING under DESC includes [cv + 10 .. cv - 10].
+    let tied_rows = server
+        .query_rows(
+            "SELECT id, SUM(n) OVER \
+               (ORDER BY n DESC RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS s \
+             FROM tied ORDER BY n DESC, id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(tied_rows.len(), 5, "rows: {tied_rows:?}");
+    let expected_tied = [80.0, 80.0, 100.0, 40.0, 40.0];
+    for (i, &want) in expected_tied.iter().enumerate() {
+        let got = col(&tied_rows, i, 1);
+        assert!(
+            (got - want).abs() < 1e-9,
+            "tied row {i}: got {got}, want {want}; rows={tied_rows:?}"
+        );
+    }
+
+    // nums n (DESC): [5, 4, 3, 2, 1]
+    // 2 PRECEDING AND 1 PRECEDING -> [cv + 2 .. cv + 1]: counts [0, 1, 2, 2, 2]
+    // 1 FOLLOWING AND 2 FOLLOWING -> [cv - 1 .. cv - 2]: counts [2, 2, 2, 1, 0]
+    let num_rows = server
+        .query_rows(
+            "SELECT id, \
+                    COUNT(n) OVER (ORDER BY n DESC RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) AS p, \
+                    COUNT(n) OVER (ORDER BY n DESC RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS f \
+             FROM nums ORDER BY n DESC",
+        )
+        .await
+        .unwrap();
+    assert_eq!(num_rows.len(), 5, "rows: {num_rows:?}");
+    let expected_p = [0.0, 1.0, 2.0, 2.0, 2.0];
+    let expected_f = [2.0, 2.0, 2.0, 1.0, 0.0];
+    for i in 0..5 {
+        let got_p = col(&num_rows, i, 1);
+        let got_f = col(&num_rows, i, 2);
+        assert!(
+            (got_p - expected_p[i]).abs() < 1e-9,
+            "nums p row {i}: got {got_p}, want {}; rows={num_rows:?}",
+            expected_p[i]
+        );
+        assert!(
+            (got_f - expected_f[i]).abs() < 1e-9,
+            "nums f row {i}: got {got_f}, want {}; rows={num_rows:?}",
+            expected_f[i]
+        );
+    }
+}
