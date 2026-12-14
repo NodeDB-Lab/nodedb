@@ -520,10 +520,15 @@ mod tests {
     #[test]
     fn bytes_pipeline_fastlanes_lz4_aligned_unaligned_and_corrupt() {
         for len in [1usize, 2, 3, 5, 13, 4, 8, 64] {
-            let raw: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7)).collect();
+            let raw: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                .collect();
             let encoded = encode_bytes_pipeline(&raw, ColumnCodec::FastLanesLz4).unwrap();
             let decoded = decode_bytes_pipeline(&encoded, ColumnCodec::FastLanesLz4).unwrap();
-            assert_eq!(decoded, raw, "FastLanesLz4 bytes roundtrip failed for len={len}");
+            assert_eq!(
+                decoded, raw,
+                "FastLanesLz4 bytes roundtrip failed for len={len}"
+            );
         }
 
         // Corrupt inputs must be rejected.
@@ -539,7 +544,8 @@ mod tests {
         assert!(decode_bytes_pipeline(&padded_raw_frame, ColumnCodec::FastLanesLz4).is_err());
 
         // Corrupted compressed frame must be rejected.
-        let mut corrupt_lz4 = encode_bytes_pipeline(&[1, 2, 3, 4, 5, 6, 7, 8], ColumnCodec::FastLanesLz4).unwrap();
+        let mut corrupt_lz4 =
+            encode_bytes_pipeline(&[1, 2, 3, 4, 5, 6, 7, 8], ColumnCodec::FastLanesLz4).unwrap();
         let last = corrupt_lz4.len() - 1;
         corrupt_lz4[last] ^= 0xFF;
         assert!(decode_bytes_pipeline(&corrupt_lz4, ColumnCodec::FastLanesLz4).is_err());

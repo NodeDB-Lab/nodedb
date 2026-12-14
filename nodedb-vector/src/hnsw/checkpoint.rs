@@ -460,9 +460,11 @@ mod tests {
                 .unwrap();
         }
         let orig_neighbors = idx.export_neighbors();
-        assert!(orig_neighbors
-            .iter()
-            .any(|layers| layers.iter().any(|l| !l.is_empty())));
+        assert!(
+            orig_neighbors
+                .iter()
+                .any(|layers| layers.iter().any(|l| !l.is_empty()))
+        );
 
         let bytes = idx.checkpoint_to_bytes().unwrap();
         let restored = HnswIndex::from_checkpoint(&bytes).unwrap().unwrap();

@@ -286,7 +286,10 @@ mod tests {
     fn f16_non_finite_cosine_returns_infinity() {
         let valid = cast_from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], VectorStorageDtype::F16);
         let nan_bytes = cast_from_f32(&[1.0, f32::NAN, 3.0, 4.0, 5.0], VectorStorageDtype::F16);
-        let inf_bytes = cast_from_f32(&[1.0, f32::INFINITY, 3.0, 4.0, 5.0], VectorStorageDtype::F16);
+        let inf_bytes = cast_from_f32(
+            &[1.0, f32::INFINITY, 3.0, 4.0, 5.0],
+            VectorStorageDtype::F16,
+        );
         assert_eq!(cosine_f16(&nan_bytes, &valid, 5), f32::INFINITY);
         assert_eq!(cosine_f16(&valid, &nan_bytes, 5), f32::INFINITY);
         assert_eq!(cosine_f16(&inf_bytes, &valid, 5), f32::INFINITY);
@@ -297,7 +300,10 @@ mod tests {
     fn bf16_non_finite_cosine_returns_infinity() {
         let valid = cast_from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], VectorStorageDtype::BF16);
         let nan_bytes = cast_from_f32(&[1.0, f32::NAN, 3.0, 4.0, 5.0], VectorStorageDtype::BF16);
-        let inf_bytes = cast_from_f32(&[1.0, f32::INFINITY, 3.0, 4.0, 5.0], VectorStorageDtype::BF16);
+        let inf_bytes = cast_from_f32(
+            &[1.0, f32::INFINITY, 3.0, 4.0, 5.0],
+            VectorStorageDtype::BF16,
+        );
         assert_eq!(cosine_bf16(&nan_bytes, &valid, 5), f32::INFINITY);
         assert_eq!(cosine_bf16(&valid, &nan_bytes, 5), f32::INFINITY);
         assert_eq!(cosine_bf16(&inf_bytes, &valid, 5), f32::INFINITY);
