@@ -69,6 +69,15 @@ fn plan_query_at(
     temporal: TemporalScope,
     statement_output: bool,
 ) -> Result<SqlPlan> {
+    // `ORDER BY ALL` has no key expressions to convert. Every downstream
+    // ORDER BY site would drop it and return unsorted rows, so refuse it here.
+    if let Some(order_by) = &query.order_by
+        && matches!(order_by.kind, sqlparser::ast::OrderByKind::All(_))
+    {
+        return Err(SqlError::Unsupported {
+            detail: "ORDER BY ALL is not supported; list the sort columns explicitly".into(),
+        });
+    }
     // Handle CTEs (WITH clause).
     if let Some(with) = &query.with
         && with.recursive
