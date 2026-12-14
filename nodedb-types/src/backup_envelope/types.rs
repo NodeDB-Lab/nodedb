@@ -20,8 +20,8 @@ pub const VERSION: u8 = 1;
 ///
 /// `tenant_id` in the header is a u64.
 pub const HEADER_LEN: usize = 52;
-/// Per-section framing overhead: origin(8) + len(4) + crc(4).
-pub const SECTION_OVERHEAD: usize = 16;
+/// Per-section framing overhead: origin(8) + len(8) + crc(4).
+pub const SECTION_OVERHEAD: usize = 20;
 /// Trailing crc.
 pub const TRAILER_LEN: usize = 4;
 
