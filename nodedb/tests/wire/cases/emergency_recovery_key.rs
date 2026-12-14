@@ -286,3 +286,43 @@ async fn a_key_cannot_be_set_during_a_lockdown() {
     );
     assert!(locked(&server).await);
 }
+
+/// Two eligible superusers set a lockdown together. Both are setters, so the
+/// distinct-actor rule must not bar both of them from the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lockdown_set_by_both_superusers_can_still_be_lifted_with_the_key() {
+    let body = "unlock_requires = \"superuser+recovery_key\"\n\
+                recovery_distinct_actor = true\n\
+                two_party_require_for = [\"EMERGENCY LOCKDOWN\"]\n";
+    let server = TestServer::start_with_emergency(body).await;
+    superuser(&server, "rk_a").await;
+    let key = set_key(&server).await;
+
+    let first = server
+        .exec("EMERGENCY LOCKDOWN REASON 'drill' PERSIST")
+        .await
+        .expect_err("the first approval waits for a second superuser");
+    assert!(
+        first.contains("two-party authorization required"),
+        "{first}"
+    );
+    let (a, handle) = server
+        .connect_as("rk_a", PASSWORD)
+        .await
+        .expect("connect rk_a");
+    a.simple_query("EMERGENCY LOCKDOWN REASON 'drill' PERSIST")
+        .await
+        .expect("the second superuser completes the lockdown");
+    handle.abort();
+    assert!(locked(&server).await);
+
+    let (a, handle) = server
+        .connect_as("rk_a", PASSWORD)
+        .await
+        .expect("connect rk_a");
+    a.simple_query(&format!("EMERGENCY UNLOCK WITH KEY '{key}'"))
+        .await
+        .expect("a setter lifts it when no other superuser is eligible");
+    handle.abort();
+    assert!(!locked(&server).await);
+}
