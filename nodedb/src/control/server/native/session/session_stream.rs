@@ -68,6 +68,22 @@ fn decode_batch_to_columns_rows(
     }
 }
 
+/// Record a stream error against `database_id` and emit a terminal
+/// `ResponseStatus::Error` frame on `stream`.
+async fn write_terminal_error_frame(
+    stream: &mut ConnStream,
+    seq: u64,
+    format: FrameFormat,
+    state: &crate::control::state::SharedState,
+    database_id: crate::types::DatabaseId,
+    error: &crate::Error,
+) -> crate::Result<()> {
+    state.database_metrics.record_error(database_id);
+    let err = dispatch::error_to_native(seq, error);
+    let bytes = codec::encode_response(&err, format)?;
+    codec::write_frame(stream, &bytes).await
+}
+
 /// Drive a lazy SQL row stream to `stream` as multiple frames.
 ///
 /// Frame shape mirrors `chunk_large_response`: columns ride the first
@@ -127,10 +143,7 @@ pub(super) async fn emit_sql_stream(
             Some(Ok(b)) => b,
             Some(Err(e)) => {
                 // Terminal error frame — surfaced in band, not a silent stop.
-                state.database_metrics.record_error(database_id);
-                let err = dispatch::error_to_native(seq, &e);
-                let bytes = codec::encode_response(&err, format)?;
-                codec::write_frame(stream, &bytes).await?;
+                write_terminal_error_frame(stream, seq, format, state, database_id, &e).await?;
                 return Ok(());
             }
         };
@@ -140,13 +153,20 @@ pub(super) async fn emit_sql_stream(
         // The redaction inputs were resolved once when the stream opened; this
         // only re-borrows them, so every batch — including the first — is
         // shaped under the same policy.
-        let (cols, mut batch_rows) = decode_batch_to_columns_rows(
+        let (cols, mut batch_rows) = match decode_batch_to_columns_rows(
             &batch.payload,
             row_context,
             projection.as_ref(),
             redaction.as_ref().map(|r| r.ctx(&state.redaction)),
             &crate::control::crs_context::crs_set_for(state),
-        )?;
+        ) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                // Terminal error frame — surfaced in band, not a silent stop.
+                write_terminal_error_frame(stream, seq, format, state, database_id, &e).await?;
+                return Ok(());
+            }
+        };
         if batch_rows.is_empty() {
             if !columns_sent
                 && !cols.is_empty()
@@ -445,6 +465,46 @@ mod tests {
             "stream error → Error frame"
         );
         assert!(last.error.is_some(), "Error frame carries an error payload");
+    }
+
+    #[tokio::test]
+    async fn mid_stream_decode_error_yields_terminal_error_frame() {
+        use std::sync::atomic::Ordering;
+
+        let state = shared_state();
+        let counters = state
+            .database_metrics
+            .ensure_database(crate::types::DatabaseId::DEFAULT);
+        // `[7, {"a": [99, 1]}]` inside a msgpack array: valid msgpack overall,
+        // corrupt native row tag `99` so `decode_batch_to_columns_rows` fails.
+        let corrupt_native_row = vec![0x92u8, 0x07, 0x81, 0xa1, b'a', 0x92, 0x63, 0x01];
+        let corrupt_batch = Ok(RowBatch {
+            payload: encode_msgpack_array(&[corrupt_native_row]),
+            watermark_lsn: Lsn::ZERO,
+            read_vshards: crate::types::ReadShards::new(),
+        });
+
+        let frames = run_emit_with_redaction(
+            vec![batch(0, 5), corrupt_batch],
+            usize::MAX,
+            state,
+            None,
+        )
+        .await;
+
+        assert_eq!(frames.len(), 2, "one Partial frame plus terminal Error");
+        assert_eq!(frames[0].status, ResponseStatus::Partial);
+        assert_eq!(frames[0].rows.as_ref().map(Vec::len), Some(5));
+        assert_eq!(frames[1].status, ResponseStatus::Error);
+        assert!(
+            frames[1].error.is_some(),
+            "decode error emits an in-band Error frame"
+        );
+        assert_eq!(
+            counters.errors_total.load(Ordering::Relaxed),
+            1,
+            "database error metric records the mid-stream decode failure"
+        );
     }
 
     /// Redaction must be applied to EVERY streamed batch, the first included:
