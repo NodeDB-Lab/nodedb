@@ -823,27 +823,21 @@ fn non_scalar_fields_match_value_evaluator() {
             filter("arr", "not_in", V::Array(vec![arr_hi.clone()])),
             true,
         ),
-        (
-            filter("arr", "not_in", V::Array(vec![arr.clone()])),
-            false,
-        ),
-        (
-            filter("arr", "eq_col", V::String("arr_same".into())),
-            true,
-        ),
+        (filter("arr", "not_in", V::Array(vec![arr.clone()])), false),
+        (filter("arr", "eq_col", V::String("arr_same".into())), true),
         (filter("arr", "eq_col", V::String("arr_hi".into())), false),
         (filter("nested_arr", "array_contains", arr.clone()), true),
-        (filter("nested_arr", "array_contains", arr_hi.clone()), false),
+        (
+            filter("nested_arr", "array_contains", arr_hi.clone()),
+            false,
+        ),
         // Bytes
         (filter("bytes", "eq", bytes.clone()), true),
         (filter("bytes", "eq", bytes_hi.clone()), false),
         (filter("bytes", "ne", bytes_hi.clone()), true),
         (filter("bytes", "ne", bytes.clone()), false),
         (filter("bytes", "lt", bytes_hi.clone()), true),
-        (
-            filter("bytes", "in", V::Array(vec![bytes.clone()])),
-            true,
-        ),
+        (filter("bytes", "in", V::Array(vec![bytes.clone()])), true),
         (
             filter("bytes", "not_in", V::Array(vec![bytes_hi.clone()])),
             true,
@@ -873,20 +867,14 @@ fn non_scalar_fields_match_value_evaluator() {
             filter("obj", "not_in", V::Array(vec![obj_other.clone()])),
             false,
         ),
-        (
-            filter("obj", "eq_col", V::String("obj_same".into())),
-            false,
-        ),
+        (filter("obj", "eq_col", V::String("obj_same".into())), false),
         (filter("nested_obj", "array_contains", obj), false),
         // Geometry (unordered under SQL semantics -> Unknown -> false)
         (filter("geom", "eq", geom.clone()), false),
         (filter("geom", "ne", geom_other.clone()), false),
         (filter("geom", "lt", geom_other.clone()), false),
         (filter("geom", "in", V::Array(vec![geom.clone()])), false),
-        (
-            filter("geom", "not_in", V::Array(vec![geom_other])),
-            false,
-        ),
+        (filter("geom", "not_in", V::Array(vec![geom_other])), false),
         (
             filter("geom", "eq_col", V::String("geom_same".into())),
             false,
