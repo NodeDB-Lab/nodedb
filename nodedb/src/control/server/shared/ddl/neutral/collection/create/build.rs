@@ -156,6 +156,19 @@ pub async fn build_and_persist(
         ));
     }
 
+    // Arrays and collections bind surrogates in one scope namespace keyed by
+    // name, so a shared name would alias their bindings.
+    if catalog
+        .get_array_in_database(tenant_id, database_id, name)
+        .map_err(|error| DdlError::from_error(&error))?
+        .is_some()
+    {
+        return Err(err(
+            "42P07",
+            format!("relation '{name}' already exists as an array"),
+        ));
+    }
+
     // Check if the object already exists. A catalog-read fault must abort the
     // CREATE — proceeding as if no row exists can build a fresh collection
     // over a soft-deleted incarnation's still-present storage.

@@ -144,6 +144,19 @@ fn entry_for(
                     detail: format!("CREATE ARRAY {}: already exists", array_id.name),
                 });
             }
+            // Arrays and collections bind surrogates in one scope namespace
+            // keyed by name, so a shared name would alias their bindings.
+            if catalog
+                .get_collection(database_id, tenant_id.as_u64(), &array_id.name)?
+                .is_some_and(|c| c.is_active)
+            {
+                return Err(crate::Error::PlanError {
+                    detail: format!(
+                        "CREATE ARRAY {}: a collection with this name already exists",
+                        array_id.name
+                    ),
+                });
+            }
             Ok(CatalogEntry::PutArray(Box::new(ArrayCatalogEntry {
                 array_id: array_id.clone(),
                 name: array_id.name.clone(),
