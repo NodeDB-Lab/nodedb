@@ -133,14 +133,17 @@ impl MetadataCommitApplier {
             source_index: 0,
             detail: error.to_string(),
         };
+        // Keep the fence write last: a crash after `StepMirrorStatus::Fail`
+        // leaves `fence_epoch` unfenced so Raft redelivery re-enters this path,
+        // sees `Failed` as an idempotent no-op, and finishes writing the fence.
         let entries = [
-            CatalogEntry::PutMirrorCutState {
-                database_id: database,
-                state: Box::new(fenced),
-            },
             CatalogEntry::StepMirrorStatus {
                 database_id: database,
                 step: MirrorStatusStep::Fail { failure },
+            },
+            CatalogEntry::PutMirrorCutState {
+                database_id: database,
+                state: Box::new(fenced),
             },
         ];
         for entry in &entries {
@@ -447,5 +450,56 @@ mod tests {
                 .expect("read"),
             before
         );
+    }
+
+    /// A crash between `StepMirrorStatus::Fail` and `PutMirrorCutState` leaves
+    /// the mirror `Failed` with an unfenced `fence_epoch`. Redelivery of the
+    /// anomalous `MirrorCut` re-enters `stop_link_on_anomaly`, treats `Fail` as
+    /// a no-op, and finishes raising the fence.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_anomaly_stop_finishes_on_redelivery() {
+        let (applier, state, _tmp) = following_mirror().await;
+        let partial_fail = ddl(&CatalogEntry::StepMirrorStatus {
+            database_id: DB,
+            step: MirrorStatusStep::Fail {
+                failure: MirrorFailure::ApplyError {
+                    source_group: nodedb_cluster::METADATA_GROUP_ID,
+                    source_index: 0,
+                    detail: "simulated anomaly".into(),
+                },
+            },
+        });
+        assert_eq!(applier.apply(&[(2, partial_fail)]).await, 2);
+
+        let catalog = state.credentials.catalog();
+        assert!(catalog.get_mirror_cut_state(mirror_id()).expect("read").is_none());
+
+        assert_eq!(
+            applier
+                .apply(&[(3, cut(1, 3, vec![collection_row(2)]))])
+                .await,
+            3,
+        );
+        assert_eq!(collection_version(&state), None);
+        assert!(!state.metadata_apply_wedge.is_wedged());
+
+        let origin = catalog
+            .get_database(mirror_id())
+            .expect("read")
+            .expect("the row")
+            .mirror_origin
+            .expect("a mirror");
+        assert!(matches!(
+            origin.status,
+            MirrorStatus::Failed {
+                failure: MirrorFailure::ApplyError { .. }
+            }
+        ));
+        let row = catalog
+            .get_mirror_cut_state(mirror_id())
+            .expect("read")
+            .expect("the row");
+        assert_eq!(row.ready_cut, 0);
+        assert_eq!(row.fence_epoch, 4);
     }
 }
