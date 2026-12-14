@@ -68,6 +68,22 @@ fn decode_batch_to_columns_rows(
     }
 }
 
+/// Record a stream error against `database_id` and emit a terminal
+/// `ResponseStatus::Error` frame on `stream`.
+async fn write_terminal_error_frame(
+    stream: &mut ConnStream,
+    seq: u64,
+    format: FrameFormat,
+    state: &crate::control::state::SharedState,
+    database_id: crate::types::DatabaseId,
+    error: &crate::Error,
+) -> crate::Result<()> {
+    state.database_metrics.record_error(database_id);
+    let err = dispatch::error_to_native(seq, error);
+    let bytes = codec::encode_response(&err, format)?;
+    codec::write_frame(stream, &bytes).await
+}
+
 /// Drive a lazy SQL row stream to `stream` as multiple frames.
 ///
 /// Frame shape mirrors `chunk_large_response`: columns ride the first
@@ -127,10 +143,7 @@ pub(super) async fn emit_sql_stream(
             Some(Ok(b)) => b,
             Some(Err(e)) => {
                 // Terminal error frame — surfaced in band, not a silent stop.
-                state.database_metrics.record_error(database_id);
-                let err = dispatch::error_to_native(seq, &e);
-                let bytes = codec::encode_response(&err, format)?;
-                codec::write_frame(stream, &bytes).await?;
+                write_terminal_error_frame(stream, seq, format, state, database_id, &e).await?;
                 return Ok(());
             }
         };
@@ -140,13 +153,20 @@ pub(super) async fn emit_sql_stream(
         // The redaction inputs were resolved once when the stream opened; this
         // only re-borrows them, so every batch — including the first — is
         // shaped under the same policy.
-        let (cols, mut batch_rows) = decode_batch_to_columns_rows(
+        let (cols, mut batch_rows) = match decode_batch_to_columns_rows(
             &batch.payload,
             row_context,
             projection.as_ref(),
             redaction.as_ref().map(|r| r.ctx(&state.redaction)),
             &crate::control::crs_context::crs_set_for(state),
-        )?;
+        ) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                // Terminal error frame — surfaced in band, not a silent stop.
+                write_terminal_error_frame(stream, seq, format, state, database_id, &e).await?;
+                return Ok(());
+            }
+        };
         if batch_rows.is_empty() {
             if !columns_sent
                 && !cols.is_empty()

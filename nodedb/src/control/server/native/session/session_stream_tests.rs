@@ -210,6 +210,41 @@ async fn mid_stream_error_yields_terminal_error_frame() {
     assert!(last.error.is_some(), "Error frame carries an error payload");
 }
 
+#[tokio::test]
+async fn mid_stream_decode_error_yields_terminal_error_frame() {
+    use std::sync::atomic::Ordering;
+
+    let state = shared_state();
+    let counters = state
+        .database_metrics
+        .ensure_database(crate::types::DatabaseId::DEFAULT);
+    // `[7, {"a": [99, 1]}]` inside a msgpack array: valid msgpack overall,
+    // corrupt native row tag `99` so `decode_batch_to_columns_rows` fails.
+    let corrupt_native_row = vec![0x92u8, 0x07, 0x81, 0xa1, b'a', 0x92, 0x63, 0x01];
+    let corrupt_batch = Ok(RowBatch {
+        payload: encode_msgpack_array(&[corrupt_native_row]),
+        watermark_lsn: Lsn::ZERO,
+        read_vshards: crate::types::ReadShards::new(),
+    });
+
+    let frames =
+        run_emit_with_redaction(vec![batch(0, 5), corrupt_batch], usize::MAX, state, None).await;
+
+    assert_eq!(frames.len(), 2, "one Partial frame plus terminal Error");
+    assert_eq!(frames[0].status, ResponseStatus::Partial);
+    assert_eq!(frames[0].rows.as_ref().map(Vec::len), Some(5));
+    assert_eq!(frames[1].status, ResponseStatus::Error);
+    assert!(
+        frames[1].error.is_some(),
+        "decode error emits an in-band Error frame"
+    );
+    assert_eq!(
+        counters.errors_total.load(Ordering::Relaxed),
+        1,
+        "database error metric records the mid-stream decode failure"
+    );
+}
+
 /// Redaction must be applied to EVERY streamed batch, the first included:
 /// a batch shipped before the policy took effect is a leak that no later
 /// batch can undo.
