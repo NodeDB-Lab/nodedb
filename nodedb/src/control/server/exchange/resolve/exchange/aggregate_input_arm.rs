@@ -68,22 +68,25 @@ pub(super) async fn resolve_aggregate_input(
     } = fields;
 
     let rebuild = |input: Box<PhysicalPlan>| {
-        Resolved::Plan(Box::new(PhysicalPlan::Query(QueryOp::Aggregate {
-            collection,
-            input: Some(input),
-            group_by,
-            aggregates,
-            filters,
-            rls_filters,
-            system_time,
-            having,
-            limit,
-            sub_group_by,
-            sub_aggregates,
-            grouping_sets,
-            sort_keys,
-            group_key_aliases,
-        })))
+        Resolved::Plan(
+            Box::new(PhysicalPlan::Query(QueryOp::Aggregate {
+                collection,
+                input: Some(input),
+                group_by,
+                aggregates,
+                filters,
+                rls_filters,
+                system_time,
+                having,
+                limit,
+                sub_group_by,
+                sub_aggregates,
+                grouping_sets,
+                sort_keys,
+                group_key_aliases,
+            })),
+            Vec::new(),
+        )
     };
 
     // Fast path: the child is already materialized rows. Pass 1 filled every

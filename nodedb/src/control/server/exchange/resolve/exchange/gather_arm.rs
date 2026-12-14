@@ -32,7 +32,7 @@ async fn resolve_child_for_gather(
     captures: &mut Vec<DistributedReadCapture>,
 ) -> crate::Result<GatherChild> {
     let child = match Box::pin(resolve_exchange(state, ctx, child, captures)).await? {
-        Resolved::Plan(p) => *p,
+        Resolved::Plan(p, _) => *p,
         other @ (Resolved::Gathered(..) | Resolved::Stream(..)) => {
             return Ok(GatherChild::Ready(other));
         }

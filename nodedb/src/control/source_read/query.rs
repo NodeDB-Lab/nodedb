@@ -87,7 +87,7 @@ pub(crate) async fn run_source_plan(
         Resolved::Stream(stream) => {
             crate::control::server::exchange::gather::stream_to_response(stream).await
         }
-        Resolved::Plan(plan) => {
+        Resolved::Plan(plan, _) => {
             let _spill_guard = crate::control::server::exchange::PlanSpillGuard::from_plan(
                 std::sync::Arc::clone(&ctx.state.spill_quota),
                 &plan,

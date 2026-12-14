@@ -121,7 +121,7 @@ pub(super) async fn dispatch_remote(
                 not_found: false,
             });
         }
-        crate::control::server::exchange::Resolved::Plan(p) => *p,
+        crate::control::server::exchange::Resolved::Plan(p, _) => *p,
         // Gateway path returns collected bytes: materialize the stream into one
         // merged-array payload. Key the collected watermark to the collection's
         // owning vShard this route dispatched to.

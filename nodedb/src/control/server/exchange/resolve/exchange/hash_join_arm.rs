@@ -163,8 +163,8 @@ pub(super) async fn resolve_hash_join(
     let right_coll = QualifiedCollection::from_stored(ctx.database_id, right_collection)?;
     spill_guard.disarm();
 
-    Ok(Resolved::Plan(Box::new(PhysicalPlan::Query(
-        QueryOp::HashJoin {
+    Ok(Resolved::Plan(
+        Box::new(PhysicalPlan::Query(QueryOp::HashJoin {
             left_collection: left_coll,
             right_collection: right_coll,
             left_alias,
@@ -184,6 +184,7 @@ pub(super) async fn resolve_hash_join(
             right_rls_filters,
             left_scan_filters,
             right_scan_filters,
-        },
-    ))))
+        })),
+        Vec::new(),
+    ))
 }

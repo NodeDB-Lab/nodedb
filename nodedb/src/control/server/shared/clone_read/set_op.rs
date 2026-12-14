@@ -73,7 +73,7 @@ pub(super) async fn read_set_op_through_clone(
             response,
             distributed_reads,
         },
-        Resolved::Plan(plan) => {
+        Resolved::Plan(plan, distributed_reads) => {
             let _spill_guard = crate::control::server::exchange::PlanSpillGuard::from_plan(
                 std::sync::Arc::clone(&params.state.spill_quota),
                 &plan,
@@ -90,7 +90,7 @@ pub(super) async fn read_set_op_through_clone(
             .await?;
             CloneReadAnswer {
                 response,
-                distributed_reads: Vec::new(),
+                distributed_reads,
             }
         }
         Resolved::Stream(stream) => CloneReadAnswer {
