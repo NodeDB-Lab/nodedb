@@ -370,7 +370,6 @@ pub(crate) fn split_args(s: &str) -> Vec<String> {
                 if chars.peek() == Some(&'\'') {
                     chars.next(); // Consume the second '.
                     current.push('\''); // Keep one ' in the output.
-                    current.push('\'');
                 } else {
                     in_quote = false;
                     current.push(ch);
