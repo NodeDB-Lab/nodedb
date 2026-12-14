@@ -91,6 +91,17 @@ pub async fn create_materialized_view(
         {
             return Err(err("42P07", format!("collection '{name}' already exists")));
         }
+        // The view's target is a collection, which shares no name with an array.
+        if catalog
+            .get_array_in_database(tenant_id, database_id, &name)
+            .map_err(|error| DdlError::from_error(&error))?
+            .is_some()
+        {
+            return Err(err(
+                "42P07",
+                format!("relation '{name}' already exists as an array"),
+            ));
+        }
     }
 
     crate::control::planner::redaction_refusal::refuse_redacted_view_sources(

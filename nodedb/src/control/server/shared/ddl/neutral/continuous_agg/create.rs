@@ -147,6 +147,16 @@ pub async fn create_continuous_aggregate(
                 format!("relation '{}' already exists as a collection", def.name),
             ));
         }
+        if catalog
+            .get_array_in_database(tenant_id, database_id, &def.name)
+            .map_err(|error| DdlError::from_error(&error))?
+            .is_some()
+        {
+            return Err(err(
+                "42P07",
+                format!("relation '{}' already exists as an array", def.name),
+            ));
+        }
         if crate::control::server::pgwire::catalog::schema::catalog_collection_info(&def.name)
             .is_some()
         {
