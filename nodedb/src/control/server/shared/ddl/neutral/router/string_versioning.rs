@@ -225,7 +225,7 @@ pub(super) async fn try_string(
         Arm::Analyze => maintenance::handle_analyze(state, identity, sql, database_id).await,
         Arm::Compact => {
             let parts: Vec<&str> = sql.split_whitespace().collect();
-            maintenance::handle_compact(state, identity, &parts, database_id)
+            maintenance::handle_compact(state, identity, &parts, database_id).await
         }
         Arm::ShowStorage => {
             let parts: Vec<&str> = sql.split_whitespace().collect();

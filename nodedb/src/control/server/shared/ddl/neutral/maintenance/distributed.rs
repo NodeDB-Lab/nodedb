@@ -6,10 +6,11 @@
 //! Results are merged on the coordinator node. On a one-node cluster every
 //! leader is this node, so they run on the local Data Plane.
 
-use crate::bridge::envelope::{PhysicalPlan, Priority, Request};
+use crate::bridge::envelope::{PhysicalPlan, Priority, Request, Status};
+use crate::control::server::broadcast::typed_core_error;
 use crate::control::state::SharedState;
 use crate::event::EventSource;
-use crate::types::{DatabaseId, ReadConsistency, RequestId, TenantId, TraceId, VShardId};
+use crate::types::{DatabaseId, ReadConsistency, TenantId, TraceId, VShardId};
 use nodedb_physical::physical_plan::MetaOp;
 
 /// Budget for one background COMPACT / REINDEX pass.
@@ -20,51 +21,83 @@ use nodedb_physical::physical_plan::MetaOp;
 /// rewrite partway on every collection large enough to need it.
 const MAINTENANCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Dispatch a maintenance operation (COMPACT/REINDEX) to all Data Plane cores.
+/// Run a maintenance operation (COMPACT/REINDEX) on every local Data Plane
+/// core, and wait for each one.
 ///
-/// In single-node: dispatches to core 0 (the only core in most test configs).
-/// In cluster: will dispatch to each shard leader. Currently dispatches locally.
-pub fn dispatch_maintenance_to_all_cores(
+/// The first core that refuses, drops its channel, or misses
+/// [`MAINTENANCE_DEADLINE`] fails the call.
+pub async fn dispatch_maintenance_to_all_cores(
     state: &SharedState,
     tenant_id: TenantId,
     database_id: DatabaseId,
     op: MetaOp,
-) {
-    let request = Request {
-        request_id: RequestId::new(0),
-        tenant_id,
-        database_id,
-        vshard_id: VShardId::new(0),
-        stream: crate::control::server::shared::session::connection_stream::current(),
-        plan: PhysicalPlan::Meta(op),
-        deadline: std::time::Instant::now() + MAINTENANCE_DEADLINE,
-        priority: Priority::Background,
-        trace_id: TraceId::generate(),
-        consistency: ReadConsistency::Strong,
-        idempotency_key: None,
-        event_source: EventSource::User,
-        user_roles: Vec::new(),
-        user_id: None,
-        statement_digest: None,
-        txn_id: None,
-        wal_lsn: None,
-        resolved_now_ms: None,
-        commit_hlc: None,
-        system_ordinal: None,
-        config_pins: None,
-        admission: crate::bridge::envelope::Admission::Exempt(
-            crate::bridge::envelope::ExemptReason::AlreadyOrdered,
-        ),
-    };
+) -> crate::Result<()> {
+    let num_cores = state
+        .dispatcher
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .num_cores();
+    let deadline = std::time::Instant::now() + MAINTENANCE_DEADLINE;
 
-    match state.dispatcher.lock() {
-        Ok(mut d) => {
-            let _ = d.dispatch(request);
-        }
-        Err(p) => {
-            let _ = p.into_inner().dispatch(request);
+    let mut receivers = Vec::with_capacity(num_cores);
+    for core_id in 0..num_cores {
+        let request_id = state.next_request_id();
+        let request = Request {
+            request_id,
+            tenant_id,
+            database_id,
+            vshard_id: VShardId::new(core_id as u32),
+            stream: crate::control::server::shared::session::connection_stream::current(),
+            plan: PhysicalPlan::Meta(op.clone()),
+            deadline,
+            priority: Priority::Background,
+            trace_id: TraceId::generate(),
+            consistency: ReadConsistency::Strong,
+            idempotency_key: None,
+            event_source: EventSource::User,
+            user_roles: Vec::new(),
+            user_id: None,
+            statement_digest: None,
+            txn_id: None,
+            wal_lsn: None,
+            resolved_now_ms: None,
+            commit_hlc: None,
+            system_ordinal: None,
+            config_pins: None,
+            admission: crate::bridge::envelope::Admission::Exempt(
+                crate::bridge::envelope::ExemptReason::AlreadyOrdered,
+            ),
+        };
+
+        let rx = state.tracker.register(request_id);
+        state
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dispatch_to_core(core_id, request)?;
+        receivers.push((core_id, request_id, rx));
+    }
+
+    for (core_id, request_id, mut rx) in receivers {
+        let resp = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            rx.recv(),
+        )
+        .await
+        {
+            Ok(Some(resp)) => resp,
+            Ok(None) => {
+                return Err(crate::Error::Dispatch {
+                    detail: format!("maintenance channel closed on core {core_id}"),
+                });
+            }
+            Err(_) => return Err(crate::Error::DeadlineExceeded { request_id }),
+        };
+        if resp.status == Status::Error {
+            return Err(typed_core_error(&resp));
         }
     }
+    Ok(())
 }
 
 /// Merge per-shard column statistics into global statistics.

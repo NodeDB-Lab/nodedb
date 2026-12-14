@@ -15,7 +15,7 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::support::ddl_err;
 
 /// Handle `COMPACT collection [PARTITION 'name']`.
-pub fn handle_compact(
+pub async fn handle_compact(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
@@ -56,9 +56,11 @@ pub fn handle_compact(
         tenant_id,
         database_id,
         nodedb_physical::physical_plan::MetaOp::Compact,
-    );
+    )
+    .await
+    .map_err(|e| DdlError::from_error_in_context("compact", &e))?;
 
-    tracing::info!(%collection, "COMPACT dispatched");
+    tracing::info!(%collection, "COMPACT finished");
 
     Ok(vec![DdlResult::Status {
         command: "COMPACT".to_string(),
