@@ -58,7 +58,7 @@ pub async fn break_glass_unlock(
         .filter(|k| !k.is_empty());
     let Some(key) = key else {
         // Without a key the request is no attempt: it is not counted.
-        return match guard.check(ip, "", Instant::now()) {
+        return match guard.probe(ip, Instant::now()) {
             BreakGlassOutcome::Off | BreakGlassOutcome::NotFound => Err(not_found()),
             _ => Err(ApiError::Unauthorized(
                 "send `Authorization: BreakGlass <key>`".into(),

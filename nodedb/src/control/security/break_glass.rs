@@ -101,6 +101,28 @@ impl BreakGlassGuard {
         stored.len() >= MIN_BREAK_GLASS_KEY_BYTES && constant_time_eq(provided, stored)
     }
 
+    /// Judge a request from `peer` that carries no key. It reads the same
+    /// state as [`check`](Self::check) and counts nothing: `BadKey` means the
+    /// peer can try.
+    pub fn probe(&self, peer: IpAddr, now: Instant) -> BreakGlassOutcome {
+        if self.key_path.is_none() {
+            return BreakGlassOutcome::Off;
+        }
+        if !self.allow_from.iter().any(|block| block.contains(&peer)) {
+            return BreakGlassOutcome::NotFound;
+        }
+        let failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = failures.get(&peer)
+            && let Some(until) = entry.locked_until
+            && until > now
+        {
+            return BreakGlassOutcome::Locked {
+                retry_after_secs: until.saturating_duration_since(now).as_secs().max(1),
+            };
+        }
+        BreakGlassOutcome::BadKey
+    }
+
     /// Judge one attempt from `peer` at `now`.
     pub fn check(&self, peer: IpAddr, provided: &str, now: Instant) -> BreakGlassOutcome {
         if self.key_path.is_none() {
@@ -229,6 +251,26 @@ mod tests {
         assert_eq!(
             guard.check(ip("127.0.0.1"), KEY, t + WINDOW + Duration::from_secs(1)),
             BreakGlassOutcome::Accepted
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_key_counts_for_nothing() {
+        let (guard, _dir) = guard(2);
+        let t = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(
+                guard.probe(ip("127.0.0.1"), t),
+                BreakGlassOutcome::BadKey
+            );
+        }
+        assert_eq!(
+            guard.check(ip("127.0.0.1"), KEY, t),
+            BreakGlassOutcome::Accepted
+        );
+        assert_eq!(
+            guard.probe(ip("192.168.1.9"), t),
+            BreakGlassOutcome::NotFound
         );
     }
 
