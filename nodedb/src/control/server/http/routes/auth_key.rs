@@ -48,6 +48,13 @@ pub async fn exchange_key(
     let rate_limit_qps = body.rate_limit_qps.unwrap_or(0);
     let rate_limit_burst = body.rate_limit_burst.unwrap_or(0);
     let expires_days = body.expires_days.unwrap_or(0);
+    let expires_in = if expires_days > 0 {
+        expires_days
+            .checked_mul(86_400)
+            .ok_or_else(|| ApiError::BadRequest("expires_days overflows seconds".into()))?
+    } else {
+        0
+    };
 
     // The record is durable before the key exists, so a failed record issues no key.
     state.shared.audit_record_strict(
@@ -65,12 +72,6 @@ pub async fn exchange_key(
         rate_limit_burst,
         expires_days,
     )?;
-
-    let expires_in = if expires_days > 0 {
-        expires_days * 86_400
-    } else {
-        0
-    };
 
     state.shared.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

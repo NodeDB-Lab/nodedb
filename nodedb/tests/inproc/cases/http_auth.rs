@@ -120,6 +120,37 @@ async fn exchange_key_get_returns_405() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exchange_key_rejects_overflowing_expires_days() {
+    let srv = start_http(AuthMode::Trust).await;
+    let url = format!("http://{}/v1/auth/exchange-key", srv.local_addr);
+    let client = reqwest::Client::new();
+
+    for days in [u64::MAX, u64::MAX / 86_400 + 1, u64::MAX / 86_400] {
+        let resp = client
+            .post(&url)
+            .json(&serde_json::json!({ "expires_days": days }))
+            .send()
+            .await
+            .expect("POST /v1/auth/exchange-key");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "overflowing expires_days={days} must return 400"
+        );
+    }
+
+    let ok_resp = client
+        .post(&url)
+        .json(&serde_json::json!({ "expires_days": 1 }))
+        .send()
+        .await
+        .expect("POST /v1/auth/exchange-key");
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = ok_resp.json().await.expect("json response");
+    assert_eq!(body["expires_in"].as_u64(), Some(86_400));
+}
+
 // ─── /v1/auth/session ────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
