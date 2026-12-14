@@ -315,6 +315,26 @@ pub fn keyword_position_outside_literals(sql: &str, kw: &str) -> Option<usize> {
     None
 }
 
+/// Byte positions (relative to `sql`) of every whole-word, case-insensitive
+/// occurrence of `kw` inside `Text` segments, in source order.
+pub fn keyword_positions_outside_literals(sql: &str, kw: &str) -> Vec<usize> {
+    let mut positions = Vec::new();
+    for seg in segments(sql) {
+        let SqlSegment::Text(text) = seg else {
+            continue;
+        };
+        let base = text.as_ptr() as usize - sql.as_ptr() as usize;
+        let mut start = 0;
+        while let Some(position) = find_ascii_case_insensitive_from(text, kw, start) {
+            if has_word_boundaries(text, position, kw.len()) {
+                positions.push(base + position);
+            }
+            start = position + kw.len().max(1);
+        }
+    }
+    positions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
