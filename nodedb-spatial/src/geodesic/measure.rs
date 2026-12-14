@@ -151,7 +151,7 @@ impl GeodesicMeasure {
         let mut ranked = Vec::with_capacity(pa.segments.len() * pb.segments.len());
         for &(a1, a2) in &pa.segments {
             for &(b1, b2) in &pb.segments {
-                if segment_to_segment_dist_sq(a1, a2, b1, b2) < TOUCH_DEG_SQ {
+                if min_wrapped_pair(a1, a2, b1, b2, segment_to_segment_dist_sq) < TOUCH_DEG_SQ {
                     return 0.0;
                 }
                 ranked.push((local_distance(a1, a2, b1, b2), (a1, a2), (b1, b2)));
@@ -180,13 +180,55 @@ impl GeodesicMeasure {
     }
 }
 
+/// Unwrap `p2`'s longitude to within +-180 degrees of `p1`'s longitude so an
+/// antimeridian-crossing segment stays compact in planar coordinates.
+fn unwrap_segment(p1: [f64; 2], p2: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let mut dlon = p2[0] - p1[0];
+    if dlon.is_finite() && dlon.abs() > 180.0 {
+        dlon -= (dlon / 360.0).round() * 360.0;
+    }
+    (p1, [p1[0] + dlon, p2[1]])
+}
+
+/// Evaluate `f` across the closest 360-degree longitude wrap shifts of `b`
+/// relative to `a` and return the minimum.
+fn min_wrapped_pair(
+    a1: [f64; 2],
+    a2: [f64; 2],
+    b1: [f64; 2],
+    b2: [f64; 2],
+    f: impl Fn([f64; 2], [f64; 2], [f64; 2], [f64; 2]) -> f64,
+) -> f64 {
+    let (a1, a2) = unwrap_segment(a1, a2);
+    let (b1, b2) = unwrap_segment(b1, b2);
+    let a_mid = 0.5 * (a1[0] + a2[0]);
+    let b_mid = 0.5 * (b1[0] + b2[0]);
+    let diff = a_mid - b_mid;
+    let base_shift = if diff.is_finite() {
+        (diff / 360.0).round() * 360.0
+    } else {
+        0.0
+    };
+    [-360.0, 0.0, 360.0]
+        .into_iter()
+        .map(|offset| {
+            let shift = base_shift + offset;
+            f(a1, a2, [b1[0] + shift, b1[1]], [b2[0] + shift, b2[1]])
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Approximate metres between two edges: the planar distance after
-/// longitudes shrink by cos of the edges' mean latitude.
+/// longitudes shrink by cos of the edges' mean latitude, wrapped across the
+/// antimeridian.
 fn local_distance(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) -> f64 {
     let mean_lat = (a1[1] + a2[1] + b1[1] + b2[1]) / 4.0;
     let k = mean_lat.to_radians().cos().max(MIN_COS_LAT);
     let scale = |c: [f64; 2]| [c[0] * k, c[1]];
-    segment_to_segment_dist_sq(scale(a1), scale(a2), scale(b1), scale(b2)).sqrt()
+    min_wrapped_pair(a1, a2, b1, b2, |ua1, ua2, ub1, ub2| {
+        segment_to_segment_dist_sq(scale(ua1), scale(ua2), scale(ub1), scale(ub2))
+    })
+    .sqrt()
         * METRES_PER_DEGREE_MAX
 }
 
@@ -264,5 +306,37 @@ mod tests {
                 .is_infinite()
         );
         assert_eq!(m.length(&Geometry::empty_point()), 0.0);
+    }
+
+    #[test]
+    fn antimeridian_pair_is_not_dropped_when_non_antimeridian_pair_has_smaller_raw_dlon() {
+        let m = wgs84();
+        // Raw dlon([0,0], [80,0]) = 80 deg, whereas raw dlon([179,0], [-179,0]) = 358 deg.
+        // True closest pair is [179, 0] <-> [-179, 0] (2 deg across the antimeridian).
+        let a = Geometry::MultiPoint {
+            coordinates: vec![[179.0, 0.0], [0.0, 0.0]],
+        };
+        let b = Geometry::MultiPoint {
+            coordinates: vec![[-179.0, 0.0], [80.0, 0.0]],
+        };
+        let d = m.distance(&a, &b);
+        let expected = m.point_distance([179.0, 0.0], [-179.0, 0.0]);
+        assert!((d - expected).abs() < 1e-6, "got {d}, expected {expected}");
+    }
+
+    #[test]
+    fn antimeridian_crossing_segment_does_not_falsely_touch_prime_meridian() {
+        let m = wgs84();
+        let line = Geometry::line_string(vec![[179.0, 0.0], [-179.0, 0.0]]);
+        let points = Geometry::MultiPoint {
+            coordinates: vec![[0.0, 0.0], [179.5, 1.0]],
+        };
+        let d = m.distance(&line, &points);
+        let expected = m.point_distance([179.5, 1.0], [179.5, 0.0]);
+        assert!((d - expected).abs() < 1.0, "got {d}, expected {expected}");
+
+        let crossing_a = Geometry::line_string(vec![[179.0, -1.0], [-179.0, 1.0]]);
+        let crossing_b = Geometry::line_string(vec![[-179.0, -1.0], [179.0, 1.0]]);
+        assert_eq!(m.distance(&crossing_a, &crossing_b), 0.0);
     }
 }
