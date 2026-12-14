@@ -8,8 +8,8 @@
 //!
 //!   1. Plan the stored `SELECT` through `nodedb-sql`.
 //!   2. Dispatch each produced `PhysicalTask` to the Data Plane and collect rows.
-//!   3. Clear the target (`TRUNCATE <view>`).
-//!   4. Write each collected row back with `INSERT INTO <view> (cols)
+//!   3. In one system transaction, clear the target (`TRUNCATE <view>`) and
+//!   4. write each collected row back with `INSERT INTO <view> (cols)
 //!      VALUES (...)` through the same SQL pipeline.
 //!
 //! Decoupling the scan from the insert is what makes projection, `WHERE`,
@@ -28,12 +28,14 @@ use nodedb_types::{DatabaseId, Value};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::pgwire::types::error_to_sqlstate;
 use crate::control::server::response_shape::types::ShapedRow;
+use crate::control::server::shared::session::conn_scope::scoped_system_txn;
 use crate::control::state::SharedState;
-use crate::types::TraceId;
+use crate::control::system_txn::{OpenSystemTxn, SystemTxnStatement};
+use crate::control::trigger::statement_txn::begin_implicit;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::select_exec::execute_select;
 pub(crate) use super::select_exec::execute_select_in_txn;
-use super::select_exec::{execute_select, require_ok_response};
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -99,36 +101,22 @@ pub async fn refresh_materialized_view(
     //    evaluates against the owner rather than the refreshing caller.
     let rows = execute_select(state, &owner_identity, database_id, &view.query_sql).await?;
 
-    // 2) Clear the target so rows no longer selected by the SELECT
-    //    (narrowed WHERE, dropped JOIN match, deleted source row,
-    //    regrouped aggregate) disappear from the view.
-    //
-    //    `TRUNCATE`, not `DELETE FROM`: the target's post-image is decided at
-    //    plan time (empty), so the write carries no predicate whose matching
-    //    set has to be resolved against stored state first.
-    dispatch_sql(
-        state,
-        identity,
-        database_id,
-        &format!("TRUNCATE {}", ::nodedb_types::quote_ident(&view.name)),
-    )
-    .await?;
-
-    // 3) Re-insert every row produced by the SELECT.
-    //
-    //    Rows produced by aggregate/join paths do not carry a document
-    //    `id`; the schemaless target collection needs a unique primary
-    //    key per row, otherwise successive rows overwrite each other
-    //    under the same default id. Synthesize a deterministic id from
-    //    the row index when the SELECT output has no `id` column.
-    for (idx, row) in rows.iter().enumerate() {
-        let mut row = row.clone();
-        if !row.contains_key("id") {
-            row.insert("id".to_string(), Value::String(format!("mv_{idx}")));
+    // 2) Replace the target's rows in one transaction, so a failed refresh
+    //    keeps the rows it started with.
+    scoped_system_txn(async {
+        let txn = begin_implicit(state, identity).map_err(|e| DdlError::from_error(&e))?;
+        match replace_rows(state, identity, database_id, &txn, &view.name, &rows).await {
+            Ok(()) => txn
+                .commit()
+                .await
+                .map_err(|e| DdlError::from_error(&crate::Error::from(e))),
+            Err(error) => {
+                txn.rollback().await;
+                Err(error)
+            }
         }
-        let insert_sql = build_insert_sql(&view.name, &row)?;
-        dispatch_sql(state, identity, database_id, &insert_sql).await?;
-    }
+    })
+    .await?;
 
     tracing::info!(
         view = view.name,
@@ -196,13 +184,50 @@ fn json_value_to_sql_literal(v: &serde_json::Value) -> Result<String, DdlError> 
     })
 }
 
-async fn dispatch_sql(
+/// Stage the `TRUNCATE` of `view` and one `INSERT` per row into `txn`.
+async fn replace_rows(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
+    txn: &OpenSystemTxn<'_>,
+    view: &str,
+    rows: &[ShapedRow],
+) -> Result<(), DdlError> {
+    // Clear the target so rows no longer selected by the SELECT (narrowed
+    // WHERE, dropped JOIN match, deleted source row, regrouped aggregate)
+    // disappear from the view.
+    //
+    // `TRUNCATE`, not `DELETE FROM`: the target's post-image is decided at
+    // plan time (empty), so the write carries no predicate whose matching set
+    // has to be resolved against stored state first.
+    let truncate = format!("TRUNCATE {}", ::nodedb_types::quote_ident(view));
+    stage_sql(state, identity, database_id, txn, &truncate).await?;
+
+    // Rows produced by aggregate/join paths do not carry a document `id`; the
+    // schemaless target collection needs a unique primary key per row,
+    // otherwise successive rows overwrite each other under the same default
+    // id. Synthesize a deterministic id from the row index when the SELECT
+    // output has no `id` column.
+    for (idx, row) in rows.iter().enumerate() {
+        let mut row = row.clone();
+        if !row.contains_key("id") {
+            row.insert("id".to_string(), Value::String(format!("mv_{idx}")));
+        }
+        let insert_sql = build_insert_sql(view, &row)?;
+        stage_sql(state, identity, database_id, txn, &insert_sql).await?;
+    }
+    Ok(())
+}
+
+/// Plan `sql` and stage its tasks into `txn`.
+async fn stage_sql(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    txn: &OpenSystemTxn<'_>,
     sql: &str,
 ) -> Result<(), DdlError> {
-    let (tasks, _output_schema, _lease_scope) =
+    let (tasks, _output_schema, lease_scope) =
         crate::control::server::shared::ddl::neutral::planning::plan_authorized_sql(
             state,
             identity,
@@ -213,47 +238,12 @@ async fn dispatch_sql(
         .map_err(|error| {
             DdlError::new(error.sqlstate, format!("plan '{sql}': {}", error.message))
         })?;
-    for task in tasks {
-        // Mandatory chokepoint every write dispatch site runs (same gate as
-        // pgwire/native/HTTP) — not a refresh-specific feature.
-        let emitter =
-            crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
-        let checked = match crate::control::server::shared::clone_write::intercept_and_authorize(
-            crate::control::server::shared::clone_write::InterceptAndAuthorizeParams {
-                state,
-                task,
-                identity,
-                tenant_id: identity.tenant_id,
-                permissions: &state.permissions,
-                roles: &state.roles,
-                emitter: &emitter,
-            },
-        )
-        .await
-        .map_err(|e| {
-            let (_, code, message) = error_to_sqlstate(&e);
-            err(code, format!("clone-check: {message}"))
-        })? {
-            crate::control::server::shared::clone_write::CloneCheckedOutcome::Handled(resp) => {
-                require_ok_response(&resp)?;
-                continue;
-            }
-            crate::control::server::shared::clone_write::CloneCheckedOutcome::Proceed(checked) => {
-                checked
-            }
-        };
-        // The refresh write applies through its replicated entry, as every
-        // client write does.
-        let response = crate::control::server::dispatch_utils::dispatch_authorized_durable_write(
-            state,
-            checked,
-            TraceId::ZERO,
-        )
-        .await
-        .map_err(|e| err(sqlstate::CONNECTION_FAILURE, format!("dispatch: {e}")))?;
-        require_ok_response(&response)?;
-    }
-    Ok(())
+    txn.stage(SystemTxnStatement {
+        tasks,
+        lease_scope: std::sync::Arc::new(lease_scope),
+    })
+    .await
+    .map_err(|e| DdlError::from_error(&crate::Error::from(e)))
 }
 
 fn parse_refresh_target(sql: &str) -> Result<String, DdlError> {
