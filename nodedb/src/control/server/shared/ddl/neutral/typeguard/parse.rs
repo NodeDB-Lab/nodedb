@@ -30,12 +30,40 @@ pub(super) fn extract_collection_name(sql: &str) -> Result<String, DdlError> {
     Ok(name)
 }
 
+/// `s` with the content of every quoted literal and identifier replaced by
+/// `_`, byte for byte, so a position found in the result names the same
+/// position in `s`. A doubled quote closes and reopens, which masks the same.
+fn mask_quoted(s: &str) -> Result<String, DdlError> {
+    let mut quote = None;
+    let mut out = Vec::with_capacity(s.len());
+    for byte in s.bytes() {
+        match quote {
+            Some(open) if byte == open => {
+                quote = None;
+                out.push(byte);
+            }
+            Some(_) => out.push(b'_'),
+            None => {
+                if byte == b'\'' || byte == b'"' {
+                    quote = Some(byte);
+                }
+                out.push(byte);
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(err("42601", "unterminated quote in TYPEGUARD definition"));
+    }
+    String::from_utf8(out).map_err(|_| err("42601", "TYPEGUARD definition is not UTF-8"))
+}
+
 /// Extract the content between the outermost `(` and matching `)` in `sql`.
 pub(super) fn extract_outer_parens(sql: &str) -> Result<String, DdlError> {
-    let start = sql
+    let masked = mask_quoted(sql)?;
+    let start = masked
         .find('(')
         .ok_or_else(|| err("42601", "TYPEGUARD requires ( ... ) field list"))?;
-    let body = &sql[start + 1..];
+    let body = &masked[start + 1..];
     let mut depth = 1usize;
     let mut end = 0;
     for (i, ch) in body.char_indices() {
@@ -57,7 +85,7 @@ pub(super) fn extract_outer_parens(sql: &str) -> Result<String, DdlError> {
             "unmatched parentheses in TYPEGUARD field list",
         ));
     }
-    Ok(body[..end].trim().to_string())
+    Ok(sql[start + 1..start + 1 + end].trim().to_string())
 }
 
 /// Parse a comma-separated list of field definitions.
@@ -69,7 +97,7 @@ pub(super) fn parse_field_list(list: &str) -> Result<Vec<TypeGuardFieldDef>, Ddl
     let mut depth = 0i32;
     let mut start = 0;
     let mut segments: Vec<&str> = Vec::new();
-    for (i, ch) in list.char_indices() {
+    for (i, ch) in mask_quoted(list)?.char_indices() {
         match ch {
             '(' => depth += 1,
             ')' => depth -= 1,
@@ -115,16 +143,19 @@ pub(super) fn parse_single_field(s: &str) -> Result<TypeGuardFieldDef, DdlError>
         ));
     }
 
+    // Keywords and parentheses are read from the masked text, values from `rest`.
+    let masked = mask_quoted(rest)?;
+
     // Detect REQUIRED keyword (must be standalone token, not part of type expr).
-    let required = rest
+    let required = masked
         .split_whitespace()
         .any(|token| token.eq_ignore_ascii_case("REQUIRED"));
 
     // Extract CHECK expression if present.
     // Find CHECK in the original-case `rest` to preserve case in the expression,
     // using case-insensitive search to avoid byte-offset mismatch with `upper_rest`.
-    let check_expr = if let Some(check_pos) = find_word_boundary(rest, "CHECK") {
-        let after_check = &rest[check_pos + 5..];
+    let check_expr = if let Some(check_pos) = find_word_boundary(&masked, "CHECK") {
+        let after_check = &masked[check_pos + 5..];
         let paren_start = after_check
             .find('(')
             .ok_or_else(|| err("42601", &format!("field '{field}': CHECK requires (expr)")))?;
@@ -150,7 +181,8 @@ pub(super) fn parse_single_field(s: &str) -> Result<TypeGuardFieldDef, DdlError>
                 &format!("field '{field}': unmatched parentheses in CHECK"),
             ));
         }
-        Some(body[..end].trim().to_string())
+        let body_at = check_pos + 5 + paren_start + 1;
+        Some(rest[body_at..body_at + end].trim().to_string())
     } else {
         None
     };
@@ -159,7 +191,7 @@ pub(super) fn parse_single_field(s: &str) -> Result<TypeGuardFieldDef, DdlError>
     let type_end = {
         let mut end = rest.len();
         for kw in &["REQUIRED", "CHECK", "DEFAULT", "VALUE"] {
-            if let Some(pos) = find_word_boundary(rest, kw) {
+            if let Some(pos) = find_word_boundary(&masked, kw) {
                 end = end.min(pos);
             }
         }
@@ -192,20 +224,23 @@ pub(super) fn parse_single_field(s: &str) -> Result<TypeGuardFieldDef, DdlError>
     }
 
     // Extract DEFAULT expression if present.
-    let default_expr = if let Some(def_pos) = find_word_boundary(rest, "DEFAULT") {
-        let after_default = rest[def_pos + 7..].trim_start();
-        // DEFAULT value extends until the next keyword (REQUIRED, CHECK, VALUE) or end.
-        let default_end = find_next_keyword(after_default);
-        Some(after_default[..default_end].trim().to_string())
+    let default_expr = if let Some(def_pos) = find_word_boundary(&masked, "DEFAULT") {
+        let after = &rest[def_pos + 7..];
+        let from = rest.len() - after.trim_start().len();
+        // The value extends to the next keyword or the end.
+        let default_end = from + find_next_keyword(&masked[from..]);
+        Some(rest[from..default_end].trim().to_string())
     } else {
         None
     };
 
     // Extract VALUE expression if present.
-    let value_expr = if let Some(val_pos) = find_word_boundary(rest, "VALUE") {
-        let after_value = rest[val_pos + 5..].trim_start();
-        let value_end = find_next_keyword(after_value);
-        Some(after_value[..value_end].trim().to_string())
+    let value_expr = if let Some(val_pos) = find_word_boundary(&masked, "VALUE") {
+        let after = &rest[val_pos + 5..];
+        let from = rest.len() - after.trim_start().len();
+        // The value extends to the next keyword or the end.
+        let value_end = from + find_next_keyword(&masked[from..]);
+        Some(rest[from..value_end].trim().to_string())
     } else {
         None
     };
@@ -360,5 +395,16 @@ mod tests {
     fn an_unparsable_check_is_refused() {
         let error = parse_single_field("x INT CHECK (x >)").expect_err("refused");
         assert!(error.message.contains("CHECK"), "{}", error.message);
+    }
+
+    #[test]
+    fn quoted_structure_is_text() {
+        let list =
+            extract_outer_parens("ON c (a TEXT DEFAULT ')', b TEXT DEFAULT 'x, CHECK (')").unwrap();
+        let guards = parse_field_list(&list).unwrap();
+        assert_eq!(guards.len(), 2);
+        assert_eq!(guards[0].default_expr.as_deref(), Some("')'"));
+        assert_eq!(guards[1].default_expr.as_deref(), Some("'x, CHECK ('"));
+        assert!(guards[1].check_expr.is_none());
     }
 }
