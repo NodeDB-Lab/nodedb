@@ -431,3 +431,23 @@ async fn a_group_expands_only_in_the_database_that_holds_it() {
         "a drop in the second database must not remove the first's group: {still_in_a:?}"
     );
 }
+
+/// The full-text index keeps its list of group names under `_index`, so a
+/// group of that name would replace the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reserved_group_name_is_refused() {
+    let srv = TestServer::start().await;
+    srv.exec("CREATE SYNONYM GROUP colors AS ('red', 'crimson')")
+        .await
+        .expect("create synonym group");
+
+    srv.expect_error("CREATE SYNONYM GROUP _index AS ('a', 'b')", "reserved")
+        .await;
+
+    let rows = srv
+        .query_rows("SHOW SYNONYM GROUPS")
+        .await
+        .expect("show synonym groups");
+    let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(names, vec!["colors"]);
+}
