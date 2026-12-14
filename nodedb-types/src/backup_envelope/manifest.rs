@@ -194,7 +194,7 @@ pub(super) fn compute_manifest_mac<'a>(
         mac.update(&(idx as u16).to_le_bytes());
         mac.update(&sec.origin_node_id.to_le_bytes());
         mac.update(&[kind]);
-        mac.update(&(sec.ciphertext.len() as u32).to_le_bytes());
+        mac.update(&(sec.ciphertext.len() as u64).to_le_bytes());
         mac.update(sec.nonce);
         mac.update(&sec.ciphertext[tag_start..]);
         mac.update(sec.ciphertext);

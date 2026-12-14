@@ -14,7 +14,7 @@
 //! └────────────────────────────────────────────────────────────────────────┘
 //! ┌─ ENCRYPTED SECTION × section_cnt ──────────────────────────────────────┐
 //! │ origin_node_id  : u64                                                  │
-//! │ body_len        : u32  (length of ciphertext, i.e. plaintext + 16 tag) │
+//! │ body_len        : u64  (length of ciphertext, i.e. plaintext + 16 tag) │
 //! │ section_nonce   : [u8; 12]  fresh random nonce per section             │
 //! │ encrypted_body  : body_len bytes  (AES-256-GCM ciphertext + tag, aad)  │
 //! │ body_crc        : u32  (crc32c of the ciphertext — wire error only)    │
@@ -63,9 +63,9 @@ use super::write::{EnvelopeWriter, write_header_with_flags};
 const CRYPTO_BLOCK_LEN: usize = 68;
 
 /// Per-section overhead in an encrypted envelope:
-/// origin(8) + body_len(4) + section_nonce(12) + body_crc(4) = 28 bytes.
+/// origin(8) + body_len(8) + section_nonce(12) + body_crc(4) = 32 bytes.
 /// (The body itself is `plaintext_len + 16` due to the AES-GCM tag.)
-const ENC_SECTION_OVERHEAD: usize = 28;
+const ENC_SECTION_OVERHEAD: usize = 32;
 
 /// Framed encrypted section borrowed from the input buffer during parse.
 struct EncryptedFrame<'a> {
@@ -202,7 +202,7 @@ impl EnvelopeWriter {
         // Encrypted sections.
         for (origin_node_id, nonce, ciphertext) in &enc_sections {
             out.extend_from_slice(&origin_node_id.to_le_bytes());
-            out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
             out.extend_from_slice(nonce);
             out.extend_from_slice(ciphertext);
             let body_crc = crc32c::crc32c(ciphertext);
@@ -347,11 +347,12 @@ pub fn parse_encrypted(
             return Err(EnvelopeError::Truncated);
         }
         let origin_node_id = u64::from_le_bytes(read8(&bytes[cursor..cursor + 8]));
-        let ct_len = u32::from_le_bytes(read4(&bytes[cursor + 8..cursor + 12])) as usize;
+        let ct_len_u64 = u64::from_le_bytes(read8(&bytes[cursor + 8..cursor + 16]));
+        let ct_len = usize::try_from(ct_len_u64).map_err(|_| EnvelopeError::Truncated)?;
         if ct_len < 16 {
             return Err(EnvelopeError::Truncated);
         }
-        let nonce_start = cursor + 12;
+        let nonce_start = cursor + 16;
         let nonce_end = nonce_start + 12;
         let ct_start = nonce_end;
         let remaining = manifest_start - ct_start;
@@ -466,6 +467,26 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_parse_rejects_u64_body_len_over_u32_max_without_truncation() {
+        let kek = test_kek();
+        let mut w = EnvelopeWriter::new(meta());
+        w.push_section(1, b"alpha".to_vec()).unwrap();
+        let mut bytes = w.finalize_encrypted(&kek).unwrap();
+
+        let body_len_offset = HEADER_LEN + CRYPTO_BLOCK_LEN + 8;
+        let huge_u64 = (u32::MAX as u64) + 21;
+        bytes[body_len_offset..body_len_offset + 8].copy_from_slice(&huge_u64.to_le_bytes());
+        let trailer_start = bytes.len() - TRAILER_LEN;
+        let trailer_crc = crc32c::crc32c(&bytes[..trailer_start]);
+        bytes[trailer_start..].copy_from_slice(&trailer_crc.to_le_bytes());
+
+        assert_eq!(
+            parse_encrypted(&bytes, DEFAULT_MAX_TOTAL_BYTES, &kek),
+            Err(EnvelopeError::Truncated)
+        );
+    }
+
+    #[test]
     fn encrypted_roundtrips_with_correct_kek() {
         let kek = test_kek();
         let w = make_writer_with_sections();
@@ -503,14 +524,14 @@ mod tests {
         let mut bytes = w.finalize_encrypted(&kek).unwrap();
 
         // Locate the first section's ciphertext start:
-        // HEADER(52) + CRYPTO_BLOCK(68) + origin(8) + body_len(4) + nonce(12) = 144
-        let ct_start = HEADER_LEN + CRYPTO_BLOCK_LEN + 8 + 4 + 12;
+        // HEADER(52) + CRYPTO_BLOCK(68) + origin(8) + body_len(8) + nonce(12) = 148
+        let ct_start = HEADER_LEN + CRYPTO_BLOCK_LEN + 8 + 8 + 12;
         bytes[ct_start] ^= 0xFF; // flip one byte
 
         // Also fix the ciphertext CRC so it doesn't fail on wire check before crypto.
         let ct_len_start = HEADER_LEN + CRYPTO_BLOCK_LEN + 8;
         let ct_len =
-            u32::from_le_bytes(bytes[ct_len_start..ct_len_start + 4].try_into().unwrap()) as usize;
+            u64::from_le_bytes(bytes[ct_len_start..ct_len_start + 8].try_into().unwrap()) as usize;
         let crc_start = ct_start + ct_len;
         let new_crc = crc32c::crc32c(&bytes[ct_start..crc_start]);
         bytes[crc_start..crc_start + 4].copy_from_slice(&new_crc.to_le_bytes());
@@ -598,7 +619,7 @@ mod tests {
         let mut cursor = HEADER_LEN + CRYPTO_BLOCK_LEN;
         let mut ranges = Vec::with_capacity(section_count as usize);
         for _ in 0..section_count {
-            let ct_len = u32::from_le_bytes(read4(&bytes[cursor + 8..cursor + 12])) as usize;
+            let ct_len = u64::from_le_bytes(read8(&bytes[cursor + 8..cursor + 16])) as usize;
             let end = cursor + ENC_SECTION_OVERHEAD + ct_len;
             ranges.push((cursor, end));
             cursor = end;

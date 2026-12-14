@@ -31,7 +31,7 @@ pub struct DatabaseBackupManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup_envelope::types::{read2, read4};
+    use crate::backup_envelope::types::{read2, read8};
     use crate::backup_envelope::{
         DEFAULT_MAX_TOTAL_BYTES, EnvelopeError, EnvelopeMeta, EnvelopeWriter, HEADER_LEN,
         TRAILER_LEN, parse_encrypted,
@@ -52,8 +52,8 @@ mod tests {
         let mut cursor = HEADER_LEN + 68;
         let mut ranges = Vec::with_capacity(section_count as usize);
         for _ in 0..section_count {
-            let ct_len = u32::from_le_bytes(read4(&bytes[cursor + 8..cursor + 12])) as usize;
-            let end = cursor + 28 + ct_len;
+            let ct_len = u64::from_le_bytes(read8(&bytes[cursor + 8..cursor + 16])) as usize;
+            let end = cursor + 32 + ct_len;
             ranges.push((cursor, end));
             cursor = end;
         }
