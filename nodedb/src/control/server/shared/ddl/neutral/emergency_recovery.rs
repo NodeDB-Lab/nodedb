@@ -21,6 +21,7 @@ use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::emergency_latch::{census, two_party_applies};
 use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity};
+use crate::control::security::net::cidr::Cidr;
 use crate::control::security::recovery_key;
 use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
@@ -116,6 +117,9 @@ pub async fn unlock_with_key(
 
     // 1. A superuser login.
     require_superuser_login(identity)?;
+
+    // 8. The statement comes from an allowed source.
+    check_source(state, identity, &cfg.recovery_allow_from)?;
 
     // 2. A lockdown is active.
     let Some(info) = emergency.lockdown_info() else {
@@ -259,6 +263,44 @@ pub async fn unlock_with_key(
     }])
 }
 
+/// Condition 8. An empty list allows any source. A list refuses an unknown
+/// source, so work outside a client connection never passes it.
+fn check_source(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    allow_from: &[String],
+) -> Result<(), DdlError> {
+    if allow_from.is_empty() {
+        return Ok(());
+    }
+    let peer = crate::control::server::shared::session::peer_scope::current();
+    if source_allowed(allow_from, peer) {
+        return Ok(());
+    }
+    refuse_audit(
+        state,
+        identity,
+        &match peer {
+            Some(ip) => format!("source {ip} is not in recovery_allow_from"),
+            None => "source address unknown".to_string(),
+        },
+    );
+    Err(err(
+        "42501",
+        "EMERGENCY UNLOCK WITH KEY is not allowed from this source: run it from an address listed in `[emergency] recovery_allow_from`",
+    ))
+}
+
+fn source_allowed(allow_from: &[String], peer: Option<std::net::IpAddr>) -> bool {
+    let Some(peer) = peer else {
+        return false;
+    };
+    allow_from
+        .iter()
+        .filter_map(|entry| Cidr::parse(entry))
+        .any(|block| block.contains(&peer))
+}
+
 fn refuse_audit(state: &SharedState, identity: &AuthenticatedIdentity, reason: &str) {
     state.audit_record(
         AuditEvent::AdminAction,
@@ -266,4 +308,31 @@ fn refuse_audit(state: &SharedState, identity: &AuthenticatedIdentity, reason: &
         &identity.username,
         &format!("EMERGENCY UNLOCK WITH KEY refused: {reason}"),
     );
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::source_allowed;
+
+    fn list(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|e| e.to_string()).collect()
+    }
+
+    #[test]
+    fn an_address_inside_a_listed_block_passes() {
+        let allow = list(&["10.0.0.0/8", "::1/128"]);
+        assert!(source_allowed(&allow, Some("10.9.8.7".parse().unwrap())));
+        assert!(source_allowed(&allow, Some("::1".parse().unwrap())));
+    }
+
+    #[test]
+    fn an_address_outside_every_block_is_refused() {
+        let allow = list(&["10.0.0.0/8"]);
+        assert!(!source_allowed(&allow, Some("192.168.1.5".parse().unwrap())));
+    }
+
+    #[test]
+    fn an_unknown_source_is_refused() {
+        assert!(!source_allowed(&list(&["10.0.0.0/8"]), None));
+    }
 }

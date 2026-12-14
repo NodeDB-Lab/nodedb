@@ -8,12 +8,14 @@
 //! A body streamed after the handler returns carries the stream into each
 //! poll through `connection_stream::carry_current`.
 
-use axum::extract::State;
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::bridge::envelope::RequestStream;
-use crate::control::server::shared::session::connection_stream;
+use crate::control::server::shared::session::{connection_stream, peer_scope};
 
 use super::auth::{ApiError, AppState};
 
@@ -23,10 +25,18 @@ pub(super) async fn scope_request_stream(
     req: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
     match app_state.shared.connection_ids.allocate() {
         Ok(id) => {
             let stream = RequestStream::client(app_state.shared.node_id, id);
-            connection_stream::scoped(stream, next.run(req)).await
+            let scoped = connection_stream::scoped(stream, next.run(req));
+            match peer {
+                Some(ip) => peer_scope::scoped(ip, scoped).await,
+                None => scoped.await,
+            }
         }
         Err(error) => ApiError::Internal(error.to_string()).into_response(),
     }
