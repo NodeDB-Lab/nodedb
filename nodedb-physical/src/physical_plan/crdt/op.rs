@@ -344,4 +344,14 @@ pub enum CrdtOp {
         #[serde(default)]
         rls_filters: Vec<u8>,
     },
+
+    /// Build a non-mutating Loro delta merging `source_id` into `target_id`
+    /// within `collection`.
+    ///
+    /// Appended to preserve every existing enum discriminator.
+    BuildMergeDelta {
+        collection: QualifiedCollection,
+        source_id: String,
+        target_id: String,
+    },
 }

@@ -90,7 +90,8 @@ pub(super) fn add_keys(keys: &mut WriteKeys, op: &CrdtOp) -> crate::Result<()> {
         | CrdtOp::GetVersionVector { .. }
         | CrdtOp::ExportDelta { .. }
         | CrdtOp::CompactAtVersion { .. }
-        | CrdtOp::PreviewApply { .. } => {
+        | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. } => {
             return Err(not_a_write("a CRDT read, policy or compaction op"));
         }
     }

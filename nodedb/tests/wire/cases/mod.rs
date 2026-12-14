@@ -117,6 +117,7 @@ mod crdt_delete_many;
 mod crdt_delta_state_transition;
 mod crdt_generated_refusal;
 mod crdt_restore_non_default_database;
+mod crdt_state_and_merge;
 mod crdt_write_rls_database_scope;
 mod create_over_dropped_collection;
 mod credential_ddl;

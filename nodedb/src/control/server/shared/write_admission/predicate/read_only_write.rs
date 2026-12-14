@@ -155,6 +155,7 @@ pub fn plan_write_command(plan: &PhysicalPlan) -> Option<&'static str> {
         PhysicalPlan::Crdt(op) => match op {
             CrdtOp::Read { .. }
             | CrdtOp::PreviewApply { .. }
+            | CrdtOp::BuildMergeDelta { .. }
             | CrdtOp::ReadAtVersion { .. }
             | CrdtOp::GetVersionVector { .. }
             | CrdtOp::ReadConstraints { .. }

@@ -223,7 +223,8 @@ macro_rules! match_returning_slot {
                 | CrdtOp::ListDelete { .. }
                 | CrdtOp::ListMove { .. }
                 | CrdtOp::PreviewApply { .. }
-                | CrdtOp::DocTruncate { .. },
+                | CrdtOp::DocTruncate { .. }
+                | CrdtOp::BuildMergeDelta { .. },
             )
             | PhysicalPlan::Query(
                 QueryOp::ProviderScan { .. }

@@ -374,6 +374,7 @@ fn crdt_routing(op: &CrdtOp, database_id: DatabaseId) -> PlanRouting {
         | CrdtOp::ImportSnapshot { collection, .. } => collection_routing(database_id, collection),
         CrdtOp::Read { .. }
         | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. }
         | CrdtOp::ReadConstraints { .. }
         | CrdtOp::GetPolicy { .. }
         | CrdtOp::ReadAtVersion { .. }

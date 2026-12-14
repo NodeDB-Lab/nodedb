@@ -151,6 +151,7 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | CrdtOp::ApplyAuthenticated { .. }
             | CrdtOp::Read { .. }
             | CrdtOp::PreviewApply { .. }
+            | CrdtOp::BuildMergeDelta { .. }
             | CrdtOp::ReadConstraints { .. }
             | CrdtOp::GetPolicy { .. }
             | CrdtOp::ReadAtVersion { .. }

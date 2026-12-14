@@ -309,6 +309,7 @@ pub fn touched_collections(plan: &PhysicalPlan) -> Vec<String> {
             match op {
                 Read { collection, .. }
                 | PreviewApply { collection, .. }
+                | BuildMergeDelta { collection, .. }
                 | Apply { collection, .. }
                 | ApplyAuthenticated { collection, .. }
                 | SetPolicy { collection, .. }

@@ -139,23 +139,8 @@ fn vector_hit_cut(plan: &PhysicalPlan) -> Option<(Vec<u8>, Vec<u8>, Option<usize
 }
 
 /// Collection a `PostProcess` child reads, for the surrogate→PK resolver.
-///
-/// The search ops that emit surrogate-keyed hits carry their collection in a
-/// field `PhysicalPlan::collection` does not surface (sparse / multi-vector),
-/// so match them explicitly; every other body defers to `collection()`.
 fn hit_collection_name(plan: &PhysicalPlan) -> Option<String> {
-    match plan {
-        PhysicalPlan::Vector(
-            VectorOp::Search { collection, .. }
-            | VectorOp::MultiSearch { collection, .. }
-            | VectorOp::SparseSearch { collection, .. }
-            | VectorOp::MultiVectorScoreSearch { collection, .. },
-        )
-        | PhysicalPlan::Text(
-            TextOp::HybridSearch { collection, .. } | TextOp::HybridSearchTriple { collection, .. },
-        ) => Some(collection.to_string()),
-        other => other.collection().map(str::to_owned),
-    }
+    plan.collection().map(str::to_owned)
 }
 
 /// A `ProviderScan` carrying final `rows` and an empty relational tail:

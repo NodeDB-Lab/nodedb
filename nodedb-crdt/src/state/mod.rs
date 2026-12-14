@@ -20,6 +20,8 @@ pub mod remove_fields;
 pub(crate) mod restore_containers;
 mod row_deep;
 pub mod row_image;
+pub mod row_merge;
+pub mod row_snapshot;
 pub mod row_write;
 pub mod scalar_row;
 pub mod snapshot;

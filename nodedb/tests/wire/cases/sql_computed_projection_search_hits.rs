@@ -7,6 +7,8 @@
 //! column must still carry its value, beside the search's own score, and a
 //! sort on a computed alias must read it.
 
+use nodedb_types::id::DatabaseId;
+
 use crate::harness::TestServer;
 
 fn number(cell: &str) -> f64 {
@@ -180,4 +182,159 @@ async fn hybrid_search_evaluates_computed_columns_beside_its_score() {
             "the RRF score stays beside it: {row:?}"
         );
     }
+}
+
+fn collection_on_nonzero_core(prefix: &str) -> String {
+    (0..64u32)
+        .map(|i| format!("{prefix}_{i}"))
+        .find(|name| {
+            let vshard = nodedb_types::CollectionKey::from_bare(DatabaseId::DEFAULT, name)
+                .vshard()
+                .as_u32();
+            vshard % 4 != 0
+        })
+        .unwrap_or_else(|| panic!("no {prefix} candidate hashed off core 0"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sparse_search_computed_projection_routes_to_owning_vshard_on_multicore() {
+    let srv = TestServer::start_multicores(4).await;
+    let table = collection_on_nonzero_core("sp_multicore");
+    let vshard = nodedb_types::CollectionKey::from_bare(DatabaseId::DEFAULT, &table)
+        .vshard()
+        .as_u32();
+    assert_ne!(
+        vshard % 4,
+        0,
+        "table {table} must route to a non-zero core (vshard {vshard})"
+    );
+
+    srv.exec(&format!(
+        "CREATE TABLE {table} (id TEXT PRIMARY KEY, terms SPARSEVECTOR)"
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("create {table}: {e}"));
+    for (id, terms) in [("a", "{3: 1.0, 7: 1.0}"), ("b", "{3: 2.0}")] {
+        srv.exec(&format!(
+            "INSERT INTO {table} (id, terms) VALUES ('{id}', '{terms}')"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("insert {id}: {e}"));
+    }
+
+    let plain = srv
+        .query_rows(&format!(
+            "SELECT id, terms FROM {table} \
+             ORDER BY sparse_score(terms, '{{3: 1.0, 7: 0.5}}') DESC LIMIT 10"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("plain sparse search on {table}: {e}"));
+    let plain_ids: Vec<&str> = plain.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(plain_ids, ["b", "a"], "ranked rows: {plain:?}");
+
+    let scored = srv
+        .query_rows(&format!(
+            "SELECT id, sparse_score(terms, '{{3: 1.0, 7: 0.5}}') AS score FROM {table} \
+             ORDER BY sparse_score(terms, '{{3: 1.0, 7: 0.5}}') DESC LIMIT 10"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("scored sparse search on {table}: {e}"));
+    assert_eq!(scored.len(), 2, "two scored hits: {scored:?}");
+    assert_eq!(scored[0][0], "b", "highest hit first: {scored:?}");
+    assert!(
+        (number(&scored[0][1]) - 2.0).abs() < 1e-6,
+        "b score should be 2.0: {scored:?}"
+    );
+    assert_eq!(scored[1][0], "a", "second hit: {scored:?}");
+    assert!(
+        (number(&scored[1][1]) - 1.5).abs() < 1e-6,
+        "a score should be 1.5: {scored:?}"
+    );
+
+    let computed = srv
+        .query_rows(&format!(
+            "SELECT id, upper(id) AS u FROM {table} \
+             ORDER BY sparse_score(terms, '{{3: 1.0, 7: 0.5}}') DESC LIMIT 10"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("computed sparse search on {table}: {e}"));
+    assert_eq!(
+        computed,
+        vec![
+            vec!["b".to_string(), "B".to_string()],
+            vec!["a".to_string(), "A".to_string()],
+        ],
+        "computed projection over sparse search: {computed:?}"
+    );
+
+    let count = srv
+        .query_rows(&format!(
+            "SELECT COUNT(*) FROM (\
+                SELECT id FROM {table} \
+                ORDER BY sparse_score(terms, '{{3: 1.0, 7: 0.5}}') DESC LIMIT 10\
+             ) sub"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("subquery count over sparse search on {table}: {e}"));
+    assert_eq!(
+        count,
+        vec![vec!["2".to_string()]],
+        "subquery row count: {count:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recursive_cte_computed_projection_routes_to_owning_vshard_on_multicore() {
+    let srv = TestServer::start_multicores(4).await;
+    let table = collection_on_nonzero_core("rec_multicore");
+    let vshard = nodedb_types::CollectionKey::from_bare(DatabaseId::DEFAULT, &table)
+        .vshard()
+        .as_u32();
+    assert_ne!(
+        vshard % 4,
+        0,
+        "table {table} must route to a non-zero core (vshard {vshard})"
+    );
+
+    srv.exec(&format!(
+        "CREATE COLLECTION {table} (id TEXT PRIMARY KEY, parent_id TEXT) \
+         WITH (engine='document_strict')"
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("create {table}: {e}"));
+
+    for (id, pid) in [
+        ("root", "NULL"),
+        ("child", "'root'"),
+        ("leaf", "'child'"),
+        ("orphan", "'missing'"),
+    ] {
+        srv.exec(&format!(
+            "INSERT INTO {table} (id, parent_id) VALUES ('{id}', {pid})"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("insert {id}: {e}"));
+    }
+
+    let rows = srv
+        .query_rows(&format!(
+            "WITH RECURSIVE descendants(id) AS (\
+                SELECT id FROM {table} WHERE id = 'root' \
+                UNION ALL \
+                SELECT t.id FROM {table} t \
+                INNER JOIN descendants d ON t.parent_id = d.id\
+             ) \
+             SELECT id, upper(id) AS u FROM descendants ORDER BY id"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("recursive CTE with computed projection on {table}: {e}"));
+    assert_eq!(
+        rows,
+        vec![
+            vec!["child".to_string(), "CHILD".to_string()],
+            vec!["leaf".to_string(), "LEAF".to_string()],
+            vec!["root".to_string(), "ROOT".to_string()],
+        ],
+        "recursive CTE computed projection on {table}: {rows:?}"
+    );
 }

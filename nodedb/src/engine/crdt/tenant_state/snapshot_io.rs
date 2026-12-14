@@ -28,14 +28,30 @@ impl TenantCrdtEngine {
         Ok(out)
     }
 
-    /// Read a document's CRDT state, returning the raw snapshot bytes for the
-    /// document's collection. `None` when the collection or row is absent.
+    /// Read a single document's CRDT snapshot bytes. `None` when the collection
+    /// or row is absent.
     pub fn read_snapshot(&self, collection: &str, row_id: &str) -> crate::Result<Option<Vec<u8>>> {
         match self.collections.get(collection) {
-            Some(state) if state.row_exists(loro_root(collection), row_id) => {
-                Ok(Some(state.export_snapshot().map_err(crate::Error::Crdt)?))
-            }
-            _ => Ok(None),
+            Some(state) => state
+                .export_row_snapshot(loro_root(collection), row_id)
+                .map_err(crate::Error::Crdt),
+            None => Ok(None),
+        }
+    }
+
+    /// Generate a non-mutating Loro delta merging `source_id` into `target_id`.
+    /// Returns `None` when the collection or `source_id` is absent.
+    pub fn preview_merge_document(
+        &self,
+        collection: &str,
+        source_id: &str,
+        target_id: &str,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        match self.collections.get(collection) {
+            Some(state) => state
+                .preview_merge_document(loro_root(collection), source_id, target_id)
+                .map_err(crate::Error::Crdt),
+            None => Ok(None),
         }
     }
 

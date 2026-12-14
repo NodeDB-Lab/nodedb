@@ -159,7 +159,8 @@ pub fn stageable_write_shape(plan: &PhysicalPlan) -> Option<StagedWriteShape> {
             | CrdtOp::ListInsert { .. }
             | CrdtOp::ListDelete { .. }
             | CrdtOp::ListMove { .. }
-            | CrdtOp::PreviewApply { .. },
+            | CrdtOp::PreviewApply { .. }
+            | CrdtOp::BuildMergeDelta { .. },
         ) => None,
 
         PhysicalPlan::Text(_)

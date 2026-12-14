@@ -43,7 +43,8 @@ impl CrdtOp {
             | CrdtOp::DocDelete { collection, .. }
             | CrdtOp::PreviewApply { collection, .. }
             | CrdtOp::DocTruncate { collection, .. }
-            | CrdtOp::DocDeleteMany { collection, .. } => collection,
+            | CrdtOp::DocDeleteMany { collection, .. }
+            | CrdtOp::BuildMergeDelta { collection, .. } => collection,
         }
     }
 }
@@ -216,9 +217,14 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
             },
+            CrdtOp::BuildMergeDelta {
+                collection: coll("build_merge_delta"),
+                source_id: "a".to_string(),
+                target_id: "b".to_string(),
+            },
         ];
 
-        assert_eq!(ops.len(), 22, "every CrdtOp variant must be covered here");
+        assert_eq!(ops.len(), 23, "every CrdtOp variant must be covered here");
 
         let expected = [
             "read",
@@ -243,6 +249,7 @@ mod tests {
             "preview_apply",
             "doc_truncate",
             "doc_delete_many",
+            "build_merge_delta",
         ];
 
         for (op, name) in ops.iter().zip(expected) {

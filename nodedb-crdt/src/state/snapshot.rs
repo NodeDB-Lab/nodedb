@@ -42,6 +42,14 @@ impl CrdtState {
     /// This is not a way to raise the peer limits: `import_with_limits` is the
     /// knob for that, and bytes off the wire must go through it.
     pub fn import_local(&self, data: &[u8]) -> Result<ImportAdmission> {
+        self.import_and_record_lamports(|| self.import_local_raw(data))
+    }
+
+    pub(in crate::state) fn import_raw(&self, data: &[u8]) -> Result<ImportAdmission> {
+        self.import_with_limits_raw(data, CrdtImportLimits::default())
+    }
+
+    pub(in crate::state) fn import_local_raw(&self, data: &[u8]) -> Result<ImportAdmission> {
         let admission = admit_local_import(data, &self.doc.oplog_vv())?;
         let status = self
             .doc
@@ -51,6 +59,18 @@ impl CrdtState {
             return Err(CrdtError::ImportPendingDependencies);
         }
         Ok(admission)
+    }
+
+    fn import_and_record_lamports(
+        &self,
+        do_import: impl FnOnce() -> Result<ImportAdmission>,
+    ) -> Result<ImportAdmission> {
+        let (outcome, imported) =
+            super::write_set::collect_imported_rows(&self.doc, None, do_import);
+        for (coll, row_id) in &imported.rows {
+            self.record_row_lamport(coll, row_id);
+        }
+        outcome
     }
 
     /// Import remote updates after bounded authenticated metadata admission.
@@ -75,6 +95,14 @@ impl CrdtState {
     /// caller that treats every `Ok` as "the write landed" cannot tell the two
     /// apart, which is how a collision discards writes behind a green ack.
     pub fn import_with_limits(
+        &self,
+        data: &[u8],
+        limits: CrdtImportLimits,
+    ) -> Result<ImportAdmission> {
+        self.import_and_record_lamports(|| self.import_with_limits_raw(data, limits))
+    }
+
+    fn import_with_limits_raw(
         &self,
         data: &[u8],
         limits: CrdtImportLimits,

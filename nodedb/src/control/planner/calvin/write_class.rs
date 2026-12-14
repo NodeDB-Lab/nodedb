@@ -288,6 +288,7 @@ fn crdt_is_write(op: &CrdtOp) -> bool {
         | CrdtOp::ImportSnapshot { .. } => true,
         CrdtOp::Read { .. }
         | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. }
         | CrdtOp::ReadConstraints { .. }
         | CrdtOp::GetPolicy { .. }
         | CrdtOp::ReadAtVersion { .. }

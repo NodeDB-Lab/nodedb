@@ -18,6 +18,7 @@ use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::server::shared::authorization::{authorize_collection, authorize_task_set};
 use crate::control::server::shared::ddl::sql_parse::hex_decode;
+use crate::control::server::shared::request_collection::request_collection;
 use crate::control::server::shared::session::StatementDeadline;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
@@ -26,50 +27,152 @@ use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::super::result::{DdlError, DdlResult};
 
-/// Parse function arguments from SQL like `SELECT func('arg1', 'arg2')`.
-fn parse_function_args(sql: &str) -> Vec<String> {
-    // Find content between first '(' and last ')'.
-    let start = match sql.find('(') {
-        Some(i) => i + 1,
-        None => return Vec::new(),
+fn unquote_delimited(trimmed: &str, quote: char) -> Result<String, DdlError> {
+    let Some(inner) = trimmed
+        .strip_prefix(quote)
+        .and_then(|s| s.strip_suffix(quote))
+    else {
+        return Err(DdlError::new("42601", "malformed quoted argument"));
     };
-    let end = match sql.rfind(')') {
-        Some(i) => i,
-        None => return Vec::new(),
-    };
-    if start >= end {
-        return Vec::new();
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            if chars.peek() == Some(&quote) {
+                chars.next();
+                out.push(quote);
+            } else {
+                return Err(DdlError::new(
+                    "42601",
+                    "unexpected trailing tokens in quoted argument",
+                ));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn unquote_arg(raw: &str) -> Result<String, DdlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DdlError::new(
+            "42601",
+            "empty argument in CRDT function call",
+        ));
+    }
+    if trimmed.starts_with('\'') {
+        return unquote_delimited(trimmed, '\'');
+    }
+    if trimmed.starts_with('"') {
+        return unquote_delimited(trimmed, '"');
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parse function arguments from SQL like `SELECT func('arg1', 'arg2')`
+/// respecting single/double quotes and escaped `''` / `""`.
+fn parse_function_args(sql: &str) -> Result<Vec<String>, DdlError> {
+    let start = sql
+        .find('(')
+        .ok_or_else(|| DdlError::new("42601", "expected '(' in CRDT function call"))?
+        + 1;
+    let bytes = sql.as_bytes();
+    let mut i = start;
+    let mut arg_start = start;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut args = Vec::new();
+    let mut close_at = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                close_at = Some(i);
+                break;
+            }
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(unquote_arg(&sql[arg_start..i])?);
+                arg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
     }
 
-    let args_str = &sql[start..end];
-    args_str
-        .split(',')
-        .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_string())
-        .collect()
+    if in_single || in_double {
+        return Err(DdlError::new("42601", "unterminated quoted argument"));
+    }
+    let end = close_at.ok_or_else(|| DdlError::new("42601", "unterminated argument list"))?;
+    let tail = sql[end + 1..].trim().trim_end_matches(';').trim();
+    if !tail.is_empty() {
+        return Err(DdlError::new(
+            "42601",
+            "unexpected trailing tokens after CRDT function call",
+        ));
+    }
+    let last = &sql[arg_start..end];
+    if !args.is_empty() || !last.trim().is_empty() {
+        args.push(unquote_arg(last)?);
+    }
+    Ok(args)
 }
 
 /// `SELECT crdt_state('collection', 'doc_id')`
 ///
-/// Returns the CRDT document snapshot as a text result.
+/// Returns the CRDT document snapshot as lowercase hex text.
 pub async fn crdt_state(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     sql: &str,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let args = parse_function_args(sql);
-    if args.len() < 2 {
+    let args = parse_function_args(sql)?;
+    if args.len() != 2 {
         return Err(DdlError::new(
             "42601",
             "syntax: SELECT crdt_state('collection', 'doc_id')",
         ));
     }
 
-    let collection = &args[0];
+    let collection =
+        request_collection(database_id, &args[0]).map_err(|e| DdlError::from_error(&e))?;
     let document_id = &args[1];
+    if document_id.is_empty() {
+        return Err(DdlError::new("22023", "document_id must not be empty"));
+    }
 
     let plan = PhysicalPlan::Crdt(CrdtOp::Read {
-        collection: nodedb_types::QualifiedCollection::new(database_id, collection),
+        collection: nodedb_types::QualifiedCollection::new(database_id, &collection),
         document_id: document_id.clone(),
     });
 
@@ -84,7 +187,7 @@ pub async fn crdt_state(
             state,
             identity,
             database_id,
-            collection,
+            collection: &collection,
             plan,
             deadline: StatementDeadline::of_statement(state),
             // This handler receives no session or peer information; the
@@ -112,7 +215,7 @@ pub async fn crdt_state(
         ))]);
     }
 
-    let text = String::from_utf8_lossy(&result).into_owned();
+    let text = hex::encode(&result);
     let mut row = Map::new();
     row.insert("crdt_state".to_string(), JsonValue::String(text));
 
@@ -131,23 +234,27 @@ pub async fn crdt_apply(
     database_id: DatabaseId,
     sql: &str,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let args = parse_function_args(sql);
-    if args.len() < 3 {
+    let args = parse_function_args(sql)?;
+    if args.len() != 3 {
         return Err(DdlError::new(
             "42601",
-            "syntax: SELECT crdt_apply('collection', 'doc_id', 'delta_hex_or_base64')",
+            "syntax: SELECT crdt_apply('collection', 'doc_id', 'delta_hex')",
         ));
     }
 
-    let collection = &args[0];
+    let collection =
+        request_collection(database_id, &args[0]).map_err(|e| DdlError::from_error(&e))?;
     let document_id = &args[1];
+    if document_id.is_empty() {
+        return Err(DdlError::new("22023", "document_id must not be empty"));
+    }
     let delta_str = &args[2];
     if delta_str.len() > nodedb_crdt::DEFAULT_MAX_DELTA_BYTES.saturating_mul(2) {
         return Err(DdlError::new("54000", "CRDT delta exceeds maximum size"));
     }
 
-    // Try hex decode first, then treat as raw bytes.
-    let delta = hex_decode(delta_str).unwrap_or_else(|| delta_str.as_bytes().to_vec());
+    let delta =
+        hex_decode(delta_str).ok_or_else(|| DdlError::new("22023", "invalid hex in CRDT delta"))?;
     if delta.len() > nodedb_crdt::DEFAULT_MAX_DELTA_BYTES {
         return Err(DdlError::new("54000", "CRDT delta exceeds maximum size"));
     }
@@ -157,7 +264,7 @@ pub async fn crdt_apply(
     authorize_collection(
         identity,
         database_id,
-        collection,
+        &collection,
         Permission::Write,
         &state.permissions,
         &state.roles,
@@ -167,7 +274,7 @@ pub async fn crdt_apply(
 
     let surrogate = crate::control::server::surrogate_exchange::assign_surrogate_routed(
         state,
-        nodedb_types::CollectionKey::from_bare(database_id, collection),
+        nodedb_types::CollectionKey::from_bare(database_id, &collection),
         tenant_id,
         document_id.as_bytes(),
         crate::types::TraceId::ZERO,
@@ -176,7 +283,7 @@ pub async fn crdt_apply(
     .map_err(|e| DdlError::from_error(&e))?;
 
     let plan = PhysicalPlan::Crdt(CrdtOp::Apply {
-        collection: nodedb_types::QualifiedCollection::new(database_id, collection),
+        collection: nodedb_types::QualifiedCollection::new(database_id, &collection),
         document_id: document_id.clone(),
         delta,
         peer_id: identity.user_id,
@@ -191,7 +298,7 @@ pub async fn crdt_apply(
     });
     let task = PhysicalTask {
         tenant_id,
-        vshard_id: nodedb_types::CollectionKey::from_bare(database_id, collection).vshard(),
+        vshard_id: nodedb_types::CollectionKey::from_bare(database_id, &collection).vshard(),
         database_id,
         plan,
         post_set_op: PostSetOp::None,
@@ -217,7 +324,7 @@ pub async fn crdt_apply(
     // RLS write policies are stored keyed by `db_qualified(database_id,
     // collection)`, so the policy must be handed that same key or it silently
     // misses a policy on a non-default database.
-    let qualified_collection = db_qualified(database_id, collection);
+    let qualified_collection = db_qualified(database_id, &collection);
     let crs_set = crate::control::crs_context::crs_set_for(state);
     let policy = ExternalCrdtPostImagePolicy::from_identity(
         tenant_id,
@@ -253,4 +360,29 @@ pub async fn crdt_apply(
         columns,
         vec![row],
     ))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_function_args;
+
+    #[test]
+    fn parse_function_args_handles_quotes_commas_and_escapes() {
+        assert_eq!(
+            parse_function_args("SELECT crdt_state('notes', 'a, ''b'' (c)')").unwrap(),
+            vec!["notes", "a, 'b' (c)"]
+        );
+        assert_eq!(
+            parse_function_args("SELECT crdt_apply('notes', 'doc-1', 'deadbeef');").unwrap(),
+            vec!["notes", "doc-1", "deadbeef"]
+        );
+        assert!(parse_function_args("SELECT crdt_state('notes', 'unterminated)").is_err());
+        assert!(parse_function_args("SELECT crdt_state('notes', 'a' 'b')").is_err());
+        assert!(parse_function_args("SELECT crdt_state('notes', 'a' extra)").is_err());
+        assert!(parse_function_args("SELECT crdt_state('notes', )").is_err());
+        assert_eq!(
+            parse_function_args("SELECT crdt_state('notes', '')").unwrap(),
+            vec!["notes", ""]
+        );
+    }
 }

@@ -35,7 +35,8 @@ pub(super) fn apply_crdt(ctx: &PermCtx<'_>, op: &CrdtOp) -> crate::Result<()> {
         CrdtOp::Read { collection, .. }
         | CrdtOp::ReadAtVersion { collection, .. }
         | CrdtOp::ExportDelta { collection, .. }
-        | CrdtOp::PreviewApply { collection, .. } => {
+        | CrdtOp::PreviewApply { collection, .. }
+        | CrdtOp::BuildMergeDelta { collection, .. } => {
             ctx.refuse_if_tree(collection, ROW_CONTENT_REASON)
         }
 

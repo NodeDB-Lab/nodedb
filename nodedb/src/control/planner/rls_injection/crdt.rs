@@ -38,7 +38,8 @@ pub(super) fn inject_crdt(ctx: &RlsCtx<'_>, op: &mut CrdtOp) -> crate::Result<()
         CrdtOp::Read { collection, .. }
         | CrdtOp::ReadAtVersion { collection, .. }
         | CrdtOp::ExportDelta { collection, .. }
-        | CrdtOp::PreviewApply { collection, .. } => {
+        | CrdtOp::PreviewApply { collection, .. }
+        | CrdtOp::BuildMergeDelta { collection, .. } => {
             ctx.refuse_if_policy(collection, ROW_CONTENT_REASON)
         }
 

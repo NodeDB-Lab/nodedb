@@ -96,6 +96,7 @@ pub(super) fn bind(binder: &IdentityBinder<'_>, op: &mut CrdtOp) -> crate::Resul
         | CrdtOp::GetVersionVector { .. }
         | CrdtOp::ExportDelta { .. }
         | CrdtOp::CompactAtVersion { .. }
-        | CrdtOp::PreviewApply { .. } => Ok(()),
+        | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. } => Ok(()),
     }
 }

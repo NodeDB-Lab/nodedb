@@ -36,7 +36,7 @@ impl CrdtState {
                 field: (*field).to_string(),
             });
         }
-        self.doc.mutate(|_| {
+        let removed = self.doc.mutate(|_| {
             let mut removed = 0;
             for field in fields {
                 if row.get(field).is_some() {
@@ -46,7 +46,11 @@ impl CrdtState {
                 }
             }
             Ok(removed)
-        })
+        })?;
+        if removed > 0 {
+            self.record_row_lamport(collection, row_id);
+        }
+        Ok(removed)
     }
 }
 

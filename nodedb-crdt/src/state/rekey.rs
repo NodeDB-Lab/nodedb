@@ -98,6 +98,7 @@ impl CrdtState {
         }
 
         rekeyed.doc.commit();
+        rekeyed.seed_all_row_lamports();
 
         // The rebuild is the caller's only copy of its data once it adopts the
         // result. A mismatch here means some shape was silently not

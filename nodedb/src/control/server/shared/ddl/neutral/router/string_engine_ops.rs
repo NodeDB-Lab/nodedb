@@ -366,8 +366,7 @@ pub(super) async fn try_string(
             if read_only {
                 return Some(Err(read_only_ddl_error("CRDT MERGE")));
             }
-            let parts: Vec<&str> = sql.split_whitespace().collect();
-            let result = dsl::crdt_merge(state, identity, database_id, &parts).await;
+            let result = dsl::crdt_merge(state, identity, database_id, sql).await;
             confirmed(state, database_id, result).await
         }
         Arm::CrdtState => crdt_ops::crdt_state(state, identity, database_id, sql).await,

@@ -165,6 +165,7 @@ impl CrdtState {
         let fork_state = CrdtState {
             doc: DocumentCell::new(fork),
             peer_id: self.peer_id,
+            row_last_lamport: std::cell::RefCell::new(std::collections::HashMap::new()),
             _single_owner: std::marker::PhantomData,
         };
         if write_set.len() > limits.max_write_set_entries {

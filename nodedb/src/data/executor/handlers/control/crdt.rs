@@ -121,6 +121,27 @@ impl CoreLoop {
         }
     }
 
+    /// Generate a CRDT forward merge delta from `source_id` into `target_id`.
+    pub(in crate::data::executor) fn execute_crdt_build_merge_delta(
+        &mut self,
+        task: &ExecutionTask,
+        collection: &str,
+        source_id: &str,
+        target_id: &str,
+    ) -> Response {
+        debug!(core = self.core_id, %collection, %source_id, %target_id, "crdt build merge delta");
+        let tenant_id = task.request.tenant_id;
+        let engine = match self.get_crdt_engine(task.request.database_id, tenant_id) {
+            Ok(e) => e,
+            Err(e) => return self.response_error(task, ErrorCode::from(e)),
+        };
+        match engine.preview_merge_document(collection, source_id, target_id) {
+            Ok(Some(delta)) => self.response_with_payload(task, delta),
+            Ok(None) => self.response_error(task, ErrorCode::NotFound),
+            Err(e) => self.response_error(task, ErrorCode::from(e)),
+        }
+    }
+
     /// Compact CRDT history at a specific version.
     pub(in crate::data::executor) fn execute_crdt_compact(
         &mut self,

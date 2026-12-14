@@ -271,7 +271,8 @@ fn crdt_read_key(op: &CrdtOp) -> ReadKey {
         | CrdtOp::DocDelete { .. }
         | CrdtOp::DocDeleteMany { .. }
         | CrdtOp::DocTruncate { .. }
-        | CrdtOp::PreviewApply { .. } => ReadKey::Predicate,
+        | CrdtOp::PreviewApply { .. }
+        | CrdtOp::BuildMergeDelta { .. } => ReadKey::Predicate,
     }
 }
 
