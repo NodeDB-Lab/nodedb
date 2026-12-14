@@ -177,6 +177,29 @@ impl Unnamed {
     }
 }
 
+/// Restore on `row` each unnamed binding `input` held that a later chain or
+/// clause overwrote, and move the later one to its own key.
+///
+/// Unnamed keys are numbered within one chain, so two chains collide. A join
+/// compares every key of its input row, and reads the collision as a mismatch.
+pub(super) fn keep_earlier_unnamed(input: &BindingRow, row: &mut BindingRow) {
+    for (key, earlier) in input {
+        if !key.starts_with(ANONYMOUS_PREFIX) {
+            continue;
+        }
+        let Some(later) = row.insert(key.clone(), earlier.clone()) else {
+            continue;
+        };
+        if later != *earlier {
+            let mut scope = 1;
+            while row.contains_key(&format!("{key}:{scope}")) {
+                scope += 1;
+            }
+            row.insert(format!("{key}:{scope}"), later);
+        }
+    }
+}
+
 /// Record on `row` what the unnamed `part` of triple `triple_idx` matched.
 ///
 /// A named variable is a binding, so it already tells two matches apart. An
@@ -408,5 +431,16 @@ mod tests {
         assert!(!trail_contains_edge(&r1, "col", "x", "L", "y", "p1"));
         strip_hidden(&mut r1);
         assert!(edge_id(&r1, "r").is_none());
+    }
+
+    #[test]
+    fn a_later_unnamed_binding_does_not_overwrite_an_earlier_one() {
+        let mut input = BindingRow::new();
+        bind_unnamed(&mut input, 0, Unnamed::Source, "a");
+        let mut row = input.clone();
+        bind_unnamed(&mut row, 0, Unnamed::Source, "b");
+        keep_earlier_unnamed(&input, &mut row);
+        assert!(input.iter().all(|(key, value)| row.get(key) == Some(value)));
+        assert_eq!(row.len(), 2);
     }
 }
