@@ -430,8 +430,9 @@ fn surface_kv_delete_error(error: crate::Error, tenant_id: TenantId) -> crate::E
     }
 }
 
-/// Outside a transaction: remove the target's rows of `delete`, then record
-/// tombstones only once DP deletion succeeds, and return the combined count.
+/// Outside a transaction: record the tombstones of `delete`, then remove the
+/// target's rows, and return the combined count. The tombstones go first, so a
+/// failure between the two leaves no source row showing through a deleted key.
 pub(super) async fn apply_kv_clone_delete(
     state: &SharedState,
     task: &PhysicalTask,
@@ -443,15 +444,15 @@ pub(super) async fn apply_kv_clone_delete(
         target_collection,
         tombstones,
     } = delete;
+    record_kv_tombstones(
+        state,
+        task.tenant_id,
+        task.database_id,
+        &target_collection,
+        tombstones,
+    )
+    .await?;
     let Some(narrowed) = narrowed else {
-        record_kv_tombstones(
-            state,
-            task.tenant_id,
-            task.database_id,
-            &target_collection,
-            tombstones,
-        )
-        .await?;
         return Ok(synthetic_affected_response(
             state.next_request_id(),
             crate::types::Lsn::new(0),
@@ -476,14 +477,6 @@ pub(super) async fn apply_kv_clone_delete(
         payload_or_typed_error(resp).map_err(|e| surface_kv_delete_error(e, task.tenant_id))?;
     let dispatched = require_affected_count(&payload)
         .map_err(|e| write_err(format!("clone kv delete count: {e}")))?;
-    record_kv_tombstones(
-        state,
-        task.tenant_id,
-        task.database_id,
-        &target_collection,
-        tombstones,
-    )
-    .await?;
     Ok(synthetic_affected_response(
         state.next_request_id(),
         watermark_lsn,
