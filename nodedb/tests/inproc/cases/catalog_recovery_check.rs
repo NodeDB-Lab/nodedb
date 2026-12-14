@@ -485,6 +485,7 @@ async fn credential_ghost_refuses_startup() {
             password_changed_at: 0,
             default_database_id: 0,
             accessible_databases: vec![],
+            superuser_since: 0,
         };
         cat.put_user(&stored_user).unwrap();
         // writer and catalog dropped here — redb file is unlocked.

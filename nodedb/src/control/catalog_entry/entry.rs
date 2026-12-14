@@ -765,4 +765,15 @@ pub enum CatalogEntry {
     },
     /// `EMERGENCY UNLOCK` of a persisted lockdown. Removes the row on every node.
     ClearEmergencyLockdown,
+    /// The recovery key an `EMERGENCY UNLOCK WITH KEY` checks. The entry holds
+    /// the Argon2id hash. The key is never replicated.
+    PutRecoveryKey {
+        hash: String,
+        set_by: String,
+        /// Frozen at propose time, so every replica holds the same instant.
+        set_at_ms: u64,
+    },
+    /// Removes the recovery key on every node. A successful unlock with the
+    /// key proposes it, so the key works once.
+    ClearRecoveryKey,
 }

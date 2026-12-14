@@ -10,7 +10,7 @@ use super::super::super::time::now_secs;
 use super::super::hash::{
     compute_scram_salted_password, generate_scram_salt, hash_password_argon2,
 };
-use super::super::record::UserRecord;
+use super::super::record::{UserRecord, superuser_since_after};
 use super::core::{
     CredentialStore, PasswordPrincipal, read_lock, validate_password_assignment, write_lock,
 };
@@ -69,6 +69,7 @@ impl CredentialStore {
             password_changed_at: now,
             default_database_id: 0,
             accessible_databases: vec![],
+            superuser_since: superuser_since_after(false, is_superuser, 0, now),
         };
 
         // create_user: no open sessions to invalidate — no invalidation reason.
@@ -118,6 +119,7 @@ impl CredentialStore {
             password_changed_at: now,
             default_database_id: 0,
             accessible_databases,
+            superuser_since: superuser_since_after(false, is_superuser, 0, now),
         };
 
         // Service-account creation: no open sessions — no invalidation reason.
@@ -268,7 +270,10 @@ impl CredentialStore {
             .ok_or_else(|| crate::Error::BadRequest {
                 detail: format!("user '{username}' not found"),
             })?;
+        let was = record.is_superuser;
         record.is_superuser = roles.contains(&Role::Superuser);
+        record.superuser_since =
+            superuser_since_after(was, record.is_superuser, record.superuser_since, now_secs());
         record.roles = roles;
         self.commit_user_mutation(record, Some(SessionInvalidationReason::RoleAltered))?;
         Ok(())
@@ -286,6 +291,12 @@ impl CredentialStore {
         if !record.roles.contains(&role) {
             record.roles.push(role.clone());
             if matches!(role, Role::Superuser) {
+                record.superuser_since = superuser_since_after(
+                    record.is_superuser,
+                    true,
+                    record.superuser_since,
+                    now_secs(),
+                );
                 record.is_superuser = true;
             }
         }
@@ -305,6 +316,7 @@ impl CredentialStore {
         record.roles.retain(|r| r != role);
         if matches!(role, Role::Superuser) {
             record.is_superuser = false;
+            record.superuser_since = 0;
         }
         self.commit_user_mutation(record, Some(SessionInvalidationReason::RoleRevoked))?;
         Ok(())

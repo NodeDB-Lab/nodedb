@@ -99,6 +99,7 @@ impl CredentialStore {
                 password_changed_at: now,
                 default_database_id: 0,
                 accessible_databases: vec![],
+                superuser_since: 0,
             };
             self.persist_new_user_with_next_id(&mut record, following_user_id)?;
             *next_user_id = following_user_id;
@@ -200,6 +201,7 @@ impl CredentialStore {
             password_changed_at: now,
             default_database_id: 0,
             accessible_databases: vec![],
+            superuser_since: 0,
         };
         self.persist_new_user_with_next_id(&mut record, following_user_id)?;
         *next_user_id = following_user_id;

@@ -308,6 +308,12 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             set_at_ms,
         } => super::emergency::put(reason, set_by, *set_at_ms, catalog),
         CatalogEntry::ClearEmergencyLockdown => super::emergency::clear(catalog),
+        CatalogEntry::PutRecoveryKey {
+            hash,
+            set_by,
+            set_at_ms,
+        } => super::emergency::put_recovery_key(hash, set_by, *set_at_ms, catalog),
+        CatalogEntry::ClearRecoveryKey => super::emergency::clear_recovery_key(catalog),
         CatalogEntry::PutTenantQuota {
             db_id,
             tenant_id,

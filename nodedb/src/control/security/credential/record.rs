@@ -70,6 +70,24 @@ pub struct UserRecord {
     /// `_system.database_grants`). For service accounts: authoritative. Empty
     /// reads as `[DatabaseId::DEFAULT]` at auth time.
     pub accessible_databases: Vec<DatabaseId>,
+    /// Unix seconds when the user became a superuser, `0` when unknown.
+    pub superuser_since: u64,
+}
+
+/// The `superuser_since` of a record after its superuser flag moved from
+/// `was` to `is`. A user who becomes a superuser starts at `now`. A user who
+/// stays one keeps the start it had, `0` included. A user who stops is `0`.
+pub(in crate::control::security::credential) fn superuser_since_after(
+    was: bool,
+    is: bool,
+    previous: u64,
+    now: u64,
+) -> u64 {
+    match (was, is) {
+        (_, false) => 0,
+        (true, true) => previous,
+        (false, true) => now,
+    }
 }
 
 impl UserRecord {
@@ -96,6 +114,7 @@ impl UserRecord {
                 .iter()
                 .map(|id| id.as_u64())
                 .collect(),
+            superuser_since: self.superuser_since,
         }
     }
 
@@ -128,6 +147,7 @@ impl UserRecord {
             default_database_id: s.default_database_id,
             accessible_databases,
             roles,
+            superuser_since: s.superuser_since,
         }
     }
 }

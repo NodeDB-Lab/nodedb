@@ -512,6 +512,7 @@ mod tests {
                 password_changed_at: 1,
                 default_database_id: 0,
                 accessible_databases: vec![],
+                superuser_since: 0,
             })
             .expect("seed persisted regular user");
         drop(catalog);
@@ -557,6 +558,7 @@ mod tests {
                 password_changed_at: 1,
                 default_database_id: 0,
                 accessible_databases: vec![],
+                superuser_since: 0,
             })
             .expect("seed regular user with empty password hash");
         drop(catalog);
@@ -593,6 +595,7 @@ mod tests {
                 password_changed_at: 1,
                 default_database_id: 0,
                 accessible_databases: vec![],
+                superuser_since: 0,
             })
             .expect("seed persisted service account");
         drop(catalog);

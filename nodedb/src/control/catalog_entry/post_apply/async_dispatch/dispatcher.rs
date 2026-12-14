@@ -410,6 +410,8 @@ pub async fn run_post_apply_async_side_effects(
         | CatalogEntry::DeleteTenantQuota { .. }
         | CatalogEntry::PutEmergencyLockdown { .. }
         | CatalogEntry::ClearEmergencyLockdown
+        | CatalogEntry::PutRecoveryKey { .. }
+        | CatalogEntry::ClearRecoveryKey
         | CatalogEntry::PutScopeQuota(_)
         | CatalogEntry::DeleteScopeQuota { .. }
         // Registry install happens in `sync.rs`.

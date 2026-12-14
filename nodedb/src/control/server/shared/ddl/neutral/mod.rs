@@ -34,6 +34,7 @@ mod declared_typmod;
 pub mod deferred_effects;
 pub mod dsl;
 pub mod emergency_ddl;
+pub mod emergency_recovery;
 pub mod emergency_status;
 pub mod estimate_count;
 mod event_targets;

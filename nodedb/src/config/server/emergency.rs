@@ -16,6 +16,15 @@
 //! break_glass_max_failures = 5
 //! # Operations that need a second superuser.
 //! two_party_require_for = ["EMERGENCY LOCKDOWN", "IMPERSONATE", "DROP TENANT"]
+//! # Two-person mode turns on once this is true AND two eligible superusers exist.
+//! require_two_superusers = false
+//! superuser_cooling_hours = 24
+//! # "superuser" or "superuser+recovery_key".
+//! unlock_requires = "superuser"
+//! recovery_min_lock_secs = 0
+//! recovery_distinct_actor = false
+//! recovery_key_max_age_days = 0
+//! recovery_require_second_approver = false
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +43,19 @@ pub enum LockdownDefaultMode {
     Persist,
     /// Held in the memory of one node.
     Transient,
+}
+
+/// What a plain `EMERGENCY UNLOCK` needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnlockRequires {
+    /// A superuser login.
+    #[default]
+    #[serde(rename = "superuser")]
+    Superuser,
+    /// A superuser login and the recovery key. Plain `EMERGENCY UNLOCK` is
+    /// refused.
+    #[serde(rename = "superuser+recovery_key")]
+    SuperuserAndRecoveryKey,
 }
 
 /// The `[emergency]` section.
@@ -55,6 +77,32 @@ pub struct EmergencySettings {
     /// Operations that need two superusers.
     #[serde(default = "default_two_party_require_for")]
     pub two_party_require_for: Vec<String>,
+    /// Turns on two-person mode once two eligible superusers exist. With one
+    /// eligible superuser the node starts, warns, and stays in one-person mode.
+    #[serde(default)]
+    pub require_two_superusers: bool,
+    /// Hours a new or promoted superuser stays pending while two-person mode
+    /// is on. A pending superuser has full powers and does not count as
+    /// eligible.
+    #[serde(default = "default_superuser_cooling_hours")]
+    pub superuser_cooling_hours: u32,
+    /// What a plain `EMERGENCY UNLOCK` needs.
+    #[serde(default)]
+    pub unlock_requires: UnlockRequires,
+    /// Seconds a lockdown must last before the recovery key unlocks it.
+    #[serde(default)]
+    pub recovery_min_lock_secs: u64,
+    /// The recovery key must come from a superuser other than the one who set
+    /// the lockdown. Skipped with fewer than two eligible superusers.
+    #[serde(default)]
+    pub recovery_distinct_actor: bool,
+    /// Days after which a recovery key stops working. `0` means no limit.
+    #[serde(default)]
+    pub recovery_key_max_age_days: u32,
+    /// A second eligible superuser must approve a recovery key unlock.
+    /// Skipped with fewer than two eligible superusers.
+    #[serde(default)]
+    pub recovery_require_second_approver: bool,
 }
 
 fn default_break_glass_allow_from() -> Vec<String> {
@@ -63,6 +111,10 @@ fn default_break_glass_allow_from() -> Vec<String> {
 
 fn default_break_glass_max_failures() -> u32 {
     5
+}
+
+fn default_superuser_cooling_hours() -> u32 {
+    24
 }
 
 fn default_two_party_require_for() -> Vec<String> {
@@ -81,6 +133,13 @@ impl Default for EmergencySettings {
             break_glass_allow_from: default_break_glass_allow_from(),
             break_glass_max_failures: default_break_glass_max_failures(),
             two_party_require_for: default_two_party_require_for(),
+            require_two_superusers: false,
+            superuser_cooling_hours: default_superuser_cooling_hours(),
+            unlock_requires: UnlockRequires::default(),
+            recovery_min_lock_secs: 0,
+            recovery_distinct_actor: false,
+            recovery_key_max_age_days: 0,
+            recovery_require_second_approver: false,
         }
     }
 }
@@ -177,6 +236,20 @@ mod tests {
             ..Default::default()
         };
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn unlock_requires_parses_both_forms() {
+        let plain: EmergencySettings =
+            toml::from_str("unlock_requires = \"superuser\"").expect("p");
+        assert_eq!(plain.unlock_requires, UnlockRequires::Superuser);
+        let keyed: EmergencySettings =
+            toml::from_str("unlock_requires = \"superuser+recovery_key\"").expect("p");
+        assert_eq!(
+            keyed.unlock_requires,
+            UnlockRequires::SuperuserAndRecoveryKey
+        );
+        assert!(toml::from_str::<EmergencySettings>("unlock_requires = \"anyone\"").is_err());
     }
 
     #[test]

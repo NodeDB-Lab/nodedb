@@ -177,6 +177,7 @@ mod tests {
             password_changed_at: 0,
             default_database_id: 0,
             accessible_databases: Vec::new(),
+            superuser_since: 0,
         };
         let mut mismatched_admin = admin.clone();
         mismatched_admin.tenant_id = 11;

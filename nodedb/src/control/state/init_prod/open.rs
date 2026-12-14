@@ -220,6 +220,7 @@ impl SharedState {
             },
         })?;
 
+        crate::control::security::emergency_latch::refresh_enrollment(&state, true);
         if state.emergency.boot_override() {
             state.audit_record(
                 crate::control::security::audit::AuditEvent::AdminAction,

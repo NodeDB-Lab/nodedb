@@ -78,6 +78,8 @@ impl CatalogEntry {
             Self::DeleteDatabaseQuota { .. } => "delete_database_quota",
             Self::PutEmergencyLockdown { .. } => "put_emergency_lockdown",
             Self::ClearEmergencyLockdown => "clear_emergency_lockdown",
+            Self::PutRecoveryKey { .. } => "put_recovery_key",
+            Self::ClearRecoveryKey => "clear_recovery_key",
             Self::PutTenantQuota { .. } => "put_tenant_quota",
             Self::DeleteTenantQuota { .. } => "delete_tenant_quota",
             Self::PutScopeQuota(_) => "put_scope_quota",

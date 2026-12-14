@@ -17,6 +17,7 @@ use super::super::super::time::now_secs;
 use super::super::hash::{
     compute_scram_salted_password, generate_scram_salt, hash_password_argon2,
 };
+use super::super::record::superuser_since_after;
 use super::core::{CredentialStore, PasswordPrincipal, read_lock, validate_password_assignment};
 
 impl CredentialStore {
@@ -65,6 +66,7 @@ impl CredentialStore {
             password_changed_at: now,
             default_database_id: 0,
             accessible_databases: vec![],
+            superuser_since: superuser_since_after(false, is_superuser, 0, now),
         })
     }
 
@@ -79,6 +81,7 @@ impl CredentialStore {
     ) -> crate::Result<StoredUser> {
         let user_id = self.alloc_user_id()?;
         let now = now_secs();
+        let is_superuser = roles.contains(&Role::Superuser);
         Ok(StoredUser {
             user_id,
             username: name.to_string(),
@@ -86,7 +89,7 @@ impl CredentialStore {
             password_hash: String::new(),
             scram_salt: Vec::new(),
             scram_salted_password: Vec::new(),
-            is_superuser: roles.contains(&Role::Superuser),
+            is_superuser,
             roles: roles.iter().map(|r| r.to_string()).collect(),
             is_active: true,
             is_service_account: true,
@@ -100,6 +103,7 @@ impl CredentialStore {
                 .iter()
                 .map(|database_id| database_id.as_u64())
                 .collect(),
+            superuser_since: superuser_since_after(false, is_superuser, 0, now),
         })
     }
 
@@ -127,7 +131,10 @@ impl CredentialStore {
             base.password_changed_at = now_secs();
         }
         if let Some(roles) = new_roles {
+            let was = base.is_superuser;
             base.is_superuser = roles.contains(&Role::Superuser);
+            base.superuser_since =
+                superuser_since_after(was, base.is_superuser, base.superuser_since, now_secs());
             base.roles = roles.iter().map(|r| r.to_string()).collect();
         }
         base.updated_at = now_secs();
