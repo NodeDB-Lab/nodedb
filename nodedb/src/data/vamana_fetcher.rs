@@ -157,19 +157,17 @@ impl IoUringNodeFetcher {
             return;
         };
 
-        if result >= 0 {
-            if let Some((expected, _)) = vector_buffer_sizes(self.layout.dim) {
-                let actual = result as usize;
-                if actual >= expected {
-                    let floats = decode_f32_le(
-                        // SAFETY: io_uring wrote `actual` bytes into buf_pool[slot].
-                        // We only decode `expected` bytes (dim * 4).
-                        unsafe { self.buf_pool[slot].as_slice(expected) },
-                        self.layout.dim as usize,
-                    );
-                    self.completed.insert(node_idx, floats);
-                }
-            }
+        if result >= 0
+            && let Some((expected, _)) = vector_buffer_sizes(self.layout.dim)
+            && (result as usize) >= expected
+        {
+            let floats = decode_f32_le(
+                // SAFETY: io_uring wrote `result` bytes into buf_pool[slot].
+                // We only decode `expected` bytes (dim * 4).
+                unsafe { self.buf_pool[slot].as_slice(expected) },
+                self.layout.dim as usize,
+            );
+            self.completed.insert(node_idx, floats);
         }
         // Return pool slot regardless of success/failure.
         self.free_bufs.push(slot);
@@ -377,12 +375,14 @@ impl NodeFetcher for IoUringNodeFetcher {
 }
 
 /// Returns `(needed_bytes, aligned_buf_size)` for `dim` `f32` elements, or
-/// `None` if `dim * 4` or alignment overflows.
+/// `None` if `dim * 4`, alignment, or io_uring `i32`/`u32` byte bounds overflow.
 #[inline]
 fn vector_buffer_sizes(dim: u32) -> Option<(usize, usize)> {
     let needed = (dim as usize).checked_mul(4)?;
+    i32::try_from(needed).ok()?;
     let align_mask = ALIGNMENT - 1;
     let buf_size = needed.checked_add(align_mask)? & !align_mask;
+    u32::try_from(buf_size).ok()?;
     Some((needed, buf_size))
 }
 
@@ -669,6 +669,7 @@ mod tests {
 
     #[test]
     fn vector_buffer_sizes_rejects_overflow() {
+        assert!(vector_buffer_sizes((i32::MAX as u32 / 4) + 1).is_none());
         assert!(vector_buffer_sizes(u32::MAX).is_none());
         let (needed, aligned) = vector_buffer_sizes(4).unwrap();
         assert_eq!(needed, 16);
