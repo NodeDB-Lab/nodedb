@@ -13,6 +13,7 @@ use nodedb_types::value::Value;
 
 use crate::error::StrictError;
 
+mod layout;
 #[path = "decode/value.rs"]
 mod value_decode;
 use value_decode::{decode_fixed_value, decode_variable_value};
@@ -117,7 +118,16 @@ impl TupleDecoder {
     /// Check whether column `col_idx` is null in the given tuple.
     pub fn is_null(&self, tuple: &[u8], col_idx: usize) -> Result<bool, StrictError> {
         self.check_bounds(col_idx)?;
-        self.check_min_size(tuple)?;
+        self.is_null_with_header(tuple, col_idx, self.header_size)
+    }
+
+    fn is_null_with_header(
+        &self,
+        tuple: &[u8],
+        col_idx: usize,
+        header_size: usize,
+    ) -> Result<bool, StrictError> {
+        self.check_min_size_with_header(tuple, header_size)?;
 
         let bitmap_offset = 9usize
             .checked_add(col_idx / 8)
@@ -143,7 +153,16 @@ impl TupleDecoder {
         col_idx: usize,
     ) -> Result<Option<&'a [u8]>, StrictError> {
         self.check_bounds(col_idx)?;
-        self.check_min_size(tuple)?;
+        self.extract_fixed_raw_with_header(tuple, col_idx, self.header_size)
+    }
+
+    fn extract_fixed_raw_with_header<'a>(
+        &self,
+        tuple: &'a [u8],
+        col_idx: usize,
+        header_size: usize,
+    ) -> Result<Option<&'a [u8]>, StrictError> {
+        self.check_min_size_with_header(tuple, header_size)?;
 
         if self.is_null_unchecked(tuple, col_idx) {
             return Ok(None);
@@ -161,7 +180,7 @@ impl TupleDecoder {
                 column: self.schema.columns[col_idx].name.clone(),
                 expected: self.schema.columns[col_idx].column_type,
             })?;
-        let start = self.checked_layout_add(self.header_size, offset)?;
+        let start = self.checked_layout_add(header_size, offset)?;
         let end = self.checked_layout_add(start, size)?;
         let raw = tuple.get(start..end).ok_or(StrictError::TruncatedTuple {
             expected: end,
@@ -180,7 +199,24 @@ impl TupleDecoder {
         col_idx: usize,
     ) -> Result<Option<&'a [u8]>, StrictError> {
         self.check_bounds(col_idx)?;
-        self.check_min_size(tuple)?;
+        self.extract_variable_raw_with_layout(
+            tuple,
+            col_idx,
+            self.header_size,
+            self.fixed_section_size,
+            self.var_count,
+        )
+    }
+
+    fn extract_variable_raw_with_layout<'a>(
+        &self,
+        tuple: &'a [u8],
+        col_idx: usize,
+        header_size: usize,
+        fixed_section_size: usize,
+        var_count: usize,
+    ) -> Result<Option<&'a [u8]>, StrictError> {
+        self.check_min_size_with_header(tuple, header_size)?;
 
         if self.is_null_unchecked(tuple, col_idx) {
             return Ok(None);
@@ -191,7 +227,7 @@ impl TupleDecoder {
             expected: self.schema.columns[col_idx].column_type,
         })?;
 
-        let table_start = self.checked_layout_add(self.header_size, self.fixed_section_size)?;
+        let table_start = self.checked_layout_add(header_size, fixed_section_size)?;
         let entry_offset = var_idx
             .checked_mul(4)
             .ok_or_else(|| self.corrupt_layout())?;
@@ -215,8 +251,7 @@ impl TupleDecoder {
         let next_offset =
             u32::from_le_bytes(next_entry.try_into().map_err(|_| self.corrupt_layout())?);
 
-        let table_entries = self
-            .var_count
+        let table_entries = var_count
             .checked_add(1)
             .and_then(|count| count.checked_mul(4))
             .ok_or_else(|| self.corrupt_layout())?;
@@ -247,8 +282,24 @@ impl TupleDecoder {
     /// `extract_fixed_raw` / `extract_variable_raw` to avoid `Value` allocation.
     pub fn extract_value(&self, tuple: &[u8], col_idx: usize) -> Result<Value, StrictError> {
         self.check_bounds(col_idx)?;
+        self.extract_value_with_layout(
+            tuple,
+            col_idx,
+            self.header_size,
+            self.fixed_section_size,
+            self.var_count,
+        )
+    }
 
-        if self.is_null(tuple, col_idx)? {
+    fn extract_value_with_layout(
+        &self,
+        tuple: &[u8],
+        col_idx: usize,
+        header_size: usize,
+        fixed_section_size: usize,
+        var_count: usize,
+    ) -> Result<Value, StrictError> {
+        if self.is_null_with_header(tuple, col_idx, header_size)? {
             return Ok(Value::Null);
         }
 
@@ -256,19 +307,25 @@ impl TupleDecoder {
 
         if col.column_type.fixed_size().is_some() {
             let raw = self
-                .extract_fixed_raw(tuple, col_idx)?
+                .extract_fixed_raw_with_header(tuple, col_idx, header_size)?
                 .ok_or(StrictError::TypeMismatch {
                     column: col.name.clone(),
                     expected: col.column_type,
                 })?;
             Ok(decode_fixed_value(&col.column_type, raw))
         } else {
-            let raw =
-                self.extract_variable_raw(tuple, col_idx)?
-                    .ok_or(StrictError::TypeMismatch {
-                        column: col.name.clone(),
-                        expected: col.column_type,
-                    })?;
+            let raw = self
+                .extract_variable_raw_with_layout(
+                    tuple,
+                    col_idx,
+                    header_size,
+                    fixed_section_size,
+                    var_count,
+                )?
+                .ok_or(StrictError::TypeMismatch {
+                    column: col.name.clone(),
+                    expected: col.column_type,
+                })?;
             decode_variable_value(&col.column_type, raw)
         }
     }
@@ -328,7 +385,18 @@ impl TupleDecoder {
             return Ok(value);
         }
 
-        self.extract_value(tuple, col_idx)
+        if old_col_count >= self.schema.columns.len() {
+            return self.extract_value_with_layout(
+                tuple,
+                col_idx,
+                self.header_size,
+                self.fixed_section_size,
+                self.var_count,
+            );
+        }
+
+        let (header_size, fixed_section_size, var_count) = self.prefix_layout(old_col_count)?;
+        self.extract_value_with_layout(tuple, col_idx, header_size, fixed_section_size, var_count)
     }
 
     /// Access the schema this decoder was built for.
@@ -406,48 +474,6 @@ impl TupleDecoder {
             })
         } else {
             Ok(())
-        }
-    }
-
-    fn check_min_size(&self, tuple: &[u8]) -> Result<(), StrictError> {
-        if !self.layout_valid {
-            return Err(self.corrupt_layout());
-        }
-        let min = self.header_size;
-        if tuple.len() < min {
-            Err(StrictError::TruncatedTuple {
-                expected: min,
-                got: tuple.len(),
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    fn is_null_unchecked(&self, tuple: &[u8], col_idx: usize) -> bool {
-        let bitmap_offset = 9usize.checked_add(col_idx / 8);
-        let bitmap_byte = bitmap_offset
-            .and_then(|offset| tuple.get(offset))
-            .copied()
-            .unwrap_or(0);
-        bitmap_byte & (1 << (col_idx % 8)) != 0
-    }
-
-    fn checked_layout_add(&self, start: usize, len: usize) -> Result<usize, StrictError> {
-        start.checked_add(len).ok_or_else(|| self.corrupt_layout())
-    }
-
-    fn corrupt_layout(&self) -> StrictError {
-        StrictError::CorruptOffset {
-            offset: u32::MAX,
-            len: 0,
-        }
-    }
-
-    fn corrupt_offset(&self, offset: u32, tuple_len: usize) -> StrictError {
-        StrictError::CorruptOffset {
-            offset,
-            len: tuple_len,
         }
     }
 }
@@ -977,6 +1003,74 @@ mod tests {
             val,
             Value::Null,
             "nullable column without default must be null"
+        );
+    }
+
+    #[test]
+    fn versioned_reads_old_variable_and_fixed_columns_after_alter() {
+        let mut schema = base_schema(); // [id: Integer, name: String]
+        let tuple = base_tuple(); // written at V1 (2 cols)
+
+        // Append both a fixed column and a variable-length column.
+        let mut score = ColumnDef::nullable("score", ColumnType::Int64);
+        score.added_at_version = 2;
+        score.default = Some("42".into());
+        schema.columns.push(score);
+
+        let mut tag = ColumnDef::nullable("tag", ColumnType::String);
+        tag.added_at_version = 2;
+        tag.default = Some("'v2'".into());
+        schema.columns.push(tag);
+        schema.version = 2;
+
+        let decoder = TupleDecoder::new(&schema);
+        assert_eq!(
+            decoder.extract_value_versioned(&tuple, 0, 2).unwrap(),
+            Value::Integer(7)
+        );
+        assert_eq!(
+            decoder.extract_value_versioned(&tuple, 1, 2).unwrap(),
+            Value::String("Alice".into())
+        );
+        assert_eq!(
+            decoder.extract_value_versioned(&tuple, 2, 2).unwrap(),
+            Value::Integer(42)
+        );
+        assert_eq!(
+            decoder.extract_value_versioned(&tuple, 3, 2).unwrap(),
+            Value::String("v2".into())
+        );
+    }
+
+    #[test]
+    fn versioned_reads_across_null_bitmap_byte_boundary() {
+        let old_cols: Vec<ColumnDef> = (0..8)
+            .map(|i| ColumnDef::required(format!("c{i}"), ColumnType::Int64))
+            .collect();
+        let old_schema = StrictSchema::new(old_cols.clone()).expect("old schema");
+        let old_vals: Vec<Value> = (0..8).map(Value::Integer).collect();
+        let tuple = crate::TupleEncoder::new(&old_schema)
+            .encode(&old_vals)
+            .expect("encode old tuple");
+
+        let mut new_cols = old_cols;
+        let mut c8 = ColumnDef::nullable("c8", ColumnType::Int64);
+        c8.added_at_version = 2;
+        c8.default = Some("99".into());
+        new_cols.push(c8);
+        let mut new_schema = StrictSchema::new(new_cols).expect("new schema");
+        new_schema.version = 2;
+
+        let decoder = TupleDecoder::new(&new_schema);
+        for i in 0..8 {
+            assert_eq!(
+                decoder.extract_value_versioned(&tuple, i, 8).unwrap(),
+                Value::Integer(i as i64)
+            );
+        }
+        assert_eq!(
+            decoder.extract_value_versioned(&tuple, 8, 8).unwrap(),
+            Value::Integer(99)
         );
     }
 }
