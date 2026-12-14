@@ -5,7 +5,7 @@
 //! Separates the enforcement lifecycle into two steps that bracket execution:
 //!
 //! 1. [`WasmQuotaEnforcer::check`] — pre-flight before WASM runs. Rejects if the
-//!    tenant has hit their invocation count limit.
+//!    tenant has hit their invocation count or fuel quota.
 //! 2. [`WasmQuotaEnforcer::record`] — post-execution after wasmtime returns. Records
 //!    actual fuel consumed and rejects if the cumulative fuel quota is exceeded.
 //!
@@ -67,24 +67,35 @@ impl WasmQuotaEnforcer {
 
     /// Pre-flight check — call this **before** executing WASM.
     ///
-    /// Rejects if the tenant has reached their maximum invocation count.
-    /// Does not modify any counters.
+    /// Rejects if the tenant has reached their maximum invocation count or
+    /// fuel quota. Does not modify any counters.
     pub fn check(&self, tenant_id: u64, function_name: &str) -> crate::Result<()> {
         let limits = self.limits_for(tenant_id);
-        let Some(max_inv) = limits.max_invocations else {
+        if limits.max_invocations.is_none() && limits.max_fuel.is_none() {
             return Ok(());
-        };
+        }
 
         let map = self.usage.lock().unwrap_or_else(|p| p.into_inner());
         let current = map
             .get(&(tenant_id, function_name.to_string()))
-            .map(|u| u.invocations)
-            .unwrap_or(0);
+            .cloned()
+            .unwrap_or_default();
 
-        if current >= max_inv {
+        if let Some(max_inv) = limits.max_invocations
+            && current.invocations >= max_inv
+        {
             return Err(crate::Error::ExecutionLimitExceeded {
                 detail: format!(
                     "WASM UDF '{function_name}' invocation quota ({max_inv}) exceeded for tenant {tenant_id}"
+                ),
+            });
+        }
+        if let Some(max_fuel) = limits.max_fuel
+            && current.fuel_consumed >= max_fuel
+        {
+            return Err(crate::Error::ExecutionLimitExceeded {
+                detail: format!(
+                    "WASM UDF '{function_name}' fuel quota ({max_fuel}) exceeded for tenant {tenant_id}"
                 ),
             });
         }
@@ -95,7 +106,7 @@ impl WasmQuotaEnforcer {
     ///
     /// Records the invocation and fuel consumed. Rejects if the cumulative fuel
     /// quota is exceeded, returning an error that the caller should surface to
-    /// the client (the invocation already happened but will not be billed again).
+    /// the client (the invocation already happened and its usage is recorded).
     pub fn record(
         &self,
         tenant_id: u64,
@@ -109,19 +120,18 @@ impl WasmQuotaEnforcer {
             .entry((tenant_id, function_name.to_string()))
             .or_default();
 
-        if let Some(max_fuel) = limits.max_fuel {
-            let new_total = entry.fuel_consumed.saturating_add(fuel_consumed);
-            if new_total > max_fuel {
-                return Err(crate::Error::ExecutionLimitExceeded {
-                    detail: format!(
-                        "WASM UDF '{function_name}' fuel quota ({max_fuel}) exceeded for tenant {tenant_id}"
-                    ),
-                });
-            }
-        }
+        entry.invocations = entry.invocations.saturating_add(1);
+        entry.fuel_consumed = entry.fuel_consumed.saturating_add(fuel_consumed);
 
-        entry.invocations += 1;
-        entry.fuel_consumed += fuel_consumed;
+        if let Some(max_fuel) = limits.max_fuel
+            && entry.fuel_consumed > max_fuel
+        {
+            return Err(crate::Error::ExecutionLimitExceeded {
+                detail: format!(
+                    "WASM UDF '{function_name}' fuel quota ({max_fuel}) exceeded for tenant {tenant_id}"
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -274,5 +284,41 @@ mod tests {
         assert!(e.check(1, "f").is_err());
         e.clear();
         assert!(e.check(1, "f").is_ok());
+    }
+
+    #[test]
+    fn fuel_quota_enforced_on_check_without_invocation_limit() {
+        let e = with_limits(None, Some(500));
+        assert!(e.record(1, "f", 500).is_ok());
+        assert!(matches!(
+            e.check(1, "f"),
+            Err(crate::Error::ExecutionLimitExceeded { .. })
+        ));
+
+        let e_both = with_limits(Some(10), Some(500));
+        assert!(matches!(
+            e_both.record(2, "f", 600),
+            Err(crate::Error::ExecutionLimitExceeded { .. })
+        ));
+        assert!(matches!(
+            e_both.check(2, "f"),
+            Err(crate::Error::ExecutionLimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn fuel_rejected_record_updates_invocations_and_fuel() {
+        let e = with_limits(Some(2), Some(500));
+        e.record(1, "f", 300).unwrap();
+        let err = e.record(1, "f", 300).unwrap_err();
+        assert!(matches!(err, crate::Error::ExecutionLimitExceeded { .. }));
+
+        let usage = e.get_usage(1, "f");
+        assert_eq!(usage.invocations, 2);
+        assert_eq!(usage.fuel_consumed, 600);
+        assert!(matches!(
+            e.check(1, "f"),
+            Err(crate::Error::ExecutionLimitExceeded { .. })
+        ));
     }
 }
