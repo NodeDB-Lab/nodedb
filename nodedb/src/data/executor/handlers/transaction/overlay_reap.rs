@@ -129,9 +129,27 @@ impl CoreLoop {
                                 && engine.delete_bitmaps().is_empty()
                                 && engine.next_segment_id() == 1
                         });
-                if still_empty {
-                    self.columnar_engines.remove(&engine_key);
-                    self.recharge_columnar_history(&engine_key);
+                if !still_empty {
+                    continue;
+                }
+                // Another open transaction with staged rows here reads this
+                // engine's schema. It takes over the cleanup.
+                let heir = self
+                    .txn_overlays
+                    .iter()
+                    .find(|(_, overlay)| overlay.stages_collection(&engine_key))
+                    .map(|(id, _)| *id);
+                match heir {
+                    Some(heir) => {
+                        self.txn_created_columnar_engines
+                            .entry(heir)
+                            .or_default()
+                            .insert(engine_key);
+                    }
+                    None => {
+                        self.columnar_engines.remove(&engine_key);
+                        self.recharge_columnar_history(&engine_key);
+                    }
                 }
             }
         }

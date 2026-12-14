@@ -759,6 +759,47 @@ mod txn_created_columnar_engine_tests {
     }
 
     #[test]
+    fn rollback_hands_the_empty_engine_to_another_open_txn_that_staged_into_it() {
+        let (mut core, _dir) = make_core();
+        let task = make_task();
+        let creator = TxnId::new(51);
+        let heir = TxnId::new(52);
+
+        let key = stage_new_collection(&mut core, &task, creator, "shared_new");
+        let same_key = stage_new_collection(&mut core, &task, heir, "shared_new");
+        assert_eq!(key, same_key);
+        assert!(
+            !core
+                .txn_created_columnar_engines
+                .get(&heir)
+                .is_some_and(|s| s.contains(&key)),
+            "only the first txn created the engine"
+        );
+
+        let resp = core.dispatch_meta(&task, TID, &MetaOp::DropTxnOverlay { txn_id: creator });
+        assert_eq!(resp.status, Status::Ok);
+        assert!(
+            core.columnar_engines.contains_key(&key),
+            "the engine another open txn staged into must survive the creator's rollback"
+        );
+        assert!(
+            core.txn_created_columnar_engines
+                .get(&heir)
+                .is_some_and(|s| s.contains(&key)),
+            "the heir takes over the cleanup of the engine"
+        );
+        assert!(!core.txn_created_columnar_engines.contains_key(&creator));
+
+        let resp = core.dispatch_meta(&task, TID, &MetaOp::DropTxnOverlay { txn_id: heir });
+        assert_eq!(resp.status, Status::Ok);
+        assert!(
+            !core.columnar_engines.contains_key(&key),
+            "the heir's rollback drops the still-empty engine"
+        );
+        assert!(!core.txn_created_columnar_engines.contains_key(&heir));
+    }
+
+    #[test]
     fn commit_keeps_the_populated_txn_created_columnar_engine() {
         let (mut core, _dir) = make_core();
         let task = make_task();
