@@ -459,7 +459,10 @@ mod tests {
                 decoded_reshaped.get("key"),
                 Some(&Value::String("k1".into()))
             );
-            assert_eq!(decoded_reshaped.get("pk"), Some(&Value::String("k1".into())));
+            assert_eq!(
+                decoded_reshaped.get("pk"),
+                Some(&Value::String("k1".into()))
+            );
             assert_eq!(decoded_reshaped.get("val"), Some(&expected_val));
         }
     }

@@ -140,7 +140,8 @@ pub(super) fn range_bounds(
     }
     let current_val = order_values.get(pos).and_then(finite_f64);
 
-    let start_idx = range_bound_to_idx(start, pos, len, order_values, current_val, true, ascending)?;
+    let start_idx =
+        range_bound_to_idx(start, pos, len, order_values, current_val, true, ascending)?;
     let end_idx = range_bound_to_idx(end, pos, len, order_values, current_val, false, ascending)?;
     (start_idx <= end_idx).then_some((start_idx, end_idx))
 }

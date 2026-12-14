@@ -1018,7 +1018,11 @@ mod tests {
             Value::Integer(20),
             Value::Integer(10),
         ];
-        let around = frame("range", FrameBound::Preceding(10), FrameBound::Following(10));
+        let around = frame(
+            "range",
+            FrameBound::Preceding(10),
+            FrameBound::Following(10),
+        );
         assert_eq!(
             evaluate_v_frame_bounds(&around, 0, 5, &desc_order, &[], false),
             Some((0, 1))
@@ -1028,7 +1032,11 @@ mod tests {
             Some((1, 3))
         );
 
-        let p_to_p = frame("range", FrameBound::Preceding(20), FrameBound::Preceding(10));
+        let p_to_p = frame(
+            "range",
+            FrameBound::Preceding(20),
+            FrameBound::Preceding(10),
+        );
         assert_eq!(
             evaluate_v_frame_bounds(&p_to_p, 0, 5, &desc_order, &[], false),
             None
@@ -1038,7 +1046,11 @@ mod tests {
             Some((1, 2))
         );
 
-        let f_to_f = frame("range", FrameBound::Following(10), FrameBound::Following(20));
+        let f_to_f = frame(
+            "range",
+            FrameBound::Following(10),
+            FrameBound::Following(20),
+        );
         assert_eq!(
             evaluate_v_frame_bounds(&f_to_f, 1, 5, &desc_order, &[], false),
             Some((2, 3))
