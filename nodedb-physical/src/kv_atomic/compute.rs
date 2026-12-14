@@ -326,15 +326,28 @@ fn swap_string_column(
     encode_map(row, shape)
 }
 
-/// A typed row and its string column, when `current` is a typed row with
-/// one. [`cas`] and [`getset`] address the same column.
+/// A typed row and its string column. `None` for an absent or raw value,
+/// which `CAS` and `GETSET` overwrite. [`cas`] and [`getset`] address the
+/// same column.
+///
+/// A typed row with no string column is a `TypeMismatch`: a raw overwrite
+/// drops every column of the row.
 fn string_column(
     current: Option<&[u8]>,
     pk_column: Option<&str>,
-) -> Option<(TypedRow, String, String)> {
-    let (row, shape) = typed_row_shaped(current?).ok().flatten()?;
-    let (column, text) = target_field(&row, pk_column, column_string)?;
-    Some(((row, shape), column, text))
+) -> Result<Option<(TypedRow, String, String)>, AtomicComputeError> {
+    let Some(bytes) = current else {
+        return Ok(None);
+    };
+    let Some((row, shape)) = typed_row_shaped(bytes)? else {
+        return Ok(None);
+    };
+    let (column, text) = target_field(&row, pk_column, column_string).ok_or_else(|| {
+        AtomicComputeError::TypeMismatch {
+            detail: "row has no string column".into(),
+        }
+    })?;
+    Ok(Some(((row, shape), column, text)))
 }
 
 /// Compute the CAS outcome: whether `expected` matches the current value,
@@ -366,7 +379,7 @@ pub fn cas_with_pk(
             (false, Vec::new())
         });
     };
-    let typed = string_column(current, pk_column);
+    let typed = string_column(current, pk_column)?;
     let column_matches = typed
         .as_ref()
         .is_some_and(|(_, _, text)| *text == String::from_utf8_lossy(expected));
@@ -393,7 +406,7 @@ pub fn getset_with_pk(
     new_value: &[u8],
     pk_column: Option<&str>,
 ) -> Result<Vec<u8>, AtomicComputeError> {
-    match string_column(current, pk_column) {
+    match string_column(current, pk_column)? {
         Some((row, column, _)) => swap_string_column(row, column, new_value),
         None => Ok(new_value.to_vec()),
     }
@@ -721,5 +734,19 @@ mod tests {
             incr_with_pk(Some(&num_row), 1, &pk_typed_shape, Some("id")),
             Err(AtomicComputeError::TypeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn a_typed_row_with_no_string_column_is_not_overwritten() {
+        let current = row(&[("score", Value::Integer(5))]);
+        for result in [
+            getset(Some(&current), b"x").map(|_| ()),
+            cas(Some(&current), &current, b"x").map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(AtomicComputeError::TypeMismatch { .. })
+            ));
+        }
     }
 }
