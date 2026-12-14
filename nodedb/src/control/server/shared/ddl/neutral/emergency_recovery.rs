@@ -328,7 +328,10 @@ mod source_tests {
     #[test]
     fn an_address_outside_every_block_is_refused() {
         let allow = list(&["10.0.0.0/8"]);
-        assert!(!source_allowed(&allow, Some("192.168.1.5".parse().unwrap())));
+        assert!(!source_allowed(
+            &allow,
+            Some("192.168.1.5".parse().unwrap())
+        ));
     }
 
     #[test]

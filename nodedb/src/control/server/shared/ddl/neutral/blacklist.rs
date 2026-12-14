@@ -220,7 +220,14 @@ async fn handle_unblacklist_user(
     }
 
     let user_id = parts[3].trim_matches('\'');
-    lift(state, identity, "user", user_id, Some(format!("user:{user_id}"))).await
+    lift(
+        state,
+        identity,
+        "user",
+        user_id,
+        Some(format!("user:{user_id}")),
+    )
+    .await
 }
 
 /// UNBLACKLIST IP '<addr_or_cidr>'
@@ -256,8 +263,11 @@ async fn lift(
     let removed = match entry_key {
         Some(entry_key) if state.blacklist.contains_key(&entry_key) => {
             // The lift reaches every node.
-            propose_and_apply_async(state, &CatalogEntry::DeleteBlacklistEntry { key: entry_key })
-                .await?;
+            propose_and_apply_async(
+                state,
+                &CatalogEntry::DeleteBlacklistEntry { key: entry_key },
+            )
+            .await?;
             true
         }
         _ => false,
