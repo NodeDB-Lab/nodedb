@@ -384,18 +384,24 @@ const FNV_PRIME: u64 = 1_099_511_628_211;
 /// produce independent bit positions. `m` must be a power of two so the
 /// bitmask `m - 1` is exact.
 fn bloom_bit_pos(value: &str, hash_idx: u32, m: u32) -> usize {
+    if m == 0 {
+        return 0;
+    }
     // Mix the hash index into the seed to produce distinct hash functions.
     let mut hash = FNV_OFFSET ^ (hash_idx as u64).wrapping_mul(FNV_PRIME);
     for byte in value.bytes() {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    // Map to [0, m).  m is always a power of two so (m - 1) is a valid mask.
     (hash as usize) & ((m as usize) - 1)
 }
 
 /// Insert a string value into a `BloomFilter`.
 pub fn bloom_insert(bloom: &mut BloomFilter, value: &str) {
+    let expected_bytes = (bloom.m as usize).div_ceil(8);
+    if bloom.m == 0 || !bloom.m.is_power_of_two() || bloom.bytes.len() < expected_bytes {
+        return;
+    }
     for i in 0..(bloom.k as u32) {
         let bit = bloom_bit_pos(value, i, bloom.m);
         bloom.bytes[bit / 8] |= 1 << (bit % 8);
@@ -411,11 +417,11 @@ pub fn bloom_insert(bloom: &mut BloomFilter, value: &str) {
 /// Returns `false` only when the value is definitely absent.
 /// Returns `true` when it may be present (possible false positive).
 ///
-/// If the byte array is too short for the declared `m`, returns `true`
-/// (conservative: do not incorrectly skip a block).
+/// If `m` is zero, not a power of two, or the byte array is too short for the
+/// declared `m`, returns `true` (conservative: do not incorrectly skip a block).
 pub fn bloom_may_contain(bloom: &BloomFilter, value: &str) -> bool {
     let expected_bytes = (bloom.m as usize).div_ceil(8);
-    if bloom.bytes.len() < expected_bytes {
+    if bloom.m == 0 || !bloom.m.is_power_of_two() || bloom.bytes.len() < expected_bytes {
         // Malformed/truncated bloom — default to "may contain".
         return true;
     }
@@ -845,5 +851,37 @@ mod tests {
             "large but exactly representable value should convert"
         );
         assert_eq!(result.unwrap() as f64, v);
+    }
+
+    #[test]
+    fn bloom_zero_bits_and_truncated_bytes_are_guarded() {
+        assert_eq!(bloom_bit_pos("alpha", 0, 0), 0);
+
+        let mut empty = BloomFilter {
+            k: 3,
+            m: 0,
+            bytes: Vec::new(),
+        };
+        bloom_insert(&mut empty, "alpha");
+        assert!(empty.bytes.is_empty());
+        assert!(bloom_may_contain(&empty, "alpha"));
+
+        let mut non_pow2 = BloomFilter {
+            k: 3,
+            m: 12,
+            bytes: vec![0; 2],
+        };
+        bloom_insert(&mut non_pow2, "alpha");
+        assert_eq!(non_pow2.bytes, vec![0; 2]);
+        assert!(bloom_may_contain(&non_pow2, "alpha"));
+
+        let mut truncated = BloomFilter {
+            k: 3,
+            m: 64,
+            bytes: vec![0; 4],
+        };
+        bloom_insert(&mut truncated, "alpha");
+        assert_eq!(truncated.bytes, vec![0; 4]);
+        assert!(bloom_may_contain(&truncated, "alpha"));
     }
 }

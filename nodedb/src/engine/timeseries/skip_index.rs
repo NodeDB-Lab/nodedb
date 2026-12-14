@@ -205,6 +205,10 @@ impl BloomFilter {
 
     /// Insert a value (as raw bytes).
     pub fn insert(&mut self, value: &[u8]) {
+        let expected_words = self.num_bits.div_ceil(64);
+        if self.num_bits == 0 || self.bits.len() < expected_words {
+            return;
+        }
         let (h1, h2) = double_hash(value);
         for i in 0..self.num_hashes as u64 {
             let bit = (h1.wrapping_add(i.wrapping_mul(h2))) as usize % self.num_bits;
@@ -221,7 +225,14 @@ impl BloomFilter {
     ///
     /// Returns `true` if the value might be present (possible false positive).
     /// Returns `false` if the value is definitely not present.
+    ///
+    /// Returns `true` conservatively when the filter has zero bits or a
+    /// truncated bit vector.
     pub fn might_contain(&self, value: &[u8]) -> bool {
+        let expected_words = self.num_bits.div_ceil(64);
+        if self.num_bits == 0 || self.bits.len() < expected_words {
+            return true;
+        }
         let (h1, h2) = double_hash(value);
         for i in 0..self.num_hashes as u64 {
             let bit = (h1.wrapping_add(i.wrapping_mul(h2))) as usize % self.num_bits;
@@ -403,5 +414,20 @@ mod tests {
         let matching = idx.filter_u64(999_999);
         // Can't assert empty due to FP, but shouldn't match both.
         assert!(matching.len() <= 2);
+    }
+
+    #[test]
+    fn bloom_zero_bits_and_truncated_storage_are_guarded() {
+        let mut zero = BloomFilter::new(0, 7);
+        zero.insert(b"alpha");
+        assert!(zero.might_contain(b"alpha"));
+
+        let mut truncated = BloomFilter {
+            bits: Vec::new(),
+            num_bits: 128,
+            num_hashes: 7,
+        };
+        truncated.insert(b"alpha");
+        assert!(truncated.might_contain(b"alpha"));
     }
 }
