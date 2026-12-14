@@ -8,7 +8,9 @@
 //! handlers carry no pgwire types.
 
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::{
+    BatchOutcome, propose_catalog_batch_async, propose_catalog_entry_async,
+};
 use crate::control::propose_outcome::ProposeOutcome;
 use crate::control::state::SharedState;
 
@@ -29,4 +31,25 @@ pub async fn propose_and_apply_async(
     propose_catalog_entry_async(state, entry)
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))
+}
+
+/// Propose `entries` as one metadata entry, so they commit together or not at
+/// all. One entry takes the single-entry path.
+pub async fn propose_batch_and_apply_async(
+    state: &SharedState,
+    mut entries: Vec<CatalogEntry>,
+) -> Result<ProposeOutcome, DdlError> {
+    if entries.len() == 1
+        && let Some(entry) = entries.pop()
+    {
+        return propose_and_apply_async(state, &entry).await;
+    }
+    let batch = propose_catalog_batch_async(state, move |_| Ok(entries))
+        .await
+        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    match batch.outcome {
+        BatchOutcome::Replicated { log_index } => Ok(ProposeOutcome::Replicated { log_index }),
+        BatchOutcome::Buffered => Ok(ProposeOutcome::Buffered),
+        BatchOutcome::Empty => Err(DdlError::internal("proposed an empty catalog batch")),
+    }
 }

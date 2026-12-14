@@ -15,10 +15,10 @@ use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
 
 use super::strict_schema::{
-    load_strict_collection, persist_schema_change, rename_field, write_schema_back,
+    load_strict_collection, persist_schema_change_with, rename_field, write_schema_back,
 };
 use super::support::{err, status};
-use super::vector_model::move_vector_model_row;
+use super::vector_model::vector_model_move_entries;
 
 /// The key spelling a repair rename of a key column to `new_name` restores,
 /// or `None` when the rename restores nothing. A repair gives a key column
@@ -129,19 +129,17 @@ pub(super) async fn alter_collection_rename_column(
     let mut updated = coll;
     write_schema_back(&mut updated, schema)?;
     rename_field(&mut updated, old_name, &canonical);
-    persist_schema_change(state, &updated).await?;
-
     // The embedding-model row is keyed by column name, so it stays under the
     // old name unless the rename moves it.
-    move_vector_model_row(
+    let companions = vector_model_move_entries(
         state,
         database_id,
         tenant_id.as_u64(),
         name,
         old_name,
         &canonical,
-    )
-    .await?;
+    )?;
+    persist_schema_change_with(state, &updated, companions).await?;
 
     state.audit_record(
         AuditEvent::AdminAction,
