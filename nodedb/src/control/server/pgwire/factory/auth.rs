@@ -26,22 +26,10 @@ impl NodeDbAuthSource {
     pub(super) fn new(credentials: Arc<CredentialStore>, state: Arc<SharedState>) -> Self {
         Self { credentials, state }
     }
-}
 
-impl Debug for NodeDbAuthSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NodeDbAuthSource").finish()
-    }
-}
-
-#[async_trait]
-impl AuthSource for NodeDbAuthSource {
-    async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
-        let username = login.user().unwrap_or("unknown");
-        let source = login.host();
-
-        // Record auth start time for constant-time floor enforcement on all
-        // failure paths (rate-limit, lockout, unknown user).
+    async fn lookup_password(&self, username: &str, source: &str) -> PgWireResult<Password> {
+        // Record auth start time for constant-time floor enforcement on
+        // credential and policy rejection paths.
         let auth_start = std::time::Instant::now();
 
         // Pre-authentication login rate-limit check — consulted before lockout
@@ -150,8 +138,136 @@ impl AuthSource for NodeDbAuthSource {
                         detail: &format!("SCRAM credential lookup rejected for user: {username}"),
                     },
                 );
+                enforce_auth_floor(auth_start).await;
                 Err(PgWireError::InvalidPassword(username.to_owned()))
             }
+        }
+    }
+}
+
+impl Debug for NodeDbAuthSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeDbAuthSource").finish()
+    }
+}
+
+#[async_trait]
+impl AuthSource for NodeDbAuthSource {
+    async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
+        self.lookup_password(login.user().unwrap_or("unknown"), login.host())
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::identity::Role;
+    use crate::control::server::session_auth::AUTH_FLOOR;
+    use crate::types::{DatabaseId, TenantId};
+    use crate::wal::WalManager;
+
+    fn test_auth_source() -> (NodeDbAuthSource, Arc<CredentialStore>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("auth.wal")).expect("open wal"),
+        );
+        let mut store =
+            CredentialStore::open(&dir.path().join("system.redb")).expect("open credentials");
+        store.set_lockout_policy(5, 300, 0);
+        let credentials = Arc::new(store);
+        let (dispatcher, _sides) = Dispatcher::new(1, 8);
+        let state = SharedState::new_with_credentials(
+            dispatcher,
+            wal,
+            Arc::clone(&credentials),
+            false,
+        )
+        .expect("shared state");
+        state.rate_limiter.set_login_capacities(10_000, 10_000);
+        let auth_source = NodeDbAuthSource::new(Arc::clone(&credentials), state);
+        (auth_source, credentials, dir)
+    }
+
+    #[tokio::test]
+    async fn get_password_enforces_auth_floor_for_rejected_scram_lookups() {
+        let (auth_source, credentials, _dir) = test_auth_source();
+
+        credentials
+            .create_user(
+                "inactive_user",
+                "secret-pw-1",
+                TenantId::new(1),
+                vec![Role::ReadWrite],
+            )
+            .expect("create inactive_user");
+        let mut inactive = credentials
+            .stored_user("inactive_user")
+            .expect("get inactive_user");
+        inactive.is_active = false;
+        credentials
+            .catalog()
+            .put_user(&inactive)
+            .expect("persist inactive user");
+        credentials.install_replicated_user(&inactive, None);
+
+        credentials
+            .create_user(
+                "expired_user",
+                "secret-pw-2",
+                TenantId::new(1),
+                vec![Role::ReadWrite],
+            )
+            .expect("create expired_user");
+        credentials
+            .set_password_expires_at("expired_user", 1)
+            .expect("expire password");
+
+        credentials
+            .create_user(
+                "must_change_user",
+                "secret-pw-3",
+                TenantId::new(1),
+                vec![Role::ReadWrite],
+            )
+            .expect("create must_change_user");
+        credentials
+            .set_must_change_password("must_change_user", true)
+            .expect("require password change");
+
+        credentials
+            .create_service_account(
+                "svc_user",
+                TenantId::new(1),
+                vec![Role::ReadOnly],
+                vec![DatabaseId::DEFAULT],
+            )
+            .expect("create service account");
+
+        for username in [
+            "unknown_user",
+            "inactive_user",
+            "expired_user",
+            "must_change_user",
+            "svc_user",
+        ] {
+            let started = Instant::now();
+            let err = auth_source
+                .lookup_password(username, "127.0.0.1:54321")
+                .await
+                .expect_err("rejected lookup must fail");
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(err, PgWireError::InvalidPassword(ref u) if u == username),
+                "expected InvalidPassword({username}), got {err:?}"
+            );
+            assert!(
+                elapsed >= AUTH_FLOOR,
+                "rejected SCRAM lookup for {username} took {elapsed:?} < {AUTH_FLOOR:?}"
+            );
         }
     }
 }
