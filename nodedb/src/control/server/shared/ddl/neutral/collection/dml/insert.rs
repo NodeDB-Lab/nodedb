@@ -16,9 +16,9 @@ use crate::control::state::SharedState;
 use super::indexed_vector_fields::indexed_vector_fields;
 use super::insert_row::prepare_insert_row;
 use super::insert_vectors::{RowVectorCtx, insert_row_vectors};
-use super::parse::ParsedInsert;
 #[cfg(test)]
 use super::parse::parse_write_statement;
+use super::parse::{ParsedInsert, extract_vector_fields};
 use super::parse::{
     authorize_write_target, parse_write_statement_with_encoding, plan_and_dispatch,
     rows_to_insert_sqls,
@@ -58,12 +58,19 @@ pub async fn insert_document(
         return Some(Err(error));
     }
 
-    // A heterogeneous object-literal write (which splits into several batches)
-    // or a write that fires a BEFORE, INSTEAD OF or SYNC AFTER body runs in
+    // A heterogeneous object-literal write (which splits into several batches),
+    // a write with a separate vector insert, or a write that fires a BEFORE, INSTEAD OF or SYNC AFTER body runs in
     // an implicit transaction so all batches and bodies commit or roll back
     // atomically.
+    // A row with a vector the document write does not index takes a second
+    // write, which must commit or roll back with the row.
+    let needs_vector_write = match has_unindexed_vector(state, identity, database_id, &parsed) {
+        Ok(found) => found,
+        Err(error) => return Some(Err(error)),
+    };
     let implicit = !in_block(txn_ctx)
         && (parsed.has_heterogeneous_keys()
+            || needs_vector_write
             || fires_joined_body(
                 state,
                 TriggerScope {
@@ -85,6 +92,28 @@ pub async fn insert_document(
         )
         .await,
     )
+}
+
+/// Whether any row of `parsed` holds a vector field that needs its own
+/// vector insert after the document write.
+fn has_unindexed_vector(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    parsed: &ParsedInsert,
+) -> Result<bool, DdlError> {
+    let indexed = indexed_vector_fields(
+        state,
+        database_id,
+        identity.tenant_id.as_u64(),
+        &parsed.coll_name,
+        parsed.collection_type.as_ref(),
+    )?;
+    Ok(parsed.rows.iter().any(|row| {
+        extract_vector_fields(&row.fields)
+            .into_iter()
+            .any(|(field, _)| !indexed.contains(&field))
+    }))
 }
 
 /// One row the statement writes, after its pre-write work.
@@ -288,7 +317,6 @@ fn inferred_field_types(rows: &[HashMap<String, nodedb_types::Value>]) -> Vec<(S
 
 #[cfg(test)]
 mod tests {
-    use super::super::parse::extract_vector_fields;
     use super::*;
 
     #[test]
@@ -515,7 +543,6 @@ mod tests {
             ("\"MixedCase\"", "MixedCase"),
             ("\"select\"", "select"),
             ("\"my coll\"", "my coll"),
-            ("\"a\"\"b\"", "a\"b"),
         ] {
             let parsed = super::parse_write_statement(
                 &state,
@@ -536,5 +563,26 @@ mod tests {
             };
             assert_eq!(ins.collection, expected_name);
         }
+
+        // A doubled quote inside a quoted name reaches the planner as one name,
+        // which the planner refuses as an invalid identifier.
+        let parsed = super::parse_write_statement(
+            &state,
+            &identity,
+            DatabaseId::DEFAULT,
+            "INSERT INTO \"a\"\"b\" { id: 'r1', val: 7 }",
+            "INSERT INTO ",
+        )
+        .expect("recognized")
+        .expect("parses");
+        assert_eq!(parsed.coll_name, "a\"b");
+        let rows: Vec<HashMap<String, nodedb_types::Value>> =
+            parsed.rows.into_iter().map(|r| r.fields).collect();
+        let sqls = super::rows_to_insert_sqls(&parsed.coll_name, &rows).expect("renders");
+        let refusal = nodedb_sql::plan_sql(&sqls[0], &QuotedCatalog).expect_err("refused");
+        assert!(
+            matches!(refusal, nodedb_sql::SqlError::InvalidIdentifier { ref name, .. } if name == "a\"b"),
+            "{refusal:?}"
+        );
     }
 }
