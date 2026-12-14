@@ -158,42 +158,31 @@ fn next_char(c: char) -> Option<char> {
     char::from_u32(code)
 }
 
-/// Compute min/max for i64 values, skipping nulls.
+/// Compute min/max for i64 values, skipping nulls. `(0, 0)` for a block of
+/// nulls only.
 pub(super) fn numeric_min_max_i64(values: &[i64], valid: &[bool]) -> (i64, i64) {
-    let mut min = i64::MAX;
-    let mut max = i64::MIN;
-    for (v, &is_valid) in values.iter().zip(valid.iter()) {
-        if is_valid {
-            min = min.min(*v);
-            max = max.max(*v);
-        }
-    }
-    if min == i64::MAX {
-        (0, 0) // All nulls.
-    } else {
-        (min, max)
-    }
+    values
+        .iter()
+        .zip(valid)
+        .filter_map(|(v, &is_valid)| is_valid.then_some(*v))
+        .fold(None, |bounds: Option<(i64, i64)>, v| {
+            Some(bounds.map_or((v, v), |(min, max)| (min.min(v), max.max(v))))
+        })
+        .unwrap_or((0, 0))
 }
 
-/// Compute min/max for f64 values, skipping nulls.
+/// Compute min/max for f64 values, skipping nulls. `(0.0, 0.0)` for a block of
+/// nulls only. NaN has no place in an ordered range, so a block holding one
+/// gets unbounded statistics and is never skipped.
 pub(super) fn numeric_min_max_f64(values: &[f64], valid: &[bool]) -> (f64, f64) {
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
-    for (v, &is_valid) in values.iter().zip(valid.iter()) {
-        if is_valid {
-            if *v < min {
-                min = *v;
-            }
-            if *v > max {
-                max = *v;
-            }
+    let mut bounds: Option<(f64, f64)> = None;
+    for (&v, _) in values.iter().zip(valid).filter(|(_, is_valid)| **is_valid) {
+        if v.is_nan() {
+            return (f64::NEG_INFINITY, f64::INFINITY);
         }
+        bounds = Some(bounds.map_or((v, v), |(min, max)| (min.min(v), max.max(v))));
     }
-    if min == f64::INFINITY {
-        (0.0, 0.0)
-    } else {
-        (min, max)
-    }
+    bounds.unwrap_or((0.0, 0.0))
 }
 
 /// The statistics the writer records for a block of `row_count` rows that
@@ -302,6 +291,31 @@ mod tests {
         assert_eq!(
             upper_bound_prefix(&char::MAX.to_string().repeat(3), 4),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::{numeric_min_max_f64, numeric_min_max_i64};
+
+    #[test]
+    fn extreme_values_are_bounds_not_null_markers() {
+        assert_eq!(
+            numeric_min_max_i64(&[i64::MAX, i64::MAX], &[true, true]),
+            (i64::MAX, i64::MAX)
+        );
+        assert_eq!(
+            numeric_min_max_f64(&[f64::INFINITY], &[true]),
+            (f64::INFINITY, f64::INFINITY)
+        );
+    }
+
+    #[test]
+    fn a_nan_unbounds_the_block() {
+        assert_eq!(
+            numeric_min_max_f64(&[1.0, f64::NAN], &[true, true]),
+            (f64::NEG_INFINITY, f64::INFINITY)
         );
     }
 }
