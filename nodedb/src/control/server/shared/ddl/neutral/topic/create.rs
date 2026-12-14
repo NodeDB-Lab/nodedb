@@ -130,9 +130,9 @@ fn parse_duration_secs(s: &str) -> Result<u64, DdlError> {
     } else {
         (lower.as_str(), 1u64)
     };
-    let n: u64 = num_str.parse().map_err(|_| {
-        DdlError::new("42601", format!("invalid retention duration: '{trimmed}'"))
-    })?;
+    let n: u64 = num_str
+        .parse()
+        .map_err(|_| DdlError::new("42601", format!("invalid retention duration: '{trimmed}'")))?;
     n.checked_mul(factor).ok_or_else(|| {
         DdlError::new(
             "42601",
