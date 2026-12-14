@@ -190,6 +190,29 @@ impl EmergencyState {
         });
     }
 
+    /// Bring the lockdown in step with the catalog row after a metadata
+    /// snapshot replaced the catalog. A stored row locks the node, no row
+    /// lifts a lockdown that came from a row and leaves a transient one. An
+    /// unreadable row locks the node. The one-boot override keeps the node
+    /// open.
+    pub fn reload_from_catalog(&self, catalog: &super::catalog::SystemCatalog) {
+        if self.boot_override() {
+            return;
+        }
+        match catalog.load_emergency_lockdown() {
+            Ok(Some(row)) => self.install_persistent(&row.reason, &row.set_by, row.set_at_ms),
+            Ok(None) => {
+                if self.lockdown_info().is_some_and(|info| info.persistent) {
+                    self.unlock();
+                }
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "emergency lockdown row is unreadable, locking");
+                self.install_persistent("the stored lockdown could not be read", "snapshot", 0);
+            }
+        }
+    }
+
     fn activate(&self, info: LockdownInfo) {
         self.locked_down.store(true, Ordering::SeqCst);
         let mut r = self

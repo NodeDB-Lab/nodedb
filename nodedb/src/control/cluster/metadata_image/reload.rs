@@ -31,6 +31,23 @@ pub struct RaftOwnedState {
     pub transport: Option<Arc<nodedb_cluster::NexarTransport>>,
 }
 
+/// End every session of a banned user or address on this node.
+fn end_banned_sessions(shared: &Arc<SharedState>) {
+    use crate::control::security::sessions::KillReason;
+    for entry in shared.blacklist.list(None) {
+        if let Some(user_id) = entry.key.strip_prefix("user:") {
+            shared
+                .session_registry
+                .kill_sessions_for_blacklisted_user(user_id, KillReason::AdminKill);
+        }
+    }
+    shared
+        .session_registry
+        .kill_sessions_for_ip(KillReason::AdminKill, |ip| {
+            shared.blacklist.check_ip(ip).is_some()
+        });
+}
+
 /// Rebuild every catalog-derived registry. `before` is the inventory read
 /// before the replace: objects it holds and the catalog no longer does are
 /// removed from the registries that keep them outside the catalog.
@@ -49,6 +66,11 @@ pub(super) async fn reload_registries(
     permissions::repair_permissions(&shared.permissions, catalog)?;
     rls_policy::repair_rls_policies(&shared.rls, catalog)?;
     redaction_policy::repair_redaction_policies(&shared.redaction, catalog)?;
+    shared.blacklist.clear_and_reload(catalog)?;
+    // An image carries a ban as finished state, so no post-apply ended the
+    // banned sessions on this node.
+    end_banned_sessions(shared);
+    shared.emergency.reload_from_catalog(catalog);
     shared.auth_users.reload_from_catalog(catalog)?;
     shared.scope_grants.reload_from_catalog(catalog)?;
     shared.quota_manager.load_from(catalog)?;
