@@ -347,7 +347,10 @@ async fn pgwire_scram_enforces_auth_floor_on_rejected_credential_lookups() {
         let started = std::time::Instant::now();
         let attempt = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await;
         let elapsed = started.elapsed();
-        assert!(attempt.is_err(), "rejected user {user} must fail SCRAM auth");
+        assert!(
+            attempt.is_err(),
+            "rejected user {user} must fail SCRAM auth"
+        );
         assert!(
             elapsed >= nodedb::control::server::session_auth::AUTH_FLOOR,
             "SCRAM rejection for {user} took {elapsed:?} < {:?}",

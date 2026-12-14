@@ -237,7 +237,12 @@ async fn owner_bindings(
     crate::control::read_cut::await_read_cut(
         state,
         &confirm_plan,
-        &crate::control::read_cut::cut_read_groups(state, request.database_id, &confirm_plan, None)?,
+        &crate::control::read_cut::cut_read_groups(
+            state,
+            request.database_id,
+            &confirm_plan,
+            None,
+        )?,
         StatementDeadline::of_statement(state),
     )
     .await?;
@@ -622,7 +627,10 @@ mod tests {
             "expected LinearizableReadRefused, got {err:?}"
         );
         let log = events.lock().unwrap_or_else(|p| p.into_inner());
-        assert!(log.contains(&"read_index"), "expected read_index probe: {log:?}");
+        assert!(
+            log.contains(&"read_index"),
+            "expected read_index probe: {log:?}"
+        );
         assert!(
             !log.contains(&"core_gather"),
             "deposed leader must fail before local core gather: {log:?}"

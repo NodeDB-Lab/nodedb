@@ -41,7 +41,11 @@ async fn seed_tiers_and_scope(server: &NativeTestServer) -> String {
         (4, "DEFINE SCOPE 'tier_read' AS READ ON tier_native"),
     ] {
         let resp = send_sql(&mut stream, seq, sql).await;
-        assert_eq!(resp.status, ResponseStatus::Ok, "setup failed for {sql}: {resp:?}");
+        assert_eq!(
+            resp.status,
+            ResponseStatus::Ok,
+            "setup failed for {sql}: {resp:?}"
+        );
     }
 
     let grant = send_sql(
@@ -86,14 +90,26 @@ async fn native_single_explain_tiers_permission_and_scope() {
     }
 
     for (seq, sql) in [
-        (3_u64, "EXPLAIN PERMISSION READ ON tier_native FOR AUTH USER 'nodedb'"),
-        (4, "explain permission READ ON tier_native FOR AUTH USER 'nodedb'"),
+        (
+            3_u64,
+            "EXPLAIN PERMISSION READ ON tier_native FOR AUTH USER 'nodedb'",
+        ),
+        (
+            4,
+            "explain permission READ ON tier_native FOR AUTH USER 'nodedb'",
+        ),
     ] {
         let perm = send_sql(&mut stream, seq, sql).await;
         assert_eq!(perm.status, ResponseStatus::Ok, "{sql}: {perm:?}");
         assert_eq!(
             perm.columns.as_deref(),
-            Some(&["check".to_string(), "result".to_string(), "source".to_string()][..])
+            Some(
+                &[
+                    "check".to_string(),
+                    "result".to_string(),
+                    "source".to_string()
+                ][..]
+            )
         );
         assert!(
             contains_string(perm.rows.as_ref(), "FINAL"),
@@ -141,7 +157,11 @@ async fn native_batch_explain_tiers_permission_and_scope() {
         "SET timezone = 'UTC'; EXPLAIN TIERS ON tier_native RANGE 0 120000",
     )
     .await;
-    assert_eq!(session_tiers.status, ResponseStatus::Ok, "{session_tiers:?}");
+    assert_eq!(
+        session_tiers.status,
+        ResponseStatus::Ok,
+        "{session_tiers:?}"
+    );
     assert_eq!(
         session_tiers.columns.as_deref(),
         Some(&["plan".to_string()][..])
@@ -160,7 +180,13 @@ async fn native_batch_explain_tiers_permission_and_scope() {
     assert_eq!(session_perm.status, ResponseStatus::Ok, "{session_perm:?}");
     assert_eq!(
         session_perm.columns.as_deref(),
-        Some(&["check".to_string(), "result".to_string(), "source".to_string()][..])
+        Some(
+            &[
+                "check".to_string(),
+                "result".to_string(),
+                "source".to_string()
+            ][..]
+        )
     );
     assert!(
         contains_string(session_perm.rows.as_ref(), "FINAL"),
@@ -173,7 +199,11 @@ async fn native_batch_explain_tiers_permission_and_scope() {
         &format!("SET timezone = 'UTC'; EXPLAIN SCOPE FOR AUTH USER '{user_id}'"),
     )
     .await;
-    assert_eq!(session_scope.status, ResponseStatus::Ok, "{session_scope:?}");
+    assert_eq!(
+        session_scope.status,
+        ResponseStatus::Ok,
+        "{session_scope:?}"
+    );
     assert_eq!(
         session_scope.columns.as_deref(),
         Some(
@@ -218,7 +248,13 @@ async fn native_batch_explain_tiers_permission_and_scope() {
     assert_eq!(multi_perm.status, ResponseStatus::Ok, "{multi_perm:?}");
     assert_eq!(
         multi_perm.columns.as_deref(),
-        Some(&["check".to_string(), "result".to_string(), "source".to_string()][..])
+        Some(
+            &[
+                "check".to_string(),
+                "result".to_string(),
+                "source".to_string()
+            ][..]
+        )
     );
     assert!(
         contains_string(multi_perm.rows.as_ref(), "FINAL"),

@@ -271,7 +271,9 @@ mod tests {
         assert!(is_explain_plan("explain SELECT 1"));
         assert!(is_explain_plan("EXPLAIN analyze SELECT 1"));
         assert!(!is_explain_plan("EXPLAIN TIERS ON coll"));
-        assert!(!is_explain_plan("explain permission READ ON coll FOR AUTH USER 'u'"));
+        assert!(!is_explain_plan(
+            "explain permission READ ON coll FOR AUTH USER 'u'"
+        ));
         assert!(!is_explain_plan("explain scope FOR AUTH USER 'u'"));
         assert!(!is_explain_plan("EXPLAINED SELECT 1"));
     }

@@ -423,8 +423,6 @@ mod tests {
     fn an_oversized_sequencer_group_never_expires_live_pins() {
         let pins = [pin(1, &[(1, 100)], 100_000)];
         let oversized_sequencer = status(SEQUENCER_GROUP_ID, 2_000, 100, 100);
-        assert!(
-            pins_to_expire(&pins, &[oversized_sequencer], 100_000, &tuning(1_000)).is_empty()
-        );
+        assert!(pins_to_expire(&pins, &[oversized_sequencer], 100_000, &tuning(1_000)).is_empty());
     }
 }

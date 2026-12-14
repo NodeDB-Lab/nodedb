@@ -841,12 +841,7 @@ async fn native_explain_accepts_lowercase_and_mixed_case() {
     );
     let mut stream = authenticated_stream(&server, admin_token).await;
 
-    let lower = send_sql(
-        &mut stream,
-        2,
-        "explain SELECT * FROM native_explain_case",
-    )
-    .await;
+    let lower = send_sql(&mut stream, 2, "explain SELECT * FROM native_explain_case").await;
     let mixed = send_sql(
         &mut stream,
         3,
