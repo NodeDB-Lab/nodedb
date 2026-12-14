@@ -34,9 +34,13 @@ use super::support::status;
 ///
 /// `ALL` expands to every database privilege. `CREATE COLLECTION` maps to
 /// `"CREATE_COLLECTION"` so `GRANT CREATE COLLECTION ON DATABASE ...` matches
-/// what `authorize_database_permission` queries.
-fn resolve_database_privileges(privilege: &str) -> Vec<&str> {
-    if privilege.eq_ignore_ascii_case("ALL") {
+/// what `authorize_database_permission` queries. `SELECT` and `CONNECT` map to
+/// themselves.
+///
+/// Any other name is refused with `42601`. A stored grant row of any name
+/// opens the database to its grantee.
+fn resolve_database_privileges(privilege: &str) -> Result<Vec<&'static str>, DdlError> {
+    Ok(if privilege.eq_ignore_ascii_case("ALL") {
         vec!["ALL", "CREATE_COLLECTION", "SELECT"]
     } else if privilege.eq_ignore_ascii_case("CREATE COLLECTION")
         || privilege.eq_ignore_ascii_case("CREATE_COLLECTION")
@@ -44,9 +48,14 @@ fn resolve_database_privileges(privilege: &str) -> Vec<&str> {
         vec!["CREATE_COLLECTION"]
     } else if privilege.eq_ignore_ascii_case("SELECT") {
         vec!["SELECT"]
+    } else if privilege.eq_ignore_ascii_case("CONNECT") {
+        vec!["CONNECT"]
     } else {
-        vec![privilege]
-    }
+        return Err(DdlError::new(
+            "42601",
+            format!("unknown database permission: {privilege}"),
+        ));
+    })
 }
 
 /// Resolve `db_name` and `grantee`, enforcing database ownership (or cluster_admin / superuser)
@@ -97,7 +106,7 @@ pub async fn grant_database(
         "grant database permissions to",
     )?;
 
-    let privileges = resolve_database_privileges(privilege);
+    let privileges = resolve_database_privileges(privilege)?;
 
     for priv_name in &privileges {
         propose_catalog_entry_async(
@@ -139,7 +148,7 @@ pub async fn revoke_database(
         "revoke database permissions from",
     )?;
 
-    let privileges = resolve_database_privileges(privilege);
+    let privileges = resolve_database_privileges(privilege)?;
 
     for priv_name in &privileges {
         propose_catalog_entry_async(
@@ -333,5 +342,21 @@ mod tests {
         );
 
         cluster.shutdown().await;
+    }
+
+    #[test]
+    fn unknown_database_privilege_is_refused() {
+        for name in ["BOGUS", "SELECT, CREATE COLLECTION", ""] {
+            let err = resolve_database_privileges(name).expect_err("unknown privilege");
+            assert_eq!(err.sqlstate, "42601");
+        }
+        assert_eq!(
+            resolve_database_privileges("create collection").unwrap(),
+            vec!["CREATE_COLLECTION"]
+        );
+        assert_eq!(
+            resolve_database_privileges("connect").unwrap(),
+            vec!["CONNECT"]
+        );
     }
 }
