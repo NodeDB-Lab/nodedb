@@ -74,7 +74,7 @@ fn plan_query_at(
     if let Some(order_by) = &query.order_by
         && matches!(order_by.kind, sqlparser::ast::OrderByKind::All(_))
     {
-        return Err(SqlError::Unsupported {
+        return Err(SqlError::FeatureNotSupported {
             detail: "ORDER BY ALL is not supported; list the sort columns explicitly".into(),
         });
     }
@@ -82,6 +82,12 @@ fn plan_query_at(
     if let Some(with) = &query.with
         && with.recursive
     {
+        // The recursive planner reads exactly one definition.
+        if with.cte_tables.len() > 1 {
+            return Err(SqlError::FeatureNotSupported {
+                detail: "WITH RECURSIVE supports one definition per statement".into(),
+            });
+        }
         let recursive =
             crate::planner::cte::plan_recursive_cte(query, catalog, functions, temporal)?;
         refuse_leaf_over_statement_relation(&recursive, catalog)?;
@@ -440,5 +446,21 @@ mod tests {
             panic!("expected nested left join");
         };
         assert_eq!(inner_on, vec![("d.id".into(), "t.doc_id".into())]);
+    }
+
+    #[test]
+    fn more_than_one_recursive_definition_is_refused() {
+        let err = super::super::fixtures::try_plan_select_sql(
+            "WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a WHERE n < 3), \
+             b(m) AS (SELECT 1) SELECT n FROM a",
+        )
+        .expect_err("two definitions under WITH RECURSIVE");
+        let crate::error::SqlError::FeatureNotSupported { detail } = err else {
+            panic!("expected FeatureNotSupported, got {err:?}");
+        };
+        assert_eq!(
+            detail,
+            "WITH RECURSIVE supports one definition per statement"
+        );
     }
 }
