@@ -46,7 +46,7 @@ use crate::engine::timeseries::resolved_ingest::{ResolvedTsBatch, ResolvedTsRow,
 
 use super::admission;
 use super::ingest_dispatch::{TimeseriesApplyMode, TimeseriesIngestParams};
-use super::ingest_resolved_fit::{CollKey, SchemaFit, landing_values};
+use super::ingest_resolved_fit::{CollKey, SchemaFit, fit_against, landing_values};
 use super::ingest_resolved_preview::{landed_images, stamp_system_ordinal};
 use super::ingest_resolved_returning::decode_returning_images;
 use crate::data::executor::response_codec::IngestRejection;
@@ -159,8 +159,9 @@ impl CoreLoop {
 
         // A row whose value conflicts with its column's type in the live
         // schema has no values: every replica rejects it at this log
-        // position. A refusable install never gets here with one, since only
-        // a by-name fit conflicts.
+        // position. Recompute fit against the post-adoption `schema` so
+        // `SchemaFit::Exact` never skips filling newly adopted columns.
+        let fit = fit_against(Some(&schema), &batch);
         let mut row_values = landing_values(fit, &schema, &batch);
         // A clone copy keeps its source version's ordinal, which folds into
         // the shared clock so a later write stamps above.
@@ -512,5 +513,35 @@ mod tests {
             0,
             "no row of an unfit record lands"
         );
+    }
+
+    #[test]
+    fn adopted_added_column_during_ingest_does_not_use_stale_exact_fit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let batch1 = resolve(&core, "metrics alpha=1 1000000000", 1_000);
+        assert_eq!(install(&mut core, &batch1, 1).status, Status::Ok);
+
+        let batch2 = resolve(&core, "metrics alpha=2 2000000000", 2_000);
+
+        let mut config = crate::engine::document::store::config::CollectionConfig::new(
+            super::super::ingest_resolved_test_support::COLLECTION,
+        );
+        config.timeseries = Some(Box::new(nodedb_physical::physical_plan::TimeseriesSchema {
+            time_key: "timestamp".into(),
+            columns: vec![("beta".into(), "DOUBLE".into())],
+            partition_interval: "1h".into(),
+            last_value_cache: false,
+        }));
+        config.added_columns = vec![nodedb_types::columnar::ColumnDef::nullable(
+            "beta",
+            nodedb_types::columnar::ColumnType::Float64,
+        )];
+        core.doc_configs.insert(key(), config);
+
+        let out = install(&mut core, &batch2, 2);
+        assert_eq!(out.status, Status::Ok, "error: {:?}", out.error_code);
+        let mt = core.columnar_memtables.get(&key()).expect("memtable");
+        assert_eq!(mt.row_count(), 2);
     }
 }
