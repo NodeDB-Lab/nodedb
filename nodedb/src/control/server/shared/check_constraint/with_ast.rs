@@ -43,32 +43,36 @@ pub(super) fn extract_with_collection(sql: &str) -> Option<(String, bool)> {
     }
 }
 
-pub(super) fn extract_with_insert_fields(
+/// The column/value pairs of every `VALUES` row of a `WITH ... INSERT`.
+pub(super) fn extract_with_insert_rows(
     sql: &str,
-) -> Option<HashMap<String, nodedb_types::Value>> {
+) -> Option<Vec<HashMap<String, nodedb_types::Value>>> {
     let ast::SetExpr::Insert(inner) = parse_with_dml_body(sql)? else {
         return None;
     };
     let ast::Statement::Insert(insert) = inner else {
         return None;
     };
-    let mut fields = HashMap::new();
+    let mut rows = Vec::new();
     if let Some(source) = &insert.source
         && let ast::SetExpr::Values(values) = source.body.as_ref()
-        && let Some(row) = values.rows.first()
     {
-        for (i, col) in insert.columns.iter().enumerate() {
-            if let Some(expr) = row.get(i)
-                && let Some(ident) = col.0.last().and_then(|part| part.as_ident())
-            {
-                fields.insert(
-                    ident.value.to_lowercase(),
-                    parse_sql_literal(&expr.to_string()),
-                );
+        for row in &values.rows {
+            let mut fields = HashMap::new();
+            for (i, col) in insert.columns.iter().enumerate() {
+                if let Some(expr) = row.get(i)
+                    && let Some(ident) = col.0.last().and_then(|part| part.as_ident())
+                {
+                    fields.insert(
+                        ident.value.to_lowercase(),
+                        parse_sql_literal(&expr.to_string()),
+                    );
+                }
             }
+            rows.push(fields);
         }
     }
-    Some(fields)
+    Some(rows)
 }
 
 pub(super) fn extract_with_update_fields(
