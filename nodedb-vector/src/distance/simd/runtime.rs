@@ -238,4 +238,23 @@ mod tests {
         let l2 = (rt.l2_squared)(&a, &b);
         assert!((l2 - 27.0).abs() < 0.01);
     }
+
+    #[test]
+    fn cosine_non_finite_returns_infinity_across_runtime_and_scalar() {
+        let rt = runtime();
+        // Exercise both full SIMD chunks and scalar tail (dim = 35).
+        let valid = vec![1.0f32; 35];
+        let mut nan_tail = vec![1.0f32; 35];
+        nan_tail[34] = f32::NAN;
+        let mut inf_head = vec![1.0f32; 35];
+        inf_head[0] = f32::INFINITY;
+
+        assert_eq!((rt.cosine_distance)(&nan_tail, &valid), f32::INFINITY);
+        assert_eq!((rt.cosine_distance)(&valid, &nan_tail), f32::INFINITY);
+        assert_eq!((rt.cosine_distance)(&inf_head, &valid), f32::INFINITY);
+        assert_eq!((rt.cosine_distance)(&inf_head, &inf_head), f32::INFINITY);
+
+        assert_eq!(scalar_cosine(&nan_tail, &valid), f32::INFINITY);
+        assert_eq!(scalar_cosine(&inf_head, &inf_head), f32::INFINITY);
+    }
 }

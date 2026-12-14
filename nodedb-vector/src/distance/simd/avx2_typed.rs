@@ -80,11 +80,7 @@ unsafe fn cosine_f16_impl(a: &[u8], b: &[u8], dim: usize) -> f32 {
             nb += bv * bv;
         }
         let denom = (na * nb).sqrt();
-        if denom < f32::EPSILON {
-            1.0
-        } else {
-            (1.0 - dot / denom).max(0.0)
-        }
+        crate::distance::finalize_cosine_distance(dot, denom)
     }
 }
 
@@ -193,11 +189,7 @@ unsafe fn cosine_bf16_impl(a: &[u8], b: &[u8], dim: usize) -> f32 {
             nb += bv * bv;
         }
         let denom = (na * nb).sqrt();
-        if denom < f32::EPSILON {
-            1.0
-        } else {
-            (1.0 - dot / denom).max(0.0)
-        }
+        crate::distance::finalize_cosine_distance(dot, denom)
     }
 }
 
