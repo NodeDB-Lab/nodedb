@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Hierarchical timing wheel for deterministic KV key expiry.
+//! Timing wheel for deterministic KV key expiry.
 //!
-//! O(1) insert and cancel. One wheel per TPC core — no cross-core coordination.
+//! O(1) insert. `cancel` scans one bucket and `tick` scans every bucket.
+//! One wheel per TPC core — no cross-core coordination.
 //!
 //! Design:
-//! - Two-level wheel: fine slots (1 second each, 256 slots = ~4 min range)
-//!   and coarse slots (256 seconds each, 64 slots = ~4.5 hour range).
-//! - Keys expiring beyond the coarse range are stored in a spillover list
-//!   and promoted into the wheel as time advances.
+//! - `SLOTS` buckets, chosen by a key's absolute expiry tick. The bucket of an
+//!   entry never moves as time advances, so `cancel` always probes the bucket
+//!   `insert` used.
 //! - Per-tick reap budget: at most `reap_budget` expirations per `tick()` call,
 //!   then yield back to the reactor. Prevents mass-expiry events from stalling
 //!   the TPC core (the "reaper lockup" problem).
@@ -16,14 +16,8 @@
 //!   in the hash table, so correctness is preserved even when reaping is
 //!   spread across multiple ticks.
 
-/// Number of fine-resolution slots (1 tick = 1 second).
-const FINE_SLOTS: usize = 256;
-
-/// Number of coarse-resolution slots (1 coarse slot = `FINE_SLOTS` ticks).
-const COARSE_SLOTS: usize = 64;
-
-/// Total fine ticks covered by the coarse wheel.
-const COARSE_RANGE: u64 = (FINE_SLOTS * COARSE_SLOTS) as u64;
+/// Number of buckets.
+const SLOTS: usize = 256;
 
 /// An expiry entry: the key + its absolute expiry timestamp.
 #[derive(Debug, Clone)]
@@ -41,37 +35,20 @@ pub struct ReapBatch {
     pub remaining: usize,
 }
 
-/// Hierarchical timing wheel for KV key expiry.
+/// Timing wheel for KV key expiry.
 ///
 /// `!Send` — owned by a single TPC core.
 pub struct ExpiryWheel {
-    /// Fine-resolution slots. `fine[i]` holds keys expiring at
-    /// `base_ms + i * tick_ms` (within ±1 tick).
-    fine: Vec<Vec<ExpiryEntry>>,
-
-    /// Coarse-resolution slots. `coarse[i]` holds keys expiring at
-    /// `base_ms + (FINE_SLOTS + i * FINE_SLOTS) * tick_ms`.
-    coarse: Vec<Vec<ExpiryEntry>>,
-
-    /// Keys expiring beyond the coarse wheel range.
-    spillover: Vec<ExpiryEntry>,
-
-    /// Base timestamp in milliseconds (the "current time" of the wheel).
-    base_ms: u64,
+    /// `slots[i]` holds the keys whose expiry tick is `i` modulo `SLOTS`.
+    slots: Vec<Vec<ExpiryEntry>>,
 
     /// Tick interval in milliseconds (default: 1000 = 1 second).
     tick_ms: u64,
 
-    /// Current fine slot index (0..FINE_SLOTS-1).
-    fine_cursor: usize,
-
-    /// Current coarse slot index (0..COARSE_SLOTS-1).
-    coarse_cursor: usize,
-
     /// Maximum expirations per tick call.
     reap_budget: usize,
 
-    /// Total number of entries across all slots and spillover.
+    /// Total number of entries across all slots.
     total_entries: usize,
 
     /// Entries that were deferred from a previous tick (budget exceeded).
@@ -81,18 +58,12 @@ pub struct ExpiryWheel {
 impl ExpiryWheel {
     /// Create a new expiry wheel.
     ///
-    /// - `now_ms`: current wall-clock time in milliseconds.
     /// - `tick_ms`: tick interval (default 1000ms).
     /// - `reap_budget`: max expirations per tick() call (default 1024).
-    pub fn new(now_ms: u64, tick_ms: u64, reap_budget: usize) -> Self {
+    pub fn new(tick_ms: u64, reap_budget: usize) -> Self {
         Self {
-            fine: (0..FINE_SLOTS).map(|_| Vec::new()).collect(),
-            coarse: (0..COARSE_SLOTS).map(|_| Vec::new()).collect(),
-            spillover: Vec::new(),
-            base_ms: now_ms,
-            tick_ms,
-            fine_cursor: 0,
-            coarse_cursor: 0,
+            slots: (0..SLOTS).map(|_| Vec::new()).collect(),
+            tick_ms: tick_ms.max(1),
             reap_budget,
             total_entries: 0,
             deferred: Vec::new(),
@@ -138,32 +109,9 @@ impl ExpiryWheel {
             return true;
         }
 
-        let ticks_from_base = expire_at_ms.saturating_sub(self.base_ms) / self.tick_ms;
-
-        if ticks_from_base < FINE_SLOTS as u64 {
-            let slot = (self.fine_cursor as u64 + ticks_from_base) as usize % FINE_SLOTS;
-            return remove_from_slot(
-                &mut self.fine[slot],
-                key,
-                expire_at_ms,
-                &mut self.total_entries,
-            );
-        }
-
-        if ticks_from_base < COARSE_RANGE {
-            let coarse_offset = (ticks_from_base - FINE_SLOTS as u64) / FINE_SLOTS as u64;
-            let slot = (self.coarse_cursor as u64 + coarse_offset) as usize % COARSE_SLOTS;
-            return remove_from_slot(
-                &mut self.coarse[slot],
-                key,
-                expire_at_ms,
-                &mut self.total_entries,
-            );
-        }
-
-        // Must be in spillover.
+        let slot = self.slot_of(expire_at_ms);
         remove_from_slot(
-            &mut self.spillover,
+            &mut self.slots[slot],
             key,
             expire_at_ms,
             &mut self.total_entries,
@@ -190,13 +138,9 @@ impl ExpiryWheel {
             slot.retain(|e| !matches(e));
             removed += before - slot.len();
         };
-        for slot in &mut self.fine {
+        for slot in &mut self.slots {
             drop_from(slot);
         }
-        for slot in &mut self.coarse {
-            drop_from(slot);
-        }
-        drop_from(&mut self.spillover);
         drop_from(&mut self.deferred);
         self.total_entries = self.total_entries.saturating_sub(removed);
         removed
@@ -226,9 +170,9 @@ impl ExpiryWheel {
             };
         }
 
-        // Sweep all wheel levels for entries expired by now_ms.
-        // Handles arbitrary time jumps correctly.
-        for slot in &mut self.fine {
+        // Sweep every bucket for entries expired by now_ms. Handles
+        // arbitrary time jumps correctly.
+        for slot in &mut self.slots {
             let entries = std::mem::take(slot);
             for entry in entries {
                 if entry.expire_at_ms <= now_ms {
@@ -243,40 +187,6 @@ impl ExpiryWheel {
                 }
             }
         }
-
-        // Sweep coarse slots.
-        for slot in &mut self.coarse {
-            let entries = std::mem::take(slot);
-            for entry in entries {
-                if entry.expire_at_ms <= now_ms {
-                    if expired.len() < self.reap_budget {
-                        expired.push((entry.key, entry.expire_at_ms));
-                        self.total_entries -= 1;
-                    } else {
-                        self.deferred.push(entry);
-                    }
-                } else {
-                    slot.push(entry);
-                }
-            }
-        }
-
-        // Sweep spillover.
-        let spilled = std::mem::take(&mut self.spillover);
-        for entry in spilled {
-            if entry.expire_at_ms <= now_ms {
-                if expired.len() < self.reap_budget {
-                    expired.push((entry.key, entry.expire_at_ms));
-                    self.total_entries -= 1;
-                } else {
-                    self.deferred.push(entry);
-                }
-            } else {
-                self.spillover.push(entry);
-            }
-        }
-
-        self.base_ms = now_ms;
 
         let remaining = self.deferred.len();
         ReapBatch { expired, remaining }
@@ -286,25 +196,13 @@ impl ExpiryWheel {
     // Internal
     // -----------------------------------------------------------------------
 
-    /// Place an entry into the appropriate slot based on its expiry time.
+    fn slot_of(&self, expire_at_ms: u64) -> usize {
+        (expire_at_ms / self.tick_ms % SLOTS as u64) as usize
+    }
+
     fn place_entry(&mut self, entry: ExpiryEntry) {
-        let ticks_from_base = entry.expire_at_ms.saturating_sub(self.base_ms) / self.tick_ms;
-
-        if ticks_from_base < FINE_SLOTS as u64 {
-            let slot = (self.fine_cursor as u64 + ticks_from_base) as usize % FINE_SLOTS;
-            self.fine[slot].push(entry);
-            return;
-        }
-
-        if ticks_from_base < COARSE_RANGE {
-            let coarse_offset = (ticks_from_base - FINE_SLOTS as u64) / FINE_SLOTS as u64;
-            let slot = (self.coarse_cursor as u64 + coarse_offset) as usize % COARSE_SLOTS;
-            self.coarse[slot].push(entry);
-            return;
-        }
-
-        // Beyond coarse range — spillover.
-        self.spillover.push(entry);
+        let slot = self.slot_of(entry.expire_at_ms);
+        self.slots[slot].push(entry);
     }
 }
 
@@ -333,7 +231,7 @@ mod tests {
 
     #[test]
     fn insert_and_tick_expires_key() {
-        let mut w = ExpiryWheel::new(0, 1000, 1024);
+        let mut w = ExpiryWheel::new(1000, 1024);
         w.insert(b"k1".to_vec(), 2000);
         assert_eq!(w.len(), 1);
 
@@ -350,13 +248,13 @@ mod tests {
 
     #[test]
     fn purge_prefix_drops_scoped_entries_across_slots() {
-        let mut w = ExpiryWheel::new(0, 1000, 1024);
+        let mut w = ExpiryWheel::new(1000, 1024);
         let prefix = b"1:users\0";
-        // Mix fine-slot, coarse-slot, spillover, and a sibling
+        // Mix near, far and very far deadlines with a sibling
         // collection/tenant that must NOT be dropped.
-        w.insert([prefix, b"a".as_slice()].concat(), 2_000); // fine
-        w.insert([prefix, b"b".as_slice()].concat(), 300_000); // coarse
-        w.insert([prefix, b"c".as_slice()].concat(), 10_000_000); // spillover
+        w.insert([prefix, b"a".as_slice()].concat(), 2_000);
+        w.insert([prefix, b"b".as_slice()].concat(), 300_000);
+        w.insert([prefix, b"c".as_slice()].concat(), 10_000_000);
         w.insert(b"1:orders\0x".to_vec(), 2_000); // different collection
         w.insert(b"2:users\0y".to_vec(), 2_000); // different tenant
         assert_eq!(w.len(), 5);
@@ -374,7 +272,7 @@ mod tests {
 
     #[test]
     fn purge_prefix_empty_prefix_is_noop() {
-        let mut w = ExpiryWheel::new(0, 1000, 1024);
+        let mut w = ExpiryWheel::new(1000, 1024);
         w.insert(b"1:x\0k".to_vec(), 2_000);
         assert_eq!(w.purge_prefix(&[]), 0);
         assert_eq!(w.len(), 1);
@@ -382,7 +280,7 @@ mod tests {
 
     #[test]
     fn cancel_removes_entry() {
-        let mut w = ExpiryWheel::new(0, 1000, 1024);
+        let mut w = ExpiryWheel::new(1000, 1024);
         w.insert(b"k1".to_vec(), 5000);
         assert_eq!(w.len(), 1);
 
@@ -396,7 +294,7 @@ mod tests {
 
     #[test]
     fn cancel_wrong_expire_fails() {
-        let mut w = ExpiryWheel::new(0, 1000, 1024);
+        let mut w = ExpiryWheel::new(1000, 1024);
         w.insert(b"k1".to_vec(), 5000);
 
         assert!(!w.cancel(b"k1", 9999)); // Wrong expire_at_ms.
@@ -405,7 +303,7 @@ mod tests {
 
     #[test]
     fn reap_budget_limits_per_tick() {
-        let mut w = ExpiryWheel::new(0, 1000, 3); // Budget = 3 per tick.
+        let mut w = ExpiryWheel::new(1000, 3); // Budget = 3 per tick.
 
         // Insert 10 keys all expiring at t=1000.
         for i in 0..10u32 {
@@ -435,7 +333,7 @@ mod tests {
 
     #[test]
     fn multiple_keys_same_slot() {
-        let mut w = ExpiryWheel::new(0, 1000, 1024);
+        let mut w = ExpiryWheel::new(1000, 1024);
         w.insert(b"a".to_vec(), 3000);
         w.insert(b"b".to_vec(), 3000);
         w.insert(b"c".to_vec(), 3000);
@@ -448,8 +346,8 @@ mod tests {
 
     #[test]
     fn coarse_slot_cascade() {
-        let mut w = ExpiryWheel::new(0, 1000, 1024);
-        // Key expiring at 300 seconds — in coarse range.
+        let mut w = ExpiryWheel::new(1000, 1024);
+        // Key expiring at 300 seconds — past one turn of the wheel.
         w.insert(b"far".to_vec(), 300_000);
         assert_eq!(w.len(), 1);
 
@@ -465,8 +363,8 @@ mod tests {
 
     #[test]
     fn spillover_for_very_far_future() {
-        let mut w = ExpiryWheel::new(0, 1000, 1024);
-        // Key expiring at 100,000 seconds — beyond coarse range.
+        let mut w = ExpiryWheel::new(1000, 1024);
+        // Key expiring at 100,000 seconds — many turns of the wheel away.
         w.insert(b"distant".to_vec(), 100_000_000);
         assert_eq!(w.len(), 1);
 
@@ -481,7 +379,7 @@ mod tests {
 
     #[test]
     fn backlog_gauge_tracks_deferred() {
-        let mut w = ExpiryWheel::new(0, 1000, 2);
+        let mut w = ExpiryWheel::new(1000, 2);
         for i in 0..5u32 {
             w.insert(i.to_be_bytes().to_vec(), 1000);
         }
@@ -496,5 +394,19 @@ mod tests {
         let batch = w.tick(1000);
         assert_eq!(batch.expired.len(), 1);
         assert_eq!(w.backlog(), 0);
+    }
+
+    #[test]
+    fn cancel_finds_an_entry_after_the_wheel_advanced() {
+        let mut wheel = ExpiryWheel::new(1000, 16);
+        let deadlines = [1_500, 90_000, 1_000_000, 100_000_000];
+        for (i, at) in deadlines.iter().enumerate() {
+            wheel.insert(vec![i as u8], *at);
+        }
+        assert!(wheel.tick(1_200).expired.is_empty());
+        for (i, at) in deadlines.iter().enumerate() {
+            assert!(wheel.cancel(&[i as u8], *at), "deadline {at}");
+        }
+        assert!(wheel.is_empty());
     }
 }
