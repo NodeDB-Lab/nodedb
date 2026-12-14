@@ -1115,6 +1115,22 @@ mod tests {
         assert_eq!(hybrid.top_k, 5);
     }
 
+    #[test]
+    fn a_prefix_token_in_a_scored_query_is_refused() {
+        for sql in [
+            "SELECT id, bm25_score(body, 'rust:*') AS s FROM docs",
+            "SELECT id FROM docs ORDER BY bm25_score(body, 'lang rust:*') DESC LIMIT 5",
+            "SELECT id, rrf_score(vector_distance(emb, [1.0, 0.0]), bm25_score(title, 'rust:*')) \
+             AS s FROM docs LIMIT 5",
+        ] {
+            let err = try_plan_select_sql(sql).unwrap_err();
+            assert!(
+                matches!(err, SqlError::FeatureNotSupported { .. }),
+                "{sql}: {err:?}"
+            );
+        }
+    }
+
     /// The mode and fuzzy flag of a `Match` shape.
     fn match_options(search: &TextSearchPlan) -> (QueryMode, bool) {
         match &search.shape {
@@ -1243,6 +1259,18 @@ mod tests {
                 query: crate::fts_types::FtsQuery::Phrase(_),
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn text_match_trailing_prefix_operator_lowers_to_prefix_query() {
+        let plan = plan_select_sql("SELECT id FROM docs WHERE text_match(body, 'rust:*')");
+        assert!(matches!(
+            &text_plan(&plan).shape,
+            TextSearchShape::Match {
+                query: crate::fts_types::FtsQuery::Prefix(p),
+                ..
+            } if p == "rust"
         ));
     }
 

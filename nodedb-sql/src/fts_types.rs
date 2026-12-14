@@ -54,6 +54,16 @@ impl FtsQuery {
         }
     }
 
+    /// Whether a prefix leaf (`term:*`) appears anywhere in the query.
+    pub fn contains_prefix(&self) -> bool {
+        match self {
+            FtsQuery::Prefix(_) => true,
+            FtsQuery::And(terms) | FtsQuery::Or(terms) => terms.iter().any(Self::contains_prefix),
+            FtsQuery::Not(inner) => inner.contains_prefix(),
+            FtsQuery::Plain { .. } | FtsQuery::Phrase(_) => false,
+        }
+    }
+
     /// Flatten an `And` or `Or` of `Plain` terms to a space-separated string
     /// suitable for `FtsIndex::search`.  Returns `None` for structured queries
     /// that cannot be expressed as a plain string.
@@ -65,8 +75,61 @@ impl FtsQuery {
                     terms.iter().map(|t| t.to_plain_string()).collect();
                 parts.map(|p| p.join(" "))
             }
-            FtsQuery::Prefix(p) => Some(p.clone()),
-            FtsQuery::Not(_) | FtsQuery::Phrase(_) => None,
+            FtsQuery::Prefix(_) | FtsQuery::Not(_) | FtsQuery::Phrase(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FtsQuery;
+
+    #[test]
+    fn contains_prefix_finds_a_prefix_leaf_at_any_depth() {
+        let plain = || FtsQuery::Plain {
+            text: "lang".into(),
+            fuzzy: false,
+        };
+        assert!(FtsQuery::Prefix("rust".into()).contains_prefix());
+        assert!(FtsQuery::And(vec![plain(), FtsQuery::Prefix("r".into())]).contains_prefix());
+        assert!(FtsQuery::Not(Box::new(FtsQuery::Prefix("r".into()))).contains_prefix());
+        assert!(!FtsQuery::Not(Box::new(plain())).contains_prefix());
+        assert!(!FtsQuery::Phrase(vec!["a".into(), "b".into()]).contains_prefix());
+        assert!(!plain().contains_prefix());
+    }
+
+    #[test]
+    fn to_plain_string_rejects_prefix_queries() {
+        assert_eq!(FtsQuery::Prefix("rust".into()).to_plain_string(), None);
+        assert_eq!(
+            FtsQuery::And(vec![
+                FtsQuery::Plain {
+                    text: "lang".into(),
+                    fuzzy: false,
+                },
+                FtsQuery::Prefix("rust".into()),
+            ])
+            .to_plain_string(),
+            None
+        );
+        assert_eq!(
+            FtsQuery::Or(vec![
+                FtsQuery::Plain {
+                    text: "lang".into(),
+                    fuzzy: false,
+                },
+                FtsQuery::Prefix("rust".into()),
+            ])
+            .to_plain_string(),
+            None
+        );
+        assert_eq!(
+            FtsQuery::Plain {
+                text: "rust".into(),
+                fuzzy: false,
+            }
+            .to_plain_string(),
+            Some("rust".into())
+        );
     }
 }
