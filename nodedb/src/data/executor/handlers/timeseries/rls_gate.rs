@@ -68,17 +68,12 @@ pub(in crate::data::executor) fn normalize_msgpack_to_ilp_with_lines(
             detail: format!("timeseries msgpack rows decode failed: {e}"),
         })
     })?;
-    normalize::msgpack_rows_to_ilp_with_lines(
-        &rows,
-        batch.measurement,
-        batch.time_key,
-        batch.exact,
-    )
-    .map_err(|e| {
-        crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::DataException {
-            detail: format!("timeseries msgpack rows normalize failed: {e}"),
+    normalize::msgpack_rows_to_ilp_with_lines(&rows, batch.measurement, batch.time_key, batch.exact)
+        .map_err(|e| {
+            crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::DataException {
+                detail: format!("timeseries msgpack rows normalize failed: {e}"),
+            })
         })
-    })
 }
 
 pub(in crate::data::executor) fn admit_msgpack_rows(
