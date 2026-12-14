@@ -287,3 +287,71 @@ async fn pgwire_locked_account_rejection_does_not_advertise_lockout() {
          state to an unauthenticated client: {server_msg}"
     );
 }
+
+#[tokio::test]
+async fn pgwire_scram_enforces_auth_floor_on_rejected_credential_lookups() {
+    let server = nodedb_test_support::pgwire_harness::TestServer::start_password().await;
+    server
+        .shared
+        .rate_limiter
+        .set_login_capacities(10_000, 10_000);
+
+    server
+        .shared
+        .credentials
+        .create_user(
+            "inactive_scram",
+            "correct-pw",
+            TenantId::new(1),
+            vec![Role::ReadWrite],
+        )
+        .unwrap();
+    let mut inactive = server
+        .shared
+        .credentials
+        .stored_user("inactive_scram")
+        .unwrap();
+    inactive.is_active = false;
+    server
+        .shared
+        .credentials
+        .catalog()
+        .put_user(&inactive)
+        .unwrap();
+    server
+        .shared
+        .credentials
+        .install_replicated_user(&inactive, None);
+
+    server
+        .shared
+        .credentials
+        .create_user(
+            "expired_scram",
+            "correct-pw",
+            TenantId::new(1),
+            vec![Role::ReadWrite],
+        )
+        .unwrap();
+    server
+        .shared
+        .credentials
+        .set_password_expires_at("expired_scram", 1)
+        .unwrap();
+
+    for user in ["ghost_scram", "inactive_scram", "expired_scram"] {
+        let conn_str = format!(
+            "host=127.0.0.1 port={} user={user} password=correct-pw dbname=default",
+            server.pg_port
+        );
+        let started = std::time::Instant::now();
+        let attempt = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await;
+        let elapsed = started.elapsed();
+        assert!(attempt.is_err(), "rejected user {user} must fail SCRAM auth");
+        assert!(
+            elapsed >= nodedb::control::server::session_auth::AUTH_FLOOR,
+            "SCRAM rejection for {user} took {elapsed:?} < {:?}",
+            nodedb::control::server::session_auth::AUTH_FLOOR
+        );
+    }
+}
