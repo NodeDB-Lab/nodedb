@@ -286,3 +286,36 @@ async fn copy_to_returns_copy_tag() {
     // The tag should be COPY 3 (3 rows exported).
     assert!(has_copy_tag, "expected COPY 3 command tag, got: {msgs:?}");
 }
+
+#[tokio::test]
+async fn copy_from_quotes_special_collection_names() {
+    let srv = TestServer::start().await;
+
+    let (_ndjson_dir, ndjson_path) = temp_output_path(".ndjson");
+    std::fs::write(&ndjson_path, "{\"id\": 1, \"name\": \"alice\"}\n").unwrap();
+
+    let (_json_dir, json_path) = temp_output_path(".json");
+    std::fs::write(&json_path, "[{\"id\": 2, \"name\": \"bob\"}]\n").unwrap();
+
+    let (_csv_dir, csv_path) = temp_output_path(".csv");
+    std::fs::write(&csv_path, "id,name\n3,carol\n").unwrap();
+
+    for ident in ["\"MixedCaseCopy\"", "\"select\""] {
+        srv.exec(&format!("CREATE COLLECTION {ident} (id INT, name TEXT)"))
+            .await
+            .unwrap_or_else(|e| panic!("CREATE COLLECTION {ident}: {e}"));
+        srv.exec(&format!("COPY {ident} FROM '{ndjson_path}'"))
+            .await
+            .unwrap_or_else(|e| panic!("COPY NDJSON {ident}: {e}"));
+        srv.exec(&format!("COPY {ident} FROM '{json_path}'"))
+            .await
+            .unwrap_or_else(|e| panic!("COPY JSON {ident}: {e}"));
+        srv.exec(&format!(
+            "COPY {ident} FROM '{csv_path}' WITH (FORMAT csv, HEADER true)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("COPY CSV {ident}: {e}"));
+
+        assert_eq!(count_rows(&srv, ident).await, 3, "for collection {ident}");
+    }
+}

@@ -221,17 +221,17 @@ mod tests {
             (
                 "INSERT INTO users { name: 'alice' } RETURNING *",
                 false,
-                "INSERT INTO users (name) VALUES ('alice') RETURNING *",
+                "INSERT INTO users (\"name\") VALUES ('alice') RETURNING *",
             ),
             (
                 "UPSERT INTO users { name: 'alice' } RETURNING id;",
                 true,
-                "INSERT INTO users (name) VALUES ('alice') RETURNING id",
+                "INSERT INTO users (\"name\") VALUES ('alice') RETURNING id",
             ),
             (
                 "INSERT INTO users [{ name: 'a]' }] returning upper(name) AS n",
                 false,
-                "INSERT INTO users (name) VALUES ('a]') returning upper(name) AS n",
+                "INSERT INTO users (\"name\") VALUES ('a]') returning upper(name) AS n",
             ),
         ] {
             let result = pp(sql).expect("the object literal rewrites");

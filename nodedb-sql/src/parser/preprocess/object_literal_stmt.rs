@@ -30,13 +30,7 @@ pub(super) fn try_rewrite_object_literal(sql: &str) -> Result<Option<String>, Sq
     let Some(after_into) = text_after_into(sql) else {
         return Ok(None);
     };
-    let Some(coll_end) = after_into.find(|c: char| c.is_whitespace()) else {
-        return Ok(None);
-    };
-    let Some(coll_name) = after_into.get(..coll_end) else {
-        return Ok(None);
-    };
-    let Some(rest) = after_into.get(coll_end..).map(str::trim_start) else {
+    let Some((coll_name, rest)) = split_collection_token(after_into) else {
         return Ok(None);
     };
 
@@ -114,6 +108,42 @@ pub(super) fn text_after_into(sql: &str) -> Option<&str> {
     rest.strip_prefix(char::is_whitespace).map(str::trim_start)
 }
 
+/// Split the collection token (double-quoted or bare) from the trimmed clause following it.
+fn split_collection_token(after_into: &str) -> Option<(&str, &str)> {
+    let bytes = after_into.as_bytes();
+    let end = if bytes.first() == Some(&b'"') {
+        let mut i = 1;
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                } else {
+                    closed = true;
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if !closed {
+            return None;
+        }
+        i
+    } else {
+        after_into
+            .find(|c: char| c.is_whitespace() || matches!(c, '{' | '[' | '('))
+            .unwrap_or(after_into.len())
+    };
+    if end == 0 {
+        return None;
+    }
+    let head = after_into.get(..end)?;
+    let tail = after_into.get(end..)?.trim_start();
+    Some((head, tail))
+}
+
 /// Rewrite `[{ ... }, { ... }]` → multi-row VALUES.
 fn rewrite_array_form(coll_name: &str, obj_str: &str) -> Result<Option<String>, SqlError> {
     let Some(parsed) = parse_object_template_array_complete(obj_str) else {
@@ -140,7 +170,11 @@ fn fields_to_values_sql(coll_name: &str, rows: &[ObjectTemplate]) -> Result<Stri
         .collect();
     all_keys.sort();
 
-    let col_list = all_keys.join(", ");
+    let col_list = all_keys
+        .iter()
+        .map(|k| nodedb_types::sql_quote::quote_ident(k))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     let row_strs = rows
         .iter()
@@ -215,21 +249,48 @@ mod template_tests {
         assert_eq!(
             try_rewrite_object_literal("INSERT INTO c { id: 'a', u: $1, tags: [$2, 'x'] }"),
             Ok(Some(
-                "INSERT INTO c (id, tags, u) VALUES ('a', ARRAY[$2, 'x'], $1)".to_string()
+                "INSERT INTO c (\"id\", \"tags\", \"u\") VALUES ('a', ARRAY[$2, 'x'], $1)"
+                    .to_string()
             ))
         );
         assert_eq!(
             try_rewrite_object_literal("INSERT INTO c [{ id: $1 }, { id: $2, n: 3 }]"),
             Ok(Some(
-                "INSERT INTO c (id, n) VALUES ($1, NULL), ($2, 3)".to_string()
+                "INSERT INTO c (\"id\", \"n\") VALUES ($1, NULL), ($2, 3)".to_string()
             ))
         );
         assert_eq!(
             try_rewrite_object_literal("INSERT INTO c { id: 'a', m: { k: $1, j: { x: 1 } } }"),
             Ok(Some(
-                "INSERT INTO c (id, m) VALUES ('a', jsonb_build_object('j', \
+                "INSERT INTO c (\"id\", \"m\") VALUES ('a', jsonb_build_object('j', \
                  jsonb_build_object('x', 1), 'k', $1))"
                     .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn quoted_and_tight_collection_names_and_keyword_keys_rewrite() {
+        assert_eq!(
+            try_rewrite_object_literal("INSERT INTO \"My Coll\" { id: 'a', \"order\": 1 }"),
+            Ok(Some(
+                "INSERT INTO \"My Coll\" (\"id\", \"order\") VALUES ('a', 1)".to_string()
+            ))
+        );
+        assert_eq!(
+            try_rewrite_object_literal("INSERT INTO \"My Coll\"{ id: 'a' }"),
+            Ok(Some(
+                "INSERT INTO \"My Coll\" (\"id\") VALUES ('a')".to_string()
+            ))
+        );
+        assert_eq!(
+            try_rewrite_object_literal("INSERT INTO c{ id: 'a' }"),
+            Ok(Some("INSERT INTO c (\"id\") VALUES ('a')".to_string()))
+        );
+        assert_eq!(
+            try_rewrite_object_literal("INSERT INTO \"a\"\"b\" [{ id: 'a', \"my col\": 2 }]"),
+            Ok(Some(
+                "INSERT INTO \"a\"\"b\" (\"id\", \"my col\") VALUES ('a', 2)".to_string()
             ))
         );
     }
