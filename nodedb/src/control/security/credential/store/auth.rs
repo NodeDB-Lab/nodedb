@@ -65,6 +65,11 @@ impl CredentialStore {
         users.get(username).filter(|u| u.is_active).cloned()
     }
 
+    /// Look up a user by username regardless of active status.
+    pub fn get_user_including_inactive(&self, username: &str) -> Option<UserRecord> {
+        read_lock(&self.users).get(username).cloned()
+    }
+
     /// Get the SCRAM salt and salted password for pgwire SCRAM auth.
     ///
     /// Returns [`ScramLookup::Found`] (with a non-empty warning when in the

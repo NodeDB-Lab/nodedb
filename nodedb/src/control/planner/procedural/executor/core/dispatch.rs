@@ -67,7 +67,7 @@ impl<'a> StatementExecutor<'a> {
         }
         let effective = self.effective_bindings(bindings);
         let bound_sql = fold_literal_string_concat(&effective.substitute(sql));
-        if self.identity.is_internal_service() {
+        if self.identity.is_internal_service() || self.body.is_some() {
             super::body_statements::require_body_statement(&bound_sql, self.tenant_id)?;
         }
 
@@ -140,52 +140,12 @@ impl<'a> StatementExecutor<'a> {
         ctx.set_txn_snapshot(snapshot);
         ctx.set_txn_id(read_txn);
         ctx.set_read_only_transaction(self.read_only);
-        let ctx = &ctx;
-        let bound_sql = &bound_sql;
-        // A stored-procedure body is server-defined code, not a client
-        // statement, and runs SECURITY DEFINER exactly as a trigger body does —
-        // so it plans as the system rather than under the invoker's scope. The
-        // context is built once and borrowed by the retry closure, which can run
-        // it several times.
-        let security = crate::control::planner::context::SystemPlanSecurity::new(
-            self.tenant_id,
-            "_system_procedure",
-        );
-        let security = &security;
-        // The derived writes (implicit edges, materialized sums, period
-        // locks) join the statement as they do for a client statement. The
-        // plan never carries a Calvin OLLP prediction or a resolved write:
-        // the planner emits neither, so every task takes the staging gate.
-        // They read their source rows through the transaction this statement
-        // stages into, so they see its earlier statements.
-        let (tasks, planned, lease_scope, sum_target_reads) =
-            crate::control::server::shared::retry::retry_on_schema_change(
-                crate::control::server::shared::retry::DrainWait::of_statement(self.state),
-                move || async move {
-                    let (mut tasks, _output_schema, versions, _) = ctx
-                        .plan_sql_with_rls_and_versions(
-                            bound_sql,
-                            self.tenant_id,
-                            self.database_id,
-                            &security.context(self.state),
-                        )
-                        .await?;
-                    let planned = tasks.len();
-                    let sum_target_reads =
-                        crate::control::server::shared::plan_admission::append_derived_tasks(
-                            self.state,
-                            &mut tasks,
-                            self.tenant_id,
-                            self.database_id,
-                            read_txn,
-                            crate::types::TraceId::ZERO,
-                        )
-                        .await?;
-                    let lease_scope = self.state.acquire_plan_lease_scope(&versions).await?;
-                    Ok::<_, crate::Error>((tasks, planned, lease_scope, sum_target_reads))
-                },
-            )
-            .await?;
+        let super::plan_dml::PlannedDml {
+            tasks,
+            planned,
+            lease_scope,
+            sum_target_reads,
+        } = self.plan_dml_tasks(&ctx, &bound_sql, read_txn).await?;
         // A lease this node lost ends the procedure with a retryable error
         // before the statement stages.
         lease_scope.check_not_revoked()?;

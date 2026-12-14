@@ -14,4 +14,5 @@ pub fn put(stored: StoredRole, shared: Arc<SharedState>) {
 
 pub fn delete(name: String, shared: Arc<SharedState>) {
     shared.roles.install_replicated_drop_role(&name);
+    shared.permissions.remove_grants_for_grantee(&name);
 }

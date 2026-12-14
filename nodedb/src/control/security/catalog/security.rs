@@ -238,6 +238,37 @@ impl SystemCatalog {
         Ok(removed)
     }
 
+    /// Remove every permission row granted to exactly `grantee`. Returns how
+    /// many rows went.
+    pub fn delete_permissions_for_grantee(&self, grantee: &str) -> crate::Result<usize> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| catalog_err("write txn", e))?;
+        let removed = {
+            let mut table = write_txn
+                .open_table(PERMISSIONS)
+                .map_err(|e| catalog_err("open perms", e))?;
+            let mut keys = Vec::new();
+            for entry in table.range(..).map_err(|e| catalog_err("range perms", e))? {
+                let (key, value) = entry.map_err(|e| catalog_err("read perm", e))?;
+                let perm: StoredPermission = zerompk::from_msgpack(value.value())
+                    .map_err(|e| catalog_err("deser perm", e))?;
+                if perm.grantee == grantee {
+                    keys.push(key.value().to_string());
+                }
+            }
+            for key in &keys {
+                table
+                    .remove(key.as_str())
+                    .map_err(|e| catalog_err("remove perm", e))?;
+            }
+            keys.len()
+        };
+        write_txn.commit().map_err(|e| catalog_err("commit", e))?;
+        Ok(removed)
+    }
+
     pub fn load_all_permissions(&self) -> crate::Result<Vec<StoredPermission>> {
         let read_txn = self
             .db

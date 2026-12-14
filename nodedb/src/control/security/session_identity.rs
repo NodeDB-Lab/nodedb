@@ -15,7 +15,7 @@ use crate::control::state::SharedState;
 /// - Superuser → `DatabaseSet::All`.
 /// - Service account with non-empty `accessible_databases` → `DatabaseSet::Some(...)`.
 /// - Regular user → databases from `_system.database_grants`, always including `DEFAULT`.
-fn build_owner_database_set(state: &SharedState, user: &UserRecord) -> DatabaseSet {
+pub(crate) fn build_owner_database_set(state: &SharedState, user: &UserRecord) -> DatabaseSet {
     if user.is_superuser {
         return DatabaseSet::All;
     }

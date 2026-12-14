@@ -110,6 +110,14 @@ impl PermissionStore {
         before - grants.len()
     }
 
+    /// Remove all grants whose grantee matches the supplied string.
+    pub fn remove_grants_for_grantee(&self, grantee: &str) -> usize {
+        let mut grants = self.grants.write();
+        let before = grants.len();
+        grants.retain(|g| g.grantee != grantee);
+        before - grants.len()
+    }
+
     /// Remove a replicated owner record from the in-memory cache.
     ///
     /// `database_id` must match the value the install wrote.

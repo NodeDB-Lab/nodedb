@@ -24,6 +24,7 @@ mod control_flow;
 mod dispatch;
 mod local_vars;
 mod outbox;
+mod plan_dml;
 mod route;
 pub mod sql_literal_concat;
 mod state;

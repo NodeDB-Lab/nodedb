@@ -29,9 +29,14 @@ pub fn put(stored: &StoredUser, catalog: &SystemCatalog) -> crate::Result<ApplyO
     Ok(ApplyOutcome::Applied)
 }
 
-/// Fully remove the user record from redb. `delete_user` is idempotent — a
-/// missing record on a fresh follower succeeds (redb `remove` tolerates it).
+/// Fully remove the user record and its direct permission grants from redb.
+/// `delete_user` is idempotent — a missing record on a fresh follower succeeds
+/// (redb `remove` tolerates it).
 pub fn delete(username: &str, catalog: &SystemCatalog) -> crate::Result<()> {
+    let grantee = format!("user:{username}");
+    catalog
+        .delete_permissions_for_grantee(&grantee)
+        .map_err(|e| catalog_err(&format!("delete_permissions_for_grantee '{grantee}'"), e))?;
     catalog
         .delete_user(username)
         .map_err(|e| catalog_err(&format!("delete_user '{username}'"), e))
@@ -88,6 +93,70 @@ mod tests {
                 .load_next_user_id()
                 .expect("counter persists across reopen"),
             20
+        );
+    }
+
+    #[test]
+    fn delete_user_removes_user_grants_only_and_passes_integrity_on_reopen() {
+        use crate::control::cluster::recovery_check::integrity::verify_redb_integrity;
+        use crate::control::security::catalog::{StoredPermission, StoredRole};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("system.redb");
+
+        {
+            let catalog = SystemCatalog::open(&path).expect("open catalog");
+            assert_eq!(
+                put(&replicated_user(1, "doomed"), &catalog).expect("put doomed"),
+                ApplyOutcome::Applied
+            );
+            assert_eq!(
+                put(&replicated_user(2, "keeper"), &catalog).expect("put keeper"),
+                ApplyOutcome::Applied
+            );
+            catalog
+                .put_role(&StoredRole {
+                    name: "doomed".to_string(),
+                    tenant_id: 1,
+                    parent: String::new(),
+                    created_at: 1,
+                })
+                .expect("put role sharing username");
+
+            let perm = |target: &str, grantee: &str, permission: &str| StoredPermission {
+                target: target.to_string(),
+                grantee: grantee.to_string(),
+                permission: permission.to_string(),
+                granted_by: "admin".to_string(),
+                granted_at: 1,
+            };
+            catalog
+                .put_permission(&perm("collection:0:1:docs", "user:doomed", "write"))
+                .unwrap();
+            catalog
+                .put_permission(&perm("collection:0:1:notes", "user:doomed", "read"))
+                .unwrap();
+            catalog
+                .put_permission(&perm("collection:0:1:docs", "user:keeper", "write"))
+                .unwrap();
+            catalog
+                .put_permission(&perm("collection:0:1:docs", "doomed", "read"))
+                .unwrap();
+
+            delete("doomed", &catalog).expect("delete user");
+        }
+
+        let reopened = SystemCatalog::open(&path).expect("reopen catalog");
+        let remaining = reopened.load_all_permissions().expect("load perms");
+        assert_eq!(remaining.len(), 2, "unexpected permissions: {remaining:?}");
+        assert!(remaining.iter().all(|p| p.grantee != "user:doomed"));
+        assert!(remaining.iter().any(|p| p.grantee == "user:keeper"));
+        assert!(remaining.iter().any(|p| p.grantee == "doomed"));
+
+        let violations = verify_redb_integrity(&reopened);
+        assert!(
+            violations.is_empty(),
+            "integrity violations: {violations:?}"
         );
     }
 }
