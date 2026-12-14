@@ -317,6 +317,53 @@ async fn invalid_fts_query_is_a_syntax_error() {
     );
 }
 
+/// A prefix token in the text leg of a hybrid score, in the SELECT list or in
+/// ORDER BY, is refused as unsupported and never run as an exact term.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefix_token_in_a_hybrid_text_leg_is_rejected_as_unsupported() {
+    let server = TestServer::start().await;
+    create_hybrid_collection(&server, "hs_hybrid_prefix_err").await;
+
+    let projected = "SELECT id, rrf_score(\
+                       vector_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]), \
+                       bm25_score(content, 'consensus:*')\
+                     ) AS score \
+                     FROM hs_hybrid_prefix_err ORDER BY score DESC LIMIT 5";
+    let ordered = "SELECT id FROM hs_hybrid_prefix_err \
+                   ORDER BY rrf_score(\
+                       vector_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]), \
+                       bm25_score(content, 'consensus:*')\
+                     ) DESC LIMIT 5";
+    for sql in [projected, ordered] {
+        let err = server
+            .query_rows(sql)
+            .await
+            .expect_err("a prefix token in a scored query must fail");
+        assert!(
+            err.contains("0A000"),
+            "a prefix token in a scored query must return 0A000; got: {err} for {sql}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefix_fts_query_is_rejected_as_unsupported() {
+    let server = TestServer::start().await;
+    create_hybrid_collection(&server, "hs_fts_prefix_err").await;
+
+    for query in ["cons:*", "consensus:*"] {
+        let sql = format!("SELECT id FROM hs_fts_prefix_err WHERE text_match(content, '{query}')");
+        let err = server
+            .query_rows(&sql)
+            .await
+            .expect_err("prefix FTS query must fail loudly rather than strip :*");
+        assert!(
+            err.contains("0A000") && err.contains("unsupported FTS query form"),
+            "prefix query '{query}' must return 0A000 unsupported FTS query form; got: {err}"
+        );
+    }
+}
+
 /// `t` holds the term in its title, `b` only in its body. The query vector
 /// sits nearest `b`, so the vector leg ranks `b` first and only the text leg
 /// can lift `t` above it.
