@@ -285,3 +285,48 @@ fn catalog_custom_type_roundtrip() {
     assert!(catalog2.delete_custom_type(0, 1, "emotion").unwrap());
     assert!(catalog2.get_custom_type(0, 1, "emotion").unwrap().is_none());
 }
+
+// ── Test 11: DROP TYPE fails closed when catalog scan fails ───────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_type_refuses_on_catalog_scan_error() {
+    use nodedb::storage::RedbBacked;
+
+    let srv = TestServer::start().await;
+
+    srv.exec("CREATE TYPE ticket_state AS ENUM ('open', 'closed')")
+        .await
+        .expect("create type");
+
+    let table: redb::TableDefinition<(u64, &str), &[u8]> =
+        redb::TableDefinition::new("_system.collections");
+    let write_txn = srv
+        .shared
+        .credentials
+        .catalog()
+        .redb_database()
+        .begin_write()
+        .expect("begin write");
+    {
+        let mut rows = write_txn.open_table(table).expect("open collections table");
+        rows.insert((0u64, "1:corrupt_coll"), &[0xc1u8][..])
+            .expect("insert corrupt collection row");
+    }
+    write_txn.commit().expect("commit corrupt collection row");
+
+    let err = srv
+        .exec("DROP TYPE ticket_state")
+        .await
+        .expect_err("DROP TYPE must fail when collection catalog scan errors");
+    assert!(
+        err.contains("catalog scan") && err.contains("XX000"),
+        "expected catalog scan XX000 error, got: {err}"
+    );
+
+    let rows = srv.query_rows("SHOW TYPES").await.expect("show types");
+    let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert!(
+        names.contains(&"ticket_state"),
+        "ticket_state must remain registered after failed DROP TYPE: {names:?}"
+    );
+}
