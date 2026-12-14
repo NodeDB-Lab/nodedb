@@ -21,7 +21,7 @@ use nodedb_types::{CollectionType, DatabaseId, DocumentMode};
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::collection::crdt_generated::refuse_crdt_generated_field;
-use crate::control::server::shared::ddl::neutral::collection::create::build_post_create::create_serial_sequences;
+use crate::control::server::shared::ddl::neutral::collection::create::build_post_create::serial_sequence_entries;
 use crate::control::server::shared::ddl::neutral::collection::helpers::parse_origin_column_def;
 use crate::control::server::shared::ddl::neutral::column_default::{
     DeclaredColumn, validate_column_default,
@@ -34,7 +34,7 @@ use crate::control::state::SharedState;
 use super::add_column_columnar::add_columnar_column;
 use super::add_column_schemaless::add_schemaless_column;
 use super::add_column_typed::{add_kv_column, add_strict_column};
-use super::strict_schema::persist_schema_change;
+use super::strict_schema::persist_schema_change_with;
 use super::support::{err, load_active_collection, status};
 
 /// ALTER TABLE/COLLECTION <name> ADD [COLUMN] <name> <type> [NOT NULL] [DEFAULT ...]
@@ -132,21 +132,12 @@ pub(super) async fn alter_table_add_column(
 
     // The entry replicates through the metadata raft group and registers on
     // every core in its post-apply, exactly as a CREATE's entry does.
-    persist_schema_change(state, &updated).await?;
-
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
-    create_serial_sequences(
-        state,
-        identity,
-        database_id,
-        table_name,
-        &serial_fields,
-        now,
-    )
-    .await?;
+    let sequences = serial_sequence_entries(identity, database_id, table_name, &serial_fields, now);
+    persist_schema_change_with(state, &updated, sequences).await?;
 
     state.audit_record(
         AuditEvent::AdminAction,

@@ -17,6 +17,7 @@
 //! [`build_flags`], vector-primary resolution in [`build_primary_engine`],
 //! and post-create side effects in [`build_post_create`].
 
+use crate::control::server::shared::ddl::catalog::propose_batch_and_apply_async;
 use nodedb_types::DatabaseId;
 
 use crate::control::propose_outcome::ProposeOutcome;
@@ -39,7 +40,7 @@ use super::build_flags::{
     authorize_dropped_collection_replace, declare_hash_chain_columns, err, resolve_crdt_flag,
     validate_balanced_storage, validate_crdt_signing_storage, validate_name,
 };
-use super::build_post_create::{create_serial_sequences, log_vector_fields};
+use super::build_post_create::{log_vector_fields, serial_sequence_entries};
 use super::build_primary_engine::{resolve_primary_engine, vector_engine_options};
 use crate::control::server::shared::ddl::neutral::column_default::validate_column_defaults;
 use crate::control::server::shared::ddl::neutral::declared_typmod::validate_declared_typmods;
@@ -220,7 +221,7 @@ pub async fn build_and_persist(
 
     // Expand SERIAL / BIGSERIAL first, so every later reader of the column
     // list sees the backing type plus the `nextval` DEFAULT naming the
-    // sequence `create_serial_sequences` materializes below.
+    // sequence `serial_sequence_entries` builds below.
     let (expanded_columns, serial_fields) =
         crate::control::server::shared::ddl::schema_validation::parse_fields_clause_from_pairs(
             name, columns,
@@ -415,11 +416,20 @@ pub async fn build_and_persist(
 
     // The apply of a new incarnation clears the name's storage before the
     // engine registers, on every node, this one included.
-    let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll.clone()));
-    let outcome = propose_and_apply_async(state, &entry).await?;
+    // The collection and the sequences its defaults read commit together.
+    let mut entries = vec![crate::control::catalog_entry::CatalogEntry::PutCollection(
+        Box::new(coll.clone()),
+    )];
+    entries.extend(serial_sequence_entries(
+        identity,
+        database_id,
+        name,
+        &serial_fields,
+        now,
+    ));
+    let outcome = propose_batch_and_apply_async(state, entries).await?;
 
     log_vector_fields(name, &coll.fields);
-    create_serial_sequences(state, identity, database_id, name, &serial_fields, now).await?;
 
     state.audit_record(
         AuditEvent::AdminAction,
