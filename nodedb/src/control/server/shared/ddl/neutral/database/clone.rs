@@ -14,14 +14,12 @@ use nodedb_types::{DatabaseId, MAX_CLONE_DEPTH};
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::clone::lsn_resolve::{anchored_clone_point, wall_ms_to_lsn};
 use crate::control::metadata_proposer::propose_catalog_entry_async;
-use crate::control::security::catalog::UNASSIGNED_OID;
 use crate::control::security::catalog::database_types::{
     DatabaseDescriptor, DatabaseStatus, ParentCloneRef,
 };
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
-use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
 use super::gate::require_superuser;
 use super::support::{ddl_err, status};
@@ -203,14 +201,6 @@ pub async fn clone_database(
         .await
         .map_err(|e| DdlError::from_error_in_context("catalog propose failed", &e))?;
 
-    // Synonym groups and custom types travel as proposed entries, not as a
-    // catalog copy. Each needs two more effects than a redb write: the
-    // in-memory registry SHOW reads, and for a group the FTS backend on every
-    // node. A propose runs the applier and both post-apply lanes everywhere,
-    // which is the only path that delivers all three.
-    copy_synonym_groups(state, source_db_id, target_db_id).await?;
-    copy_custom_types(state, source_db_id, target_db_id).await?;
-
     state.audit_record_with_db(
         crate::control::security::audit::AuditEvent::DatabaseCloned,
         None,
@@ -226,69 +216,6 @@ pub async fn clone_database(
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
-
-/// Propose one `PutSynonymGroup` per source group, rewritten to the target.
-///
-/// A group also lives in each node's FTS backend, which only the post-apply
-/// lane reaches.
-///
-/// A failed propose is fatal, for the same reason an unstamped descriptor is:
-/// the clone reports itself created while a text query against it expands
-/// fewer terms than the source, and nothing later re-proposes the row.
-async fn copy_synonym_groups(
-    state: &SharedState,
-    source: DatabaseId,
-    target: DatabaseId,
-) -> Result<(), DdlError> {
-    let catalog = state.credentials.catalog();
-    let groups = catalog
-        .load_synonym_groups_in_database(source.as_u64())
-        .map_err(|e| {
-            DdlError::from_error_in_context("clone: enumerate source synonym groups", &e)
-        })?;
-
-    for mut group in groups {
-        group.database_id = target.as_u64();
-        let entry = CatalogEntry::PutSynonymGroup(Box::new(group.clone()));
-        propose_and_apply_async(state, &entry)
-            .await
-            .map_err(|e| e.in_context(&format!("clone: copying synonym group '{}'", group.name)))?;
-    }
-    Ok(())
-}
-
-/// Propose one `PutCustomType` per source type, rewritten to the target.
-///
-/// The copy drops the source OID. A shared OID holds only while both
-/// definitions match, and `ALTER TYPE ADD VALUE` on either side then leaves
-/// two definitions under one identity. The catalog assigns each copy a fresh
-/// OID when the entry applies, identically on every node.
-///
-/// A failed propose is fatal: the clone will resolve neither a copied
-/// descriptor's typed column nor the OID a pgwire client reads back.
-async fn copy_custom_types(
-    state: &SharedState,
-    source: DatabaseId,
-    target: DatabaseId,
-) -> Result<(), DdlError> {
-    let catalog = state.credentials.catalog();
-    let types = catalog
-        .load_custom_types_in_database(source.as_u64())
-        .map_err(|e| DdlError::from_error_in_context("clone: enumerate source custom types", &e))?;
-
-    for mut custom_type in types {
-        custom_type.database_id = target.as_u64();
-        custom_type.oid = UNASSIGNED_OID;
-        let entry = CatalogEntry::PutCustomType(Box::new(custom_type.clone()));
-        propose_and_apply_async(state, &entry).await.map_err(|e| {
-            e.in_context(&format!(
-                "clone: copying custom type '{}'",
-                custom_type.name
-            ))
-        })?;
-    }
-    Ok(())
-}
 
 /// Returns `true` if `descriptor` represents a mirror database.
 ///

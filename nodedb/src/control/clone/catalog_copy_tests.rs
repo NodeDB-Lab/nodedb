@@ -392,13 +392,9 @@ fn every_owner_paired_copy_lands_its_owner_row() {
     }
 }
 
-/// Synonym groups and custom types stay with the source here. Each needs
-/// the in-memory registry and, for a group, the per-node FTS backend —
-/// neither of which this module can reach. The clone handler proposes a
-/// catalog entry per row instead, and the clone handler's own test covers
-/// that they arrive.
+/// Synonym groups and custom types commit with the clone's own entry.
 #[test]
-fn synonym_groups_and_custom_types_stay_with_the_source() {
+fn synonym_groups_and_custom_types_travel_to_the_target() {
     use crate::control::security::catalog::{CustomTypeDef, StoredCustomType, StoredSynonymGroup};
 
     let (_dir, catalog) = open();
@@ -432,16 +428,13 @@ fn synonym_groups_and_custom_types_stay_with_the_source() {
         catalog
             .get_synonym_group(TARGET.as_u64(), TENANT, "db_terms")
             .expect("read target group")
-            .is_none(),
-        "a catalog-only copy would list a group whose expansion does nothing"
+            .is_some()
     );
-    assert!(
-        catalog
-            .get_custom_type(TARGET.as_u64(), TENANT, "mood")
-            .expect("read target type")
-            .is_none(),
-        "a catalog-only copy would leave the type unresolvable until restart"
-    );
+    let copied = catalog
+        .get_custom_type(TARGET.as_u64(), TENANT, "mood")
+        .expect("read target type")
+        .expect("type travels");
+    assert_ne!(copied.oid, 70_005, "the copy has its own OID");
     assert!(
         catalog
             .get_synonym_group(SOURCE.as_u64(), TENANT, "db_terms")
