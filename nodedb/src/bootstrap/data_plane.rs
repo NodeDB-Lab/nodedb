@@ -129,7 +129,12 @@ fn load_columnar_schema_seed_at(
 
     let mut seed = Vec::new();
     for (database_id, coll) in all {
-        if !coll.is_active || !coll.collection_type.is_columnar_family() {
+        // A timeseries collection keeps its rows in memtables and partitions.
+        // An empty engine for it would answer for the collection and read no row.
+        if !coll.is_active
+            || !coll.collection_type.is_columnar_family()
+            || coll.collection_type.is_timeseries()
+        {
             continue;
         }
         let schema = crate::control::planner::sql_plan_convert::dml::build_columnar_schema(
@@ -586,5 +591,29 @@ mod tests {
         assert!(failed.is_err());
         crate::control::array_catalog::persist::register_loaded(&mut registry, Ok(Vec::new()))
             .expect("nothing to register");
+    }
+
+    #[test]
+    fn a_timeseries_collection_seeds_no_columnar_engine() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("system.redb");
+        {
+            let catalog =
+                crate::control::security::catalog::SystemCatalog::open(&path).expect("catalog");
+            let mut coll = crate::control::security::catalog::StoredCollection::stamped_for_test(
+                1, "metrics", "admin",
+            );
+            coll.collection_type = nodedb_types::CollectionType::timeseries("ts", "1h");
+            coll.fields = vec![("ts".into(), "TIMESTAMP".into())];
+            catalog
+                .put_collection(crate::types::DatabaseId::DEFAULT, &coll)
+                .expect("seed collection");
+        }
+
+        assert!(
+            load_columnar_schema_seed_at(&path)
+                .expect("columnar")
+                .is_empty()
+        );
     }
 }
