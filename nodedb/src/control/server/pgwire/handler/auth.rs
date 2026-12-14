@@ -94,6 +94,7 @@ pub(super) fn resolve_session_identity<C: ClientInfo>(
     // the session store: a connection the TLS policy refuses must not leave a
     // usable identity behind for teardown or DISCARD ALL to reconstruct.
     check_client_transport(state, client, &authenticated_identity)?;
+    check_client_lockdown(state, client, &authenticated_identity)?;
 
     let mut identity = authenticated_identity.clone();
     if let Some(effective) = sessions.get_effective_tenant_id(*session_id) {
@@ -123,6 +124,27 @@ fn bound_password_identity(
 ) -> Option<AuthenticatedIdentity> {
     stored_user_identity(state, username, AuthMethod::ScramSha256)
         .filter(|current_identity| Some(current_identity.user_id) == bound_user_id)
+}
+
+/// Refuse a statement from a non-superuser while the emergency lockdown is on.
+/// The connection stays open, so the client sees the refusal on each statement
+/// and a superuser can still run `EMERGENCY UNLOCK`.
+fn check_client_lockdown<C: ClientInfo>(
+    state: &SharedState,
+    client: &C,
+    identity: &AuthenticatedIdentity,
+) -> PgWireResult<()> {
+    let source = client.socket_addr().to_string();
+    crate::control::server::session_auth::check_lockdown(state, identity, &source).map_err(
+        |error| {
+            let (_, code, message) = error_to_sqlstate(&error);
+            PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                code.to_owned(),
+                message,
+            )))
+        },
+    )
 }
 
 fn fatal(code: &str, message: String) -> PgWireError {

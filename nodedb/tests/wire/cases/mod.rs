@@ -159,6 +159,7 @@ mod drop_recreate_bitemporal_no_resurrection;
 mod drop_rls_policy_if_exists;
 mod dsl_describe_columns;
 mod dsl_vector_insert_in_transaction;
+mod emergency_lockdown_refuses_users;
 mod enforcement_balanced;
 mod enforcement_period_lock;
 mod engine_surface_array;
