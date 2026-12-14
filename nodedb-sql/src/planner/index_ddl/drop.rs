@@ -90,4 +90,19 @@ mod tests {
         let err = plan("DROP INDEX public.idx").unwrap_err();
         assert!(matches!(err, SqlError::Unsupported { .. }), "{err:?}");
     }
+
+    #[test]
+    fn cascade_tail_is_accepted() {
+        let SqlPlan::DropIndex(DropIndexPlan {
+            index_name,
+            collection,
+            if_exists,
+        }) = plan("DROP INDEX x CASCADE").unwrap()
+        else {
+            panic!("expected DropIndex");
+        };
+        assert_eq!(index_name, "x");
+        assert!(collection.is_none());
+        assert!(!if_exists);
+    }
 }

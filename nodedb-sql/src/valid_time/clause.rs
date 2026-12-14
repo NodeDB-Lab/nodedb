@@ -113,4 +113,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn truncate_and_index_ddl_refuse_a_temporal_clause() {
+        for sql in [
+            "TRUNCATE t FOR SYSTEM_TIME AS OF 5",
+            "CREATE INDEX i ON t (v) FOR SYSTEM_TIME AS OF 5",
+            "DROP INDEX i FOR SYSTEM_TIME AS OF 5",
+        ] {
+            let fault = refusal(sql, &two_documents());
+            assert!(
+                matches!(fault, Fault::TemporalClause { .. }),
+                "{sql}: {fault}"
+            );
+        }
+    }
 }

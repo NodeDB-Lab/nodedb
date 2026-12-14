@@ -409,6 +409,16 @@ fn parse_drop_index<'a>(
     if index_name.is_empty() {
         return None;
     }
+    // Only `ON <collection>` can follow. Any other tail goes to the SQL
+    // planner, which reads it or refuses it.
+    let tail: Vec<&str> = upper_tokens[cursor + 1..]
+        .iter()
+        .copied()
+        .filter(|token| *token != ";")
+        .collect();
+    if !matches!(tail.as_slice(), [] | ["ON", _]) {
+        return None;
+    }
 
     Some(collection::DropIndexRequest {
         index_name,
@@ -416,4 +426,30 @@ fn parse_drop_index<'a>(
         kind,
         database_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routed(sql: &str) -> Option<String> {
+        parse_drop_index(sql, &sql.to_uppercase(), DatabaseId::DEFAULT)
+            .map(|request| request.index_name.to_string())
+    }
+
+    #[test]
+    fn drop_index_with_an_empty_tail_or_on_collection_takes_the_router_path() {
+        assert_eq!(routed("DROP INDEX x").as_deref(), Some("x"));
+        assert_eq!(routed("DROP INDEX x;").as_deref(), Some("x"));
+        assert_eq!(routed("DROP INDEX IF EXISTS x ON t").as_deref(), Some("x"));
+        assert_eq!(routed("DROP INDEX x ON t;").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn drop_index_with_any_other_tail_goes_to_the_sql_planner() {
+        assert_eq!(routed("DROP INDEX x CASCADE"), None);
+        assert_eq!(routed("DROP INDEX x RESTRICT"), None);
+        assert_eq!(routed("DROP INDEX x ON t CASCADE"), None);
+        assert_eq!(routed("DROP INDEX x FOR SYSTEM_TIME AS OF 5"), None);
+    }
 }
