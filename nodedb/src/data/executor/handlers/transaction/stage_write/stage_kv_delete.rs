@@ -91,6 +91,9 @@ impl CoreLoop {
                 }
             }
 
+            if let Err(e) = self.clear_kv_staged_ttl(txn_id, &coll_key, surrogate.0, &doc_id) {
+                return self.response_error(task, e);
+            }
             if let Err(e) =
                 self.txn_overlay_mut(txn_id)
                     .insert_tombstone(coll_key, surrogate.0, &doc_id)

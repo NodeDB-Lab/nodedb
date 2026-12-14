@@ -145,13 +145,16 @@ impl CoreLoop {
     ) -> crate::Result<Option<(Surrogate, Option<u32>)>> {
         let doc_id = kv_row_identity(key);
         let base_visible;
+        let mut existing_slot = None;
         let staged = match self.txn_overlays.get(&txn_id) {
             Some(o) => {
                 base_visible = o.base_visible(coll_key);
                 match o.surrogate_for_doc_id(coll_key, &doc_id)? {
-                    Some(slot) => o
-                        .get(coll_key, slot)?
-                        .map(|value| (slot, value.into_owned())),
+                    Some(slot) => {
+                        existing_slot = Some(slot);
+                        o.get(coll_key, slot)?
+                            .map(|value| (slot, value.into_owned()))
+                    }
                     None => None,
                 }
             }
@@ -174,6 +177,11 @@ impl CoreLoop {
                 ) else {
                     return Ok(None);
                 };
+                if let Some(slot) = existing_slot {
+                    let wal_surrogate =
+                        (base_s.as_u32() != 0 && base_s.0 != slot).then_some(base_s.0);
+                    return Ok(Some((Surrogate::new(slot), wal_surrogate)));
+                }
                 let occupied = if base_s.as_u32() == 0 {
                     true
                 } else {

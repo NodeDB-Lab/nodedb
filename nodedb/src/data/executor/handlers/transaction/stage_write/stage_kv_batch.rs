@@ -4,7 +4,7 @@
 //! non-zero `ttl_ms` on `Incr` or `BatchPut` stages.
 
 use nodedb_physical::physical_plan::{DeclaredColumn, KvBatchIntent, KvOp};
-use nodedb_types::Surrogate;
+use nodedb_types::{RowIdentity, Surrogate};
 
 use super::context::StageCtx;
 use crate::bridge::envelope::Response;
@@ -14,7 +14,7 @@ use crate::data::executor::handlers::kv::rls::admit_kv_batch_rows;
 use crate::data::executor::handlers::transaction::overlay::StagedTtl;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::types::{TenantId, TxnId};
+use crate::types::{DatabaseId, TenantId, TxnId};
 
 /// A `KvOp::BatchPut` a transaction stages.
 pub(super) struct StageKvBatch<'a> {
@@ -122,17 +122,49 @@ impl CoreLoop {
         }
     }
 
-    /// Stage the TTL side-effect a non-zero `ttl_ms` on `Incr` / `BatchPut`
-    /// carries, so a same-transaction `GetTtl` observes it (see module doc).
-    /// A zero `ttl_ms` means "no TTL requested" and is a no-op here, matching
-    /// the base `atomic_put` / `execute_kv_batch_put` semantics.
+    /// Overwrite any prior staged `ExpireAt` for `(coll_key, surrogate)`
+    /// with `StagedTtl::Persist` so a subsequent TTL-clearing write or delete
+    /// does not leave a stale expiry in the overlay.
+    pub(super) fn clear_kv_staged_ttl(
+        &mut self,
+        txn_id: TxnId,
+        coll_key: &(DatabaseId, TenantId, String),
+        surrogate: u32,
+        doc_id: &RowIdentity,
+    ) -> crate::Result<()> {
+        let has_staged_expire = match self.txn_overlays.get(&txn_id) {
+            Some(overlay) => matches!(
+                overlay.get_ttl(coll_key, surrogate)?,
+                Some(StagedTtl::ExpireAt(_))
+            ),
+            None => false,
+        };
+        if has_staged_expire {
+            return self.txn_overlay_mut(txn_id).set_ttl(
+                coll_key.clone(),
+                surrogate,
+                doc_id,
+                StagedTtl::Persist,
+            );
+        }
+        Ok(())
+    }
+
+    /// Stage the TTL side-effect a `ttl_ms` on a TTL-replacing KV write
+    /// carries, so a same-transaction `GetTtl` and `COMMIT` observe it. When
+    /// `ttl_ms == 0`, any prior staged `ExpireAt` is cleared to `Persist`.
     pub(super) fn stage_kv_ttl_side_effect(
         &mut self,
         ctx: &StageCtx<'_>,
         ttl_ms: u64,
     ) -> crate::Result<()> {
         if ttl_ms == 0 {
-            return Ok(());
+            return self.clear_kv_staged_ttl(
+                ctx.txn_id,
+                &ctx.coll_key,
+                ctx.surrogate.0,
+                &ctx.document_id,
+            );
         }
         let now_ms = self.kv_read_now_ms();
         self.txn_overlay_mut(ctx.txn_id).set_ttl(

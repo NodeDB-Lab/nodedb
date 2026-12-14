@@ -778,4 +778,36 @@ mod tests {
         let overlay = TxnOverlay::new();
         assert_eq!(overlay.get_ttl(&key("cache"), 3).unwrap(), None);
     }
+
+    #[test]
+    fn mark_truncated_clears_staged_expire_and_rollback_restores_it() {
+        let mut overlay = TxnOverlay::new();
+        let cache = key("cache");
+        overlay
+            .set_ttl(cache.clone(), 5, &id("6b31"), StagedTtl::ExpireAt(9_000))
+            .unwrap();
+        overlay
+            .insert_put(cache.clone(), 6, &id("6b32"), vec![1])
+            .unwrap();
+        overlay
+            .set_ttl(cache.clone(), 6, &id("6b32"), StagedTtl::ExpireAt(8_000))
+            .unwrap();
+
+        let sp = overlay.journal_len();
+        overlay.mark_truncated(cache.clone()).unwrap();
+        assert_eq!(overlay.get_ttl(&cache, 5).unwrap(), Some(StagedTtl::Persist));
+        assert_eq!(overlay.get_ttl(&cache, 6).unwrap(), Some(StagedTtl::Persist));
+        assert_eq!(overlay.get(&cache, 6).unwrap().as_deref(), Some(&Staged::Tombstone));
+
+        overlay.rollback_to(sp).unwrap();
+        assert_eq!(
+            overlay.get_ttl(&cache, 5).unwrap(),
+            Some(StagedTtl::ExpireAt(9_000))
+        );
+        assert_eq!(
+            overlay.get_ttl(&cache, 6).unwrap(),
+            Some(StagedTtl::ExpireAt(8_000))
+        );
+        assert_eq!(get(&overlay, &cache, 6), put(&[1]));
+    }
 }
