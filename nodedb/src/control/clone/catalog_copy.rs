@@ -234,17 +234,14 @@ fn copy_scoped_objects(
                 .put_sequence_state(&state)
                 .map_err(|e| copy_err("sequence state", &sequence.name, target, e))?;
         }
-        // A sequence owner row is keyed at database 0, matching the key the
-        // sequence applier writes and the startup integrity check probes.
-        catalog
-            .put_owner(&StoredOwner {
-                database_id: DatabaseId::DEFAULT.as_u64(),
-                object_type: object_type::SEQUENCE.to_string(),
-                object_name: sequence.name.clone(),
-                tenant_id: sequence.tenant_id,
-                owner_username: sequence.owner.clone(),
-            })
-            .map_err(|e| copy_err("sequence owner", &sequence.name, target, e))?;
+        copy_owner_row(
+            catalog,
+            object_type::SEQUENCE,
+            target,
+            sequence.tenant_id,
+            &sequence.name,
+            &sequence.owner,
+        )?;
     }
 
     // The clone stamps a descriptor for the view's implementation-owned target
@@ -395,6 +392,7 @@ mod tests {
     use crate::control::security::catalog::StoredCollection;
     use crate::control::security::catalog::column_stats::StoredColumnStats;
     use crate::control::security::catalog::index_record::{IndexKind, StoredIndexRecord};
+    use crate::control::security::catalog::sequence_types::StoredSequence;
 
     const TENANT: u64 = 7;
     const SOURCE: DatabaseId = DatabaseId::new(2);
@@ -918,5 +916,28 @@ mod tests {
             })
             .collect();
         assert_eq!(deleted_rls_collections, vec![src_qual]);
+    }
+
+    #[test]
+    fn a_copied_sequence_has_its_owner_row_in_the_target() {
+        let (_dir, catalog) = open();
+        catalog
+            .put_sequence(&StoredSequence::new(
+                SOURCE.as_u64(),
+                TENANT,
+                "ids".into(),
+                "cloner".into(),
+            ))
+            .expect("seed sequence");
+
+        copy_database_metadata(&catalog, SOURCE, TARGET).expect("copy");
+
+        let owners = catalog.load_all_owners().expect("owners");
+        let keyed: Vec<u64> = owners
+            .iter()
+            .filter(|o| o.object_type == object_type::SEQUENCE && o.object_name == "ids")
+            .map(|o| o.database_id)
+            .collect();
+        assert_eq!(keyed, vec![TARGET.as_u64()]);
     }
 }
