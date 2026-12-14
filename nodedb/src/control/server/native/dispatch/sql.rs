@@ -15,7 +15,9 @@ use crate::control::server::shared::session::TransactionState;
 use crate::control::server::shared::sql_split::split_statements;
 use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 
-use super::sql_admin::{handle_explain, handle_set_sql, handle_show_sql, is_session_show};
+use super::sql_admin::{
+    handle_explain, handle_set_sql, handle_show_sql, is_explain_plan, is_session_show,
+};
 use super::sql_planned::execute_planned;
 use super::streaming::SqlOutcome;
 use super::transaction::{
@@ -152,7 +154,7 @@ async fn handle_sql_inner(
     }
 
     // EXPLAIN.
-    if upper.starts_with("EXPLAIN ") {
+    if is_explain_plan(sql_trimmed) {
         return resp(handle_explain(ctx, seq, sql_trimmed).await);
     }
 
