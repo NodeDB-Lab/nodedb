@@ -484,3 +484,19 @@ async fn constraint_added_in_a_transaction_binds_its_later_statements() {
         .unwrap();
     assert_eq!(rows, vec!["draft".to_string()]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transition_check_unterminated_quote_returns_syntax_error() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE COLLECTION tc_unterminated (id TEXT PRIMARY KEY, x TEXT)")
+        .await
+        .unwrap();
+
+    for literal in ["'", "\""] {
+        let sql = format!(
+            "ALTER COLLECTION tc_unterminated ADD TRANSITION CHECK bad_quote (OLD.x = {literal})"
+        );
+        server.expect_error(&sql, "42601").await;
+    }
+}
