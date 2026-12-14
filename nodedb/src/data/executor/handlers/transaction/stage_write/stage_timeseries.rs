@@ -249,6 +249,18 @@ impl CoreLoop {
                 Ok(pair) => pair,
                 Err(e) => return self.response_error(task, e),
             };
+        // An untimed row takes the batch stamp in its staged body too, so a
+        // read inside the transaction places it in time.
+        let untimed: Vec<bool> = rows
+            .iter()
+            .map(|row| match row {
+                Value::Object(fields) => !fields.iter().any(|(name, value)| {
+                    crate::data::executor::handlers::timeseries::is_time_column(name, ts_time_key)
+                        && !matches!(value, Value::Null)
+                }),
+                _ => false,
+            })
+            .collect();
         let check_key = (
             task.request.database_id,
             crate::types::TenantId::new(tid),
@@ -287,6 +299,28 @@ impl CoreLoop {
             Err(error) => return self.response_error(task, error),
         };
 
+        let time_column = self.ts_time_column(
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection,
+        );
+        let time_kind = self.ts_time_key_kind(
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection,
+        );
+        let now_cell = match time_kind.cell_value(now_ms) {
+            Ok(cell) => cell,
+            Err(error) => {
+                return self.response_error(
+                    task,
+                    ErrorCode::Internal {
+                        detail: format!("staged timeseries row time cell {now_ms}: {error}"),
+                    },
+                );
+            }
+        };
+
         let mut staged = 0usize;
         for (row_idx, row) in rows.iter().enumerate() {
             let Some(Some(line_idx)) = line_indices.get(row_idx).copied() else {
@@ -308,12 +342,20 @@ impl CoreLoop {
                 }
             };
 
+            let mut row = row.clone();
+            if untimed[row_idx]
+                && let Value::Object(fields) = &mut row
+            {
+                fields.retain(|name, _| !name.eq_ignore_ascii_case(&time_column));
+                fields.insert(time_column.clone(), now_cell.clone());
+            }
+
             // Typed as a committed row reads it.
             let body = match self.staged_ts_body(
                 task.request.database_id,
                 crate::types::TenantId::new(tid),
                 collection,
-                row.clone(),
+                row,
             ) {
                 Ok(b) => b,
                 Err(e) => return self.response_error(task, e),
@@ -433,12 +475,26 @@ mod tests {
             "metrics".to_string(),
         );
         let overlay = core.txn_overlays.get(&txn_id).expect("overlay");
-        assert!(overlay.get(&coll_key, 10).unwrap().is_none(), "empty map skipped");
-        assert!(overlay.get(&coll_key, 12).unwrap().is_none(), "time-only/null skipped");
-        assert!(overlay.get(&coll_key, 13).unwrap().is_none(), "preview-rejected row skipped");
+        assert!(
+            overlay.get(&coll_key, 10).unwrap().is_none(),
+            "empty map skipped"
+        );
+        assert!(
+            overlay.get(&coll_key, 12).unwrap().is_none(),
+            "time-only/null skipped"
+        );
+        assert!(
+            overlay.get(&coll_key, 13).unwrap().is_none(),
+            "preview-rejected row skipped"
+        );
 
         for (surrogate, expected_val) in [(11u32, 10i64), (14u32, 20i64)] {
-            let Some(Staged::Put(bytes)) = overlay.get(&coll_key, surrogate).unwrap().as_deref().cloned() else {
+            let Some(Staged::Put(bytes)) = overlay
+                .get(&coll_key, surrogate)
+                .unwrap()
+                .as_deref()
+                .cloned()
+            else {
                 panic!("surrogate {surrogate} must be staged");
             };
             let Value::Object(row) = nodedb_types::decode_object(&bytes).expect("row") else {
@@ -450,5 +506,54 @@ mod tests {
                 "{row:?}"
             );
         }
+    }
+
+    #[test]
+    fn msgpack_stage_stamps_an_untimed_row_so_the_transaction_reads_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        core.epoch_system_ms = Some(1_700_000_000_123);
+        let txn_id = TxnId::new(18);
+        let mut req = make_default_task().request;
+        req.txn_id = Some(txn_id);
+        let task = ExecutionTask::new(req);
+
+        let rows = Value::Array(vec![Value::Object(HashMap::from([(
+            "val".to_string(),
+            Value::Integer(7),
+        )]))]);
+        let payload = nodedb_types::value_to_msgpack(&rows).expect("payload");
+        let resp = core.stage_timeseries_insert(StageTimeseriesInsertParams {
+            task: &task,
+            tid: TID,
+            txn_id,
+            collection: "metrics",
+            payload: &payload,
+            surrogates: &[Surrogate::new(20)],
+            format: "msgpack",
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+        });
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+
+        let time_column = core.ts_time_column(DatabaseId::DEFAULT, TenantId::new(TID), "metrics");
+        let coll_key = (
+            DatabaseId::DEFAULT,
+            TenantId::new(TID),
+            "metrics".to_string(),
+        );
+        let overlay = core.txn_overlays.get(&txn_id).expect("overlay");
+        let Some(Staged::Put(bytes)) = overlay.get(&coll_key, 20).unwrap().as_deref().cloned()
+        else {
+            panic!("the untimed row must be staged");
+        };
+        let Value::Object(row) = nodedb_types::decode_object(&bytes).expect("row") else {
+            panic!("a staged row is an object");
+        };
+        assert_eq!(row.get("val"), Some(&Value::Integer(7)));
+        assert_eq!(
+            row.get(&time_column),
+            Some(&Value::Integer(1_700_000_000_123)),
+            "{row:?}"
+        );
     }
 }
