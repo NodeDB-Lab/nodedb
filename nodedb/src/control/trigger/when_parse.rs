@@ -197,8 +197,11 @@ fn parse_value(s: &str) -> Option<Value> {
     }
 
     // Quoted string: 'text' or "text"
-    if (s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')) {
-        let inner = &s[1..s.len() - 1];
+    if let Some(inner) = s
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .or_else(|| s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')))
+    {
         return Some(Value::String(inner.to_string()));
     }
 
@@ -456,5 +459,21 @@ mod tests {
         let (target, filters) = parse_multi("NEW.x = 42").unwrap();
         assert_eq!(target, WhenTarget::New);
         assert_eq!(filters.len(), 1);
+    }
+
+    #[test]
+    fn unterminated_or_single_quote_returns_none_without_panic() {
+        assert!(parse("NEW.x = '").is_none());
+        assert!(parse("NEW.x = \"").is_none());
+        assert!(parse("NEW.x = 'unclosed").is_none());
+        assert!(parse("NEW.x = '\"").is_none());
+    }
+
+    #[test]
+    fn empty_quoted_string_parses_as_empty_string() {
+        let (_, f1) = parse("NEW.x = ''").unwrap();
+        assert_eq!(f1.value, Value::String(String::new()));
+        let (_, f2) = parse("NEW.x = \"\"").unwrap();
+        assert_eq!(f2.value, Value::String(String::new()));
     }
 }
