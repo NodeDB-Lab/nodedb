@@ -147,10 +147,7 @@ impl Pool {
         self.acquire_inner(false).await
     }
 
-    async fn acquire_inner(
-        &self,
-        allow_auth_refresh: bool,
-    ) -> NodeDbResult<PooledConnection<'_>> {
+    async fn acquire_inner(&self, allow_auth_refresh: bool) -> NodeDbResult<PooledConnection<'_>> {
         let permit = tokio::time::timeout(self.config.connect_timeout, self.semaphore.acquire())
             .await
             .map_err(|_| NodeDbError::sync_connection_failed("pool acquire timeout"))?
