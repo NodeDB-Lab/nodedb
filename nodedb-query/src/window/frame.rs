@@ -34,13 +34,14 @@ pub(super) fn evaluate_frame_bounds(
     len: usize,
     order_values: &[Value],
     peer_groups: &[usize],
+    ascending: bool,
 ) -> Option<(usize, usize)> {
     if len == 0 || pos >= len {
         return None;
     }
     match frame.mode.as_str() {
         "rows" => rows_bounds(&frame.start, &frame.end, pos, len),
-        "range" => range_bounds(&frame.start, &frame.end, pos, len, order_values),
+        "range" => range_bounds(&frame.start, &frame.end, pos, len, order_values, ascending),
         "groups" => groups_bounds(&frame.start, &frame.end, pos, len, peer_groups),
         // Unrecognised mode treated as full-partition — the planner must have
         // validated the mode; reaching here with an unknown value is a bug.
@@ -126,21 +127,48 @@ pub(super) fn rows_bounds(
 
 // ── RANGE ─────────────────────────────────────────────────────────────────────
 
-fn range_bounds(
+pub(super) fn range_bounds(
     start: &FrameBound,
     end: &FrameBound,
     pos: usize,
     len: usize,
     order_values: &[Value],
+    ascending: bool,
 ) -> Option<(usize, usize)> {
     if len == 0 || pos >= len {
         return None;
     }
-    let current_val = order_values.get(pos).and_then(as_f64);
+    let current_val = order_values.get(pos).and_then(finite_f64);
 
-    let start_idx = range_bound_to_idx(start, pos, len, order_values, current_val, true);
-    let end_idx = range_bound_to_idx(end, pos, len, order_values, current_val, false);
+    let start_idx = range_bound_to_idx(start, pos, len, order_values, current_val, true, ascending)?;
+    let end_idx = range_bound_to_idx(end, pos, len, order_values, current_val, false, ascending)?;
     (start_idx <= end_idx).then_some((start_idx, end_idx))
+}
+
+#[inline]
+fn finite_f64(v: &Value) -> Option<f64> {
+    as_f64(v).filter(|x| x.is_finite())
+}
+
+fn peer_bound_idx(order_values: &[Value], pos: usize, len: usize, is_start: bool) -> usize {
+    let peers = |other: usize| match (order_values.get(other), order_values.get(pos)) {
+        (Some(a), Some(b)) => sort_peers(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if is_start {
+        let mut idx = pos;
+        while idx > 0 && peers(idx - 1) {
+            idx -= 1;
+        }
+        idx
+    } else {
+        let mut idx = pos;
+        while idx + 1 < len && peers(idx + 1) {
+            idx += 1;
+        }
+        idx
+    }
 }
 
 fn range_bound_to_idx(
@@ -150,65 +178,48 @@ fn range_bound_to_idx(
     order_values: &[Value],
     current_val: Option<f64>,
     is_start: bool,
-) -> usize {
+    ascending: bool,
+) -> Option<usize> {
     match bound {
-        FrameBound::UnboundedPreceding => 0,
-        FrameBound::UnboundedFollowing => len.saturating_sub(1),
-        FrameBound::CurrentRow => {
-            // Peer-aware: for start bound, go back to first peer;
-            // for end bound, advance to last peer.
-            let peers = |other: usize| match (order_values.get(other), order_values.get(pos)) {
-                (Some(a), Some(b)) => sort_peers(a, b),
-                (None, None) => true,
-                _ => false,
+        FrameBound::UnboundedPreceding => Some(0),
+        FrameBound::UnboundedFollowing => Some(len.saturating_sub(1)),
+        FrameBound::CurrentRow => Some(peer_bound_idx(order_values, pos, len, is_start)),
+        FrameBound::Preceding(n) | FrameBound::Following(n) => {
+            let Some(cv) = current_val else {
+                // NULL, non-numeric, NaN, or ±Infinity only peer-matches itself.
+                return Some(peer_bound_idx(order_values, pos, len, is_start));
             };
-            if is_start {
-                // Scan backward to find the first peer of the current row.
-                let mut idx = pos;
-                while idx > 0 && peers(idx - 1) {
-                    idx -= 1;
-                }
-                idx
+            let offset = *n as f64;
+            let is_preceding = matches!(bound, FrameBound::Preceding(_));
+            // ASC: Preceding -> cv - offset, Following -> cv + offset.
+            // DESC: Preceding -> cv + offset, Following -> cv - offset.
+            let threshold = if is_preceding == ascending {
+                cv - offset
             } else {
-                // Scan forward to find the last peer of the current row.
-                let mut idx = pos;
-                while idx + 1 < len && peers(idx + 1) {
-                    idx += 1;
-                }
-                idx
-            }
-        }
-        FrameBound::Preceding(n) => {
-            let threshold = match current_val {
-                Some(cv) => cv - *n as f64,
-                // No numeric order value: fall back to current row position.
-                None => return pos,
+                cv + offset
             };
-            // First row whose value >= threshold.
-            let mut idx = 0;
-            for (i, v) in order_values.iter().enumerate() {
-                if as_f64(v).is_some_and(|fv| fv >= threshold) {
-                    idx = i;
-                    break;
-                }
-                idx = i + 1;
+            let slice = &order_values[..len.min(order_values.len())];
+            if is_start {
+                slice.iter().position(|v| {
+                    finite_f64(v).is_some_and(|fv| {
+                        if ascending {
+                            fv >= threshold
+                        } else {
+                            fv <= threshold
+                        }
+                    })
+                })
+            } else {
+                slice.iter().rposition(|v| {
+                    finite_f64(v).is_some_and(|fv| {
+                        if ascending {
+                            fv <= threshold
+                        } else {
+                            fv >= threshold
+                        }
+                    })
+                })
             }
-            idx.min(len.saturating_sub(1))
-        }
-        FrameBound::Following(n) => {
-            let threshold = match current_val {
-                Some(cv) => cv + *n as f64,
-                None => return pos,
-            };
-            // Last row whose value <= threshold.
-            let mut idx = pos;
-            for (i, v) in order_values.iter().enumerate().skip(pos) {
-                if as_f64(v).is_none_or(|fv| fv > threshold) {
-                    break;
-                }
-                idx = i;
-            }
-            idx.min(len.saturating_sub(1))
         }
     }
 }
@@ -277,23 +288,44 @@ mod tests {
     #[test]
     fn rows_1_preceding_1_following() {
         let frame = rows_frame(FrameBound::Preceding(1), FrameBound::Following(1));
-        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), Some((0, 1)));
-        assert_eq!(evaluate_frame_bounds(&frame, 2, 5, &[], &[]), Some((1, 3)));
-        assert_eq!(evaluate_frame_bounds(&frame, 4, 5, &[], &[]), Some((3, 4)));
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 0, 5, &[], &[], true),
+            Some((0, 1))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 2, 5, &[], &[], true),
+            Some((1, 3))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 4, 5, &[], &[], true),
+            Some((3, 4))
+        );
     }
 
     #[test]
     fn rows_unbounded_preceding_current() {
         let frame = rows_frame(FrameBound::UnboundedPreceding, FrameBound::CurrentRow);
-        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), Some((0, 0)));
-        assert_eq!(evaluate_frame_bounds(&frame, 3, 5, &[], &[]), Some((0, 3)));
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 0, 5, &[], &[], true),
+            Some((0, 0))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 3, 5, &[], &[], true),
+            Some((0, 3))
+        );
     }
 
     #[test]
     fn rows_current_unbounded_following() {
         let frame = rows_frame(FrameBound::CurrentRow, FrameBound::UnboundedFollowing);
-        assert_eq!(evaluate_frame_bounds(&frame, 0, 5, &[], &[]), Some((0, 4)));
-        assert_eq!(evaluate_frame_bounds(&frame, 4, 5, &[], &[]), Some((4, 4)));
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 0, 5, &[], &[], true),
+            Some((0, 4))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&frame, 4, 5, &[], &[], true),
+            Some((4, 4))
+        );
     }
 
     // RANGE ──────────────────────────────────────────────────────────────────
@@ -305,17 +337,17 @@ mod tests {
         let frame = range_frame(FrameBound::UnboundedPreceding, FrameBound::CurrentRow);
         // pos 0: start=0, end=last peer at val 1 = idx 1
         assert_eq!(
-            evaluate_frame_bounds(&frame, 0, 4, &vals, &[]),
+            evaluate_frame_bounds(&frame, 0, 4, &vals, &[], true),
             Some((0, 1))
         );
         // pos 1: same group
         assert_eq!(
-            evaluate_frame_bounds(&frame, 1, 4, &vals, &[]),
+            evaluate_frame_bounds(&frame, 1, 4, &vals, &[], true),
             Some((0, 1))
         );
         // pos 2: val 2, no peer
         assert_eq!(
-            evaluate_frame_bounds(&frame, 2, 4, &vals, &[]),
+            evaluate_frame_bounds(&frame, 2, 4, &vals, &[], true),
             Some((0, 2))
         );
     }
@@ -328,8 +360,136 @@ mod tests {
         let frame = range_frame(FrameBound::Preceding(10), FrameBound::Following(10));
         // pos=1 (val=20): includes vals in [10, 30] → indices 0..=2
         assert_eq!(
-            evaluate_frame_bounds(&frame, 1, 5, &vals, &[]),
+            evaluate_frame_bounds(&frame, 1, 5, &vals, &[], true),
             Some((0, 2))
+        );
+    }
+
+    #[test]
+    fn range_desc_and_same_side_bounds() {
+        // ASC: [10, 20, 30, 40, 50]
+        let asc_vals = num_vals(&[10, 20, 30, 40, 50]);
+        let p_to_p = range_frame(FrameBound::Preceding(20), FrameBound::Preceding(10));
+        assert_eq!(
+            evaluate_frame_bounds(&p_to_p, 0, 5, &asc_vals, &[], true),
+            None
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&p_to_p, 2, 5, &asc_vals, &[], true),
+            Some((0, 1))
+        );
+        let f_to_f = range_frame(FrameBound::Following(10), FrameBound::Following(20));
+        assert_eq!(
+            evaluate_frame_bounds(&f_to_f, 1, 5, &asc_vals, &[], true),
+            Some((2, 3))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&f_to_f, 4, 5, &asc_vals, &[], true),
+            None
+        );
+
+        // DESC: [50, 40, 30, 20, 10]
+        let desc_vals = num_vals(&[50, 40, 30, 20, 10]);
+        let around = range_frame(FrameBound::Preceding(10), FrameBound::Following(10));
+        assert_eq!(
+            evaluate_frame_bounds(&around, 0, 5, &desc_vals, &[], false),
+            Some((0, 1))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&around, 2, 5, &desc_vals, &[], false),
+            Some((1, 3))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&around, 4, 5, &desc_vals, &[], false),
+            Some((3, 4))
+        );
+
+        // DESC Preceding..Preceding: for 20, [40, 30] -> indices 1..=2; for 50, empty.
+        assert_eq!(
+            evaluate_frame_bounds(&p_to_p, 3, 5, &desc_vals, &[], false),
+            Some((1, 2))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&p_to_p, 0, 5, &desc_vals, &[], false),
+            None
+        );
+
+        // DESC Following..Following: for 40, [30, 20] -> indices 2..=3; for 10, empty.
+        assert_eq!(
+            evaluate_frame_bounds(&f_to_f, 1, 5, &desc_vals, &[], false),
+            Some((2, 3))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&f_to_f, 4, 5, &desc_vals, &[], false),
+            None
+        );
+
+        // Inverted Following..Following returns None.
+        let inverted = range_frame(FrameBound::Following(20), FrameBound::Following(10));
+        assert_eq!(
+            evaluate_frame_bounds(&inverted, 1, 5, &desc_vals, &[], false),
+            None
+        );
+    }
+
+    #[test]
+    fn range_null_and_nan_peers() {
+        // ASC with NULLS LAST: [10, 20, +Inf, NaN, NaN, NULL, NULL]
+        let asc = vec![
+            Value::Integer(10),
+            Value::Integer(20),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NAN),
+            Value::Float(f64::NAN),
+            Value::Null,
+            Value::Null,
+        ];
+        let around = range_frame(FrameBound::Preceding(5), FrameBound::Following(5));
+        let p_to_p = range_frame(FrameBound::Preceding(10), FrameBound::Preceding(5));
+        assert_eq!(
+            evaluate_frame_bounds(&around, 0, asc.len(), &asc, &[], true),
+            Some((0, 0))
+        );
+        // NaN peers match only their NaN peer group.
+        assert_eq!(
+            evaluate_frame_bounds(&around, 3, asc.len(), &asc, &[], true),
+            Some((3, 4))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&p_to_p, 4, asc.len(), &asc, &[], true),
+            Some((3, 4))
+        );
+        // NULL peers match only their NULL peer group.
+        assert_eq!(
+            evaluate_frame_bounds(&around, 5, asc.len(), &asc, &[], true),
+            Some((5, 6))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&p_to_p, 6, asc.len(), &asc, &[], true),
+            Some((5, 6))
+        );
+
+        // DESC with NULLS FIRST: [NULL, NULL, NaN, NaN, 20, 10]
+        let desc = vec![
+            Value::Null,
+            Value::Null,
+            Value::Float(f64::NAN),
+            Value::Float(f64::NAN),
+            Value::Integer(20),
+            Value::Integer(10),
+        ];
+        assert_eq!(
+            evaluate_frame_bounds(&around, 0, desc.len(), &desc, &[], false),
+            Some((0, 1))
+        );
+        assert_eq!(
+            evaluate_frame_bounds(&around, 2, desc.len(), &desc, &[], false),
+            Some((2, 3))
+        );
+        // Finite 20 does not include NULL/NaN rows ahead of it.
+        assert_eq!(
+            evaluate_frame_bounds(&around, 4, desc.len(), &desc, &[], false),
+            Some((4, 4))
         );
     }
 
@@ -352,21 +512,21 @@ mod tests {
         // pos=0 (group 0): frame spans groups max(0-1,0)=0 to min(0+1,2)=1
         //   → rows with group 0 or 1 → idx 0..=2
         assert_eq!(
-            evaluate_frame_bounds(&frame, 0, 5, &vals, &pg),
+            evaluate_frame_bounds(&frame, 0, 5, &vals, &pg, true),
             Some((0, 2)),
             "pos=0"
         );
 
         // pos=2 (group 1): frame spans groups 0 to 2 → idx 0..=4
         assert_eq!(
-            evaluate_frame_bounds(&frame, 2, 5, &vals, &pg),
+            evaluate_frame_bounds(&frame, 2, 5, &vals, &pg, true),
             Some((0, 4)),
             "pos=2"
         );
 
         // pos=4 (group 2): frame spans groups 1 to 2 → idx 2..=4
         assert_eq!(
-            evaluate_frame_bounds(&frame, 4, 5, &vals, &pg),
+            evaluate_frame_bounds(&frame, 4, 5, &vals, &pg, true),
             Some((2, 4)),
             "pos=4"
         );
@@ -379,13 +539,13 @@ mod tests {
 
         let inverted_groups = groups_frame(FrameBound::Following(1), FrameBound::CurrentRow);
         assert_eq!(
-            evaluate_frame_bounds(&inverted_groups, 0, 4, &vals, &pg),
+            evaluate_frame_bounds(&inverted_groups, 0, 4, &vals, &pg, true),
             None
         );
 
         let rows_u64_max_end = rows_frame(FrameBound::CurrentRow, FrameBound::Following(u64::MAX));
         assert_eq!(
-            evaluate_frame_bounds(&rows_u64_max_end, 1, 4, &[], &[]),
+            evaluate_frame_bounds(&rows_u64_max_end, 1, 4, &[], &[], true),
             Some((1, 3))
         );
 
@@ -394,14 +554,14 @@ mod tests {
             FrameBound::Following(u64::MAX),
         );
         assert_eq!(
-            evaluate_frame_bounds(&rows_u64_max_both, 1, 4, &[], &[]),
+            evaluate_frame_bounds(&rows_u64_max_both, 1, 4, &[], &[], true),
             None
         );
 
         let groups_u64_max_end =
             groups_frame(FrameBound::CurrentRow, FrameBound::Following(u64::MAX));
         assert_eq!(
-            evaluate_frame_bounds(&groups_u64_max_end, 2, 4, &vals, &pg),
+            evaluate_frame_bounds(&groups_u64_max_end, 2, 4, &vals, &pg, true),
             Some((2, 3))
         );
 
@@ -410,7 +570,7 @@ mod tests {
             FrameBound::Following(u64::MAX),
         );
         assert_eq!(
-            evaluate_frame_bounds(&groups_u64_max_both, 0, 4, &vals, &pg),
+            evaluate_frame_bounds(&groups_u64_max_both, 0, 4, &vals, &pg, true),
             None
         );
     }

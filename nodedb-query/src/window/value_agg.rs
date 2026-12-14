@@ -151,10 +151,17 @@ fn apply_v_per_row_aggregate(
             None => Ok(Value::Null),
         })
         .collect::<Result<Vec<_>, WindowError>>()?;
+    let ascending = spec.order_by.first().is_none_or(|k| k.ascending);
     let results: Vec<Value> = (0..len)
         .map(|pos| {
-            let bounds =
-                evaluate_v_frame_bounds(&spec.frame, pos, len, &order_values, &peer_groups);
+            let bounds = evaluate_v_frame_bounds(
+                &spec.frame,
+                pos,
+                len,
+                &order_values,
+                &peer_groups,
+                ascending,
+            );
             aggregate_v_slice(&arg_vals, spec, bounds)
         })
         .collect::<Result<_, _>>()?;
@@ -251,105 +258,18 @@ pub(super) fn evaluate_v_frame_bounds(
     len: usize,
     order_values: &[Value],
     peer_groups: &[usize],
+    ascending: bool,
 ) -> Option<(usize, usize)> {
     if len == 0 || pos >= len {
         return None;
     }
     match frame.mode.as_str() {
         "rows" => super::frame::rows_bounds(&frame.start, &frame.end, pos, len),
-        "range" => v_range_bounds(&frame.start, &frame.end, pos, len, order_values),
+        "range" => {
+            super::frame::range_bounds(&frame.start, &frame.end, pos, len, order_values, ascending)
+        }
         "groups" => super::frame::groups_bounds(&frame.start, &frame.end, pos, len, peer_groups),
         _ => Some((0, len - 1)),
-    }
-}
-
-fn v_range_bounds(
-    start: &FrameBound,
-    end: &FrameBound,
-    pos: usize,
-    len: usize,
-    order_values: &[Value],
-) -> Option<(usize, usize)> {
-    if len == 0 || pos >= len {
-        return None;
-    }
-    let current_val = order_values.get(pos).and_then(|v| v.as_f64());
-    let s = v_range_bound_to_idx(start, pos, len, order_values, current_val, true);
-    let e = v_range_bound_to_idx(end, pos, len, order_values, current_val, false);
-    (s <= e).then_some((s, e))
-}
-
-fn v_range_bound_to_idx(
-    bound: &FrameBound,
-    pos: usize,
-    len: usize,
-    order_values: &[Value],
-    current_val: Option<f64>,
-    is_start: bool,
-) -> usize {
-    match bound {
-        FrameBound::UnboundedPreceding => 0,
-        FrameBound::UnboundedFollowing => len.saturating_sub(1),
-        FrameBound::CurrentRow => {
-            if is_start {
-                let mut idx = pos;
-                while idx > 0
-                    && matches!(
-                        cmp_values(
-                            order_values.get(idx - 1).unwrap_or(&Value::Null),
-                            order_values.get(pos).unwrap_or(&Value::Null),
-                        ),
-                        std::cmp::Ordering::Equal
-                    )
-                {
-                    idx -= 1;
-                }
-                idx
-            } else {
-                let mut idx = pos;
-                while idx + 1 < len
-                    && matches!(
-                        cmp_values(
-                            order_values.get(idx + 1).unwrap_or(&Value::Null),
-                            order_values.get(pos).unwrap_or(&Value::Null),
-                        ),
-                        std::cmp::Ordering::Equal
-                    )
-                {
-                    idx += 1;
-                }
-                idx
-            }
-        }
-        FrameBound::Preceding(n) => {
-            let threshold = match current_val {
-                Some(cv) => cv - *n as f64,
-                None => return pos,
-            };
-            let mut idx = 0;
-            for (i, v) in order_values.iter().enumerate() {
-                if v.as_f64().is_some_and(|fv| fv >= threshold) {
-                    idx = i;
-                    break;
-                }
-                idx = i + 1;
-            }
-            idx.min(len.saturating_sub(1))
-        }
-        FrameBound::Following(n) => {
-            let threshold = match current_val {
-                Some(cv) => cv + *n as f64,
-                None => return pos,
-            };
-            let mut idx = pos;
-            for (i, v) in order_values.iter().enumerate().skip(pos) {
-                if v.as_f64().is_none_or(|fv| fv > threshold) {
-                    break;
-                }
-                idx = i;
-            }
-            idx.min(len.saturating_sub(1))
-        }
     }
 }
 
@@ -860,17 +780,17 @@ mod tests {
         let f = frame("rows", FrameBound::Preceding(1), FrameBound::Following(1));
         // Middle of a 5-row partition → window [pos-1, pos+1].
         assert_eq!(
-            evaluate_v_frame_bounds(&f, 2, 5, &order, &groups),
+            evaluate_v_frame_bounds(&f, 2, 5, &order, &groups, true),
             Some((1, 3))
         );
         // First row clamps the preceding bound to 0.
         assert_eq!(
-            evaluate_v_frame_bounds(&f, 0, 5, &order, &groups),
+            evaluate_v_frame_bounds(&f, 0, 5, &order, &groups, true),
             Some((0, 1))
         );
         // Last row clamps the following bound to len-1.
         assert_eq!(
-            evaluate_v_frame_bounds(&f, 4, 5, &order, &groups),
+            evaluate_v_frame_bounds(&f, 4, 5, &order, &groups, true),
             Some((3, 4))
         );
     }
@@ -885,9 +805,15 @@ mod tests {
             FrameBound::CurrentRow,
         );
         // pos 0 (key 10) → end extends across both 10s.
-        assert_eq!(evaluate_v_frame_bounds(&f, 0, 3, &order, &[]), Some((0, 1)));
+        assert_eq!(
+            evaluate_v_frame_bounds(&f, 0, 3, &order, &[], true),
+            Some((0, 1))
+        );
         // pos 2 (key 20) → spans everything up to and including itself.
-        assert_eq!(evaluate_v_frame_bounds(&f, 2, 3, &order, &[]), Some((0, 2)));
+        assert_eq!(
+            evaluate_v_frame_bounds(&f, 2, 3, &order, &[], true),
+            Some((0, 2))
+        );
     }
 
     #[test]
@@ -903,7 +829,7 @@ mod tests {
         ];
         let f = frame("groups", FrameBound::Preceding(1), FrameBound::CurrentRow);
         assert_eq!(
-            evaluate_v_frame_bounds(&f, 2, 4, &order, &peer_groups),
+            evaluate_v_frame_bounds(&f, 2, 4, &order, &peer_groups, true),
             Some((0, 2))
         );
     }
@@ -940,7 +866,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                evaluate_v_frame_bounds(&f, pos, 4, &order, &peer_groups),
+                evaluate_v_frame_bounds(&f, pos, 4, &order, &peer_groups, true),
                 None
             );
         }
@@ -991,6 +917,7 @@ mod tests {
                 4,
                 &order,
                 &[],
+                true,
             ),
             Some((1, 3))
         );
@@ -1005,6 +932,7 @@ mod tests {
                 4,
                 &order,
                 &[],
+                true,
             ),
             None
         );
@@ -1020,6 +948,7 @@ mod tests {
                 4,
                 &order,
                 &peer_groups,
+                true,
             ),
             Some((0, 3))
         );
@@ -1034,6 +963,7 @@ mod tests {
                 4,
                 &order,
                 &peer_groups,
+                true,
             ),
             None
         );
@@ -1077,5 +1007,119 @@ mod tests {
             ),
         );
         assert!(rows.iter().all(|r| r[1] == Value::Integer(0)));
+    }
+
+    #[test]
+    fn range_desc_same_side_and_null_nan_peers() {
+        let desc_order = vec![
+            Value::Integer(50),
+            Value::Integer(40),
+            Value::Integer(30),
+            Value::Integer(20),
+            Value::Integer(10),
+        ];
+        let around = frame("range", FrameBound::Preceding(10), FrameBound::Following(10));
+        assert_eq!(
+            evaluate_v_frame_bounds(&around, 0, 5, &desc_order, &[], false),
+            Some((0, 1))
+        );
+        assert_eq!(
+            evaluate_v_frame_bounds(&around, 2, 5, &desc_order, &[], false),
+            Some((1, 3))
+        );
+
+        let p_to_p = frame("range", FrameBound::Preceding(20), FrameBound::Preceding(10));
+        assert_eq!(
+            evaluate_v_frame_bounds(&p_to_p, 0, 5, &desc_order, &[], false),
+            None
+        );
+        assert_eq!(
+            evaluate_v_frame_bounds(&p_to_p, 3, 5, &desc_order, &[], false),
+            Some((1, 2))
+        );
+
+        let f_to_f = frame("range", FrameBound::Following(10), FrameBound::Following(20));
+        assert_eq!(
+            evaluate_v_frame_bounds(&f_to_f, 1, 5, &desc_order, &[], false),
+            Some((2, 3))
+        );
+        assert_eq!(
+            evaluate_v_frame_bounds(&f_to_f, 4, 5, &desc_order, &[], false),
+            None
+        );
+
+        let cols = ci(&["v"]);
+        let mut rows = rows_v(&[50, 40, 30, 20, 10]);
+        run_agg(
+            &mut rows,
+            &cols,
+            &agg_spec("sum", around.clone(), vec![(col("v"), false)]),
+        );
+        assert_eq!(
+            rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+            vec![
+                Value::Integer(90),
+                Value::Integer(120),
+                Value::Integer(90),
+                Value::Integer(60),
+                Value::Integer(30),
+            ]
+        );
+
+        let mut rows = rows_v(&[50, 40, 30, 20, 10]);
+        run_agg(
+            &mut rows,
+            &cols,
+            &agg_spec("sum", p_to_p, vec![(col("v"), false)]),
+        );
+        assert_eq!(
+            rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+            vec![
+                Value::Null,
+                Value::Integer(50),
+                Value::Integer(90),
+                Value::Integer(70),
+                Value::Integer(50),
+            ]
+        );
+
+        let mut rows = rows_v(&[50, 40, 30, 20, 10]);
+        run_agg(
+            &mut rows,
+            &cols,
+            &agg_spec("sum", f_to_f, vec![(col("v"), false)]),
+        );
+        assert_eq!(
+            rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+            vec![
+                Value::Integer(70),
+                Value::Integer(50),
+                Value::Integer(30),
+                Value::Integer(10),
+                Value::Null,
+            ]
+        );
+
+        // NULL and NaN peers stay isolated from finite neighbors under RANGE offsets.
+        let mut peer_rows = vec![
+            vec![Value::Float(f64::NAN)],
+            vec![Value::Float(f64::NAN)],
+            vec![Value::Integer(20)],
+            vec![Value::Null],
+            vec![Value::Null],
+        ];
+        let mut cnt_spec = agg_spec("count", around, vec![(col("v"), true)]);
+        cnt_spec.args.clear();
+        run_agg(&mut peer_rows, &cols, &cnt_spec);
+        assert_eq!(
+            peer_rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+            vec![
+                Value::Integer(2),
+                Value::Integer(2),
+                Value::Integer(1),
+                Value::Integer(2),
+                Value::Integer(2),
+            ]
+        );
     }
 }
