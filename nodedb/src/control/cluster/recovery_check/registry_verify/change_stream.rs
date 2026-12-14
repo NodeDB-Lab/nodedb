@@ -31,7 +31,7 @@ pub fn verify_change_streams(
         .load_all_change_streams()?
         .into_iter()
         .map(|s| {
-            let key = format!("{}|{}", s.tenant_id, s.name);
+            let key = format!("{}|{}|{}", s.database_id.as_u64(), s.tenant_id, s.name);
             // ChangeStreamDef doesn't have an `enabled` field;
             // presence in the catalog is the signal.
             let value = String::from("present");
@@ -44,7 +44,7 @@ pub fn verify_change_streams(
         .list_all()
         .into_iter()
         .map(|s| {
-            let key = format!("{}|{}", s.tenant_id, s.name);
+            let key = format!("{}|{}|{}", s.database_id.as_u64(), s.tenant_id, s.name);
             let value = String::from("present");
             (key, value)
         })
