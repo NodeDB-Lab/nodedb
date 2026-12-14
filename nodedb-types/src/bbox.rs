@@ -272,6 +272,8 @@ fn union_longitude(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> (f64, f64)
         (true, false) => {
             if b_min >= a_min || b_max <= a_max {
                 (a_min, a_max)
+            } else if b_min <= a_max && b_max >= a_min {
+                (-180.0, 180.0)
             } else {
                 let extend_east = a_min - b_min;
                 let extend_west = b_max - a_max;
@@ -283,7 +285,15 @@ fn union_longitude(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> (f64, f64)
             }
         }
         (false, true) => union_longitude(b_min, b_max, a_min, a_max),
-        (true, true) => (a_min.min(b_min), a_max.max(b_max)),
+        (true, true) => {
+            let min = a_min.min(b_min);
+            let max = a_max.max(b_max);
+            if min <= max {
+                (-180.0, 180.0)
+            } else {
+                (min, max)
+            }
+        }
     }
 }
 
@@ -450,5 +460,41 @@ mod tests {
         let bb = geometry_bbox(&gc);
         assert_eq!(bb.min_lng, 0.0);
         assert_eq!(bb.max_lng, 10.0);
+    }
+
+    #[test]
+    fn union_wrapping_full_globe_returns_full_longitude_span() {
+        let wrapping = BoundingBox::new(170.0, -10.0, -170.0, 10.0);
+        let bridging = BoundingBox::new(-175.0, -5.0, 175.0, 5.0);
+
+        // (true, false)
+        let u_tf = wrapping.union(&bridging);
+        assert_eq!((u_tf.min_lng, u_tf.max_lng), (-180.0, 180.0));
+        assert!(!u_tf.crosses_antimeridian());
+
+        // (false, true)
+        let u_ft = bridging.union(&wrapping);
+        assert_eq!((u_ft.min_lng, u_ft.max_lng), (-180.0, 180.0));
+        assert!(!u_ft.crosses_antimeridian());
+
+        // (true, false) partial extension still wraps without expanding to full globe
+        let west_ext = BoundingBox::new(-175.0, -5.0, -150.0, 5.0);
+        let u_partial = wrapping.union(&west_ext);
+        assert_eq!((u_partial.min_lng, u_partial.max_lng), (170.0, -150.0));
+        assert!(u_partial.crosses_antimeridian());
+
+        // (true, true) bridging full globe
+        let wrap_a = BoundingBox::new(5.0, -10.0, -10.0, 10.0);
+        let wrap_b = BoundingBox::new(20.0, -10.0, 10.0, 10.0);
+        let u_tt = wrap_a.union(&wrap_b);
+        assert_eq!((u_tt.min_lng, u_tt.max_lng), (-180.0, 180.0));
+        assert!(!u_tt.crosses_antimeridian());
+
+        // (true, true) non-bridging preserves combined wrap
+        let wrap_c = BoundingBox::new(100.0, -10.0, -50.0, 10.0);
+        let wrap_d = BoundingBox::new(120.0, -10.0, -30.0, 10.0);
+        let u_tt_gap = wrap_c.union(&wrap_d);
+        assert_eq!((u_tt_gap.min_lng, u_tt_gap.max_lng), (100.0, -30.0));
+        assert!(u_tt_gap.crosses_antimeridian());
     }
 }
