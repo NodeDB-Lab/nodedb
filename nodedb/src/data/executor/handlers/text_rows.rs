@@ -7,6 +7,7 @@
 //! functions here, so the three can never disagree about which version of a
 //! row is current or how a predicate sees it.
 
+use crate::data::executor::handlers::transaction::overlay::staged_vector_sidecar;
 use std::ops::ControlFlow;
 
 use nodedb_types::{StorageKey, Surrogate, SurrogateBitmap};
@@ -197,6 +198,16 @@ impl CoreLoop {
                 let (surrogate, staged) = item?;
                 let surrogate = Surrogate::new(surrogate);
                 let keep = match &*staged {
+                    // A staged vector-primary put holds its sidecar inside
+                    // the staged row.
+                    Staged::Put(body)
+                        if matches!(body_format, SparseBodyFormatRef::VectorSidecar) =>
+                    {
+                        admits(
+                            &StorageKey::for_surrogate(surrogate),
+                            &staged_vector_sidecar(body)?,
+                        )?
+                    }
                     Staged::Put(body) => admits(&StorageKey::for_surrogate(surrogate), body)?,
                     Staged::Tombstone => false,
                 };
