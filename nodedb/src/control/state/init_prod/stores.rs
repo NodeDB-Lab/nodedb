@@ -150,21 +150,44 @@ pub(in crate::control::state) struct SecurityStores {
 pub(super) fn security_stores_with_catalog(
     metering_config: &MeteringConfig,
     catalog: &crate::control::security::catalog::SystemCatalog,
+    emergency_settings: &crate::config::server::EmergencySettings,
 ) -> crate::Result<SecurityStores> {
     let mut stores = security_stores(metering_config);
+    stores.emergency = EmergencyState::from_settings(emergency_settings);
     stores.scope_defs = ScopeStore::open(catalog.clone())?;
-    restore_persisted_lockdown(&stores.emergency, catalog);
+    restore_persisted_lockdown(&stores.emergency, catalog, boot_override_requested());
     Ok(stores)
+}
+
+/// The environment variable that starts one boot without the stored lockdown.
+pub(in crate::control::state) const IGNORE_LOCKDOWN_ENV: &str = "NODEDB_EMERGENCY_IGNORE_LOCKDOWN";
+
+/// Whether the operator set the one-boot override. Only the value `1` counts.
+fn boot_override_requested() -> bool {
+    std::env::var(IGNORE_LOCKDOWN_ENV).is_ok_and(|v| v == "1")
 }
 
 /// Lock the node again when the catalog holds a persisted lockdown. This runs
 /// before any listener accepts a connection. A row that cannot be read starts
 /// the node locked: an unreadable row must not open a node an operator locked.
+///
+/// `ignore_stored` is the one-boot override. The node starts open for this
+/// boot, the row stays in the catalog, and the next boot without the override
+/// locks the node again.
 fn restore_persisted_lockdown(
     emergency: &EmergencyState,
     catalog: &crate::control::security::catalog::SystemCatalog,
+    ignore_stored: bool,
 ) {
-    match catalog.load_emergency_lockdown() {
+    let stored = catalog.load_emergency_lockdown();
+    if ignore_stored && !matches!(stored, Ok(None)) {
+        tracing::warn!(
+            "{IGNORE_LOCKDOWN_ENV}=1: this boot ignores the stored lockdown, the catalog row stays"
+        );
+        emergency.mark_boot_override();
+        return;
+    }
+    match stored {
         Ok(Some(row)) => emergency.install_persistent(&row.reason, &row.set_by, row.set_at_ms),
         Ok(None) => {}
         Err(error) => {
@@ -237,7 +260,7 @@ mod lockdown_restore_tests {
             })
             .expect("put");
         let emergency = EmergencyState::default();
-        restore_persisted_lockdown(&emergency, &catalog);
+        restore_persisted_lockdown(&emergency, &catalog, false);
         assert!(emergency.is_locked_down());
         assert!(emergency.lockdown_info().expect("info").persistent);
     }
@@ -246,7 +269,36 @@ mod lockdown_restore_tests {
     fn no_stored_lockdown_leaves_the_node_open() {
         let (catalog, _dir) = catalog();
         let emergency = EmergencyState::default();
-        restore_persisted_lockdown(&emergency, &catalog);
+        restore_persisted_lockdown(&emergency, &catalog, false);
         assert!(!emergency.is_locked_down());
+    }
+
+    #[test]
+    fn the_one_boot_override_leaves_the_node_open_and_keeps_the_row() {
+        let (catalog, _dir) = catalog();
+        catalog
+            .put_emergency_lockdown(&StoredEmergencyLockdown {
+                reason: "incident".into(),
+                set_by: "root".into(),
+                set_at_ms: 7,
+            })
+            .expect("put");
+        let emergency = EmergencyState::default();
+        restore_persisted_lockdown(&emergency, &catalog, true);
+        assert!(!emergency.is_locked_down());
+        assert!(emergency.boot_override());
+        assert!(catalog.load_emergency_lockdown().expect("load").is_some());
+
+        let next_boot = EmergencyState::default();
+        restore_persisted_lockdown(&next_boot, &catalog, false);
+        assert!(next_boot.is_locked_down());
+    }
+
+    #[test]
+    fn the_override_with_no_stored_lockdown_marks_nothing() {
+        let (catalog, _dir) = catalog();
+        let emergency = EmergencyState::default();
+        restore_persisted_lockdown(&emergency, &catalog, true);
+        assert!(!emergency.boot_override());
     }
 }

@@ -40,6 +40,7 @@ impl SharedState {
             auth: auth_config,
             egress,
             max_active_sessions,
+            emergency: emergency_settings,
         } = config;
         let remote_sources =
             crate::control::security::egress::RemoteSources::new(egress).map_err(|e| {
@@ -121,7 +122,11 @@ impl SharedState {
             emergency,
             auth_metrics,
             ceilings,
-        } = super::stores::security_stores_with_catalog(&metering_config, credentials.catalog())?;
+        } = super::stores::security_stores_with_catalog(
+            &metering_config,
+            credentials.catalog(),
+            &emergency_settings,
+        )?;
         let super::stores::SessionControls {
             rate_limiter,
             session_handles,
@@ -215,6 +220,17 @@ impl SharedState {
             },
         })?;
 
+        if state.emergency.boot_override() {
+            state.audit_record(
+                crate::control::security::audit::AuditEvent::AdminAction,
+                None,
+                "boot",
+                &format!(
+                    "{}=1: this boot ignores the stored emergency lockdown",
+                    super::stores::IGNORE_LOCKDOWN_ENV
+                ),
+            );
+        }
         crate::event::topic::hydrate_topic_buffers(&state)?;
         super::post_init::hydrate_caches(&state)?;
         crate::control::cluster::metadata_applier::seed_host_tables(&state)?;

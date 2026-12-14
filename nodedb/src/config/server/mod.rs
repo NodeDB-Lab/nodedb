@@ -8,6 +8,7 @@ mod cold_storage;
 mod config;
 mod domain;
 mod egress;
+mod emergency;
 mod env;
 mod env_expand;
 mod log_format;
@@ -33,6 +34,7 @@ pub use cluster::{ClusterSettings, TlsPaths};
 pub use cold_storage::ColdStorageSettings;
 pub use config::ServerConfig;
 pub use egress::{CredentialEncryptionSettings, EgressSettings};
+pub use emergency::{EmergencySettings, LockdownDefaultMode, MIN_BREAK_GLASS_KEY_BYTES};
 pub use env::{
     AppliedOverride, apply_env_overrides, log_applied_overrides, parse_memory_size,
     parse_seed_nodes,

@@ -16,6 +16,9 @@ pub struct OpenConfig<'a> {
     pub egress: Arc<EgressPolicy>,
     /// The most sessions this node holds at once. `0` means no limit.
     pub max_active_sessions: usize,
+    /// The `[emergency]` section: lockdown default mode, break-glass and
+    /// two-party operations.
+    pub emergency: crate::config::server::EmergencySettings,
 }
 
 impl<'a> OpenConfig<'a> {
@@ -26,6 +29,7 @@ impl<'a> OpenConfig<'a> {
             auth,
             egress: Arc::new(EgressPolicy::strict()),
             max_active_sessions: 0,
+            emergency: crate::config::server::EmergencySettings::default(),
         }
     }
 }

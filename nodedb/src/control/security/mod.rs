@@ -8,6 +8,7 @@ pub mod auth_fence;
 pub mod auth_lease;
 pub mod bearer;
 pub mod blacklist;
+pub mod break_glass;
 pub mod buses;
 pub mod catalog;
 pub mod ceiling;

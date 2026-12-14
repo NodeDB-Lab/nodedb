@@ -146,6 +146,11 @@ pub struct ServerConfig {
     /// Cron scheduler settings (timezone offset, future tuning knobs).
     #[serde(default)]
     pub scheduler: SchedulerConfig,
+
+    /// `EMERGENCY LOCKDOWN` default mode, break-glass route and two-party
+    /// operations.
+    #[serde(default)]
+    pub emergency: super::emergency::EmergencySettings,
 }
 
 /// Rejects a startup bound written at `[server]`, where nothing reads it, and
@@ -201,6 +206,7 @@ impl ServerConfig {
         if let Some(ref jwt) = self.auth.jwt {
             jwt.validate(&egress)?;
         }
+        self.emergency.validate()?;
         super::domain::validate_domain(self)
     }
 

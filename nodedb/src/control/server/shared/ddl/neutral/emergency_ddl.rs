@@ -58,7 +58,7 @@ pub async fn emergency_lockdown(
         ));
     }
 
-    let (persist, parts) = split_lockdown_mode(parts);
+    let (persist, parts) = split_lockdown_mode(parts, state.emergency.default_persist());
     let reason = parts
         .iter()
         .position(|p| p.to_uppercase() == "REASON")
@@ -97,12 +97,13 @@ pub async fn emergency_lockdown(
 }
 
 /// Split a trailing `PERSIST` or `TRANSIENT` off the statement words.
-/// A statement with neither persists.
-fn split_lockdown_mode<'a>(parts: &'a [&'a str]) -> (bool, &'a [&'a str]) {
+/// A statement with neither takes `default_persist`, the `[emergency]
+/// lockdown_default_mode`.
+fn split_lockdown_mode<'a>(parts: &'a [&'a str], default_persist: bool) -> (bool, &'a [&'a str]) {
     match parts.last().map(|p| p.to_uppercase()).as_deref() {
         Some("TRANSIENT") => (false, &parts[..parts.len() - 1]),
         Some("PERSIST") => (true, &parts[..parts.len() - 1]),
-        _ => (true, parts),
+        _ => (default_persist, parts),
     }
 }
 
