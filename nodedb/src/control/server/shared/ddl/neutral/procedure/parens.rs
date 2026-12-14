@@ -18,6 +18,11 @@ pub(super) fn find_matching_paren(s: &str, start: usize) -> Option<usize> {
     let mut depth = 0i32;
     let mut i = start;
     while i < bytes.len() {
+        // A continuation byte of a multi-byte character is never structure.
+        if !s.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         let rest = &s[i..];
         if rest.starts_with("--") {
             let offset = rest.find('\n')?;
@@ -132,5 +137,12 @@ mod tests {
         assert_eq!(find_matching_paren("(/* /* ) */ */ 1)", 0), Some(16));
         assert_eq!(find_matching_paren("($$ ) $$, 1)", 0), Some(11));
         assert_eq!(find_matching_paren("('unterminated)", 0), None);
+    }
+
+    #[test]
+    fn non_ascii_text_inside_parens_does_not_panic() {
+        for s in ["(é)", "(café, 'a ) b')", "(x -- é\n)"] {
+            assert_eq!(find_matching_paren(s, 0), Some(s.len() - 1), "{s}");
+        }
     }
 }
