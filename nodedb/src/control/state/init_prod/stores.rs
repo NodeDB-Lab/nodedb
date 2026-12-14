@@ -175,7 +175,10 @@ fn restore_two_person_latch(
         return;
     }
     match catalog.load_two_person_latch() {
-        Ok(Some(_)) => emergency.set_two_person_enrolled(true),
+        Ok(Some(record)) => {
+            emergency.set_two_person_enrolled_at_secs(record.enrolled_at_ms / 1000);
+            emergency.set_two_person_enrolled(true);
+        }
         Ok(None) => {}
         Err(error) => {
             tracing::error!(error = %error, "two-person record is unreadable, two-person mode stays on");
