@@ -127,11 +127,7 @@ impl HnswIndex {
             rng_state: self.rng.0,
             // Placeholder: one empty vec per node so the node count is preserved.
             node_vectors: vec![Vec::new(); self.nodes.len()],
-            node_neighbors: if let Some(ref flat) = self.flat_neighbors {
-                flat.to_nested(self.nodes.len())
-            } else {
-                self.nodes.iter().map(|n| n.neighbors.clone()).collect()
-            },
+            node_neighbors: self.export_neighbors(),
             node_deleted: self.nodes.iter().map(|n| n.deleted).collect(),
         };
         let rkyv_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).map_err(|e| {
@@ -160,11 +156,7 @@ impl HnswIndex {
             max_layer: self.max_layer,
             rng_state: self.rng.0,
             node_vectors: self.export_vectors()?,
-            node_neighbors: if let Some(ref flat) = self.flat_neighbors {
-                flat.to_nested(self.nodes.len())
-            } else {
-                self.nodes.iter().map(|n| n.neighbors.clone()).collect()
-            },
+            node_neighbors: self.export_neighbors(),
             node_deleted: self.nodes.iter().map(|n| n.deleted).collect(),
         };
         let rkyv_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).map_err(|e| {
@@ -458,5 +450,22 @@ mod tests {
                 "{name} must fail the restore"
             );
         }
+    }
+
+    #[test]
+    fn export_neighbors_preserves_graph_after_checkpoint_restore() {
+        let mut idx = make_index();
+        for i in 0..50 {
+            idx.insert(vec![(i as f32) * 0.1, (i as f32) * 0.2, (i as f32) * 0.3])
+                .unwrap();
+        }
+        let orig_neighbors = idx.export_neighbors();
+        assert!(orig_neighbors
+            .iter()
+            .any(|layers| layers.iter().any(|l| !l.is_empty())));
+
+        let bytes = idx.checkpoint_to_bytes().unwrap();
+        let restored = HnswIndex::from_checkpoint(&bytes).unwrap().unwrap();
+        assert_eq!(restored.export_neighbors(), orig_neighbors);
     }
 }

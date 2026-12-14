@@ -47,6 +47,9 @@ impl HnswIndex {
 
     /// Export all neighbor lists for snapshot transfer.
     pub fn export_neighbors(&self) -> Vec<Vec<Vec<u32>>> {
+        if let Some(ref flat) = self.flat_neighbors {
+            return flat.to_nested(self.nodes.len());
+        }
         self.nodes.iter().map(|n| n.neighbors.clone()).collect()
     }
 }
