@@ -245,3 +245,44 @@ async fn a_second_superuser_repeats_the_statement_to_approve() {
     handle.abort();
     assert!(!locked(&server).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_superuser_who_set_a_transient_lockdown_cannot_use_the_key() {
+    let body = format!("{KEYED}recovery_distinct_actor = true\n");
+    let server = TestServer::start_with_emergency(&body).await;
+    superuser(&server, "rk_a").await;
+    superuser(&server, "rk_b").await;
+    let key = set_key(&server).await;
+    let (a, handle) = server
+        .connect_as("rk_a", PASSWORD)
+        .await
+        .expect("connect rk_a");
+    a.simple_query("EMERGENCY LOCKDOWN REASON 'drill' TRANSIENT")
+        .await
+        .expect("rk_a locks the node");
+    handle.abort();
+
+    let message = refusal_as(
+        &server,
+        "rk_a",
+        &format!("EMERGENCY UNLOCK WITH KEY '{key}'"),
+    )
+    .await;
+    assert!(message.contains("another superuser"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_cannot_be_set_during_a_lockdown() {
+    let server = TestServer::start_with_emergency(KEYED).await;
+    set_key(&server).await;
+    lock(&server).await;
+    let message = server
+        .exec("EMERGENCY SET RECOVERY KEY")
+        .await
+        .expect_err("a lockdown refuses a new key");
+    assert!(
+        message.contains("refused while a lockdown is active"),
+        "{message}"
+    );
+    assert!(locked(&server).await);
+}
