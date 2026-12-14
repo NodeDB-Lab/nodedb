@@ -207,6 +207,90 @@ async fn show_users_succeeds() {
     assert!(result.is_ok(), "SHOW USERS should not error: {result:?}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn show_users_requires_admin_and_scopes_tenant() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE TENANT acme ID 2")
+        .await
+        .expect("CREATE TENANT");
+    server
+        .exec("CREATE USER t1_ro WITH PASSWORD 'x' ROLE readonly TENANT 1")
+        .await
+        .expect("CREATE USER t1_ro");
+    server
+        .exec("CREATE USER t1_rw WITH PASSWORD 'x' ROLE readwrite TENANT 1")
+        .await
+        .expect("CREATE USER t1_rw");
+    server
+        .exec("CREATE USER t2_admin WITH PASSWORD 'x' ROLE tenant_admin TENANT 2")
+        .await
+        .expect("CREATE USER t2_admin");
+    server
+        .exec("CREATE USER t2_rw WITH PASSWORD 'x' ROLE readwrite TENANT 2")
+        .await
+        .expect("CREATE USER t2_rw");
+
+    for user in ["t1_ro", "t1_rw", "t2_rw"] {
+        let (client, _h) = server.connect_as(user, "x").await.expect("connect");
+        let err = client
+            .simple_query("SHOW USERS")
+            .await
+            .expect_err("non-admin SHOW USERS must fail");
+        let code = err.code().map(|c| c.code().to_string()).unwrap_or_default();
+        assert_eq!(
+            code, "42501",
+            "{user} must receive 42501 on SHOW USERS, got: {err}"
+        );
+    }
+
+    // Tenant admin in tenant 2 sees only tenant-2 users.
+    let (admin_client, _h) = server
+        .connect_as("t2_admin", "x")
+        .await
+        .expect("connect t2_admin");
+    let msgs = admin_client
+        .simple_query("SHOW USERS")
+        .await
+        .expect("tenant_admin SHOW USERS must succeed");
+    let visible: Vec<String> = msgs
+        .iter()
+        .filter_map(|m| {
+            if let tokio_postgres::SimpleQueryMessage::Row(r) = m {
+                Some(r.get(0).unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(
+        visible.contains(&"t2_admin".to_string()) && visible.contains(&"t2_rw".to_string()),
+        "tenant_admin must see own-tenant users; got {visible:?}"
+    );
+    assert!(
+        !visible.contains(&"nodedb".to_string())
+            && !visible.contains(&"t1_ro".to_string())
+            && !visible.contains(&"t1_rw".to_string()),
+        "tenant_admin must not see other tenants' users; got {visible:?}"
+    );
+
+    // Superuser sees users across all tenants.
+    let su_rows = server
+        .query_named_rows("SHOW USERS")
+        .await
+        .expect("superuser SHOW USERS");
+    let su_names: Vec<&str> = su_rows
+        .iter()
+        .filter_map(|r| r.get("username").map(String::as_str))
+        .collect();
+    for expected in ["nodedb", "t1_ro", "t1_rw", "t2_admin", "t2_rw"] {
+        assert!(
+            su_names.contains(&expected),
+            "superuser must see {expected} in SHOW USERS; got {su_names:?}"
+        );
+    }
+}
+
 // ── SHOW CONSTRAINTS ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

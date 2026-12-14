@@ -47,6 +47,7 @@ pub fn show_users(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    super::super::auth_support::require_tenant_admin(identity, "list users")?;
     let columns = ColumnSpec::names(USERS_COLUMNS);
     let column_types = ColumnSpec::types(USERS_COLUMNS);
 
@@ -93,12 +94,12 @@ pub fn show_users(
 /// and not enumerated here; this lists the user-defined roles created
 /// via `CREATE ROLE`.
 ///
-/// Superuser sees all roles. Non-superusers see roles in their own
-/// tenant only.
+/// Superuser sees all roles. Tenant admin sees roles in their tenant.
 pub fn show_roles(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    super::super::auth_support::require_tenant_admin(identity, "list roles")?;
     let columns = ColumnSpec::names(ROLES_COLUMNS);
     let column_types = ColumnSpec::types(ROLES_COLUMNS);
 
