@@ -148,12 +148,10 @@ pub async fn unlock_with_key(
     // 8. The statement comes from an allowed source.
     check_source(state, identity, &cfg.recovery_allow_from)?;
 
-    // 2. A lockdown is active, or stored while a one-boot override opened
-    // this node.
-    let Some(info) = emergency
-        .lockdown_info()
-        .or_else(|| stored_lockdown_info(state))
-    else {
+    // 2. A lockdown is active. A stored row is the lockdown the key lifts: a
+    // transient re-issue over it or a one-boot override leaves it in place,
+    // and the conditions below judge when and by whom it was set.
+    let Some(info) = stored_lockdown_info(state).or_else(|| emergency.lockdown_info()) else {
         return Err(err("55000", "no emergency lockdown is active"));
     };
 
