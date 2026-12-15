@@ -151,18 +151,21 @@ fn resolve_owner_identity(
         (user.default_database_id != 0).then(|| DatabaseId::new(user.default_database_id));
     let accessible_databases = build_owner_database_set(state, &user);
 
-    Ok(AuthenticatedIdentity::from_catalog_principal(
-        CatalogPrincipal {
-            user_id: user.user_id,
-            username: user.username,
-            tenant_id: sched_tenant,
-            auth_method: AuthMethod::Trust,
-            roles: user.roles,
-            is_superuser: user.is_superuser,
-            default_database,
-            accessible_databases,
-        },
-    ))
+    let identity = AuthenticatedIdentity::from_catalog_principal(CatalogPrincipal {
+        user_id: user.user_id,
+        username: user.username,
+        tenant_id: sched_tenant,
+        auth_method: AuthMethod::Trust,
+        roles: user.roles,
+        is_superuser: user.is_superuser,
+        default_database,
+        accessible_databases,
+    });
+    // A job is a request from its owner. The lockdown and the ban list bind
+    // it as they bind the owner's own session.
+    crate::control::server::session_auth::check_lockdown(state, &identity, "scheduler")?;
+    crate::control::server::session_auth::check_blacklist(state, &identity, "scheduler")?;
+    Ok(identity)
 }
 
 #[cfg(test)]
@@ -248,6 +251,50 @@ mod tests {
             .await
             .expect_err("demoted owner schedule execution must fail");
         assert!(matches!(exec_err, crate::Error::RejectedAuthz { .. }));
+    }
+
+    #[test]
+    fn resolve_owner_identity_refuses_a_tenant_admin_owner_during_a_lockdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, state, _, _) = crate::event::test_utils::event_test_deps(&dir);
+        state
+            .credentials
+            .create_user("tadm", "pw", TenantId::new(1), vec![Role::TenantAdmin])
+            .unwrap();
+        state
+            .credentials
+            .create_user("su", "pw", TenantId::new(1), vec![Role::Superuser])
+            .unwrap();
+        let admin_job = sample_schedule("tadm", 1, "BEGIN RETURN 1; END");
+        let super_job = sample_schedule("su", 1, "BEGIN RETURN 1; END");
+
+        state.emergency.lockdown("drill");
+        let err = resolve_owner_identity(&state, &admin_job)
+            .expect_err("a lockdown refuses a tenant_admin owner's job");
+        assert!(matches!(err, crate::Error::RejectedAuthz { .. }));
+        resolve_owner_identity(&state, &super_job).expect("a superuser owner still runs");
+
+        state.emergency.unlock();
+        resolve_owner_identity(&state, &admin_job).expect("the job runs again after the unlock");
+    }
+
+    #[test]
+    fn resolve_owner_identity_refuses_a_banned_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, state, _, _) = crate::event::test_utils::event_test_deps(&dir);
+        let uid = state
+            .credentials
+            .create_user("tadm", "pw", TenantId::new(1), vec![Role::TenantAdmin])
+            .unwrap();
+        let sched = sample_schedule("tadm", 1, "BEGIN RETURN 1; END");
+        resolve_owner_identity(&state, &sched).expect("an unbanned owner resolves");
+
+        state
+            .blacklist
+            .blacklist_user(&uid.to_string(), "drill", "test", 0)
+            .unwrap();
+        let err = resolve_owner_identity(&state, &sched).expect_err("a banned owner is refused");
+        assert!(matches!(err, crate::Error::RejectedAuthz { .. }));
     }
 
     #[tokio::test]
