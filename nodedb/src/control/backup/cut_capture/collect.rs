@@ -69,9 +69,7 @@ pub(crate) async fn capture_database(
     }
     let cut = state.hlc_clock.now().wall_ns;
     let request = CutCaptureRequest {
-        // The watermark is unique on this node. The node id keeps two
-        // coordinators apart.
-        request_id: (cut & !0xFFFF) | (state.node_id & 0xFFFF),
+        request_id: capture_request_id(state, cut),
         database_id: database_id.as_u64(),
         tenants: tenants.iter().copied().collect(),
     };
@@ -116,6 +114,12 @@ pub(crate) async fn capture_database(
     )
     .await;
     assemble(state, cut, replies)
+}
+
+/// A capture request id no earlier request of this node holds, even when the
+/// clock repeats its wall time. The node id keeps two coordinators apart.
+fn capture_request_id(state: &SharedState, cut: u64) -> u64 {
+    state.calvin.cuts.mint_marker(cut, state.node_id)
 }
 
 /// The captures of `request` this node parked, as wire replies.
@@ -218,4 +222,25 @@ fn assemble(
         positions,
         conversions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_captures_at_one_wall_time_get_two_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("capture.wal"))
+                .expect("open wal"),
+        );
+        let (dispatcher, _sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("shared state");
+        let lead = nodedb_types::wall_now_ns().saturating_add(60_000_000_000);
+        state.hlc_clock.update(nodedb_types::Hlc::new(lead, 0));
+        let first = capture_request_id(&state, state.hlc_clock.now().wall_ns);
+        let second = capture_request_id(&state, state.hlc_clock.now().wall_ns);
+        assert_ne!(first, second, "two backups share one capture id");
+    }
 }
