@@ -53,6 +53,7 @@ pub mod user;
 mod async_dispatch;
 pub(crate) mod gateway_invalidation;
 mod sync;
+mod sync_emergency;
 mod sync_security;
 
 pub(crate) use async_dispatch::array::{

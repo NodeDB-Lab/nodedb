@@ -15,8 +15,35 @@
 
 use nodedb_types::{DatabaseId, QuotaRecord, TenantId};
 
+use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::security::tenant::TenantQuota;
 use crate::control::state::SharedState;
+
+/// Apply a database or tenant quota entry to this node's enforcement state.
+pub fn apply_sync(entry: &CatalogEntry, shared: &SharedState) {
+    match entry {
+        CatalogEntry::PutDatabaseQuota { db_id, record } => {
+            put_database(DatabaseId::new(*db_id), record, shared);
+        }
+        CatalogEntry::DeleteDatabaseQuota { db_id } => {
+            delete_database(DatabaseId::new(*db_id), shared);
+        }
+        CatalogEntry::PutTenantQuota {
+            db_id,
+            tenant_id,
+            record,
+        } => put_tenant(
+            DatabaseId::new(*db_id),
+            TenantId::new(*tenant_id),
+            record,
+            shared,
+        ),
+        CatalogEntry::DeleteTenantQuota { db_id, tenant_id } => {
+            delete_tenant(DatabaseId::new(*db_id), TenantId::new(*tenant_id), shared);
+        }
+        _ => {}
+    }
+}
 
 /// Install a database quota into live enforcement.
 ///

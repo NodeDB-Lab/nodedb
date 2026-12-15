@@ -25,7 +25,6 @@ use super::{
 };
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::state::SharedState;
-use crate::types::{DatabaseId, TenantId};
 
 /// Run every **synchronous** post-apply side effect inline. Must be called from the metadata
 /// applier BEFORE the watcher bump so readers of the applied index see every in-memory cache
@@ -346,78 +345,16 @@ pub fn apply_post_apply_side_effects_sync(entry: &CatalogEntry, shared: &Arc<Sha
         CatalogEntry::PruneCollectionPurgeLog { .. } => {
             // Sync purge records only; no in-memory cache to refresh.
         }
-        CatalogEntry::PutDatabaseQuota { db_id, record } => {
-            quota::put_database(DatabaseId::new(*db_id), record, shared);
-        }
-        CatalogEntry::DeleteDatabaseQuota { db_id } => {
-            quota::delete_database(DatabaseId::new(*db_id), shared);
-        }
-        CatalogEntry::PutEmergencyLockdown {
-            reason,
-            set_by,
-            set_at_ms,
-        } => {
-            shared
-                .emergency
-                .install_persistent(reason, set_by, *set_at_ms);
-        }
-        CatalogEntry::ClearEmergencyLockdown => {
-            shared.emergency.unlock();
-        }
-        CatalogEntry::PutRecoveryKey { .. } | CatalogEntry::ClearRecoveryKey => {
-            // no-op: the key is read from the catalog row at each unlock.
-        }
-        CatalogEntry::PutBlacklistEntry {
-            key,
-            kind,
-            reason,
-            created_by,
-            created_at,
-            expires_at,
-            kill_sessions,
-        } => {
-            use crate::control::security::blacklist::store::BlacklistEntry;
-            use crate::control::security::sessions::KillReason;
-            shared.blacklist.install(BlacklistEntry {
-                key: key.clone(),
-                kind: kind.clone(),
-                reason: reason.clone(),
-                created_by: created_by.clone(),
-                created_at: *created_at,
-                expires_at: *expires_at,
-            });
-            if *kill_sessions {
-                if let Some(user_id) = key.strip_prefix("user:") {
-                    shared
-                        .session_registry
-                        .kill_sessions_for_blacklisted_user(user_id, KillReason::AdminKill);
-                } else {
-                    shared
-                        .session_registry
-                        .kill_sessions_for_ip(KillReason::AdminKill, |ip| {
-                            shared.blacklist.check_ip(ip).is_some()
-                        });
-                }
-            }
-        }
-        CatalogEntry::DeleteBlacklistEntry { key } => {
-            shared.blacklist.forget(key);
-        }
-        CatalogEntry::PutTenantQuota {
-            db_id,
-            tenant_id,
-            record,
-        } => {
-            quota::put_tenant(
-                DatabaseId::new(*db_id),
-                TenantId::new(*tenant_id),
-                record,
-                shared,
-            );
-        }
-        CatalogEntry::DeleteTenantQuota { db_id, tenant_id } => {
-            quota::delete_tenant(DatabaseId::new(*db_id), TenantId::new(*tenant_id), shared);
-        }
+        entry @ (CatalogEntry::PutDatabaseQuota { .. }
+        | CatalogEntry::DeleteDatabaseQuota { .. }
+        | CatalogEntry::PutTenantQuota { .. }
+        | CatalogEntry::DeleteTenantQuota { .. }) => quota::apply_sync(entry, shared),
+        entry @ (CatalogEntry::PutEmergencyLockdown { .. }
+        | CatalogEntry::ClearEmergencyLockdown
+        | CatalogEntry::PutRecoveryKey { .. }
+        | CatalogEntry::ClearRecoveryKey
+        | CatalogEntry::PutBlacklistEntry { .. }
+        | CatalogEntry::DeleteBlacklistEntry { .. }) => super::sync_emergency::apply(entry, shared),
         CatalogEntry::PutScopeQuota(stored) => {
             scope_quota::put(stored, shared);
         }
