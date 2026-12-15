@@ -67,7 +67,7 @@ pub(crate) async fn capture_database(
                 .into(),
         });
     }
-    let cut = state.hlc_clock.now().wall_ns;
+    let cut = super::super::cut::backup_watermark(state);
     let request = CutCaptureRequest {
         request_id: capture_request_id(state, cut),
         database_id: database_id.as_u64(),
