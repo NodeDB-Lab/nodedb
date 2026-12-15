@@ -253,7 +253,10 @@ pub(crate) async fn local_tenant_marks(
     deadline: tokio::time::Instant,
 ) -> Result<Vec<(u64, GroupMark)>, Error> {
     if !group_ids.is_empty() {
-        let marker = state.hlc_clock.now().wall_ns;
+        let marker = state
+            .calvin
+            .cuts
+            .mint_marker(state.hlc_clock.now().wall_ns, state.node_id);
         crate::control::backup::cut::cut_calvin(state, marker, deadline).await?;
     }
     let mut marks = Vec::new();

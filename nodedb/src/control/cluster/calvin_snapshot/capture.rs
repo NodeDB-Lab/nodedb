@@ -66,7 +66,10 @@ pub async fn await_calvin_cut(
                  next heartbeat"
             ),
         })?;
-    let hlc = shared.hlc_clock.now().wall_ns;
+    let hlc = shared
+        .calvin
+        .cuts
+        .mint_marker(shared.hlc_clock.now().wall_ns, shared.node_id);
     let marker = zerompk::to_msgpack_vec(&SequencerEntry::CutMarker {
         hlc,
         restore_point: 0,

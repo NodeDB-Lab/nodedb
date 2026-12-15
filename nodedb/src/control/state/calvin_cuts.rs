@@ -13,6 +13,7 @@
 //! once every scheduler passed the marker.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::Notify;
@@ -21,6 +22,9 @@ use super::SharedState;
 
 /// The most recent markers kept. The lowest watermark is dropped first.
 const MAX_RECENT_MARKERS: usize = 1024;
+
+/// Low bits of a minted marker that carry the minting node's id.
+const MARKER_NODE_BITS: u32 = 8;
 
 /// What this node knows of one recent marker.
 #[derive(Debug, Default)]
@@ -44,6 +48,8 @@ pub struct CalvinCuts {
     registered: Mutex<BTreeSet<u32>>,
     recent: Mutex<BTreeMap<u64, RecentMarker>>,
     changed: Notify,
+    /// The wall-clock slot of the last marker this node minted.
+    last_marker_slot: AtomicU64,
 }
 
 /// The sequencer hook that records every cut marker's epoch instant in
@@ -57,6 +63,40 @@ pub fn cut_instant_hook(shared: Weak<SharedState>) -> nodedb_cluster::calvin::Cu
 }
 
 impl CalvinCuts {
+    /// A fresh marker watermark: the lowest value at or above `wall_ns` that
+    /// carries the low bits of `node_id` and lies in a 256 ns slot above
+    /// every marker this node minted. Markers of one node rise strictly, so a
+    /// clock that repeats its wall time never mints one value twice. A marker
+    /// stays a wall time, so the floor a scheduler raises from it lies at the
+    /// clock. Every write stamped at or below `wall_ns` lies at or below the
+    /// marker. The slot saturates at the top of the range: there a marker can
+    /// repeat and fall below `wall_ns`.
+    pub fn mint_marker(&self, wall_ns: u64, node_id: u64) -> u64 {
+        let node = node_id & ((1 << MARKER_NODE_BITS) - 1);
+        let top_slot = u64::MAX >> MARKER_NODE_BITS;
+        let base = wall_ns >> MARKER_NODE_BITS;
+        // The node bits sit below the wall's low bits: the next slot holds
+        // the lowest marker at or above the wall.
+        let wanted = if ((base << MARKER_NODE_BITS) | node) < wall_ns {
+            base.saturating_add(1)
+        } else {
+            base
+        };
+        let mut last = self.last_marker_slot.load(Ordering::Relaxed);
+        loop {
+            let slot = wanted.max(last.saturating_add(1)).min(top_slot);
+            match self.last_marker_slot.compare_exchange_weak(
+                last,
+                slot,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return (slot << MARKER_NODE_BITS) | node,
+                Err(seen) => last = seen,
+            }
+        }
+    }
+
     /// Record the log index and the epoch instant of the marker `hlc`,
     /// unless a marker with that watermark applied first.
     pub fn note_instant(&self, hlc: u64, index: u64, instant: Option<i64>) {
@@ -255,6 +295,54 @@ impl CalvinCuts {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn minted_markers_rise_while_the_wall_repeats() {
+        let cuts = super::CalvinCuts::default();
+        let markers: Vec<u64> = (0..32).map(|_| cuts.mint_marker(1_000_000, 3)).collect();
+        assert!(
+            markers.windows(2).all(|pair| pair[0] < pair[1]),
+            "markers repeat or fall: {markers:?}"
+        );
+    }
+
+    #[test]
+    fn a_minted_marker_is_a_wall_time_that_carries_the_node() {
+        let cuts = super::CalvinCuts::default();
+        let wall = 1_797_000_000_123_456_789u64;
+        let marker = cuts.mint_marker(wall, 7);
+        assert!(
+            marker >= wall && marker < wall + 512,
+            "marker {marker} is not at the wall {wall}"
+        );
+        assert_eq!(marker & 0xFF, 7);
+    }
+
+    /// A wall time whose low byte lies above the node id's still mints a
+    /// marker at or above it: a write stamped at the wall lies below the cut.
+    #[test]
+    fn a_marker_never_falls_below_the_wall() {
+        let cuts = super::CalvinCuts::default();
+        let wall = 1_797_000_000_123_456_000u64 | 0xF0;
+        let marker = cuts.mint_marker(wall, 0x0103);
+        assert!(marker >= wall, "marker {marker} below the wall {wall}");
+        assert!(marker < wall + 256, "marker {marker} far above {wall}");
+        assert_eq!(marker & 0xFF, 0x03);
+        let fits = (wall & !0xFF) | 0x03;
+        let exact = super::CalvinCuts::default().mint_marker(fits, 3);
+        assert_eq!(exact, fits, "a wall that fits the node keeps its slot");
+    }
+
+    /// A wall time at the top of the range never wraps the marker to zero.
+    #[test]
+    fn a_marker_at_the_top_of_the_range_does_not_wrap() {
+        let cuts = super::CalvinCuts::default();
+        let first = cuts.mint_marker(u64::MAX - 3, 9);
+        let second = cuts.mint_marker(u64::MAX - 3, 9);
+        assert!(first > u64::MAX - 512, "the first marker wrapped: {first}");
+        assert!(second >= first, "the second marker wrapped: {second}");
+        assert_eq!(first & 0xFF, 9);
+    }
+
     use super::*;
 
     /// `all_passed` agrees with `lagging(..).is_empty()` for every mix of
