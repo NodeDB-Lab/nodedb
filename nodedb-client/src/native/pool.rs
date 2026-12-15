@@ -120,13 +120,13 @@ impl Pool {
         let (conn, auth_gen, token_exp) = self
             .acquire_conn_parts(self.config.max_auth_retries > 0)
             .await?;
-        Ok(OwnedPooledConnection {
-            conn: Some(conn),
+        Ok(PoolGuard::new(
+            conn,
             auth_gen,
             token_exp,
-            inner: Arc::clone(&self.inner),
-            _permit: permit,
-        })
+            &self.inner,
+            permit,
+        ))
     }
 
     /// Acquire a connection without refreshing on `AUTH_EXPIRED` (for commit/rollback).
@@ -153,13 +153,13 @@ impl Pool {
             .map_err(|_| NodeDbError::sync_connection_failed("pool acquire timeout"))?
             .map_err(|_| NodeDbError::sync_connection_failed("pool closed"))?;
         let (conn, auth_gen, token_exp) = self.acquire_conn_parts(allow_auth_refresh).await?;
-        Ok(PooledConnection {
-            conn: Some(conn),
+        Ok(PoolGuard::new(
+            conn,
             auth_gen,
             token_exp,
-            inner: Arc::clone(&self.inner),
-            _permit: permit,
-        })
+            &self.inner,
+            permit,
+        ))
     }
 
     async fn acquire_conn_parts(
@@ -374,19 +374,44 @@ impl Pool {
     }
 }
 
-/// A connection borrowed from the pool.
+/// A connection taken from the pool, held with its pool permit `P`.
 ///
 /// Returns to the idle queue synchronously on drop (no spawned tasks) unless
 /// [`discard`](Self::discard) is called or the pool's auth generation advanced.
-pub struct PooledConnection<'a> {
+pub struct PoolGuard<P> {
     conn: Option<NativeConnection>,
     auth_gen: u64,
     token_exp: Option<u64>,
     inner: Arc<PoolInner>,
-    _permit: SemaphorePermit<'a>,
+    _permit: P,
 }
 
-impl PooledConnection<'_> {
+/// A connection borrowed from the pool for one call.
+pub type PooledConnection<'a> = PoolGuard<SemaphorePermit<'a>>;
+
+/// An owned connection borrowed from the pool without borrowing `&Pool`.
+///
+/// Used to pin a connection across transaction or session-parameter lifetime
+/// on [`super::client::NativeClient`].
+pub(super) type OwnedPooledConnection = PoolGuard<OwnedSemaphorePermit>;
+
+impl<P> PoolGuard<P> {
+    fn new(
+        conn: NativeConnection,
+        auth_gen: u64,
+        token_exp: Option<u64>,
+        inner: &Arc<PoolInner>,
+        permit: P,
+    ) -> Self {
+        Self {
+            conn: Some(conn),
+            auth_gen,
+            token_exp,
+            inner: Arc::clone(inner),
+            _permit: permit,
+        }
+    }
+
     /// Auth generation under which this connection was authenticated.
     pub fn auth_gen(&self) -> u64 {
         self.auth_gen
@@ -399,16 +424,22 @@ impl PooledConnection<'_> {
     }
 }
 
-impl std::ops::Deref for PooledConnection<'_> {
+impl<P> std::ops::Deref for PoolGuard<P> {
     type Target = NativeConnection;
     fn deref(&self) -> &NativeConnection {
         self.conn.as_ref().expect("connection taken")
     }
 }
 
-impl std::ops::DerefMut for PooledConnection<'_> {
+impl<P> std::ops::DerefMut for PoolGuard<P> {
     fn deref_mut(&mut self) -> &mut NativeConnection {
         self.conn.as_mut().expect("connection taken")
+    }
+}
+
+impl<P> Drop for PoolGuard<P> {
+    fn drop(&mut self) {
+        return_conn_to_idle(&self.inner, self.conn.take(), self.auth_gen, self.token_exp);
     }
 }
 
@@ -437,51 +468,6 @@ fn return_conn_to_idle(
             });
         }
         // else: too many idle connections — drop this one.
-    }
-}
-
-impl Drop for PooledConnection<'_> {
-    fn drop(&mut self) {
-        return_conn_to_idle(&self.inner, self.conn.take(), self.auth_gen, self.token_exp);
-    }
-}
-
-/// An owned connection borrowed from the pool without borrowing `&Pool`.
-///
-/// Used to pin a connection across transaction or session-parameter lifetime
-/// on [`super::client::NativeClient`].
-pub(super) struct OwnedPooledConnection {
-    conn: Option<NativeConnection>,
-    auth_gen: u64,
-    token_exp: Option<u64>,
-    inner: Arc<PoolInner>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl OwnedPooledConnection {
-    /// Discard this connection without returning it to the idle queue,
-    /// releasing its semaphore permit immediately.
-    pub fn discard(mut self) {
-        self.conn = None;
-    }
-}
-
-impl std::ops::Deref for OwnedPooledConnection {
-    type Target = NativeConnection;
-    fn deref(&self) -> &NativeConnection {
-        self.conn.as_ref().expect("connection taken")
-    }
-}
-
-impl std::ops::DerefMut for OwnedPooledConnection {
-    fn deref_mut(&mut self) -> &mut NativeConnection {
-        self.conn.as_mut().expect("connection taken")
-    }
-}
-
-impl Drop for OwnedPooledConnection {
-    fn drop(&mut self) {
-        return_conn_to_idle(&self.inner, self.conn.take(), self.auth_gen, self.token_exp);
     }
 }
 
