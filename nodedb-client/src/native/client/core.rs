@@ -7,13 +7,26 @@ use nodedb_types::protocol::AuthMethod;
 use nodedb_types::result::QueryResult;
 
 use super::super::pool::{OwnedPooledConnection, Pool, PoolConfig, PooledConnection};
+pub(super) use super::session_statement::{SessionExec, SessionSetting, SessionStatement};
 
+/// The connection a transaction or a session setting pins, and its state.
+///
+/// After a pinned transaction's connection is lost, `tx_lost` refuses every
+/// statement but `BEGIN`, `COMMIT` and `ROLLBACK`, as a server refuses
+/// statements in an aborted transaction. `COMMIT` reports the loss.
+/// `ROLLBACK` and `BEGIN` clear it.
 #[derive(Default)]
 pub(super) struct PinnedSession {
     pub(super) conn: Option<OwnedPooledConnection>,
     pub(super) in_tx: bool,
     pub(super) has_session_params: bool,
     pub(super) tx_lost: bool,
+    /// Every session setting applied, in order. A lost connection keeps them:
+    /// the next pinned connection replays them.
+    pub(super) settings: Vec<SessionSetting>,
+    /// The pinned connection still carries settings `reset_session` forgot
+    /// inside a transaction. It is discarded, not pooled, when it is released.
+    pub(super) discard_on_release: bool,
 }
 
 impl PinnedSession {
@@ -27,11 +40,11 @@ impl PinnedSession {
                 self.tx_lost = true;
             }
             self.in_tx = false;
-            self.has_session_params = false;
         }
     }
 
     /// Discard the pinned connection and reset session tracking on auth, connection, or taint errors.
+    /// The session settings stay: the next pinned connection replays them.
     pub(super) fn discard_if_fatal(&mut self, e: &NodeDbError) {
         let tainted = self.conn.as_ref().is_some_and(|c| c.is_tainted());
         if tainted || e.code() == ErrorCode::AUTH_EXPIRED || is_connection_error(e) {
@@ -42,7 +55,6 @@ impl PinnedSession {
                 self.tx_lost = true;
             }
             self.in_tx = false;
-            self.has_session_params = false;
         }
     }
 
@@ -52,14 +64,20 @@ impl PinnedSession {
         match res {
             Ok(()) => {
                 if !self.has_session_params {
-                    self.conn = None;
+                    match self.conn.take() {
+                        Some(c) if self.discard_on_release => c.discard(),
+                        _ => {}
+                    }
+                    self.discard_on_release = false;
                 }
                 Ok(())
             }
             Err(e) => {
-                self.discard_if_fatal(&e);
-                if !self.has_session_params {
-                    self.conn = None;
+                // The transaction state of the connection is unknown: never
+                // hand it to another caller. A session setting replays on the
+                // next pinned connection.
+                if let Some(c) = self.conn.take() {
+                    c.discard();
                 }
                 Err(e)
             }
@@ -132,13 +150,130 @@ impl NativeClient {
     ///
     /// Retries once with a fresh connection on I/O failure and transparently
     /// refreshes expired OIDC bearer tokens when a `TokenProvider` is attached.
+    /// `BEGIN`, `COMMIT`, `ROLLBACK`, `SET` and `RESET` pin the session as
+    /// [`Self::begin`] and [`Self::set_parameter`] do.
     pub async fn query(&self, sql: &str) -> NodeDbResult<QueryResult> {
+        if let Some(kind) = SessionStatement::classify(sql)? {
+            return self.session_sql(sql, kind, SessionExec::Sql(&[])).await;
+        }
         with_pooled_conn!(self, |conn| conn.execute_sql(sql).await)
     }
 
     /// Execute a DDL command.
     pub async fn ddl(&self, sql: &str) -> NodeDbResult<QueryResult> {
+        if let Some(kind) = SessionStatement::classify(sql)? {
+            return self.session_sql(sql, kind, SessionExec::Ddl).await;
+        }
         with_pooled_conn!(self, |conn| conn.execute_ddl(sql).await)
+    }
+
+    /// The pinned connection, pinning a fresh one when none is pinned. A fresh
+    /// connection replays every session setting first.
+    pub(super) async fn pinned_conn<'p>(
+        &self,
+        pinned: &'p mut PinnedSession,
+    ) -> NodeDbResult<&'p mut OwnedPooledConnection> {
+        if pinned.conn.is_none() {
+            let mut conn = self.pool.acquire_owned().await?;
+            for setting in &pinned.settings {
+                let replayed = match setting {
+                    SessionSetting::Param(key, value) => conn.set_parameter(key, value).await,
+                    SessionSetting::Sql(sql) => conn.execute_sql(sql).await.map(|_| ()),
+                };
+                if let Err(e) = replayed {
+                    conn.discard();
+                    return Err(e);
+                }
+            }
+            pinned.conn = Some(conn);
+        }
+        Ok(pinned.conn.as_mut().expect("pinned above"))
+    }
+
+    /// Run a `BEGIN`, `COMMIT`, `ROLLBACK`, `SET` or `RESET` sent as SQL text
+    /// on the pinned connection, and track what it does to the session.
+    pub(super) async fn session_sql(
+        &self,
+        sql: &str,
+        kind: SessionStatement,
+        exec: SessionExec<'_>,
+    ) -> NodeDbResult<QueryResult> {
+        let mut pinned = self.pinned.lock().await;
+        pinned.purge_if_tainted();
+        match kind {
+            SessionStatement::Begin | SessionStatement::Rollback => pinned.tx_lost = false,
+            SessionStatement::Chain if pinned.tx_lost => {
+                pinned.tx_lost = false;
+                return Err(NodeDbError::sync_connection_failed(
+                    "pinned transaction connection was lost",
+                ));
+            }
+            SessionStatement::Commit if pinned.tx_lost => {
+                pinned.tx_lost = false;
+                return Err(NodeDbError::sync_connection_failed(
+                    "pinned transaction connection was lost",
+                ));
+            }
+            SessionStatement::Setting if pinned.tx_lost => {
+                return Err(NodeDbError::sync_connection_failed(
+                    "pinned transaction connection was lost",
+                ));
+            }
+            _ => {}
+        }
+        let conn = self.pinned_conn(&mut pinned).await?;
+        let res = match exec {
+            SessionExec::Ddl => conn.execute_ddl(sql).await,
+            SessionExec::Sql([]) => conn.execute_sql(sql).await,
+            SessionExec::Sql(params) => conn.execute_sql_with_params(sql, params).await,
+        };
+        match kind {
+            SessionStatement::Chain => match res {
+                // The next transaction runs on this connection.
+                Ok(r) => {
+                    pinned.in_tx = true;
+                    Ok(r)
+                }
+                Err(e) => Err(pinned
+                    .finish_tx(Err(e))
+                    .expect_err("an error stays an error")),
+            },
+            SessionStatement::Commit | SessionStatement::Rollback => match res {
+                Ok(r) => pinned.finish_tx(Ok(())).map(|()| r),
+                Err(e) => Err(pinned
+                    .finish_tx(Err(e))
+                    .expect_err("an error stays an error")),
+            },
+            SessionStatement::Begin | SessionStatement::Setting => {
+                match &res {
+                    Ok(_) if kind == SessionStatement::Begin => pinned.in_tx = true,
+                    Ok(_) => {
+                        pinned.settings.push(SessionSetting::Sql(sql.to_string()));
+                        pinned.has_session_params = true;
+                    }
+                    Err(e) => pinned.discard_if_fatal(e),
+                }
+                if !pinned.in_tx && !pinned.has_session_params {
+                    pinned.conn = None;
+                }
+                res
+            }
+        }
+    }
+
+    /// Forget every session setting and release the pinned connection. The
+    /// connection carries the settings, so it is discarded, not pooled. Inside
+    /// a transaction the connection stays pinned until it ends.
+    pub async fn reset_session(&self) {
+        let mut pinned = self.pinned.lock().await;
+        let carried = pinned.has_session_params;
+        pinned.settings.clear();
+        pinned.has_session_params = false;
+        if pinned.in_tx {
+            pinned.discard_on_release |= carried;
+        } else if let Some(c) = pinned.conn.take() {
+            c.discard();
+        }
     }
 
     /// Begin a transaction on the pinned session connection.
@@ -146,12 +281,7 @@ impl NativeClient {
         let mut pinned = self.pinned.lock().await;
         pinned.purge_if_tainted();
         pinned.tx_lost = false;
-        let res = match pinned.conn.as_mut() {
-            Some(c) => c,
-            None => pinned.conn.insert(self.pool.acquire_owned().await?),
-        }
-        .begin()
-        .await;
+        let res = self.pinned_conn(&mut pinned).await?.begin().await;
         match res {
             Ok(()) => {
                 pinned.in_tx = true;
@@ -226,14 +356,16 @@ impl NativeClient {
                 "pinned transaction connection was lost",
             ));
         }
-        let res = match pinned.conn.as_mut() {
-            Some(c) => c,
-            None => pinned.conn.insert(self.pool.acquire_owned().await?),
-        }
-        .set_parameter(key, value)
-        .await;
+        let res = self
+            .pinned_conn(&mut pinned)
+            .await?
+            .set_parameter(key, value)
+            .await;
         match res {
             Ok(()) => {
+                pinned
+                    .settings
+                    .push(SessionSetting::Param(key.to_string(), value.to_string()));
                 pinned.has_session_params = true;
                 Ok(())
             }
@@ -266,13 +398,18 @@ macro_rules! __with_pooled_conn {
             Err(::nodedb_types::error::NodeDbError::sync_connection_failed(
                 "pinned transaction connection was lost",
             ))
-        } else if let Some(ref mut $conn) = pinned_guard.conn {
-            match { $body } {
-                Ok(res) => Ok(res),
-                Err(e) => {
-                    pinned_guard.discard_if_fatal(&e);
-                    Err(e)
-                }
+        } else if pinned_guard.conn.is_some() || pinned_guard.has_session_params {
+            // A session with settings runs on its pinned connection, which a
+            // fresh pin builds by replaying them.
+            match $client.pinned_conn(&mut pinned_guard).await {
+                Err(e) => Err(e),
+                Ok($conn) => match { $body } {
+                    Ok(res) => Ok(res),
+                    Err(e) => {
+                        pinned_guard.discard_if_fatal(&e);
+                        Err(e)
+                    }
+                },
             }
         } else {
             drop(pinned_guard);

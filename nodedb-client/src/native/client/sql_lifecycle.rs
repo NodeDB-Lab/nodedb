@@ -6,7 +6,7 @@ use nodedb_types::error::NodeDbResult;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
-use super::core::{NativeClient, with_pooled_conn};
+use super::core::{NativeClient, SessionExec, SessionStatement, with_pooled_conn};
 
 impl NativeClient {
     pub(super) async fn execute_sql_impl(
@@ -20,6 +20,11 @@ impl NativeClient {
         // planning, so `$1`, `$2`, … placeholders resolve to the
         // caller's values without round-tripping through a brittle
         // client-side rewrite.
+        if let Some(kind) = SessionStatement::classify(query)? {
+            return self
+                .session_sql(query, kind, SessionExec::Sql(params))
+                .await;
+        }
         with_pooled_conn!(self, |conn| conn
             .execute_sql_with_params(query, params)
             .await)
