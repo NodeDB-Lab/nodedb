@@ -19,7 +19,14 @@ const MAX_EDGE_LABEL_BYTES: usize = 256;
 /// Validate a user-supplied parallel edge identifier (`""` is allowed).
 pub(super) fn validate_edge_id_clause(edge_id: &str) -> Result<(), DdlError> {
     nodedb_types::id::validate_edge_id(edge_id)
-        .map_err(|e| ddl_err("42601", format!("edge ID is invalid: {e}")))
+        .map_err(|e| ddl_err("42601", format!("edge ID is invalid: {e}")))?;
+    if crate::control::planner::implicit_edges::is_reserved_edge_id(edge_id) {
+        return Err(ddl_err(
+            "42601",
+            "edge ID is invalid: the `_doc:` prefix is reserved for document edges",
+        ));
+    }
+    Ok(())
 }
 
 /// Reject NUL bytes in a graph edge endpoint (`FROM` or `TO`) node identifier.

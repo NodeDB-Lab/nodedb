@@ -174,6 +174,12 @@ pub(crate) async fn build_edge_put(
     nodedb_types::id::validate_edge_id(&edge_id).map_err(|e| crate::Error::BadRequest {
         detail: format!("invalid 'edge_id': {e}"),
     })?;
+    if crate::control::planner::implicit_edges::is_reserved_edge_id(&edge_id) {
+        return Err(crate::Error::BadRequest {
+            detail: "invalid 'edge_id': the `_doc:` prefix is reserved for document edges"
+                .to_string(),
+        });
+    }
     let properties = edge_properties_msgpack(fields.properties.as_ref())?;
     // The endpoint surrogates come from the collection home, the one place a
     // key's surrogate is minted (`surrogate_exchange::authority`).
@@ -249,6 +255,12 @@ pub(crate) async fn build_edge_delete(
     nodedb_types::id::validate_edge_id(&edge_id).map_err(|e| crate::Error::BadRequest {
         detail: format!("invalid 'edge_id': {e}"),
     })?;
+    if crate::control::planner::implicit_edges::is_reserved_edge_id(&edge_id) {
+        return Err(crate::Error::BadRequest {
+            detail: "invalid 'edge_id': the `_doc:` prefix is reserved for document edges"
+                .to_string(),
+        });
+    }
     // The endpoint surrogates come from the collection home, as for
     // `build_edge_put`, so a cross-shard delete dual-homes and locks against a
     // concurrent insert of the same edge.

@@ -18,6 +18,26 @@ pub(super) struct ImplicitEdge {
     pub(super) label: String,
     /// `Some(w)` when the document carried a finite numeric `weight`.
     pub(super) weight: Option<f64>,
+    /// Edge id owned by the document, from [`implicit_edge_id`].
+    pub(super) edge_id: String,
+}
+
+/// Prefix of every implicit-edge id. A user-supplied edge `ID` must not start
+/// with it: the graph write ingress refuses it through
+/// [`is_reserved_edge_id`].
+const IMPLICIT_EDGE_ID_PREFIX: &str = "_doc:";
+
+/// True when `edge_id` is in the range reserved for implicit edges.
+pub fn is_reserved_edge_id(edge_id: &str) -> bool {
+    edge_id.starts_with(IMPLICIT_EDGE_ID_PREFIX)
+}
+
+/// The edge id of the implicit edge owned by the document with `surrogate`.
+///
+/// INSERT, UPDATE and DELETE all derive the id here, so each document owns one
+/// edge and no two documents of a collection share one.
+pub(super) fn implicit_edge_id(surrogate: u32) -> String {
+    format!("{IMPLICIT_EDGE_ID_PREFIX}{surrogate}")
 }
 
 /// Read a document body `value` and extract an implicit edge when it carries
@@ -29,8 +49,13 @@ pub(super) struct ImplicitEdge {
 ///
 /// A cheap byte pre-filter skips the decode for the overwhelming majority of
 /// documents that are not edges. `_type` defaults to `"edge"`; `weight` is
-/// carried only when present, numeric and finite.
-pub(super) fn extract_edge(collection: &str, value: &[u8]) -> Option<ImplicitEdge> {
+/// carried only when present, numeric and finite. `surrogate` is the
+/// document's surrogate and names the edge.
+pub(super) fn extract_edge(collection: &str, surrogate: u32, value: &[u8]) -> Option<ImplicitEdge> {
+    // An unbound surrogate would give every such document one shared id.
+    if surrogate == 0 {
+        return None;
+    }
     // Pre-filter: an edge document's body always contains the literal key
     // bytes `_from`. Avoid decoding non-edge documents on the hot path.
     memmem::find(value, b"_from")?;
@@ -68,6 +93,7 @@ pub(super) fn extract_edge(collection: &str, value: &[u8]) -> Option<ImplicitEdg
         dst,
         label: resolve_edge_label(label.as_deref()),
         weight,
+        edge_id: implicit_edge_id(surrogate),
     })
 }
 
@@ -115,13 +141,13 @@ mod tests {
     #[test]
     fn non_edge_doc_is_skipped() {
         let v = doc(&[("name", rmpv::Value::String("alice".into()))]);
-        assert!(extract_edge("people", &v).is_none());
+        assert!(extract_edge("people", 1, &v).is_none());
     }
 
     #[test]
     fn missing_to_is_skipped() {
         let v = doc(&[("_from", rmpv::Value::String("a".into()))]);
-        assert!(extract_edge("e", &v).is_none());
+        assert!(extract_edge("e", 1, &v).is_none());
     }
 
     #[test]
@@ -130,7 +156,7 @@ mod tests {
             ("_from", rmpv::Value::String("a".into())),
             ("_to", rmpv::Value::String("b".into())),
         ]);
-        let e = extract_edge("links", &v).expect("edge");
+        let e = extract_edge("links", 1, &v).expect("edge");
         assert_eq!(e.src, "a");
         assert_eq!(e.dst, "b");
         assert_eq!(e.label, "edge");
@@ -145,7 +171,7 @@ mod tests {
             ("_type", rmpv::Value::String("ROAD".into())),
             ("weight", rmpv::Value::F64(5.0)),
         ]);
-        let e = extract_edge("links", &v).expect("edge");
+        let e = extract_edge("links", 1, &v).expect("edge");
         assert_eq!(e.label, "ROAD");
         assert_eq!(e.weight, Some(5.0));
     }
@@ -176,7 +202,7 @@ mod tests {
             ),
         ])))
         .expect("encode native body");
-        let e = extract_edge("links", &body).expect("edge");
+        let e = extract_edge("links", 1, &body).expect("edge");
         assert_eq!((e.src.as_str(), e.dst.as_str()), ("a", "b"));
         assert_eq!(e.label, "ROAD");
         assert_eq!(e.weight, Some(12.5));
@@ -189,15 +215,52 @@ mod tests {
     }
 
     #[test]
+    fn implicit_edge_id_is_per_surrogate_and_deterministic() {
+        assert_eq!(implicit_edge_id(7), implicit_edge_id(7));
+        assert_ne!(implicit_edge_id(7), implicit_edge_id(8));
+        assert!(implicit_edge_id(7).starts_with(IMPLICIT_EDGE_ID_PREFIX));
+        assert!(nodedb_types::id::validate_edge_id(&implicit_edge_id(u32::MAX)).is_ok());
+    }
+
+    #[test]
+    fn extracted_edge_carries_the_owning_document_id() {
+        let v = doc(&[
+            ("_from", rmpv::Value::String("a".into())),
+            ("_to", rmpv::Value::String("b".into())),
+        ]);
+        let first = extract_edge("links", 1, &v).expect("edge");
+        let second = extract_edge("links", 2, &v).expect("edge");
+        assert_eq!(first.edge_id, implicit_edge_id(1));
+        assert_ne!(first.edge_id, second.edge_id);
+    }
+
+    #[test]
     fn integer_weight_is_carried() {
         let v = doc(&[
             ("_from", rmpv::Value::String("a".into())),
             ("_to", rmpv::Value::String("b".into())),
             ("weight", rmpv::Value::Integer(3.into())),
         ]);
-        let e = extract_edge("links", &v).expect("edge");
+        let e = extract_edge("links", 1, &v).expect("edge");
         assert_eq!(e.weight, Some(3.0));
         let props = weight_properties(e.weight.unwrap()).expect("encode");
         assert_eq!(extract_weight_from_properties(&props), 3.0);
+    }
+
+    #[test]
+    fn an_unbound_surrogate_extracts_no_edge() {
+        let v = doc(&[
+            ("_from", rmpv::Value::String("a".into())),
+            ("_to", rmpv::Value::String("b".into())),
+        ]);
+        assert!(extract_edge("links", 0, &v).is_none());
+    }
+
+    #[test]
+    fn the_document_edge_prefix_is_reserved() {
+        assert!(is_reserved_edge_id(&implicit_edge_id(7)));
+        assert!(is_reserved_edge_id("_doc:anything"));
+        assert!(!is_reserved_edge_id("doc:1"));
+        assert!(!is_reserved_edge_id(""));
     }
 }

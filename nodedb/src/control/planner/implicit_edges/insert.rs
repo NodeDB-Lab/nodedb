@@ -45,12 +45,18 @@ pub async fn append_implicit_edge_tasks(
     for task in tasks.iter() {
         match &task.plan {
             PhysicalPlan::Document(DocumentOp::PointInsert {
-                collection, value, ..
+                collection,
+                value,
+                surrogate,
+                ..
             })
             | PhysicalPlan::Document(DocumentOp::Upsert {
-                collection, value, ..
+                collection,
+                value,
+                surrogate,
+                ..
             }) => {
-                if let Some(edge) = extract_edge(collection.as_str(), value) {
+                if let Some(edge) = extract_edge(collection.as_str(), surrogate.0, value) {
                     edges.push(edge);
                 }
             }
@@ -58,16 +64,27 @@ pub async fn append_implicit_edge_tasks(
                 DocumentOp::BatchInsert {
                     collection,
                     documents,
+                    surrogates,
                     ..
                 }
                 | DocumentOp::BatchUpsert {
                     collection,
                     documents,
+                    surrogates,
                     ..
                 },
             ) => {
-                for (_doc_id, value) in documents {
-                    if let Some(edge) = extract_edge(collection.as_str(), value) {
+                if documents.len() != surrogates.len() {
+                    return Err(crate::Error::Internal {
+                        detail: format!(
+                            "batch of {} documents carries {} surrogates",
+                            documents.len(),
+                            surrogates.len()
+                        ),
+                    });
+                }
+                for ((_doc_id, value), surrogate) in documents.iter().zip(surrogates) {
+                    if let Some(edge) = extract_edge(collection.as_str(), surrogate.0, value) {
                         edges.push(edge);
                     }
                 }
@@ -165,7 +182,7 @@ pub async fn append_implicit_edge_tasks(
                 src_id: edge.src,
                 label: edge.label,
                 dst_id: edge.dst,
-                edge_id: String::new(),
+                edge_id: edge.edge_id,
                 properties,
                 src_surrogate,
                 dst_surrogate,
