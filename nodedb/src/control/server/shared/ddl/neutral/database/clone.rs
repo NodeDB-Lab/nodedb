@@ -13,7 +13,7 @@ use nodedb_types::{DatabaseId, MAX_CLONE_DEPTH};
 
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::clone::lsn_resolve::{anchored_clone_point, wall_ms_to_lsn};
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::security::catalog::database_types::{
     DatabaseDescriptor, DatabaseStatus, ParentCloneRef,
 };
@@ -21,6 +21,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::descriptor_propose::{Landed, already_exists, landed, name_held_by_other};
 use super::gate::require_superuser;
 use super::support::{ddl_err, status};
 
@@ -197,9 +198,26 @@ pub async fn clone_database(
     // The apply writes the descriptor, stamps a shadow descriptor and an
     // owner row for every active source collection, copies the source's
     // database-scoped catalog rows, and writes the lineage edge last.
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("catalog propose failed", &e))?;
+    //
+    // The name is checked again under the DDL preparation lock, so a
+    // concurrent create or clone of the name cannot also commit. A loser
+    // wastes the id it allocated.
+    let mut taken = false;
+    let batch = propose_catalog_batch_async(state, |catalog| {
+        if name_held_by_other(catalog, params.new_name, None)? {
+            taken = true;
+            return Ok(Vec::new());
+        }
+        Ok(vec![entry])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("catalog propose failed", &e))?;
+    if taken {
+        return Err(already_exists(params.new_name));
+    }
+    if landed(catalog, batch.outcome, target_db_id, params.new_name)? == Landed::NameTaken {
+        return Err(already_exists(params.new_name));
+    }
 
     state.audit_record_with_db(
         crate::control::security::audit::AuditEvent::DatabaseCloned,

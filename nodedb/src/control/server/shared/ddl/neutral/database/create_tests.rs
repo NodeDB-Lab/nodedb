@@ -41,6 +41,39 @@ async fn creating_an_existing_database_is_a_duplicate_database() {
     cluster.shutdown().await;
 }
 
+/// Concurrent creates of one name commit one database: every other
+/// create is refused with 42P04, and the catalog lists the name once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creates_of_one_name_commit_one_database() {
+    let cluster = test_one_node::boot().await;
+    let mut creates = Vec::new();
+    for _ in 0..8 {
+        let state = std::sync::Arc::clone(&cluster.state);
+        creates.push(tokio::spawn(async move {
+            create_database(&state, &admin(), "dup", false, &[]).await
+        }));
+    }
+    let mut created = 0;
+    for create in creates {
+        match create.await.expect("create task") {
+            Ok(_) => created += 1,
+            Err(err) => assert_eq!(err.sqlstate, "42P04", "{err:?}"),
+        }
+    }
+    assert_eq!(created, 1);
+    let named = cluster
+        .state
+        .credentials
+        .catalog()
+        .list_databases()
+        .expect("list databases")
+        .into_iter()
+        .filter(|descriptor| descriptor.name == "dup")
+        .count();
+    assert_eq!(named, 1);
+    cluster.shutdown().await;
+}
+
 /// Every CREATE persists the hwm before it returns, so the id survives a
 /// restart that happens right after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

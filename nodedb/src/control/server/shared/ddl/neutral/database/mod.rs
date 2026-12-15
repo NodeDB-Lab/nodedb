@@ -12,6 +12,7 @@ pub mod alter;
 pub mod backup_restore;
 pub mod clone;
 pub mod create;
+mod descriptor_propose;
 pub mod drop;
 pub mod gate;
 pub mod materialize;

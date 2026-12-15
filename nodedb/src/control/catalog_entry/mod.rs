@@ -34,6 +34,7 @@ pub mod apply;
 pub mod authorization;
 pub mod codec;
 pub(crate) mod collection_limits;
+pub mod database_names;
 pub mod descriptor_stamp;
 mod descriptor_stamp_batch;
 pub mod descriptor_validate;
