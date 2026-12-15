@@ -296,7 +296,9 @@ impl CsrIndex {
         }
 
         self.node_to_id.remove(node);
-        self.id_to_node.pop();
+        if let Some(removed) = self.id_to_node.pop() {
+            self.remove_interned_string(&removed);
+        }
         // Offsets hold one entry more than there are nodes.
         if self.out_offsets.len() > idx + 1 {
             self.out_offsets.pop();
@@ -357,7 +359,9 @@ impl CsrIndex {
             });
         }
         self.node_label_to_id.remove(label);
-        self.node_label_names.pop();
+        if let Some(removed) = self.node_label_names.pop() {
+            self.remove_interned_string(&removed);
+        }
         Ok(())
     }
 }

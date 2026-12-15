@@ -112,6 +112,7 @@ pub async fn create_graph_index(
     let stored = catalog
         .get_collection(database_id, tenant_id.as_u64(), &collection)
         .map_err(|e| DdlError::from_error(&e))?
+        .filter(|c| c.is_active)
         .ok_or_else(|| ddl_err("42P01", format!("collection '{collection}' not found")))?;
     if !stored.collection_type.is_document() {
         return Err(ddl_err(

@@ -379,3 +379,31 @@ async fn a_text_strict_column_scopes_the_search() {
     let ids: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(ids, vec!["t2"], "only the body match returns: {rows:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_search_and_fulltext_index_require_active_collection() {
+    let server = TestServer::start().await;
+    server.exec("CREATE COLLECTION fts_dropped").await.unwrap();
+    server.exec("DROP COLLECTION fts_dropped").await.unwrap();
+
+    for sql in [
+        "CREATE SEARCH INDEX idx_s_miss ON no_such_fts_coll (content)",
+        "CREATE SEARCH INDEX IF NOT EXISTS idx_s_miss_ine ON no_such_fts_coll (content)",
+        "CREATE FULLTEXT INDEX idx_f_miss ON no_such_fts_coll (content)",
+        "CREATE FULLTEXT INDEX IF NOT EXISTS idx_f_miss_ine ON no_such_fts_coll (content)",
+        "CREATE SEARCH INDEX idx_s_drop ON fts_dropped (content)",
+        "CREATE FULLTEXT INDEX IF NOT EXISTS idx_f_drop ON fts_dropped (content)",
+    ] {
+        let err = server
+            .exec(sql)
+            .await
+            .expect_err("missing or inactive collection must be rejected");
+        assert!(err.contains("42P01"), "{sql}: got {err}");
+    }
+
+    let indexes = server.query_rows("SHOW INDEXES").await.unwrap();
+    assert!(
+        indexes.is_empty(),
+        "rejected text index creates must leave SHOW INDEXES clean: {indexes:?}"
+    );
+}

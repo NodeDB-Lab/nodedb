@@ -6,7 +6,8 @@
 //! hot/cold node identification via access counting, and CPU cache
 //! prefetch hints for BFS traversal optimization.
 
-use std::sync::atomic::Ordering;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::index::CsrIndex;
 
@@ -108,61 +109,159 @@ impl CsrIndex {
         }
     }
 
-    /// Estimated memory usage of the dense CSR in bytes.
+    /// Estimated memory usage of the CSR index in bytes, computed in O(1).
     ///
     /// Used for SpillController utilization calculation.
     pub fn estimated_memory_bytes(&self) -> usize {
-        let offsets = (self.out_offsets.len() + self.in_offsets.len()) * 4;
-        let targets = (self.out_targets.len() + self.in_targets.len()) * 4;
-        let labels = (self.out_labels.len() + self.in_labels.len()) * 2;
-        let weights = self.out_weights.as_ref().map_or(0, |w| w.len() * 8)
-            + self.in_weights.as_ref().map_or(0, |w| w.len() * 8);
-        let edge_ids = self.out_edge_ids.as_ref().map_or(0, |e| e.len() * 4)
-            + self.in_edge_ids.as_ref().map_or(0, |e| e.len() * 4);
-        let buffer: usize = self
-            .buffer_out
-            .iter()
-            .chain(self.buffer_in.iter())
-            .map(|b| b.len() * 6) // (u16 + u32) per entry
-            .sum();
-        let buffer_weights: usize = self
-            .buffer_out_weights
-            .iter()
-            .chain(self.buffer_in_weights.iter())
-            .map(|b| b.len() * 8)
-            .sum();
-        let buffer_edge_ids: usize = self
-            .buffer_out_edge_ids
-            .iter()
-            .chain(self.buffer_in_edge_ids.iter())
-            .map(|b| b.len() * 4)
-            .sum();
-        let interning = self.id_to_node.iter().map(|s| s.len() + 24).sum::<usize>()
-            + self.id_to_label.iter().map(|s| s.len() + 24).sum::<usize>()
-            + if self.has_edge_ids {
-                self.id_to_edge_id
-                    .iter()
-                    .map(|s| s.len() + 24)
-                    .sum::<usize>()
-            } else {
-                0
-            };
+        let offsets = (self.out_offsets.len() + self.in_offsets.len()) * size_of::<u32>();
+        let targets = (self.out_targets.len() + self.in_targets.len()) * size_of::<u32>();
+        let labels = (self.out_labels.len() + self.in_labels.len()) * size_of::<u32>();
+        let collections =
+            (self.out_collections.len() + self.in_collections.len()) * size_of::<u32>();
+        let weights = (self.out_weights.as_ref().map_or(0, |w| w.len())
+            + self.in_weights.as_ref().map_or(0, |w| w.len()))
+            * size_of::<f64>();
+        let edge_ids = (self.out_edge_ids.as_ref().map_or(0, |e| e.len())
+            + self.in_edge_ids.as_ref().map_or(0, |e| e.len()))
+            * size_of::<u32>();
+        let buffer_headers = (self.buffer_out.len() + self.buffer_in.len())
+            * size_of::<Vec<(u32, u32)>>()
+            + (self.buffer_out_collections.len()
+                + self.buffer_in_collections.len()
+                + self.buffer_out_edge_ids.len()
+                + self.buffer_in_edge_ids.len())
+                * size_of::<Vec<u32>>()
+            + (self.buffer_out_weights.len() + self.buffer_in_weights.len())
+                * size_of::<Vec<f64>>();
+        let node_labels = self.node_label_bits.len() * size_of::<u64>()
+            + self.node_label_to_id.len() * size_of::<(String, u8)>();
+        let surrogates = self.collection_surrogates.len() * size_of::<((u32, u32), u32)>()
+            + self.surrogate_to_local.len() * size_of::<(u32, (u32, u32))>();
+        let deleted_edges = self.deleted_edges.len() * size_of::<(u32, u32, u32, u32, u32)>();
+        let reverse_maps = (self.node_to_id.len()
+            + self.label_to_id.len()
+            + self.collection_to_id.len()
+            + self.edge_id_to_id.len())
+            * size_of::<(String, u32)>();
+        let access_counts = self.access_counts.len() * size_of::<AtomicU32>();
+
         offsets
             + targets
             + labels
+            + collections
             + weights
             + edge_ids
-            + buffer
-            + buffer_weights
-            + buffer_edge_ids
-            + interning
+            + buffer_headers
+            + self.buffer_bytes
+            + node_labels
+            + surrogates
+            + deleted_edges
+            + reverse_maps
+            + access_counts
+            + self.interned_string_bytes
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::csr::index::types::interned_string_entry_bytes;
     use crate::test_support::test_memory;
+    use nodedb_types::Surrogate;
+
+    fn ground_truth_buffer_bytes(csr: &CsrIndex) -> usize {
+        let pairs: usize = csr
+            .buffer_out
+            .iter()
+            .chain(csr.buffer_in.iter())
+            .map(|b| b.len() * size_of::<(u32, u32)>())
+            .sum();
+        let colls_eids: usize = csr
+            .buffer_out_collections
+            .iter()
+            .chain(csr.buffer_in_collections.iter())
+            .chain(csr.buffer_out_edge_ids.iter())
+            .chain(csr.buffer_in_edge_ids.iter())
+            .map(|b| b.len() * size_of::<u32>())
+            .sum();
+        let weights: usize = csr
+            .buffer_out_weights
+            .iter()
+            .chain(csr.buffer_in_weights.iter())
+            .map(|b| b.len() * size_of::<f64>())
+            .sum();
+        pairs + colls_eids + weights
+    }
+
+    fn ground_truth_interned_string_bytes(csr: &CsrIndex) -> usize {
+        csr.id_to_node
+            .iter()
+            .chain(csr.id_to_label.iter())
+            .chain(csr.id_to_collection.iter())
+            .chain(csr.id_to_edge_id.iter())
+            .chain(csr.node_label_names.iter())
+            .map(|s| interned_string_entry_bytes(s))
+            .sum()
+    }
+
+    fn ground_truth_estimated_memory_bytes(csr: &CsrIndex) -> usize {
+        let offsets = (csr.out_offsets.len() + csr.in_offsets.len()) * size_of::<u32>();
+        let targets = (csr.out_targets.len() + csr.in_targets.len()) * size_of::<u32>();
+        let labels = (csr.out_labels.len() + csr.in_labels.len()) * size_of::<u32>();
+        let collections = (csr.out_collections.len() + csr.in_collections.len()) * size_of::<u32>();
+        let weights = (csr.out_weights.as_ref().map_or(0, |w| w.len())
+            + csr.in_weights.as_ref().map_or(0, |w| w.len()))
+            * size_of::<f64>();
+        let edge_ids = (csr.out_edge_ids.as_ref().map_or(0, |e| e.len())
+            + csr.in_edge_ids.as_ref().map_or(0, |e| e.len()))
+            * size_of::<u32>();
+        let buffer_headers = (csr.buffer_out.len() + csr.buffer_in.len())
+            * size_of::<Vec<(u32, u32)>>()
+            + (csr.buffer_out_collections.len()
+                + csr.buffer_in_collections.len()
+                + csr.buffer_out_edge_ids.len()
+                + csr.buffer_in_edge_ids.len())
+                * size_of::<Vec<u32>>()
+            + (csr.buffer_out_weights.len() + csr.buffer_in_weights.len()) * size_of::<Vec<f64>>();
+        let node_labels = csr.node_label_bits.len() * size_of::<u64>()
+            + csr.node_label_to_id.len() * size_of::<(String, u8)>();
+        let surrogates = csr.collection_surrogates.len() * size_of::<((u32, u32), u32)>()
+            + csr.surrogate_to_local.len() * size_of::<(u32, (u32, u32))>();
+        let deleted_edges = csr.deleted_edges.len() * size_of::<(u32, u32, u32, u32, u32)>();
+        let reverse_maps = (csr.node_to_id.len()
+            + csr.label_to_id.len()
+            + csr.collection_to_id.len()
+            + csr.edge_id_to_id.len())
+            * size_of::<(String, u32)>();
+        let access_counts = csr.access_counts.len() * size_of::<AtomicU32>();
+
+        offsets
+            + targets
+            + labels
+            + collections
+            + weights
+            + edge_ids
+            + buffer_headers
+            + ground_truth_buffer_bytes(csr)
+            + node_labels
+            + surrogates
+            + deleted_edges
+            + reverse_maps
+            + access_counts
+            + ground_truth_interned_string_bytes(csr)
+    }
+
+    fn assert_memory_parity(csr: &CsrIndex) {
+        assert_eq!(csr.buffer_bytes, ground_truth_buffer_bytes(csr));
+        assert_eq!(
+            csr.interned_string_bytes,
+            ground_truth_interned_string_bytes(csr)
+        );
+        assert_eq!(
+            csr.estimated_memory_bytes(),
+            ground_truth_estimated_memory_bytes(csr)
+        );
+    }
 
     #[test]
     fn access_tracking() {
@@ -194,7 +293,7 @@ mod tests {
         weighted.add_edge_weighted("a", "L", "b", 5.0).unwrap();
 
         // Weighted graph uses more memory.
-        assert!(weighted.estimated_memory_bytes() >= unweighted.estimated_memory_bytes());
+        assert!(weighted.estimated_memory_bytes() > unweighted.estimated_memory_bytes());
     }
 
     #[test]
@@ -216,5 +315,82 @@ mod tests {
         let (demote, promote) = csr.evaluate_memory_pressure(80, 90, 75);
         assert_eq!(demote, 0);
         assert_eq!(promote, 0);
+    }
+
+    #[test]
+    fn memory_counters_match_ground_truth_across_mutations_and_restores() {
+        let mut csr = CsrIndex::new(test_memory());
+        assert_memory_parity(&csr);
+
+        csr.add_node("isolated").unwrap();
+        csr.add_node_label("isolated", "Temp").unwrap();
+        assert_memory_parity(&csr);
+        csr.remove_node_label("isolated", "Temp");
+        csr.withdraw_newest_node_label("Temp").unwrap();
+        csr.withdraw_newest_node("isolated").unwrap();
+        assert_memory_parity(&csr);
+
+        csr.add_edge_in_collection("a", "KNOWS", "b", "c1").unwrap();
+        csr.add_edge_in_collection("b", "KNOWS", "c", "c2").unwrap();
+        assert_memory_parity(&csr);
+
+        // Backfill weights and edge_ids on existing buffered edges.
+        csr.add_edge_weighted_in_collection("a", "LIKES", "c", "c1", 2.5)
+            .unwrap();
+        assert_memory_parity(&csr);
+        csr.add_edge_weighted_with_id_in_collection("a", "LIKES", "c", "e1", "c1", 4.0)
+            .unwrap();
+        assert_memory_parity(&csr);
+
+        // Put, reweigh, remove, and remove_node_edges on buffered edges.
+        csr.put_edge_in_collection("c", "FOLLOWS", "d", "c2", 1.0)
+            .unwrap();
+        csr.put_edge_in_collection("c", "FOLLOWS", "d", "c2", 3.5)
+            .unwrap();
+        assert_memory_parity(&csr);
+        csr.remove_edge_in_collection("c", "FOLLOWS", "d", "c2");
+        assert_memory_parity(&csr);
+
+        csr.set_node_surrogate("c1", "a", Surrogate::new(10));
+        csr.set_node_surrogate("c2", "b", Surrogate::new(20));
+        csr.restore_node_surrogate("c2", "b", 0);
+        assert_memory_parity(&csr);
+
+        // Compact into dense arrays, add buffered edges, tombstone dense edges, remove_node_edges.
+        csr.compact().unwrap();
+        assert_eq!(csr.buffer_bytes, 0);
+        assert_memory_parity(&csr);
+
+        csr.put_edge_with_id_in_collection("a", "LIKES", "c", "e1", "c1", 9.0)
+            .unwrap();
+        csr.add_edge_in_collection("d", "EDGE", "e", "c2").unwrap();
+        assert_memory_parity(&csr);
+        csr.remove_edge_in_collection("b", "KNOWS", "c", "c2");
+        assert_memory_parity(&csr);
+        csr.remove_node_edges("d");
+        assert_memory_parity(&csr);
+
+        // Remove collection (buffered + dense + trailing remap).
+        csr.add_edge_in_collection("x", "L", "y", "c3").unwrap();
+        csr.remove_collection("c1");
+        assert_memory_parity(&csr);
+
+        // Checkpoint roundtrip restores exact running counters.
+        let bytes = csr.checkpoint_to_bytes().unwrap();
+        let restored = CsrIndex::from_checkpoint(&bytes, test_memory())
+            .unwrap()
+            .unwrap();
+        assert_memory_parity(&restored);
+
+        // Concurrent rebuild install_node_labels + journal replay.
+        csr.add_node_label("a", "Person").unwrap();
+        let seed = csr.begin_rebuild(1 << 20).unwrap();
+        csr.add_edge_weighted_with_id_in_collection("y", "L", "z", "e9", "c3", 7.0)
+            .unwrap();
+        csr.add_node_label("z", "Account").unwrap();
+        let rebuilt = seed.build(test_memory()).unwrap();
+        let installed = csr.finish_rebuild(rebuilt, test_memory()).unwrap();
+        assert_memory_parity(&installed);
+        assert_memory_parity(&csr);
     }
 }

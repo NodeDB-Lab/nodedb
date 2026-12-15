@@ -148,20 +148,40 @@ pub(super) fn parametric_or_literal(expr: &str, upper: &str) -> crate::Result<Op
     if let Ok(f) = expr.trim().parse::<f64>() {
         return Ok(Some(DefaultKind::Literal(nodedb_types::Value::Float(f))));
     }
-    // Quoted string literal.
-    // A length of two is the shortest quoted literal, the empty string. One
-    // lone quote character opens a literal nothing closes, so it is not one.
-    let trimmed = expr.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
-            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
-    {
+    // Quoted string literal (handling SQL doubled-quote escapes `''` / `""`
+    // and refusing compound expressions like `'a' || 'b'` so the expression
+    // parser handles them).
+    if let Some(unquoted) = parse_single_quoted_literal(expr.trim()) {
         return Ok(Some(DefaultKind::Literal(nodedb_types::Value::String(
-            trimmed[1..trimmed.len() - 1].to_string(),
+            unquoted,
         ))));
     }
 
     Ok(None)
+}
+
+fn parse_single_quoted_literal(trimmed: &str) -> Option<String> {
+    let bytes = trimmed.as_bytes();
+    let quote = *bytes.first()?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len().saturating_sub(2));
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                out.push(quote as char);
+                i += 2;
+                continue;
+            }
+            return (i + 1 == bytes.len()).then_some(out);
+        }
+        let ch = trimmed[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -188,5 +208,25 @@ mod tests {
                 "{expr}"
             );
         }
+    }
+
+    #[test]
+    fn quoted_default_literals_unescape_doubled_quotes_and_reject_compounds() {
+        let extract = |expr: &str| match parametric_or_literal(expr, expr).unwrap() {
+            Some(DefaultKind::Literal(nodedb_types::Value::String(s))) => Some(s),
+            None => None,
+            other => panic!("unexpected kind for {expr}: {other:?}"),
+        };
+
+        assert_eq!(extract("''").as_deref(), Some(""));
+        assert_eq!(extract("'not null'").as_deref(), Some("not null"));
+        assert_eq!(
+            extract("'it''s not null'").as_deref(),
+            Some("it's not null")
+        );
+        assert_eq!(extract("'café''s'").as_deref(), Some("café's"));
+        assert_eq!(extract(r#""a""b""#).as_deref(), Some(r#"a"b"#));
+        assert_eq!(extract("'a' || 'b'"), None);
+        assert_eq!(extract("'unterminated"), None);
     }
 }

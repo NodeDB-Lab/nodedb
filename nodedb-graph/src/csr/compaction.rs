@@ -256,6 +256,7 @@ impl CsrIndex {
             }
         }
         self.deleted_edges.clear();
+        self.buffer_bytes = 0;
         Ok(())
     }
 }

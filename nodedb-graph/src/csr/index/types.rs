@@ -168,9 +168,23 @@ pub struct CsrIndex {
     /// before allocating and release them on drop via `ReservationToken`.
     pub(crate) memory: ScopedMemory,
 
+    /// Running byte count of buffered edge elements across `buffer_out*`
+    /// and `buffer_in*`. Maintained in lockstep with buffer mutations so
+    /// [`Self::estimated_memory_bytes`] runs in O(1).
+    pub(crate) buffer_bytes: usize,
+    /// Running byte count of interned strings across `id_to_node`,
+    /// `id_to_label`, `id_to_collection`, `id_to_edge_id`, and `node_label_names`.
+    pub(crate) interned_string_bytes: usize,
+
     /// Mutations recorded while a rebuild of this index runs. `None` when
     /// no rebuild runs. See [`crate::csr::rebuild`].
     pub(crate) rebuild_journal: Option<crate::csr::rebuild::CsrJournal>,
+}
+
+/// Estimated memory cost of a single interned `String` entry.
+#[inline]
+pub(crate) const fn interned_string_entry_bytes(s: &str) -> usize {
+    std::mem::size_of::<String>() + s.len()
 }
 
 impl CsrIndex {
@@ -222,8 +236,58 @@ impl CsrIndex {
             query_epoch: 0,
             partition_tag: crate::csr::local_node_id::next_partition_tag(),
             memory,
+            buffer_bytes: 0,
+            interned_string_bytes: interned_string_entry_bytes(""),
             rebuild_journal: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn record_interned_string(&mut self, s: &str) {
+        self.interned_string_bytes += interned_string_entry_bytes(s);
+    }
+
+    #[inline]
+    pub(crate) fn remove_interned_string(&mut self, s: &str) {
+        let bytes = interned_string_entry_bytes(s);
+        debug_assert!(self.interned_string_bytes >= bytes);
+        self.interned_string_bytes = self.interned_string_bytes.saturating_sub(bytes);
+    }
+
+    pub(crate) fn recompute_buffer_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let pair_bytes: usize = self
+            .buffer_out
+            .iter()
+            .chain(self.buffer_in.iter())
+            .map(|b| b.len() * size_of::<(u32, u32)>())
+            .sum();
+        let coll_eid_bytes: usize = self
+            .buffer_out_collections
+            .iter()
+            .chain(self.buffer_in_collections.iter())
+            .chain(self.buffer_out_edge_ids.iter())
+            .chain(self.buffer_in_edge_ids.iter())
+            .map(|b| b.len() * size_of::<u32>())
+            .sum();
+        let weight_bytes: usize = self
+            .buffer_out_weights
+            .iter()
+            .chain(self.buffer_in_weights.iter())
+            .map(|b| b.len() * size_of::<f64>())
+            .sum();
+        pair_bytes + coll_eid_bytes + weight_bytes
+    }
+
+    pub(crate) fn recompute_interned_string_bytes(&self) -> usize {
+        self.id_to_node
+            .iter()
+            .chain(self.id_to_label.iter())
+            .chain(self.id_to_collection.iter())
+            .chain(self.id_to_edge_id.iter())
+            .chain(self.node_label_names.iter())
+            .map(|s| interned_string_entry_bytes(s))
+            .sum()
     }
 
     /// Whether any edge in this index has a non-default (1.0) weight.

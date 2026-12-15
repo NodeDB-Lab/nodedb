@@ -6,7 +6,7 @@
 //! The `DEFAULT` clause is validated here and stored on the created column, so
 //! a later insert that omits the column takes its value.
 
-use nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full;
+use nodedb_sql::ddl_ast::collection_type::{find_top_level_keyword, parse_column_type_str_full};
 use nodedb_sql::parser::preprocess::lex::{
     find_ascii_case_insensitive, find_ascii_case_insensitive_from,
 };
@@ -197,7 +197,7 @@ fn split_column_default<'a>(
     name_token: &str,
 ) -> Result<(&'a str, &'a str, Option<String>), DdlError> {
     let after_name = &part[name_token.len()..];
-    let Some(offset) = find_ascii_case_insensitive(after_name, "DEFAULT") else {
+    let Some(offset) = find_top_level_keyword(after_name, "DEFAULT") else {
         return Ok((part, "", None));
     };
     let (_, _, _, default_expr) = parse_column_type_str_full(after_name);
@@ -376,5 +376,27 @@ mod tests {
     #[test]
     fn parse_convert_unknown_type_errors() {
         assert!(parse_convert_sql("CONVERT COLLECTION users TO graph").is_err());
+    }
+
+    #[test]
+    fn convert_column_defs_ignore_modifier_words_inside_quoted_defaults() {
+        let sql = "CONVERT COLLECTION orders TO document_strict \
+                   (id TEXT PRIMARY KEY, \
+                    a TEXT DEFAULT 'not null', \
+                    b TEXT DEFAULT 'primary key', \
+                    c TEXT DEFAULT 'it''s not null')";
+        let (_, _, cols) = parse_convert_sql(sql).expect("quoted modifier defaults must parse");
+        let cols = cols.expect("explicit column defs must be present");
+        assert!(cols[1].nullable);
+        assert!(!cols[1].primary_key);
+        assert_eq!(cols[1].default.as_deref(), Some("'not null'"));
+
+        assert!(cols[2].nullable);
+        assert!(!cols[2].primary_key);
+        assert_eq!(cols[2].default.as_deref(), Some("'primary key'"));
+
+        assert!(cols[3].nullable);
+        assert!(!cols[3].primary_key);
+        assert_eq!(cols[3].default.as_deref(), Some("'it''s not null'"));
     }
 }

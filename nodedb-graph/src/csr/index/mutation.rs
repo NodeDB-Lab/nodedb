@@ -216,20 +216,25 @@ impl CsrIndex {
         eid_id: u32,
         weight: f64,
     ) {
+        use std::mem::size_of;
         let s = src_id as usize;
         let d = dst_id as usize;
         self.buffer_out[s].push((label_id, dst_id));
         self.buffer_in[d].push((label_id, src_id));
         self.buffer_out_collections[s].push(collection_id);
         self.buffer_in_collections[d].push(collection_id);
+        let mut added = 2 * (size_of::<(u32, u32)>() + size_of::<u32>());
         if self.has_edge_ids {
             self.buffer_out_edge_ids[s].push(eid_id);
             self.buffer_in_edge_ids[d].push(eid_id);
+            added += 2 * size_of::<u32>();
         }
         if self.has_weights {
             self.buffer_out_weights[s].push(weight);
             self.buffer_in_weights[d].push(weight);
+            added += 2 * size_of::<f64>();
         }
+        self.buffer_bytes += added;
     }
 
     /// Incrementally remove a simple edge (`edge_id = ""`) under the unscoped `""` collection.
@@ -293,7 +298,7 @@ impl CsrIndex {
             return;
         };
 
-        Self::swap_remove_from_buf(
+        let removed_out = Self::swap_remove_from_buf(
             &mut self.buffer_out[src_id as usize],
             &mut self.buffer_out_collections[src_id as usize],
             self.has_weights
@@ -305,7 +310,7 @@ impl CsrIndex {
             collection_id,
             eid_id,
         );
-        Self::swap_remove_from_buf(
+        let removed_in = Self::swap_remove_from_buf(
             &mut self.buffer_in[dst_id as usize],
             &mut self.buffer_in_collections[dst_id as usize],
             self.has_weights
@@ -317,6 +322,7 @@ impl CsrIndex {
             collection_id,
             eid_id,
         );
+        self.buffer_bytes -= removed_out + removed_in;
 
         if self.dense_has_edge(src_id, label_id, dst_id, collection_id, eid_id) {
             self.deleted_edges
@@ -334,23 +340,70 @@ impl CsrIndex {
         other_id: u32,
         coll_id: u32,
         eid_id: u32,
-    ) {
+    ) -> usize {
+        use std::mem::size_of;
         let pos = buf.iter().enumerate().position(|(k, &(l, o))| {
             l == label_id
                 && o == other_id
                 && colls[k] == coll_id
                 && eids.as_ref().is_none_or(|es| es[k] == eid_id)
         });
-        if let Some(pos) = pos {
-            buf.swap_remove(pos);
+        let Some(pos) = pos else {
+            return 0;
+        };
+        buf.swap_remove(pos);
+        let mut removed = size_of::<(u32, u32)>();
+        if pos < colls.len() {
             colls.swap_remove(pos);
-            if let Some(w) = weights {
-                w.swap_remove(pos);
-            }
-            if let Some(es) = eids {
-                es.swap_remove(pos);
-            }
+            removed += size_of::<u32>();
         }
+        if let Some(w) = weights
+            && pos < w.len()
+        {
+            w.swap_remove(pos);
+            removed += size_of::<f64>();
+        }
+        if let Some(es) = eids
+            && pos < es.len()
+        {
+            es.swap_remove(pos);
+            removed += size_of::<u32>();
+        }
+        removed
+    }
+
+    fn clear_node_out_buffer(&mut self, n: usize) {
+        use std::mem::size_of;
+        let mut cleared = self.buffer_out[n].len() * size_of::<(u32, u32)>()
+            + self.buffer_out_collections[n].len() * size_of::<u32>();
+        self.buffer_out[n].clear();
+        self.buffer_out_collections[n].clear();
+        if self.has_weights {
+            cleared += self.buffer_out_weights[n].len() * size_of::<f64>();
+            self.buffer_out_weights[n].clear();
+        }
+        if self.has_edge_ids {
+            cleared += self.buffer_out_edge_ids[n].len() * size_of::<u32>();
+            self.buffer_out_edge_ids[n].clear();
+        }
+        self.buffer_bytes -= cleared;
+    }
+
+    fn clear_node_in_buffer(&mut self, n: usize) {
+        use std::mem::size_of;
+        let mut cleared = self.buffer_in[n].len() * size_of::<(u32, u32)>()
+            + self.buffer_in_collections[n].len() * size_of::<u32>();
+        self.buffer_in[n].clear();
+        self.buffer_in_collections[n].clear();
+        if self.has_weights {
+            cleared += self.buffer_in_weights[n].len() * size_of::<f64>();
+            self.buffer_in_weights[n].clear();
+        }
+        if self.has_edge_ids {
+            cleared += self.buffer_in_edge_ids[n].len() * size_of::<u32>();
+            self.buffer_in_edge_ids[n].clear();
+        }
+        self.buffer_bytes -= cleared;
     }
 
     /// Remove ALL edges touching a node. Returns the number of edges removed.
@@ -375,7 +428,7 @@ impl CsrIndex {
         let out_edges = self.dense_iter_out_coll_eid(node_id);
         for (label_id, dst_id, coll_id, eid_id) in &out_edges {
             let d = *dst_id as usize;
-            Self::swap_remove_from_buf(
+            let bytes = Self::swap_remove_from_buf(
                 &mut self.buffer_in[d],
                 &mut self.buffer_in_collections[d],
                 self.has_weights.then_some(&mut self.buffer_in_weights[d]),
@@ -385,24 +438,18 @@ impl CsrIndex {
                 *coll_id,
                 *eid_id,
             );
+            self.buffer_bytes -= bytes;
             self.deleted_edges
                 .insert((node_id, *label_id, *dst_id, *coll_id, *eid_id));
             removed += 1;
         }
         let n = node_id as usize;
-        self.buffer_out[n].clear();
-        self.buffer_out_collections[n].clear();
-        if self.has_weights {
-            self.buffer_out_weights[n].clear();
-        }
-        if self.has_edge_ids {
-            self.buffer_out_edge_ids[n].clear();
-        }
+        self.clear_node_out_buffer(n);
 
         let in_edges = self.dense_iter_in_coll_eid(node_id);
         for (label_id, src_id, coll_id, eid_id) in &in_edges {
             let s = *src_id as usize;
-            Self::swap_remove_from_buf(
+            let bytes = Self::swap_remove_from_buf(
                 &mut self.buffer_out[s],
                 &mut self.buffer_out_collections[s],
                 self.has_weights.then_some(&mut self.buffer_out_weights[s]),
@@ -413,18 +460,12 @@ impl CsrIndex {
                 *coll_id,
                 *eid_id,
             );
+            self.buffer_bytes -= bytes;
             self.deleted_edges
                 .insert((*src_id, *label_id, node_id, *coll_id, *eid_id));
             removed += 1;
         }
-        self.buffer_in[n].clear();
-        self.buffer_in_collections[n].clear();
-        if self.has_weights {
-            self.buffer_in_weights[n].clear();
-        }
-        if self.has_edge_ids {
-            self.buffer_in_edge_ids[n].clear();
-        }
+        self.clear_node_in_buffer(n);
 
         removed
     }

@@ -101,8 +101,8 @@ fn eval_extract(function: &'static str, args: &[Value]) -> Result<Value, EvalErr
         "microsecond" | "us" => c.microsecond as i64,
         "epoch" => dt.unix_secs(),
         "dow" | "dayofweek" => {
-            let days = dt.micros / 86_400_000_000;
-            (days + 4) % 7
+            let days = dt.micros.div_euclid(86_400_000_000);
+            (days + 4).rem_euclid(7)
         }
         _ => {
             return Err(EvalError::ArgumentValue {
@@ -326,6 +326,28 @@ mod tests {
             assert_eq!(&time[2..3], ":");
             assert_eq!(&time[5..6], ":");
             assert_eq!(&time[8..9], ".");
+        }
+    }
+
+    #[test]
+    fn extract_dow_handles_pre_epoch_dates() {
+        let cases = [
+            ("1970-01-01T00:00:00Z", 4),        // Thursday (epoch, days = 0)
+            ("1969-12-31T12:00:00Z", 3),        // Wednesday (days = -1)
+            ("1969-12-31T23:59:59.999999Z", 3), // Wednesday (micros = -1)
+            ("1969-12-28T23:59:59Z", 0),        // Sunday (days = -4)
+            ("1969-12-27T00:00:00Z", 6),        // Saturday (days = -5 < -4)
+            ("1969-12-26T12:00:00Z", 5),        // Friday (days = -6 < -4)
+            ("1969-07-20T20:17:40.500000Z", 0), // Sunday (Apollo 11)
+        ];
+        for (ts, expected) in cases {
+            for field in ["dow", "dayofweek"] {
+                assert_eq!(
+                    try_eval("extract", &[Value::String(field.into()), utc(ts)]),
+                    Some(Ok(Value::Integer(expected))),
+                    "field={field} ts={ts}"
+                );
+            }
         }
     }
 }

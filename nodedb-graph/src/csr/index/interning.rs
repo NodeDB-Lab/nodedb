@@ -26,6 +26,7 @@ impl CsrIndex {
                 let id = len as u32;
                 e.insert(id);
                 self.id_to_node.push(node.to_string());
+                self.record_interned_string(node);
                 // Extend dense offsets (new node has 0 edges in dense part).
                 self.out_offsets
                     .push(*self.out_offsets.last().unwrap_or(&0));
@@ -66,6 +67,7 @@ impl CsrIndex {
                 let id = len as u32;
                 e.insert(id);
                 self.id_to_label.push(label.to_string());
+                self.record_interned_string(label);
                 Ok(id)
             }
         }
@@ -83,6 +85,7 @@ impl CsrIndex {
                 let id = self.id_to_collection.len() as u32;
                 e.insert(id);
                 self.id_to_collection.push(collection.to_string());
+                self.record_interned_string(collection);
                 id
             }
         }
@@ -113,12 +116,14 @@ impl CsrIndex {
         if !self.in_targets.is_empty() {
             self.in_edge_ids = Some(vec![0u32; self.in_targets.len()].into());
         }
+        let mut added_elems = 0usize;
         for (buf, ebuf) in self
             .buffer_out
             .iter()
             .zip(self.buffer_out_edge_ids.iter_mut())
         {
             if ebuf.len() < buf.len() {
+                added_elems += buf.len() - ebuf.len();
                 ebuf.resize(buf.len(), 0);
             }
         }
@@ -128,9 +133,11 @@ impl CsrIndex {
             .zip(self.buffer_in_edge_ids.iter_mut())
         {
             if ebuf.len() < buf.len() {
+                added_elems += buf.len() - ebuf.len();
                 ebuf.resize(buf.len(), 0);
             }
         }
+        self.buffer_bytes += added_elems * std::mem::size_of::<u32>();
     }
 
     /// Intern `edge_id` into `id_to_edge_id`. `""` always resolves to `0`.
@@ -144,6 +151,7 @@ impl CsrIndex {
         let id = self.id_to_edge_id.len() as u32;
         self.edge_id_to_id.insert(edge_id.to_string(), id);
         self.id_to_edge_id.push(edge_id.to_string());
+        self.record_interned_string(edge_id);
         id
     }
 
@@ -356,6 +364,7 @@ impl CsrIndex {
         let id = id as u8;
         self.node_label_to_id.insert(label.to_string(), id);
         self.node_label_names.push(label.to_string());
+        self.record_interned_string(label);
         Some(id)
     }
 

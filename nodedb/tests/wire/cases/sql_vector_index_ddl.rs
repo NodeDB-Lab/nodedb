@@ -440,3 +440,29 @@ async fn alter_vector_index_set_index_type_accepted() {
         .await
         .expect("ALTER VECTOR INDEX SET (index_type = ...) must be accepted");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_vector_index_requires_active_collection() {
+    let server = TestServer::start().await;
+    server.exec("CREATE COLLECTION vi_dropped").await.unwrap();
+    server.exec("DROP COLLECTION vi_dropped").await.unwrap();
+
+    for sql in [
+        "CREATE VECTOR INDEX idx_vi_missing ON no_such_vi_coll (emb) METRIC cosine DIM 4",
+        "CREATE VECTOR INDEX IF NOT EXISTS idx_vi_missing_ine ON no_such_vi_coll (emb) METRIC cosine DIM 4",
+        "CREATE VECTOR INDEX idx_vi_dropped ON vi_dropped (emb) METRIC cosine DIM 4",
+        "CREATE VECTOR INDEX IF NOT EXISTS idx_vi_dropped_ine ON vi_dropped (emb) METRIC cosine DIM 4",
+    ] {
+        let err = server
+            .exec(sql)
+            .await
+            .expect_err("missing or inactive collection must be rejected");
+        assert!(err.contains("42P01"), "{sql}: got {err}");
+    }
+
+    let indexes = server.query_rows("SHOW INDEXES").await.unwrap();
+    assert!(
+        indexes.is_empty(),
+        "rejected vector index creates must leave SHOW INDEXES clean: {indexes:?}"
+    );
+}

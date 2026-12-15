@@ -58,7 +58,7 @@ pub(super) fn eval_time_bucket(args: &[Value]) -> Result<Value, EvalError> {
             });
         }
     };
-    Ok(Value::Integer((ts_ms / interval_ms) * interval_ms))
+    Ok(Value::Integer(ts_ms.div_euclid(interval_ms) * interval_ms))
 }
 
 fn req_interval_ms(v: &Value, position: usize) -> Result<i64, EvalError> {
@@ -171,5 +171,25 @@ mod tests {
     fn time_bucket_integer_seconds_interval_accepts_an_instant() {
         let bucketed = eval_time_bucket(&[Value::Integer(3600), naive("2020-03-05T10:59:59")]);
         assert_eq!(bucketed, Ok(naive("2020-03-05T10:00:00")));
+    }
+
+    #[test]
+    fn time_bucket_negative_integer_ms_floors_toward_negative_infinity() {
+        assert_eq!(
+            eval_time_bucket(&[Value::String("1 hour".into()), Value::Integer(-1_800_000)]),
+            Ok(Value::Integer(-3_600_000))
+        );
+        assert_eq!(
+            eval_time_bucket(&[Value::Integer(-1), Value::String("1 hour".into())]),
+            Ok(Value::Integer(-3_600_000))
+        );
+        assert_eq!(
+            eval_time_bucket(&[Value::String("1 hour".into()), Value::Integer(-3_600_000)]),
+            Ok(Value::Integer(-3_600_000))
+        );
+        assert_eq!(
+            eval_time_bucket(&[Value::String("1 hour".into()), Value::Integer(-3_600_001)]),
+            Ok(Value::Integer(-7_200_000))
+        );
     }
 }

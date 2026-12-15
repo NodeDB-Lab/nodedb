@@ -8,7 +8,7 @@ use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
 
 use crate::error::SqlError;
 
-use super::type_str::parse_column_type_str_full;
+use super::type_str::{has_top_level_keyword, parse_column_type_str_full};
 
 /// Build a `StrictSchema` from pre-extracted `(name, type_str)` column pairs.
 ///
@@ -50,7 +50,7 @@ pub(crate) fn build_strict_schema(
         if let Some(clause) = super::generated::parse_generated_clause(type_str)? {
             col.generated_expr = Some(clause.expr_json);
             col.generated_deps = clause.deps;
-            col.nullable = !is_pk && !has_top_level_not_null(type_str);
+            col.nullable = !is_pk && !has_top_level_keyword(type_str, "NOT NULL");
         }
 
         col_defs.push(col);
@@ -72,49 +72,6 @@ pub(crate) fn build_strict_schema(
             detail: e.to_string(),
         })
     }
-}
-
-/// True when `NOT NULL` appears at paren depth 0 outside quotes (ignoring
-/// `IS NOT NULL` inside a `GENERATED ALWAYS AS (...)` expression).
-fn has_top_level_not_null(type_str: &str) -> bool {
-    const KW: &[u8] = b"NOT NULL";
-    let bytes = type_str.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                if i + 1 < bytes.len() && bytes[i + 1] == q {
-                    i += 2;
-                    continue;
-                }
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0
-                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')')
-                && bytes
-                    .get(i..i + KW.len())
-                    .is_some_and(|w| w.eq_ignore_ascii_case(KW))
-                && bytes
-                    .get(i + KW.len())
-                    .is_none_or(|next| next.is_ascii_whitespace() || *next == b',') =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
 }
 
 #[cfg(test)]

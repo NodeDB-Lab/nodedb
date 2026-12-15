@@ -100,24 +100,18 @@ pub(super) fn resolve_primary_engine(
             if let Some((_, type_str)) = col_list
                 .iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case(&vp_cfg.vector_field))
+                && let Some(d) = extract_vector_dim(type_str)
             {
-                let upper_t = type_str.to_uppercase();
-                if let Some(inner) = upper_t
-                    .strip_prefix("VECTOR(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    && let Ok(d) = inner.trim().parse::<u32>()
-                {
-                    if vp_cfg.dim == 0 {
-                        vp_cfg.dim = d;
-                    } else if vp_cfg.dim != d {
-                        return Err(err(
-                            "42601",
-                            format!(
-                                "vector dim mismatch: WITH clause specifies {}, column type VECTOR({}) specifies {}",
-                                vp_cfg.dim, d, d
-                            ),
-                        ));
-                    }
+                if vp_cfg.dim == 0 {
+                    vp_cfg.dim = d;
+                } else if vp_cfg.dim != d {
+                    return Err(err(
+                        "42601",
+                        format!(
+                            "vector dim mismatch: WITH clause specifies {}, column type VECTOR({}) specifies {}",
+                            vp_cfg.dim, d, d
+                        ),
+                    ));
                 }
             }
             check_codec_shape(&vp_cfg)?;
@@ -150,4 +144,46 @@ fn check_codec_shape(cfg: &nodedb_types::VectorPrimaryConfig) -> Result<(), DdlE
         VectorQuantization::None | VectorQuantization::Sq8 => Ok(()),
     };
     shape.map_err(|e| err("22023", e.to_string()))
+}
+
+/// Extract the dimension `N` from `VECTOR(N)` even when followed by trailing
+/// column modifiers (`NOT NULL`, `DEFAULT ...`, etc.).
+fn extract_vector_dim(type_str: &str) -> Option<u32> {
+    let bare = nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str).0;
+    let upper_bare = bare.to_ascii_uppercase();
+    if let Some(inner) = upper_bare
+        .strip_prefix("VECTOR(")
+        .and_then(|s| s.strip_suffix(')'))
+        && let Ok(d) = inner.trim().parse::<u32>()
+    {
+        return Some(d);
+    }
+
+    let trimmed = type_str.trim_start();
+    let after_vec = trimmed
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("VECTOR"))
+        .map(|_| trimmed[6..].trim_start())?;
+    let after_open = after_vec.strip_prefix('(')?;
+    let close = after_open.find(')')?;
+    let tail = after_open[close + 1..].trim_start();
+    if !tail.is_empty()
+        && ![
+            "NOT NULL",
+            "NULL",
+            "PRIMARY KEY",
+            "DEFAULT",
+            "UNIQUE",
+            "CHECK",
+            "REFERENCES",
+            "COLLATE",
+            "GENERATED",
+            "CONSTRAINT",
+        ]
+        .iter()
+        .any(|kw| nodedb_sql::ddl_ast::collection_type::find_top_level_keyword(tail, kw) == Some(0))
+    {
+        return None;
+    }
+    after_open[..close].trim().parse::<u32>().ok()
 }

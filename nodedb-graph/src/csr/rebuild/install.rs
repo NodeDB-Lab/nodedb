@@ -8,6 +8,7 @@ use nodedb_mem::ScopedMemory;
 use super::seed::{CsrRebuilt, NodeLabelState, restore_checkpoint};
 use crate::GraphError;
 use crate::csr::index::CsrIndex;
+use crate::csr::index::types::interned_string_entry_bytes;
 
 /// Most node labels one index interns. The label bitset is a `u64`.
 const MAX_NODE_LABELS: usize = 64;
@@ -70,6 +71,17 @@ impl CsrIndex {
                 ),
             });
         }
+        let old_bytes: usize = self
+            .node_label_names
+            .iter()
+            .map(|s| interned_string_entry_bytes(s))
+            .sum();
+        let new_bytes: usize = labels
+            .names
+            .iter()
+            .map(|s| interned_string_entry_bytes(s))
+            .sum();
+        self.interned_string_bytes = self.interned_string_bytes - old_bytes + new_bytes;
         self.node_label_to_id = labels
             .names
             .iter()
