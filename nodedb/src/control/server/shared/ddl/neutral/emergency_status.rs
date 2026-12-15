@@ -200,11 +200,13 @@ pub struct BreakGlassRelease {
 /// catalog row, then asks the cluster to clear its copies for up to five
 /// seconds.
 pub async fn release_by_break_glass(state: &SharedState, peer: &str) -> BreakGlassRelease {
-    let info = state.emergency.lockdown_info();
-    let was_locked = info.is_some();
+    // The stored row decides, not the in-memory state: a transient re-issue or
+    // a one-boot override leaves the row behind it.
+    let stored = super::emergency_ddl::lockdown_row_stored(state);
+    let was_locked = state.emergency.lockdown_info().is_some() || stored;
     state.emergency.unlock();
-    let mut replicated = !info.as_ref().is_some_and(|i| i.persistent);
-    if info.as_ref().is_some_and(|i| i.persistent) {
+    let mut replicated = !stored;
+    if stored {
         if let Err(error) = state.credentials.catalog().clear_emergency_lockdown() {
             tracing::error!(error = %error, "break-glass could not clear the local lockdown row");
         }
