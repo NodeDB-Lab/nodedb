@@ -125,3 +125,23 @@ async fn if_not_exists_compares_the_target_tenant() {
     .expect_err("a user of another tenant holds the name");
     assert_eq!(err.sqlstate, "42710");
 }
+
+#[test]
+fn taken_name_is_a_no_op_only_under_if_not_exists_in_the_same_tenant() {
+    let (state, _dir) = test_state();
+    state
+        .credentials
+        .create_user(
+            "u",
+            &test_password(1),
+            TenantId::new(1),
+            vec![Role::ReadOnly],
+        )
+        .expect("seed u");
+    assert!(name_taken(&state, "u", TenantId::new(1), true).is_ok());
+    let err = name_taken(&state, "u", TenantId::new(1), false).expect_err("name taken");
+    assert_eq!(err.sqlstate, "42710");
+    assert_eq!(err.message, "user 'u' already exists");
+    let err = name_taken(&state, "u", TenantId::new(2), true).expect_err("other tenant");
+    assert_eq!(err.sqlstate, "42710");
+}

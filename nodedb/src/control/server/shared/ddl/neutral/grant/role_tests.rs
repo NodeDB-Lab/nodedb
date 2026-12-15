@@ -88,6 +88,57 @@ async fn tenant_admin_cannot_grant_or_revoke_cluster_admin() {
     }
 }
 
+/// A tenant-1 state with custom roles `r1` and `r2`, and user `u`
+/// holding `roles`. Returns `u`'s committed record.
+fn user_holding(state: &SharedState, roles: Vec<Role>) -> StoredUser {
+    for name in ["r1", "r2"] {
+        state
+            .roles
+            .create_role(name, TenantId::new(1), None, None)
+            .expect("create role");
+    }
+    let secret = uuid::Uuid::new_v4().to_string();
+    state
+        .credentials
+        .create_user("u", &secret, TenantId::new(1), roles)
+        .expect("create u");
+    state.credentials.stored_user("u").expect("u exists")
+}
+
+fn custom(name: &str) -> Role {
+    Role::Custom(name.to_string())
+}
+
+#[test]
+fn revoke_on_a_base_holding_a_concurrent_grant_keeps_it() {
+    let (_dir, state) = test_state();
+    let base = user_holding(&state, vec![custom("r1"), custom("r2")]);
+    let ta = tenant_admin(10, "ta", vec![Role::TenantAdmin]);
+    let (stored, roles) = revoke_plan(&state, &ta, &base, &[custom("r2")]).expect("revoke r2");
+    assert_eq!(roles, vec![custom("r1")]);
+    assert_eq!(stored.roles, vec!["r1".to_string()]);
+}
+
+#[test]
+fn grant_on_a_base_without_a_concurrently_revoked_role_keeps_it_out() {
+    let (_dir, state) = test_state();
+    let base = user_holding(&state, vec![Role::ReadOnly]);
+    let ta = tenant_admin(10, "ta", vec![Role::TenantAdmin]);
+    let (stored, roles) = grant_plan(&state, &ta, &base, &[custom("r1")]).expect("grant r1");
+    assert_eq!(roles, vec![Role::ReadOnly, custom("r1")]);
+    assert_eq!(stored.roles, vec!["readonly".to_string(), "r1".to_string()]);
+}
+
+#[test]
+fn revoke_of_a_role_the_base_lacks_is_42704() {
+    let (_dir, state) = test_state();
+    let base = user_holding(&state, vec![custom("r1")]);
+    let ta = tenant_admin(10, "ta", vec![Role::TenantAdmin]);
+    let err = revoke_plan(&state, &ta, &base, &[custom("r2")]).expect_err("u lacks r2");
+    assert_eq!(err.sqlstate, "42704");
+    assert_eq!(err.message, "user 'u' does not have role 'r2'");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn superuser_can_grant_and_revoke_cluster_admin() {
     let cluster = crate::control::cluster::test_one_node::boot().await;
