@@ -36,6 +36,11 @@ pub enum KvBatchIntent {
     /// written depends on stored state, so the batch resolves to a mutation
     /// list before it is proposed or journaled.
     InsertIfAbsent,
+    /// RESP `SET key value XX`: an absent key is skipped, a stored key is
+    /// overwritten. Reports the entries written as `affected`. Which rows
+    /// are written depends on stored state, so the batch resolves to a
+    /// mutation list before it is proposed or journaled.
+    UpdateIfPresent,
     /// SQL `INSERT ... ON CONFLICT (key) DO UPDATE SET ...`: an absent key
     /// stores its entry, a stored or repeated key stores the merge of
     /// `updates` into the stored body. `rls_write_check` decides each body
@@ -53,7 +58,9 @@ impl KvBatchIntent {
     /// store exactly the rows the leader decided.
     pub fn depends_on_stored_rows(&self) -> bool {
         match self {
-            KvBatchIntent::InsertIfAbsent | KvBatchIntent::Merge { .. } => true,
+            KvBatchIntent::InsertIfAbsent
+            | KvBatchIntent::UpdateIfPresent
+            | KvBatchIntent::Merge { .. } => true,
             KvBatchIntent::Put | KvBatchIntent::Upsert | KvBatchIntent::Insert => false,
         }
     }

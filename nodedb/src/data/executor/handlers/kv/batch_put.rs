@@ -205,9 +205,10 @@ impl CoreLoop {
                 Err(e) => self.response_error(task, ErrorCode::from(e)),
             },
             // One count per row written, as one point op per row reports.
-            KvBatchIntent::Upsert | KvBatchIntent::Insert | KvBatchIntent::InsertIfAbsent => {
-                self.response_affected(task, rows.len() as u64)
-            }
+            KvBatchIntent::Upsert
+            | KvBatchIntent::Insert
+            | KvBatchIntent::InsertIfAbsent
+            | KvBatchIntent::UpdateIfPresent => self.response_affected(task, rows.len() as u64),
             KvBatchIntent::Merge { .. } => {
                 self.response_affected_with_op(task, rows.len() as u64, merge_batch_verb(&rows))
             }
