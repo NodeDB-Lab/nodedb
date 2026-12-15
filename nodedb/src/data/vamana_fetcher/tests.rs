@@ -137,11 +137,14 @@ fn read_sync_with_pending_prefetches_preserves_prefetched_nodes() {
     write_vectors_file(&path, &vecs);
 
     let mut fetcher = IoUringNodeFetcher::open(&path, layout, 8).unwrap();
-    fetcher.prefetch_batch(&[0, 1, 2, 3]);
+    // Queued, not submitted: the sync read submits them with its own SQE, so
+    // their completions reach the sync read's wait and must be demuxed there.
+    fetcher.queue_prefetches(&[0, 1, 2, 3]);
 
     // Un-prefetched sync fallback while prefetches are in flight must not
     // consume prefetch CQEs or leak buffer pool slots.
-    let sync_got = fetcher.fetch_fp32(7).unwrap();
+    // `read_sync` directly: `fetch_fp32` would submit the queue first.
+    let sync_got = fetcher.read_sync(7).unwrap();
     assert_eq!(sync_got, vecs[7]);
 
     for i in 0u32..4 {
@@ -231,10 +234,15 @@ fn stale_sync_cqe_tag_is_ignored_without_affecting_in_flight() {
     assert_eq!(fetcher.fetch_fp32(3).unwrap(), vecs[3]);
 }
 
-#[test]
-fn prefetch_batch_caps_in_flight_at_queue_depth() {
+fn small_file(
+    count: u32,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Vec<Vec<f32>>,
+    VamanaStorageLayout,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let count = VAMANA_QUEUE_DEPTH + 32;
     let vecs: Vec<Vec<f32>> = (0..count)
         .map(|i| vec![i as f32, (i + 1) as f32, (i + 2) as f32, (i + 3) as f32])
         .collect();
@@ -249,16 +257,81 @@ fn prefetch_batch_caps_in_flight_at_queue_depth() {
     };
     let path = dir.path().join("vamana.vec");
     write_vectors_file(&path, &vecs);
+    (dir, path, vecs, layout)
+}
 
+#[test]
+fn prefetch_batch_caps_in_flight_at_queue_depth() {
+    let (_dir, path, _vecs, layout) = small_file(4);
+    let mut fetcher = IoUringNodeFetcher::open(&path, layout, 4).unwrap();
+    // A full queue admits no read, whatever the submission ring has room for.
+    fetcher.in_flight = VAMANA_QUEUE_DEPTH;
+    fetcher.queue_prefetches(&[0, 1]);
+    assert!(fetcher.pending.is_empty(), "a read passed the queue depth");
+    fetcher.in_flight = 0;
+}
+
+#[test]
+fn a_sync_read_reaps_until_it_fits_under_the_queue_depth() {
+    let count = VAMANA_QUEUE_DEPTH + 1;
+    let (_dir, path, vecs, layout) = small_file(count);
     let mut fetcher = IoUringNodeFetcher::open(&path, layout, count as usize).unwrap();
-    let batch: Vec<u32> = (0..count).collect();
-    fetcher.prefetch_batch(&batch);
-    assert!(fetcher.in_flight <= VAMANA_QUEUE_DEPTH);
-    assert!(fetcher.pending.len() <= VAMANA_QUEUE_DEPTH as usize);
+    let queued: Vec<u32> = (0..VAMANA_QUEUE_DEPTH).collect();
+    fetcher.queue_prefetches(&queued);
+    assert_eq!(fetcher.in_flight, VAMANA_QUEUE_DEPTH);
 
-    for i in 0..count {
+    let last = VAMANA_QUEUE_DEPTH;
+    // `read_sync` directly: `fetch_fp32` reaps completions first and would
+    // hide a sync read that went past the queue depth.
+    assert_eq!(fetcher.read_sync(last).unwrap(), vecs[last as usize]);
+    assert!(
+        fetcher.in_flight < VAMANA_QUEUE_DEPTH,
+        "the sync read went past the queue depth"
+    );
+    for i in 0..VAMANA_QUEUE_DEPTH {
         assert_eq!(fetcher.fetch_fp32(i).unwrap(), vecs[i as usize]);
     }
+}
+
+#[test]
+fn queued_reads_the_kernel_never_took_hold_no_buffer() {
+    let (_dir, path, _vecs, layout) = small_file(4);
+    let mut fetcher = IoUringNodeFetcher::open(&path, layout, 4).unwrap();
+    fetcher.queue_prefetches(&[0, 1, 2]);
+    assert!(
+        !fetcher.kernel_holds_buffers(),
+        "SQEs still in the submission ring were counted as in the kernel"
+    );
+}
+
+#[test]
+fn a_reaped_sync_completion_releases_its_orphaned_buffer() {
+    let (_dir, path, _vecs, layout) = small_file(2);
+    let mut fetcher = IoUringNodeFetcher::open(&path, layout, 2).unwrap();
+    let tag = fetcher.alloc_sync_tag();
+    fetcher
+        .orphans
+        .insert(tag, AlignedBuf::new(ALIGNMENT).unwrap());
+    fetcher.process_prefetch_cqe(tag, 16);
+    assert!(fetcher.orphans.is_empty());
+}
+
+#[test]
+fn a_failed_ring_reads_every_node_from_the_file() {
+    let (_dir, path, vecs, layout) = small_file(4);
+    let mut fetcher = IoUringNodeFetcher::open(&path, layout, 4).unwrap();
+    fetcher.queue_prefetches(&[0, 1]);
+    fetcher.ring_failed = true;
+    for i in 0u32..4 {
+        assert_eq!(fetcher.fetch_fp32(i).unwrap(), vecs[i as usize], "node {i}");
+    }
+    assert_eq!(fetcher.fetch_fp32(9), None);
+    // The ring is not touched again: the queued reads were never submitted.
+    assert_eq!(
+        fetcher.ring.submission().len(),
+        2,
+        "a failed ring was submitted to again"
+    );
 }
 
 #[test]
