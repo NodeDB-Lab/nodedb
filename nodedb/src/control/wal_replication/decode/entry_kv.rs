@@ -224,6 +224,7 @@ pub(super) fn decode_arm(
             surrogate,
             resolved_now_ms: rn,
             shape,
+            ttl_mode,
         } => {
             resolved_now_ms = *rn;
             kv::incr(
@@ -234,7 +235,7 @@ pub(super) fn decode_arm(
                 },
                 key,
                 *delta,
-                *ttl_ms,
+                (*ttl_ms, *ttl_mode),
                 *surrogate,
                 shape,
             )?
@@ -584,6 +585,7 @@ mod tests {
                 surrogate: 1,
                 resolved_now_ms: Some(1_000),
                 shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+                ttl_mode: nodedb_physical::physical_plan::KvTtlMode::OnCreate,
             },
         );
         let bytes = entry_with_ttl.to_bytes();
@@ -592,7 +594,16 @@ mod tests {
             .expect("decode_replicated_entry returned None");
         assert_eq!(decoded_resolved_now_ms, Some(1_000));
         match plan {
-            PhysicalPlan::Kv(KvOp::Incr { ttl_ms, .. }) => assert_eq!(ttl_ms, 60_000),
+            PhysicalPlan::Kv(KvOp::Incr {
+                ttl_ms, ttl_mode, ..
+            }) => {
+                assert_eq!(ttl_ms, 60_000);
+                assert_eq!(
+                    ttl_mode,
+                    nodedb_physical::physical_plan::KvTtlMode::OnCreate,
+                    "the TTL mode crosses the wire"
+                );
+            }
             other => panic!("expected Kv(Incr), got {other:?}"),
         }
 
@@ -610,6 +621,7 @@ mod tests {
                 surrogate: 1,
                 resolved_now_ms: None,
                 shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+                ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
             },
         );
         let bytes_no_ttl = entry_no_ttl.to_bytes();
@@ -735,6 +747,7 @@ mod tests {
                 key: b"n".to_vec(),
                 delta: 1,
                 ttl_ms: 0,
+                ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
                 surrogate: Surrogate::new(2),
                 rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
                 shape: KvCounterShape::Raw,

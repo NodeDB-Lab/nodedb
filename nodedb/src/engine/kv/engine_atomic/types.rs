@@ -4,7 +4,7 @@
 //! (`INCR`, `INCR_FLOAT`, `CAS`, `GETSET`).
 
 use nodedb_physical::kv_atomic::AtomicComputeError;
-use nodedb_physical::physical_plan::KvCounterShape;
+use nodedb_physical::physical_plan::{KvCounterShape, KvTtlMode};
 
 use super::super::engine_write::UnboundKvWrite;
 use super::super::write_refusal::KvRowTooLarge;
@@ -53,8 +53,11 @@ pub struct Incremented<T> {
 pub struct IncrStep<'a> {
     /// The signed increment.
     pub delta: i64,
-    /// TTL in milliseconds. `0` preserves the existing TTL.
+    /// TTL in milliseconds, applied as `ttl_mode` names.
     pub ttl_ms: u64,
+    /// When `ttl_ms` arms the key's expiry. The engine decides it against
+    /// the stored entry at `AtomicKeyCtx::now_ms`.
+    pub ttl_mode: KvTtlMode,
     /// The row an absent key becomes.
     pub shape: &'a KvCounterShape,
 }

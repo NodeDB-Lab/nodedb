@@ -735,6 +735,7 @@ mod tests {
             },
             5,
             0,
+            nodedb_physical::physical_plan::KvTtlMode::Preserve,
             &KvCounterShape::Raw,
         );
         assert_eq!(r.status, Status::Error);

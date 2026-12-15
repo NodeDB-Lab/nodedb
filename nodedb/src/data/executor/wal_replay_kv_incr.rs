@@ -11,17 +11,24 @@
 //! `kv_incr_float` in `wal_replay_kv_atomic.rs`).
 //!
 //! The record is `("kv_incr", collection, key, delta, ttl_ms, surrogate,
-//! shape, expire_at_ms)`. `shape` is the row an absent key becomes, so replay
-//! creates the same row the live write did. `expire_at_ms` is `Some` only
-//! when the live write's `ttl_ms > 0`: replay installs that instant verbatim
-//! via `KvEngine::incr_with_absolute_expiry` instead of recomputing
-//! `now_ms + ttl_ms`, which would drift the expiry forward by the
-//! crash-to-restart delay. `ttl_ms == 0` preserves the key's existing TTL.
+//! shape, expire_at_ms, declared, ttl_mode)`. `shape` is the row an absent
+//! key becomes, so replay creates the same row the live write did.
+//! `expire_at_ms` is `Some` only when the live write's `ttl_ms > 0`: replay
+//! installs that instant verbatim via `KvEngine::incr_with_absolute_expiry`
+//! instead of recomputing `now_ms + ttl_ms`, which would drift the expiry
+//! forward by the crash-to-restart delay. `ttl_ms == 0` preserves the key's
+//! existing TTL.
+//!
+//! A `KvTtlMode::OnCreate` record arms its TTL only when the key was new at
+//! the live write's instant, `expire_at_ms - ttl_ms`. Replay decides "new"
+//! at that instant, never at the replay clock. At the replay clock, a key
+//! that expired after the write reads as new and takes a TTL and a value the
+//! live write never stored.
 //!
 //! Like every KV put-family record, `kv_incr` carries the row's surrogate,
 //! and replay binds the same one.
 
-use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape};
+use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvTtlMode};
 use tracing::warn;
 
 use super::core_loop::CoreLoop;
@@ -41,7 +48,24 @@ type KvIncrRecord<'a> = (
     KvCounterShape,
     Option<u64>,
     Vec<DeclaredColumn>,
+    KvTtlMode,
 );
+
+/// The instant a replayed `kv_incr` record reads the stored key at. An
+/// `OnCreate` record with a recorded expiry reads at the live write's own
+/// instant, `expire_at_ms - ttl_ms`. Every other record reads at
+/// `replay_now_ms`.
+fn incr_replay_read_ms(
+    ttl_mode: KvTtlMode,
+    ttl_ms: u64,
+    expire_at_ms: Option<u64>,
+    replay_now_ms: u64,
+) -> u64 {
+    match (ttl_mode, expire_at_ms) {
+        (KvTtlMode::OnCreate, Some(expire_at_ms)) => expire_at_ms.saturating_sub(ttl_ms),
+        _ => replay_now_ms,
+    }
+}
 
 impl CoreLoop {
     /// Decode + tombstone-gate + replay one `kv_incr` WAL record.
@@ -60,8 +84,18 @@ impl CoreLoop {
         record_lsn: u64,
         tombstones: &nodedb_wal::TombstoneSet,
     ) -> Option<usize> {
-        let (disc, collection, key, delta, ttl_ms, surrogate, shape, expire_at_ms, declared) =
-            zerompk::from_msgpack::<KvIncrRecord<'_>>(payload).ok()?;
+        let (
+            disc,
+            collection,
+            key,
+            delta,
+            ttl_ms,
+            surrogate,
+            shape,
+            expire_at_ms,
+            declared,
+            ttl_mode,
+        ) = zerompk::from_msgpack::<KvIncrRecord<'_>>(payload).ok()?;
         if disc != "kv_incr" {
             return None;
         }
@@ -74,7 +108,7 @@ impl CoreLoop {
             tenant_id,
             collection: &collection,
             key: &key,
-            now_ms,
+            now_ms: incr_replay_read_ms(ttl_mode, ttl_ms, expire_at_ms, now_ms),
             surrogate: nodedb_types::Surrogate::new(surrogate),
         };
         // Replay re-applies a write the policy already admitted when it was
@@ -87,21 +121,23 @@ impl CoreLoop {
         let pk_column = self
             .kv_row_shape_of(database_id, tenant_id, &collection)
             .declared_pk;
+        let step = IncrStep {
+            delta,
+            ttl_ms,
+            ttl_mode,
+            shape: &shape,
+        };
         let result = match expire_at_ms {
             Some(expire_at_ms) => self.kv_engine.incr_with_absolute_expiry(
                 ctx,
-                IncrStep {
-                    delta,
-                    ttl_ms,
-                    shape: &shape,
-                },
+                step,
                 expire_at_ms,
                 admit,
                 pk_column.as_deref(),
             ),
             None => self
                 .kv_engine
-                .incr(ctx, delta, ttl_ms, &shape, admit, pk_column.as_deref()),
+                .incr_step(ctx, step, admit, pk_column.as_deref()),
         };
         let applied = self.log_kv_incr_result(&collection, &key, delta, record_lsn, result);
         if applied > 0 {
@@ -236,7 +272,7 @@ mod tests {
     use crate::control::server::wal_dispatch_kv::encode::{KvIncrRecord, encode_kv_incr};
     use crate::types::{DatabaseId, TenantId, VShardId};
     use crate::wal::manager::WalManager;
-    use nodedb_physical::physical_plan::{KvCounterShape, KvOp};
+    use nodedb_physical::physical_plan::{KvCounterShape, KvOp, KvTtlMode};
     use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate};
     use nodedb_wal::TombstoneSet;
 
@@ -335,6 +371,7 @@ mod tests {
             key: b"hits".to_vec(),
             delta: 3,
             ttl_ms: 0,
+            ttl_mode: KvTtlMode::Preserve,
             surrogate: Surrogate::new(1),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: KvCounterShape::Raw,
@@ -372,6 +409,7 @@ mod tests {
             key: b"hits".to_vec(),
             delta: 3,
             ttl_ms: 0,
+            ttl_mode: KvTtlMode::Preserve,
             surrogate: Surrogate::new(1),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: KvCounterShape::Raw,
@@ -382,6 +420,7 @@ mod tests {
             key: b"hits".to_vec(),
             delta: 3,
             ttl_ms: 0,
+            ttl_mode: KvTtlMode::Preserve,
             surrogate: Surrogate::new(1),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: KvCounterShape::Raw,
@@ -419,6 +458,7 @@ mod tests {
             key: b"temp".to_vec(),
             delta: 3,
             ttl_ms: 0,
+            ttl_mode: KvTtlMode::Preserve,
             surrogate: Surrogate::new(1),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: KvCounterShape::Raw,
@@ -464,6 +504,7 @@ mod tests {
             shape: &KvCounterShape::Raw,
             expire_at_ms: Some(6_000),
             declared: &[],
+            ttl_mode: KvTtlMode::Reset,
         })
         .expect("encode kv_incr with absolute expiry");
 
@@ -520,6 +561,7 @@ mod tests {
             key: b"str".to_vec(),
             delta: 1,
             ttl_ms: 0,
+            ttl_mode: KvTtlMode::Preserve,
             surrogate: Surrogate::new(1),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: KvCounterShape::Raw,
@@ -558,6 +600,7 @@ mod tests {
             key: b"fresh".to_vec(),
             delta: 5,
             ttl_ms: 0,
+            ttl_mode: KvTtlMode::Preserve,
             surrogate: Surrogate::new(1),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: KvCounterShape::Typed {
@@ -608,6 +651,7 @@ mod tests {
             key: b"daily".to_vec(),
             delta: 1,
             ttl_ms: 86_400_000,
+            ttl_mode: KvTtlMode::Reset,
             surrogate: Surrogate::new(7),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: KvCounterShape::Raw,
@@ -633,11 +677,22 @@ mod tests {
             .find(|r| r.header.tenant_id == TID)
             .expect("incr record present");
 
-        let (disc, _collection, _key, _delta, ttl_ms_field, _surrogate, _shape, expire_at_ms, _) =
-            zerompk::from_msgpack::<super::KvIncrRecord<'_>>(&record.payload)
-                .expect("kv_incr record");
+        let (
+            disc,
+            _collection,
+            _key,
+            _delta,
+            ttl_ms_field,
+            _surrogate,
+            _shape,
+            expire_at_ms,
+            _,
+            ttl_mode,
+        ) = zerompk::from_msgpack::<super::KvIncrRecord<'_>>(&record.payload)
+            .expect("kv_incr record");
         assert_eq!(disc, "kv_incr");
         assert_eq!(ttl_ms_field, 86_400_000);
+        assert_eq!(ttl_mode, KvTtlMode::Reset);
         assert_eq!(
             expire_at_ms,
             Some(resolved + 86_400_000),

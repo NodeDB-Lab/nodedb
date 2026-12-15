@@ -6,7 +6,9 @@
 //!   — Atomically increments a counter for `(gate, key)`.
 //!   — If counter > max_count → returns error with retry_after_ms.
 //!   — Counter stored as KV key `_rate:{gate}:{key}` with TTL = window_secs.
-//!   — Fixed window: TTL is set on first call only, not reset on subsequent calls.
+//!   — Fixed window: the call that creates the key, or finds it expired, arms
+//!     the TTL. A later call in the window keeps it. The engine decides this
+//!     inside the increment, on the core that owns the key.
 //!
 //! `SELECT RATE_REMAINING(gate_name, key, max_count, window_secs)`
 //!   — Read-only: returns remaining budget and time until reset.
@@ -76,32 +78,6 @@ pub async fn rate_check(
     let vshard =
         nodedb_types::CollectionKey::from_bare(DatabaseId::DEFAULT, RATE_COLLECTION).vshard();
 
-    // Fixed-window semantics: TTL is set ONLY on the first call (new key).
-    // Subsequent calls within the window increment without resetting TTL.
-    // To achieve this: check if key exists first, then INCR with ttl_ms=0
-    // if it does, or ttl_ms=window if it doesn't.
-    let key_exists = {
-        let check = PhysicalPlan::Kv(KvOp::GetTtl {
-            collection: nodedb_types::QualifiedCollection::new(
-                DatabaseId::DEFAULT,
-                RATE_COLLECTION,
-            ),
-            key: rate_key.as_bytes().to_vec(),
-        });
-        let result = crate::control::server::dispatch_utils::dispatch_to_data_plane(
-            state,
-            tenant_id,
-            crate::types::DatabaseId::DEFAULT,
-            vshard,
-            check,
-            TraceId::ZERO,
-        )
-        .await;
-        ttl_from("RATE_CHECK", result)?.is_some()
-    };
-
-    let actual_ttl = if key_exists { 0 } else { ttl_ms };
-
     let surrogate = crate::control::server::surrogate_exchange::assign_surrogate_routed(
         state,
         nodedb_types::CollectionKey::from_bare(DatabaseId::DEFAULT, RATE_COLLECTION),
@@ -111,23 +87,7 @@ pub async fn rate_check(
     )
     .await
     .map_err(|e| DdlError::from_error_in_context("RATE_CHECK", &e))?;
-    let plan = PhysicalPlan::Kv(KvOp::Incr {
-        collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, RATE_COLLECTION),
-        // Resolved from the catalog before the write is journaled.
-        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
-        key: rate_key.as_bytes().to_vec(),
-        delta: 1,
-        ttl_ms: actual_ttl,
-        surrogate,
-        // The rate-gate collection is internal bookkeeping, not user rows. It
-        // is never user-created and can never carry an RLS policy, so this
-        // dispatch bypasses the injection pass by design rather than pending
-        // a decision that will never come.
-        rls_write_check: nodedb_types::RlsWriteCheck::system_internal_collection(),
-        // The rate-gate collection declares no columns: a counter is decimal
-        // text, which `rate_remaining` reads back.
-        shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
-    });
+    let plan = rate_incr_plan(&rate_key, ttl_ms, surrogate);
 
     let payload = counter_write_payload(
         "RATE_CHECK",
@@ -288,6 +248,33 @@ pub async fn rate_reset(
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
+
+/// The increment `RATE_CHECK` applies to `rate_key`, with a `ttl_ms` window.
+fn rate_incr_plan(rate_key: &str, ttl_ms: u64, surrogate: nodedb_types::Surrogate) -> PhysicalPlan {
+    PhysicalPlan::Kv(KvOp::Incr {
+        collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, RATE_COLLECTION),
+        // Resolved from the catalog before the write is journaled.
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
+        key: rate_key.as_bytes().to_vec(),
+        delta: 1,
+        ttl_ms,
+        surrogate,
+        // The rate-gate collection is internal bookkeeping, not user rows. It
+        // is never user-created and can never carry an RLS policy, so this
+        // dispatch bypasses the injection pass by design rather than pending
+        // a decision that will never come.
+        rls_write_check: nodedb_types::RlsWriteCheck::system_internal_collection(),
+        // The rate-gate collection declares no columns: a counter is decimal
+        // text, which `rate_remaining` reads back.
+        shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+        // Fixed window: the increment that finds the key absent or expired
+        // arms the window. A later one keeps its expiry. The engine decides
+        // it in the same pass that writes the count, so no call between a
+        // read and the write can leave the counter with no expiry or push
+        // the window forward.
+        ttl_mode: nodedb_physical::physical_plan::KvTtlMode::OnCreate,
+    })
+}
 
 /// Apply a write to the rate-gate counter collection on the durable route:
 /// Raft in cluster mode, else the write funnel's `AppendHere`. A counter

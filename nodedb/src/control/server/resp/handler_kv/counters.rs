@@ -108,6 +108,7 @@ async fn dispatch_incr(
         key,
         delta,
         ttl_ms: 0,
+        ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
         surrogate,
         // Filled by the RLS injection pass `dispatch_kv_write` runs.
         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),

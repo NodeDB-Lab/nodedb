@@ -2,7 +2,7 @@
 
 //! KV atomic operation handlers: Incr, IncrFloat, Cas, GetSet.
 
-use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape};
+use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvTtlMode};
 use nodedb_query::msgpack_scan::{KvBodyShape, kv_body_shape};
 use tracing::debug;
 
@@ -153,6 +153,7 @@ impl CoreLoop {
         ctx: KvAtomicCtx<'_>,
         delta: i64,
         ttl_ms: u64,
+        ttl_mode: KvTtlMode,
         shape: &KvCounterShape,
     ) -> Response {
         let KvAtomicCtx {
@@ -200,7 +201,7 @@ impl CoreLoop {
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
-        match self.kv_engine.incr(
+        match self.kv_engine.incr_step(
             crate::engine::kv::AtomicKeyCtx {
                 database_id: did,
                 tenant_id: tid,
@@ -209,9 +210,12 @@ impl CoreLoop {
                 now_ms,
                 surrogate,
             },
-            delta,
-            ttl_ms,
-            shape,
+            crate::engine::kv::IncrStep {
+                delta,
+                ttl_ms,
+                ttl_mode,
+                shape,
+            },
             &admit,
             spec.pk_column.as_deref(),
         ) {
@@ -495,7 +499,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvOp};
+    use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvOp, KvTtlMode};
     use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate, Value};
 
     use super::KvAtomicCtx;
@@ -649,9 +653,13 @@ mod tests {
 
         let t = task();
         let check = RlsWriteCheck::already_decided_elsewhere();
-        let resp = h
-            .core
-            .execute_kv_incr(ctx(&t, b"player", &check), 3, 0, &KvCounterShape::Raw);
+        let resp = h.core.execute_kv_incr(
+            ctx(&t, b"player", &check),
+            3,
+            0,
+            KvTtlMode::Preserve,
+            &KvCounterShape::Raw,
+        );
         assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
 
         let event = h.events.try_recv().expect("INCR emits a write event");
@@ -705,9 +713,13 @@ mod tests {
 
         let t = task();
         let check = RlsWriteCheck::already_decided_elsewhere();
-        let resp = h
-            .core
-            .execute_kv_incr(ctx(&t, b"hits", &check), 1, 0, &KvCounterShape::Raw);
+        let resp = h.core.execute_kv_incr(
+            ctx(&t, b"hits", &check),
+            1,
+            0,
+            KvTtlMode::Preserve,
+            &KvCounterShape::Raw,
+        );
         assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
 
         let event = h.events.try_recv().expect("INCR emits a write event");
@@ -753,6 +765,7 @@ mod tests {
             ctx_declared(&t, b"player", &check, &cols),
             1,
             0,
+            KvTtlMode::Preserve,
             &KvCounterShape::Raw,
         );
         assert!(is_out_of_range(&resp), "{:?}", resp.error_code);
@@ -766,6 +779,7 @@ mod tests {
             ctx_declared(&t, b"player", &check, &cols),
             -1,
             0,
+            KvTtlMode::Preserve,
             &KvCounterShape::Raw,
         );
         assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
@@ -847,9 +861,13 @@ mod tests {
 
         let t = task();
         let check = RlsWriteCheck::already_decided_elsewhere();
-        let resp = h
-            .core
-            .execute_kv_incr(ctx(&t, b"name", &check), 1, 0, &KvCounterShape::Raw);
+        let resp = h.core.execute_kv_incr(
+            ctx(&t, b"name", &check),
+            1,
+            0,
+            KvTtlMode::Preserve,
+            &KvCounterShape::Raw,
+        );
         assert_eq!(resp.status, Status::Error);
         assert_eq!(
             resp.error_code.map(|code| *code),
@@ -965,9 +983,13 @@ mod tests {
 
         let t = task();
         let check = RlsWriteCheck::already_decided_elsewhere();
-        let resp = h
-            .core
-            .execute_kv_incr(ctx(&t, b"a1", &check), 5, 0, &KvCounterShape::Raw);
+        let resp = h.core.execute_kv_incr(
+            ctx(&t, b"a1", &check),
+            5,
+            0,
+            KvTtlMode::Preserve,
+            &KvCounterShape::Raw,
+        );
         assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
         let row = columns(&stored(&h.core, b"a1"));
         assert_eq!(row.get("acct_id"), Some(&Value::Integer(1)));
