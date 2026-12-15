@@ -338,7 +338,8 @@ impl EmergencyState {
         // Check for existing pending approval.
         if let Some((first_approver, ts)) = pending.get(&op_key).cloned() {
             // Expire after 5 minutes.
-            if now - ts > 300 {
+            // A clock that stepped back counts as no time passed.
+            if now.saturating_sub(ts) > 300 {
                 pending.remove(&op_key);
                 pending.insert(op_key, (approver.into(), now));
                 return true;
@@ -449,6 +450,19 @@ mod tests {
     fn break_glass_no_file() {
         let state = EmergencyState::default();
         assert!(!state.validate_break_glass("any_key"));
+    }
+
+    #[test]
+    fn an_approval_stamped_ahead_of_the_clock_does_not_panic() {
+        let state = EmergencyState::default();
+        // The clock stepped back after the first approval.
+        state
+            .two_party
+            .pending
+            .write()
+            .unwrap()
+            .insert("EMERGENCY UNLOCK".into(), ("a".into(), now_secs() + 3_600));
+        assert!(!state.submit_two_party_approval("EMERGENCY UNLOCK", "b"));
     }
 
     #[test]
