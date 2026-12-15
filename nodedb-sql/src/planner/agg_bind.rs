@@ -28,7 +28,7 @@ use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::normalize_ident;
 use crate::planner::agg_naming::aggregate_output_key;
 use crate::resolver::columns::TableScope;
-use crate::types::AggregateExpr;
+use crate::types::{AggregateExpr, SqlExpr};
 
 /// Which name an aggregate call is rewritten to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,8 @@ pub enum BindName {
 /// column, registering aggregates the projection did not already request.
 ///
 /// `scope` carries the input relations each aggregate argument resolves
-/// against.
+/// against. A SELECT-list alias wins over an input column of the same name,
+/// which is the ORDER BY rule.
 pub fn bind_aggregate_calls(
     expr: &ast::Expr,
     projection: &[ast::SelectItem],
@@ -52,8 +53,41 @@ pub fn bind_aggregate_calls(
     name: BindName,
     scope: &TableScope,
 ) -> Result<ast::Expr> {
-    let resolved = resolve_select_aliases(expr, projection, functions);
+    let resolved = resolve_select_aliases(expr, projection, functions, None);
     bind(&resolved, aggregates, functions, name, scope)
+}
+
+/// [`bind_aggregate_calls`] for a HAVING clause. An input column or GROUP BY
+/// key wins over a SELECT-list alias of the same name.
+pub fn bind_having_aggregate_calls(
+    expr: &ast::Expr,
+    projection: &[ast::SelectItem],
+    group_by: &[SqlExpr],
+    aggregates: &mut Vec<AggregateExpr>,
+    functions: &FunctionRegistry,
+    name: BindName,
+    scope: &TableScope,
+) -> Result<ast::Expr> {
+    let inputs = InputColumns { scope, group_by };
+    let resolved = resolve_select_aliases(expr, projection, functions, Some(&inputs));
+    bind(&resolved, aggregates, functions, name, scope)
+}
+
+/// The names an unqualified HAVING identifier can read as an input column: a
+/// declared column of the scope, or a plain column GROUP BY key. The key case
+/// covers collections that declare no columns.
+pub(crate) struct InputColumns<'a> {
+    pub(crate) scope: &'a TableScope,
+    pub(crate) group_by: &'a [SqlExpr],
+}
+
+impl InputColumns<'_> {
+    fn names(&self, needle: &str) -> bool {
+        self.scope.declared_column(None, needle).is_some()
+            || self.group_by.iter().any(|key| {
+                matches!(key, SqlExpr::Column { name, .. } if name.eq_ignore_ascii_case(needle))
+            })
+    }
 }
 
 /// Substitute SELECT-list output aliases referenced by the expression, at any
@@ -64,15 +98,20 @@ pub fn bind_aggregate_calls(
 /// that does not exist yet when the clause runs. Replacing it with the
 /// underlying expression lets the aggregate binding below address the column
 /// that does exist.
+///
+/// With `inputs`, a name that is an input column or GROUP BY key wins over an
+/// alias of the same name and stays as written. Without it, the alias wins.
 pub(crate) fn resolve_select_aliases(
     expr: &ast::Expr,
     projection: &[ast::SelectItem],
     functions: &FunctionRegistry,
+    inputs: Option<&InputColumns>,
 ) -> ast::Expr {
     let mut resolved = expr.clone();
     let mut resolver = AliasResolver {
         projection,
         functions,
+        inputs,
         query_depth: 0,
         aggregate_depth: 0,
     };
@@ -88,6 +127,7 @@ pub(crate) fn resolve_select_aliases(
 struct AliasResolver<'a> {
     projection: &'a [ast::SelectItem],
     functions: &'a FunctionRegistry,
+    inputs: Option<&'a InputColumns<'a>>,
     /// How many subqueries enclose the expression being visited.
     query_depth: usize,
     /// How many aggregate calls enclose the expression being visited.
@@ -97,6 +137,9 @@ struct AliasResolver<'a> {
 impl AliasResolver<'_> {
     fn aliased(&self, ident: &ast::Ident) -> Option<ast::Expr> {
         let needle = normalize_ident(ident);
+        if self.inputs.is_some_and(|inputs| inputs.names(&needle)) {
+            return None;
+        }
         self.projection.iter().find_map(|item| match item {
             ast::SelectItem::ExprWithAlias { expr, alias } if normalize_ident(alias) == needle => {
                 Some(expr.clone())
@@ -270,75 +313,4 @@ fn register_aggregate(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::parser::statement::parse_sql;
-
-    /// The HAVING clause of `sql` with its SELECT-list aliases substituted.
-    fn resolved_having(sql: &str) -> String {
-        let statements = parse_sql(sql).expect("parses");
-        let ast::Statement::Query(query) = &statements[0] else {
-            panic!("not a query: {sql}");
-        };
-        let ast::SetExpr::Select(select) = query.body.as_ref() else {
-            panic!("not a SELECT: {sql}");
-        };
-        let having = select.having.as_ref().expect("a HAVING clause");
-        resolve_select_aliases(having, &select.projection, &FunctionRegistry::new()).to_string()
-    }
-
-    #[test]
-    fn an_alias_resolves_at_any_expression_depth() {
-        for predicate in [
-            "total > 0",
-            "(total) > 0",
-            "-total > 0",
-            "ROUND(total, 1) > 0",
-            "CASE WHEN total > 0 THEN 1 ELSE total END = 1",
-            "CAST(total AS BIGINT) > 0",
-            "total IN (1, 2)",
-            "total BETWEEN 1 AND 2",
-        ] {
-            let resolved = resolved_having(&format!(
-                "SELECT SUM(a) AS total FROM t GROUP BY k HAVING {predicate}"
-            ));
-            assert!(resolved.contains("SUM(a)"), "{predicate}: {resolved}");
-            assert!(!resolved.contains("total"), "{predicate}: {resolved}");
-        }
-    }
-
-    /// An alias over a column of its own name does not resolve twice.
-    #[test]
-    fn an_alias_expression_is_not_walked_again() {
-        assert_eq!(
-            resolved_having("SELECT SUM(x) AS x FROM t GROUP BY k HAVING ROUND(x) > 0"),
-            "ROUND(SUM(x)) > 0"
-        );
-    }
-
-    #[test]
-    fn an_aggregate_argument_keeps_its_column() {
-        assert_eq!(
-            resolved_having("SELECT k AS b, SUM(b) AS t FROM x GROUP BY k HAVING SUM(b) > 0"),
-            "SUM(b) > 0"
-        );
-    }
-
-    #[test]
-    fn a_subquery_keeps_its_own_names() {
-        assert_eq!(
-            resolved_having(
-                "SELECT SUM(a) AS total FROM t GROUP BY k HAVING total IN (SELECT total FROM y)"
-            ),
-            "SUM(a) IN (SELECT total FROM y)"
-        );
-    }
-
-    #[test]
-    fn a_name_no_alias_holds_stays() {
-        assert_eq!(
-            resolved_having("SELECT SUM(a) AS total FROM t GROUP BY k HAVING k > 0"),
-            "k > 0"
-        );
-    }
-}
+mod tests;

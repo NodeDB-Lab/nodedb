@@ -27,7 +27,7 @@ use sqlparser::ast;
 use crate::aggregate_walk::contains_aggregate;
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
+use crate::planner::agg_bind::{BindName, bind_having_aggregate_calls};
 use crate::planner::agg_naming::aggregate_output_key;
 use crate::planner::ast_helpers::{flatten_and_expr, rebuild_and_expr};
 use crate::planner::group_key_bind::{
@@ -72,9 +72,10 @@ pub fn plan_having(
     functions: &FunctionRegistry,
     scope: &TableScope,
 ) -> Result<Vec<Filter>> {
-    let rewritten = bind_aggregate_calls(
+    let rewritten = bind_having_aggregate_calls(
         having,
         projection,
+        group_by,
         aggregates,
         functions,
         BindName::Canonical,
@@ -184,9 +185,10 @@ pub(crate) fn plan_having_with_subqueries(
     };
 
     let sub_having = rebuild_and_expr(with_subquery);
-    let mut rewritten = bind_aggregate_calls(
+    let mut rewritten = bind_having_aggregate_calls(
         &sub_having,
         projection,
+        group_by,
         aggregates,
         functions,
         BindName::Output,
@@ -386,6 +388,57 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn having_reads_the_group_key_when_an_aggregate_alias_has_its_name() {
+        let plan = plan_grouped_with_having("SELECT SUM(v) AS k FROM t GROUP BY k HAVING k = 'a'")
+            .expect("a group key named like an alias plans");
+        let mut node = &plan;
+        let having = loop {
+            match node {
+                SqlPlan::Subquery { input, .. } => node = &**input,
+                SqlPlan::Aggregate { having, .. } => break having,
+                other => panic!("expected an Aggregate under the tail, got {other:?}"),
+            }
+        };
+        let text = format!("{having:?}");
+        assert!(
+            text.contains("name: \"k\"") && !text.to_lowercase().contains("sum"),
+            "HAVING must filter the group key `k`, not the aggregate: {text}"
+        );
+    }
+
+    #[test]
+    fn having_binds_a_subquery_conjunct_to_the_group_key_like_a_plain_one() {
+        let plan = plan_grouped_with_having(
+            "SELECT SUM(v) AS k FROM t GROUP BY k HAVING k = 'a' AND k = ANY (SELECT k FROM s)",
+        )
+        .expect("a group key named like an alias plans with a subquery conjunct");
+        let SqlPlan::Subquery { input, .. } = &plan else {
+            panic!("expected Subquery tail, got {plan:?}");
+        };
+        let SqlPlan::Join { filters, .. } = &**input else {
+            panic!("expected a Join under the tail, got {input:?}");
+        };
+        let filters = format!("{filters:?}");
+        assert!(
+            filters.contains("name: \"k\"") && !filters.to_lowercase().contains("sum"),
+            "the subquery conjunct must read the group key `k`: {filters}"
+        );
+        let mut node = &**input;
+        let plain = loop {
+            match node {
+                SqlPlan::Join { left, .. } => node = &**left,
+                SqlPlan::Aggregate { having, .. } => break having,
+                other => panic!("expected an Aggregate under the Join, got {other:?}"),
+            }
+        };
+        let plain = format!("{plain:?}");
+        assert!(
+            plain.contains("name: \"k\"") && !plain.to_lowercase().contains("sum"),
+            "the plain conjunct must read the group key `k`: {plain}"
+        );
     }
 
     #[test]

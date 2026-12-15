@@ -13,7 +13,7 @@ use sqlparser::ast::{self, SetExpr, VisitMut, VisitorMut};
 use crate::aggregate_walk::{extract_aggregates, is_aggregate_call};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::agg_bind::resolve_select_aliases;
+use crate::planner::agg_bind::{InputColumns, resolve_select_aliases};
 use crate::planner::ast_helpers::rebuild_and_expr;
 use crate::planner::group_key_bind::require_grouped_columns;
 use crate::planner::select::{convert_projection, plan_query};
@@ -139,6 +139,38 @@ fn exists_join_type(negated: bool) -> JoinType {
     }
 }
 
+/// Substitute SELECT-list aliases in a HAVING clause. An input column or a
+/// plain column GROUP BY key of the subquery wins over an alias of that name.
+fn resolve_having_aliases(
+    having: &ast::Expr,
+    select: &ast::Select,
+    body: &CorrelatedBody,
+    functions: &FunctionRegistry,
+) -> ast::Expr {
+    let keys: Vec<SqlExpr> = match &select.group_by {
+        ast::GroupByExpr::Expressions(exprs, _) => exprs
+            .iter()
+            .filter_map(|expr| match expr {
+                ast::Expr::Identifier(ident) => Some(SqlExpr::Column {
+                    table: None,
+                    name: crate::parser::normalize::normalize_ident(ident),
+                }),
+                _ => None,
+            })
+            .collect(),
+        ast::GroupByExpr::All(_) => Vec::new(),
+    };
+    resolve_select_aliases(
+        having,
+        &select.projection,
+        functions,
+        Some(&InputColumns {
+            scope: &body.local_scope,
+            group_by: &keys,
+        }),
+    )
+}
+
 /// Plan a correlated `EXISTS` over an ungrouped aggregate (`SELECT count(*) ...`
 /// or `... HAVING ...` with no `GROUP BY`).
 ///
@@ -166,7 +198,7 @@ fn plan_correlated_ungrouped_aggregate_exists(
     let resolved_having = select
         .having
         .as_ref()
-        .map(|h| resolve_select_aliases(h, &select.projection, functions));
+        .map(|h| resolve_having_aliases(h, select, body, functions));
 
     if limit == Some(0) {
         let mut inner = side_select(select, body, Vec::new());
@@ -235,7 +267,7 @@ fn plan_correlated_grouped_exists(
     inner.having = select
         .having
         .as_ref()
-        .map(|h| resolve_select_aliases(h, &select.projection, functions));
+        .map(|h| resolve_having_aliases(h, select, body, functions));
     group_by_correlation(&mut inner, body, SubqueryForm::Exists)?;
     let mut inner_query = side_query(subquery, inner);
     if !drop_positive_limit {

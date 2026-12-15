@@ -485,12 +485,25 @@ fn wildcards_expand_only_pk_grouped_declared_columns_skipping_audit_cols() {
 #[test]
 fn output_alias_in_having_does_not_inject_pk_dep() {
     let SqlPlan::Aggregate { group_by, .. } = plan(
-        "SELECT u.id, COUNT(o.id) AS name FROM users u JOIN orders o ON u.id = o.user_id \
-         GROUP BY u.id HAVING name > 0 ORDER BY name",
+        "SELECT u.id, COUNT(o.id) AS total FROM users u JOIN orders o ON u.id = o.user_id \
+         GROUP BY u.id HAVING total > 0 ORDER BY total",
     ) else {
         panic!("expected Aggregate");
     };
     assert_eq!(group_by.len(), 1);
+}
+
+#[test]
+fn having_name_of_an_input_column_reads_the_column_not_the_alias() {
+    let SqlPlan::Aggregate { having, .. } = plan(
+        "SELECT u.id, COUNT(o.id) AS name FROM users u JOIN orders o ON u.id = o.user_id \
+         GROUP BY u.id HAVING name > 'a'",
+    ) else {
+        panic!("expected Aggregate");
+    };
+    let having = format!("{having:?}").to_ascii_lowercase();
+    assert!(having.contains("name"), "{having}");
+    assert!(!having.contains("count"), "{having}");
 }
 
 #[test]
