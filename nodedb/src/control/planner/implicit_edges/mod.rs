@@ -25,13 +25,13 @@ pub mod catalog;
 pub mod delete;
 pub mod extract;
 pub mod insert;
+mod overrides;
 mod routed;
 pub mod update;
 
 pub use catalog::mark_collection_edge_bearing;
 pub use delete::append_implicit_edge_delete_tasks;
+pub use extract::is_reserved_edge_id;
 pub use insert::append_implicit_edge_tasks;
-pub use update::{
-    EdgeFieldOverrides, EdgeUpdateCtx, FieldUpdate, WeightUpdate,
-    append_implicit_edge_update_tasks, parse_edge_field_overrides,
-};
+pub use overrides::{EdgeFieldOverrides, FieldUpdate, WeightUpdate, parse_edge_field_overrides};
+pub use update::{EdgeUpdateCtx, append_implicit_edge_update_tasks};

@@ -26,9 +26,11 @@ pub(super) struct EdgeRouteCtx<'a> {
     pub collection: &'a str,
     pub src: &'a str,
     pub dst: &'a str,
+    /// Edge id of the document that owns the implicit edge.
+    pub edge_id: &'a str,
 }
 
-/// Append a `GraphOp::EdgeDelete` task for `(src, dst, label)`.
+/// Append a `GraphOp::EdgeDelete` task for `(src, dst, label, edge_id)`.
 ///
 /// # Surrogate resolution never allocates
 ///
@@ -50,6 +52,7 @@ pub(super) async fn push_edge_delete(
         collection,
         src,
         dst,
+        edge_id,
     } = ctx;
     // The write routes to the source endpoint's home. Both endpoints'
     // surrogates come from the collection home, where every key of the
@@ -75,7 +78,7 @@ pub(super) async fn push_edge_delete(
             src_id: src.to_string(),
             label,
             dst_id: dst.to_string(),
-            edge_id: String::new(),
+            edge_id: edge_id.to_string(),
             src_surrogate,
             dst_surrogate,
             // A mirrored edge is reconciliation of the document write that owns
@@ -92,7 +95,8 @@ pub(super) async fn push_edge_delete(
     Ok(())
 }
 
-/// Append a `GraphOp::EdgePut` task for `(src, dst, label)` carrying `weight`.
+/// Append a `GraphOp::EdgePut` task for `(src, dst, label, edge_id)` carrying
+/// `weight`.
 ///
 /// Mirrors the INSERT-side EdgePut construction. The edge `properties` are built
 /// from `weight` via the SAME [`weight_properties`] helper the INSERT path uses,
@@ -114,6 +118,7 @@ pub(super) async fn push_edge_put(
         collection,
         src,
         dst,
+        edge_id,
     } = ctx;
     let properties = match weight {
         Some(w) => weight_properties(w)?,
@@ -144,7 +149,7 @@ pub(super) async fn push_edge_put(
             src_id: src.to_string(),
             label,
             dst_id: dst.to_string(),
-            edge_id: String::new(),
+            edge_id: edge_id.to_string(),
             properties,
             src_surrogate,
             dst_surrogate,

@@ -6,7 +6,7 @@
 
 use nodedb_physical::physical_task::PhysicalTask;
 
-use super::extract::resolve_edge_label;
+use super::extract::{implicit_edge_id, resolve_edge_label};
 use super::routed::{EdgeRouteCtx, push_edge_delete};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TraceId};
@@ -23,6 +23,12 @@ use crate::types::{DatabaseId, TenantId, TraceId};
 /// downstream classify/Calvin logic dual-homes cross-shard deletes and
 /// single-homes same-shard deletes identically to the matching insert.
 ///
+/// # Edge id
+///
+/// Each task carries the id derived from the scanned document's surrogate, so
+/// it removes only that document's edge and never an explicit edge or another
+/// document's edge on the same `(src, dst, label)`.
+///
 /// # Label default
 ///
 /// The label default is applied HERE via `resolve_edge_label` so the emitted
@@ -38,7 +44,12 @@ pub async fn append_implicit_edge_delete_tasks(
     edges: &[crate::control::planner::calvin::preexec::ScannedEdge],
 ) -> crate::Result<()> {
     for edge in edges {
+        // An unbound surrogate owns no implicit edge, as in `extract_edge`.
+        if edge.surrogate == 0 {
+            continue;
+        }
         let label = resolve_edge_label(edge.label.as_deref());
+        let edge_id = implicit_edge_id(edge.surrogate);
         push_edge_delete(
             EdgeRouteCtx {
                 state,
@@ -48,6 +59,7 @@ pub async fn append_implicit_edge_delete_tasks(
                 collection,
                 src: &edge.from,
                 dst: &edge.to,
+                edge_id: &edge_id,
             },
             out,
             label,
