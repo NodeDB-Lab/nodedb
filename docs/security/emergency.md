@@ -166,4 +166,4 @@ A node that installs a metadata snapshot reloads the ban list and the lockdown r
 
 The two-person record is local to each node. Each node reads `require_two_superusers` and its own eligible-superuser count at boot, so a node that joins later enrolls itself.
 
-A plain `EMERGENCY UNLOCK` does not need a second superuser unless `two_party_require_for` lists it.
+A plain `EMERGENCY UNLOCK` does not need a second superuser unless `two_party_require_for` lists it. `EMERGENCY UNLOCK WITH KEY` needs one superuser and the key, even when `two_party_require_for` lists `EMERGENCY UNLOCK`. Set `recovery_require_second_approver = true` to require a second superuser on the key path.
