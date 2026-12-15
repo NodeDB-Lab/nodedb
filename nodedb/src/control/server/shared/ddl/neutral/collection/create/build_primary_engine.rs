@@ -160,13 +160,12 @@ fn extract_vector_dim(type_str: &str) -> Option<u32> {
     }
 
     let trimmed = type_str.trim_start();
-    let after_vec = trimmed
-        .get(..6)
-        .filter(|p| p.eq_ignore_ascii_case("VECTOR"))
-        .map(|_| trimmed[6..].trim_start())?;
-    let after_open = after_vec.strip_prefix('(')?;
-    let close = after_open.find(')')?;
-    let tail = after_open[close + 1..].trim_start();
+    let (head, after_open) = trimmed.split_once('(')?;
+    if !head.trim_end().eq_ignore_ascii_case("VECTOR") {
+        return None;
+    }
+    let (inner, raw_tail) = after_open.split_once(')')?;
+    let tail = raw_tail.trim_start();
     if !tail.is_empty()
         && ![
             "NOT NULL",
@@ -185,5 +184,5 @@ fn extract_vector_dim(type_str: &str) -> Option<u32> {
     {
         return None;
     }
-    after_open[..close].trim().parse::<u32>().ok()
+    inner.trim().parse::<u32>().ok()
 }
