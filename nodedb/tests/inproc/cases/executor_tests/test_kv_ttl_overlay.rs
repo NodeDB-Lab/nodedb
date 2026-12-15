@@ -384,6 +384,7 @@ fn staged_incr_with_ttl_is_observed_by_in_tx_get_ttl() {
             key: b"ctr".to_vec(),
             delta: 5,
             ttl_ms: 30_000,
+            ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Reset,
             surrogate: nodedb_test_support::kv_rows::kv_row_surrogate(b"ctr".as_ref()),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             shape: nodedb_physical::physical_plan::KvCounterShape::Raw,

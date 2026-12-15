@@ -156,6 +156,7 @@ impl CoreLoop {
                 surrogate,
                 rls_write_check,
                 shape,
+                ttl_mode,
             } => self.resolve_kv_incr(
                 KvAtomicCtx {
                     task,
@@ -169,6 +170,7 @@ impl CoreLoop {
                 },
                 *delta,
                 *ttl_ms,
+                *ttl_mode,
                 shape,
             ),
             KvOp::IncrFloat {

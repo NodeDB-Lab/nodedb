@@ -190,6 +190,7 @@ fn an_incr_replays_the_value_it_stored_live_after_a_later_declaration() {
         key: b"n".to_vec(),
         delta: 40_000,
         ttl_ms: 0,
+        ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
         surrogate: Surrogate::new(1),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: KvCounterShape::Raw,

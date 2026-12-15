@@ -83,6 +83,7 @@ impl CoreLoop {
                 surrogate,
                 rls_write_check,
                 shape,
+                ttl_mode,
             } => {
                 let declared = match self.kv_op_columns(task, declared_columns, collection.as_str())
                 {
@@ -102,6 +103,7 @@ impl CoreLoop {
                     },
                     *delta,
                     *ttl_ms,
+                    *ttl_mode,
                     shape,
                 )
             }

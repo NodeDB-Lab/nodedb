@@ -5,7 +5,7 @@ use crate::control::server::wal_dispatch::wal_append_if_write;
 use crate::control::server::wal_dispatch_kv::encode::{KvIncrRecord, encode_kv_incr};
 use crate::types::{DatabaseId, TenantId, VShardId};
 use crate::wal::manager::WalManager;
-use nodedb_physical::physical_plan::{KvCounterShape, KvOp};
+use nodedb_physical::physical_plan::{KvCounterShape, KvOp, KvTtlMode};
 use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate};
 use nodedb_wal::TombstoneSet;
 
@@ -104,6 +104,7 @@ fn kv_incr_survives_wal_replay_from_empty() {
         key: b"hits".to_vec(),
         delta: 3,
         ttl_ms: 0,
+        ttl_mode: KvTtlMode::Preserve,
         surrogate: Surrogate::new(1),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: KvCounterShape::Raw,
@@ -141,6 +142,7 @@ fn kv_incr_replayed_twice_does_not_double_count() {
         key: b"hits".to_vec(),
         delta: 3,
         ttl_ms: 0,
+        ttl_mode: KvTtlMode::Preserve,
         surrogate: Surrogate::new(1),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: KvCounterShape::Raw,
@@ -151,6 +153,7 @@ fn kv_incr_replayed_twice_does_not_double_count() {
         key: b"hits".to_vec(),
         delta: 3,
         ttl_ms: 0,
+        ttl_mode: KvTtlMode::Preserve,
         surrogate: Surrogate::new(1),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: KvCounterShape::Raw,
@@ -188,6 +191,7 @@ fn kv_incr_with_zero_ttl_preserves_existing_expiry() {
         key: b"temp".to_vec(),
         delta: 3,
         ttl_ms: 0,
+        ttl_mode: KvTtlMode::Preserve,
         surrogate: Surrogate::new(1),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: KvCounterShape::Raw,
@@ -233,6 +237,7 @@ fn kv_incr_replay_installs_recorded_absolute_expiry_not_replay_time_clock() {
         shape: &KvCounterShape::Raw,
         expire_at_ms: Some(6_000),
         declared: &[],
+        ttl_mode: KvTtlMode::Reset,
     })
     .expect("encode kv_incr with absolute expiry");
 
@@ -289,6 +294,7 @@ fn kv_incr_over_non_numeric_value_replays_as_noop() {
         key: b"str".to_vec(),
         delta: 1,
         ttl_ms: 0,
+        ttl_mode: KvTtlMode::Preserve,
         surrogate: Surrogate::new(1),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: KvCounterShape::Raw,
@@ -327,6 +333,7 @@ fn kv_incr_on_an_absent_key_replays_the_typed_row_it_created() {
         key: b"fresh".to_vec(),
         delta: 5,
         ttl_ms: 0,
+        ttl_mode: KvTtlMode::Preserve,
         surrogate: Surrogate::new(1),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: KvCounterShape::Typed {
@@ -377,6 +384,7 @@ fn production_wal_append_records_the_resolved_expiry_for_ttl_bearing_incr() {
         key: b"daily".to_vec(),
         delta: 1,
         ttl_ms: 86_400_000,
+        ttl_mode: KvTtlMode::Reset,
         surrogate: Surrogate::new(7),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: KvCounterShape::Raw,
@@ -402,10 +410,21 @@ fn production_wal_append_records_the_resolved_expiry_for_ttl_bearing_incr() {
         .find(|r| r.header.tenant_id == TID)
         .expect("incr record present");
 
-    let (disc, _collection, _key, _delta, ttl_ms_field, _surrogate, _shape, expire_at_ms, _) =
-        zerompk::from_msgpack::<super::KvIncrRecord<'_>>(&record.payload).expect("kv_incr record");
+    let (
+        disc,
+        _collection,
+        _key,
+        _delta,
+        ttl_ms_field,
+        _surrogate,
+        _shape,
+        expire_at_ms,
+        _,
+        ttl_mode,
+    ) = zerompk::from_msgpack::<super::KvIncrRecord<'_>>(&record.payload).expect("kv_incr record");
     assert_eq!(disc, "kv_incr");
     assert_eq!(ttl_ms_field, 86_400_000);
+    assert_eq!(ttl_mode, KvTtlMode::Reset);
     assert_eq!(
         expire_at_ms,
         Some(resolved + 86_400_000),

@@ -413,6 +413,7 @@ fn failing_vector_search_sync_rolls_back_atomic_transfer_and_resolved_write() {
         },
         5,
         0,
+        nodedb_physical::physical_plan::KvTtlMode::Preserve,
         &KvCounterShape::Raw,
     );
     assert_eq!(r.status, Status::Error);

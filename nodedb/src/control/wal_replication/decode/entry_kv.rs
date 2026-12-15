@@ -224,6 +224,7 @@ pub(super) fn decode_arm(
             surrogate,
             resolved_now_ms: rn,
             shape,
+            ttl_mode,
         } => {
             resolved_now_ms = *rn;
             kv::incr(
@@ -234,7 +235,7 @@ pub(super) fn decode_arm(
                 },
                 key,
                 *delta,
-                *ttl_ms,
+                (*ttl_ms, *ttl_mode),
                 *surrogate,
                 shape,
             )?
