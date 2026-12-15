@@ -28,6 +28,41 @@ fn tenant_admin(tenant_id: u64) -> AuthenticatedIdentity {
     )
 }
 
+#[test]
+fn set_role_plan_replaces_the_roles_of_the_base_it_gets() {
+    let (state, _dir) = test_state();
+    state
+        .credentials
+        .create_user(
+            "u",
+            "strong-secret-pw-123",
+            TenantId::new(1),
+            vec![Role::ReadOnly, Role::Custom("r1".into())],
+        )
+        .expect("seed u");
+    let base = state.credentials.stored_user("u").expect("u exists");
+    let stored = set_role_plan(&state, base, &[Role::ReadWrite]).expect("set role");
+    assert_eq!(stored.roles, vec!["readwrite".to_string()]);
+}
+
+#[test]
+fn set_role_plan_refuses_a_role_undefined_when_it_runs() {
+    let (state, _dir) = test_state();
+    state
+        .credentials
+        .create_user(
+            "u",
+            "strong-secret-pw-123",
+            TenantId::new(1),
+            vec![Role::ReadOnly],
+        )
+        .expect("seed u");
+    let base = state.credentials.stored_user("u").expect("u exists");
+    let err =
+        set_role_plan(&state, base, &[Role::Custom("gone".into())]).expect_err("undefined role");
+    assert_eq!(err.sqlstate, "42704");
+}
+
 #[tokio::test]
 async fn alter_user_blocks_superuser_escalation_and_hides_cross_tenant_users() {
     let (state, _dir) = test_state();
