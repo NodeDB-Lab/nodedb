@@ -56,7 +56,7 @@ impl CsrIndex {
         self.prune_deleted_edges_for_collection(cid, has_trailing);
 
         let node_count = self.id_to_node.len();
-        strip_buffer_direction(
+        let (added_out, removed_out) = strip_buffer_direction(
             cid,
             has_trailing,
             self.has_weights,
@@ -68,7 +68,7 @@ impl CsrIndex {
                 edge_ids: &mut self.buffer_out_edge_ids,
             },
         );
-        strip_buffer_direction(
+        let (added_in, removed_in) = strip_buffer_direction(
             cid,
             has_trailing,
             self.has_weights,
@@ -80,6 +80,7 @@ impl CsrIndex {
                 edge_ids: &mut self.buffer_in_edge_ids,
             },
         );
+        self.buffer_bytes = self.buffer_bytes + added_out + added_in - (removed_out + removed_in);
         strip_dense_direction(
             node_count,
             cid,
@@ -109,7 +110,8 @@ impl CsrIndex {
 
         self.collection_to_id.remove(collection);
         if (cid as usize) < self.id_to_collection.len() {
-            self.id_to_collection.remove(cid as usize);
+            let removed = self.id_to_collection.remove(cid as usize);
+            self.remove_interned_string(&removed);
         }
         if has_trailing {
             for id in self.collection_to_id.values_mut() {
@@ -163,19 +165,24 @@ impl CsrIndex {
 }
 
 /// Remove buffered edges tagged with `cid` and decrement tags above `cid`.
+///
+/// Returns `(added_bytes, removed_bytes)` across all modified node buffers.
 fn strip_buffer_direction(
     cid: u32,
     has_trailing: bool,
     has_weights: bool,
     has_edge_ids: bool,
     dir: BufferDirection<'_>,
-) {
+) -> (usize, usize) {
+    use std::mem::size_of;
     let BufferDirection {
         edges,
         collections,
         weights,
         edge_ids,
     } = dir;
+    let mut added = 0usize;
+    let mut removed = 0usize;
     for (node, buf) in edges.iter_mut().enumerate() {
         let Some(colls) = collections.get_mut(node) else {
             continue;
@@ -187,50 +194,66 @@ fn strip_buffer_direction(
         if !touches_node {
             continue;
         }
-        let mut w_opt = has_weights.then(|| weights.get_mut(node)).flatten();
-        let mut e_opt = has_edge_ids.then(|| edge_ids.get_mut(node)).flatten();
-        let mut write = 0usize;
-        for read in 0..buf_len {
-            let c = colls.get(read).copied().unwrap_or(0);
-            if c == cid {
-                continue;
-            }
-            let remapped = if c > cid { c - 1 } else { c };
-            if write != read {
-                buf[write] = buf[read];
-                if let Some(ws) = w_opt.as_deref_mut()
-                    && read < ws.len()
-                {
-                    ws[write] = ws[read];
-                }
-                if let Some(es) = e_opt.as_deref_mut()
-                    && read < es.len()
-                {
-                    es[write] = es[read];
-                }
-            }
-            if write < colls.len() {
-                colls[write] = remapped;
-            } else {
-                colls.push(remapped);
-            }
-            write += 1;
-        }
-        buf.truncate(write);
-        if colls.len() > write {
-            colls.truncate(write);
-        }
-        if let Some(ws) = w_opt
-            && ws.len() > write
+        let before = buf_len * size_of::<(u32, u32)>()
+            + colls.len() * size_of::<u32>()
+            + weights.get(node).map_or(0, |w| w.len() * size_of::<f64>())
+            + edge_ids.get(node).map_or(0, |e| e.len() * size_of::<u32>());
         {
-            ws.truncate(write);
+            let mut w_opt = has_weights.then(|| weights.get_mut(node)).flatten();
+            let mut e_opt = has_edge_ids.then(|| edge_ids.get_mut(node)).flatten();
+            let mut write = 0usize;
+            for read in 0..buf_len {
+                let c = colls.get(read).copied().unwrap_or(0);
+                if c == cid {
+                    continue;
+                }
+                let remapped = if c > cid { c - 1 } else { c };
+                if write != read {
+                    buf[write] = buf[read];
+                    if let Some(ws) = w_opt.as_deref_mut()
+                        && read < ws.len()
+                    {
+                        ws[write] = ws[read];
+                    }
+                    if let Some(es) = e_opt.as_deref_mut()
+                        && read < es.len()
+                    {
+                        es[write] = es[read];
+                    }
+                }
+                if write < colls.len() {
+                    colls[write] = remapped;
+                } else {
+                    colls.push(remapped);
+                }
+                write += 1;
+            }
+            buf.truncate(write);
+            if colls.len() > write {
+                colls.truncate(write);
+            }
+            if let Some(ws) = w_opt
+                && ws.len() > write
+            {
+                ws.truncate(write);
+            }
+            if let Some(es) = e_opt
+                && es.len() > write
+            {
+                es.truncate(write);
+            }
         }
-        if let Some(es) = e_opt
-            && es.len() > write
-        {
-            es.truncate(write);
+        let after = buf.len() * size_of::<(u32, u32)>()
+            + colls.len() * size_of::<u32>()
+            + weights.get(node).map_or(0, |w| w.len() * size_of::<f64>())
+            + edge_ids.get(node).map_or(0, |e| e.len() * size_of::<u32>());
+        if after >= before {
+            added += after - before;
+        } else {
+            removed += before - after;
         }
     }
+    (added, removed)
 }
 
 /// Strip dense edges tagged with `cid` and decrement tags above `cid`.

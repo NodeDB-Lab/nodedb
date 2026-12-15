@@ -6,7 +6,8 @@
 //! generated column computes the same expression on either engine.
 
 use crate::error::SqlError;
-use crate::parser::preprocess::lex::find_ascii_case_insensitive;
+
+use super::type_str::find_top_level_keyword_span;
 
 /// A parsed generated-column clause.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,15 +22,13 @@ pub struct GeneratedClause {
 /// `type_str`. `None` when the definition has no such clause. An expression
 /// that does not parse is `SqlError::Parse`.
 pub fn parse_generated_clause(type_str: &str) -> Result<Option<GeneratedClause>, SqlError> {
-    let Some((gen_pos, keyword)) = ["GENERATED ALWAYS AS", "GENERATED AS"]
+    let Some((_, gen_end)) = ["GENERATED ALWAYS AS", "GENERATED AS"]
         .into_iter()
-        .find_map(|keyword| {
-            find_ascii_case_insensitive(type_str, keyword).map(|position| (position, keyword))
-        })
+        .find_map(|keyword| find_top_level_keyword_span(type_str, keyword))
     else {
         return Ok(None);
     };
-    let after_gen = type_str.get(gen_pos + keyword.len()..).unwrap_or("").trim();
+    let after_gen = type_str.get(gen_end..).unwrap_or("").trim();
     if !after_gen.starts_with('(') {
         return Ok(None);
     }

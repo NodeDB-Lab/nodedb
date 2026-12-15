@@ -11,4 +11,4 @@ pub mod type_str;
 
 pub use build::build_collection_type;
 pub use generated::{GeneratedClause, parse_generated_clause};
-pub use type_str::parse_column_type_str_full;
+pub use type_str::{find_top_level_keyword, has_top_level_keyword, parse_column_type_str_full};

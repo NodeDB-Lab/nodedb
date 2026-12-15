@@ -94,17 +94,19 @@ pub async fn create_sorted_index(
     let IndexTail { key_column, window } = parse_index_tail(tail, &sort_columns)?;
 
     let tenant_id = identity.tenant_id;
-    if state
+    match state
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id.as_u64(), &collection)
         .map_err(|e| DdlError::from_error(&e))?
-        .is_none()
     {
-        return Err(ddl_err(
-            "42P01",
-            format!("collection '{collection}' not found"),
-        ));
+        Some(c) if c.is_active => {}
+        _ => {
+            return Err(ddl_err(
+                "42P01",
+                format!("collection '{collection}' not found"),
+            ));
+        }
     }
 
     // The registry is keyed by name: a second index under a taken name

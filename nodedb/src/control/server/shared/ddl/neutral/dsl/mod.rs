@@ -31,5 +31,6 @@ mod vector_index;
 pub use crdt_merge::crdt_merge;
 pub use search_fusion::search_fusion;
 pub use sparse_index::create_sparse_index;
+pub(crate) use support::ensure_index_target_supported;
 pub use text_index::{create_fulltext_index, create_search_index};
 pub use vector_index::create_vector_index;

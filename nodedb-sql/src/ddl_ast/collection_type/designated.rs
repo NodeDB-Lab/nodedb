@@ -8,6 +8,8 @@ use nodedb_types::columnar::schema::{TS_SERIES, TS_SYSTEM, TS_VALID_FROM, TS_VAL
 
 use crate::error::SqlError;
 
+use super::type_str::{has_top_level_keyword, parse_column_type_str_full};
+
 /// Column names the columnar-family storage core stamps itself. A
 /// declaration that claims one of them would be shadowed at write time, so
 /// it is rejected at DDL instead.
@@ -45,7 +47,7 @@ pub(crate) fn reject_reserved_columns(columns: &[(String, String)]) -> Result<()
 pub(crate) fn resolve_time_key(columns: &[(String, String)]) -> Result<String, SqlError> {
     let marked: Vec<&String> = columns
         .iter()
-        .filter(|(_, t)| t.to_uppercase().contains("TIME_KEY"))
+        .filter(|(_, t)| has_top_level_keyword(t, "TIME_KEY"))
         .map(|(n, _)| n)
         .collect();
     match marked.as_slice() {
@@ -115,8 +117,10 @@ pub(crate) fn find_geom_col(columns: &[(String, String)]) -> Option<String> {
     columns
         .iter()
         .find(|(_, t)| {
-            let u = t.to_uppercase();
-            u.contains("SPATIAL_INDEX") || u == "GEOMETRY" || u == "GEOM"
+            let bare = parse_column_type_str_full(t).0;
+            has_top_level_keyword(t, "SPATIAL_INDEX")
+                || bare.eq_ignore_ascii_case("GEOMETRY")
+                || bare.eq_ignore_ascii_case("GEOM")
         })
         .map(|(n, _)| n.clone())
 }
@@ -178,5 +182,29 @@ mod tests {
     #[test]
     fn ordinary_names_pass_the_reserved_check() {
         assert!(reject_reserved_columns(&cols(&[("ts", "TIMESTAMP"), ("v", "FLOAT")])).is_ok());
+    }
+
+    #[test]
+    fn quoted_default_time_key_and_spatial_index_do_not_designate() {
+        let ts_cols = cols(&[
+            ("note", "TEXT DEFAULT 'time_key'"),
+            ("event_at", "TIMESTAMP"),
+        ]);
+        assert_eq!(resolve_time_key(&ts_cols).unwrap(), "event_at");
+
+        let escaped = cols(&[
+            ("note", "TEXT DEFAULT 'it''s time_key'"),
+            ("ts", "BIGINT TIME_KEY"),
+        ]);
+        assert_eq!(resolve_time_key(&escaped).unwrap(), "ts");
+
+        let geom_cols = cols(&[
+            ("note", "TEXT DEFAULT 'spatial_index'"),
+            ("shape", "TEXT SPATIAL_INDEX"),
+        ]);
+        assert_eq!(find_geom_col(&geom_cols).as_deref(), Some("shape"));
+
+        let no_geom = cols(&[("note", "TEXT DEFAULT 'spatial_index'")]);
+        assert_eq!(find_geom_col(&no_geom), None);
     }
 }

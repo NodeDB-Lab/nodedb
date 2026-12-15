@@ -13,10 +13,11 @@ pub(super) fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
 }
 
-/// Reject `CREATE VECTOR INDEX` / `CREATE SEARCH INDEX` on `timeseries`
-/// collections and `array` targets, neither of which builds vector or
-/// full-text indexes.
-pub(super) fn ensure_index_target_supported(
+/// Ensure `collection` exists as an active, index-capable collection.
+///
+/// Rejects `array` targets (`0A000`), missing or inactive collections (`42P01`,
+/// even under `IF NOT EXISTS`), and `timeseries` collections (`0A000`).
+pub(crate) fn ensure_index_target_supported(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: TenantId,
@@ -24,21 +25,6 @@ pub(super) fn ensure_index_target_supported(
     context: &str,
 ) -> Result<(), DdlError> {
     let catalog = state.credentials.catalog();
-    if let Some(coll) = catalog
-        .get_collection(database_id, tenant_id.as_u64(), collection)
-        .map_err(|e| DdlError::from_error_in_context(context, &e))?
-        && matches!(
-            coll.collection_type,
-            nodedb_types::CollectionType::Columnar(
-                nodedb_types::ColumnarProfile::Timeseries { .. }
-            )
-        )
-    {
-        return Err(ddl_err(
-            "0A000",
-            format!("{context}: timeseries collection '{collection}' does not support this index"),
-        ));
-    }
     if catalog
         .get_array_in_database(tenant_id, database_id, collection)
         .map_err(|e| DdlError::from_error_in_context(context, &e))?
@@ -49,7 +35,36 @@ pub(super) fn ensure_index_target_supported(
             format!("{context}: array '{collection}' does not support this index"),
         ));
     }
-    Ok(())
+
+    match catalog
+        .get_collection(database_id, tenant_id.as_u64(), collection)
+        .map_err(|e| DdlError::from_error_in_context(context, &e))?
+    {
+        None => Err(ddl_err(
+            "42P01",
+            format!("{context}: collection '{collection}' does not exist"),
+        )),
+        Some(coll) if !coll.is_active => Err(ddl_err(
+            "42P01",
+            format!("{context}: collection '{collection}' does not exist"),
+        )),
+        Some(coll)
+            if matches!(
+                coll.collection_type,
+                nodedb_types::CollectionType::Columnar(
+                    nodedb_types::ColumnarProfile::Timeseries { .. }
+                )
+            ) =>
+        {
+            Err(ddl_err(
+                "0A000",
+                format!(
+                    "{context}: timeseries collection '{collection}' does not support this index"
+                ),
+            ))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// Whether `collection` is configured with `primary = 'vector'`.
@@ -65,5 +80,5 @@ pub(super) fn is_vector_primary_target(
         .catalog()
         .get_collection(database_id, tenant_id.as_u64(), collection)
         .map_err(|e| DdlError::from_error_in_context(context, &e))?;
-    Ok(coll.is_some_and(|c| c.vector_primary.is_some()))
+    Ok(coll.is_some_and(|c| c.is_active && c.vector_primary.is_some()))
 }

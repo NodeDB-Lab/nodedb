@@ -133,3 +133,33 @@ async fn create_spatial_index_rejects_unrecognized_trailing_tokens() {
         )
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_spatial_and_sparse_index_require_active_collection() {
+    let server = TestServer::start().await;
+    server.exec("CREATE COLLECTION si_dropped").await.unwrap();
+    server.exec("DROP COLLECTION si_dropped").await.unwrap();
+
+    for sql in [
+        "CREATE SPATIAL INDEX idx_sp_miss ON no_such_si_coll(location) USING RTREE",
+        "CREATE SPATIAL INDEX IF NOT EXISTS idx_sp_miss_ine ON no_such_si_coll(location) USING RTREE",
+        "CREATE SPATIAL INDEX idx_sp_drop ON si_dropped(location) USING RTREE",
+        "CREATE SPATIAL INDEX IF NOT EXISTS idx_sp_drop_ine ON si_dropped(location) USING RTREE",
+        "CREATE SPARSE INDEX idx_sr_miss ON no_such_si_coll(terms)",
+        "CREATE SPARSE INDEX IF NOT EXISTS idx_sr_miss_ine ON no_such_si_coll(terms)",
+        "CREATE SPARSE INDEX idx_sr_drop ON si_dropped(terms)",
+        "CREATE SPARSE INDEX IF NOT EXISTS idx_sr_drop_ine ON si_dropped(terms)",
+    ] {
+        let err = server
+            .exec(sql)
+            .await
+            .expect_err("missing or inactive collection must be rejected");
+        assert!(err.contains("42P01"), "{sql}: got {err}");
+    }
+
+    let indexes = server.query_rows("SHOW INDEXES").await.unwrap();
+    assert!(
+        indexes.is_empty(),
+        "rejected spatial/sparse index creates must leave SHOW INDEXES clean: {indexes:?}"
+    );
+}

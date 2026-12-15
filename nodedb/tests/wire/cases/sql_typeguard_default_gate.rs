@@ -147,3 +147,66 @@ async fn crdt_collection_refuses_default_and_value_guards() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quoted_modifier_defaults_stay_nullable_across_describe_and_writes() {
+    let server = TestServer::start().await;
+
+    server
+        .exec(
+            "CREATE TABLE kw_def_strict (\
+                id INT PRIMARY KEY, \
+                a TEXT DEFAULT 'not null', \
+                b TEXT DEFAULT 'primary key', \
+                c TEXT DEFAULT 'it''s not null', \
+                g INT GENERATED ALWAYS AS (CASE WHEN id IS NOT NULL THEN 1 ELSE 0 END) STORED\
+             ) WITH (engine='document_strict')",
+        )
+        .await
+        .unwrap();
+
+    let described = server
+        .query_rows("DESCRIBE kw_def_strict")
+        .await
+        .expect("DESCRIBE kw_def_strict");
+    let find_col = |name: &str| {
+        described
+            .iter()
+            .find(|row| row[0] == name)
+            .unwrap_or_else(|| panic!("missing DESCRIBE row for '{name}': {described:?}"))
+    };
+    assert_eq!(
+        (find_col("id")[2].as_str(), find_col("id")[3].as_str()),
+        ("false", "t")
+    );
+    for col in ["a", "b", "c", "g"] {
+        assert_eq!(
+            (find_col(col)[2].as_str(), find_col(col)[3].as_str()),
+            ("true", "f"),
+            "column '{col}' must stay nullable and non-PK in DESCRIBE: {described:?}"
+        );
+    }
+
+    // Omitting columns materializes the literal DEFAULTs; explicit NULLs are accepted.
+    server
+        .exec("INSERT INTO kw_def_strict (id) VALUES (1)")
+        .await
+        .unwrap();
+    server
+        .exec("INSERT INTO kw_def_strict (id, a, b, c) VALUES (2, NULL, NULL, NULL)")
+        .await
+        .unwrap();
+
+    let rows = server
+        .query_named_rows("SELECT id, a, b, c, g FROM kw_def_strict ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["a"], "not null");
+    assert_eq!(rows[0]["b"], "primary key");
+    assert_eq!(rows[0]["c"], "it's not null");
+    assert_eq!(rows[0]["g"], "1");
+    assert_eq!(rows[1]["a"], "");
+    assert_eq!(rows[1]["b"], "");
+    assert_eq!(rows[1]["c"], "");
+}
