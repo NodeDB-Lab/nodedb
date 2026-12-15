@@ -562,3 +562,26 @@ fn correlated_exists_over_ungrouped_aggregate_handles_empty_group_semantics() {
         "expected UngroupedColumn for o.amount, got {bad_ungrouped:?}"
     );
 }
+
+#[test]
+fn correlated_grouped_exists_having_reads_the_group_key_before_an_alias() {
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u WHERE EXISTS \
+         (SELECT SUM(amount) AS status FROM orders o WHERE o.cust_id = u.id \
+          GROUP BY status HAVING status = 'a')",
+    );
+    let (join_type, _, _, right) = root_join(&plan);
+    assert_eq!(join_type, JoinType::Semi);
+    let agg = match right {
+        SqlPlan::Subquery { input, .. } => input.as_ref(),
+        other => other,
+    };
+    let SqlPlan::Aggregate { having, .. } = agg else {
+        panic!("expected an Aggregate, got {agg:?}");
+    };
+    let having = format!("{having:?}");
+    assert!(
+        having.contains("name: \"status\"") && !having.to_lowercase().contains("sum"),
+        "HAVING must filter the group key `status`: {having}"
+    );
+}
