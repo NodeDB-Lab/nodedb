@@ -105,12 +105,14 @@ pub(in crate::data::executor) fn admit_kv_batch_rows(
         nodedb_physical::physical_plan::KvBatchIntent::Put
         | nodedb_physical::physical_plan::KvBatchIntent::Upsert
         | nodedb_physical::physical_plan::KvBatchIntent::Insert
-        | nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent => None,
+        | nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent
+        | nodedb_physical::physical_plan::KvBatchIntent::UpdateIfPresent => None,
     };
     let check_prior = matches!(
         intent,
         nodedb_physical::physical_plan::KvBatchIntent::Put
             | nodedb_physical::physical_plan::KvBatchIntent::Upsert
+            | nodedb_physical::physical_plan::KvBatchIntent::UpdateIfPresent
             | nodedb_physical::physical_plan::KvBatchIntent::Merge { .. }
     );
     for row in rows {

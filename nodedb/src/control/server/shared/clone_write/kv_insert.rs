@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use nodedb_types::{Lsn, RlsWriteCheck, TenantId};
+use nodedb_types::{Lsn, TenantId};
 
 use crate::control::clone::copyup::{KvCopyUpParams, perform_kv_clone_copyup};
 use crate::control::clone::tombstone::{KvTombstoneParams, perform_kv_clone_tombstone};
@@ -26,6 +26,7 @@ use nodedb_physical::physical_task::PhysicalTask;
 
 use super::copy_source::{clone_source_view, copy_source_key};
 use super::entry::CloneWriteOutcome;
+use super::kv_insert_prune::prune_skipped_batch_entries;
 use super::policy::{admit_kv_stored_body, target_write_predicate};
 use super::probes::{ProbeTarget, fetch_kv_source_value, fetch_kv_target_value};
 use super::util::{
@@ -39,6 +40,7 @@ enum KvInsertMode {
     Put,
     Insert,
     InsertIfAbsent,
+    UpdateIfPresent,
     Merge,
 }
 
@@ -52,11 +54,11 @@ impl KvInsertMode {
     }
 
     fn merges_stored_row(self) -> bool {
-        matches!(self, Self::Merge)
+        matches!(self, Self::Merge | Self::UpdateIfPresent)
     }
 
     fn overwrites_stored_row(self) -> bool {
-        matches!(self, Self::Put | Self::Merge)
+        matches!(self, Self::Put | Self::Merge | Self::UpdateIfPresent)
     }
 }
 
@@ -128,6 +130,7 @@ fn classify(plan: &PhysicalPlan) -> Option<ClassifiedKvInsert<'_>> {
                 KvBatchIntent::Put | KvBatchIntent::Upsert => KvInsertMode::Put,
                 KvBatchIntent::Insert => KvInsertMode::Insert,
                 KvBatchIntent::InsertIfAbsent => KvInsertMode::InsertIfAbsent,
+                KvBatchIntent::UpdateIfPresent => KvInsertMode::UpdateIfPresent,
                 KvBatchIntent::Merge { .. } => KvInsertMode::Merge,
             };
             Some(ClassifiedKvInsert {
@@ -152,66 +155,6 @@ fn duplicate_key_error(collection: &str, key: &[u8]) -> crate::Error {
         detail: format!(
             "duplicate key value '{key_display}' violates primary-key uniqueness on '{collection}'"
         ),
-    }
-}
-
-/// Remove entries skipped due to `InsertIfAbsent` on source-existing keys
-/// while preserving `surrogates` alignment, `rls_write_check`, and all other
-/// `BatchPut` fields.
-fn prune_skipped_batch_entries(plan: &mut PhysicalPlan, skip_indices: &HashSet<usize>) {
-    if skip_indices.is_empty() {
-        return;
-    }
-    if let PhysicalPlan::Kv(KvOp::BatchPut {
-        collection,
-        declared_columns,
-        entries,
-        entry_ttls_ms,
-        intent,
-        surrogates,
-        returning,
-        rls_filters,
-        rls_write_check,
-    }) = plan
-    {
-        let kept_entries: Vec<(Vec<u8>, Vec<u8>)> = entries
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| !skip_indices.contains(idx))
-            .map(|(_, entry)| entry.clone())
-            .collect();
-        let kept_entry_ttls_ms: Vec<u64> = if entry_ttls_ms.is_empty() {
-            Vec::new()
-        } else {
-            entry_ttls_ms
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| !skip_indices.contains(idx))
-                .map(|(_, ttl)| *ttl)
-                .collect()
-        };
-        let kept_surrogates: Vec<_> = if surrogates.is_empty() {
-            Vec::new()
-        } else {
-            surrogates
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| !skip_indices.contains(idx))
-                .map(|(_, s)| *s)
-                .collect()
-        };
-        let preserved_write_check: RlsWriteCheck = rls_write_check.clone();
-        *plan = PhysicalPlan::Kv(KvOp::BatchPut {
-            collection: collection.clone(),
-            declared_columns: declared_columns.clone(),
-            entries: kept_entries,
-            entry_ttls_ms: kept_entry_ttls_ms,
-            intent: intent.clone(),
-            surrogates: kept_surrogates,
-            returning: returning.clone(),
-            rls_filters: rls_filters.clone(),
-            rls_write_check: preserved_write_check,
-        });
     }
 }
 
@@ -268,6 +211,18 @@ pub(super) async fn intercept_kv_clone_insert(
         // Without a restricting write policy, preserve main's path so
         // `clone_write_suppresses_source_row::kv_insert_of_source_key_returns_one_row`
         // keeps overwriting source keys unconditionally.
+        // A conditional update decides against the source row, which only a
+        // write policy copies up. A tombstone would hide a row the write
+        // skips, so refuse instead.
+        if mode == KvInsertMode::UpdateIfPresent {
+            return Err(clone_write_requires_materialize(
+                state,
+                db_id,
+                &clone.coll_name,
+                clone_engine_name(&clone.desc),
+                "a conditional update of a shadowed clone needs a write policy to decide against the source row",
+            )?);
+        }
         for (key, _) in &owned_entries {
             let kv_key = String::from_utf8_lossy(key).into_owned();
             perform_kv_clone_tombstone(KvTombstoneParams {
@@ -388,7 +343,9 @@ pub(super) async fn intercept_kv_clone_insert(
                     skip_indices.insert(idx);
                     continue;
                 }
-                KvInsertMode::Put | KvInsertMode::Merge => unreachable!(),
+                KvInsertMode::Put | KvInsertMode::Merge | KvInsertMode::UpdateIfPresent => {
+                    unreachable!()
+                }
             }
         }
 
@@ -447,51 +404,4 @@ pub(super) async fn intercept_kv_clone_insert(
     }
 
     Ok(CloneWriteOutcome::Passthrough)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nodedb_physical::physical_plan::KvDeclaredColumns;
-    use nodedb_types::{DatabaseId, QualifiedCollection, Surrogate};
-
-    #[test]
-    fn prune_skipped_batch_entries_keeps_entry_ttls_ms_in_lockstep() {
-        let mut plan = PhysicalPlan::Kv(KvOp::BatchPut {
-            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
-            declared_columns: KvDeclaredColumns::none(),
-            entries: vec![
-                (b"k1".to_vec(), b"v1".to_vec()),
-                (b"k2".to_vec(), b"v2".to_vec()),
-                (b"k3".to_vec(), b"v3".to_vec()),
-            ],
-            entry_ttls_ms: vec![60_000, 0, 120_000],
-            intent: KvBatchIntent::InsertIfAbsent,
-            surrogates: vec![Surrogate::new(1), Surrogate::new(2), Surrogate::new(3)],
-            returning: None,
-            rls_filters: Vec::new(),
-            rls_write_check: RlsWriteCheck::NoPolicyApplies,
-        });
-        let skip = HashSet::from([0usize]);
-        prune_skipped_batch_entries(&mut plan, &skip);
-        match plan {
-            PhysicalPlan::Kv(KvOp::BatchPut {
-                entries,
-                entry_ttls_ms,
-                surrogates,
-                ..
-            }) => {
-                assert_eq!(
-                    entries,
-                    vec![
-                        (b"k2".to_vec(), b"v2".to_vec()),
-                        (b"k3".to_vec(), b"v3".to_vec()),
-                    ]
-                );
-                assert_eq!(entry_ttls_ms, vec![0, 120_000]);
-                assert_eq!(surrogates, vec![Surrogate::new(2), Surrogate::new(3)]);
-            }
-            other => panic!("expected BatchPut, got {other:?}"),
-        }
-    }
 }

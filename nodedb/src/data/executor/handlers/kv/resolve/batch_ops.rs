@@ -167,7 +167,10 @@ impl CoreLoop {
                     "inserted",
                     rows.iter().filter(|row| !row.updated()).count(),
                 )?,
-                KvBatchIntent::Upsert | KvBatchIntent::Insert | KvBatchIntent::InsertIfAbsent => {
+                KvBatchIntent::Upsert
+                | KvBatchIntent::Insert
+                | KvBatchIntent::InsertIfAbsent
+                | KvBatchIntent::UpdateIfPresent => {
                     response_codec::encode_affected(rows.len() as u64)
                 }
             },

@@ -19,6 +19,7 @@ mod entry;
 mod gate;
 mod kv;
 mod kv_insert;
+mod kv_insert_prune;
 mod policy;
 mod probes;
 mod util;

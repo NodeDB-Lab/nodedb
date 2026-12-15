@@ -41,6 +41,7 @@ fn classify_kv(op: &KvOp) -> (PlanKind, Option<&'static str>) {
         } => {
             let verb = match intent {
                 KvBatchIntent::Upsert => "UPSERT",
+                KvBatchIntent::UpdateIfPresent => "UPDATE",
                 KvBatchIntent::Put
                 | KvBatchIntent::Insert
                 | KvBatchIntent::InsertIfAbsent
@@ -85,7 +86,12 @@ fn classify_kv(op: &KvOp) -> (PlanKind, Option<&'static str>) {
         } => (PlanKind::DmlResultByOp, None),
 
         // Reports `{"affected": n}`. `FieldSet` is the keyed UPDATE.
-        KvOp::FieldSet { .. } | KvOp::PredicateUpdate { .. } => {
+        KvOp::FieldSet { .. }
+        | KvOp::PredicateUpdate { .. }
+        | KvOp::BatchPut {
+            intent: KvBatchIntent::UpdateIfPresent,
+            ..
+        } => {
             (PlanKind::DmlResult("UPDATE"), None)
         }
 

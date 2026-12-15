@@ -41,6 +41,8 @@ impl PlannedKvRow<'_> {
 /// - `Insert` refuses the whole batch with `unique_violation` on a stored or
 ///   repeated key.
 /// - `InsertIfAbsent` skips a stored or repeated key.
+/// - `UpdateIfPresent` skips an absent key and overwrites a stored one. A
+///   repeated key judges against the body its earlier row stored.
 /// - `Merge` stores the merge of its updates into the stored body, or the
 ///   entry when the key is absent. A repeated key merges into the body its
 ///   earlier row stored.
@@ -76,6 +78,12 @@ pub(in crate::data::executor) fn plan_kv_batch<'a>(
             }
             KvBatchIntent::InsertIfAbsent => {
                 if prior.is_some() {
+                    continue;
+                }
+                coerce_kv_body(value, declared)?
+            }
+            KvBatchIntent::UpdateIfPresent => {
+                if prior.is_none() {
                     continue;
                 }
                 coerce_kv_body(value, declared)?

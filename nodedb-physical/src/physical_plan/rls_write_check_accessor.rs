@@ -76,7 +76,8 @@ impl PhysicalPlan {
                     KvBatchIntent::Put
                     | KvBatchIntent::Upsert
                     | KvBatchIntent::Insert
-                    | KvBatchIntent::InsertIfAbsent,
+                    | KvBatchIntent::InsertIfAbsent
+                    | KvBatchIntent::UpdateIfPresent,
                 rls_write_check,
                 ..
             })

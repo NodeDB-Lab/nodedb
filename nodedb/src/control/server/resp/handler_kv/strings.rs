@@ -95,6 +95,9 @@ fn parse_set_options(cmd: &RespCommand) -> Result<SetOptions, RespValue> {
             }
         }
     }
+    if nx && xx {
+        return Err(RespValue::err("ERR syntax error: NX and XX are exclusive"));
+    }
     Ok(SetOptions { ttl_ms, nx, xx })
 }
 
@@ -115,37 +118,71 @@ pub(in crate::control::server::resp) async fn handle_set(
         Err(err) => return err,
     };
 
-    // NX/XX conditional write: check existence first.
-    if nx || xx {
-        let check = PhysicalPlan::Kv(KvOp::Get {
-            collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-            key: key.clone(),
-            rls_filters: Vec::new(),
-            surrogate_ceiling: None,
-            system_time: nodedb_types::SystemTimeScope::Current,
-        });
-        match dispatch_kv(state, session, check).await {
-            Ok(resp) => {
-                let exists = resp.status == Status::Ok && !resp.payload.is_empty();
-                if nx && exists {
-                    return RespValue::nil(); // NX: key already exists.
-                }
-                if xx && !exists {
-                    return RespValue::nil(); // XX: key doesn't exist.
-                }
-            }
-            Err(e) => return RespValue::from_error(&e),
-        }
-    }
-
     let surrogate = match resp_kv_surrogate(state, session, &key).await {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let plan = PhysicalPlan::Kv(KvOp::Put {
-        collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-        // Resolved from the catalog before the write is journaled.
-        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
+    let plan = set_plan(session, key, value, ttl_ms, surrogate, (nx, xx));
+    let conditional = nx || xx;
+
+    // A rejected write surfaces as the error it is, never as `OK`.
+    match dispatch_kv_write(state, session, plan)
+        .await
+        .and_then(payload_or_typed_error)
+    {
+        Ok(payload) if conditional => match payload_field_i64(&payload, "affected") {
+            Some(n) if n > 0 => RespValue::ok(),
+            Some(_) => RespValue::nil(),
+            None => RespValue::err("ERR conditional SET reply carries no affected count"),
+        },
+        Ok(_) => RespValue::ok(),
+        Err(e) => RespValue::from_error(&e),
+    }
+}
+
+/// The write one `SET` sends. `NX` and `XX` each decide against the stored
+/// key inside the single write, so concurrent callers never both pass.
+// Binding the surrogate before the conditional write costs one binding per
+// attempted key, as an SQL `ON CONFLICT DO NOTHING` does.
+fn set_plan(
+    session: &RespSession,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    ttl_ms: u64,
+    surrogate: nodedb_types::Surrogate,
+    (nx, xx): (bool, bool),
+) -> PhysicalPlan {
+    let collection = QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection);
+    // Resolved from the catalog before the write is journaled.
+    let declared_columns = nodedb_physical::physical_plan::KvDeclaredColumns::pending();
+    if nx {
+        return PhysicalPlan::Kv(KvOp::InsertIfAbsent {
+            collection,
+            declared_columns,
+            key,
+            value,
+            ttl_ms,
+            surrogate,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+    }
+    if xx {
+        return PhysicalPlan::Kv(KvOp::BatchPut {
+            collection,
+            declared_columns,
+            entries: vec![(key, value)],
+            entry_ttls_ms: vec![ttl_ms],
+            intent: nodedb_physical::physical_plan::KvBatchIntent::UpdateIfPresent,
+            surrogates: vec![surrogate],
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+    }
+    PhysicalPlan::Kv(KvOp::Put {
+        collection,
+        declared_columns,
         key,
         value,
         ttl_ms,
@@ -154,16 +191,7 @@ pub(in crate::control::server::resp) async fn handle_set(
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
-    });
-
-    // A rejected write surfaces as the error it is, never as `OK`.
-    match dispatch_kv_write(state, session, plan)
-        .await
-        .and_then(payload_or_typed_error)
-    {
-        Ok(_) => RespValue::ok(),
-        Err(e) => RespValue::from_error(&e),
-    }
+    })
 }
 
 pub(in crate::control::server::resp) async fn handle_del(
@@ -344,6 +372,49 @@ mod tests {
                 parts
             );
         }
+    }
+
+    #[test]
+    fn parse_set_options_refuses_nx_with_xx() {
+        for parts in [["SET", "k", "v", "NX", "XX"], ["SET", "k", "v", "xx", "nx"]] {
+            let cmd = make_cmd(&parts);
+            assert!(
+                matches!(parse_set_options(&cmd), Err(RespValue::Error(_))),
+                "expected syntax error for {:?}",
+                parts
+            );
+        }
+    }
+
+    #[test]
+    fn set_plan_selects_the_write_by_condition() {
+        use nodedb_physical::physical_plan::KvBatchIntent;
+        let session = RespSession::default();
+        let plan = |cond| {
+            set_plan(
+                &session,
+                b"k".to_vec(),
+                b"v".to_vec(),
+                0,
+                nodedb_types::Surrogate::new(1),
+                cond,
+            )
+        };
+        assert!(matches!(
+            plan((true, false)),
+            PhysicalPlan::Kv(KvOp::InsertIfAbsent { .. })
+        ));
+        assert!(matches!(
+            plan((false, true)),
+            PhysicalPlan::Kv(KvOp::BatchPut {
+                intent: KvBatchIntent::UpdateIfPresent,
+                ..
+            })
+        ));
+        assert!(matches!(
+            plan((false, false)),
+            PhysicalPlan::Kv(KvOp::Put { .. })
+        ));
     }
 
     #[tokio::test]

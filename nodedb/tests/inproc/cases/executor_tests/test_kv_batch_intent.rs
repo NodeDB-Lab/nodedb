@@ -158,3 +158,46 @@ fn an_upsert_batch_overwrites_and_counts_every_row() {
     let b = send_ok(&mut ctx.core, &mut ctx.tx, &mut ctx.rx, get(b"b"));
     assert_eq!(b, b"2");
 }
+
+/// An `UpdateIfPresent` batch skips an absent key, overwrites a stored one,
+/// and counts only the rows it wrote.
+#[test]
+fn an_update_if_present_batch_writes_only_stored_keys() {
+    let mut ctx = make_ctx();
+    send_ok(
+        &mut ctx.core,
+        &mut ctx.tx,
+        &mut ctx.rx,
+        batch(KvBatchIntent::Insert, &[(b"b", b"old")]),
+    );
+
+    let payload = send_ok(
+        &mut ctx.core,
+        &mut ctx.tx,
+        &mut ctx.rx,
+        batch(
+            KvBatchIntent::UpdateIfPresent,
+            &[(b"a", b"1"), (b"b", b"2"), (b"a", b"3")],
+        ),
+    );
+    assert_eq!(payload_value(&payload)["affected"], 1);
+
+    assert_absent(&mut ctx, b"a");
+    let b = send_ok(&mut ctx.core, &mut ctx.tx, &mut ctx.rx, get(b"b"));
+    assert_eq!(b, b"2");
+}
+
+/// An `UpdateIfPresent` batch over no stored key writes nothing and
+/// reports zero rows.
+#[test]
+fn an_update_if_present_batch_over_an_absent_key_reports_zero() {
+    let mut ctx = make_ctx();
+    let payload = send_ok(
+        &mut ctx.core,
+        &mut ctx.tx,
+        &mut ctx.rx,
+        batch(KvBatchIntent::UpdateIfPresent, &[(b"k", b"1")]),
+    );
+    assert_eq!(payload_value(&payload)["affected"], 0);
+    assert_absent(&mut ctx, b"k");
+}
