@@ -262,7 +262,7 @@ pub async fn unlock_with_key(
         Some(identity.tenant_id),
         "EMERGENCY UNLOCK WITH KEY",
     )?;
-    if info.persistent {
+    if super::emergency_ddl::lockdown_row_stored(state) {
         propose_and_apply_async(state, &CatalogEntry::ClearEmergencyLockdown).await?;
     }
     emergency.unlock();

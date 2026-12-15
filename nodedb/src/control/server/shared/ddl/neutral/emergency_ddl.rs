@@ -199,21 +199,7 @@ pub async fn emergency_unlock(
         Some(identity.tenant_id),
         "EMERGENCY UNLOCK",
     )?;
-    // A persisted lockdown is a catalog row. The clear reaches every node.
-    // After a one-boot override the node is open but the row remains, so the
-    // row decides, not the in-memory state.
-    let row_stored = state
-        .credentials
-        .catalog()
-        .load_emergency_lockdown()
-        .map(|row| row.is_some())
-        .unwrap_or(true);
-    if row_stored
-        || state
-            .emergency
-            .lockdown_info()
-            .is_some_and(|info| info.persistent)
-    {
+    if lockdown_row_stored(state) {
         propose_and_apply_async(state, &CatalogEntry::ClearEmergencyLockdown).await?;
     }
     state.emergency.unlock();
@@ -226,6 +212,23 @@ pub async fn emergency_unlock(
     );
 
     Ok(status("EMERGENCY UNLOCK"))
+}
+
+/// A persisted lockdown is a catalog row, and a clear of it reaches every
+/// node. After a one-boot override the node is open but the row remains, and a
+/// transient re-issue leaves it in place, so the row decides, not the
+/// in-memory state. An unreadable catalog counts as stored.
+pub(super) fn lockdown_row_stored(state: &SharedState) -> bool {
+    state
+        .credentials
+        .catalog()
+        .load_emergency_lockdown()
+        .map(|row| row.is_some())
+        .unwrap_or(true)
+        || state
+            .emergency
+            .lockdown_info()
+            .is_some_and(|info| info.persistent)
 }
 
 /// BLACKLIST AUTH USERS WHERE email LIKE '%@compromised.com' [WITH KILL SESSIONS]
