@@ -42,7 +42,11 @@ impl Scheduler {
                 highest_seen,
             );
         }
-        if self.cut_floors.receive(hlc, highest_seen) {
+        // The sequencer records the marker's epoch instant before it delivers
+        // the marker. A marker the registry no longer keeps has none: its
+        // floor then stays apart from the others until a later marker folds.
+        let instant = self.shared.calvin.cuts.instant(hlc).flatten();
+        if self.cut_floors.receive(hlc, highest_seen, instant) {
             self.shared.calvin.cuts.note_passed(self.vshard_id, hlc);
         }
         self.report_passed_cuts();
