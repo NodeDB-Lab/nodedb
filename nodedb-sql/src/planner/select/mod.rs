@@ -18,6 +18,7 @@ mod entry;
 mod entry_ann;
 mod grouped_distinct;
 mod grouped_scalars;
+mod grouped_windows;
 pub mod helpers;
 mod joined_windows;
 mod lateral_from;
