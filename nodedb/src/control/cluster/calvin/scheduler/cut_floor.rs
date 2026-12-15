@@ -21,6 +21,12 @@ use super::recovery::NOT_YET_APPLIED_EPOCH;
 /// on the nanosecond HLC scale.
 const NANOS_PER_MILLI: u64 = 1_000_000;
 
+/// The furthest a marker floor can lead the instant of the epoch it raises.
+/// A marker is a wall time, so a floor further ahead is no time at all: the
+/// epoch keeps its own instant instead of an unbounded stamp. Both values are
+/// replicated, so every replica takes the same choice.
+const MAX_FLOOR_LEAD_NS: u64 = 60_000_000_000;
+
 /// A marker whose floor applies to the epochs above `through`.
 #[derive(Debug, Clone, Copy)]
 struct Marker {
@@ -74,11 +80,24 @@ impl CutFloors {
         let created = u64::try_from(epoch_system_ms)
             .unwrap_or(0)
             .saturating_mul(NANOS_PER_MILLI);
-        self.markers
+        let floor = self
+            .markers
             .iter()
             .filter(|marker| marker.through < epoch)
             .map(|marker| marker.floor)
-            .fold(created.max(self.base), u64::max)
+            .fold(self.base, u64::max);
+        // An epoch with no instant keeps every floor.
+        if created > 0 && floor > created.saturating_add(MAX_FLOOR_LEAD_NS) {
+            tracing::warn!(
+                epoch,
+                floor,
+                created,
+                "calvin scheduler: a cut marker floor is no wall time; \
+                 the transaction keeps its epoch instant"
+            );
+            return created;
+        }
+        created.max(floor)
     }
 
     /// Take every waiting marker whose epochs are fully applied, given the
@@ -134,6 +153,24 @@ mod tests {
             floors.commit_hlc(8, 9_000),
             9_000 * NANOS_PER_MILLI,
             "a later creation instant stands"
+        );
+    }
+
+    #[test]
+    fn a_floor_far_past_the_epoch_instant_does_not_stamp_the_transaction() {
+        let mut floors = CutFloors::default();
+        floors.receive(5_000_000_000, Some(3));
+        floors.receive(17_000_000_000_000_000_000, Some(5));
+        let created_ms = 1_797_000_000_000;
+        assert_eq!(
+            floors.commit_hlc(6, created_ms),
+            created_ms as u64 * NANOS_PER_MILLI,
+            "the far floor is dropped and the epoch keeps its instant"
+        );
+        assert_eq!(
+            floors.commit_hlc(4, 1),
+            5_000_000_001,
+            "a floor near the epoch instant still stamps"
         );
     }
 
