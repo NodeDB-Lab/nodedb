@@ -321,9 +321,7 @@ pub(super) async fn collect_classify_and_finish(
         // clock, so a later backup here stamps a newer watermark.
         if let Some(mark) = &user_write {
             if restore_write {
-                shared
-                    .hlc_clock
-                    .update(nodedb_types::Hlc::new(mark.commit_hlc, 0));
+                fold_restore_commit_hlc(&shared.hlc_clock, mark.commit_hlc);
             } else {
                 shared.advance_tenant_write_hlc(
                     tenant_id.as_u64(),
@@ -342,6 +340,24 @@ pub(super) async fn collect_classify_and_finish(
     })
 }
 
+/// Fold the commit HLC of a write RESTORE re-issued into `clock`, unless it
+/// leads the wall clock past the accepted skew. A stamp that far ahead is no
+/// commit time, and the clock would keep it for good. Returns whether it
+/// folded.
+fn fold_restore_commit_hlc(clock: &nodedb_types::HlcClock, commit_hlc: u64) -> bool {
+    match clock.update_checked(nodedb_types::Hlc::new(commit_hlc, 0)) {
+        Ok(_) => true,
+        Err(skew) => {
+            tracing::warn!(
+                %skew,
+                "restore: a re-issued write's commit HLC leads the wall clock; \
+                 it does not move this node's clock"
+            );
+            false
+        }
+    }
+}
+
 /// Await WAL durability through `lsn` and record the wait against `database_id`.
 async fn wait_durable_timed(
     shared: &SharedState,
@@ -355,4 +371,29 @@ async fn wait_durable_timed(
         .database_metrics
         .observe_wal_commit(database_id, micros);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold_restore_commit_hlc;
+
+    #[test]
+    fn a_restore_stamp_far_past_the_wall_leaves_the_clock() {
+        let clock = nodedb_types::HlcClock::new();
+        let before = clock.now();
+        assert!(!fold_restore_commit_hlc(&clock, 17_000_000_000_000_000_000));
+        assert!(
+            clock.peek().wall_ns < 17_000_000_000_000_000_000,
+            "the clock took a stamp that is no wall time"
+        );
+        assert!(clock.peek() >= before);
+    }
+
+    #[test]
+    fn a_restore_stamp_near_the_wall_moves_the_clock() {
+        let clock = nodedb_types::HlcClock::new();
+        let stamp = nodedb_types::wall_now_ns().saturating_add(1_000_000_000);
+        assert!(fold_restore_commit_hlc(&clock, stamp));
+        assert!(clock.peek().wall_ns >= stamp);
+    }
 }
