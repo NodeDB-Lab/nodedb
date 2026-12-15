@@ -65,7 +65,7 @@ pub async fn break_glass_unlock(
             )),
         };
     };
-    if !ip.is_loopback() && transport.security() == TransportSecurity::Cleartext {
+    if !peer_is_loopback(ip) && transport.security() == TransportSecurity::Cleartext {
         return Err(ApiError::HttpStatus(
             403,
             "break-glass needs TLS from a non-loopback peer. Use https.".into(),
@@ -91,5 +91,24 @@ pub async fn break_glass_unlock(
                 "replicated": released.replicated,
             })))
         }
+    }
+}
+
+/// Whether `ip` is a loopback peer. A dual-stack socket reports an IPv4
+/// loopback peer as `::ffff:127.0.0.1`.
+fn peer_is_loopback(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::peer_is_loopback;
+
+    #[test]
+    fn a_mapped_ipv4_loopback_is_loopback() {
+        assert!(peer_is_loopback("127.0.0.1".parse().unwrap()));
+        assert!(peer_is_loopback("::1".parse().unwrap()));
+        assert!(peer_is_loopback("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!peer_is_loopback("::ffff:10.0.0.1".parse().unwrap()));
     }
 }

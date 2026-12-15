@@ -129,13 +129,13 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("EMERGENCY LOCKDOWN") {
         return Some(Arm::EmergencyLockdown);
     }
-    if upper == "EMERGENCY SET RECOVERY KEY" {
+    if words_are(upper, &["EMERGENCY", "SET", "RECOVERY", "KEY"]) {
         return Some(Arm::EmergencySetRecoveryKey);
     }
     if upper.starts_with("EMERGENCY UNLOCK") {
         return Some(Arm::EmergencyUnlock);
     }
-    if upper == "SHOW EMERGENCY" {
+    if words_are(upper, &["SHOW", "EMERGENCY"]) {
         return Some(Arm::ShowEmergency);
     }
     if upper.starts_with("BLACKLIST AUTH USERS WHERE") {
@@ -145,6 +145,12 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
         return Some(Arm::AlterSystem);
     }
     None
+}
+
+/// Whether `upper` holds exactly the keywords `expected`, whatever whitespace
+/// separates them.
+fn words_are(upper: &str, expected: &[&str]) -> bool {
+    upper.split_whitespace().eq(expected.iter().copied())
 }
 
 fn is_alter_tenant_in_database(sql: &str) -> bool {
@@ -246,4 +252,29 @@ pub(super) async fn try_string(
         Arm::BulkBlacklist => emergency_ddl::bulk_blacklist(state, identity, &parts).await,
         Arm::AlterSystem => system_ddl::alter_system(state, identity, &parts),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exact_statement_matches_with_any_whitespace() {
+        for sql in ["SHOW  EMERGENCY", "SHOW\tEMERGENCY", " SHOW EMERGENCY "] {
+            assert!(
+                matches!(classify(sql, sql), Some(Arm::ShowEmergency)),
+                "{sql:?}"
+            );
+        }
+        let set = "EMERGENCY  SET RECOVERY\nKEY";
+        assert!(matches!(
+            classify(set, set),
+            Some(Arm::EmergencySetRecoveryKey)
+        ));
+        let longer = "SHOW EMERGENCY NOW";
+        assert!(!matches!(
+            classify(longer, longer),
+            Some(Arm::ShowEmergency)
+        ));
+    }
 }
