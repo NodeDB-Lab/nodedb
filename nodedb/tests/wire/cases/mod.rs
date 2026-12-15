@@ -153,6 +153,7 @@ mod dml_returning_vector;
 mod dml_write_rls_deferred_ops;
 mod dml_write_row_level_security;
 mod document_bitemporal_audit_deletes;
+mod document_edge_identity;
 mod drop_collection_graph_532;
 mod drop_collection_vector_meta_586;
 mod drop_consumer_group_if_exists;
