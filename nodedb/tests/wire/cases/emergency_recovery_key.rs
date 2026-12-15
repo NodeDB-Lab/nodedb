@@ -326,3 +326,30 @@ async fn a_lockdown_set_by_both_superusers_can_still_be_lifted_with_the_key() {
     handle.abort();
     assert!(!locked(&server).await);
 }
+
+/// A transient re-issue over a stored lockdown leaves the row in place. The
+/// key unlock must clear that row, or the node boots locked again with the key
+/// already spent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_unlock_clears_a_stored_row_after_a_transient_reissue() {
+    let server = TestServer::start_with_emergency(KEYED).await;
+    let key = set_key(&server).await;
+    lock(&server).await;
+    server
+        .exec("EMERGENCY LOCKDOWN REASON 'again' TRANSIENT")
+        .await
+        .expect("a transient lockdown replaces the persisted one in memory");
+    server
+        .exec(&format!("EMERGENCY UNLOCK WITH KEY '{key}'"))
+        .await
+        .expect("the key unlocks");
+    assert!(!locked(&server).await);
+
+    let (server, dir) = server.take_dir();
+    server.graceful_shutdown().await;
+    let (server, _dir) = TestServer::open_on_path_with_emergency(dir, KEYED).await;
+    assert!(
+        !locked(&server).await,
+        "the stored lockdown row came back after a restart"
+    );
+}
