@@ -7,6 +7,10 @@
 //! mutations, ISO-8601 expiry parsing, session-invalidation reasons,
 //! default-database resolution, catalog propose, and `audit_record` run here.
 //! The result is [`DdlResult`] / [`DdlError`].
+//!
+//! Every op writes the whole user record. The record is built under the DDL
+//! preparation lock from the user read there, and the superuser-target check
+//! runs again on that read, so a concurrent change to the user is kept.
 
 use nodedb_sql::ddl_ast::AlterUserOp;
 
@@ -21,8 +25,10 @@ use super::super::auth_support::{
     require_superuser_for_target, require_tenant_admin, status,
 };
 use super::super::role_checks::{
-    ensure_another_active_superuser, visible_user_in, visible_user_in_or_missing,
+    check_user_roles, confirm_user_roles, ensure_another_active_superuser, visible_user_in,
+    visible_user_in_or_missing,
 };
+use super::super::user_propose::{ProposedUser, propose_user_mutation};
 use super::iso8601::parse_iso8601_to_unix;
 
 fn is_admin_identity(identity: &AuthenticatedIdentity) -> bool {
@@ -91,13 +97,24 @@ pub async fn alter_user(
                     "password must be a non-empty single-quoted string",
                 ));
             }
-            let base = resolve_self_or_admin_target(state, identity, username)?;
-            let stored = state
+            let target = resolve_self_or_admin_target(state, identity, username)?;
+            // The password hash is built before the DDL preparation lock. It is
+            // built again under the lock only when the user changed in between.
+            let prepared = state
                 .credentials
-                .prepare_user_update_from(base, Some(password.as_str()), None)
+                .prepare_user_update_from(target.clone(), Some(password.as_str()), None)
                 .map_err(|e| DdlError::from_error(&e))?;
             // Password change — no role/access change; no invalidation.
-            propose_and_install(state, stored).await?;
+            propose_alter(state, identity, &target, |base| {
+                if base == target {
+                    return Ok(prepared);
+                }
+                state
+                    .credentials
+                    .prepare_user_update_from(base, Some(password.as_str()), None)
+                    .map_err(|e| DdlError::from_error(&e))
+            })
+            .await?;
 
             state.audit_record(
                 AuditEvent::PrivilegeChange,
@@ -115,25 +132,20 @@ pub async fn alter_user(
             }
             let parsed_role: Role = parse_role(role);
             require_superuser_for_role(identity, &parsed_role)?;
-            let base = visible_user_in_or_missing(state, identity, username)?;
-            if is_own_account(identity, base.user_id, &base.username) && !identity.is_superuser {
+            let target = visible_user_in_or_missing(state, identity, username)?;
+            if is_own_account(identity, target.user_id, &target.username) && !identity.is_superuser
+            {
                 return Err(DdlError::new("42501", "cannot change your own role"));
             }
-            require_superuser_for_target(identity, &base, "alter")?;
-            if is_stored_superuser(&base) && !is_superuser_role(&parsed_role) {
-                ensure_another_active_superuser(state, username, "demote")?;
-            }
-            let tenant_id = crate::types::TenantId::new(base.tenant_id);
+            require_superuser_for_target(identity, &target, "alter")?;
             let new_roles = vec![parsed_role.clone()];
-            super::super::role_checks::check_user_roles(state, &new_roles, tenant_id)?;
-            let stored = state
-                .credentials
-                .prepare_user_update_from(base, None, Some(new_roles.clone()))
-                .map_err(|e| DdlError::from_error(&e))?;
-            if propose_and_install(state, stored).await? {
-                super::super::role_checks::confirm_user_roles(
-                    state, username, &new_roles, tenant_id,
-                )?;
+            let proposed = propose_alter(state, identity, &target, |base| {
+                set_role_plan(state, base, &new_roles)
+            })
+            .await?;
+            if proposed.applied {
+                let tenant_id = crate::types::TenantId::new(proposed.stored.tenant_id);
+                confirm_user_roles(state, username, &new_roles, tenant_id)?;
             }
 
             state.audit_record(
@@ -146,11 +158,14 @@ pub async fn alter_user(
         }
 
         AlterUserOp::MustChangePassword => {
-            let base = resolve_admin_target(state, identity, username, "set must_change_password")?;
-            let stored = state
-                .credentials
-                .prepare_set_must_change_password_from(base, true);
-            propose_and_install(state, stored).await?;
+            let target =
+                resolve_admin_target(state, identity, username, "set must_change_password")?;
+            propose_alter(state, identity, &target, |base| {
+                Ok(state
+                    .credentials
+                    .prepare_set_must_change_password_from(base, true))
+            })
+            .await?;
 
             state.audit_record(
                 AuditEvent::PrivilegeChange,
@@ -162,11 +177,13 @@ pub async fn alter_user(
         }
 
         AlterUserOp::PasswordNeverExpires => {
-            let base = resolve_admin_target(state, identity, username, "set password expiry")?;
-            let stored = state
-                .credentials
-                .prepare_set_password_expires_at_from(base, 0);
-            propose_and_install(state, stored).await?;
+            let target = resolve_admin_target(state, identity, username, "set password expiry")?;
+            propose_alter(state, identity, &target, |base| {
+                Ok(state
+                    .credentials
+                    .prepare_set_password_expires_at_from(base, 0))
+            })
+            .await?;
 
             state.audit_record(
                 AuditEvent::PrivilegeChange,
@@ -185,11 +202,13 @@ pub async fn alter_user(
                     format!("invalid ISO-8601 datetime '{iso8601}': {e}"),
                 )
             })?;
-            let base = resolve_admin_target(state, identity, username, "set password expiry")?;
-            let stored = state
-                .credentials
-                .prepare_set_password_expires_at_from(base, expires_at);
-            propose_and_install(state, stored).await?;
+            let target = resolve_admin_target(state, identity, username, "set password expiry")?;
+            propose_alter(state, identity, &target, |base| {
+                Ok(state
+                    .credentials
+                    .prepare_set_password_expires_at_from(base, expires_at))
+            })
+            .await?;
 
             state.audit_record(
                 AuditEvent::PrivilegeChange,
@@ -209,11 +228,13 @@ pub async fn alter_user(
                 ));
             }
             let expires_at = crate::control::security::time::now_secs() + (*days as u64) * 86400;
-            let base = resolve_admin_target(state, identity, username, "set password expiry")?;
-            let stored = state
-                .credentials
-                .prepare_set_password_expires_at_from(base, expires_at);
-            propose_and_install(state, stored).await?;
+            let target = resolve_admin_target(state, identity, username, "set password expiry")?;
+            propose_alter(state, identity, &target, |base| {
+                Ok(state
+                    .credentials
+                    .prepare_set_password_expires_at_from(base, expires_at))
+            })
+            .await?;
 
             state.audit_record(
                 AuditEvent::PrivilegeChange,
@@ -226,7 +247,7 @@ pub async fn alter_user(
 
         AlterUserOp::SetDefaultDatabase { db_name } => {
             // Users can set their own default database; admin can set for others.
-            let base = resolve_self_or_admin_target(state, identity, username)?;
+            let target = resolve_self_or_admin_target(state, identity, username)?;
             if db_name.is_empty() {
                 return Err(DdlError::new(
                     "42601",
@@ -241,10 +262,12 @@ pub async fn alter_user(
                 .ok_or_else(|| {
                     DdlError::new("42704", format!("database '{db_name}' does not exist"))
                 })?;
-            let stored = state
-                .credentials
-                .prepare_set_default_database_from(base, db_id.as_u64());
-            propose_and_install(state, stored).await?;
+            propose_alter(state, identity, &target, |base| {
+                Ok(state
+                    .credentials
+                    .prepare_set_default_database_from(base, db_id.as_u64()))
+            })
+            .await?;
 
             state.audit_record(
                 AuditEvent::PrivilegeChange,
@@ -257,18 +280,46 @@ pub async fn alter_user(
     }
 }
 
-/// Propose a `StoredUser`. Returns whether the entry applied on this node,
-/// through the metadata group or directly without one. The apply installs
-/// the user and notifies its sessions through `post_apply::user::put`.
-async fn propose_and_install(
+/// `base` holding exactly `new_roles`. Runs on the record read under the
+/// DDL preparation lock, so the last-superuser and role checks see the state
+/// the entry commits against.
+fn set_role_plan(
     state: &SharedState,
-    stored: crate::control::security::catalog::StoredUser,
-) -> Result<bool, DdlError> {
-    let entry = crate::control::catalog_entry::CatalogEntry::PutUser(Box::new(stored));
-    let outcome = crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    Ok(outcome.is_durable())
+    base: StoredUser,
+    new_roles: &[Role],
+) -> Result<StoredUser, DdlError> {
+    if is_stored_superuser(&base) && !new_roles.iter().any(is_superuser_role) {
+        ensure_another_active_superuser(state, &base.username, "demote")?;
+    }
+    check_user_roles(
+        state,
+        new_roles,
+        crate::types::TenantId::new(base.tenant_id),
+    )?;
+    state
+        .credentials
+        .prepare_user_update_from(base, None, Some(new_roles.to_vec()))
+        .map_err(|e| DdlError::from_error(&e))
+}
+
+/// Rewrite `target` with `build` under the DDL preparation lock. `build`
+/// gets the user read there, after the superuser-target check passes on it.
+/// The apply installs the user and notifies its sessions through
+/// `post_apply::user::put`.
+async fn propose_alter<F>(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    target: &StoredUser,
+    build: F,
+) -> Result<ProposedUser, DdlError>
+where
+    F: FnOnce(StoredUser) -> Result<StoredUser, DdlError>,
+{
+    propose_user_mutation(state, target, |base| {
+        require_superuser_for_target(identity, base, "alter")?;
+        build(base.clone())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -301,6 +352,41 @@ mod tests {
             None,
             DatabaseSet::All,
         )
+    }
+
+    #[test]
+    fn set_role_plan_replaces_the_roles_of_the_base_it_gets() {
+        let (state, _dir) = test_state();
+        state
+            .credentials
+            .create_user(
+                "u",
+                "strong-secret-pw-123",
+                TenantId::new(1),
+                vec![Role::ReadOnly, Role::Custom("r1".into())],
+            )
+            .expect("seed u");
+        let base = state.credentials.stored_user("u").expect("u exists");
+        let stored = set_role_plan(&state, base, &[Role::ReadWrite]).expect("set role");
+        assert_eq!(stored.roles, vec!["readwrite".to_string()]);
+    }
+
+    #[test]
+    fn set_role_plan_refuses_a_role_undefined_when_it_runs() {
+        let (state, _dir) = test_state();
+        state
+            .credentials
+            .create_user(
+                "u",
+                "strong-secret-pw-123",
+                TenantId::new(1),
+                vec![Role::ReadOnly],
+            )
+            .expect("seed u");
+        let base = state.credentials.stored_user("u").expect("u exists");
+        let err = set_role_plan(&state, base, &[Role::Custom("gone".into())])
+            .expect_err("undefined role");
+        assert_eq!(err.sqlstate, "42704");
     }
 
     #[tokio::test]
