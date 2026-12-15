@@ -312,6 +312,13 @@ impl SyncSession {
         let (Some(state), Some(identity)) = (shared, self.identity.as_ref()) else {
             return Ok(());
         };
+        // A lockdown refuses the handshake before it moves fencing or signing
+        // key state, as it refuses every later frame.
+        crate::control::server::session_auth::check_lockdown(
+            state,
+            identity,
+            &self.device_metadata.remote_addr,
+        )?;
         let binding = bind_session(
             state,
             SessionBindRequest {
@@ -507,6 +514,46 @@ mod tests {
         assert!(!ack.success);
         assert!(ack.error.is_some());
         assert!(!session.authenticated);
+    }
+
+    /// A lockdown refuses a handshake that is not a superuser's before the
+    /// session binds or moves fencing state. A superuser still binds.
+    #[test]
+    fn a_lockdown_refuses_the_handshake_of_a_regular_user() {
+        use crate::control::security::identity::{AuthMethod, Role};
+        let (state, _dir) = trust_state();
+        state
+            .credentials
+            .create_user(
+                "alice",
+                "pw",
+                crate::types::TenantId::new(1),
+                vec![Role::ReadWrite],
+            )
+            .expect("create alice");
+        let alice = state
+            .credentials
+            .to_identity("alice", AuthMethod::CleartextPassword)
+            .expect("alice identity");
+
+        let mut open = SyncSession::new("open".into());
+        open.identity = Some(alice.clone());
+        open.bind_identity(Some(&state))
+            .expect("a regular user binds while the node is open");
+
+        state.emergency.lockdown("drill");
+        let mut session = SyncSession::new("locked".into());
+        session.identity = Some(alice);
+        assert!(session.bind_identity(Some(&state)).is_err());
+        assert!(session.binding.is_none());
+
+        let superuser = crate::control::server::session_auth::configured_trust_identity(&state)
+            .expect("trust superuser");
+        assert!(superuser.is_superuser);
+        session.identity = Some(superuser);
+        session
+            .bind_identity(Some(&state))
+            .expect("a superuser binds during a lockdown");
     }
 
     /// A killed or refused bind reaches the client as a failed handshake, with
