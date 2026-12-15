@@ -49,43 +49,28 @@ pub async fn emergency_lockdown(
         return Err(err("42501", "permission denied: requires superuser"));
     }
 
-    // Two-party approval applies while two eligible superusers exist. With
-    // fewer, the lockdown runs with one and the audit record says so.
-    let census = census(state);
-    let two_party =
-        state.emergency.requires_two_party("EMERGENCY LOCKDOWN") && two_party_applies(&census);
-    let mut set_by = identity.username.clone();
-    if two_party {
-        if state.emergency.two_person_enrolled() && !census.is_eligible(&identity.username) {
-            return Err(err(
-                "42501",
-                "this superuser is still pending and cannot start a two-party lockdown yet",
-            ));
-        }
-        if state
-            .emergency
-            .submit_two_party_approval("EMERGENCY LOCKDOWN", &identity.username)
-        {
-            return Err(err(
-                "42000",
-                "two-party authorization required: waiting for second admin approval",
-            ));
-        }
-        // Both approvers set the lockdown, so neither can use the key alone.
-        if let Some(first) = state
-            .emergency
-            .take_two_party_first_approver("EMERGENCY LOCKDOWN")
-        {
-            set_by = format!("{set_by},{first}");
-        }
-    }
-
     let (persist, parts) = split_lockdown_mode(parts, state.emergency.default_persist());
     let reason = parts
         .iter()
         .position(|p| p.to_uppercase() == "REASON")
         .map(|i| parts[i + 1..].join(" ").trim_matches('\'').to_string())
         .unwrap_or_else(|| "no reason provided".into());
+
+    // The second approver confirms this exact lockdown: its mode and reason.
+    // The reason goes in as hex, so the approval key's case folding cannot
+    // merge two reasons that differ only in case.
+    let reason_hex: String = reason.bytes().map(|b| format!("{b:02x}")).collect();
+    let approval = format!(
+        "EMERGENCY LOCKDOWN|{}|{reason_hex}",
+        if persist { "PERSIST" } else { "TRANSIENT" }
+    );
+    let gate = two_party_gate(state, identity, "EMERGENCY LOCKDOWN", &approval)?;
+    let two_party = gate.applied;
+    // Both approvers set the lockdown, so neither can use the key alone.
+    let set_by = match gate.first_approver {
+        Some(first) => format!("{},{first}", identity.username),
+        None => identity.username.clone(),
+    };
 
     if persist {
         let set_at_ms = std::time::SystemTime::now()
@@ -141,6 +126,52 @@ pub async fn emergency_lockdown(
     Ok(status("EMERGENCY LOCKDOWN"))
 }
 
+/// The outcome of a satisfied or skipped two-party check.
+struct TwoPartyGate {
+    /// Whether two approvers were required and both approved.
+    applied: bool,
+    /// The approver who started the approval, when one applied.
+    first_approver: Option<String>,
+}
+
+/// Two-party approval for `operation`, keyed by `approval`: the operation with
+/// the parameters both approvers confirm. It applies when `operation` is listed
+/// in `two_party_require_for` and two eligible superusers exist. With fewer,
+/// the operation runs with one. A first approval returns `42000` and waits.
+fn two_party_gate(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    operation: &str,
+    approval: &str,
+) -> Result<TwoPartyGate, DdlError> {
+    let census = census(state);
+    if !(state.emergency.requires_two_party(operation) && two_party_applies(&census)) {
+        return Ok(TwoPartyGate {
+            applied: false,
+            first_approver: None,
+        });
+    }
+    if state.emergency.two_person_enrolled() && !census.is_eligible(&identity.username) {
+        return Err(err(
+            "42501",
+            format!("this superuser is still pending and cannot approve {operation} yet"),
+        ));
+    }
+    if state
+        .emergency
+        .submit_two_party_approval(approval, &identity.username)
+    {
+        return Err(err(
+            "42000",
+            "two-party authorization required: waiting for second admin approval",
+        ));
+    }
+    Ok(TwoPartyGate {
+        applied: true,
+        first_approver: state.emergency.take_two_party_first_approver(approval),
+    })
+}
+
 /// Split a trailing `PERSIST` or `TRANSIENT` off the statement words.
 /// A statement with neither takes `default_persist`, the `[emergency]
 /// lockdown_default_mode`.
@@ -190,6 +221,7 @@ pub async fn emergency_unlock(
             "this node needs the recovery key to unlock: run EMERGENCY UNLOCK WITH KEY '<key>'",
         ));
     }
+    two_party_gate(state, identity, "EMERGENCY UNLOCK", "EMERGENCY UNLOCK")?;
 
     // An unlock restores access, so its record comes first.
     // A lockdown removes access, so it runs even when the audit log is down.

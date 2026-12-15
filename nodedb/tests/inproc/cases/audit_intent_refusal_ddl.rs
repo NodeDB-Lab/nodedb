@@ -224,8 +224,8 @@ async fn a_failed_record_refuses_an_unlock_and_a_delegation_but_not_a_lockdown()
     server
         .shared
         .emergency
-        .submit_two_party_approval("EMERGENCY LOCKDOWN", "first_admin");
-    exec(&server, "EMERGENCY LOCKDOWN REASON 'outage'").await;
+        .submit_two_party_approval("EMERGENCY LOCKDOWN|PERSIST|6f7574616765", "first_admin");
+    exec(&server, "EMERGENCY LOCKDOWN REASON 'outage' PERSIST").await;
     assert!(server.shared.emergency.is_locked_down());
     assert_refused(&server, "EMERGENCY UNLOCK").await;
     assert!(

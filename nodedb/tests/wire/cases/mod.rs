@@ -165,6 +165,7 @@ mod emergency_lockdown_engines;
 mod emergency_lockdown_persistence;
 mod emergency_lockdown_refuses_users;
 mod emergency_recovery_key;
+mod emergency_two_party_unlock;
 mod emergency_two_person;
 mod enforcement_balanced;
 mod enforcement_period_lock;
