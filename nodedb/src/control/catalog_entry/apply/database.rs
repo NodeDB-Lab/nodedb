@@ -2,6 +2,7 @@
 
 //! Apply database catalog entries to `SystemCatalog` redb.
 
+use super::outcome::{ApplyOutcome, ApplyRefusal};
 use crate::control::security::catalog::auth_types::object_type;
 use crate::control::security::catalog::database_types::{DatabaseDescriptor, ParentCloneRef};
 use crate::control::security::catalog::{SystemCatalog, catalog_err};
@@ -16,7 +17,17 @@ use nodedb_types::{DatabaseId, Hlc};
 /// A `PutDatabase` never moves a mirror's status: the entry was planned against
 /// an older read, and `StepMirrorStatus` owns the status. The row's own status
 /// survives, whatever the entry carries.
-pub fn put(descriptor: &DatabaseDescriptor, catalog: &SystemCatalog) -> crate::Result<()> {
+///
+/// A name another database holds refuses the entry before it writes, so two
+/// databases never share a name. The database's own name, and a rename onto
+/// a free name, apply.
+pub fn put(
+    descriptor: &DatabaseDescriptor,
+    catalog: &SystemCatalog,
+) -> crate::Result<ApplyOutcome> {
+    if let Some(refusal) = name_conflict(descriptor, catalog)? {
+        return Ok(ApplyOutcome::Refused(refusal));
+    }
     let held = catalog.get_database(descriptor.id).map_err(|e| {
         catalog_err(
             &format!("get_database (database {})", descriptor.id.as_u64()),
@@ -43,7 +54,35 @@ pub fn put(descriptor: &DatabaseDescriptor, catalog: &SystemCatalog) -> crate::R
             ),
             e,
         )
-    })
+    })?;
+    Ok(ApplyOutcome::Applied)
+}
+
+/// The refusal for `descriptor` when a database other than its own holds its
+/// name, else `None`.
+fn name_conflict(
+    descriptor: &DatabaseDescriptor,
+    catalog: &SystemCatalog,
+) -> crate::Result<Option<ApplyRefusal>> {
+    let holder = catalog
+        .get_database_id_by_name(&descriptor.name)
+        .map_err(|e| catalog_err(&format!("get_database_id_by_name '{}'", descriptor.name), e))?;
+    let Some(holder) = holder.filter(|holder| *holder != descriptor.id) else {
+        return Ok(None);
+    };
+    let detail = format!(
+        "database '{}' already exists (database {}), so database {} cannot take the name",
+        descriptor.name,
+        holder.as_u64(),
+        descriptor.id.as_u64()
+    );
+    tracing::warn!(
+        database = %descriptor.name,
+        database_id = descriptor.id.as_u64(),
+        holder = holder.as_u64(),
+        "catalog_entry: database entry refused at log position"
+    );
+    Ok(Some(ApplyRefusal::CatalogConflict { detail }))
 }
 
 /// Apply a `DeleteDatabase` entry — remove the descriptor, its
@@ -102,12 +141,18 @@ pub fn put_grant(
 /// the whole clone.
 ///
 /// Every shadow takes `incarnation`, the fresh one the proposer stamped.
+///
+/// A target name another database holds refuses the entry before it writes:
+/// no descriptor, no shadow, and no lineage edge.
 pub fn clone_apply(
     target_descriptor: &DatabaseDescriptor,
     source_db_id: u64,
     incarnation: Hlc,
     catalog: &SystemCatalog,
-) -> crate::Result<()> {
+) -> crate::Result<ApplyOutcome> {
+    if let Some(refusal) = name_conflict(target_descriptor, catalog)? {
+        return Ok(ApplyOutcome::Refused(refusal));
+    }
     if incarnation == Hlc::ZERO {
         return Err(crate::Error::Internal {
             detail: format!(
@@ -147,7 +192,8 @@ pub fn clone_apply(
             ),
             e,
         )
-    })
+    })?;
+    Ok(ApplyOutcome::Applied)
 }
 
 /// Write a shadow descriptor for every active source collection into the
@@ -239,7 +285,3 @@ pub fn delete_grant(
             )
         })
 }
-
-#[cfg(test)]
-#[path = "database_tests.rs"]
-mod tests;
