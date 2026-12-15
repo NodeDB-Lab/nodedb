@@ -22,9 +22,9 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{self, VisitMut, VisitorMut};
 
-use crate::aggregate_walk::extract_aggregates;
+use crate::aggregate_walk::{extract_aggregates, is_aggregate_call};
 use crate::error::{Result, SqlError};
-use crate::functions::registry::{FunctionCategory, FunctionRegistry};
+use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::normalize_ident;
 use crate::planner::agg_naming::aggregate_output_key;
 use crate::resolver::columns::TableScope;
@@ -221,23 +221,6 @@ impl VisitorMut for AggregateBinder<'_> {
             }
         }
     }
-}
-
-pub(super) fn is_aggregate_call(func: &ast::Function, functions: &FunctionRegistry) -> bool {
-    let name = func
-        .name
-        .0
-        .iter()
-        .map(|part| match part {
-            ast::ObjectNamePart::Identifier(ident) => normalize_ident(ident),
-            _ => String::new(),
-        })
-        .collect::<Vec<_>>()
-        .join(".");
-    matches!(
-        functions.lookup(&name).map(|m| m.category),
-        Some(FunctionCategory::Aggregate)
-    )
 }
 
 /// Ensure the aggregate `expr` is in the computed list and return the column

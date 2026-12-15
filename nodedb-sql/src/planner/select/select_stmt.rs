@@ -46,6 +46,8 @@ pub(super) fn plan_select(
     // WHERE and GROUP BY run before the rows group, so every FROM shape
     // refuses an aggregate there.
     super::aggregate_placement::refuse_pre_group_aggregates(select, functions)?;
+    // A window call over groups has no rows to run over.
+    super::grouped_windows::refuse_grouped_windows(select, tail.order_by, functions)?;
     // A constant WHERE is boolean, whatever the FROM shape.
     let typed = super::where_type::typed_where(select, catalog, functions)?;
     let select = typed.as_ref();
