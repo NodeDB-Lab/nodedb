@@ -114,6 +114,25 @@ pub async fn set_recovery_key(
     ))])
 }
 
+/// The stored lockdown row as lockdown facts, for a node a one-boot override
+/// opened. A node with no row, or with a catalog it cannot read, has none.
+fn stored_lockdown_info(
+    state: &SharedState,
+) -> Option<crate::control::security::emergency::LockdownInfo> {
+    let row = state
+        .credentials
+        .catalog()
+        .load_emergency_lockdown()
+        .ok()
+        .flatten()?;
+    Some(crate::control::security::emergency::LockdownInfo {
+        reason: row.reason,
+        set_by: row.set_by,
+        set_at_ms: row.set_at_ms,
+        persistent: true,
+    })
+}
+
 /// EMERGENCY UNLOCK WITH KEY '<key>'
 pub async fn unlock_with_key(
     state: &SharedState,
@@ -129,8 +148,12 @@ pub async fn unlock_with_key(
     // 8. The statement comes from an allowed source.
     check_source(state, identity, &cfg.recovery_allow_from)?;
 
-    // 2. A lockdown is active.
-    let Some(info) = emergency.lockdown_info() else {
+    // 2. A lockdown is active, or stored while a one-boot override opened
+    // this node.
+    let Some(info) = emergency
+        .lockdown_info()
+        .or_else(|| stored_lockdown_info(state))
+    else {
         return Err(err("55000", "no emergency lockdown is active"));
     };
 
