@@ -65,6 +65,8 @@ mod wal_replay_kv_declared_tests;
 mod wal_replay_kv_expiry;
 mod wal_replay_kv_field;
 mod wal_replay_kv_incr;
+#[cfg(test)]
+mod wal_replay_kv_incr_on_create_tests;
 mod wal_replay_kv_index;
 mod wal_replay_kv_insert_conflict;
 mod wal_replay_kv_reap;

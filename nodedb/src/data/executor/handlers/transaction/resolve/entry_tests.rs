@@ -135,6 +135,7 @@ fn incr_resolves_to_absolute_value_not_delta() {
                 key: b"c".to_vec(),
                 delta,
                 ttl_ms: 0,
+                ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
                 surrogate: Surrogate::new(3),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 shape: nodedb_physical::physical_plan::KvCounterShape::Raw,

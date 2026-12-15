@@ -2,7 +2,7 @@
 
 //! KV atomic operation handlers: Incr, IncrFloat, Cas, GetSet.
 
-use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape};
+use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvTtlMode};
 use nodedb_query::msgpack_scan::{KvBodyShape, kv_body_shape};
 use tracing::debug;
 
@@ -154,6 +154,7 @@ impl CoreLoop {
         ctx: KvAtomicCtx<'_>,
         delta: i64,
         ttl_ms: u64,
+        ttl_mode: KvTtlMode,
         shape: &KvCounterShape,
     ) -> Response {
         let KvAtomicCtx {
@@ -201,7 +202,7 @@ impl CoreLoop {
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
-        match self.kv_engine.incr(
+        match self.kv_engine.incr_step(
             crate::engine::kv::AtomicKeyCtx {
                 database_id: did,
                 tenant_id: tid,
@@ -210,9 +211,12 @@ impl CoreLoop {
                 now_ms,
                 surrogate,
             },
-            delta,
-            ttl_ms,
-            shape,
+            crate::engine::kv::IncrStep {
+                delta,
+                ttl_ms,
+                ttl_mode,
+                shape,
+            },
             &admit,
             spec.pk_column.as_deref(),
         ) {

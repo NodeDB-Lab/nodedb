@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvOp};
+use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvOp, KvTtlMode};
 use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate, Value};
 
 use super::KvAtomicCtx;
@@ -151,9 +151,13 @@ fn incr_on_a_typed_row_emits_the_whole_stored_row() {
 
     let t = task();
     let check = RlsWriteCheck::already_decided_elsewhere();
-    let resp = h
-        .core
-        .execute_kv_incr(ctx(&t, b"player", &check), 3, 0, &KvCounterShape::Raw);
+    let resp = h.core.execute_kv_incr(
+        ctx(&t, b"player", &check),
+        3,
+        0,
+        KvTtlMode::Preserve,
+        &KvCounterShape::Raw,
+    );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
 
     let event = h.events.try_recv().expect("INCR emits a write event");
@@ -207,9 +211,13 @@ fn incr_on_a_raw_body_emits_the_stored_decimal_text() {
 
     let t = task();
     let check = RlsWriteCheck::already_decided_elsewhere();
-    let resp = h
-        .core
-        .execute_kv_incr(ctx(&t, b"hits", &check), 1, 0, &KvCounterShape::Raw);
+    let resp = h.core.execute_kv_incr(
+        ctx(&t, b"hits", &check),
+        1,
+        0,
+        KvTtlMode::Preserve,
+        &KvCounterShape::Raw,
+    );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
 
     let event = h.events.try_recv().expect("INCR emits a write event");
@@ -255,6 +263,7 @@ fn incr_past_a_declared_smallint_is_refused_and_writes_nothing() {
         ctx_declared(&t, b"player", &check, &cols),
         1,
         0,
+        KvTtlMode::Preserve,
         &KvCounterShape::Raw,
     );
     assert!(is_out_of_range(&resp), "{:?}", resp.error_code);
@@ -268,6 +277,7 @@ fn incr_past_a_declared_smallint_is_refused_and_writes_nothing() {
         ctx_declared(&t, b"player", &check, &cols),
         -1,
         0,
+        KvTtlMode::Preserve,
         &KvCounterShape::Raw,
     );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
@@ -349,9 +359,13 @@ fn incr_on_raw_text_that_is_not_an_integer_answers_the_counter_fault() {
 
     let t = task();
     let check = RlsWriteCheck::already_decided_elsewhere();
-    let resp = h
-        .core
-        .execute_kv_incr(ctx(&t, b"name", &check), 1, 0, &KvCounterShape::Raw);
+    let resp = h.core.execute_kv_incr(
+        ctx(&t, b"name", &check),
+        1,
+        0,
+        KvTtlMode::Preserve,
+        &KvCounterShape::Raw,
+    );
     assert_eq!(resp.status, Status::Error);
     assert_eq!(
         resp.error_code.map(|code| *code),
@@ -466,9 +480,13 @@ fn atomic_ops_skip_declared_strict_pk_column() {
 
     let t = task();
     let check = RlsWriteCheck::already_decided_elsewhere();
-    let resp = h
-        .core
-        .execute_kv_incr(ctx(&t, b"a1", &check), 5, 0, &KvCounterShape::Raw);
+    let resp = h.core.execute_kv_incr(
+        ctx(&t, b"a1", &check),
+        5,
+        0,
+        KvTtlMode::Preserve,
+        &KvCounterShape::Raw,
+    );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
     let row = columns(&stored(&h.core, b"a1"));
     assert_eq!(row.get("acct_id"), Some(&Value::Integer(1)));

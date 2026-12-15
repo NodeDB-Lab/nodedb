@@ -12,8 +12,9 @@ use nodedb_physical::physical_plan::document::MergeClauseOp;
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::{
-    ColumnarInsertIntent, CrdtWriteVerb, DeclaredColumn, KvBatchIntent, KvCounterShape, RowSource,
-    UpdateValue, ValidTimeBounds, ValidTimeChange, VectorDirectWriteIntent, VectorResolvedMutation,
+    ColumnarInsertIntent, CrdtWriteVerb, DeclaredColumn, KvBatchIntent, KvCounterShape, KvTtlMode,
+    RowSource, UpdateValue, ValidTimeBounds, ValidTimeChange, VectorDirectWriteIntent,
+    VectorResolvedMutation,
 };
 use nodedb_types::{PayloadIndexKind, Surrogate, VectorQuantization, VectorStorageDtype};
 
@@ -451,8 +452,7 @@ pub enum ReplicatedWrite {
         declared_columns: Arc<Vec<DeclaredColumn>>,
         entries: Vec<(Vec<u8>, Vec<u8>)>,
         ttl_ms: u64,
-        /// See `KvOp::BatchPut::intent`. Every replica judges a stored key
-        /// by the same rule.
+        /// See `KvOp::BatchPut::intent`. Every replica judges a stored key by the same rule.
         intent: KvBatchIntent,
         surrogates: Vec<u32>,
         /// See `KvPut::resolved_now_ms`.
@@ -488,6 +488,8 @@ pub enum ReplicatedWrite {
         resolved_now_ms: Option<u64>,
         /// The row an absent key becomes.
         shape: KvCounterShape,
+        /// When `ttl_ms` arms the key's expiry, decided per replica at `resolved_now_ms`.
+        ttl_mode: KvTtlMode,
     },
     KvIncrFloat {
         collection: String,
@@ -612,8 +614,7 @@ pub enum ReplicatedWrite {
         /// See `PointUpdate::declared_primary_key`. `None` on the delete arm
         /// (`is_update = false`), which has no post-image to check.
         declared_primary_key: Option<String>,
-        /// See `DocumentOp::BulkUpdate::valid_time`. Unchanged on the delete
-        /// arm.
+        /// See `DocumentOp::BulkUpdate::valid_time`. Unchanged on the delete arm.
         valid_time: ValidTimeChange,
     },
     ColumnarBulkDml {
@@ -670,8 +671,7 @@ pub enum ReplicatedWrite {
         partial: bool,
         /// The statement verb, so a decoded plan matches the proposed one.
         verb: CrdtWriteVerb,
-        /// See `CrdtOp::DocUpsert::valid_time`: every replica stores the
-        /// same interval.
+        /// See `CrdtOp::DocUpsert::valid_time`: every replica stores the same interval.
         valid_time: ValidTimeChange,
         /// See `ReplicatedWrite::PointPut::returning`.
         returning: Option<Vec<u8>>,
@@ -788,8 +788,7 @@ pub enum ReplicatedWrite {
         interval_only: bool,
     },
 
-    /// Tear down one vector index on every replica — counterpart of
-    /// `SetVectorParams`.
+    /// Tear down one vector index on every replica — counterpart of `SetVectorParams`.
     DropVectorIndex {
         collection: String,
         field_name: String,

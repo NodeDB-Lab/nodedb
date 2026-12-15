@@ -4,6 +4,7 @@
 
 use nodedb_physical::physical_plan::DeclaredColumn;
 use nodedb_physical::physical_plan::KvCounterShape;
+use nodedb_physical::physical_plan::KvTtlMode;
 use nodedb_physical::physical_plan::TransferAmount;
 use nodedb_physical::physical_plan::UpdateValue;
 
@@ -350,7 +351,7 @@ pub(crate) struct KvIncrRecord<'a> {
     pub collection: &'a str,
     pub key: &'a [u8],
     pub delta: i64,
-    /// `0` preserves the existing TTL.
+    /// Applied as `ttl_mode` names.
     pub ttl_ms: u64,
     pub surrogate: u32,
     /// The row an absent key becomes.
@@ -360,10 +361,12 @@ pub(crate) struct KvIncrRecord<'a> {
     pub expire_at_ms: Option<u64>,
     /// The columns the computed image re-types under.
     pub declared: &'a [DeclaredColumn],
+    /// When `ttl_ms` arms the key's expiry.
+    pub ttl_mode: KvTtlMode,
 }
 
 /// Encode a `kv_incr` WAL payload: `("kv_incr", collection, key, delta,
-/// ttl_ms, surrogate, shape, expire_at_ms, declared)`.
+/// ttl_ms, surrogate, shape, expire_at_ms, declared, ttl_mode)`.
 pub(crate) fn encode_kv_incr(record: KvIncrRecord<'_>) -> crate::Result<Vec<u8>> {
     let KvIncrRecord {
         collection,
@@ -374,6 +377,7 @@ pub(crate) fn encode_kv_incr(record: KvIncrRecord<'_>) -> crate::Result<Vec<u8>>
         shape,
         expire_at_ms,
         declared,
+        ttl_mode,
     } = record;
     encode(
         "incr",
@@ -387,6 +391,7 @@ pub(crate) fn encode_kv_incr(record: KvIncrRecord<'_>) -> crate::Result<Vec<u8>>
             shape,
             expire_at_ms,
             declared,
+            ttl_mode,
         ),
     )
 }

@@ -169,6 +169,7 @@ fn kv_incr_resolved_now_ms_only_when_ttl_positive() {
             surrogate: 1,
             resolved_now_ms: Some(1_000),
             shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+            ttl_mode: nodedb_physical::physical_plan::KvTtlMode::OnCreate,
         },
     );
     let bytes = entry_with_ttl.to_bytes();
@@ -177,7 +178,16 @@ fn kv_incr_resolved_now_ms_only_when_ttl_positive() {
         .expect("decode_replicated_entry returned None");
     assert_eq!(decoded_resolved_now_ms, Some(1_000));
     match plan {
-        PhysicalPlan::Kv(KvOp::Incr { ttl_ms, .. }) => assert_eq!(ttl_ms, 60_000),
+        PhysicalPlan::Kv(KvOp::Incr {
+            ttl_ms, ttl_mode, ..
+        }) => {
+            assert_eq!(ttl_ms, 60_000);
+            assert_eq!(
+                ttl_mode,
+                nodedb_physical::physical_plan::KvTtlMode::OnCreate,
+                "the TTL mode crosses the wire"
+            );
+        }
         other => panic!("expected Kv(Incr), got {other:?}"),
     }
 
@@ -195,6 +205,7 @@ fn kv_incr_resolved_now_ms_only_when_ttl_positive() {
             surrogate: 1,
             resolved_now_ms: None,
             shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+            ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
         },
     );
     let bytes_no_ttl = entry_no_ttl.to_bytes();
@@ -319,6 +330,7 @@ fn kv_writes_carry_the_proposer_columns_through_raft_resolved() {
             key: b"n".to_vec(),
             delta: 1,
             ttl_ms: 0,
+            ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
             surrogate: Surrogate::new(2),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: KvCounterShape::Raw,

@@ -1,4 +1,6 @@
-use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, TransferAmount, UpdateValue};
+use nodedb_physical::physical_plan::{
+    DeclaredColumn, KvCounterShape, KvTtlMode, TransferAmount, UpdateValue,
+};
 
 use super::{
     KvIncrRecord, KvInsertOnConflictRecord, KvTransferFields, encode_kv_batch_put, encode_kv_cas,
@@ -416,6 +418,7 @@ type IncrTuple = (
     KvCounterShape,
     Option<u64>,
     Vec<DeclaredColumn>,
+    KvTtlMode,
 );
 
 #[test]
@@ -433,10 +436,11 @@ fn kv_incr_carries_shape_and_no_expiry_when_ttl_is_preserved() {
         shape: &shape,
         expire_at_ms: None,
         declared: &[],
+        ttl_mode: KvTtlMode::Preserve,
     })
     .unwrap();
 
-    let (disc, collection, key, delta, ttl_ms, surrogate, decoded_shape, expire_at_ms, _) =
+    let (disc, collection, key, delta, ttl_ms, surrogate, decoded_shape, expire_at_ms, _, ttl_mode) =
         zerompk::from_msgpack::<IncrTuple>(&entry).unwrap();
     assert_eq!(disc, "kv_incr");
     assert_eq!(collection, "counters");
@@ -446,6 +450,7 @@ fn kv_incr_carries_shape_and_no_expiry_when_ttl_is_preserved() {
     assert_eq!(surrogate, 7);
     assert_eq!(decoded_shape, shape);
     assert_eq!(expire_at_ms, None);
+    assert_eq!(ttl_mode, KvTtlMode::Preserve);
 }
 
 #[test]
@@ -459,16 +464,22 @@ fn kv_incr_with_expire_at_carries_absolute_instant() {
         shape: &KvCounterShape::Raw,
         expire_at_ms: Some(1_700_000_000_000),
         declared: &[],
+        ttl_mode: KvTtlMode::OnCreate,
     })
     .unwrap();
 
-    let (disc, _, _, delta, ttl_ms, surrogate, _, expire_at_ms, _) =
+    let (disc, _, _, delta, ttl_ms, surrogate, _, expire_at_ms, _, ttl_mode) =
         zerompk::from_msgpack::<IncrTuple>(&entry).unwrap();
     assert_eq!(disc, "kv_incr");
     assert_eq!(delta, 1);
     assert_eq!(ttl_ms, 86_400_000);
     assert_eq!(surrogate, 9);
     assert_eq!(expire_at_ms, Some(1_700_000_000_000));
+    assert_eq!(
+        ttl_mode,
+        KvTtlMode::OnCreate,
+        "the mode survives the round trip"
+    );
 }
 
 #[test]

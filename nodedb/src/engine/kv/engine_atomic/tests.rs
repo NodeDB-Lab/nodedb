@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-use nodedb_physical::physical_plan::KvCounterShape;
+use nodedb_physical::physical_plan::{KvCounterShape, KvTtlMode};
 use nodedb_types::Surrogate;
 
 use super::super::engine::KvEngine;
@@ -16,6 +16,7 @@ fn step(delta: i64, ttl_ms: u64) -> IncrStep<'static> {
     IncrStep {
         delta,
         ttl_ms,
+        ttl_mode: KvTtlMode::from_ttl_ms(ttl_ms),
         shape: &RAW,
     }
 }

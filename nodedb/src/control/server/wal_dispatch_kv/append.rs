@@ -268,6 +268,7 @@ pub fn wal_append_kv_op(
             ttl_ms,
             surrogate,
             shape,
+            ttl_mode,
             ..
         } => {
             let declared = declared_columns.columns(collection.as_str())?;
@@ -282,6 +283,7 @@ pub fn wal_append_kv_op(
                 shape,
                 expire_at_ms,
                 declared,
+                ttl_mode: *ttl_mode,
             })?;
             Some(wal.append_put(tenant_id, vshard_id, database_id, &entry)?)
         }
