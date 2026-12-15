@@ -18,6 +18,9 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::replicate::propose_and_apply_async;
+use super::descriptor_propose::{
+    Landed, already_exists, landed, name_held_by_other, propose_descriptor_change,
+};
 use super::gate::{require_cluster_admin, require_database_owner};
 use super::support::{ddl_err, status};
 
@@ -77,26 +80,26 @@ pub async fn alter_database(
                 db_id,
                 &format!("ALTER DATABASE {name} RENAME"),
             )?;
-            let (db_id, mut descriptor) = resolve_descriptor(catalog, name, db_id)?;
-            // Reject rename if a different database already holds the target name.
-            match catalog.get_database_id_by_name(new_name) {
-                Ok(Some(existing_id)) if existing_id != db_id => {
-                    return Err(ddl_err(
-                        "42P04",
-                        format!("database '{new_name}' already exists"),
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    return Err(DdlError::from_error_in_context("catalog lookup failed", &e));
-                }
+            let (db_id, _descriptor) = resolve_descriptor(catalog, name, db_id)?;
+            // The target name is checked under the DDL preparation lock, so a
+            // concurrent create or rename cannot take it between the check
+            // and the apply.
+            let (_, outcome) =
+                propose_descriptor_change(state, name, db_id, |catalog, descriptor| {
+                    let taken =
+                        name_held_by_other(catalog, new_name, Some(db_id)).map_err(|e| {
+                            DdlError::from_error_in_context("catalog lookup failed", &e)
+                        })?;
+                    if taken {
+                        return Err(already_exists(new_name));
+                    }
+                    descriptor.name = new_name.clone();
+                    Ok(())
+                })
+                .await?;
+            if landed(catalog, outcome, db_id, new_name)? == Landed::NameTaken {
+                return Err(already_exists(new_name));
             }
-            descriptor.name = new_name.clone();
-            propose_and_apply_async(
-                state,
-                &CatalogEntry::PutDatabase(Box::new(descriptor.clone())),
-            )
-            .await?;
 
             state.audit_record_with_db(
                 crate::control::security::audit::AuditEvent::DatabaseRenamed,
@@ -184,13 +187,13 @@ pub async fn alter_database(
                 db_id,
                 &format!("ALTER DATABASE {name} SET AUDIT_DML"),
             )?;
-            let (db_id, mut descriptor) = resolve_descriptor(catalog, name, db_id)?;
-            // Update the descriptor's `audit_dml` field and persist it.
-            descriptor.audit_dml = *mode;
-            propose_and_apply_async(
-                state,
-                &CatalogEntry::PutDatabase(Box::new(descriptor.clone())),
-            )
+            let (db_id, _descriptor) = resolve_descriptor(catalog, name, db_id)?;
+            // The descriptor is read again under the DDL preparation lock, so
+            // a concurrent rename or setting change is kept.
+            propose_descriptor_change(state, name, db_id, |_catalog, descriptor| {
+                descriptor.audit_dml = *mode;
+                Ok(())
+            })
             .await?;
 
             // Update live cache so the Event Plane consumer sees the new mode
@@ -214,13 +217,15 @@ pub async fn alter_database(
                 db_id,
                 &format!("ALTER DATABASE {name} SET IDLE_TIMEOUT"),
             )?;
-            let (db_id, mut descriptor) = resolve_descriptor(catalog, name, db_id)?;
-            let before = descriptor.idle_session_timeout_secs;
-            descriptor.idle_session_timeout_secs = *secs;
-            propose_and_apply_async(
-                state,
-                &CatalogEntry::PutDatabase(Box::new(descriptor.clone())),
-            )
+            let (db_id, _descriptor) = resolve_descriptor(catalog, name, db_id)?;
+            // The descriptor is read again under the DDL preparation lock, so
+            // a concurrent rename or setting change is kept.
+            let mut before = 0;
+            propose_descriptor_change(state, name, db_id, |_catalog, descriptor| {
+                before = descriptor.idle_session_timeout_secs;
+                descriptor.idle_session_timeout_secs = *secs;
+                Ok(())
+            })
             .await?;
 
             // Update the live idle-timeout cache so the sweep loop sees the

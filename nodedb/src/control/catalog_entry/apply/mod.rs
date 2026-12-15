@@ -21,6 +21,8 @@ pub mod continuous_aggregate;
 pub mod credential;
 pub mod custom_type;
 pub mod database;
+#[cfg(test)]
+mod database_tests;
 mod dispatch;
 pub mod emergency;
 pub mod function;
@@ -28,6 +30,8 @@ pub mod index_registry;
 pub mod materialized_view;
 pub mod mirror_cut;
 pub mod oidc_provider;
+#[cfg(debug_assertions)]
+mod orphan_check;
 pub mod outcome;
 pub mod owner;
 pub mod permission;
