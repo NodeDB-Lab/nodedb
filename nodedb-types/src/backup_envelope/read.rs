@@ -170,6 +170,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_u64_body_len_over_u32_max_without_truncation() {
+        let mut w = EnvelopeWriter::new(meta());
+        w.push_section(1, b"alpha".to_vec()).unwrap();
+        let mut bytes = w.finalize();
+
+        let body_len_offset = HEADER_LEN + 8;
+        // Wraps to the real body length (5) if narrowed to u32.
+        let huge_u64 = (u32::MAX as u64) + 1 + 5;
+        bytes[body_len_offset..body_len_offset + 8].copy_from_slice(&huge_u64.to_le_bytes());
+        let trailer_start = bytes.len() - TRAILER_LEN;
+        let trailer_crc = crc32c::crc32c(&bytes[..trailer_start]);
+        bytes[trailer_start..].copy_from_slice(&trailer_crc.to_le_bytes());
+
+        assert_eq!(
+            parse(&bytes, DEFAULT_MAX_TOTAL_BYTES),
+            Err(EnvelopeError::Truncated)
+        );
+    }
+
+    #[test]
     fn empty_envelope_roundtrips() {
         let bytes = EnvelopeWriter::new(meta()).finalize();
         let env = parse(&bytes, DEFAULT_MAX_TOTAL_BYTES).unwrap();
