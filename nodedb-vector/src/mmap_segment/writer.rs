@@ -22,7 +22,9 @@ use super::format::{
 ///
 /// # Errors
 ///
-/// Returns `std::io::Error` on any I/O failure, arithmetic overflow, or a
+/// Returns `std::io::Error` on invalid input (mismatched `surrogate_ids` length,
+/// `dim` exceeding `u32::MAX`, `dim == 0` with non-empty `vectors`, or a vector
+/// whose length differs from `dim`), I/O failure, arithmetic overflow, or a
 /// `name` that is not one plain path component.
 pub fn write_segment(
     dir: &Path,
@@ -31,14 +33,46 @@ pub fn write_segment(
     vectors: &[&[f32]],
     surrogate_ids: &[u64],
 ) -> std::io::Result<()> {
-    debug_assert!(
-        surrogate_ids.is_empty() || surrogate_ids.len() == vectors.len(),
-        "surrogate_ids length must match vectors length or be empty"
-    );
+    if !surrogate_ids.is_empty() && surrogate_ids.len() != vectors.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "surrogate_ids length {} does not match vectors length {}",
+                surrogate_ids.len(),
+                vectors.len()
+            ),
+        ));
+    }
+    let dim_u32 = u32::try_from(dim).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("segment dimension {dim} exceeds u32::MAX"),
+        )
+    })?;
+    if dim == 0 && !vectors.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "segment has dim=0 with nonzero vectors",
+        ));
+    }
+    for (idx, v) in vectors.iter().enumerate() {
+        if v.len() != dim {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "vector at index {idx} has length {}, expected dim {dim}",
+                    v.len()
+                ),
+            ));
+        }
+    }
 
-    std::fs::create_dir_all(dir)?;
-
-    let count = vectors.len() as u64;
+    let count = u64::try_from(vectors.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "vector count exceeds u64::MAX",
+        )
+    })?;
 
     let vec_bytes = dim
         .checked_mul(vectors.len())
@@ -53,15 +87,32 @@ pub fn write_segment(
         )
     })?;
     let pad_bytes = vec_pad(vec_bytes);
-    let body_len = HEADER_SIZE + vec_bytes + pad_bytes + surrogate_bytes;
+    let body_len = HEADER_SIZE
+        .checked_add(vec_bytes)
+        .and_then(|n| n.checked_add(pad_bytes))
+        .and_then(|n| n.checked_add(surrogate_bytes))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "segment body size overflow",
+            )
+        })?;
+    let total_len = body_len.checked_add(FOOTER_SIZE).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "total segment size overflow",
+        )
+    })?;
 
-    let mut buf = Vec::with_capacity(body_len + FOOTER_SIZE);
+    std::fs::create_dir_all(dir)?;
+
+    let mut buf = Vec::with_capacity(total_len);
 
     // Header — 32 bytes.
     buf.extend_from_slice(&MAGIC);
     buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes()); // flags
-    buf.extend_from_slice(&(dim as u32).to_le_bytes());
+    buf.extend_from_slice(&dim_u32.to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes());
     buf.push(DTYPE_F32);
     buf.push(VectorSegmentCodec::None as u8);
@@ -69,7 +120,6 @@ pub fn write_segment(
 
     // Vector data block — D × N × 4 bytes, row-major, no framing.
     for v in vectors {
-        debug_assert_eq!(v.len(), dim, "vector dimension mismatch during write");
         // Safe: `f32` has no padding or invalid bit patterns, so its backing
         // storage is always a valid byte slice of the same lifetime.
         let bytes: &[u8] =
@@ -83,9 +133,14 @@ pub fn write_segment(
     }
 
     // Surrogate ID block — N × 8 bytes.
-    for i in 0..vectors.len() {
-        let sid: u64 = surrogate_ids.get(i).copied().unwrap_or(0);
-        buf.extend_from_slice(&sid.to_le_bytes());
+    if surrogate_ids.is_empty() {
+        for _ in 0..vectors.len() {
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+    } else {
+        for &sid in surrogate_ids {
+            buf.extend_from_slice(&sid.to_le_bytes());
+        }
     }
 
     if buf.len() != body_len {
@@ -202,5 +257,47 @@ mod tests {
             read_footer_checksum(&bytes),
             crc32c::crc32c(&bytes[..HEADER_SIZE])
         );
+    }
+
+    #[test]
+    fn rejects_mismatched_surrogate_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = [1.0f32, 2.0];
+
+        let short_err = write_segment(dir.path(), "short.ndvs", 2, &[&a, &a], &[1]).unwrap_err();
+        assert_eq!(short_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!dir.path().join("short.ndvs").exists());
+
+        let long_err = write_segment(dir.path(), "long.ndvs", 2, &[&a], &[1, 2]).unwrap_err();
+        assert_eq!(long_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!dir.path().join("long.ndvs").exists());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn rejects_dim_exceeding_u32_max() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = write_segment(dir.path(), "huge.ndvs", (u32::MAX as usize) + 1, &[], &[])
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!dir.path().join("huge.ndvs").exists());
+    }
+
+    #[test]
+    fn rejects_vector_dimension_mismatch_and_zero_dim_with_vectors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let short = [1.0f32, 2.0];
+        let long = [1.0f32, 2.0, 3.0, 4.0];
+
+        let mismatch_err =
+            write_segment(dir.path(), "mismatch.ndvs", 3, &[&short, &long], &[]).unwrap_err();
+        assert_eq!(mismatch_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!dir.path().join("mismatch.ndvs").exists());
+
+        let empty_vec: &[f32] = &[];
+        let zero_dim_err =
+            write_segment(dir.path(), "zero_dim.ndvs", 0, &[empty_vec], &[]).unwrap_err();
+        assert_eq!(zero_dim_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!dir.path().join("zero_dim.ndvs").exists());
     }
 }
