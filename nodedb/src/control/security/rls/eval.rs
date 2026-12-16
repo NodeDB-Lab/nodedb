@@ -200,6 +200,37 @@ pub fn admit_compiled_write_image(
     }
 }
 
+/// Enforce `rls_write_check` against a sequence of MessagePack row images.
+///
+/// Exhaustive over [`nodedb_types::WriteGateDecision`]: fails closed on
+/// [`nodedb_types::WriteGateDecision::DenyNotInjected`] (`PendingInjection`)
+/// even when `images` is empty, evaluates
+/// [`nodedb_types::WriteGateDecision::Evaluate`] against every image, and
+/// admits [`nodedb_types::WriteGateDecision::AdmitAll`].
+pub fn admit_write_gate_images<'a>(
+    rls_write_check: &nodedb_types::RlsWriteCheck,
+    images: impl IntoIterator<Item = &'a [u8]>,
+    tenant_id: u64,
+    collection: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<()> {
+    match rls_write_check.decision() {
+        nodedb_types::WriteGateDecision::AdmitAll => Ok(()),
+        nodedb_types::WriteGateDecision::DenyNotInjected => Err(crate::Error::Internal {
+            detail: format!(
+                "write plan for '{collection}' reached staged expansion before RLS injection \
+                 ran; this is an internal invariant break, not a policy rejection"
+            ),
+        }),
+        nodedb_types::WriteGateDecision::Evaluate(predicate) => {
+            for image in images {
+                admit_compiled_write_image(predicate, image, tenant_id, collection, crs)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// One compiled write policy judged against one document.
 struct CompiledWriteCheck<'a> {
     policy: &'a RlsPolicy,
@@ -628,5 +659,69 @@ mod tests {
             }
             other => panic!("expected RejectedAuthz, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn admit_write_gate_images_denies_pending_injection_even_when_empty() {
+        let result = admit_write_gate_images(
+            &nodedb_types::RlsWriteCheck::pending_injection(),
+            std::iter::empty(),
+            1,
+            "items",
+            &nodedb_crs::CrsContext::builtin_only(),
+        );
+        assert!(
+            matches!(result, Err(crate::Error::Internal { .. })),
+            "expected Error::Internal for PendingInjection, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn admit_write_gate_images_evaluates_predicate_and_admits_bypasses() {
+        let filters = vec![crate::bridge::scan_filter::ScanFilter {
+            field: "owner_id".into(),
+            op: crate::bridge::scan_filter::FilterOp::Eq,
+            value: nodedb_types::Value::String("42".into()),
+            clauses: Vec::new(),
+            expr: None,
+        }];
+        let compiled = encode_scan_filters(&filters).expect("encodes");
+        let check = nodedb_types::RlsWriteCheck::from_injected(compiled);
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        let ok_image = nodedb_types::json_to_msgpack_or_empty(&serde_json::json!({"owner_id": "42"}));
+        let bad_image =
+            nodedb_types::json_to_msgpack_or_empty(&serde_json::json!({"owner_id": "99"}));
+
+        assert!(admit_write_gate_images(&check, [ok_image.as_slice()], 1, "items", &crs).is_ok());
+        assert!(matches!(
+            admit_write_gate_images(
+                &check,
+                [ok_image.as_slice(), bad_image.as_slice()],
+                1,
+                "items",
+                &crs,
+            ),
+            Err(crate::Error::RejectedAuthz { .. })
+        ));
+        assert!(
+            admit_write_gate_images(
+                &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                [bad_image.as_slice()],
+                1,
+                "items",
+                &crs,
+            )
+            .is_ok()
+        );
+        assert!(
+            admit_write_gate_images(
+                &nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+                [bad_image.as_slice()],
+                1,
+                "items",
+                &crs,
+            )
+            .is_ok()
+        );
     }
 }
