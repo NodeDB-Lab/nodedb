@@ -35,6 +35,18 @@ pub enum CoordValue {
     String(String),
 }
 
+impl CoordValue {
+    /// Canonical IEEE 754 bit pattern for `Float64` coordinate hashing and
+    /// key encoding, folding `-0.0` to `+0.0` so `Hash` agrees with `PartialEq`.
+    pub(crate) fn canonical_f64_bits(v: f64) -> u64 {
+        if v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
+        }
+    }
+}
+
 impl Eq for CoordValue {}
 
 impl std::hash::Hash for CoordValue {
@@ -42,7 +54,7 @@ impl std::hash::Hash for CoordValue {
         std::mem::discriminant(self).hash(state);
         match self {
             CoordValue::Int64(v) | CoordValue::TimestampMs(v) => v.hash(state),
-            CoordValue::Float64(v) => v.to_bits().hash(state),
+            CoordValue::Float64(v) => Self::canonical_f64_bits(*v).hash(state),
             CoordValue::String(v) => v.hash(state),
         }
     }
@@ -101,5 +113,27 @@ mod tests {
         let a = CoordValue::Float64(1.5);
         let b = CoordValue::Float64(1.5);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn coord_value_hash_matches_eq_for_signed_zero() {
+        use std::collections::HashSet;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let neg = CoordValue::Float64(-0.0);
+        let pos = CoordValue::Float64(0.0);
+        assert_eq!(neg, pos);
+
+        let hash_of = |v: &CoordValue| {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash_of(&neg), hash_of(&pos));
+
+        let mut set = HashSet::new();
+        set.insert(neg);
+        assert!(set.contains(&pos));
     }
 }

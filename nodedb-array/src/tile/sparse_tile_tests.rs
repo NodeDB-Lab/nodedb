@@ -312,3 +312,25 @@ fn builder_refuses_sentinel_row_with_excess_attrs_without_panic() {
             .all(|d| d.values.is_empty() && d.is_empty())
     );
 }
+
+#[test]
+fn sparse_tile_deduplicates_signed_zero_float_dim() {
+    let s = ArraySchemaBuilder::new("fg")
+        .dim(DimSpec::new(
+            "x",
+            DimType::Float64,
+            Domain::new(DomainBound::Float64(-10.0), DomainBound::Float64(10.0)),
+        ))
+        .attr(AttrSpec::new("v", AttrType::Int64, true))
+        .tile_extents(vec![10])
+        .build()
+        .unwrap();
+    let mut b = SparseTileBuilder::new(&s);
+    b.push(&[CoordValue::Float64(-0.0)], &[CellValue::Int64(1)])
+        .unwrap();
+    b.push(&[CoordValue::Float64(0.0)], &[CellValue::Int64(2)])
+        .unwrap();
+    let tile = b.build();
+    assert_eq!(tile.dim_dicts[0].values.len(), 1);
+    assert_eq!(tile.dim_dicts[0].indices, vec![0, 0]);
+}
