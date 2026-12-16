@@ -50,15 +50,17 @@ pub async fn status(
 
     let wal_next_lsn = state.shared.wal.next_lsn().as_u64();
     let node_id = state.shared.node_id;
-    let user_count = state.shared.credentials.list_user_details().len();
-
-    // Tenant count from known users.
-    let user_details = state.shared.credentials.list_user_details();
-    let mut tenant_ids = std::collections::HashSet::new();
-    for user in &user_details {
-        tenant_ids.insert(user.tenant_id.as_u64());
-    }
-    let tenant_count = tenant_ids.len();
+    // A superuser sees global counts. Any other caller sees its own tenant.
+    let (user_count, tenant_count) = scoped_counts(
+        state
+            .shared
+            .credentials
+            .list_user_details()
+            .iter()
+            .map(|u| u.tenant_id.as_u64()),
+        identity.is_superuser,
+        identity.tenant_id.as_u64(),
+    );
 
     // Audit log size.
     let audit_entries = match state.shared.audit.lock() {
@@ -131,4 +133,37 @@ pub async fn status(
     }
 
     Ok((rate_limit_headers, axum::Json(result)))
+}
+
+/// Count users and distinct tenants among the given user tenant ids.
+/// A non-superuser counts only the users of its own tenant.
+fn scoped_counts(
+    user_tenants: impl Iterator<Item = u64>,
+    is_superuser: bool,
+    caller_tenant: u64,
+) -> (usize, usize) {
+    let mut users = 0;
+    let mut tenants = std::collections::HashSet::new();
+    for tenant in user_tenants {
+        if is_superuser || tenant == caller_tenant {
+            users += 1;
+            tenants.insert(tenant);
+        }
+    }
+    (users, tenants.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scoped_counts;
+
+    #[test]
+    fn non_superuser_counts_only_its_tenant() {
+        assert_eq!(scoped_counts([1u64, 1, 2, 3].into_iter(), false, 1), (2, 1));
+    }
+
+    #[test]
+    fn superuser_counts_every_tenant() {
+        assert_eq!(scoped_counts([1u64, 1, 2, 3].into_iter(), true, 1), (4, 3));
+    }
 }
