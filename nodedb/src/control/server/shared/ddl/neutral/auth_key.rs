@@ -73,16 +73,20 @@ pub fn create_auth_key(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    // Parse expires.
-    let expires_days = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "EXPIRES")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| {
-            let s = s.trim_end_matches('d');
-            s.parse::<u64>().ok()
-        })
-        .unwrap_or(0);
+    // Parse expires. 0 means the key never expires, so an unreadable value
+    // is refused.
+    let expires_days = match parts.iter().position(|p| p.eq_ignore_ascii_case("EXPIRES")) {
+        None => 0,
+        Some(at) => {
+            let value = parts.get(at + 1).copied().unwrap_or("");
+            value
+                .trim_matches('\'')
+                .strip_suffix('d')
+                .unwrap_or_else(|| value.trim_matches('\''))
+                .parse::<u64>()
+                .map_err(|_| err("42601", format!("invalid EXPIRES days: '{value}'")))?
+        }
+    };
 
     super::audit_intent::record_action_intent(
         state,
@@ -357,5 +361,27 @@ mod tests {
                 assert_eq!(err.sqlstate, "42501");
             }
         }
+    }
+
+    #[test]
+    fn create_auth_key_refuses_an_unreadable_expiry() {
+        let (state, _dir) = test_state();
+        let su = superuser();
+        for value in ["abc", "-3d", "1.5d", "''"] {
+            let parts = [
+                "CREATE", "AUTH", "KEY", "FOR", "AUTH", "USER", "'u1'", "WITH", "SCOPES", "'read'",
+                "EXPIRES", value,
+            ];
+            let e = create_auth_key(&state, &su, &parts).expect_err("unreadable EXPIRES");
+            assert_eq!(e.sqlstate, "42601", "{value}");
+        }
+        let parts = [
+            "CREATE", "AUTH", "KEY", "FOR", "AUTH", "USER", "'u1'", "EXPIRES",
+        ];
+        assert_eq!(
+            create_auth_key(&state, &su, &parts).unwrap_err().sqlstate,
+            "42601"
+        );
+        assert!(state.auth_api_keys.list_all().is_empty());
     }
 }
