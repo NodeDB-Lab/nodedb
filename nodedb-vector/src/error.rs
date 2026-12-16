@@ -91,8 +91,9 @@ impl VectorError {
 }
 
 impl From<crate::rerank::RerankError> for VectorError {
-    /// Only `BadInput` is the caller's data error. An untrained or failed
-    /// rerank codec is the engine's own error.
+    /// `BadInput` is the caller's data error and `BudgetExhausted` preserves
+    /// transient memory-budget exhaustion. An untrained or failed rerank codec
+    /// is the engine's own error.
     fn from(e: crate::rerank::RerankError) -> Self {
         use crate::rerank::RerankError;
         let detail = e.to_string();
@@ -101,6 +102,7 @@ impl From<crate::rerank::RerankError> for VectorError {
             RerankError::NotTrained(_) | RerankError::Train(_) => {
                 VectorError::RerankCodec { detail }
             }
+            RerankError::BudgetExhausted(mem) => VectorError::BudgetExhausted(mem),
         }
     }
 }
@@ -134,5 +136,18 @@ mod tests {
             VectorError::from(RerankError::Train("pq".into())),
             VectorError::RerankCodec { .. }
         ));
+    }
+
+    #[test]
+    fn budget_exhausted_rerank_error_preserves_transient_variant() {
+        let mem_err = MemError::BudgetExhausted {
+            engine: nodedb_mem::EngineId::Vector,
+            requested: 128,
+            available: 0,
+            limit: 64,
+        };
+        let vec_err = VectorError::from(RerankError::BudgetExhausted(mem_err));
+        assert!(matches!(vec_err, VectorError::BudgetExhausted(_)));
+        assert!(vec_err.is_transient());
     }
 }

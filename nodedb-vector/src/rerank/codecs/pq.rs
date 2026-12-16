@@ -17,10 +17,18 @@ use nodedb_codec::vector_quant::layout::UnifiedQuantizedVectorRef;
 use nodedb_mem::ScopedMemory;
 
 use crate::{
+    error::VectorError,
     quantize::pq::PqCodec,
     rerank::codec::{CodecName, PreparedQuery, RerankCodec},
     rerank::types::RerankError,
 };
+
+fn map_pq_error(op: &str, err: VectorError) -> RerankError {
+    match err {
+        VectorError::BudgetExhausted(mem) => RerankError::BudgetExhausted(mem),
+        other => RerankError::BadInput(format!("{op}: {other}")),
+    }
+}
 
 // ── packed_bits_len helper ────────────────────────────────────────────────────
 
@@ -128,9 +136,10 @@ impl RerankCodec for PqRerank {
                     .to_string(),
             )
         })?;
-        use nodedb_codec::vector_quant::codec::VectorCodec;
-        let pq_query = <PqCodec as VectorCodec>::prepare_query(codec, q);
-        Ok(PreparedQuery::Lut(pq_query.distance_table))
+        let table = codec
+            .build_distance_table(q)
+            .map_err(|e| map_pq_error("pq prepare_query", e))?;
+        Ok(PreparedQuery::Lut(table))
     }
 
     /// Compute asymmetric ADC distance from a prepared query to a PQ-encoded
@@ -178,9 +187,7 @@ impl RerankCodec for PqRerank {
         let codec = self.codec.as_ref().ok_or_else(|| {
             RerankError::NotTrained("pq sidecar serialize: codec not trained".to_string())
         })?;
-        codec
-            .to_bytes()
-            .map_err(|e| RerankError::BadInput(format!("pq to_bytes: {e}")))
+        codec.to_bytes().map_err(|e| map_pq_error("pq to_bytes", e))
     }
 
     /// Train PQ codebooks via k-means on a sample of vectors.
@@ -228,7 +235,7 @@ impl RerankCodec for PqRerank {
             self.max_iter,
             self.memory.clone(),
         )
-        .map_err(|e| RerankError::BadInput(format!("pq train: {e}")))?;
+        .map_err(|e| map_pq_error("pq train", e))?;
         self.codec = Some(codec);
         Ok(())
     }
@@ -332,5 +339,59 @@ mod tests {
     fn name_is_pq() {
         let codec = PqRerank::new(DIM, M, K, test_memory());
         assert_eq!(codec.name(), CodecName::Pq);
+    }
+
+    fn tight_memory(bytes: usize) -> ScopedMemory {
+        use nodedb_mem::{EngineId, EngineLimits, GovernorConfig, MemoryGovernor};
+        let governor = std::sync::Arc::new(
+            MemoryGovernor::new(GovernorConfig {
+                global_ceiling: bytes * EngineId::ALL.len(),
+                engine_limits: EngineLimits::uniform(bytes),
+            })
+            .expect("tight governor"),
+        );
+        ScopedMemory::new(
+            governor,
+            nodedb_types::DatabaseId::DEFAULT,
+            nodedb_types::TenantId::new(0),
+            EngineId::Vector,
+        )
+    }
+
+    #[test]
+    fn prepare_query_budget_exhausted_returns_error() {
+        let vecs: Vec<Vec<f32>> = (0..N).map(|i| det_vec(i, DIM)).collect();
+        let refs: Vec<&[f32]> = vecs.iter().map(|v| v.as_slice()).collect();
+        let mut codec = PqRerank::new(DIM, M, K, tight_memory(64));
+        codec.train(&refs).expect("train must succeed");
+
+        let v = det_vec(0, DIM);
+        let err = codec.prepare_query(&v).err().expect("must fail on tight budget");
+        assert!(
+            matches!(err, RerankError::BudgetExhausted(_)),
+            "expected BudgetExhausted, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn prepare_query_on_restored_codec_budget_exhausted_returns_error() {
+        let codec = trained();
+        let bytes = codec.to_bytes().expect("to_bytes");
+        let restored = crate::rerank::codec::rerank_codec_from_bytes(
+            CodecName::Pq,
+            &bytes,
+            tight_memory(64),
+        )
+        .expect("restore");
+
+        let v = det_vec(0, DIM);
+        let err = restored
+            .prepare_query(&v)
+            .err()
+            .expect("must fail on tight budget");
+        assert!(
+            matches!(err, RerankError::BudgetExhausted(_)),
+            "expected BudgetExhausted, got {err:?}"
+        );
     }
 }
