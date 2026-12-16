@@ -27,6 +27,9 @@ pub enum IntervalParseError {
 
     #[error("unsupported calendar interval '{input}': {hint}")]
     UnsupportedCalendar { input: String, hint: &'static str },
+
+    #[error("partition interval overflows u64 milliseconds: '{input}'")]
+    Overflow { input: String },
 }
 
 /// Lifecycle state of a partition in the partition manifest.
@@ -177,16 +180,19 @@ impl PartitionInterval {
             return Err(IntervalParseError::ZeroInterval);
         }
 
-        let ms = match unit {
-            "s" => n * 1_000,
-            "m" => n * 60_000,
-            "h" => n * 3_600_000,
-            "d" => n * 86_400_000,
-            "w" => n * 604_800_000,
+        let multiplier: u64 = match unit {
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            "w" => 604_800_000,
             _ => {
                 return Err(IntervalParseError::UnknownUnit { unit: unit.into() });
             }
         };
+        let ms = n
+            .checked_mul(multiplier)
+            .ok_or_else(|| IntervalParseError::Overflow { input: s.into() })?;
 
         Ok(Self::Duration(ms))
     }
@@ -286,6 +292,14 @@ mod tests {
         assert!(matches!(
             PartitionInterval::parse("2M"),
             Err(IntervalParseError::UnsupportedCalendar { .. })
+        ));
+    }
+
+    #[test]
+    fn partition_interval_overflow_returns_error() {
+        assert!(matches!(
+            PartitionInterval::parse("1000000000000w"),
+            Err(IntervalParseError::Overflow { .. })
         ));
     }
 
