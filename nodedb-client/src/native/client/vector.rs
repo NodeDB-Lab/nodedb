@@ -73,14 +73,20 @@ impl NativeClient {
     }
 
     pub(super) async fn vector_delete_impl(&self, collection: &str, id: &str) -> NodeDbResult<()> {
-        let sql = format!(
-            "DELETE FROM {} WHERE id = {}",
-            quote_identifier(collection),
-            quote_string_literal(id),
-        );
+        let key = self.identity_column(collection).await?;
+        let sql = build_vector_delete_sql(collection, &key, id);
         self.query(&sql).await?;
         Ok(())
     }
+}
+
+fn build_vector_delete_sql(collection: &str, key: &str, id: &str) -> String {
+    format!(
+        "DELETE FROM {} WHERE {} = {}",
+        quote_identifier(collection),
+        quote_identifier(key),
+        quote_string_literal(id),
+    )
 }
 
 /// Build the `TextFields` payload for an `OpCode::VectorInsert` row write.
@@ -154,8 +160,21 @@ pub(super) fn build_vector_search_request(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+
     use nodedb_types::error::ErrorCode;
+    use nodedb_types::protocol::{
+        CAP_MSGPACK, CAP_STREAMING, FRAME_HEADER_LEN, HelloAckFrame, HelloFrame, Limits,
+        NativeRequest, NativeResponse, OpCode, RequestFields,
+    };
+    use nodedb_types::result::QueryResult;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex as TokioMutex;
+
+    use super::*;
+    use crate::native::builder::ConnectionBuilder;
+    use crate::traits::NodeDb;
 
     #[test]
     fn vector_search_request_rejects_oversized_top_k() {
@@ -239,6 +258,110 @@ mod tests {
         assert_eq!(
             req.allowed_ids,
             Some(vec!["a".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn vector_delete_sql_quotes_custom_identity_column_and_id() {
+        assert_eq!(
+            build_vector_delete_sql("docs", "sku", "a'b"),
+            "DELETE FROM \"docs\" WHERE \"sku\" = 'a''b'"
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_delete_resolves_custom_identity_column_over_native_wire() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let recorded_sql = Arc::new(TokioMutex::new(Vec::<String>::new()));
+        let srv_sql = Arc::clone(&recorded_sql);
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut hello = [0u8; HelloFrame::WIRE_SIZE];
+            if sock.read_exact(&mut hello).await.is_err() {
+                return;
+            }
+            let ack = HelloAckFrame {
+                proto_version: 1,
+                capabilities: CAP_STREAMING | CAP_MSGPACK,
+                server_version: "NodeDB/mock".into(),
+                limits: Limits::default(),
+            };
+            if sock.write_all(&ack.encode()).await.is_err() || sock.flush().await.is_err() {
+                return;
+            }
+
+            loop {
+                let mut len_buf = [0u8; FRAME_HEADER_LEN];
+                if sock.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if sock.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                let Ok(req) = zerompk::from_msgpack::<NativeRequest>(&payload) else {
+                    return;
+                };
+                let fields = match req.fields {
+                    RequestFields::Text(f) => f,
+                    #[allow(unreachable_patterns)]
+                    _ => return,
+                };
+                let resp = match req.op {
+                    OpCode::Auth => NativeResponse::ok(req.seq),
+                    OpCode::Sql => {
+                        let sql = fields.sql.unwrap_or_default();
+                        srv_sql.lock().await.push(sql.clone());
+                        if sql == "DESCRIBE \"docs\"" {
+                            NativeResponse::from_query_result(
+                                req.seq,
+                                QueryResult {
+                                    columns: vec!["field".into(), "primary_key".into()],
+                                    rows: vec![
+                                        vec![Value::String("id".into()), Value::Bool(false)],
+                                        vec![Value::String("sku".into()), Value::Bool(true)],
+                                    ],
+                                    rows_affected: 0,
+                                    command: None,
+                                },
+                                0,
+                            )
+                        } else {
+                            NativeResponse::ok(req.seq)
+                        }
+                    }
+                    _ => NativeResponse::ok(req.seq),
+                };
+                let bytes = zerompk::to_msgpack_vec(&resp).expect("encode resp");
+                let hdr = (bytes.len() as u32).to_be_bytes();
+                if sock.write_all(&hdr).await.is_err()
+                    || sock.write_all(&bytes).await.is_err()
+                    || sock.flush().await.is_err()
+                {
+                    return;
+                }
+            }
+        });
+
+        let client = ConnectionBuilder::new(addr)
+            .username("test")
+            .build()
+            .expect("build");
+        client
+            .vector_delete("docs", "v1")
+            .await
+            .expect("vector_delete succeeds");
+
+        let sqls = recorded_sql.lock().await;
+        assert_eq!(
+            *sqls,
+            vec![
+                "DESCRIBE \"docs\"".to_string(),
+                "DELETE FROM \"docs\" WHERE \"sku\" = 'v1'".to_string(),
+            ]
         );
     }
 }
