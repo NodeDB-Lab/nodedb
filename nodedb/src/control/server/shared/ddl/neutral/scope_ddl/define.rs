@@ -8,6 +8,52 @@ use crate::control::state::SharedState;
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::{err, status};
 
+/// The grants and includes of a scope definition.
+type ScopeDefinition = (Vec<(String, String)>, Vec<String>);
+
+/// Parse the clauses after `AS`. An unread token is refused, because the
+/// store keeps exactly what this returns.
+fn parse_scope_definition(def_parts: &[&str]) -> Result<ScopeDefinition, DdlError> {
+    let mut grants = Vec::new();
+    let mut includes = Vec::new();
+
+    let mut i = 0;
+    while i < def_parts.len() {
+        let token = def_parts[i].trim_matches(',').to_uppercase();
+        match token.as_str() {
+            "INCLUDE" => {
+                if i + 1 < def_parts.len() {
+                    let inc = def_parts[i + 1].trim_matches('\'').trim_end_matches(',');
+                    includes.push(inc.to_string());
+                    i += 2;
+                } else {
+                    return Err(err("42601", "INCLUDE requires a scope name"));
+                }
+            }
+            "READ" | "WRITE" | "CREATE" | "DROP" | "ALTER" | "ADMIN" | "BACKUP" => {
+                // <perm> ON <collection>. `BACKUP ON 'tenant:<id>'` covers
+                // the backups and restores of that tenant.
+                if i + 2 < def_parts.len() && def_parts[i + 1].to_uppercase() == "ON" {
+                    let coll = def_parts[i + 2].trim_matches('\'').trim_end_matches(',');
+                    grants.push((token.to_lowercase(), coll.to_string()));
+                    i += 3;
+                } else {
+                    return Err(err("42601", "expected <perm> ON <collection>"));
+                }
+            }
+            "" => i += 1,
+            _ => {
+                return Err(err(
+                    "42601",
+                    format!("unexpected token in DEFINE SCOPE: {}", def_parts[i]),
+                ));
+            }
+        }
+    }
+
+    Ok((grants, includes))
+}
+
 /// DEFINE SCOPE '<name>' AS <perm> ON <coll> [, <perm> ON <coll>] [INCLUDE '<scope>']
 pub fn define_scope(
     state: &SharedState,
@@ -34,39 +80,7 @@ pub fn define_scope(
 
     let def_parts = &parts[as_idx + 1..];
 
-    let mut grants = Vec::new();
-    let mut includes = Vec::new();
-
-    let mut i = 0;
-    while i < def_parts.len() {
-        let token = def_parts[i].to_uppercase();
-        match token.as_str() {
-            "INCLUDE" => {
-                if i + 1 < def_parts.len() {
-                    let inc = def_parts[i + 1].trim_matches('\'').trim_end_matches(',');
-                    includes.push(inc.to_string());
-                    i += 2;
-                } else {
-                    return Err(err("42601", "INCLUDE requires a scope name"));
-                }
-            }
-            "READ" | "WRITE" | "CREATE" | "DROP" | "ALTER" | "ADMIN" | "BACKUP" => {
-                // <perm> ON <collection>. `BACKUP ON 'tenant:<id>'` covers
-                // the backups and restores of that tenant.
-                if i + 2 < def_parts.len() && def_parts[i + 1].to_uppercase() == "ON" {
-                    let coll = def_parts[i + 2].trim_matches('\'').trim_end_matches(',');
-                    grants.push((token.to_lowercase(), coll.to_string()));
-                    i += 3;
-                } else {
-                    return Err(err("42601", "expected <perm> ON <collection>"));
-                }
-            }
-            _ => {
-                // Skip commas and unknown tokens.
-                i += 1;
-            }
-        }
-    }
+    let (grants, includes) = parse_scope_definition(def_parts)?;
 
     super::super::audit_intent::record_action_intent(
         state,
@@ -125,4 +139,37 @@ pub fn drop_scope(
     );
 
     Ok(status("DROP SCOPE"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definition_keeps_grants_and_includes() {
+        let (grants, includes) =
+            parse_scope_definition(&["READ", "ON", "c,", "WRITE", "ON", "d", "INCLUDE", "'s'"])
+                .unwrap();
+        assert_eq!(
+            grants,
+            vec![
+                ("read".to_string(), "c".to_string()),
+                ("write".to_string(), "d".to_string())
+            ]
+        );
+        assert_eq!(includes, vec!["s".to_string()]);
+    }
+
+    #[test]
+    fn definition_refuses_an_unread_clause() {
+        for parts in [
+            &["REDA", "ON", "c"][..],
+            &["READ", "ON", "c", "BOGUS"][..],
+            &["READ", "c"][..],
+            &["INCLUDE"][..],
+        ] {
+            let e = parse_scope_definition(parts).unwrap_err();
+            assert_eq!(e.sqlstate, "42601", "{parts:?}");
+        }
+    }
 }
