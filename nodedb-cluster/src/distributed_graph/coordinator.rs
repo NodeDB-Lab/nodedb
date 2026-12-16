@@ -88,14 +88,17 @@ impl BspCoordinator {
 
     /// Advance to next superstep. Returns `true` if should continue.
     pub fn advance(&mut self) -> Result<bool, BspBarrierError> {
+        if self.completed {
+            return Ok(false);
+        }
         let delta = self.totals()?.global_delta();
         self.iteration += 1;
-        self.acks.clear();
 
         if delta < self.tolerance || self.iteration >= self.max_iterations {
             self.completed = true;
             return Ok(false);
         }
+        self.acks.clear();
         Ok(true)
     }
 
@@ -216,5 +219,50 @@ mod tests {
         let complete = coord.completion_message().expect("all shards acked");
         assert!(complete.converged);
         assert!((complete.final_delta - 2e-9).abs() < 1e-18);
+    }
+
+    #[test]
+    fn completion_message_succeeds_after_convergence_advance() {
+        let mut coord = BspCoordinator::new("pagerank".into(), 20, 1e-6, vec![0, 1]);
+        coord.record_ack(ack(0, 1, 1e-8, 40));
+        coord.record_ack(ack(1, 1, 2e-8, 50));
+
+        assert!(!coord.advance().expect("all shards acked"));
+        assert!(coord.completed);
+
+        let complete = coord
+            .completion_message()
+            .expect("completion_message must succeed after convergence advance");
+        assert_eq!(complete.iterations, 1);
+        assert!(complete.converged);
+        assert!((complete.final_delta - 3e-8).abs() < 1e-18);
+    }
+
+    #[test]
+    fn completion_message_succeeds_after_max_iterations_advance() {
+        let mut coord = BspCoordinator::new("pagerank".into(), 2, 1e-10, vec![0, 1]);
+        coord.record_ack(ack(0, 1, 0.4, 10));
+        coord.record_ack(ack(1, 1, 0.5, 10));
+        assert!(coord.advance().expect("iter 1 continues"));
+        assert!(matches!(
+            coord.completion_message(),
+            Err(BspBarrierError::Incomplete { .. })
+        ));
+
+        coord.record_ack(ack(0, 2, 0.1, 10));
+        coord.record_ack(ack(1, 2, 0.2, 10));
+        assert!(!coord.advance().expect("iter 2 hits max_iterations"));
+        assert!(coord.completed);
+
+        let complete = coord
+            .completion_message()
+            .expect("completion_message must succeed after max_iterations advance");
+        assert_eq!(complete.iterations, 2);
+        assert!(!complete.converged);
+        assert!((complete.final_delta - 0.3).abs() < 1e-12);
+
+        // Subsequent advance calls must remain idempotent once completed.
+        assert!(!coord.advance().expect("already completed"));
+        assert_eq!(coord.iteration, 2);
     }
 }
