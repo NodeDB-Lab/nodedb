@@ -35,8 +35,8 @@ pub use region::{
 };
 pub use retention::{RetentionMergeResult, merge_for_retention};
 pub use slice::{
-    DimRange, Slice, filter_sparse, slice_sparse, slice_sparse_owned, tile_overlaps_slice,
-    tile_within_slice,
+    DimRange, Slice, cell_in_slice, filter_sparse, slice_sparse, slice_sparse_owned,
+    tile_overlaps_slice, tile_within_slice,
 };
 pub use zone_frame::{
     MAX_BISECTION_DEPTH, MAX_FRAME_VERTICES, ZoneFrame, ZoneFrameError, build_zone_frame,
