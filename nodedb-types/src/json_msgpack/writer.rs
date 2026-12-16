@@ -59,16 +59,35 @@ pub fn value_to_typed_msgpack(value: &crate::Value) -> zerompk::Result<Vec<u8>> 
 }
 
 /// Whether the plain msgpack of [`value_to_msgpack`] keeps `value`'s type
-/// at every depth. A UUID is written as text there, so a value holding one
-/// is `false`.
+/// at every depth.
+///
+/// Only variants whose plain-MessagePack encoding round-trips with their
+/// exact `Value` variant return `true`. Lossy variants (`Uuid`, `Ulid`,
+/// `Duration`, `Set`, `Regex`, `Range`, `Record`, `ArrayCell`, `Vector`)
+/// return `false` so document bodies use the native tagged encoding.
 pub fn plain_msgpack_keeps_type(value: &crate::Value) -> bool {
     match value {
-        crate::Value::Uuid(_) => false,
-        crate::Value::Array(items) | crate::Value::Set(items) => {
-            items.iter().all(plain_msgpack_keeps_type)
-        }
+        crate::Value::Null
+        | crate::Value::Bool(_)
+        | crate::Value::Integer(_)
+        | crate::Value::Float(_)
+        | crate::Value::String(_)
+        | crate::Value::Bytes(_)
+        | crate::Value::DateTime(_)
+        | crate::Value::NaiveDateTime(_)
+        | crate::Value::Decimal(_)
+        | crate::Value::Geometry(_) => true,
+        crate::Value::Array(items) => items.iter().all(plain_msgpack_keeps_type),
         crate::Value::Object(fields) => fields.values().all(plain_msgpack_keeps_type),
-        _ => true,
+        crate::Value::Uuid(_)
+        | crate::Value::Ulid(_)
+        | crate::Value::Duration(_)
+        | crate::Value::Set(_)
+        | crate::Value::Regex(_)
+        | crate::Value::Range { .. }
+        | crate::Value::Record { .. }
+        | crate::Value::ArrayCell(_)
+        | crate::Value::Vector(_) => false,
     }
 }
 
@@ -358,5 +377,130 @@ mod tests {
             }
             other => panic!("expected an object, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn plain_msgpack_keeps_type_rejects_every_lossy_variant() {
+        let uuid = crate::Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into());
+        let lossy = [
+            uuid.clone(),
+            crate::Value::Ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV".into()),
+            crate::Value::Regex("^abc$".into()),
+            crate::Value::Duration(crate::NdbDuration::from_micros(5_000)),
+            crate::Value::Set(vec![]),
+            crate::Value::Set(vec![crate::Value::Integer(1)]),
+            crate::Value::Vector(vec![1.5_f32, 2.5_f32].into()),
+            crate::Value::ArrayCell(crate::ArrayCell {
+                coords: vec![crate::Value::Integer(1)],
+                attrs: vec![crate::Value::String("a".into())],
+                system_time: None,
+            }),
+            crate::Value::ArrayCell(crate::ArrayCell {
+                coords: vec![uuid.clone()],
+                attrs: vec![],
+                system_time: Some(42),
+            }),
+            crate::Value::Range {
+                start: Some(Box::new(crate::Value::Integer(1))),
+                end: Some(Box::new(crate::Value::Integer(10))),
+                inclusive: true,
+            },
+            crate::Value::Range {
+                start: Some(Box::new(uuid)),
+                end: None,
+                inclusive: false,
+            },
+            crate::Value::Record {
+                table: "users".into(),
+                id: "u1".into(),
+            },
+        ];
+        for v in &lossy {
+            assert!(!plain_msgpack_keeps_type(v), "expected false for {v:?}");
+            assert!(
+                !plain_msgpack_keeps_type(&crate::Value::Array(vec![v.clone()])),
+                "expected false for Array wrapping {v:?}"
+            );
+            let obj = crate::Value::Object([("k".to_string(), v.clone())].into());
+            assert!(
+                !plain_msgpack_keeps_type(&obj),
+                "expected false for Object wrapping {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_msgpack_keeps_type_accepts_every_lossless_variant() {
+        let geom = crate::geometry::SridGeometry::wgs84(crate::geometry::Geometry::Point {
+            coordinates: [1.0, 2.0],
+        });
+        let lossless = [
+            crate::Value::Null,
+            crate::Value::Bool(true),
+            crate::Value::Integer(-42),
+            crate::Value::Float(3.25),
+            crate::Value::String("hello".into()),
+            crate::Value::Bytes(vec![1, 2, 3]),
+            crate::Value::DateTime(crate::NdbDateTime::from_micros(1_700_000_000_000_000)),
+            crate::Value::NaiveDateTime(crate::NdbDateTime::from_micros(1_700_000_000_000_000)),
+            crate::Value::Decimal("12.34".parse().expect("decimal")),
+            crate::Value::from_u64(u64::MAX),
+            crate::Value::Geometry(geom),
+        ];
+        for v in &lossless {
+            assert!(plain_msgpack_keeps_type(v), "expected true for {v:?}");
+        }
+        let nested = crate::Value::Object(
+            [(
+                "arr".to_string(),
+                crate::Value::Array(lossless.to_vec()),
+            )]
+            .into(),
+        );
+        assert!(plain_msgpack_keeps_type(&nested));
+    }
+
+    #[test]
+    fn document_body_round_trips_lossy_variants_via_native_object() {
+        let doc = crate::Value::Object(
+            [
+                ("ulid".into(), crate::Value::Ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV".into())),
+                ("regex".into(), crate::Value::Regex("^foo.*".into())),
+                ("dur".into(), crate::Value::Duration(crate::NdbDuration::from_micros(-250))),
+                ("set".into(), crate::Value::Set(vec![crate::Value::Integer(7)])),
+                ("empty_set".into(), crate::Value::Set(vec![])),
+                ("vec".into(), crate::Value::Vector(vec![0.25_f32, -1.5_f32].into())),
+                (
+                    "cell".into(),
+                    crate::Value::ArrayCell(crate::ArrayCell {
+                        coords: vec![crate::Value::Integer(0)],
+                        attrs: vec![crate::Value::Bool(true)],
+                        system_time: Some(99),
+                    }),
+                ),
+                (
+                    "range".into(),
+                    crate::Value::Range {
+                        start: Some(Box::new(crate::Value::Integer(1))),
+                        end: Some(Box::new(crate::Value::Integer(5))),
+                        inclusive: false,
+                    },
+                ),
+                (
+                    "record".into(),
+                    crate::Value::Record {
+                        table: "orders".into(),
+                        id: "ord_1".into(),
+                    },
+                ),
+            ]
+            .into(),
+        );
+        assert!(!plain_msgpack_keeps_type(&doc));
+        let body = value_to_document_body(&doc).expect("encode");
+        assert_eq!(
+            crate::object_msgpack::decode_object(&body).expect("decode"),
+            doc
+        );
     }
 }
