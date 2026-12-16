@@ -331,6 +331,17 @@ impl SystemCatalog {
         tenant_id: u64,
         name: &str,
     ) -> crate::Result<Option<StoredCollection>> {
+        #[cfg(test)]
+        if self
+            .faults
+            .fail_next_collection_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(catalog_err(
+                "get collection",
+                "injected collection read failure",
+            ));
+        }
         let inner_key = format!("{tenant_id}:{name}");
         let read_txn = self
             .db

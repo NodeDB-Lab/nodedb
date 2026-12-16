@@ -180,3 +180,34 @@ async fn primary_key_redaction_refuses_change_feed_while_non_pk_redaction_allows
     .expect_err("redacted primary key must refuse change feed");
     assert_eq!(err.sqlstate, FEATURE_NOT_SUPPORTED);
 }
+
+#[test]
+fn catalog_read_error_refuses_change_feed_admission() {
+    let (_dir, state) = test_state();
+    state
+        .credentials
+        .catalog()
+        .fail_next_collection_read_for_test();
+    let result = refuse_if_primary_key_redacted(
+        &state,
+        DatabaseId::DEFAULT,
+        TenantId::new(1),
+        "users",
+        &["readonly".to_string()],
+        "LIVE SELECT",
+    );
+    assert!(
+        result.is_err(),
+        "an unreadable collection definition must refuse the feed"
+    );
+    assert!(
+        collection_primary_key_columns(
+            state.credentials.catalog(),
+            DatabaseId::DEFAULT,
+            1,
+            "users"
+        )
+        .is_ok(),
+        "a readable catalog with no such collection yields the built-in names"
+    );
+}
