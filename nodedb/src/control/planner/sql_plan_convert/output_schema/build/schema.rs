@@ -20,6 +20,7 @@ use nodedb_sql::types::{
     UpsertPlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan, VectorPrimaryUpdatePlan,
 };
 
+use crate::control::planner::sql_plan_convert::output_schema_types::ColumnTypes;
 use crate::control::server::response_shape::schema::{
     OutputColumn, OutputSchema, sql_data_type_to_ddl_col_type_with_width,
 };
@@ -174,7 +175,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                     catalog,
                     database_id,
                 )?,
-                ..schema_from_star_sides(projection, &types, &sides)
+                ..schema_from_star_sides(projection, ColumnTypes::join(&types), &sides)
             }
         }
         SqlPlan::ConstantResult {
@@ -299,7 +300,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                 database_id,
             )?
             .unwrap_or_default();
-            schema_from_star_sides(projection, &HashMap::new(), &sides)
+            schema_from_star_sides(projection, ColumnTypes::single(&HashMap::new()), &sides)
         }
         SqlPlan::LateralLoop(LateralLoopPlan {
             outer,
@@ -318,7 +319,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                 database_id,
             )?
             .unwrap_or_default();
-            schema_from_star_sides(projection, &HashMap::new(), &sides)
+            schema_from_star_sides(projection, ColumnTypes::single(&HashMap::new()), &sides)
         }
         // A cell read announces the columns its rows carry: every dim, then
         // the requested attrs, each typed from the array schema.
@@ -728,5 +729,118 @@ mod tests {
         )
         .expect("schema derives");
         assert_eq!(types_of(&schema), [DdlColType::Text, DdlColType::Int8]);
+    }
+
+    #[test]
+    fn qualified_column_of_schemaless_join_side_stays_text() {
+        use nodedb_sql::types::JoinType;
+        use nodedb_sql::types::collection::ColumnInfo;
+        use nodedb_sql::types::query::EngineType;
+        use nodedb_sql::types_expr::SqlDataType;
+
+        struct MixedJoinCatalog;
+
+        impl nodedb_sql::catalog::SqlCatalog for MixedJoinCatalog {
+            fn get_collection(
+                &self,
+                _database_id: nodedb_types::DatabaseId,
+                name: &str,
+            ) -> Result<
+                Option<nodedb_sql::types::CollectionInfo>,
+                nodedb_sql::catalog::SqlCatalogError,
+            > {
+                let (engine, columns) = match name {
+                    "events" => (
+                        EngineType::DocumentStrict,
+                        vec![
+                            ColumnInfo {
+                                name: "id".to_string(),
+                                data_type: SqlDataType::Int64,
+                                nullable: true,
+                                is_primary_key: false,
+                                default: None,
+                                raw_type: None,
+                                int_width: None,
+                                float_width: None,
+                            },
+                            ColumnInfo {
+                                name: "score".to_string(),
+                                data_type: SqlDataType::Int64,
+                                nullable: true,
+                                is_primary_key: false,
+                                default: None,
+                                raw_type: None,
+                                int_width: None,
+                                float_width: None,
+                            },
+                        ],
+                    ),
+                    "hosts" => (EngineType::DocumentSchemaless, Vec::new()),
+                    _ => return Ok(None),
+                };
+                Ok(Some(nodedb_sql::types::CollectionInfo {
+                    name: name.to_string(),
+                    engine,
+                    columns,
+                    primary_key: None,
+                    has_auto_tier: false,
+                    indexes: Vec::new(),
+                    bitemporal: false,
+                    primary: nodedb_types::PrimaryEngine::Document,
+                    vector_primary: None,
+                    partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                    open_schema: nodedb_sql::types::CollectionInfo::open_schema_for(engine),
+                    text_indexes: None,
+                    vector_indexes: None,
+                }))
+            }
+        }
+
+        let side_scan = |collection: &str, alias: &str, engine: EngineType| SqlPlan::Scan {
+            collection: collection.to_string(),
+            alias: Some(alias.to_string()),
+            engine,
+            filters: Vec::new(),
+            projection: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            window_functions: Vec::new(),
+            temporal: nodedb_sql::temporal::TemporalScope::default(),
+        };
+
+        let plans = vec![SqlPlan::Join {
+            left: Box::new(side_scan("events", "e", EngineType::DocumentStrict)),
+            right: Box::new(side_scan("hosts", "h", EngineType::DocumentSchemaless)),
+            on: vec![("e.id".to_string(), "h.id".to_string())],
+            join_type: JoinType::Inner,
+            condition: None,
+            limit: None,
+            projection: vec![
+                Projection::Column("h.score".to_string()),
+                Projection::Column("e.score".to_string()),
+                Projection::Computed {
+                    expr: SqlExpr::Column {
+                        table: Some("h".to_string()),
+                        name: "score".to_string(),
+                    },
+                    alias: "host_score".to_string(),
+                },
+            ],
+            filters: Vec::new(),
+        }];
+
+        let schema = build_output_schema(
+            &plans,
+            &MixedJoinCatalog,
+            nodedb_types::DatabaseId::DEFAULT,
+            None,
+        )
+        .expect("schema derives");
+        assert_eq!(
+            types_of(&schema),
+            [DdlColType::Text, DdlColType::Int8, DdlColType::Text]
+        );
     }
 }

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use nodedb_sql::types::query::Projection;
 
+use crate::control::planner::sql_plan_convert::output_schema_types::ColumnTypes;
 use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::response_shape::star_layout::StarReach;
 
@@ -31,11 +32,18 @@ pub(super) fn tail_schema(projection: &[Projection], body: OutputSchema) -> Outp
             .or_insert(column.ty);
         types.entry(column.lookup_key.clone()).or_insert(column.ty);
     }
+    let strict = body.columns.iter().any(|c| {
+        c.lookup_key != c.display_name && c.lookup_key.ends_with(&format!(".{}", c.display_name))
+    });
     let closed = !body.columns.is_empty() && (!body.is_star || body.star.expanded);
     let body_star = whole_star_reach(&body);
     let declared_key = body.declared_key.clone();
     let side = StarSide::single(body.columns, closed);
-    let mut schema = schema_from_star_sides(projection, &types, std::slice::from_ref(&side));
+    let mut schema = schema_from_star_sides(
+        projection,
+        ColumnTypes::new(&types, strict),
+        std::slice::from_ref(&side),
+    );
     if let Some(reach) = body_star {
         for span in &mut schema.star.spans {
             if span.reach == StarReach::WholeRow {

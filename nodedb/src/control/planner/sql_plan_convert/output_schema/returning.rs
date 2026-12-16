@@ -22,6 +22,7 @@ use nodedb_sql::SqlError;
 use nodedb_sql::catalog::SqlCatalog;
 use nodedb_sql::types::query::Projection;
 
+use crate::control::planner::sql_plan_convert::output_schema_types::ColumnTypes;
 use crate::control::server::response_shape::schema::OutputSchema;
 
 use super::columns::{StarSide, column_types_for, declared_key_for, schema_from_star_sides};
@@ -44,7 +45,11 @@ pub fn build_returning_schema<C: SqlCatalog + ?Sized>(
     let side = StarSide::for_collection(catalog, database_id, collection)?;
     Ok(OutputSchema {
         declared_key: declared_key_for(catalog, database_id, collection)?,
-        ..schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
+        ..schema_from_star_sides(
+            projection,
+            ColumnTypes::single(&types),
+            std::slice::from_ref(&side),
+        )
     })
 }
 

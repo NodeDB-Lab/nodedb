@@ -18,6 +18,7 @@ use nodedb_sql::types::{
     TimeseriesScanPlan,
 };
 
+use crate::control::planner::sql_plan_convert::output_schema_types::ColumnTypes;
 use crate::control::server::response_shape::schema::OutputSchema;
 
 use super::super::columns::{StarSide, column_types_for, declared_key_for, schema_from_star_sides};
@@ -120,7 +121,7 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
                 catalog,
                 database_id,
             )?,
-            ..schema_from_star_sides(&star, &types, &sides)
+            ..schema_from_star_sides(&star, ColumnTypes::join(&types), &sides)
         }));
     }
     if let SqlPlan::LateralTopK(LateralTopKPlan {
@@ -146,7 +147,11 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
             database_id,
         )?
         .unwrap_or_default();
-        return Ok(Some(schema_from_star_sides(&star, &HashMap::new(), &sides)));
+        return Ok(Some(schema_from_star_sides(
+            &star,
+            ColumnTypes::single(&HashMap::new()),
+            &sides,
+        )));
     }
     if let SqlPlan::LateralLoop(LateralLoopPlan {
         outer,
@@ -167,7 +172,11 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
             database_id,
         )?
         .unwrap_or_default();
-        return Ok(Some(schema_from_star_sides(&star, &HashMap::new(), &sides)));
+        return Ok(Some(schema_from_star_sides(
+            &star,
+            ColumnTypes::single(&HashMap::new()),
+            &sides,
+        )));
     }
     Ok(None)
 }
@@ -195,7 +204,11 @@ pub(super) fn collection_star_for_scope<C: SqlCatalog + ?Sized>(
     let side = StarSide::for_collection_scope(catalog, database_id, collection, all_versions)?;
     Ok(OutputSchema {
         declared_key: declared_key_for(catalog, database_id, collection)?,
-        ..schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
+        ..schema_from_star_sides(
+            projection,
+            ColumnTypes::single(&types),
+            std::slice::from_ref(&side),
+        )
     })
 }
 
