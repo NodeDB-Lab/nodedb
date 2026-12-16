@@ -18,7 +18,7 @@ use super::migration::migrate_if_needed;
 use super::schema::{
     CATALOG_FORMAT_VERSION, GHOST_TABLE, KEY_CA_CERT, KEY_CLUSTER_EPOCH, KEY_CLUSTER_ID,
     KEY_FORMAT_VERSION, KEY_SWIM_INCARNATION, METADATA_TABLE, MIGRATION_STATE_TABLE, ROUTING_TABLE,
-    TOPOLOGY_TABLE, catalog_err,
+    TOPOLOGY_TABLE, catalog_err, decode_fixed_le,
 };
 
 /// Persistent cluster catalog backed by redb.
@@ -111,15 +111,8 @@ impl ClusterCatalog {
 
         match table.get(KEY_CLUSTER_ID).map_err(catalog_err)? {
             Some(guard) => {
-                let bytes = guard.value();
-                if bytes.len() == 8 {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(bytes);
-                    let id = u64::from_le_bytes(arr);
-                    Ok(Some(id))
-                } else {
-                    Ok(None)
-                }
+                let arr = decode_fixed_le::<8>(KEY_CLUSTER_ID, guard.value())?;
+                Ok(Some(u64::from_le_bytes(arr)))
             }
             None => Ok(None),
         }
@@ -161,14 +154,8 @@ impl ClusterCatalog {
         let table = txn.open_table(METADATA_TABLE).map_err(catalog_err)?;
         match table.get(KEY_CLUSTER_EPOCH).map_err(catalog_err)? {
             Some(guard) => {
-                let bytes = guard.value();
-                if bytes.len() == 8 {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(bytes);
-                    Ok(Some(u64::from_le_bytes(arr)))
-                } else {
-                    Ok(None)
-                }
+                let arr = decode_fixed_le::<8>(KEY_CLUSTER_EPOCH, guard.value())?;
+                Ok(Some(u64::from_le_bytes(arr)))
             }
             None => Ok(None),
         }
@@ -188,12 +175,14 @@ impl ClusterCatalog {
             // has already advertised — losing to a peer that still holds a
             // Dead record at that same number, which is the exact stick this
             // key exists to break.
-            let stored = table
-                .get(KEY_SWIM_INCARNATION)
-                .map_err(catalog_err)?
-                .and_then(|guard| guard.value().try_into().ok().map(u64::from_le_bytes));
-            if stored.is_some_and(|prev| prev >= incarnation) {
-                return Ok(());
+            if let Some(guard) = table.get(KEY_SWIM_INCARNATION).map_err(catalog_err)? {
+                let prev = u64::from_le_bytes(decode_fixed_le::<8>(
+                    KEY_SWIM_INCARNATION,
+                    guard.value(),
+                )?);
+                if prev >= incarnation {
+                    return Ok(());
+                }
             }
             let bytes = incarnation.to_le_bytes();
             table
@@ -211,22 +200,8 @@ impl ClusterCatalog {
         let table = txn.open_table(METADATA_TABLE).map_err(catalog_err)?;
         match table.get(KEY_SWIM_INCARNATION).map_err(catalog_err)? {
             Some(guard) => {
-                let bytes = guard.value();
-                if bytes.len() == 8 {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(bytes);
-                    Ok(Some(u64::from_le_bytes(arr)))
-                } else {
-                    // Corrupted metadata: an unexpected length is NOT "no
-                    // value". Surface it so operators detect catalog
-                    // corruption early instead of silently restarting at
-                    // incarnation 0 (which would reintroduce the rejoin
-                    // stick the key exists to prevent).
-                    Err(catalog_err(format!(
-                        "metadata key {KEY_SWIM_INCARNATION} has unexpected length {} (expected 8)",
-                        bytes.len()
-                    )))
-                }
+                let arr = decode_fixed_le::<8>(KEY_SWIM_INCARNATION, guard.value())?;
+                Ok(Some(u64::from_le_bytes(arr)))
             }
             None => Ok(None),
         }
@@ -267,12 +242,7 @@ pub(super) fn read_format_version(db: &redb::Database) -> Result<Option<u32>> {
     let table = txn.open_table(METADATA_TABLE).map_err(catalog_err)?;
     match table.get(KEY_FORMAT_VERSION).map_err(catalog_err)? {
         Some(guard) => {
-            let bytes = guard.value();
-            if bytes.len() != 4 {
-                return Ok(None);
-            }
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(bytes);
+            let arr = decode_fixed_le::<4>(KEY_FORMAT_VERSION, guard.value())?;
             Ok(Some(u32::from_le_bytes(arr)))
         }
         None => Ok(None),
@@ -407,5 +377,103 @@ mod tests {
         // Genuine forward progress still lands.
         catalog.save_swim_incarnation(7).unwrap();
         assert_eq!(catalog.load_swim_incarnation().unwrap(), Some(7));
+    }
+
+    fn write_raw_metadata(db: &redb::Database, key: &str, value: &[u8]) {
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(METADATA_TABLE).unwrap();
+            table.insert(key, value).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn wrong_length_cluster_id_returns_error_and_fails_bootstrap_check() {
+        let (_dir, catalog) = temp_catalog();
+        write_raw_metadata(catalog.database(), KEY_CLUSTER_ID, b"short");
+
+        let err = catalog.load_cluster_id().unwrap_err().to_string();
+        assert!(
+            err.contains("unexpected length 5 (expected 8)"),
+            "expected length error, got: {err}"
+        );
+        let bootstrap_err = catalog.is_bootstrapped().unwrap_err().to_string();
+        assert!(
+            bootstrap_err.contains("unexpected length 5 (expected 8)"),
+            "expected bootstrap error, got: {bootstrap_err}"
+        );
+    }
+
+    #[test]
+    fn wrong_length_cluster_epoch_returns_error() {
+        let (_dir, catalog) = temp_catalog();
+        write_raw_metadata(catalog.database(), KEY_CLUSTER_EPOCH, &[1u8; 4]);
+
+        let err = catalog.load_cluster_epoch().unwrap_err().to_string();
+        assert!(
+            err.contains("unexpected length 4 (expected 8)"),
+            "expected length error, got: {err}"
+        );
+        let persisted_err = crate::cluster_epoch::load_persisted_epoch(&catalog)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            persisted_err.contains("unexpected length 4 (expected 8)"),
+            "expected persisted epoch error, got: {persisted_err}"
+        );
+    }
+
+    #[test]
+    fn wrong_length_format_version_returns_error_and_prevents_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.redb");
+        {
+            let _ = ClusterCatalog::open(&path).unwrap();
+        }
+        {
+            let db = redb::Database::create(&path).unwrap();
+            write_raw_metadata(&db, KEY_FORMAT_VERSION, &[1u8; 2]);
+            let err = read_format_version(&db).unwrap_err().to_string();
+            assert!(
+                err.contains("unexpected length 2 (expected 4)"),
+                "expected length error, got: {err}"
+            );
+        }
+        match ClusterCatalog::open(&path) {
+            Ok(_) => panic!("expected open failure on corrupt format version, got Ok"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("unexpected length 2 (expected 4)"),
+                    "expected length error, got: {msg}"
+                );
+            }
+        }
+        let db = redb::Database::create(&path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(METADATA_TABLE).unwrap();
+        assert_eq!(
+            table.get(KEY_FORMAT_VERSION).unwrap().unwrap().value(),
+            &[1u8; 2]
+        );
+    }
+
+    #[test]
+    fn wrong_length_swim_incarnation_returns_error_on_save() {
+        let (_dir, catalog) = temp_catalog();
+        write_raw_metadata(catalog.database(), KEY_SWIM_INCARNATION, &[1u8; 3]);
+
+        let err = catalog.save_swim_incarnation(5).unwrap_err().to_string();
+        assert!(
+            err.contains("unexpected length 3 (expected 8)"),
+            "expected length error, got: {err}"
+        );
+        let txn = catalog.database().begin_read().unwrap();
+        let table = txn.open_table(METADATA_TABLE).unwrap();
+        assert_eq!(
+            table.get(KEY_SWIM_INCARNATION).unwrap().unwrap().value(),
+            &[1u8; 3]
+        );
     }
 }
