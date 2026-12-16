@@ -100,12 +100,24 @@ pub async fn allow_sink_delivery(
         return false;
     }
 
-    let pk_cols = collection_primary_key_columns(
+    let pk_cols = match collection_primary_key_columns(
         state.credentials.catalog(),
         event.database_id,
         event.tenant_id,
         &event.collection,
-    );
+    ) {
+        Ok(pk_cols) => pk_cols,
+        Err(_) => {
+            record_withheld(
+                state,
+                event,
+                &def.name,
+                WithheldReason::SinkPolicyDenied,
+                "the collection's primary-key columns cannot be read",
+            );
+            return false;
+        }
+    };
     let pk_redacted = if def.subscriber_roles.is_empty() {
         pk_cols.iter().any(|pk| {
             state.redaction.has_rule_for_field_any_role(

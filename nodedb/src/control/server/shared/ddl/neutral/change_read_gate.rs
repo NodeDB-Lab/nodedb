@@ -231,7 +231,8 @@ pub(crate) fn refuse_if_primary_key_redacted(
         database_id,
         tenant_id.as_u64(),
         &bare,
-    );
+    )
+    .map_err(|e| DdlError::from_error(&e))?;
     for pk in &pk_cols {
         if state
             .redaction
@@ -269,7 +270,8 @@ pub(crate) fn refuse_if_any_wildcard_pk_redacted(
             database_id,
             tenant_id.as_u64(),
             key.name(),
-        );
+        )
+        .map_err(|e| DdlError::from_error(&e))?;
         if policy
             .rules
             .iter()
@@ -292,19 +294,22 @@ pub(crate) fn refuse_if_any_wildcard_pk_redacted(
 ///
 /// Used by both Control-Plane change-feed admission and Event-Plane sink
 /// delivery re-checks so primary-key redaction rules are evaluated identically.
+/// A collection with no active descriptor yields the built-in `id` and `key`
+/// names. A catalog read error is returned, so no caller evaluates redaction
+/// against columns it guessed.
 pub(crate) fn collection_primary_key_columns(
     catalog: &SystemCatalog,
     database_id: DatabaseId,
     tenant_id: u64,
     bare_collection: &str,
-) -> Vec<String> {
-    let Ok(Some(stored)) = catalog
-        .get_collection(database_id, tenant_id, bare_collection)
-        .map(|opt| opt.filter(|c| c.is_active))
+) -> crate::Result<Vec<String>> {
+    let Some(stored) = catalog
+        .get_collection(database_id, tenant_id, bare_collection)?
+        .filter(|c| c.is_active)
     else {
-        return vec!["id".to_string(), "key".to_string()];
+        return Ok(vec!["id".to_string(), "key".to_string()]);
     };
-    primary_key_columns_for_stored(&stored)
+    Ok(primary_key_columns_for_stored(&stored))
 }
 
 /// Primary-key column names for an active `StoredCollection` descriptor.
@@ -534,5 +539,36 @@ mod tests {
         .await
         .expect_err("redacted primary key must refuse change feed");
         assert_eq!(err.sqlstate, FEATURE_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn catalog_read_error_refuses_change_feed_admission() {
+        let (_dir, state) = test_state();
+        state
+            .credentials
+            .catalog()
+            .fail_next_collection_read_for_test();
+        let result = refuse_if_primary_key_redacted(
+            &state,
+            DatabaseId::DEFAULT,
+            TenantId::new(1),
+            "users",
+            &["readonly".to_string()],
+            "LIVE SELECT",
+        );
+        assert!(
+            result.is_err(),
+            "an unreadable collection definition must refuse the feed"
+        );
+        assert!(
+            collection_primary_key_columns(
+                state.credentials.catalog(),
+                DatabaseId::DEFAULT,
+                1,
+                "users"
+            )
+            .is_ok(),
+            "a readable catalog with no such collection yields the built-in names"
+        );
     }
 }
