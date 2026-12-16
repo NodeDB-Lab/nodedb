@@ -42,6 +42,16 @@ fn strip_field_qualifier(field: &str) -> (&str, &str) {
     (stripped, bare)
 }
 
+/// A non-zero cursor is the base64 of the last key. Other text is refused, so
+/// a damaged cursor never restarts the scan from the first key.
+fn decode_cursor(cursor: &str) -> Result<Vec<u8>, RespValue> {
+    if cursor == "0" {
+        return Ok(Vec::new());
+    }
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, cursor)
+        .map_err(|_| RespValue::err("ERR invalid cursor"))
+}
+
 fn parse_scan_cursor(
     cmd: &RespCommand,
     session: &RespSession,
@@ -63,12 +73,7 @@ fn parse_scan_cursor(
     let Some(cursor_str) = cmd.arg_str(0) else {
         return Err(RespValue::err("ERR invalid cursor"));
     };
-    let cursor = if cursor_str == "0" {
-        Vec::new()
-    } else {
-        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, cursor_str)
-            .unwrap_or_default()
-    };
+    let cursor = decode_cursor(cursor_str)?;
     if key_is_redacted && !cursor.is_empty() {
         return Err(RespValue::from_error(&key_redaction_refusal(
             session,
@@ -336,5 +341,17 @@ pub(super) async fn handle_keys(
         }
         Ok(_) => RespValue::array(vec![]),
         Err(e) => RespValue::from_error(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_cursor_is_refused() {
+        assert!(decode_cursor("not base64 !").is_err());
+        assert_eq!(decode_cursor("0").ok(), Some(Vec::new()));
+        assert_eq!(decode_cursor("a2V5").ok(), Some(b"key".to_vec()));
     }
 }
