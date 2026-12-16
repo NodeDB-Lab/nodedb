@@ -243,7 +243,7 @@ fn round(args: &[Value]) -> Result<Value, EvalError> {
         Some("HALF_UP") => RoundingStrategy::MidpointAwayFromZero,
         Some("HALF_DOWN") => RoundingStrategy::MidpointTowardZero,
         Some("TRUNCATE" | "TRUNC") => RoundingStrategy::ToZero,
-        Some("CEILING" | "CEIL") => RoundingStrategy::AwayFromZero,
+        Some("CEILING" | "CEIL") => RoundingStrategy::ToPositiveInfinity,
         Some("FLOOR") => RoundingStrategy::ToNegativeInfinity,
         Some("HALF_EVEN") => RoundingStrategy::MidpointNearestEven,
         _ => default,
@@ -368,6 +368,64 @@ mod tests {
         assert_eq!(
             call("power", vec![dec("2"), Value::Float(3.0)]),
             Value::Float(8.0)
+        );
+    }
+
+    #[test]
+    fn round_ceiling_and_floor_modes_respect_sign() {
+        assert_eq!(
+            call(
+                "round",
+                vec![dec("-1.2"), Value::Integer(0), Value::String("CEIL".into())]
+            ),
+            dec("-1")
+        );
+        assert_eq!(
+            call(
+                "round",
+                vec![
+                    dec("-1.2"),
+                    Value::Integer(0),
+                    Value::String("CEILING".into())
+                ]
+            ),
+            dec("-1")
+        );
+        assert_eq!(
+            call(
+                "round",
+                vec![dec("1.2"), Value::Integer(0), Value::String("CEIL".into())]
+            ),
+            dec("2")
+        );
+        assert_eq!(
+            call(
+                "round",
+                vec![
+                    Value::Float(-1.2),
+                    Value::Integer(0),
+                    Value::String("CEIL".into())
+                ]
+            ),
+            Value::Float(-1.0)
+        );
+        assert_eq!(
+            call(
+                "round",
+                vec![
+                    dec("-1.2"),
+                    Value::Integer(0),
+                    Value::String("FLOOR".into())
+                ]
+            ),
+            dec("-2")
+        );
+        assert_eq!(
+            call(
+                "round",
+                vec![dec("1.2"), Value::Integer(0), Value::String("FLOOR".into())]
+            ),
+            dec("1")
         );
     }
 }
