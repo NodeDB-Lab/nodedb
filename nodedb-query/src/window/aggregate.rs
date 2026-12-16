@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Aggregate functions used as windows: sum, count, avg, min, max,
-//! first_value, last_value.
+//! first_value, last_value, nth_value.
 //!
 //! Dispatch logic:
 //! - `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` → fast running path
@@ -15,7 +15,7 @@
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
-use super::arg::{ArgValues, arg_at, eval_arg_values};
+use super::arg::{ArgValues, arg_at, eval_arg_values, parse_nth_position};
 use super::extremum::value_replaces;
 use super::frame::{build_peer_groups, evaluate_frame_bounds};
 use super::helpers::set_window_col;
@@ -29,6 +29,12 @@ pub(super) fn apply_aggregate_window(
     spec: &WindowFuncSpec,
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
+    let nth = if spec.func_name == "nth_value" {
+        parse_nth_position(spec)?
+    } else {
+        None
+    };
+
     // The argument is an expression evaluated per row, not a column name: a
     // zero divisor inside it fails the statement here rather than folding the
     // aggregate to a silently-wrong total.
@@ -42,11 +48,11 @@ pub(super) fn apply_aggregate_window(
         && matches!(spec.frame.end, FrameBound::CurrentRow);
 
     if use_running {
-        running_aggregate(rows, indices, spec, &arg_values, crs)?;
+        running_aggregate(rows, indices, spec, &arg_values, nth, crs)?;
         return Ok(());
     }
 
-    per_row_aggregate(rows, indices, spec, &arg_values, crs)
+    per_row_aggregate(rows, indices, spec, &arg_values, nth, crs)
 }
 
 /// Per-row frame evaluator.
@@ -61,6 +67,7 @@ fn per_row_aggregate(
     indices: &[usize],
     spec: &WindowFuncSpec,
     arg_values: &ArgValues,
+    nth: Option<usize>,
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
     let len = indices.len();
@@ -98,7 +105,7 @@ fn per_row_aggregate(
                 ascending,
             );
 
-            aggregate_slice(arg_values, spec, len, bounds)
+            aggregate_slice(arg_values, spec, len, bounds, nth)
         })
         .collect::<Result<_, _>>()?;
 
@@ -129,6 +136,7 @@ fn aggregate_slice(
     spec: &WindowFuncSpec,
     partition_len: usize,
     bounds: Option<(usize, usize)>,
+    nth: Option<usize>,
 ) -> Result<Value, crate::expr::EvalError> {
     let Some((start_idx, end_idx)) = bounds.filter(|&(s, e)| s <= e && e < partition_len) else {
         return Ok(if spec.func_name == "count" {
@@ -171,6 +179,11 @@ fn aggregate_slice(
         }
         "first_value" => arg_at(arg_values, start_idx),
         "last_value" => arg_at(arg_values, end_idx),
+        "nth_value" => nth
+            .and_then(|n| start_idx.checked_add(n - 1))
+            .filter(|&idx| idx <= end_idx)
+            .map(|idx| arg_at(arg_values, idx))
+            .unwrap_or(Value::Null),
         _ => Value::Null,
     })
 }

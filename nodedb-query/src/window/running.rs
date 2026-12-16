@@ -30,6 +30,7 @@ pub(super) fn running_aggregate(
     indices: &[usize],
     spec: &WindowFuncSpec,
     arg_values: &ArgValues,
+    nth: Option<usize>,
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
     let len = indices.len();
@@ -59,7 +60,9 @@ pub(super) fn running_aggregate(
         {
             running_extreme = Some(val.clone());
         }
-        if sum_input(&val).is_some_and(|n| running_sum.add_value(&n)) {
+        if matches!(spec.func_name.as_str(), "sum" | "avg")
+            && sum_input(&val).is_some_and(|n| running_sum.add_value(&n))
+        {
             running_count += 1;
         } else if spec.func_name == "count" && (arg_values.is_none() || !val.is_null()) {
             // `COUNT(*)` counts every row; `COUNT(expr)` counts rows whose
@@ -80,6 +83,10 @@ pub(super) fn running_aggregate(
                 "min" | "max" => running_extreme.clone().unwrap_or(Value::Null),
                 "first_value" => arg_at(arg_values, 0),
                 "last_value" => arg_at(arg_values, pos),
+                "nth_value" => match nth {
+                    Some(n) if pos + 1 >= n => arg_at(arg_values, n - 1),
+                    _ => Value::Null,
+                },
                 _ => Value::Null,
             };
 
