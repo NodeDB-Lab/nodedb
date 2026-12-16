@@ -80,8 +80,8 @@ pub async fn grant_scope(
     }
 
     // Parse optional EXPIRES, GRACE PERIOD, ON EXPIRE clauses.
-    let expires_at = parse_expires(parts);
-    let grace_period_secs = parse_grace_period(parts);
+    let expires_at = parse_expires(parts)?;
+    let grace_period_secs = parse_grace_period(parts)?;
     let on_expire_action = parse_on_expire(parts);
     // Conditions come from the clause tail, after the grantee. A malformed
     // condition is a syntax error, never a silently unconditional grant.
@@ -216,10 +216,10 @@ pub fn show_scope_grants(
     let mut grants = if let Some(within_idx) =
         parts.iter().position(|p| p.to_uppercase() == "WITHIN")
     {
-        let dur_str = parts.get(within_idx + 1).unwrap_or(&"7d");
+        let dur_str = parts.get(within_idx + 1).copied().unwrap_or("");
         let secs =
             crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(dur_str)
-                .unwrap_or(7 * 86_400);
+                .ok_or_else(|| err("42601", format!("invalid WITHIN duration: '{dur_str}'")))?;
         state.scope_grants.expiring_within(secs)
     } else {
         state.scope_grants.list(None)
@@ -279,33 +279,36 @@ pub fn show_scope_grants(
 
 // ── Parse helpers for time-bound GRANT SCOPE syntax ────────────────
 
-/// Parse EXPIRES '<timestamp>' from parts. Returns 0 if not present.
-fn parse_expires(parts: &[&str]) -> u64 {
-    parts
-        .iter()
-        .position(|p| p.to_uppercase() == "EXPIRES")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| s.trim_matches('\'').parse::<u64>().ok())
-        .unwrap_or(0)
+/// Parse EXPIRES '<unix ts>' from parts. Returns 0 (permanent) if the clause is
+/// absent. An unreadable or zero value is refused, because 0 makes the grant
+/// permanent.
+fn parse_expires(parts: &[&str]) -> Result<u64, DdlError> {
+    let Some(at) = parts.iter().position(|p| p.eq_ignore_ascii_case("EXPIRES")) else {
+        return Ok(0);
+    };
+    let value = parts.get(at + 1).map_or("", |s| s.trim_matches('\''));
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|ts| *ts > 0)
+        .ok_or_else(|| err("42601", format!("invalid EXPIRES timestamp: '{value}'")))
 }
 
-/// Parse GRACE PERIOD <duration> from parts. Returns 0 if not present.
-fn parse_grace_period(parts: &[&str]) -> u64 {
-    parts
-        .iter()
-        .position(|p| p.to_uppercase() == "GRACE")
-        .and_then(|i| {
-            // GRACE PERIOD <duration>
-            if parts.get(i + 1).map(|s| s.to_uppercase()) == Some("PERIOD".into()) {
-                parts.get(i + 2)
-            } else {
-                None
-            }
-        })
-        .and_then(|s| {
-            crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(s)
-        })
-        .unwrap_or(0)
+/// Parse GRACE PERIOD <duration> from parts. Returns 0 (no grace) if the
+/// clause is absent. An unreadable duration is refused.
+fn parse_grace_period(parts: &[&str]) -> Result<u64, DdlError> {
+    let Some(at) = parts.iter().position(|p| p.eq_ignore_ascii_case("GRACE")) else {
+        return Ok(0);
+    };
+    if !parts
+        .get(at + 1)
+        .is_some_and(|p| p.eq_ignore_ascii_case("PERIOD"))
+    {
+        return Err(err("42601", "GRACE must be followed by PERIOD <duration>"));
+    }
+    let value = parts.get(at + 2).copied().unwrap_or("");
+    crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(value)
+        .ok_or_else(|| err("42601", format!("invalid GRACE PERIOD duration: '{value}'")))
 }
 
 /// Parse ON EXPIRE action from parts.
@@ -332,5 +335,42 @@ fn parse_on_expire(parts: &[&str]) -> String {
         }
         "REVOKE" => "revoke_all".into(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expires_and_grace_default_only_when_absent() {
+        assert_eq!(parse_expires(&["GRANT"]).unwrap(), 0);
+        assert_eq!(parse_grace_period(&["GRANT"]).unwrap(), 0);
+        assert_eq!(
+            parse_expires(&["EXPIRES", "'1900000000'"]).unwrap(),
+            1_900_000_000
+        );
+        assert_eq!(
+            parse_grace_period(&["GRACE", "PERIOD", "2d"]).unwrap(),
+            172_800
+        );
+    }
+
+    #[test]
+    fn unreadable_expires_or_grace_is_refused() {
+        for parts in [
+            &["EXPIRES", "'bogus'"][..],
+            &["EXPIRES"][..],
+            &["EXPIRES", "0"][..],
+        ] {
+            assert_eq!(parse_expires(parts).unwrap_err().sqlstate, "42601");
+        }
+        for parts in [
+            &["GRACE", "PERIOD", "bogus"][..],
+            &["GRACE", "PERIOD"][..],
+            &["GRACE", "2d"][..],
+        ] {
+            assert_eq!(parse_grace_period(parts).unwrap_err().sqlstate, "42601");
+        }
     }
 }
