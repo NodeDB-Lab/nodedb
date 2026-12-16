@@ -39,9 +39,14 @@ impl EngineLimits {
         self.0[engine.index()]
     }
 
-    /// Sum of every engine's limit.
+    /// Sum of every engine's limit, saturating at `usize::MAX`.
     pub fn total(&self) -> usize {
-        self.0.iter().sum()
+        self.0.iter().copied().fold(0usize, usize::saturating_add)
+    }
+
+    /// Sum of every engine's limit, or `None` if the sum overflows `usize`.
+    pub fn checked_total(&self) -> Option<usize> {
+        self.0.iter().copied().try_fold(0usize, usize::checked_add)
     }
 
     /// Iterate `(engine, limit)` pairs in `EngineId::ALL` order.
@@ -136,5 +141,22 @@ mod tests {
         assert_eq!(limits.get(EngineId::Vector), 10);
         assert_eq!(limits.get(EngineId::Kv), 20);
         assert_eq!(limits.get(EngineId::Graph), 0);
+    }
+
+    #[test]
+    fn total_saturates_and_checked_total_detects_overflow() {
+        let uniform = EngineLimits::uniform(usize::MAX / 2);
+        assert_eq!(uniform.total(), usize::MAX);
+        assert_eq!(uniform.checked_total(), None);
+
+        let pair = EngineLimits::zeroed()
+            .with(EngineId::Vector, usize::MAX)
+            .with(EngineId::Kv, 1);
+        assert_eq!(pair.total(), usize::MAX);
+        assert_eq!(pair.checked_total(), None);
+
+        let exact_max = EngineLimits::zeroed().with(EngineId::Vector, usize::MAX);
+        assert_eq!(exact_max.total(), usize::MAX);
+        assert_eq!(exact_max.checked_total(), Some(usize::MAX));
     }
 }
