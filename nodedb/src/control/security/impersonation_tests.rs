@@ -23,6 +23,17 @@ fn impersonation_lifecycle() {
 }
 
 #[test]
+fn delegation_refuses_an_expiry_past_the_clock_range() {
+    let store = ImpersonationStore::new(3600);
+    assert!(
+        store
+            .delegate("a", "b", vec!["s".into()], u64::MAX, "r")
+            .is_err()
+    );
+    assert!(store.delegated_scopes("b").is_empty());
+}
+
+#[test]
 fn delegation_lifecycle() {
     let store = ImpersonationStore::new(3600);
     store
