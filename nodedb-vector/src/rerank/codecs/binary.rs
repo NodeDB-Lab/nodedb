@@ -98,6 +98,15 @@ impl RerankCodec for BinaryRerank {
         };
 
         let packed_len = binary_packed_bits_len(self.dim);
+        if q_bits.len() != packed_len {
+            return Err(RerankError::BadInput(format!(
+                "binary distance: prepared query len {} != expected {} for dim {}",
+                q_bits.len(),
+                packed_len,
+                self.dim
+            )));
+        }
+
         let uqv_ref = UnifiedQuantizedVectorRef::from_bytes(encoded, packed_len).map_err(|e| {
             RerankError::BadInput(format!(
                 "binary distance: failed to parse encoded bytes: {e}"
@@ -220,5 +229,27 @@ mod tests {
         let codec = BinaryRerank::new(DIM);
         let bad = vec![0.0f32; DIM + 1];
         assert!(codec.encode(&bad).is_err());
+    }
+
+    #[test]
+    fn distance_prepared_short_bytes_returns_bad_input() {
+        let codec = BinaryRerank::new(DIM);
+        let enc = codec.encode(&all_pos()).expect("encode");
+        let short = PreparedQuery::Bytes(vec![0u8; binary_packed_bits_len(DIM) - 1]);
+        let err = codec
+            .distance_prepared(&short, &enc)
+            .expect_err("short prepared bytes must fail");
+        assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn distance_prepared_long_bytes_returns_bad_input() {
+        let codec = BinaryRerank::new(DIM);
+        let enc = codec.encode(&all_pos()).expect("encode");
+        let long = PreparedQuery::Bytes(vec![0u8; binary_packed_bits_len(DIM) + 1]);
+        let err = codec
+            .distance_prepared(&long, &enc)
+            .expect_err("long prepared bytes must fail");
+        assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
     }
 }
