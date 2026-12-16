@@ -383,13 +383,16 @@ impl MetadataApplier for CacheApplier {
             let index = committed.index;
             last = index;
             match &committed.payload {
-                MetadataPayload::Empty => {}
+                MetadataPayload::Empty => {
+                    guard.advance_applied_index(index);
+                }
                 MetadataPayload::Decoded(entry) => {
                     guard.apply(index, entry);
                     self.cascade_live_state(index, entry);
                 }
                 MetadataPayload::Undecodable(e) => {
-                    warn!(index, error = %e, "metadata decode failed")
+                    guard.advance_applied_index(index);
+                    warn!(index, error = %e, "metadata decode failed");
                 }
             }
         }
@@ -629,5 +632,43 @@ mod tests {
             9
         );
         assert_eq!(noop.apply(&[]).await, 0);
+    }
+
+    #[tokio::test]
+    async fn cache_applier_advances_applied_index_on_empty_entries() {
+        let cache = Arc::new(RwLock::new(MetadataCache::new()));
+        let applier = CacheApplier::new(cache.clone());
+
+        let last = applier.apply(&[(1, vec![])]).await;
+        assert_eq!(last, 1);
+        assert_eq!(cache.read().unwrap().applied_index, 1);
+
+        let ddl = encode_entry(&MetadataEntry::CatalogDdl {
+            payload: vec![1, 2, 3],
+        })
+        .unwrap();
+        let last = applier
+            .apply_decoded(&[
+                CommittedMetadata::decode(2, &ddl),
+                CommittedMetadata::empty(3),
+            ])
+            .await;
+        assert_eq!(last, 3);
+        assert_eq!(cache.read().unwrap().applied_index, 3);
+
+        // Re-delivering an earlier empty entry must not regress applied_index.
+        let last = applier.apply_decoded(&[CommittedMetadata::empty(2)]).await;
+        assert_eq!(last, 2);
+        assert_eq!(cache.read().unwrap().applied_index, 3);
+    }
+
+    #[tokio::test]
+    async fn cache_applier_advances_applied_index_on_undecodable_entry() {
+        let cache = Arc::new(RwLock::new(MetadataCache::new()));
+        let applier = CacheApplier::new(cache.clone());
+
+        let last = applier.apply(&[(4, b"\xff\xff".to_vec())]).await;
+        assert_eq!(last, 4);
+        assert_eq!(cache.read().unwrap().applied_index, 4);
     }
 }
