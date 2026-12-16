@@ -16,6 +16,7 @@ mod derived_output;
 mod distinct_on_scan;
 mod entry;
 mod entry_ann;
+mod fts_prefix;
 mod grouped_distinct;
 mod grouped_scalars;
 mod grouped_windows;

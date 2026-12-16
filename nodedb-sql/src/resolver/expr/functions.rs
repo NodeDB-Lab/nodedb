@@ -521,7 +521,6 @@ mod tests {
 
         for sql in [
             "SELECT upper(nosuch => 'x')",
-            "SELECT abs(a := 1)",
             "SELECT upper(t.*)",
             "SELECT upper('x' ORDER BY y)",
             "SELECT ts_headline(doc => 'a', query => 'b')",

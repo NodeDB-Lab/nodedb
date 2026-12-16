@@ -15,6 +15,7 @@
 use sqlparser::ast;
 
 use super::entry_ann::parse_ann_options;
+use super::fts_prefix::parse_prefix_fts_query;
 use super::helpers::{
     convert_where_to_filters_with_catalog, extract_column_name, extract_float, extract_float_array,
     extract_func_args, resolve_vector_search_metric,
@@ -304,33 +305,6 @@ fn plan_text_from_where(
         // The statement's `AS OF` is set where the search is planned.
         temporal: crate::temporal::TemporalScope::default(),
     })))
-}
-
-/// Detect trailing `:*` prefix tokens in a literal `text_match` query string.
-/// Returns `FtsQuery::Prefix` (or `FtsQuery::And` containing `FtsQuery::Prefix`)
-/// so downstream converters refuse the prefix syntax.
-fn parse_prefix_fts_query(query_text: &str, fuzzy: bool) -> Option<crate::fts_types::FtsQuery> {
-    use crate::fts_types::FtsQuery;
-
-    let tokens: Vec<&str> = query_text.split_whitespace().collect();
-    if !tokens.iter().any(|tok| tok.ends_with(":*")) {
-        return None;
-    }
-    if tokens.len() == 1 {
-        let stem = tokens[0].strip_suffix(":*").unwrap_or(tokens[0]);
-        return Some(FtsQuery::Prefix(stem.to_string()));
-    }
-    let parts = tokens
-        .into_iter()
-        .map(|tok| match tok.strip_suffix(":*") {
-            Some(stem) => FtsQuery::Prefix(stem.to_string()),
-            None => FtsQuery::Plain {
-                text: tok.to_string(),
-                fuzzy,
-            },
-        })
-        .collect();
-    Some(FtsQuery::And(parts))
 }
 
 fn plan_vector_from_where(
@@ -655,26 +629,5 @@ mod tests {
             matches!(bad_geom, SqlError::InvalidFunction { .. }),
             "{bad_geom:?}"
         );
-    }
-
-    #[test]
-    fn parse_prefix_fts_query_detects_trailing_prefix_operator() {
-        use crate::fts_types::FtsQuery;
-
-        assert_eq!(
-            parse_prefix_fts_query("rust:*", false),
-            Some(FtsQuery::Prefix("rust".into()))
-        );
-        assert_eq!(
-            parse_prefix_fts_query("rust:* lang", false),
-            Some(FtsQuery::And(vec![
-                FtsQuery::Prefix("rust".into()),
-                FtsQuery::Plain {
-                    text: "lang".into(),
-                    fuzzy: false,
-                },
-            ]))
-        );
-        assert_eq!(parse_prefix_fts_query("rust lang", false), None);
     }
 }

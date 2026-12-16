@@ -7,6 +7,7 @@ pub mod literal;
 pub mod object_literal_stmt;
 pub mod pipeline;
 pub mod search_vector;
+mod system_as_of_call;
 pub mod temporal;
 pub mod vector_ops;
 
