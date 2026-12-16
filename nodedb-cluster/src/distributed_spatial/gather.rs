@@ -35,6 +35,9 @@ pub enum SpatialGatherError {
 
     #[error("shard {vshard_id} was never scattered to by this spatial gather")]
     UnexpectedShard { vshard_id: u32 },
+
+    #[error("shard {vshard_id} failed spatial query: {detail}")]
+    ShardFailed { vshard_id: u32, detail: String },
 }
 
 /// Merged spatial hits across every shard.

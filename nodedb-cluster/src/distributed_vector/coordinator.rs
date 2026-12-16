@@ -119,13 +119,14 @@ impl VectorScatterGather {
             }
             .into());
         }
-        if !self.responded.insert(result.shard_id) {
+        if self.responded.contains(&result.shard_id) {
             return Err(VectorGatherError::DuplicateResponse {
                 vshard_id: result.shard_id,
             }
             .into());
         }
-        self.merger.add_shard_result(result);
+        self.merger.add_shard_result(result)?;
+        self.responded.insert(result.shard_id);
         Ok(())
     }
 
@@ -314,5 +315,76 @@ mod tests {
             other => panic!("expected an unexpected-shard error, got {other:?}"),
         }
         assert_eq!(coord.response_count(), 0);
+    }
+
+    #[test]
+    fn failed_shard_response_refused_and_prevents_merge() {
+        let mut coord = VectorScatterGather::new(1, vec![0, 1]);
+        coord
+            .record_response(&shard_result(0, vec![(1, 0.1)]))
+            .expect("shard 0 succeeded");
+
+        let failed = ShardSearchResult {
+            shard_id: 1,
+            hits: Vec::new(),
+            success: false,
+            error: Some("disk i/o".into()),
+        };
+        match coord.record_response(&failed) {
+            Err(ClusterError::VectorGather(VectorGatherError::ShardFailed {
+                vshard_id,
+                detail,
+            })) => {
+                assert_eq!(vshard_id, 1);
+                assert_eq!(detail, "disk i/o");
+            }
+            other => panic!("expected shard-failed error, got {other:?}"),
+        }
+        assert!(!coord.all_responded());
+        assert_eq!(coord.response_count(), 1);
+
+        match coord.merge_top_k(2) {
+            Err(ClusterError::VectorGather(VectorGatherError::Incomplete {
+                responded,
+                expected,
+                missing,
+            })) => {
+                assert_eq!(responded, 1);
+                assert_eq!(expected, 2);
+                assert_eq!(missing, vec![1]);
+            }
+            other => panic!("expected incomplete gather error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_shard_can_retry_and_complete() {
+        let mut coord = VectorScatterGather::new(1, vec![0, 1]);
+        coord
+            .record_response(&shard_result(0, vec![(1, 0.1)]))
+            .expect("shard 0 succeeded");
+
+        let failed = ShardSearchResult {
+            shard_id: 1,
+            hits: Vec::new(),
+            success: false,
+            error: None,
+        };
+        assert!(matches!(
+            coord.record_response(&failed),
+            Err(ClusterError::VectorGather(VectorGatherError::ShardFailed {
+                vshard_id: 1,
+                ..
+            }))
+        ));
+
+        coord
+            .record_response(&shard_result(1, vec![(10, 0.05)]))
+            .expect("retry from shard 1 succeeds");
+        assert!(coord.all_responded());
+
+        let merged = coord.merge_top_k(2).expect("every shard answered");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.hits()[0].vector_id, 10);
     }
 }
