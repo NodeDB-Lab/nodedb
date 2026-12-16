@@ -180,6 +180,18 @@ impl HlcGenerator {
             })
     }
 
+    /// Return the current wall-clock milliseconds since Unix epoch, capped at
+    /// [`MAX_PHYSICAL_MS`].
+    fn validated_now_ms() -> ArrayResult<u64> {
+        let now_ms = Self::now_ms()?;
+        if now_ms > MAX_PHYSICAL_MS {
+            return Err(ArrayError::InvalidHlc {
+                detail: format!("system clock {now_ms} exceeds MAX_PHYSICAL_MS"),
+            });
+        }
+        Ok(now_ms)
+    }
+
     /// Generate the next [`Hlc`], guaranteeing strict monotonicity.
     ///
     /// Implements the standard HLC advancement algorithm:
@@ -187,31 +199,12 @@ impl HlcGenerator {
     /// - if `new_physical == last_physical`: `new_logical = last_logical + 1`
     /// - else: `new_logical = 0`
     pub fn next(&self) -> ArrayResult<Hlc> {
-        let now_ms = Self::now_ms()?;
-        if now_ms > MAX_PHYSICAL_MS {
-            return Err(ArrayError::InvalidHlc {
-                detail: format!("system clock {now_ms} exceeds MAX_PHYSICAL_MS"),
-            });
-        }
-
+        let now_ms = Self::validated_now_ms()?;
         let mut guard = self.state.lock().map_err(|_| ArrayError::HlcLockPoisoned)?;
-        let (last_physical, last_logical) = *guard;
-
-        let new_physical = now_ms.max(last_physical);
-        let new_logical = if new_physical == last_physical {
-            last_logical
-                .checked_add(1)
-                .ok_or_else(|| ArrayError::InvalidHlc {
-                    detail: "logical counter overflow within one millisecond".into(),
-                })?
-        } else {
-            0
-        };
-
+        let (new_physical, new_logical) = step_next(*guard, now_ms)?;
+        let next_hlc = Hlc::new(new_physical, new_logical, self.replica_id)?;
         *guard = (new_physical, new_logical);
-        drop(guard);
-
-        Hlc::new(new_physical, new_logical, self.replica_id)
+        Ok(next_hlc)
     }
 
     /// Advance local state after observing a remote [`Hlc`].
@@ -224,40 +217,69 @@ impl HlcGenerator {
     pub fn observe(&self, remote: Hlc) -> ArrayResult<()> {
         remote.validate()?;
         let now_ms = Self::now_ms()?.min(MAX_PHYSICAL_MS);
-
         let mut guard = self.state.lock().map_err(|_| ArrayError::HlcLockPoisoned)?;
-        let (last_physical, last_logical) = *guard;
-
-        let new_physical = now_ms.max(last_physical).max(remote.physical_ms);
-        let new_logical = if new_physical == last_physical && new_physical == remote.physical_ms {
-            // All three agree on physical; advance logical past both.
-            last_logical
-                .max(remote.logical)
-                .checked_add(1)
-                .ok_or_else(|| ArrayError::InvalidHlc {
-                    detail: "logical counter overflow during observe".into(),
-                })?
-        } else if new_physical == last_physical {
-            last_logical
-                .checked_add(1)
-                .ok_or_else(|| ArrayError::InvalidHlc {
-                    detail: "logical counter overflow during observe (local wins)".into(),
-                })?
-        } else if new_physical == remote.physical_ms {
-            remote
-                .logical
-                .checked_add(1)
-                .ok_or_else(|| ArrayError::InvalidHlc {
-                    detail: "logical counter overflow during observe (remote wins)".into(),
-                })?
-        } else {
-            // now_ms is strictly larger than both; reset logical.
-            0
-        };
-
-        *guard = (new_physical, new_logical);
+        *guard = step_observe(*guard, now_ms, remote)?;
         Ok(())
     }
+
+    /// Atomically observe `remote` and advance to the next [`Hlc`] under a
+    /// single lock acquisition so partial overflow never mutates generator state.
+    pub(crate) fn observe_and_next(&self, remote: Hlc) -> ArrayResult<Hlc> {
+        remote.validate()?;
+        let now_ms = Self::validated_now_ms()?;
+        let mut guard = self.state.lock().map_err(|_| ArrayError::HlcLockPoisoned)?;
+        let observed = step_observe(*guard, now_ms, remote)?;
+        let (new_physical, new_logical) = step_next(observed, now_ms)?;
+        let next_hlc = Hlc::new(new_physical, new_logical, self.replica_id)?;
+        *guard = (new_physical, new_logical);
+        Ok(next_hlc)
+    }
+}
+
+fn step_next(state: (u64, u16), now_ms: u64) -> ArrayResult<(u64, u16)> {
+    let (last_physical, last_logical) = state;
+    let new_physical = now_ms.max(last_physical);
+    let new_logical = if new_physical == last_physical {
+        last_logical
+            .checked_add(1)
+            .ok_or_else(|| ArrayError::InvalidHlc {
+                detail: "logical counter overflow within one millisecond".into(),
+            })?
+    } else {
+        0
+    };
+    Ok((new_physical, new_logical))
+}
+
+fn step_observe(state: (u64, u16), now_ms: u64, remote: Hlc) -> ArrayResult<(u64, u16)> {
+    let (last_physical, last_logical) = state;
+    let new_physical = now_ms.max(last_physical).max(remote.physical_ms);
+    let new_logical = if new_physical == last_physical && new_physical == remote.physical_ms {
+        // All three agree on physical; advance logical past both.
+        last_logical
+            .max(remote.logical)
+            .checked_add(1)
+            .ok_or_else(|| ArrayError::InvalidHlc {
+                detail: "logical counter overflow during observe".into(),
+            })?
+    } else if new_physical == last_physical {
+        last_logical
+            .checked_add(1)
+            .ok_or_else(|| ArrayError::InvalidHlc {
+                detail: "logical counter overflow during observe (local wins)".into(),
+            })?
+    } else if new_physical == remote.physical_ms {
+        remote
+            .logical
+            .checked_add(1)
+            .ok_or_else(|| ArrayError::InvalidHlc {
+                detail: "logical counter overflow during observe (remote wins)".into(),
+            })?
+    } else {
+        // now_ms is strictly larger than both; reset logical.
+        0
+    };
+    Ok((new_physical, new_logical))
 }
 
 #[cfg(test)]
@@ -401,5 +423,23 @@ mod tests {
             matches!(err, ArrayError::InvalidHlc { .. }),
             "expected InvalidHlc, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn observe_and_next_does_not_mutate_state_when_next_overflows() {
+        let g = HlcGenerator::new(test_replica());
+        let before = g.next().unwrap();
+
+        let near_overflow = Hlc {
+            physical_ms: MAX_PHYSICAL_MS,
+            logical: u16::MAX - 1,
+            replica_id: ReplicaId::new(99),
+        };
+        let err = g.observe_and_next(near_overflow).unwrap_err();
+        assert!(matches!(err, ArrayError::InvalidHlc { .. }));
+
+        let after = g.next().unwrap();
+        assert!(after > before);
+        assert!(after.physical_ms < MAX_PHYSICAL_MS);
     }
 }
