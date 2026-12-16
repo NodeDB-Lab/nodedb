@@ -35,6 +35,9 @@ pub enum VectorGatherError {
 
     #[error("shard {vshard_id} was never scattered to by this vector gather")]
     UnexpectedShard { vshard_id: u32 },
+
+    #[error("shard {vshard_id} failed vector query: {detail}")]
+    ShardFailed { vshard_id: u32, detail: String },
 }
 
 /// Global top-K hits across every shard.
