@@ -41,7 +41,7 @@ use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
 use crate::control::cluster::warm_peers::register_peers_from_topology;
 use crate::control::server::exchange::full_scan::{ScanSide, require_full_scan_plan};
 use crate::control::server::exchange::gather::outcome_to_response;
-use crate::control::server::payload_merge::merge_msgpack_arrays;
+use crate::control::server::payload_merge::merge_msgpack_arrays_limited;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, Lsn, TenantId};
 
@@ -356,9 +356,9 @@ pub async fn resolve_shuffle_join(
         per_part_rows.push(result?);
     }
 
-    // 9. Merge every part-owner's msgpack-array rows into one array (reuse the
-    //    shared gather merge helper — never hand-roll msgpack framing).
-    let merged = merge_msgpack_arrays(&per_part_rows)?;
+    // 9. Merge every part-owner's msgpack-array rows into one array and apply
+    //    the global `LIMIT` once across the combined result.
+    let merged = merge_msgpack_arrays_limited(&per_part_rows, limit)?;
 
     // The per-node consumer registries self-clean their inboxes once the part's
     // staged sides are consumed; there is no coordinator-side cleanup hook to
