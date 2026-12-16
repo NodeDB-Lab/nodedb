@@ -282,7 +282,6 @@ impl MigrationStateTable {
     /// Remove a checkpoint row (in-memory + redb).  No-op if not present.
     pub fn remove(&mut self, migration_id: &MigrationId) -> Result<()> {
         let key = migration_id.hyphenated().to_string();
-        self.mem.remove(&key);
         let txn = self.db.begin_write().map_err(|e| ClusterError::Storage {
             detail: format!("migration_state begin_write: {e}"),
         })?;
@@ -301,6 +300,7 @@ impl MigrationStateTable {
         txn.commit().map_err(|e| ClusterError::Storage {
             detail: format!("migration_state commit: {e}"),
         })?;
+        self.mem.remove(&key);
         Ok(())
     }
 
@@ -446,5 +446,37 @@ mod tests {
         let bytes = zerompk::to_msgpack_vec(&payload).unwrap();
         let decoded: MigrationCheckpointPayload = zerompk::from_msgpack(&bytes).unwrap();
         assert_eq!(payload, decoded);
+    }
+
+    #[test]
+    fn remove_failure_preserves_in_memory_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mismatched.redb");
+        let db = Arc::new(redb::Database::create(&path).unwrap());
+
+        let mismatched: redb::TableDefinition<'static, u64, u64> =
+            redb::TableDefinition::new("_cluster.migration_state");
+        let txn = db.begin_write().unwrap();
+        {
+            let _ = txn.open_table(mismatched).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let mut table = MigrationStateTable::new(Arc::clone(&db));
+        let id = Uuid::new_v4();
+        let row = make_row(
+            id,
+            MigrationCheckpointPayload::Complete {
+                vshard_id: 7,
+                actual_pause_us: 100,
+                ghost_stub_installed: true,
+            },
+            1,
+        );
+        table.mem.insert(id.hyphenated().to_string(), row);
+
+        assert!(table.remove(&id).is_err());
+        assert!(table.get(&id).is_some());
+        assert_eq!(table.all_checkpoints().len(), 1);
     }
 }
