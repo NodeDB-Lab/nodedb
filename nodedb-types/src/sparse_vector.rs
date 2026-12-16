@@ -34,7 +34,9 @@ impl SparseVector {
                 return Err(SparseVectorError::NonFiniteWeight(w));
             }
         }
-        // Sort by dimension, deduplicate (last wins).
+        // Reverse before stable sort so the last-written entry for each
+        // dimension appears first in its run and dedup_by_key keeps it.
+        entries.reverse();
         entries.sort_by_key(|&(dim, _)| dim);
         entries.dedup_by_key(|e| e.0);
         // Remove zero-weight entries (they contribute nothing to scoring).
@@ -152,10 +154,27 @@ mod tests {
     #[test]
     fn from_entries_sorts_and_deduplicates() {
         let sv = SparseVector::from_entries(vec![(5, 0.5), (2, 0.3), (5, 0.9)]).unwrap();
-        // Sorted, deduped (last-wins for dim 5 after sort → first 0.5, then dedup keeps first).
-        assert_eq!(sv.nnz(), 2);
-        assert_eq!(sv.entries()[0].0, 2);
-        assert_eq!(sv.entries()[1].0, 5);
+        // Sorted, deduped (last-writer-wins for dim 5).
+        assert_eq!(sv.entries(), &[(2, 0.3), (5, 0.9)]);
+    }
+
+    #[test]
+    fn from_entries_last_writer_wins_with_zero_and_three_duplicates() {
+        let cleared = SparseVector::from_entries(vec![(5, 0.5), (5, 0.0)]).unwrap();
+        assert!(cleared.is_empty());
+
+        let restored = SparseVector::from_entries(vec![(5, 0.0), (5, 0.7)]).unwrap();
+        assert_eq!(restored.entries(), &[(5, 0.7)]);
+
+        let three = SparseVector::from_entries(vec![(1, 0.1), (1, 0.2), (1, 0.3)]).unwrap();
+        assert_eq!(three.entries(), &[(1, 0.3)]);
+    }
+
+    #[test]
+    fn parse_literal_last_writer_wins() {
+        let sv =
+            SparseVector::parse_literal("'{5: 0.5, 2: 0.3, 5: 0.9, 7: 0.4, 7: 0.0}'").unwrap();
+        assert_eq!(sv.entries(), &[(2, 0.3), (5, 0.9)]);
     }
 
     #[test]
