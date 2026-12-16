@@ -369,6 +369,7 @@ impl NexarTransport {
     pub async fn accept_raw(&self) -> crate::error::Result<quinn::Connection> {
         self.listener
             .accept()
+            .await?
             .await
             .map_err(|e| crate::error::ClusterError::Transport {
                 detail: format!("accept_raw: {e}"),
@@ -1137,5 +1138,71 @@ pub(super) mod tests {
             matches!(err, ClusterError::Unanswered { node_id: 1, .. }),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_does_not_block_legitimate_rpc() {
+        let server = Arc::new(
+            NexarTransport::with_timeout(
+                1,
+                "127.0.0.1:0".parse().unwrap(),
+                Duration::from_secs(5),
+                TransportCredentials::Insecure,
+            )
+            .unwrap(),
+        );
+        let client = Arc::new(make_transport(2));
+        let stall_client = Arc::new(make_transport(3));
+        client.register_peer(1, server.local_addr());
+
+        let handler: Arc<EchoHandler> = Arc::new(EchoHandler);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let srv = Arc::clone(&server);
+        let serve_task = tokio::spawn(async move {
+            srv.serve(handler, shutdown_rx).await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Forward only the first QUIC Initial packet from `stall_client` so
+        // the server dequeues a genuine `quinn::Incoming` whose handshake
+        // never finishes.
+        let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let stall_task = tokio::spawn({
+            let stall_client = Arc::clone(&stall_client);
+            async move {
+                let _ = stall_client.connect_raw(proxy_addr).await;
+            }
+        });
+        let mut buf = [0u8; 2048];
+        let (len, _from) = tokio::time::timeout(Duration::from_secs(1), proxy.recv_from(&mut buf))
+            .await
+            .expect("stall client sent initial packet")
+            .unwrap();
+        proxy.send_to(&buf[..len], server.local_addr()).await.unwrap();
+        drop(proxy);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let req = AppendEntriesRequest {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![],
+            leader_commit: 0,
+            group_id: 1,
+            round: 1,
+            replicated_floor: 0,
+        };
+        let resp = tokio::time::timeout(Duration::from_millis(500), client.append_entries(1, req))
+            .await
+            .expect("legitimate RPC must not block behind stalled handshake")
+            .expect("legitimate RPC succeeds");
+        assert!(resp.success);
+
+        let _ = shutdown_tx.send(true);
+        stall_task.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(500), serve_task).await;
     }
 }
