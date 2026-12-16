@@ -162,10 +162,7 @@ pub(in crate::functions::json) fn value_to_text(val: Value) -> Value {
     match val {
         Value::Null => Value::Null,
         Value::String(s) => Value::String(s),
-        Value::Bool(b) => Value::String(if b { "true".into() } else { "false".into() }),
-        Value::Integer(n) => Value::String(n.to_string()),
-        Value::Float(f) => Value::String(f.to_string()),
-        other => Value::String(format!("{other:?}")),
+        other => Value::String(crate::value_ops::value_to_display_string(&other)),
     }
 }
 
@@ -284,6 +281,37 @@ mod tests {
         assert_eq!(
             pg_json_path_get_text(&root, &Value::String("{x,v}".into())).unwrap(),
             Value::String("99".into())
+        );
+    }
+
+    #[test]
+    fn get_text_object_and_array_render_as_json() {
+        let doc = Value::String(r#"{"a":{"b":1},"arr":[1,2]}"#.into());
+        assert_eq!(
+            pg_json_get_text(&doc, &Value::String("a".into())).unwrap(),
+            Value::String(r#"{"b":1}"#.into())
+        );
+        assert_eq!(
+            pg_json_get_text(&doc, &Value::String("arr".into())).unwrap(),
+            Value::String("[1,2]".into())
+        );
+    }
+
+    #[test]
+    fn get_text_large_u64_decimal_renders_as_digits() {
+        let doc = Value::String(r#"{"a":18446744073709551615}"#.into());
+        assert_eq!(
+            pg_json_get_text(&doc, &Value::String("a".into())).unwrap(),
+            Value::String("18446744073709551615".into())
+        );
+    }
+
+    #[test]
+    fn path_get_text_nested_object_renders_as_json() {
+        let doc = Value::String(r#"{"a":{"b":{"c":1}}}"#.into());
+        assert_eq!(
+            pg_json_path_get_text(&doc, &Value::String("{a,b}".into())).unwrap(),
+            Value::String(r#"{"c":1}"#.into())
         );
     }
 }

@@ -240,4 +240,17 @@ mod tests {
             Value::Bool(false)
         );
     }
+
+    #[test]
+    fn json_value_formats_large_u64_and_object_as_text() {
+        let doc = Value::String(r#"{"n":18446744073709551615,"obj":{"b":1}}"#.into());
+        assert_eq!(
+            json_value(&doc, &Value::String("$.n".into())).unwrap(),
+            Value::String("18446744073709551615".into())
+        );
+        assert_eq!(
+            json_value(&doc, &Value::String("$.obj".into())).unwrap(),
+            Value::String(r#"{"b":1}"#.into())
+        );
+    }
 }
