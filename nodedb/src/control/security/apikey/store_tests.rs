@@ -162,3 +162,15 @@ fn create_key_with_scope_records_it() {
     );
     assert!(unrestricted_identity.api_key_scopes.is_none());
 }
+
+#[test]
+fn create_and_prepare_refuse_an_overflowing_expiry() {
+    let store = ApiKeyStore::new();
+    let mut params = empty_params("alice", 1);
+    params.expires_secs = u64::MAX;
+    assert!(store.create_key(params, None).is_err());
+    let mut params = empty_params("alice", 1);
+    params.expires_secs = u64::MAX;
+    assert!(store.prepare_key(params).is_err());
+    assert!(store.list_all_keys().is_empty());
+}

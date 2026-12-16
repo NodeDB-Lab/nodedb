@@ -133,11 +133,12 @@ impl ImpersonationStore {
         reason: &str,
     ) -> crate::Result<()> {
         let now = now_secs();
+        let expires_at = super::time::expiry_after(now, expires_secs)?;
         let deleg = Delegation {
             delegator_user_id: delegator_user_id.into(),
             delegate_user_id: delegate_user_id.into(),
             scopes,
-            expires_at: now + expires_secs,
+            expires_at,
             reason: reason.into(),
             created_at: now,
         };
