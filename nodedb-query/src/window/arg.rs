@@ -54,8 +54,8 @@ pub(super) fn arg_at(values: &ArgValues, pos: usize) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Resolve a constant integer argument — the `LAG`/`LEAD` offset, `NTILE`
-/// bucket count, and `NTH_VALUE` position.
+/// Resolve a constant integer argument — the `LAG`/`LEAD` offset and `NTILE`
+/// bucket count.
 ///
 /// The planner rejects a non-constant in these positions before the spec ever
 /// reaches the evaluator, so the only way to observe `default` here is an
@@ -68,6 +68,74 @@ pub(super) fn const_usize_arg(spec: &WindowFuncSpec, idx: usize, default: usize)
             _ => None,
         })
         .unwrap_or(default)
+}
+
+/// Parse the 1-based position argument of `nth_value(expr, n)`.
+///
+/// Returns `Ok(None)` when the position literal is `NULL` (every row evaluates
+/// to `NULL`), `Ok(Some(n))` for a positive integer position, and an `EvalError`
+/// when the argument is missing, non-constant, non-integer, or `<= 0`.
+pub(super) fn parse_nth_position(spec: &WindowFuncSpec) -> Result<Option<usize>, EvalError> {
+    let Some(expr) = spec.args.get(1) else {
+        return Err(EvalError::ArgumentValue {
+            function: "nth_value",
+            position: 2,
+            reason: "missing position argument".into(),
+        });
+    };
+    let SqlExpr::Literal(value) = expr else {
+        return Err(EvalError::ArgumentValue {
+            function: "nth_value",
+            position: 2,
+            reason: "position must be a constant integer".into(),
+        });
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::Integer(n) => {
+            if *n <= 0 {
+                Err(EvalError::ArgumentValue {
+                    function: "nth_value",
+                    position: 2,
+                    reason: "position must be greater than zero".into(),
+                })
+            } else {
+                Ok(Some(usize::try_from(*n).unwrap_or(usize::MAX)))
+            }
+        }
+        Value::Float(f) => {
+            if !f.is_finite() || *f <= 0.0 || f.fract() != 0.0 {
+                Err(EvalError::ArgumentValue {
+                    function: "nth_value",
+                    position: 2,
+                    reason: "position must be a positive integer".into(),
+                })
+            } else if *f >= usize::MAX as f64 {
+                Ok(Some(usize::MAX))
+            } else {
+                Ok(Some(*f as usize))
+            }
+        }
+        Value::Decimal(d) => {
+            if d.is_sign_negative() || d.is_zero() || !d.is_integer() {
+                Err(EvalError::ArgumentValue {
+                    function: "nth_value",
+                    position: 2,
+                    reason: "position must be a positive integer".into(),
+                })
+            } else {
+                Ok(Some(
+                    rust_decimal::prelude::ToPrimitive::to_usize(d).unwrap_or(usize::MAX),
+                ))
+            }
+        }
+        other => Err(EvalError::ArgumentType {
+            function: "nth_value",
+            position: 2,
+            expected: "integer",
+            got: other.type_name(),
+        }),
+    }
 }
 
 /// Resolve the constant `default` argument of `LAG`/`LEAD` — the value

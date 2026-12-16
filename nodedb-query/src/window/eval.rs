@@ -3,8 +3,9 @@
 //! Top-level dispatch for window-function evaluation.
 
 use super::aggregate::apply_aggregate_window;
+use super::arg::parse_nth_position;
 use super::helpers::build_partitions;
-use super::offset::{apply_lag, apply_lead, apply_nth_value};
+use super::offset::{apply_lag, apply_lead};
 use super::ranking::{
     apply_cume_dist, apply_dense_rank, apply_ntile, apply_percent_rank, apply_rank,
     apply_row_number,
@@ -36,6 +37,9 @@ pub fn evaluate_window_functions(
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
     for spec in specs {
+        if spec.func_name == "nth_value" {
+            parse_nth_position(spec)?;
+        }
         let partitions = build_partitions(rows, &spec.partition_by, &spec.order_by, crs)?;
 
         for partition_indices in &partitions {
@@ -54,8 +58,14 @@ pub fn evaluate_window_functions(
                 }
                 "lag" => apply_lag(rows, partition_indices, spec, crs)?,
                 "lead" => apply_lead(rows, partition_indices, spec, crs)?,
-                "nth_value" => apply_nth_value(rows, partition_indices, spec, crs)?,
-                "sum" | "count" | "avg" | "min" | "max" | "first_value" | "last_value" => {
+                "sum"
+                | "count"
+                | "avg"
+                | "min"
+                | "max"
+                | "first_value"
+                | "last_value"
+                | "nth_value" => {
                     apply_aggregate_window(rows, partition_indices, spec, crs)?
                 }
                 other => {
@@ -71,7 +81,7 @@ pub fn evaluate_window_functions(
 
 #[cfg(test)]
 mod tests {
-    use super::super::spec::{WindowFrame, WindowFuncSpec};
+    use super::super::spec::{FrameBound, WindowFrame, WindowFuncSpec};
     use super::evaluate_window_functions;
     use crate::expr::SqlExpr;
     use nodedb_types::Value;
@@ -365,6 +375,152 @@ mod tests {
         assert_eq!(col(&rows[2], "nv"), json!(2));
         assert_eq!(col(&rows[3], "nv"), json!(2));
         assert_eq!(col(&rows[4], "nv"), json!(2));
+    }
+
+    #[test]
+    fn nth_value_respects_rows_unbounded_frame() {
+        let mut rows = numbered(3);
+        let mut spec = ordered_by_n("nv", "nth_value");
+        spec.args = vec![
+            SqlExpr::Column("n".into()),
+            SqlExpr::Literal(Value::Integer(2)),
+        ];
+        spec.frame = WindowFrame {
+            mode: "rows".into(),
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::UnboundedFollowing,
+        };
+        evaluate_window_functions(&mut rows, &[spec], &nodedb_crs::CrsContext::builtin_only())
+            .unwrap();
+        assert_eq!(col(&rows[0], "nv"), json!(2));
+        assert_eq!(col(&rows[1], "nv"), json!(2));
+        assert_eq!(col(&rows[2], "nv"), json!(2));
+    }
+
+    #[test]
+    fn nth_value_respects_sliding_rows_frame() {
+        let mut rows = numbered(4);
+        let mut spec = ordered_by_n("nv", "nth_value");
+        spec.args = vec![
+            SqlExpr::Column("n".into()),
+            SqlExpr::Literal(Value::Integer(2)),
+        ];
+        spec.frame = WindowFrame {
+            mode: "rows".into(),
+            start: FrameBound::Preceding(1),
+            end: FrameBound::Following(1),
+        };
+        evaluate_window_functions(&mut rows, &[spec], &nodedb_crs::CrsContext::builtin_only())
+            .unwrap();
+        // Frame sizes: [1,2] -> 2; [1,2,3] -> 2; [2,3,4] -> 3; [3,4] -> 4.
+        assert_eq!(col(&rows[0], "nv"), json!(2));
+        assert_eq!(col(&rows[1], "nv"), json!(2));
+        assert_eq!(col(&rows[2], "nv"), json!(3));
+        assert_eq!(col(&rows[3], "nv"), json!(4));
+
+        let mut rows_n3 = numbered(4);
+        let mut spec_n3 = ordered_by_n("nv", "nth_value");
+        spec_n3.args = vec![
+            SqlExpr::Column("n".into()),
+            SqlExpr::Literal(Value::Integer(3)),
+        ];
+        spec_n3.frame = WindowFrame {
+            mode: "rows".into(),
+            start: FrameBound::Preceding(1),
+            end: FrameBound::Following(1),
+        };
+        evaluate_window_functions(
+            &mut rows_n3,
+            &[spec_n3],
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .unwrap();
+        assert_eq!(col(&rows_n3[0], "nv"), json!(null));
+        assert_eq!(col(&rows_n3[1], "nv"), json!(3));
+        assert_eq!(col(&rows_n3[2], "nv"), json!(4));
+        assert_eq!(col(&rows_n3[3], "nv"), json!(null));
+    }
+
+    #[test]
+    fn nth_value_respects_range_peers() {
+        let mut rows = vec![
+            row("a", json!({"k": 1, "v": 10})),
+            row("b", json!({"k": 1, "v": 20})),
+            row("c", json!({"k": 2, "v": 30})),
+        ];
+        let spec = WindowFuncSpec {
+            alias: "nv".into(),
+            func_name: "nth_value".into(),
+            args: vec![
+                SqlExpr::Column("v".into()),
+                SqlExpr::Literal(Value::Integer(2)),
+            ],
+            partition_by: vec![],
+            order_by: vec![crate::window::WindowOrderKey::new(
+                SqlExpr::Column("k".into()),
+                true,
+            )],
+            frame: WindowFrame::default(),
+        };
+        evaluate_window_functions(&mut rows, &[spec], &nodedb_crs::CrsContext::builtin_only())
+            .unwrap();
+        assert_eq!(col(&rows[0], "nv"), json!(20));
+        assert_eq!(col(&rows[1], "nv"), json!(20));
+        assert_eq!(col(&rows[2], "nv"), json!(20));
+    }
+
+    #[test]
+    fn nth_value_rejects_zero_and_negative_position() {
+        for bad in [0_i64, -1] {
+            let mut rows = numbered(2);
+            let mut spec = ordered_by_n("nv", "nth_value");
+            spec.args = vec![
+                SqlExpr::Column("n".into()),
+                SqlExpr::Literal(Value::Integer(bad)),
+            ];
+            let err = evaluate_window_functions(
+                &mut rows,
+                std::slice::from_ref(&spec),
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                crate::expr::EvalError::ArgumentValue {
+                    function: "nth_value",
+                    position: 2,
+                    ..
+                }
+            ));
+
+            let mut empty: Vec<Row> = Vec::new();
+            let empty_err = evaluate_window_functions(
+                &mut empty,
+                &[spec],
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                empty_err,
+                crate::expr::EvalError::ArgumentValue {
+                    function: "nth_value",
+                    position: 2,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn nth_value_null_position_returns_null() {
+        let mut rows = numbered(3);
+        let mut spec = ordered_by_n("nv", "nth_value");
+        spec.args = vec![SqlExpr::Column("n".into()), SqlExpr::Literal(Value::Null)];
+        evaluate_window_functions(&mut rows, &[spec], &nodedb_crs::CrsContext::builtin_only())
+            .unwrap();
+        assert_eq!(col(&rows[0], "nv"), json!(null));
+        assert_eq!(col(&rows[1], "nv"), json!(null));
+        assert_eq!(col(&rows[2], "nv"), json!(null));
     }
 
     #[test]
