@@ -36,10 +36,8 @@
 //! Any other expression form is rejected with a typed `TemporalParseError`
 //! naming the unsupported form.
 
-use super::lex::{
-    find_ascii_case_insensitive_from, keyword_position_outside_literals,
-    keyword_positions_outside_literals,
-};
+use super::lex::{find_ascii_case_insensitive_from, keyword_position_outside_literals};
+use super::system_as_of_call::strip_system_as_of_function;
 use crate::temporal::{TemporalScope, ValidTime};
 use nodedb_types::SystemTimeScope;
 
@@ -167,7 +165,7 @@ fn trim_start_at(sql: &str, offset: usize) -> (&str, usize) {
 
 /// Splice out `sql[start..end]`, substituting `replacement` and optionally
 /// normalizing surrounding whitespace when stripping standalone `AS OF` clauses.
-fn replace_span(
+pub(super) fn replace_span(
     sql: &str,
     start: usize,
     end: usize,
@@ -205,44 +203,6 @@ fn strip_system_time_as_of(sql: &str) -> Result<Option<(String, i64)>, TemporalP
     }
     let (ms, end_abs) = parse_trailing_i64(sql, kw_start + "AS OF".len())?;
     Ok(Some((replace_span(sql, start, end_abs, " ", false), ms)))
-}
-
-/// Match `__system_as_of__(<int>)` outside literals and comments and strip the
-/// call by replacing it with the literal `TRUE` so the surrounding
-/// expression still parses (e.g. `SELECT __system_as_of__(100), x` →
-/// `SELECT TRUE, x`). Returning `TRUE` keeps the projection column count
-/// stable; the planner ignores the synthetic column because the temporal
-/// scope is carried out-of-band.
-fn strip_system_as_of_function(sql: &str) -> Result<Option<(String, i64)>, TemporalParseError> {
-    const NAME: &str = "__SYSTEM_AS_OF__";
-    let Some(start) = keyword_positions_outside_literals(sql, NAME)
-        .into_iter()
-        .find(|position| {
-            sql.get(position + NAME.len()..)
-                .is_some_and(|rest| rest.starts_with('('))
-        })
-    else {
-        return Ok(None);
-    };
-    let name_end = start + NAME.len();
-    let after_open = name_end + 1;
-    let Some(close_rel) = sql.get(after_open..).and_then(|s| s.find(')')) else {
-        return Err(TemporalParseError(
-            "__system_as_of__(...) missing closing paren".into(),
-        ));
-    };
-    let close_abs = after_open + close_rel;
-    let arg = sql
-        .get(after_open..close_abs)
-        .map(str::trim)
-        .unwrap_or_default();
-    let ms: i64 = arg
-        .parse()
-        .map_err(|_| TemporalParseError(format!("__system_as_of__ arg not i64: {arg}")))?;
-    Ok(Some((
-        replace_span(sql, start, close_abs + 1, "TRUE", false),
-        ms,
-    )))
 }
 
 /// Match `FOR VALID_TIME CONTAINS <int>` or
@@ -821,7 +781,8 @@ mod tests {
 
 #[cfg(test)]
 mod system_as_of_tests {
-    use super::{extract, strip_system_as_of_function};
+    use super::super::system_as_of_call::strip_system_as_of_function;
+    use super::extract;
 
     #[test]
     fn literals_comments_and_longer_names_are_left_alone() {

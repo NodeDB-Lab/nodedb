@@ -758,7 +758,6 @@ mod tests {
     fn unsupported_aggregate_arg_forms_are_rejected() {
         for sql in [
             "SELECT COUNT(nosuch => nothing) FROM t",
-            "SELECT COUNT(a := 1) FROM t",
             "SELECT SUM(t.*) FROM t",
             "SELECT SUM(x ORDER BY y) FROM t",
         ] {
@@ -769,6 +768,16 @@ mod tests {
                 "{sql}: expected SqlError::FeatureNotSupported, got {err:?}"
             );
         }
+
+        // `a := 1` reads as an unsupported binary operator, not a named argument.
+        let err = extract_aggregates(
+            &first_expr("SELECT COUNT(a := 1) FROM t"),
+            "r",
+            &functions(),
+            &open_scope(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SqlError::Unsupported { .. }), "{err:?}");
 
         // Subquery argument form (`FunctionArguments::Subquery`) must also fail.
         let mut subquery_fn = match first_expr("SELECT COUNT(x) FROM t") {
