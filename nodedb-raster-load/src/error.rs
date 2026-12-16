@@ -54,6 +54,12 @@ pub enum RasterLoadError {
     BandListLength { listed: usize, bands: usize },
     #[error("BANDS names '{name}', which array '{array}' has no attr")]
     UnknownAttr { array: String, name: String },
+    #[error("BANDS maps both band {first_band} and band {second_band} to attr '{attr}'")]
+    DuplicateBandTarget {
+        attr: String,
+        first_band: usize,
+        second_band: usize,
+    },
     #[error("array '{array}' GEOREF names dim '{dim}', which it lacks")]
     GeorefDim { array: String, dim: String },
     #[error(
@@ -147,6 +153,7 @@ impl RasterLoadError {
             | Self::NoBandLoads
             | Self::BandCount { .. }
             | Self::BandListLength { .. }
+            | Self::DuplicateBandTarget { .. }
             | Self::Nodata { .. }
             | Self::Misaligned { .. }
             | Self::AxisNotWorld { .. }
@@ -178,6 +185,7 @@ impl RasterLoadError {
             | Self::BandCount { .. }
             | Self::BandListLength { .. }
             | Self::UnknownAttr { .. }
+            | Self::DuplicateBandTarget { .. }
             | Self::GeorefDim { .. }
             | Self::DimWithoutSource { .. }
             | Self::TimeWithoutDim { .. }
