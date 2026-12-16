@@ -43,6 +43,7 @@ mod stage_kv_delete;
 mod stage_kv_predicate;
 mod stage_kv_transfer;
 mod stage_kv_ttl;
+mod stage_kv_ttl_carry;
 mod stage_point_document;
 mod stage_returning;
 mod stage_rls;
