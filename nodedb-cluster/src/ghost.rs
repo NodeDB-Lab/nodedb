@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use tracing::{debug, info};
 
+use crate::error::{ClusterError, Result};
+
 /// Serializable ghost stub for persistence.
 #[derive(
     Debug,
@@ -228,7 +230,7 @@ impl GhostTable {
     /// Serialize all ghost stubs for persistence.
     ///
     /// Returns MessagePack bytes that can be stored in the cluster catalog.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let persisted: HashMap<String, PersistedGhostStub> = self
             .stubs
             .iter()
@@ -243,20 +245,19 @@ impl GhostTable {
                 )
             })
             .collect();
-        match zerompk::to_msgpack_vec(&persisted) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                tracing::error!(error = %e, "ghost table serialization failed — state will not persist");
-                Vec::new()
-            }
-        }
+        zerompk::to_msgpack_vec(&persisted).map_err(|e| ClusterError::Codec {
+            detail: format!("serialize ghost table: {e}"),
+        })
     }
 
     /// Restore ghost stubs from persisted bytes.
     ///
     /// Called on startup to recover ghost state from the cluster catalog.
-    pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        let persisted: HashMap<String, PersistedGhostStub> = zerompk::from_msgpack(data).ok()?;
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let persisted: HashMap<String, PersistedGhostStub> =
+            zerompk::from_msgpack(data).map_err(|e| ClusterError::Codec {
+                detail: format!("deserialize ghost table: {e}"),
+            })?;
         let stubs: HashMap<String, GhostStub> = persisted
             .into_iter()
             .map(|(k, v)| {
@@ -271,7 +272,7 @@ impl GhostTable {
                 )
             })
             .collect();
-        Some(Self {
+        Ok(Self {
             stubs,
             purge_count: 0,
             last_sweep_ms: 0,
@@ -370,5 +371,32 @@ mod tests {
         // During graph traversal, encountering "migrated-node" resolves to shard 42.
         let target = table.resolve("migrated-node");
         assert_eq!(target, Some(42));
+    }
+
+    #[test]
+    fn from_bytes_rejects_empty_and_corrupt_payloads() {
+        assert!(matches!(
+            GhostTable::from_bytes(&[]),
+            Err(ClusterError::Codec { .. })
+        ));
+        assert!(matches!(
+            GhostTable::from_bytes(b"not-msgpack"),
+            Err(ClusterError::Codec { .. })
+        ));
+    }
+
+    #[test]
+    fn to_bytes_from_bytes_roundtrip() {
+        let mut table = GhostTable::new();
+        table.insert(GhostStub::new("n1".into(), 5, 2));
+        table.insert(GhostStub::new("n2".into(), 9, 4));
+
+        let bytes = table.to_bytes().expect("serialize ghost table");
+        assert!(!bytes.is_empty());
+
+        let restored = GhostTable::from_bytes(&bytes).expect("deserialize ghost table");
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.get("n1"), table.get("n1"));
+        assert_eq!(restored.get("n2"), table.get("n2"));
     }
 }
