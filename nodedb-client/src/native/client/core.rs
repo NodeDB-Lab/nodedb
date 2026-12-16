@@ -36,6 +36,7 @@ impl PinnedSession {
             if let Some(c) = self.conn.take() {
                 c.discard();
             }
+            self.discard_on_release = false;
             if self.in_tx {
                 self.tx_lost = true;
             }
@@ -51,6 +52,7 @@ impl PinnedSession {
             if let Some(c) = self.conn.take() {
                 c.discard();
             }
+            self.discard_on_release = false;
             if self.in_tx {
                 self.tx_lost = true;
             }
@@ -79,6 +81,7 @@ impl PinnedSession {
                 if let Some(c) = self.conn.take() {
                     c.discard();
                 }
+                self.discard_on_release = false;
                 Err(e)
             }
         }
@@ -150,7 +153,7 @@ impl NativeClient {
     ///
     /// Retries once with a fresh connection on I/O failure and transparently
     /// refreshes expired OIDC bearer tokens when a `TokenProvider` is attached.
-    /// `BEGIN`, `COMMIT`, `ROLLBACK`, `SET` and `RESET` pin the session as
+    /// `BEGIN`, `COMMIT`, `ROLLBACK`, `SET`, `RESET` and `USE DATABASE` pin the session as
     /// [`Self::begin`] and [`Self::set_parameter`] do.
     pub async fn query(&self, sql: &str) -> NodeDbResult<QueryResult> {
         if let Some(kind) = SessionStatement::classify(sql)? {
@@ -214,7 +217,7 @@ impl NativeClient {
                     "pinned transaction connection was lost",
                 ));
             }
-            SessionStatement::Setting if pinned.tx_lost => {
+            SessionStatement::Setting | SessionStatement::ResetAll if pinned.tx_lost => {
                 return Err(NodeDbError::sync_connection_failed(
                     "pinned transaction connection was lost",
                 ));
@@ -244,6 +247,20 @@ impl NativeClient {
                     .finish_tx(Err(e))
                     .expect_err("an error stays an error")),
             },
+            SessionStatement::ResetAll => {
+                match &res {
+                    // The server forgot every setting: the connection is clean.
+                    Ok(_) => {
+                        pinned.settings.clear();
+                        pinned.has_session_params = false;
+                    }
+                    Err(e) => pinned.discard_if_fatal(e),
+                }
+                if !pinned.in_tx && !pinned.has_session_params {
+                    pinned.conn = None;
+                }
+                res
+            }
             SessionStatement::Begin | SessionStatement::Setting => {
                 match &res {
                     Ok(_) if kind == SessionStatement::Begin => pinned.in_tx = true,
