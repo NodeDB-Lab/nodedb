@@ -53,11 +53,16 @@ impl MutationEngine {
             )));
         }
 
-        // Every check passed, so the memtable widens column by column with no
-        // partial state left on an error the checks rule out.
-        for def in &schema.columns[held..] {
-            self.memtable.add_backfilled_column(def.clone())?;
-        }
+        // Validate and prepare every new column before mutating the memtable
+        // or the engine schema, leaving both untouched on error.
+        self.memtable
+            .add_backfilled_columns(&schema.columns[held..])
+            .map_err(|err| match err {
+                ColumnarError::SchemaNotExtended { collection, reason } if collection.is_empty() => {
+                    refuse(reason)
+                }
+                other => other,
+            })?;
         self.memtable.adopt_column_metadata(schema);
         self.schema = schema.clone();
         Ok(())
@@ -148,5 +153,51 @@ mod tests {
             Err(ColumnarError::SchemaNotExtended { .. })
         ));
         assert_eq!(engine.schema(), &with_region(None));
+    }
+
+    #[test]
+    fn multi_column_error_leaves_memtable_and_engine_schema_in_sync() {
+        let mut engine = MutationEngine::new("t".into(), base());
+        engine
+            .insert(&[Value::Integer(1), Value::Integer(10)], 1)
+            .expect("insert");
+
+        let mut good = ColumnDef::nullable("good", ColumnType::String);
+        good.added_at_version = 2;
+        good.backfill =
+            Some(ColumnBackfill::from_value(&Value::String("ok".into())).expect("encodes"));
+
+        let mut corrupt = ColumnDef::nullable("bad_corrupt", ColumnType::Int64);
+        corrupt.added_at_version = 2;
+        corrupt.backfill =
+            Some(serde_json::from_str::<ColumnBackfill>(r#"{"msgpack":[193]}"#).expect("json"));
+
+        let mut mismatch = ColumnDef::nullable("bad_mismatch", ColumnType::Int64);
+        mismatch.added_at_version = 2;
+        mismatch.backfill =
+            Some(ColumnBackfill::from_value(&Value::String("not_int".into())).expect("encodes"));
+
+        let mut dup = ColumnDef::nullable("good", ColumnType::String);
+        dup.added_at_version = 2;
+
+        for bad in [corrupt, mismatch, dup] {
+            let mut cols = base().columns;
+            cols.push(good.clone());
+            cols.push(bad);
+            let bad_schema = ColumnarSchema {
+                columns: cols,
+                version: 2,
+            };
+            assert!(engine.adopt_schema(&bad_schema).is_err());
+            assert_eq!(engine.schema().columns.len(), 2);
+            assert_eq!(engine.memtable().schema().columns.len(), 2);
+            assert_eq!(engine.memtable().columns().len(), 2);
+            assert_eq!(engine.schema().version, 1);
+            assert_eq!(engine.memtable().schema().version, 1);
+        }
+
+        engine
+            .insert(&[Value::Integer(2), Value::Integer(20)], 2)
+            .expect("subsequent insert under original schema succeeds");
     }
 }
