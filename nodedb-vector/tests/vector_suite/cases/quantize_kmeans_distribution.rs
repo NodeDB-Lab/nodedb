@@ -146,3 +146,27 @@ fn ivf_pq_training_does_not_collapse_on_duplicate_heavy_data() {
         );
     }
 }
+
+#[test]
+fn train_rejects_zero_n_cells() {
+    use nodedb_vector::{DistanceMetric, IvfPqIndex, IvfPqParams, VectorError};
+
+    let vecs: Vec<Vec<f32>> = (0..8)
+        .map(|i| (0..8).map(|d| (i * 8 + d) as f32).collect())
+        .collect();
+    let refs: Vec<&[f32]> = vecs.iter().map(|v| v.as_slice()).collect();
+    let mut idx = IvfPqIndex::new(
+        8,
+        IvfPqParams {
+            n_cells: 0,
+            pq_m: 4,
+            pq_k: 4,
+            nprobe: 1,
+            metric: DistanceMetric::L2,
+        },
+    );
+    let res = idx.train(&refs, test_memory());
+    assert!(matches!(res, Err(VectorError::InvalidInput { .. })));
+    assert!(!idx.is_trained());
+    assert_eq!(idx.n_cells(), 0);
+}
