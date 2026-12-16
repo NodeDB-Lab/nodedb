@@ -129,7 +129,7 @@ impl ColumnarMemtable {
                 });
             }
             let value = crate::reader::backfill_of(def)?;
-            crate::reader::check_backfill(def)?;
+            crate::reader::check_backfill_for_column(def, &value)?;
             let mut col = ColumnData::new(&def.column_type, def.nullable);
             for _ in 0..self.row_count {
                 col.push(&value, &def.name, &def.column_type)?;
@@ -176,5 +176,53 @@ impl ColumnarMemtable {
             ColumnDef::required(name, column_type)
         };
         self.schema.columns.push(col_def);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::columnar::{ColumnBackfill, ColumnDef, ColumnType, ColumnarSchema};
+    use nodedb_types::value::Value;
+
+    use super::*;
+    use crate::error::ColumnarError;
+
+    fn single_col_memtable() -> ColumnarMemtable {
+        let schema =
+            ColumnarSchema::new(vec![ColumnDef::required("id", ColumnType::Int64)]).expect("valid");
+        let mut mt = ColumnarMemtable::new(&schema);
+        mt.append_row(&[Value::Integer(1)]).expect("append");
+        mt
+    }
+
+    #[test]
+    fn add_backfilled_column_rejects_non_nullable_without_backfill() {
+        let mut mt = single_col_memtable();
+        let err = mt
+            .add_backfilled_column(ColumnDef::required("x", ColumnType::Int64))
+            .unwrap_err();
+        assert!(matches!(err, ColumnarError::NullViolation(ref col) if col == "x"));
+        assert_eq!(mt.columns().len(), 1);
+        assert_eq!(mt.schema().columns.len(), 1);
+    }
+
+    #[test]
+    fn add_backfilled_column_allows_non_nullable_with_backfill() {
+        let mut mt = single_col_memtable();
+        let mut col = ColumnDef::required("x", ColumnType::Int64);
+        col.backfill =
+            Some(ColumnBackfill::from_value(&Value::Integer(42)).expect("encodes backfill"));
+        mt.add_backfilled_column(col).expect("add backfilled");
+        assert_eq!(mt.columns().len(), 2);
+        assert_eq!(mt.schema().columns.len(), 2);
+        let row = mt.get_row(0).expect("read").expect("row 0");
+        assert_eq!(row[1], Value::Integer(42));
+    }
+
+    #[test]
+    fn check_backfill_rejects_non_nullable_without_backfill() {
+        let err = crate::reader::check_backfill(&ColumnDef::required("x", ColumnType::Int64))
+            .unwrap_err();
+        assert!(matches!(err, ColumnarError::NullViolation(ref col) if col == "x"));
     }
 }
