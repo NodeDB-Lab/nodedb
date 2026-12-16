@@ -37,18 +37,16 @@ impl RaftListener {
         })
     }
 
-    /// Accept the next incoming QUIC connection.
-    pub async fn accept(&self) -> Result<quinn::Connection> {
-        let incoming = self
-            .endpoint
+    /// Accept the next incoming QUIC connection attempt without awaiting
+    /// its handshake inline. Callers must drive [`quinn::Incoming`] on
+    /// a spawned task so a stalled peer cannot block the accept loop.
+    pub async fn accept(&self) -> Result<quinn::Incoming> {
+        self.endpoint
             .accept()
             .await
             .ok_or_else(|| ClusterError::Transport {
                 detail: "endpoint closed".into(),
-            })?;
-        incoming.await.map_err(|e| ClusterError::Transport {
-            detail: format!("accept: {e}"),
-        })
+            })
     }
 
     /// The local address the endpoint is bound to.
