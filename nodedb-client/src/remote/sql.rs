@@ -105,6 +105,9 @@ fn render_metadata_filter(filter: &MetadataFilter) -> NodeDbResult<String> {
             quote_identifier(field),
             render_sql_literal(value)?
         )),
+        // An empty IN admits nothing; an empty NOT IN admits everything.
+        MetadataFilter::In { values, .. } if values.is_empty() => Ok("FALSE".into()),
+        MetadataFilter::NotIn { values, .. } if values.is_empty() => Ok("TRUE".into()),
         MetadataFilter::In { field, values } => {
             let rendered: NodeDbResult<Vec<_>> = values.iter().map(render_sql_literal).collect();
             Ok(format!(
@@ -304,5 +307,55 @@ mod tests {
     fn render_sql_literal_rejects_unsupported_variants() {
         assert!(render_sql_literal(&Value::Object(Default::default())).is_err());
         assert!(render_sql_literal(&Value::Float(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn vector_search_sql_renders_empty_in_as_false() {
+        let filter = MetadataFilter::In {
+            field: "tag".into(),
+            values: vec![],
+        };
+        let sql = build_vector_search_sql("docs", &[0.0], 1, Some(&filter), None).unwrap();
+        assert!(
+            sql.contains(" WHERE FALSE ORDER BY "),
+            "empty IN must render as FALSE; got: {sql}"
+        );
+        assert!(
+            !sql.contains("IN ()"),
+            "empty IN must not emit invalid IN (); got: {sql}"
+        );
+    }
+
+    #[test]
+    fn vector_search_sql_renders_empty_not_in_as_true() {
+        let filter = MetadataFilter::NotIn {
+            field: "tag".into(),
+            values: vec![],
+        };
+        let sql = build_vector_search_sql("docs", &[0.0], 1, Some(&filter), None).unwrap();
+        assert!(
+            sql.contains(" WHERE TRUE ORDER BY "),
+            "empty NOT IN must render as TRUE; got: {sql}"
+        );
+        assert!(
+            !sql.contains("NOT IN ()"),
+            "empty NOT IN must not emit invalid NOT IN (); got: {sql}"
+        );
+    }
+
+    #[test]
+    fn render_metadata_filter_public_handles_nested_empty_in_and_not_in() {
+        let filter = MetadataFilter::and(vec![
+            MetadataFilter::In {
+                field: "tag".into(),
+                values: vec![],
+            },
+            MetadataFilter::Not(Box::new(MetadataFilter::NotIn {
+                field: "kind".into(),
+                values: vec![],
+            })),
+        ]);
+        let sql = render_metadata_filter_public(&filter).unwrap();
+        assert_eq!(sql, "(FALSE AND NOT (TRUE))");
     }
 }
