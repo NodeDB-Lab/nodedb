@@ -325,7 +325,7 @@ impl<'a> SparseTileBuilder<'a> {
 
     /// Push a row with full bitemporal metadata.
     ///
-    /// Sentinel rows (`Tombstone`, `GdprErased`) may have an empty `attrs`
+    /// Sentinel rows (`Tombstone`, `GdprErased`) must pass an empty `attrs`
     /// slice — the attribute columns receive no entry for these rows, which
     /// is correct because sentinel rows carry no payload.
     pub fn push_row(&mut self, row: SparseRow<'_>) -> ArrayResult<()> {
@@ -364,18 +364,31 @@ impl<'a> SparseTileBuilder<'a> {
                 got: coord.len(),
             });
         }
-        // Sentinel rows carry no payload — allow empty attrs. Live rows must
-        // match the schema attr count exactly.
-        if kind == RowKind::Live && attrs.len() != self.schema.attrs.len() {
-            return Err(ArrayError::CellTypeMismatch {
-                array: self.schema.name.clone(),
-                attr: "<all>".to_string(),
-                detail: format!(
-                    "expected {} attr columns, got {}",
-                    self.schema.attrs.len(),
-                    attrs.len()
-                ),
-            });
+        // Sentinel rows carry no payload — reject non-empty attrs. Live rows
+        // must match the schema attr count exactly.
+        match kind {
+            RowKind::Live if attrs.len() != self.schema.attrs.len() => {
+                return Err(ArrayError::CellTypeMismatch {
+                    array: self.schema.name.clone(),
+                    attr: "<all>".to_string(),
+                    detail: format!(
+                        "expected {} attr columns, got {}",
+                        self.schema.attrs.len(),
+                        attrs.len()
+                    ),
+                });
+            }
+            RowKind::Tombstone | RowKind::GdprErased if !attrs.is_empty() => {
+                return Err(ArrayError::InvalidOp {
+                    detail: format!(
+                        "{kind:?} row pushed into array '{}' carries {} attrs; a \
+                         tombstone or erasure row carries no attributes",
+                        self.schema.name,
+                        attrs.len()
+                    ),
+                });
+            }
+            RowKind::Live | RowKind::Tombstone | RowKind::GdprErased => {}
         }
         for (i, c) in coord.iter().enumerate() {
             self.push_dim(i, c);
