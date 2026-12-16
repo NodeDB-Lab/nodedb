@@ -20,7 +20,7 @@ use nodedb_cluster::METADATA_GROUP_ID;
 use nodedb_cluster::calvin::SEQUENCER_GROUP_ID;
 use nodedb_types::{MirrorCutMark, MirrorPin, MirrorPinState};
 
-use crate::control::backup::cut::cut_for_mirror;
+use crate::control::backup::cut::{backup_watermark, cut_for_mirror};
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::read_cut::statement_cap;
@@ -99,10 +99,16 @@ pub async fn take_mirror_cut(state: &SharedState, seq: u64) -> crate::Result<Mir
             detail: "mirror cut: this node shut down before its barriers".to_string(),
         });
     }
-    let watermark = state.hlc_clock.now().wall_ns;
+    let watermark = mirror_cut_watermark(state);
     let deadline = StatementDeadline::of_statement(state).tokio_instant();
     cut_for_mirror(state, watermark, mark, deadline).await?;
     Ok(mark)
+}
+
+/// A mirror cut's watermark. It also names the cut's Calvin marker, so it is
+/// minted like a backup's: no other cut of this node shares it.
+fn mirror_cut_watermark(state: &SharedState) -> u64 {
+    backup_watermark(state)
 }
 
 /// Bound every group's compaction by the pins, for each group this node has not
@@ -297,5 +303,27 @@ mod tests {
         let new_leader = numbers.next(4);
         assert!(new_leader > second);
         assert_eq!(new_leader, (4 << SEQ_COUNT_BITS) | 1);
+    }
+
+    /// Two mirror cuts at one clock reading get two markers, so the second
+    /// never resolves on the first's passed marker.
+    #[test]
+    fn two_mirror_cuts_never_share_a_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("mirror.wal"))
+                .expect("open wal"),
+        );
+        let (dispatcher, _sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("shared state");
+        let lead = nodedb_types::wall_now_ns().saturating_add(60_000_000_000);
+        state.hlc_clock.update(nodedb_types::Hlc::new(lead, 0));
+        let first = mirror_cut_watermark(&state);
+        state.calvin.cuts.register(1);
+        state.calvin.cuts.note_passed(1, first);
+        let second = mirror_cut_watermark(&state);
+        assert_ne!(first, second, "two mirror cuts share one marker");
+        assert!(first >= lead && second.abs_diff(lead) < 1_000_000);
+        assert_eq!(state.calvin.cuts.lagging(second), vec![1]);
     }
 }
