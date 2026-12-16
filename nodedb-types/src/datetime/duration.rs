@@ -161,18 +161,15 @@ impl NdbDuration {
 
         // Simple suffix parsing.
         if let Some(n) = s.strip_suffix("us") {
-            let v: i64 = n.trim().parse().ok()?;
-            return Some(Self::from_micros(if neg { -v } else { v }));
+            return Some(Self::from_micros(parse_signed_digits(n, neg)?));
         }
         if let Some(n) = s.strip_suffix("ms") {
-            let v: i64 = n.trim().parse().ok()?;
-            let d = Self::from_millis(if neg { -v } else { v }).ok()?;
-            return Some(d);
+            let v = parse_signed_digits(n, neg)?;
+            return Self::from_millis(v).ok();
         }
         if let Some(n) = s.strip_suffix('d') {
-            let v: i64 = n.trim().parse().ok()?;
-            let d = Self::from_days(if neg { -v } else { v }).ok()?;
-            return Some(d);
+            let v = parse_signed_digits(n, neg)?;
+            return Self::from_days(v).ok();
         }
 
         // Compound: "1h30m15s"
@@ -204,11 +201,30 @@ impl NdbDuration {
             return None;
         }
 
-        Some(Self::from_micros(if neg {
-            -total_micros
+        let signed_micros = if neg {
+            total_micros.checked_neg()?
         } else {
             total_micros
-        }))
+        };
+        Some(Self::from_micros(signed_micros))
+    }
+}
+
+/// Parse an unsigned ASCII digit sequence and apply an optional outer negation.
+fn parse_signed_digits(raw: &str, neg: bool) -> Option<i64> {
+    let digits = raw.trim_end();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mag: u64 = digits.parse().ok()?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok()?.checked_neg()
+        }
+    } else {
+        i64::try_from(mag).ok()
     }
 }
 
@@ -294,5 +310,34 @@ mod tests {
         // Enough hours to overflow: i64::MAX / 3_600_000_000 ≈ 2_562_047_788
         let overflow_str = "9999999999999999h";
         assert!(NdbDuration::parse(overflow_str).is_none());
+    }
+
+    #[test]
+    fn duration_parse_rejects_double_sign_and_leading_plus() {
+        let invalid = [
+            "--9223372036854775808us",
+            "--9223372036854775808ms",
+            "--9223372036854775808d",
+            "--5us",
+            "--5ms",
+            "--5d",
+            "-+5us",
+            "+5us",
+            "- 5us",
+            "-us",
+        ];
+        for s in invalid {
+            assert!(NdbDuration::parse(s).is_none(), "expected None for {s:?}");
+        }
+    }
+
+    #[test]
+    fn duration_parse_single_neg_i64_min_us() {
+        assert_eq!(
+            NdbDuration::parse("-9223372036854775808us"),
+            Some(NdbDuration::from_micros(i64::MIN))
+        );
+        assert!(NdbDuration::parse("-9223372036854775808ms").is_none());
+        assert!(NdbDuration::parse("-9223372036854775808d").is_none());
     }
 }
