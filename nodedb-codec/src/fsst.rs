@@ -398,8 +398,7 @@ fn encode_string(table: &SymbolTable, input: &[u8]) -> Result<Vec<u8>, CodecErro
 }
 
 fn decode_string(symbols: &[Vec<u8>], encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let expanded_capacity = checked_mul(encoded.len(), MAX_SYMBOL_LEN, "FSST decoded string")?;
-    let capacity = decoded_len(expanded_capacity, "FSST decoded string")?;
+    let capacity = decoded_len(encoded.len(), "FSST encoded string")?;
     let mut out = Vec::with_capacity(capacity);
     let mut pos = 0;
 
@@ -414,6 +413,8 @@ fn decode_string(symbols: &[Vec<u8>], encoded: &[u8]) -> Result<Vec<u8>, CodecEr
                     detail: "FSST escape at end of encoded data".into(),
                 });
             }
+            let next_len = checked_add(out.len(), 1, "FSST decoded string")?;
+            decoded_len(next_len, "FSST decoded string")?;
             out.push(encoded[pos]);
             pos += 1;
         } else {
@@ -620,5 +621,46 @@ mod tests {
         for (a, b) in strings.iter().zip(decoded.iter()) {
             assert_eq!(a.as_slice(), b.as_slice());
         }
+    }
+
+    #[test]
+    fn single_string_over_eight_mib_encoded_roundtrips() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut block = Vec::with_capacity(16_384);
+        for _ in 0..16_384 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            block.push((state >> 56) as u8);
+        }
+        let mut input = Vec::with_capacity(5 * 1024 * 1024);
+        for _ in 0..320 {
+            input.extend_from_slice(&block);
+        }
+
+        let encoded = encode(&[input.as_slice()]);
+        assert!(encoded.len() > crate::bounds::MAX_DECODED_BYTES / MAX_SYMBOL_LEN);
+        let decoded = decode(&encoded).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0], input);
+    }
+
+    #[test]
+    fn decode_string_rejects_actual_decoded_bytes_over_limit() {
+        let repeat_count = (crate::bounds::MAX_DECODED_BYTES / MAX_SYMBOL_LEN) + 1;
+        let total_encoded = u32::try_from(repeat_count).unwrap();
+        let mut frame = Vec::with_capacity(23 + repeat_count);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.push(MAX_SYMBOL_LEN as u8);
+        frame.extend_from_slice(b"12345678");
+        frame.extend_from_slice(&total_encoded.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&total_encoded.to_le_bytes());
+        frame.resize(frame.len() + repeat_count, 0u8);
+
+        assert!(matches!(
+            decode(&frame),
+            Err(CodecError::ResourceLimit { .. })
+        ));
     }
 }
