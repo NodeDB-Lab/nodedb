@@ -87,8 +87,9 @@ fn eval_pg_ts_rank(args: &[Value]) -> Result<Value, EvalError> {
 /// `pg_fts_match(document_text, tsquery_text)` → Bool.
 ///
 /// Performs an AND-first containment check: splits the tsquery into terms
-/// (stripping `&`, `|`, `!`, `:*`) and returns `true` when all terms are
-/// present (case-insensitive substring match) in the document text.
+/// (stripping `&`, `|`, `!`) and returns `true` when all terms are present
+/// (case-insensitive substring match) in the document text. A `:*` prefix
+/// term is refused.
 ///
 /// This is the scalar fallback used when there is no BM25 index; the indexed
 /// path is handled by `SearchTrigger::TextMatch` in the planner.
@@ -99,8 +100,15 @@ fn eval_pg_fts_match(args: &[Value]) -> Result<Value, EvalError> {
     let Some(query) = req_text_arg(args, 1, "pg_fts_match")? else {
         return Ok(Value::Null);
     };
-    let doc = doc.to_ascii_lowercase();
     let terms = extract_terms(&query);
+    if terms.iter().any(|t| t.ends_with(":*")) {
+        return Err(EvalError::ArgumentValue {
+            function: "pg_fts_match",
+            position: 2,
+            reason: "uses the prefix operator ':*', which is not supported".into(),
+        });
+    }
+    let doc = doc.to_ascii_lowercase();
     if terms.is_empty() {
         return Ok(Value::Bool(false));
     }
@@ -112,7 +120,7 @@ fn extract_terms(query: &str) -> Vec<String> {
     query
         .split(['&', '|', '!', '(', ')'])
         .flat_map(|s| s.split_whitespace())
-        .map(|s| s.trim_end_matches(":*").to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -167,9 +175,21 @@ mod tests {
     }
 
     #[test]
-    fn fts_match_prefix_stripped() {
-        let result = eval_pg_fts_match(&[s("rustlang is great"), s("rust:*")]).unwrap();
-        assert_eq!(result, Value::Bool(true));
+    fn fts_match_prefix_is_refused() {
+        for query in ["rust:*", "rust:* & lang", "(rust:*)", "lang | rust:*"] {
+            let err = eval_pg_fts_match(&[s("rustlang is great"), s(query)]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    EvalError::ArgumentValue {
+                        function: "pg_fts_match",
+                        position: 2,
+                        ..
+                    }
+                ),
+                "{query}: {err:?}"
+            );
+        }
     }
 
     #[test]

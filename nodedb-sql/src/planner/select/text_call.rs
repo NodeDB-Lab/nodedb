@@ -104,6 +104,25 @@ pub(super) fn resolve_text_call(
     })
 }
 
+/// [`resolve_text_call`] for a call that scores rows (`bm25_score`, or
+/// `text_match` outside a WHERE clause). The score query is plain text, so a
+/// `term:*` prefix token is refused instead of scoring the bare term.
+pub(super) fn resolve_score_call(
+    function: &str,
+    func: &ast::Function,
+    table: &ResolvedTable,
+) -> Result<TextCall> {
+    let call = resolve_text_call(function, func, table)?;
+    if call.query.split_whitespace().any(|tok| tok.ends_with(":*")) {
+        return Err(SqlError::FeatureNotSupported {
+            detail: format!(
+                "{function}(): the prefix operator ':*' is not supported in a scored text query"
+            ),
+        });
+    }
+    Ok(call)
+}
+
 /// The error for a text-search argument that is no column reference.
 fn not_a_column(function: &str, table: &ResolvedTable, arg: &ast::FunctionArgExpr) -> SqlError {
     SqlError::TextColumn {

@@ -20,7 +20,7 @@
 use sqlparser::ast;
 
 use super::super::helpers::extract_func_args;
-use super::super::text_call::resolve_text_call;
+use super::super::text_call::resolve_score_call;
 use super::aliases::function_call_name;
 use super::hybrid::{no_args_rrf_score_error, plan_hybrid_from_sort};
 use super::text_score::{ScanSort, attach_scores};
@@ -78,7 +78,7 @@ pub(in crate::planner::select) fn try_hybrid_from_projection(
                 return post_process(hybrid, sort_keys.clone(), None, 0).map(Some);
             }
             SearchTrigger::TextSearch | SearchTrigger::TextMatch => {
-                let call = resolve_text_call(&name, func, table)?;
+                let call = resolve_score_call(&name, func, table)?;
                 // The explicit AS alias, else the stringified expression, the
                 // key the pgwire projection layer derives from
                 // `UnnamedExpr.to_string()`.
