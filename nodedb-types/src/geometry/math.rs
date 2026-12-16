@@ -15,7 +15,9 @@ pub fn haversine_distance(lng1: f64, lat1: f64, lng2: f64, lat2: f64) -> f64 {
     let dlat = (lat2 - lat1).to_radians();
     let dlng = (lng2 - lng1).to_radians();
 
-    let a = (dlat / 2.0).sin().powi(2) + lat1_r.cos() * lat2_r.cos() * (dlng / 2.0).sin().powi(2);
+    let a = ((dlat / 2.0).sin().powi(2)
+        + lat1_r.cos() * lat2_r.cos() * (dlng / 2.0).sin().powi(2))
+    .clamp(0.0, 1.0);
     let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
     EARTH_RADIUS_M * c
 }
@@ -68,6 +70,27 @@ mod tests {
     fn haversine_same_point() {
         let d = haversine_distance(0.0, 0.0, 0.0, 0.0);
         assert!(d.abs() < 1e-6);
+    }
+
+    #[test]
+    fn haversine_antipodal_is_finite_half_circumference() {
+        let half_circumference = std::f64::consts::PI * EARTH_RADIUS_M;
+        for (lng1, lat1, lng2, lat2) in [
+            (0.0, 30.0, 180.0, -30.0),
+            (0.0, 45.0, 180.0, -45.0),
+            (10.0, 35.0, -170.0, -35.0),
+            (0.0, 90.0, 0.0, -90.0),
+        ] {
+            let d = haversine_distance(lng1, lat1, lng2, lat2);
+            assert!(
+                d.is_finite(),
+                "antipodal ({lng1}, {lat1}) -> ({lng2}, {lat2}) produced non-finite {d}"
+            );
+            assert!(
+                (d - half_circumference).abs() < 1e-6,
+                "expected ~{half_circumference}, got {d}"
+            );
+        }
     }
 
     #[test]
