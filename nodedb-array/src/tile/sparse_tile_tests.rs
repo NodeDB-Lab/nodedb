@@ -258,3 +258,57 @@ fn stored_identity_check_rejects_mismatched_timestamp_lengths() {
         Err(ArrayError::SegmentCorruption { .. })
     ));
 }
+
+/// A sentinel row carries no attributes; passing attrs within the schema
+/// length must be rejected without mutating dim dictionaries or attr columns.
+#[test]
+fn builder_refuses_sentinel_row_with_attrs_within_schema_len() {
+    let s = schema();
+    let mut b = SparseTileBuilder::new(&s);
+    let r = b.push_row(SparseRow {
+        coord: &[CoordValue::Int64(1), CoordValue::Int64(10)],
+        attrs: &[CellValue::String("X".into())],
+        surrogate: None,
+        valid_from_ms: 0,
+        valid_until_ms: OPEN_UPPER,
+        kind: RowKind::Tombstone,
+    });
+    assert!(matches!(r, Err(ArrayError::InvalidOp { .. })));
+    let tile = b.build();
+    assert_eq!(tile.row_count(), 0);
+    assert!(tile.attr_cols.iter().all(|c| c.is_empty()));
+    assert!(
+        tile.dim_dicts
+            .iter()
+            .all(|d| d.values.is_empty() && d.is_empty())
+    );
+}
+
+/// A sentinel row with more attrs than schema columns must return InvalidOp
+/// instead of panicking on out-of-bounds attr_cols indexing.
+#[test]
+fn builder_refuses_sentinel_row_with_excess_attrs_without_panic() {
+    let s = schema();
+    let mut b = SparseTileBuilder::new(&s);
+    let r = b.push_row(SparseRow {
+        coord: &[CoordValue::Int64(1), CoordValue::Int64(10)],
+        attrs: &[
+            CellValue::String("X".into()),
+            CellValue::Float64(1.0),
+            CellValue::Int64(99),
+        ],
+        surrogate: None,
+        valid_from_ms: 0,
+        valid_until_ms: OPEN_UPPER,
+        kind: RowKind::GdprErased,
+    });
+    assert!(matches!(r, Err(ArrayError::InvalidOp { .. })));
+    let tile = b.build();
+    assert_eq!(tile.row_count(), 0);
+    assert!(tile.attr_cols.iter().all(|c| c.is_empty()));
+    assert!(
+        tile.dim_dicts
+            .iter()
+            .all(|d| d.values.is_empty() && d.is_empty())
+    );
+}
