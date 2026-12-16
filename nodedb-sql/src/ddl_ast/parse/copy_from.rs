@@ -171,15 +171,14 @@ fn check_sources(
     }
 }
 
-/// The copied collection: one bare or quoted name, quotes removed and
-/// lower-cased.
+/// The copied collection: one bare or quoted name. A bare name is lower-cased.
+/// A quoted name keeps its case, and a doubled quote inside it is one quote.
 pub(super) fn copy_collection_name(c: &mut ClauseCursor<'_, '_>) -> Result<String, SqlError> {
     let raw = c.raw_run("collection name")?;
-    let unquoted = raw
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .unwrap_or(raw);
-    Ok(unquoted.to_lowercase())
+    match raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        Some(quoted) => Ok(quoted.replace("\"\"", "\"")),
+        None => Ok(raw.to_lowercase()),
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +209,22 @@ mod tests {
                 assert_eq!(sources, vec![CopySource::File("/tmp/users.ndjson".into())]);
             }
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_quoted_collection_keeps_its_case_and_a_bare_one_is_lower_cased() {
+        for (sql, expected) in [
+            ("COPY \"MixedCase\" FROM '/tmp/a.ndjson'", "MixedCase"),
+            ("COPY \"select\" FROM '/tmp/a.ndjson'", "select"),
+            ("COPY MixedCase FROM '/tmp/a.ndjson'", "mixedcase"),
+        ] {
+            match ok(sql) {
+                NodedbStatement::Misc(MiscStmt::CopyFromFile { collection, .. }) => {
+                    assert_eq!(collection, expected, "{sql}");
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
         }
     }
 

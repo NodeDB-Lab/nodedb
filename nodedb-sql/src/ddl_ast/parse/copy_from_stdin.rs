@@ -156,8 +156,10 @@ mod tests {
     }
 
     #[test]
-    fn quoted_name_keeps_no_quotes() {
+    fn a_quoted_name_keeps_its_case_and_no_quotes_and_a_bare_one_is_lower_cased() {
         let (name, ..) = stdin("COPY \"Scene\" FROM STDIN");
+        assert_eq!(name, "Scene");
+        let (name, ..) = stdin("COPY Scene FROM STDIN");
         assert_eq!(name, "scene");
     }
 
