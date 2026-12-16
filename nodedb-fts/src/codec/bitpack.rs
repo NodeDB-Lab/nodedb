@@ -8,6 +8,9 @@
 //!
 //! Used for both delta-encoded doc IDs and term frequencies.
 
+/// Maximum number of `u32` values that fit in a single bitpack block header (`u16`).
+pub const MAX_PACK_VALUES: usize = u16::MAX as usize;
+
 /// Compute the minimum number of bits needed to represent `max_val`.
 /// Returns 0 for max_val == 0, 1 for max_val == 1, etc.
 pub fn bits_needed(max_val: u32) -> u8 {
@@ -17,12 +20,43 @@ pub fn bits_needed(max_val: u32) -> u8 {
     32 - max_val.leading_zeros() as u8
 }
 
+/// Byte length produced by packing `values` (3-byte header plus packed bits).
+pub fn packed_byte_len(values: &[u32]) -> usize {
+    if values.is_empty() {
+        return 3;
+    }
+    let max_val = values.iter().copied().max().unwrap_or(0);
+    let bit_width = bits_needed(max_val);
+    let total_bits = values.len() as u64 * bit_width as u64;
+    let data_bytes = usize::try_from(total_bits.div_ceil(8)).unwrap_or(usize::MAX);
+    3usize.saturating_add(data_bytes)
+}
+
+/// Pack up to `MAX_PACK_VALUES` values into a compact byte buffer.
+///
+/// Returns `None` if `values.len() > MAX_PACK_VALUES`.
+pub fn try_pack(values: &[u32]) -> Option<Vec<u8>> {
+    if values.len() > MAX_PACK_VALUES {
+        return None;
+    }
+    Some(pack_unchecked(values))
+}
+
 /// Pack a slice of u32 values into a compact byte buffer.
 ///
 /// Layout: `[num_values: u16 LE][bit_width: u8][packed bits...]`
 ///
 /// Total bytes = 3 + ceil(num_values * bit_width / 8).
 pub fn pack(values: &[u32]) -> Vec<u8> {
+    assert!(
+        values.len() <= MAX_PACK_VALUES,
+        "bitpack::pack value count {} exceeds MAX_PACK_VALUES ({MAX_PACK_VALUES})",
+        values.len()
+    );
+    pack_unchecked(values)
+}
+
+fn pack_unchecked(values: &[u32]) -> Vec<u8> {
     if values.is_empty() {
         let mut buf = Vec::with_capacity(3);
         buf.extend_from_slice(&0u16.to_le_bytes());

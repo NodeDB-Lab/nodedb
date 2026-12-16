@@ -62,6 +62,16 @@ pub enum FtsIndexError<E: std::fmt::Display> {
     #[error("term length {len} exceeds maximum {max} bytes (FTS segment format limit)")]
     TermTooLong { len: usize, max: usize },
 
+    /// A document's term position list or packed byte length exceeds the on-disk `u16` cap.
+    #[error(
+        "position list ({count} positions, {packed_bytes} packed bytes) exceeds maximum {max} (FTS segment format limit)"
+    )]
+    PositionsTooLarge {
+        count: usize,
+        packed_bytes: usize,
+        max: usize,
+    },
+
     /// The FTS query string is invalid (e.g. NOT-only, unsupported parentheses).
     #[error("invalid FTS query: {0}")]
     InvalidQuery(#[from] InvalidQuery),
@@ -122,6 +132,15 @@ impl<E: std::fmt::Display> From<crate::lsm::segment::error::SegmentError> for Ft
             SegmentError::TermTooLong { term_len, max } => {
                 FtsIndexError::TermTooLong { len: term_len, max }
             }
+            SegmentError::PositionsTooLarge {
+                count,
+                packed_bytes,
+                max,
+            } => FtsIndexError::PositionsTooLarge {
+                count,
+                packed_bytes,
+                max,
+            },
             other => FtsIndexError::Segment(other),
         }
     }
