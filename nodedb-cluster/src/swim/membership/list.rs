@@ -151,7 +151,9 @@ impl MembershipList {
                 if let Some(cur) = guard.get_mut(&update.node_id) {
                     cur.state = update.state;
                     cur.incarnation = update.incarnation;
-                    if let Some(addr) = parsed_addr {
+                    if update.node_id != self.local_node_id
+                        && let Some(addr) = parsed_addr
+                    {
                         cur.addr = addr;
                     }
                     cur.last_state_change = Instant::now();
@@ -333,5 +335,27 @@ mod tests {
             list.get(&NodeId::try_new("ghost").expect("test fixture"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn higher_incarnation_alive_for_local_preserves_local_addr_and_bumps_incarnation() {
+        let list = MembershipList::new_local(
+            NodeId::try_new("local").expect("test fixture"),
+            addr(7000),
+            Incarnation::new(1),
+        );
+        let out = list.apply(&upd("local", MemberState::Alive, 5, 9999));
+        match out {
+            MergeOutcome::SelfRefute { new_incarnation } => {
+                assert!(new_incarnation > Incarnation::new(5));
+            }
+            other => panic!("expected SelfRefute, got {other:?}"),
+        }
+        let me = list
+            .get(&NodeId::try_new("local").expect("test fixture"))
+            .expect("stored");
+        assert_eq!(me.addr, addr(7000));
+        assert_eq!(me.state, MemberState::Alive);
+        assert!(me.incarnation > Incarnation::new(5));
     }
 }

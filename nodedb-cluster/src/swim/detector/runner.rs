@@ -157,6 +157,56 @@ impl FailureDetector {
         &self.dissemination
     }
 
+    async fn record_self_refutation(&self, new_incarnation: Incarnation) {
+        let mut guard = self.local_incarnation.lock().await;
+        if new_incarnation > *guard {
+            *guard = new_incarnation;
+            // Persist the bump so a fast restart resumes above
+            // the rumoured incarnation. Off the probe path: the
+            // write must not stall detection, and the store is a
+            // synchronous catalog commit, so it goes to a
+            // blocking thread rather than a reactor worker.
+            //
+            // The write is allowed to land out of order with
+            // respect to another bump — `save` is monotonic and
+            // discards anything at or below what is already
+            // stored, so the higher incarnation always survives.
+            if let Some(store) = &self.incarnation_store {
+                let store = Arc::clone(store);
+                let v = new_incarnation.get();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = store.save(v) {
+                        tracing::warn!(
+                            incarnation = v,
+                            error = %e,
+                            "failed to persist swim incarnation"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    async fn apply_and_handle_outcome(
+        &self,
+        update: &MemberUpdate,
+        refutations: &mut Vec<MemberUpdate>,
+    ) {
+        match self.apply_and_sync_suspicion(update).await {
+            MergeOutcome::SelfRefute { new_incarnation } => {
+                self.record_self_refutation(new_incarnation).await;
+            }
+            MergeOutcome::Refute => {
+                // Echo our stored (newer) view back to the sender.
+                if let Some(stored) = self.membership.get(&update.node_id) {
+                    refutations.push(MemberUpdate::from(&stored));
+                }
+            }
+            MergeOutcome::Insert | MergeOutcome::Apply
+            | MergeOutcome::Ignore | MergeOutcome::TerminalLeft => {}
+        }
+    }
+
     /// Ingest every piggyback entry attached to an inbound datagram.
     /// Applies each update to the membership list via
     /// [`apply_and_disseminate`] and, on a self-refutation, bumps the
@@ -170,48 +220,7 @@ impl FailureDetector {
     async fn ingest_piggyback(&self, piggyback: &[MemberUpdate]) -> Vec<MemberUpdate> {
         let mut refutations = Vec::new();
         for update in piggyback {
-            let outcome = self.apply_and_sync_suspicion(update).await;
-            match outcome {
-                MergeOutcome::SelfRefute { new_incarnation } => {
-                    let mut guard = self.local_incarnation.lock().await;
-                    if new_incarnation > *guard {
-                        *guard = new_incarnation;
-                        // Persist the bump so a fast restart resumes above
-                        // the rumoured incarnation. Off the probe path: the
-                        // write must not stall detection, and the store is a
-                        // synchronous catalog commit, so it goes to a
-                        // blocking thread rather than a reactor worker.
-                        //
-                        // The write is allowed to land out of order with
-                        // respect to another bump — `save` is monotonic and
-                        // discards anything at or below what is already
-                        // stored, so the higher incarnation always survives.
-                        if let Some(store) = &self.incarnation_store {
-                            let store = Arc::clone(store);
-                            let v = new_incarnation.get();
-                            tokio::task::spawn_blocking(move || {
-                                if let Err(e) = store.save(v) {
-                                    tracing::warn!(
-                                        incarnation = v,
-                                        error = %e,
-                                        "failed to persist swim incarnation"
-                                    );
-                                }
-                            });
-                        }
-                    }
-                }
-                MergeOutcome::Refute => {
-                    // Echo our stored (newer) view back to the sender.
-                    if let Some(stored) = self.membership.get(&update.node_id) {
-                        refutations.push(MemberUpdate::from(&stored));
-                    }
-                }
-                MergeOutcome::Insert
-                | MergeOutcome::Apply
-                | MergeOutcome::Ignore
-                | MergeOutcome::TerminalLeft => {}
-            }
+            self.apply_and_handle_outcome(update, &mut refutations).await;
         }
         refutations
     }
@@ -356,12 +365,8 @@ impl FailureDetector {
             state: MemberState::Alive,
             incarnation: ping.incarnation,
         };
-        let outcome = self.apply_and_sync_suspicion(&sender_claim).await;
-        if matches!(outcome, MergeOutcome::Refute)
-            && let Some(stored) = self.membership.get(&ping.from)
-        {
-            refutations.push(MemberUpdate::from(&stored));
-        }
+        self.apply_and_handle_outcome(&sender_claim, &mut refutations)
+            .await;
 
         // Rate-limited self-advertisement: a heavily-pinged node should
         // not flood the queue with copies of its own record.
@@ -1212,5 +1217,68 @@ mod tests {
 
         let _ = sd_a.send(true);
         let _ = tokio::time::timeout(Duration::from_millis(100), h_a).await;
+    }
+
+    #[tokio::test]
+    async fn stale_higher_incarnation_alive_for_local_preserves_addr_and_syncs_incarnation() {
+        let fab = TransportFabric::new();
+        let store = Arc::new(MemIncarnationStore::new());
+        let transport: Arc<dyn Transport> = Arc::new(fab.bind(addr(7170)).await);
+        let local_id = NodeId::try_new("a").expect("test fixture");
+        let list = Arc::new(MembershipList::new_local(
+            local_id.clone(),
+            addr(7170),
+            Incarnation::ZERO,
+        ));
+        let mut detector =
+            FailureDetector::new(cfg(), list, transport, ProbeScheduler::with_seed(1));
+        detector.set_incarnation_store(Arc::clone(&store) as Arc<dyn IncarnationStore>);
+        let det = Arc::new(detector);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn({
+            let d = Arc::clone(&det);
+            async move { d.run(rx).await }
+        });
+
+        det.ingest_piggyback(&[MemberUpdate {
+            node_id: local_id.clone(),
+            addr: "127.0.0.1:9999".to_string(),
+            state: MemberState::Alive,
+            incarnation: Incarnation::new(10),
+        }])
+        .await;
+
+        let local_record = det.membership.get(&local_id).expect("local record");
+        assert_eq!(local_record.addr, addr(7170));
+        assert!(local_record.incarnation > Incarnation::new(10));
+        let local_inc = *det.local_incarnation.lock().await;
+        assert!(local_inc > Incarnation::new(10));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(store.load().unwrap().is_some_and(|v| v > 10));
+
+        let queued = det.dissemination().take_for_message(10, 4);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].node_id, local_id);
+        assert_eq!(queued[0].addr, addr(7170).to_string());
+        assert_eq!(queued[0].state, MemberState::Alive);
+        assert!(queued[0].incarnation > Incarnation::new(10));
+
+        // Sibling Ping claiming local_id with a higher incarnation also self-refutes.
+        det.on_incoming(
+            addr(7171),
+            SwimMessage::Ping(Ping {
+                probe_id: ProbeId::new(99),
+                from: local_id.clone(),
+                incarnation: Incarnation::new(20),
+                piggyback: vec![],
+            }),
+        )
+        .await;
+        assert_eq!(det.membership.get(&local_id).unwrap().addr, addr(7170));
+        assert!(*det.local_incarnation.lock().await > Incarnation::new(20));
+
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
     }
 }
