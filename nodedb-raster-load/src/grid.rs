@@ -145,6 +145,12 @@ fn whole_offset(value: f64) -> Option<i64> {
 
 fn world_grid(input: &GridInput<'_>) -> Result<CellGrid, RasterLoadError> {
     let gt = input.file_gt;
+    if !gt.0.iter().all(|c| c.is_finite()) {
+        return Err(misaligned(
+            input,
+            "the file geotransform contains non-finite coefficients".into(),
+        ));
+    }
     let w = input.window;
     let (c0, c1) = (f64::from(w.col0) + 0.5, f64::from(w.col1) - 0.5);
     let (r0, r1) = (f64::from(w.row0) + 0.5, f64::from(w.row1) - 0.5);
@@ -194,6 +200,9 @@ fn check_whole_axis(
 }
 
 fn check_world_span(dim: &ViewDim, corners: &[f64; 4]) -> Result<(), RasterLoadError> {
+    if let Some(bad) = corners.iter().copied().find(|c| !c.is_finite()) {
+        return Err(outside(dim, bad.to_string(), bad.to_string()));
+    }
     let lo = corners.iter().copied().fold(f64::INFINITY, f64::min);
     let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     match dim.dtype {
@@ -357,5 +366,48 @@ mod tests {
         let (cx, cy) = grid.cell(1, 1);
         assert_eq!(cx, CoordLiteral::Int64(600_030));
         assert_eq!(cy, CoordLiteral::Int64(699_970));
+    }
+
+    #[test]
+    fn world_grid_rejects_non_finite_geotransform() {
+        let x = float_dim("x", -1e9, 1e9);
+        let y = float_dim("y", -1e9, 1e9);
+        let nan_tiepoint = [f64::NAN, 30.0, 0.0, f64::NAN, 0.0, -30.0];
+        let err = plan_grid(&input(&x, &y, None, nan_tiepoint)).expect_err("NaN tiepoint");
+        assert_eq!(err.sqlstate(), "22023");
+
+        let nan_scale = [600_000.0, f64::NAN, 0.0, 700_000.0, 0.0, -30.0];
+        let err = plan_grid(&input(&x, &y, None, nan_scale)).expect_err("NaN scale");
+        assert_eq!(err.sqlstate(), "22023");
+
+        let inf_gt = [600_000.0, f64::INFINITY, 0.0, 700_000.0, 0.0, -30.0];
+        let err = plan_grid(&input(&x, &y, None, inf_gt)).expect_err("Inf coefficient");
+        assert_eq!(err.sqlstate(), "22023");
+    }
+
+    #[test]
+    fn world_grid_rejects_overflowing_pixel_to_world() {
+        let x = float_dim("x", f64::NEG_INFINITY, f64::INFINITY);
+        let y = float_dim("y", f64::NEG_INFINITY, f64::INFINITY);
+        let overflow_gt = [0.0, 1e308, 0.0, 0.0, 0.0, -1e308];
+        let err = plan_grid(&input(&x, &y, None, overflow_gt)).expect_err("corner overflow");
+        assert_eq!(err.sqlstate(), "22003");
+    }
+
+    #[test]
+    fn check_world_span_rejects_non_finite_corners() {
+        let fdim = float_dim("x", 0.0, 10.0);
+        let idim = int_dim("x", 0, 10);
+        for corners in [
+            [f64::NAN; 4],
+            [1.0, f64::NAN, 2.0, 3.0],
+            [1.0, f64::INFINITY, 2.0, 3.0],
+            [1.0, f64::NEG_INFINITY, 2.0, 3.0],
+        ] {
+            let err = check_world_span(&fdim, &corners).expect_err("float non-finite corner");
+            assert_eq!(err.sqlstate(), "22003");
+            let err = check_world_span(&idim, &corners).expect_err("int non-finite corner");
+            assert_eq!(err.sqlstate(), "22003");
+        }
     }
 }
