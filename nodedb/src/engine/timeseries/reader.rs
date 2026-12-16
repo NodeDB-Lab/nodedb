@@ -212,7 +212,10 @@ pub fn read_metric_segment_from_bytes(data: &[u8]) -> Result<MetricSegmentData, 
         .read_bytes(block_len)
         .ok_or(SegmentReadError::TooSmall { size: data.len() })?;
 
-    let mut decoder = GorillaDecoder::new(gorilla_block);
+    let mut decoder =
+        GorillaDecoder::new(gorilla_block).map_err(|e| SegmentReadError::Decompression {
+            detail: e.to_string(),
+        })?;
     let samples = decoder.decode_all();
 
     Ok(MetricSegmentData { samples })
