@@ -52,6 +52,10 @@ pub enum WireVersionError {
         local_build_id: String,
         peer_build_id: String,
     },
+
+    /// A wire handshake advertised an inverted version range (`min > max`).
+    #[error("invalid wire version range: min {min} exceeds max {max}")]
+    InvalidRange { min: WireVersion, max: WireVersion },
 }
 
 impl From<WireVersionError> for crate::error::ClusterError {

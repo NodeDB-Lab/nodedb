@@ -450,7 +450,7 @@ fn handshake_capabilities_roundtrip() {
     let bytes = zerompk::to_msgpack_vec(&hs).unwrap();
     let decoded: VersionHandshake = zerompk::from_msgpack(&bytes).unwrap();
     assert_eq!(decoded.capabilities, caps);
-    assert_eq!(decoded.to_range(), r);
+    assert_eq!(decoded.to_range().unwrap(), r);
 }
 
 /// `VersionHandshakeAck` with non-zero capabilities survives roundtrip.
@@ -480,7 +480,7 @@ fn capabilities_non_zero_accepted_in_negotiation() {
     let bytes = zerompk::to_msgpack_vec(&hs).unwrap();
     let decoded: VersionHandshake = zerompk::from_msgpack(&bytes).unwrap();
     assert_eq!(decoded.capabilities, u64::MAX);
-    assert_eq!(decoded.to_range(), r);
+    assert_eq!(decoded.to_range().unwrap(), r);
 }
 
 // ── end-to-end transport tests ────────────────────────────────────────────────
@@ -736,4 +736,39 @@ async fn mismatch_closes_quic_connection_with_app_error() {
             "server must close the QUIC connection after a version mismatch"
         );
     }
+}
+
+/// An inverted version range (`min > max`) must be rejected by the server
+/// without panicking in debug builds or dispatching any RPCs.
+#[tokio::test]
+async fn inverted_range_closes_quic_connection_without_panic() {
+    let invoked = Arc::new(AtomicBool::new(false));
+    let server = new_transport(1);
+    let server_addr = server.local_addr();
+    let _shutdown = spawn_sentinel_server(server.clone(), invoked.clone()).await;
+
+    let raw_client = new_transport(5);
+    let conn = raw_client.connect_raw(server_addr).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hs = VersionHandshake {
+        range: (2, 1),
+        capabilities: 0,
+        build_id: nodedb_types::wire_version::WIRE_BUILD_ID.to_owned(),
+    };
+    let payload = zerompk::to_msgpack_vec(&hs).unwrap();
+    write_framed_raw(&mut send, &payload).await;
+    let _ = recv.read_to_end(64).await;
+
+    tokio::time::timeout(Duration::from_secs(2), conn.closed())
+        .await
+        .expect("server must close connection on inverted range");
+
+    assert!(
+        conn.close_reason().is_some(),
+        "server must close the QUIC connection after an inverted range"
+    );
+    assert!(
+        !invoked.load(Ordering::SeqCst),
+        "SentinelHandler must not be invoked when handshake range is inverted"
+    );
 }
