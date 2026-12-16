@@ -109,3 +109,25 @@ fn list_auth_keys_scopes_rows_to_caller_tenant_for_non_superusers() {
         }
     }
 }
+
+#[test]
+fn create_auth_key_refuses_an_unreadable_expiry() {
+    let (state, _dir) = test_state();
+    let su = superuser();
+    for value in ["abc", "-3d", "1.5d", "''"] {
+        let parts = [
+            "CREATE", "AUTH", "KEY", "FOR", "AUTH", "USER", "'u1'", "WITH", "SCOPES", "'read'",
+            "EXPIRES", value,
+        ];
+        let e = create_auth_key(&state, &su, &parts).expect_err("unreadable EXPIRES");
+        assert_eq!(e.sqlstate, "42601", "{value}");
+    }
+    let parts = [
+        "CREATE", "AUTH", "KEY", "FOR", "AUTH", "USER", "'u1'", "EXPIRES",
+    ];
+    assert_eq!(
+        create_auth_key(&state, &su, &parts).unwrap_err().sqlstate,
+        "42601"
+    );
+    assert!(state.auth_api_keys.list_all().is_empty());
+}

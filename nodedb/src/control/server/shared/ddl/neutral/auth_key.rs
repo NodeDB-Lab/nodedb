@@ -73,16 +73,20 @@ pub fn create_auth_key(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    // Parse expires.
-    let expires_days = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "EXPIRES")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| {
-            let s = s.trim_end_matches('d');
-            s.parse::<u64>().ok()
-        })
-        .unwrap_or(0);
+    // Parse expires. 0 means the key never expires, so an unreadable value
+    // is refused.
+    let expires_days = match parts.iter().position(|p| p.eq_ignore_ascii_case("EXPIRES")) {
+        None => 0,
+        Some(at) => {
+            let value = parts.get(at + 1).copied().unwrap_or("");
+            value
+                .trim_matches('\'')
+                .strip_suffix('d')
+                .unwrap_or_else(|| value.trim_matches('\''))
+                .parse::<u64>()
+                .map_err(|_| err("42601", format!("invalid EXPIRES days: '{value}'")))?
+        }
+    };
 
     super::audit_intent::record_action_intent(
         state,
