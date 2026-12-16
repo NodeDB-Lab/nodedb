@@ -65,13 +65,16 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_text_search(
             mode,
             top_k,
         } => {
-            let query_str = query
-                .to_plain_string()
-                .ok_or_else(|| crate::Error::BadRequest {
-                    detail: "unsupported FTS query form; use plain terms, AND/OR combinations, \
-                             or phrase queries with text_match(field, '\"phrase here\"')"
-                        .into(),
-                })?;
+            let query_str = query.to_plain_string().ok_or_else(|| {
+                let detail = "unsupported FTS query form; use plain terms, AND/OR combinations, \
+                              or phrase queries with text_match(field, '\"phrase here\"')"
+                    .to_string();
+                if query.contains_prefix() {
+                    crate::Error::FeatureNotSupported { detail }
+                } else {
+                    crate::Error::BadRequest { detail }
+                }
+            })?;
             TextOp::Search {
                 collection,
                 field: field.clone(),

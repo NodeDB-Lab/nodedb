@@ -36,7 +36,7 @@ use sqlparser::ast;
 use super::super::helpers::{
     extract_float, extract_float_array, extract_func_args, source_projection,
 };
-use super::super::text_call::{TextCall, resolve_table_column, resolve_text_call};
+use super::super::text_call::{TextCall, resolve_score_call, resolve_table_column};
 use super::aliases::function_call_name;
 use super::graph_score::parse_graph_score_args;
 use super::text_score::refuse_scan_clauses;
@@ -250,7 +250,7 @@ fn extract_text_arg(expr: &ast::Expr, base: &HybridBase<'_>) -> Result<TextCall>
         "second",
         "bm25_score(column, 'query')",
     )?;
-    resolve_text_call(&name, f, base.table)
+    resolve_score_call(&name, f, base.table)
 }
 
 /// The BFS spec of the `graph_score(node_id_col, 'seed', ...)` leg.

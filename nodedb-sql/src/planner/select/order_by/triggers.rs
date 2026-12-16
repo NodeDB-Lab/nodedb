@@ -14,7 +14,7 @@ use super::super::helpers::{
     extract_column_name, extract_float_array, extract_func_args, extract_string_literal,
     resolve_vector_search_metric, source_projection,
 };
-use super::super::text_call::{resolve_table_column, resolve_text_call};
+use super::super::text_call::{resolve_score_call, resolve_table_column};
 use super::aliases::function_call_name;
 use super::hybrid::{no_args_rrf_score_error, plan_hybrid_from_sort};
 use super::text_score::{ScanSort, attach_scores};
@@ -124,7 +124,7 @@ pub(super) fn try_extract_sort_search(
             let Some(table) = table else {
                 return Ok(None);
             };
-            let call = resolve_text_call(&name, func, table)?;
+            let call = resolve_score_call(&name, func, table)?;
             let alias = score_alias.map_or_else(|| expr.to_string(), str::to_owned);
             let column = TextScoreColumn {
                 field: call.field,
