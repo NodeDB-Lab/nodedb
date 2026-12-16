@@ -132,6 +132,33 @@ impl MigrationCheckpointPayload {
         }
     }
 
+    /// Returns the vShard ID referenced by this checkpoint payload.
+    pub fn vshard_id(&self) -> u32 {
+        match self {
+            Self::AddLearner { vshard_id, .. }
+            | Self::CatchUp { vshard_id, .. }
+            | Self::PromoteLearner { vshard_id, .. }
+            | Self::LeadershipTransfer { vshard_id, .. }
+            | Self::Cutover { vshard_id, .. }
+            | Self::Complete { vshard_id, .. } => *vshard_id,
+        }
+    }
+
+    /// Returns the target node ID recorded by this checkpoint, if present.
+    pub fn target_node(&self) -> Option<u64> {
+        match self {
+            Self::AddLearner { target_node, .. }
+            | Self::PromoteLearner { target_node, .. } => Some(*target_node),
+            Self::LeadershipTransfer {
+                new_leader_node_id, ..
+            }
+            | Self::Cutover {
+                new_leader_node_id, ..
+            } => Some(*new_leader_node_id),
+            Self::CatchUp { .. } | Self::Complete { .. } => None,
+        }
+    }
+
     /// Encode as zerompk bytes for CRC32C computation.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         zerompk::to_msgpack_vec(self).map_err(|e| {

@@ -55,9 +55,17 @@ pub(super) async fn phase1_base_copy(
         change_type: ConfChangeType::AddLearner,
         node_id: req.target_node,
     };
+    let already_in_group = {
+        let routing = ex.routing.read().unwrap_or_else(|p| p.into_inner());
+        routing.group_info(group_id).is_some_and(|info| {
+            info.learners.contains(&req.target_node) || info.members.contains(&req.target_node)
+        })
+    };
     let learner_log_index = {
         let mut mr = ex.multi_raft.lock().unwrap_or_else(|p| p.into_inner());
-        mr.propose_conf_change(group_id, &change)?;
+        if !already_in_group {
+            mr.propose_conf_change(group_id, &change)?;
+        }
         mr.group_statuses()
             .iter()
             .find(|s| s.group_id == group_id)
@@ -274,6 +282,16 @@ pub(super) async fn phase3_cutover(
     )
     .await?;
 
+    finish_cutover(ex, state, req, migration_id, cutover_start).await
+}
+
+pub(super) async fn finish_cutover(
+    ex: &MigrationExecutor,
+    state: &mut MigrationState,
+    req: &MigrationRequest,
+    migration_id: MigrationId,
+    cutover_start: std::time::Instant,
+) -> Result<()> {
     let ghost_stub = GhostStub {
         node_id: format!("vshard-{}", req.vshard_id),
         target_shard: req.vshard_id,
