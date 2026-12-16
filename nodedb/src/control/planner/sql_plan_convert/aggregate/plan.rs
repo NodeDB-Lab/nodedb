@@ -17,7 +17,7 @@ use crate::types::TenantId;
 use nodedb_physical::physical_plan::*;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
-use super::super::convert::{ConvertContext, db_qualified};
+use super::super::convert::ConvertContext;
 use super::super::expr::convert_sort_keys;
 use super::super::filter::serialize_filters;
 use super::spec::{
@@ -163,7 +163,6 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
         )?]);
     }
 
-    let collection = db_qualified(ctx.database_id, &raw_collection);
     let qualified_collection =
         nodedb_types::QualifiedCollection::new(ctx.database_id, &raw_collection);
     let vshard = ctx.collection_key(&raw_collection).vshard();
@@ -201,7 +200,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
         && limit == nodedb_sql::planner::aggregate::AGGREGATE_NO_LIMIT
         && bridge_grouping_sets.is_empty()
         && (ctx.force_shuffle_agg
-            || super::cost::cost_model_picks_aggregate_shuffle(ctx, &collection, &group_strs));
+            || super::cost::cost_model_picks_aggregate_shuffle(ctx, &raw_collection, &group_strs));
 
     // Clone the group keys for the Exchange.keys field only when the shuffle
     // path is actually taken; in the non-eligible branch no copy is needed.
@@ -435,5 +434,112 @@ mod tests {
                 "{function} with {param:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn non_default_database_cost_model_reads_raw_stats_and_selects_shuffle() {
+        use std::sync::Arc;
+
+        use nodedb_physical::physical_plan::{ExchangeMode, ExchangeOp, QueryOp};
+        use nodedb_sql::TemporalScope;
+        use nodedb_sql::planner::aggregate::AGGREGATE_NO_LIMIT;
+        use nodedb_sql::types::{EngineType, SqlPlan};
+
+        use super::{ConvertAggregateParams, convert_aggregate};
+        use crate::bridge::envelope::PhysicalPlan;
+        use crate::control::planner::sql_plan_convert::{ConvertContext, PlanningPurpose};
+        use crate::control::security::catalog::column_stats::StoredColumnStats;
+        use crate::control::security::credential::CredentialStore;
+        use crate::types::{DatabaseId, TenantId};
+
+        let credentials =
+            Arc::new(CredentialStore::new().expect("in-memory credential store"));
+        credentials
+            .catalog()
+            .put_column_stats(&StoredColumnStats {
+                database_id: 2,
+                tenant_id: 1,
+                collection: "events".into(),
+                column: "user_id".into(),
+                row_count: 50_000,
+                null_count: 0,
+                distinct_count: 25_000,
+                min_value: None,
+                max_value: None,
+                avg_value_len: None,
+                analyzed_at: 1,
+            })
+            .expect("store column stats");
+
+        let ctx = ConvertContext {
+            purpose: PlanningPurpose::Execute,
+            retention_registry: None,
+            array_catalog: None,
+            credentials: Some(credentials),
+            surrogate_assigner:
+                crate::control::planner::sql_plan_convert::test_support::test_assigner(),
+            bitemporal_retention_registry: None,
+            max_vector_dim: 0,
+            force_shuffle_join: false,
+            shuffle_num_parts: 0,
+            force_shuffle_agg: false,
+            shuffle_agg_num_parts: 0,
+            broadcast_threshold_bytes: 8 * 1024 * 1024,
+            shuffle_agg_threshold: 10_000,
+            prefetched: Default::default(),
+            reads_txn_snapshot: false,
+            database_id: DatabaseId::new(2),
+            tenant_id: TenantId::new(1),
+        };
+
+        let input = SqlPlan::Scan {
+            collection: "events".into(),
+            alias: None,
+            engine: EngineType::DocumentSchemaless,
+            filters: Vec::new(),
+            projection: vec![Projection::Column("user_id".into())],
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            window_functions: Vec::new(),
+            temporal: TemporalScope::default(),
+        };
+        let group_by = [SqlExpr::Column {
+            table: None,
+            name: "user_id".into(),
+        }];
+        let aggregates = [AggregateExpr {
+            function: "count".into(),
+            args: vec![SqlExpr::Wildcard],
+            alias: "count(*)".into(),
+            distinct: false,
+            grouping_col_index: None,
+            filter_text: None,
+            arg_text: None,
+        }];
+
+        let tasks = convert_aggregate(ConvertAggregateParams {
+            input: &input,
+            group_by: &group_by,
+            aggregates: &aggregates,
+            having: &[],
+            limit: AGGREGATE_NO_LIMIT,
+            grouping_sets: None,
+            sort_keys: &[],
+            group_by_aliases: &[None],
+            tenant_id: TenantId::new(1),
+            ctx: &ctx,
+        })
+        .expect("convert_aggregate succeeds");
+
+        assert_eq!(tasks.len(), 1);
+        assert!(matches!(
+            tasks[0].plan,
+            PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp {
+                mode: ExchangeMode::ShuffleAggregate { .. },
+                ..
+            }))
+        ));
     }
 }
