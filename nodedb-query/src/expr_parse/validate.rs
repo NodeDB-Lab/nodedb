@@ -8,8 +8,14 @@ use crate::expr::SqlExpr;
 const NON_DETERMINISTIC: &[&str] = &[
     "now",
     "current_timestamp",
+    "localtimestamp",
+    "current_date",
+    "current_time",
+    "localtime",
     "random",
     "nextval",
+    "currval",
+    "setval",
     "uuid",
     "uuid_v4",
     "uuid_v7",
@@ -137,5 +143,48 @@ pub(super) fn collect_columns(expr: &SqlExpr, deps: &mut Vec<String>) {
             collect_columns(right, deps);
         }
         SqlExpr::Literal(_) | SqlExpr::OldColumn(_) | SqlExpr::ExcludedColumn(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::parse_generated_expr;
+    use super::*;
+
+    #[test]
+    fn rejects_volatile_datetime_and_sequence_functions() {
+        for expr in [
+            "localtimestamp()",
+            "LOCALTIMESTAMP()",
+            "current_date()",
+            "CURRENT_DATE()",
+            "current_time()",
+            "CURRENT_TIME()",
+            "localtime()",
+            "LOCALTIME()",
+            "CONCAT(current_date(), '')",
+            "currval('s')",
+            "CURRVAL('s')",
+            "setval('s', 1)",
+            "SETVAL('s', 1)",
+        ] {
+            let err = parse_generated_expr(expr)
+                .expect_err(&format!("{expr} must be rejected as non-deterministic"));
+            assert!(
+                matches!(err, ExprParseError::InvalidLiteral { .. }),
+                "expected InvalidLiteral for {expr}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_deterministic_calls_and_keyword_column_names() {
+        let (_, deps) = parse_generated_expr("date_trunc('day', ts)")
+            .expect("deterministic function must parse");
+        assert_eq!(deps, vec!["ts"]);
+
+        let (_, col_deps) = parse_generated_expr("lower(current_date)")
+            .expect("bare identifier column name must parse");
+        assert_eq!(col_deps, vec!["current_date"]);
     }
 }
