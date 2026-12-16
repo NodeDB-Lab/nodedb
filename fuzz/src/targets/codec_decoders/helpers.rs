@@ -57,11 +57,13 @@ pub(crate) fn decode_fastlanes_frame(frame: &[u8]) {
 }
 
 pub(crate) fn decode_gorilla_stream_frame(frame: &[u8]) {
-    let mut decoder = nodedb_codec::gorilla::GorillaDecoder::new(frame);
-    let _ = decoder.next_sample();
-    let _ = decoder.next_sample();
-    let mut decoder = nodedb_codec::gorilla::GorillaDecoder::new(frame);
-    let _ = decoder.decode_all();
+    if let Ok(mut decoder) = nodedb_codec::gorilla::GorillaDecoder::new(frame) {
+        let _ = decoder.next_sample();
+        let _ = decoder.next_sample();
+    }
+    if let Ok(mut decoder) = nodedb_codec::gorilla::GorillaDecoder::new(frame) {
+        let _ = decoder.decode_all();
+    }
 }
 
 pub(crate) fn decode_lz4_frame(frame: &[u8]) {

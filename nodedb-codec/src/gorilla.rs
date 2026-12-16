@@ -181,22 +181,15 @@ impl<'a> GorillaDecoder<'a> {
     /// Create a decoder from compressed bytes.
     ///
     /// Expects a 4-byte LE sample count header followed by the bitstream.
-    pub fn new(buf: &'a [u8]) -> Self {
+    pub fn new(buf: &'a [u8]) -> Result<Self, CodecError> {
         if buf.len() < 4 {
-            return Self {
-                reader: BitReader::new(&[]),
-                prev_ts: 0,
-                prev_delta: 0,
-                prev_value: 0,
-                prev_leading: 0,
-                prev_trailing: 0,
-                count: 0,
-                total: 0,
-                first: true,
-            };
+            return Err(CodecError::Truncated {
+                expected: 4,
+                actual: buf.len(),
+            });
         }
         let total = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64;
-        Self {
+        Ok(Self {
             reader: BitReader::new(&buf[4..]),
             prev_ts: 0,
             prev_delta: 0,
@@ -206,7 +199,7 @@ impl<'a> GorillaDecoder<'a> {
             count: 0,
             total,
             first: true,
-        }
+        })
     }
 
     /// Decode the next sample, or None if all samples decoded.
@@ -331,7 +324,7 @@ pub fn encode_f64(values: &[f64]) -> Vec<u8> {
 
 /// Decode Gorilla-compressed f64 values (encoded with `encode_f64`).
 pub fn decode_f64(data: &[u8]) -> Result<Vec<f64>, CodecError> {
-    let mut dec = GorillaDecoder::new(data);
+    let mut dec = GorillaDecoder::new(data)?;
     let samples = dec.decode_all();
     if samples.len() != dec.total as usize {
         return Err(CodecError::Truncated {
@@ -356,7 +349,7 @@ pub fn encode_timestamps(timestamps: &[i64]) -> Vec<u8> {
 
 /// Decode Gorilla-encoded timestamps.
 pub fn decode_timestamps(data: &[u8]) -> Result<Vec<i64>, CodecError> {
-    let mut dec = GorillaDecoder::new(data);
+    let mut dec = GorillaDecoder::new(data)?;
     let samples = dec.decode_all();
     if samples.len() != dec.total as usize {
         return Err(CodecError::Truncated {
@@ -386,7 +379,7 @@ mod tests {
         enc.encode(1000, 42.5);
         let data = enc.finish();
 
-        let mut dec = GorillaDecoder::new(&data);
+        let mut dec = GorillaDecoder::new(&data).expect("valid gorilla stream");
         let (ts, val) = dec.next_sample().unwrap();
         assert_eq!(ts, 1000);
         assert!((val - 42.5).abs() < f64::EPSILON);
@@ -407,7 +400,7 @@ mod tests {
             data.len()
         );
 
-        let mut dec = GorillaDecoder::new(&data);
+        let mut dec = GorillaDecoder::new(&data).expect("valid gorilla stream");
         let samples = dec.decode_all();
         assert_eq!(samples.len(), 1000);
         assert_eq!(samples[0].0, 1_000_000);
@@ -427,7 +420,7 @@ mod tests {
             data.len()
         );
 
-        let mut dec = GorillaDecoder::new(&data);
+        let mut dec = GorillaDecoder::new(&data).expect("valid gorilla stream");
         let samples = dec.decode_all();
         assert_eq!(samples.len(), 100);
         for s in &samples {
@@ -520,7 +513,7 @@ mod tests {
         }
         let data = enc.finish();
 
-        let mut dec = GorillaDecoder::new(&data);
+        let mut dec = GorillaDecoder::new(&data).expect("valid gorilla stream");
         let samples = dec.decode_all();
         assert_eq!(samples.len(), test_values.len());
         for (i, &expected) in test_values.iter().enumerate() {
@@ -545,6 +538,46 @@ mod tests {
         assert!(
             ratio > 2.0,
             "compression ratio {ratio:.1}:1 too low (expected >2:1)"
+        );
+    }
+
+    #[test]
+    fn truncated_header_rejected_by_decoder_and_batch_decoders() {
+        let buf = [0u8; 3];
+        for len in 0..4 {
+            let slice = &buf[..len];
+            assert!(matches!(
+                GorillaDecoder::new(slice),
+                Err(CodecError::Truncated {
+                    expected: 4,
+                    actual
+                }) if actual == len
+            ));
+            assert!(matches!(
+                decode_f64(slice),
+                Err(CodecError::Truncated {
+                    expected: 4,
+                    actual
+                }) if actual == len
+            ));
+            assert!(matches!(
+                decode_timestamps(slice),
+                Err(CodecError::Truncated {
+                    expected: 4,
+                    actual
+                }) if actual == len
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_four_byte_header_decodes_as_empty() {
+        let header = [0u8; 4];
+        assert!(GorillaDecoder::new(&header).is_ok());
+        assert_eq!(decode_f64(&header).expect("empty f64"), Vec::<f64>::new());
+        assert_eq!(
+            decode_timestamps(&header).expect("empty timestamps"),
+            Vec::<i64>::new()
         );
     }
 }
