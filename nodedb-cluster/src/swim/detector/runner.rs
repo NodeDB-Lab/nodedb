@@ -131,6 +131,26 @@ impl FailureDetector {
         outcome
     }
 
+    async fn apply_and_sync_suspicion(&self, update: &MemberUpdate) -> MergeOutcome {
+        let outcome = self.apply_and_notify(update);
+        if matches!(outcome, MergeOutcome::Insert | MergeOutcome::Apply) {
+            match update.state {
+                MemberState::Suspect => {
+                    let size = self.membership.len();
+                    let now = Instant::now();
+                    self.suspicion
+                        .lock()
+                        .await
+                        .arm(update.node_id.clone(), now, &self.cfg, size);
+                }
+                MemberState::Alive | MemberState::Dead | MemberState::Left => {
+                    self.suspicion.lock().await.cancel(&update.node_id);
+                }
+            }
+        }
+        outcome
+    }
+
     /// Shared reference to the dissemination queue. Tests use it to
     /// enqueue synthetic rumours without constructing a full message.
     pub fn dissemination(&self) -> &Arc<DisseminationQueue> {
@@ -150,7 +170,7 @@ impl FailureDetector {
     async fn ingest_piggyback(&self, piggyback: &[MemberUpdate]) -> Vec<MemberUpdate> {
         let mut refutations = Vec::new();
         for update in piggyback {
-            let outcome = self.apply_and_notify(update);
+            let outcome = self.apply_and_sync_suspicion(update).await;
             match outcome {
                 MergeOutcome::SelfRefute { new_incarnation } => {
                     let mut guard = self.local_incarnation.lock().await;
@@ -187,15 +207,10 @@ impl FailureDetector {
                         refutations.push(MemberUpdate::from(&stored));
                     }
                 }
-                MergeOutcome::Insert | MergeOutcome::Apply => {
-                    // A fresh Alive clears any pending suspicion timer for
-                    // that node — the timer would otherwise promote it to
-                    // Dead at expiry even though we just saw it live.
-                    if update.state == MemberState::Alive {
-                        self.suspicion.lock().await.cancel(&update.node_id);
-                    }
-                }
-                MergeOutcome::Ignore | MergeOutcome::TerminalLeft => {}
+                MergeOutcome::Insert
+                | MergeOutcome::Apply
+                | MergeOutcome::Ignore
+                | MergeOutcome::TerminalLeft => {}
             }
         }
         refutations
@@ -295,14 +310,7 @@ impl FailureDetector {
                         state: MemberState::Suspect,
                         incarnation: member.incarnation,
                     };
-                    self.apply_and_notify(&suspect_update);
-                    let cluster_size = self.membership.len();
-                    self.suspicion.lock().await.arm(
-                        target,
-                        Instant::now(),
-                        &self.cfg,
-                        cluster_size,
-                    );
+                    self.apply_and_sync_suspicion(&suspect_update).await;
                 }
             }
             Err(e) => {
@@ -348,10 +356,7 @@ impl FailureDetector {
             state: MemberState::Alive,
             incarnation: ping.incarnation,
         };
-        let outcome = self.apply_and_notify(&sender_claim);
-        if matches!(outcome, MergeOutcome::Insert | MergeOutcome::Apply) {
-            self.suspicion.lock().await.cancel(&ping.from);
-        }
+        let outcome = self.apply_and_sync_suspicion(&sender_claim).await;
         if matches!(outcome, MergeOutcome::Refute)
             && let Some(stored) = self.membership.get(&ping.from)
         {
@@ -1148,5 +1153,64 @@ mod tests {
         let _ = sd_b.send(true);
         let _ = tokio::time::timeout(Duration::from_millis(200), h_a).await;
         let _ = tokio::time::timeout(Duration::from_millis(200), h_b).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gossiped_suspect_arms_suspicion_and_promotes_to_dead() {
+        let fab = TransportFabric::new();
+        let (det_a, sd_a, h_a) = spawn_node(&fab, "a", 7160, &[("b".to_string(), 7161)]).await;
+        let b = NodeId::try_new("b").expect("test fixture");
+
+        det_a
+            .ingest_piggyback(&[MemberUpdate {
+                node_id: b.clone(),
+                addr: addr(7161).to_string(),
+                state: MemberState::Suspect,
+                incarnation: Incarnation::new(1),
+            }])
+            .await;
+
+        assert_eq!(det_a.membership.get(&b).unwrap().state, MemberState::Suspect);
+        assert_eq!(det_a.suspicion.lock().await.len(), 1);
+
+        let wait = SuspicionTimer::compute_timeout(&cfg(), 2) + cfg().probe_interval * 2;
+        tokio::time::sleep(wait).await;
+
+        assert_eq!(det_a.membership.get(&b).unwrap().state, MemberState::Dead);
+        assert_eq!(det_a.suspicion.lock().await.len(), 0);
+
+        let _ = sd_a.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(100), h_a).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gossiped_dead_cancels_pending_suspicion_timer() {
+        let fab = TransportFabric::new();
+        let (det_a, sd_a, h_a) = spawn_node(&fab, "a", 7162, &[("b".to_string(), 7163)]).await;
+        let b = NodeId::try_new("b").expect("test fixture");
+
+        det_a
+            .ingest_piggyback(&[MemberUpdate {
+                node_id: b.clone(),
+                addr: addr(7163).to_string(),
+                state: MemberState::Suspect,
+                incarnation: Incarnation::new(1),
+            }])
+            .await;
+        assert_eq!(det_a.suspicion.lock().await.len(), 1);
+
+        det_a
+            .ingest_piggyback(&[MemberUpdate {
+                node_id: b.clone(),
+                addr: addr(7163).to_string(),
+                state: MemberState::Dead,
+                incarnation: Incarnation::new(1),
+            }])
+            .await;
+        assert_eq!(det_a.membership.get(&b).unwrap().state, MemberState::Dead);
+        assert_eq!(det_a.suspicion.lock().await.len(), 0);
+
+        let _ = sd_a.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(100), h_a).await;
     }
 }
