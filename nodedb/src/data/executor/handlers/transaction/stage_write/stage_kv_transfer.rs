@@ -241,10 +241,7 @@ impl CoreLoop {
         {
             return self.response_error(ctx.task, e);
         }
-        if let Err(e) = self
-            .stage_kv_ttl_side_effect(ctx, 0)
-            .and_then(|()| self.stage_put(ctx, computed.new_value))
-        {
+        if let Err(e) = self.stage_put_clearing_ttl(ctx, computed.new_value) {
             return self.response_error(ctx.task, e);
         }
         match response_codec::encode_json_as_msgpack(&serde_json::json!({
@@ -355,16 +352,10 @@ impl CoreLoop {
             }
         }
 
-        if let Err(e) = self
-            .stage_kv_ttl_side_effect(&source_ctx, 0)
-            .and_then(|()| self.stage_put(&source_ctx, computed.new_source))
-        {
+        if let Err(e) = self.stage_put_clearing_ttl(&source_ctx, computed.new_source) {
             return self.response_error(task, e);
         }
-        if let Err(e) = self
-            .stage_kv_ttl_side_effect(&dest_ctx, 0)
-            .and_then(|()| self.stage_put(&dest_ctx, computed.new_dest))
-        {
+        if let Err(e) = self.stage_put_clearing_ttl(&dest_ctx, computed.new_dest) {
             return self.response_error(task, e);
         }
 
@@ -473,23 +464,11 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
-        if let Err(e) = self
-            .stage_kv_ttl_side_effect(&source_ctx, 0)
-            .and_then(|()| {
-                self.txn_overlay_mut(cx.txn_id).insert_tombstone(
-                    source_ctx.coll_key.clone(),
-                    source_ctx.surrogate.0,
-                    &source_ctx.document_id,
-                )
-            })
-        {
+        if let Err(e) = self.stage_tombstone_clearing_ttl(&source_ctx) {
             return self.response_error(task, e);
         }
 
-        if let Err(e) = self
-            .stage_kv_ttl_side_effect(&dest_ctx, 0)
-            .and_then(|()| self.stage_put(&dest_ctx, dest_bytes))
-        {
+        if let Err(e) = self.stage_put_clearing_ttl(&dest_ctx, dest_bytes) {
             return self.response_error(task, e);
         }
 

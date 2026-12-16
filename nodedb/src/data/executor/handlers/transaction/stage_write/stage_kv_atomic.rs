@@ -3,7 +3,6 @@
 //! Statement-time staging for the KV read-modify-write atomics: `Incr`,
 //! `IncrFloat`, `Cas`, `GetSet`, plus `BatchPut`.
 //!
-//! Split out of `stage_kv.rs` to keep that file under the file-size limit.
 //! Every handler here follows the same shape as `stage_kv.rs`'s
 //! `InsertOnConflictUpdate` handler: resolve the current value under
 //! BASE ∪ OVERLAY via [`CoreLoop::resolve_kv_current`], compute the new value
@@ -37,7 +36,6 @@ use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::atomic::incr_float_reply;
 use crate::data::executor::handlers::kv::declared_body::fit_kv_image;
-use crate::data::executor::handlers::transaction::overlay::StagedTtl;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::kv::fitted_counter_f64;
@@ -270,11 +268,7 @@ impl CoreLoop {
                 {
                     return self.response_error(ctx.task, e);
                 }
-                if ttl_ms > 0 {
-                    if let Err(e) = self.stage_kv_ttl_side_effect(ctx, ttl_ms) {
-                        return self.response_error(ctx.task, e);
-                    }
-                } else if let Err(e) = self.preserve_kv_base_ttl(ctx, key) {
+                if let Err(e) = self.stage_kv_incr_ttl(ctx, key, ttl_ms) {
                     return self.response_error(ctx.task, e);
                 }
                 if let Err(e) = self.stage_put(ctx, new_bytes) {
@@ -494,40 +488,7 @@ impl CoreLoop {
         self.kv_atomic_json_response(ctx.task, &serde_json::json!({ "old_value": old_b64 }))
     }
 
-    // ── Shared response / TTL-preservation helpers ────────────────────────
-
-    /// Preserve a live base key's existing `expire_at_ms` when an atomic
-    /// write (`Incr` with `ttl_ms == 0`, `IncrFloat`, `Cas`, `GetSet`) runs
-    /// before any value or TTL delta was staged for the key.
-    fn preserve_kv_base_ttl(&mut self, ctx: &StageCtx<'_>, key: &[u8]) -> crate::Result<()> {
-        let (has_staged_value, has_staged_ttl, base_visible) =
-            match self.txn_overlays.get(&ctx.txn_id) {
-                Some(overlay) => (
-                    overlay.get(&ctx.coll_key, ctx.surrogate.0)?.is_some(),
-                    overlay.get_ttl(&ctx.coll_key, ctx.surrogate.0)?.is_some(),
-                    overlay.base_visible(&ctx.coll_key),
-                ),
-                None => (false, false, true),
-            };
-        if has_staged_value || has_staged_ttl || !base_visible {
-            return Ok(());
-        }
-        let Some(meta) = self
-            .kv_engine
-            .get_ttl_meta(ctx.database_id, ctx.tid, ctx.collection, key)
-        else {
-            return Ok(());
-        };
-        if meta.has_ttl && meta.expire_at_ms > self.kv_read_now_ms() {
-            self.txn_overlay_mut(ctx.txn_id).set_ttl(
-                ctx.coll_key.clone(),
-                ctx.surrogate.0,
-                &ctx.document_id,
-                StagedTtl::ExpireAt(meta.expire_at_ms),
-            )?;
-        }
-        Ok(())
-    }
+    // ── Shared response helpers ──────────────────────────────────────────
 
     fn kv_atomic_json_response(&self, task: &ExecutionTask, value: &serde_json::Value) -> Response {
         match response_codec::encode_json_as_msgpack(value) {
@@ -545,6 +506,7 @@ mod tests {
     use super::*;
     use crate::bridge::envelope::Status;
     use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+    use crate::data::executor::handlers::transaction::overlay::StagedTtl;
     use crate::data::executor::handlers::transaction::stage_write::kv_row_identity;
     use crate::data::executor::wal_replay::kv_put::KvReplayRecord;
     use crate::engine::kv::{KvPutParams, current_ms};
