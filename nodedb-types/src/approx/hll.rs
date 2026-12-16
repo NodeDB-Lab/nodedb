@@ -2,15 +2,57 @@
 
 //! HyperLogLog — approximate count distinct (12 KB memory, ~0.8% error).
 
+const MIN_PRECISION: u8 = 4;
+const MAX_PRECISION: u8 = 18;
+
 /// HyperLogLog cardinality estimator.
 ///
 /// Uses 2^14 = 16384 registers (12 KB memory). Achieves ~0.8% relative
 /// error at any cardinality. Mergeable: `hll_a.merge(&hll_b)` produces
 /// the union cardinality.
-#[derive(Debug, zerompk::ToMessagePack, zerompk::FromMessagePack)]
+#[derive(Debug, zerompk::ToMessagePack)]
 pub struct HyperLogLog {
     registers: Vec<u8>,
     precision: u8,
+}
+
+#[derive(zerompk::FromMessagePack)]
+#[cfg_attr(test, derive(zerompk::ToMessagePack))]
+struct RawHyperLogLog {
+    registers: Vec<u8>,
+    precision: u8,
+}
+
+impl<'a> zerompk::FromMessagePack<'a> for HyperLogLog {
+    fn read<R: zerompk::Read<'a>>(reader: &mut R) -> zerompk::Result<Self> {
+        let raw = RawHyperLogLog::read(reader)?;
+        if !(MIN_PRECISION..=MAX_PRECISION).contains(&raw.precision) {
+            return Err(zerompk::Error::InvalidMarker(raw.precision));
+        }
+        let expected = 1usize << raw.precision;
+        if raw.registers.len() != expected {
+            return Err(zerompk::Error::ArrayLengthMismatch {
+                expected,
+                actual: raw.registers.len(),
+            });
+        }
+        Ok(Self {
+            registers: raw.registers,
+            precision: raw.precision,
+        })
+    }
+}
+
+fn precision_for_len(len: usize) -> Option<u8> {
+    if !len.is_power_of_two() {
+        return None;
+    }
+    let p = u8::try_from(len.trailing_zeros()).ok()?;
+    (MIN_PRECISION..=MAX_PRECISION).contains(&p).then_some(p)
+}
+
+fn is_valid_precision_and_len(precision: u8, len: usize) -> bool {
+    (MIN_PRECISION..=MAX_PRECISION).contains(&precision) && len == (1usize << precision)
 }
 
 impl HyperLogLog {
@@ -19,7 +61,7 @@ impl HyperLogLog {
     }
 
     pub fn with_precision(p: u8) -> Self {
-        let p = p.clamp(4, 18);
+        let p = p.clamp(MIN_PRECISION, MAX_PRECISION);
         let m = 1usize << p;
         Self {
             registers: vec![0u8; m],
@@ -28,8 +70,11 @@ impl HyperLogLog {
     }
 
     pub fn add(&mut self, value: u64) {
-        let hash = splitmix64(value);
         let m = self.registers.len();
+        if !is_valid_precision_and_len(self.precision, m) {
+            return;
+        }
+        let hash = splitmix64(value);
         let idx = (hash as usize) & (m - 1);
         let remaining = hash >> self.precision;
         let leading_zeros = if remaining == 0 {
@@ -55,6 +100,9 @@ impl HyperLogLog {
     }
 
     pub fn estimate(&self) -> f64 {
+        if self.registers.is_empty() {
+            return 0.0;
+        }
         let m = self.registers.len() as f64;
         let alpha = match self.registers.len() {
             16 => 0.673,
@@ -97,30 +145,14 @@ impl HyperLogLog {
         &self.registers
     }
 
-    /// Reconstruct from serialized registers (assumes precision 14).
-    pub fn from_registers(data: &[u8]) -> Self {
-        let precision = match data.len() {
-            16 => 4,
-            32 => 5,
-            64 => 6,
-            128 => 7,
-            256 => 8,
-            512 => 9,
-            1024 => 10,
-            2048 => 11,
-            4096 => 12,
-            8192 => 13,
-            16384 => 14,
-            32768 => 15,
-            65536 => 16,
-            131072 => 17,
-            262144 => 18,
-            _ => 14,
-        };
-        Self {
+    /// Reconstruct from serialized registers, returning `None` if `data.len()`
+    /// is not a valid power of two in `2^4..=2^18`.
+    pub fn from_registers(data: &[u8]) -> Option<Self> {
+        let precision = precision_for_len(data.len())?;
+        Some(Self {
             registers: data.to_vec(),
             precision,
-        }
+        })
     }
 }
 
@@ -242,5 +274,51 @@ mod tests {
             diff < 0.01,
             "roundtrip diverged: orig={est_orig:.0}, roundtrip={est_rt:.0}"
         );
+    }
+
+    #[test]
+    fn from_registers_rejects_empty_and_invalid_lengths() {
+        assert!(HyperLogLog::from_registers(&[]).is_none());
+        assert!(HyperLogLog::from_registers(&[0u8; 8]).is_none());
+        assert!(HyperLogLog::from_registers(&[0u8; 17]).is_none());
+        assert!(HyperLogLog::from_registers(&[0u8; 524_288]).is_none());
+
+        for p in MIN_PRECISION..=MAX_PRECISION {
+            let len = 1usize << p;
+            let mut hll = HyperLogLog::from_registers(&vec![0u8; len]).unwrap();
+            hll.add(42);
+            assert!(hll.estimate() > 0.0);
+        }
+    }
+
+    #[test]
+    fn msgpack_rejects_empty_registers_and_invalid_precision() {
+        let invalid_cases = [
+            RawHyperLogLog {
+                registers: vec![],
+                precision: 14,
+            },
+            RawHyperLogLog {
+                registers: vec![0; 16],
+                precision: 64,
+            },
+            RawHyperLogLog {
+                registers: vec![0; 8],
+                precision: 3,
+            },
+            RawHyperLogLog {
+                registers: vec![0; 15],
+                precision: 4,
+            },
+            RawHyperLogLog {
+                registers: vec![0; 16],
+                precision: 19,
+            },
+        ];
+
+        for raw in invalid_cases {
+            let bytes = zerompk::to_msgpack_vec(&raw).unwrap();
+            assert!(zerompk::from_msgpack::<HyperLogLog>(&bytes).is_err());
+        }
     }
 }
