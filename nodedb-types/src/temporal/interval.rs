@@ -78,13 +78,19 @@ impl BitemporalInterval {
 
     /// Whether this interval's valid-time range overlaps `[from, to)`.
     pub const fn overlaps_valid(&self, from: i64, to: i64) -> bool {
-        self.valid_from_ms < to && from < self.valid_until_ms
+        half_open_overlaps(self.valid_from_ms, self.valid_until_ms, from, to)
     }
 
     /// Whether this interval's system-time range overlaps `[from, to)`.
     pub const fn overlaps_system(&self, from: i64, to: i64) -> bool {
-        self.system_from_ms < to && from < self.system_until_ms
+        half_open_overlaps(self.system_from_ms, self.system_until_ms, from, to)
     }
+}
+
+/// Non-empty intersection check for half-open intervals `[a_from, a_to)` and
+/// `[b_from, b_to)`. Empty or inverted intervals (`from >= to`) never overlap.
+const fn half_open_overlaps(a_from: i64, a_to: i64, b_from: i64, b_to: i64) -> bool {
+    a_from < a_to && b_from < b_to && a_from < b_to && b_from < a_to
 }
 
 #[cfg(test)]
@@ -137,5 +143,37 @@ mod tests {
         let i = BitemporalInterval::current(0, 0);
         assert!(i.contains_valid(i64::MAX - 1));
         assert!(!i.contains_valid(i64::MAX));
+    }
+
+    #[test]
+    fn empty_and_inverted_intervals_never_overlap() {
+        let i = BitemporalInterval {
+            valid_from_ms: 10,
+            valid_until_ms: 20,
+            system_from_ms: 100,
+            system_until_ms: 200,
+        };
+        assert!(!i.overlaps_valid(15, 15));
+        assert!(!i.overlaps_valid(18, 12));
+        assert!(!i.overlaps_system(150, 150));
+        assert!(!i.overlaps_system(180, 120));
+
+        let empty_stored = BitemporalInterval {
+            valid_from_ms: 15,
+            valid_until_ms: 15,
+            system_from_ms: 150,
+            system_until_ms: 150,
+        };
+        assert!(!empty_stored.overlaps_valid(10, 20));
+        assert!(!empty_stored.overlaps_system(100, 200));
+
+        let inverted_stored = BitemporalInterval {
+            valid_from_ms: 20,
+            valid_until_ms: 10,
+            system_from_ms: 200,
+            system_until_ms: 100,
+        };
+        assert!(!inverted_stored.overlaps_valid(5, 25));
+        assert!(!inverted_stored.overlaps_system(50, 250));
     }
 }
