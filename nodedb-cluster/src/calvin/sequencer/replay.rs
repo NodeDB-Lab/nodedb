@@ -17,7 +17,6 @@
 use std::collections::HashMap;
 
 use crate::calvin::sequencer::state_machine::SequencerStateMachine;
-use crate::calvin::sequencer::state_machine::replay_entry::ReplayEntry;
 use crate::calvin::types::{EpochBatch, SchedulerInput};
 
 /// Compute the per-vShard count of how many of `batch`'s positions target
@@ -48,7 +47,7 @@ impl SequencerStateMachine {
     /// The caller (the Calvin scheduler's catch-up drain) passes raw Raft log
     /// entries obtained via `MultiRaft::read_committed_entries`. Each entry is
     /// decoded as a [`SequencerEntry`](crate::calvin::sequencer::entry::SequencerEntry)
-    /// through `ReplayEntry::decode` and, if it targets `vshard_id`, converted
+    /// through `SequencerStateMachine::decode_replay_entry` and, if it targets `vshard_id`, converted
     /// into the exact `SchedulerInput` the live fan-out would have delivered:
     ///
     /// * `EpochBatch` (epoch in `[from_epoch, to_epoch]`) → one
@@ -82,7 +81,8 @@ impl SequencerStateMachine {
     ) -> Vec<SchedulerInput> {
         let mut result: Vec<SchedulerInput> = Vec::new();
         for entry in entries {
-            ReplayEntry::decode(entry).project(vshard_id, from_epoch, to_epoch, &mut result);
+            self.decode_replay_entry(entry)
+                .project(vshard_id, from_epoch, to_epoch, &mut result);
         }
         result
     }
@@ -273,5 +273,39 @@ mod tests {
         // Batch epoch is 0; a range starting at 1 excludes it.
         let out = sm.replay_epochs_for_vshard(&log_entries, va, 1, u64::MAX);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn replay_epochs_for_vshard_suppresses_batches_at_and_after_halt() {
+        let (batch0, va, _vb) = make_batch_with_two_vshards();
+        let batch_regress = batch0.clone();
+        let mut batch1 = batch0.clone();
+        batch1.epoch = 1;
+        batch1.txns[0].epoch = 1;
+
+        let data1 = encode_entry(&SequencerEntry::EpochBatch { batch: batch0 });
+        let data2 = encode_entry(&SequencerEntry::EpochBatch {
+            batch: batch_regress,
+        });
+        let data3 = encode_entry(&SequencerEntry::EpochBatch { batch: batch1 });
+
+        let mut sm =
+            SequencerStateMachine::new(HashMap::new(), CalvinCompletionRegistry::new_detached());
+        sm.apply(1, &data1);
+        sm.apply(2, &data2);
+        sm.apply(3, &data3);
+        assert!(sm.is_halted());
+
+        let log_entries = vec![
+            log_entry(1, data1),
+            log_entry(2, data2),
+            log_entry(3, data3),
+        ];
+        let replayed = sm.replay_epochs_for_vshard(&log_entries, va, 0, u64::MAX);
+        assert_eq!(replayed.len(), 1);
+        match &replayed[0] {
+            SchedulerInput::Txn(txn) => assert_eq!(txn.epoch, 0),
+            other => panic!("expected epoch 0 Txn, got {other:?}"),
+        }
     }
 }

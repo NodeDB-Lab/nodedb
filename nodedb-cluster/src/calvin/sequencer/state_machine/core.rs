@@ -86,12 +86,12 @@ pub struct SequencerStateMachine {
     pub(super) catch_up_from: Mutex<HashMap<u32, CatchUpRange>>,
     /// Wakes a vShard's scheduler to drain its armed catch-up at once.
     pub(super) catch_up_wakes: super::catch_up_wake::CatchUpWakes,
-    /// Set once an already-consumed epoch was proposed again. While set, no
-    /// further `EpochBatch` is applied: this replica's epoch sequence and the
-    /// proposing leader's have diverged, and fanning out under a colliding
-    /// identity would corrupt lock-table and completion state rather than
-    /// merely lose the offending batch.
-    pub(super) halted: bool,
+    /// Raft log index of the first `EpochBatch` refused for an epoch
+    /// regression. While set, no further `EpochBatch` is applied or replayed:
+    /// this replica's epoch sequence and the proposing leader's have diverged,
+    /// and fanning out under a colliding identity would corrupt lock-table and
+    /// completion state rather than merely lose the offending batch.
+    pub(super) halted_at_index: Option<u64>,
     /// Host escalation for the halt above. `None` in tests and in embedded
     /// callers with no fail-stop path; production wires it to node shutdown.
     pub(super) unrecoverable_hook: Option<UnrecoverableEpochHook>,
@@ -157,7 +157,7 @@ impl SequencerStateMachine {
             vshard_senders,
             catch_up_from: Mutex::new(HashMap::new()),
             catch_up_wakes: super::catch_up_wake::CatchUpWakes::default(),
-            halted: false,
+            halted_at_index: None,
             unrecoverable_hook: None,
             restore_point_hook: None,
             cut_instant_hook: None,
@@ -202,7 +202,7 @@ impl SequencerStateMachine {
     /// Whether this state machine has halted on an unrecoverable epoch
     /// regression and is refusing to apply further epoch batches.
     pub fn is_halted(&self) -> bool {
-        self.halted
+        self.halted_at_index.is_some()
     }
 
     /// The last epoch number that was successfully applied, or `None` if no

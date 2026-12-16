@@ -247,16 +247,18 @@ impl SequencerStateMachine {
                 return;
             }
         }
-        if self.epoch_in_order(index, &batch) {
-            self.last_epoch_system_ms = Some(
-                self.last_epoch_system_ms
-                    .map_or(batch.epoch_system_ms, |seen| {
-                        seen.max(batch.epoch_system_ms)
-                    }),
-            );
-            self.open_multi_parts(index, &batch);
-            self.fan_out_epoch_batch(index, &mut batch);
+        if !self.epoch_in_order(index, &batch) {
+            self.keep_skipped_for_replay(index, raw_len);
+            return;
         }
+        self.last_epoch_system_ms = Some(
+            self.last_epoch_system_ms
+                .map_or(batch.epoch_system_ms, |seen| {
+                    seen.max(batch.epoch_system_ms)
+                }),
+        );
+        self.open_multi_parts(index, &batch);
+        self.fan_out_epoch_batch(index, &mut batch);
         self.keep_for_replay(index, raw_len, batch);
     }
 
@@ -267,7 +269,7 @@ impl SequencerStateMachine {
         // A halted state machine has already diverged from the log;
         // resuming fan-out mid-divergence is how a detected fault turns
         // into corrupted lock-table and completion state.
-        if self.halted {
+        if self.halted_at_index.is_some() {
             error!(
                 epoch = batch.epoch,
                 raft_index = index,
@@ -335,7 +337,7 @@ impl SequencerStateMachine {
                     batch.txns.len(),
                     index,
                 );
-                self.halted = true;
+                self.halted_at_index = Some(index);
                 if let Some(hook) = self.unrecoverable_hook.as_ref() {
                     hook(SequencerHalt {
                         expected_epoch: expected,

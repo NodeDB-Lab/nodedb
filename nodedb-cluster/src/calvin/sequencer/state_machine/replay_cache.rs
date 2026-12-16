@@ -164,7 +164,7 @@ impl SequencerStateMachine {
                 (
                     entry.index,
                     entry.data.len(),
-                    Arc::new(ReplayEntry::decode(entry)),
+                    Arc::new(self.decode_replay_entry(entry)),
                 )
             })
             .collect();
@@ -185,6 +185,21 @@ impl SequencerStateMachine {
             out.extend(inputs.drain(..).map(|input| (index, input)));
         }
         Some(out)
+    }
+
+    /// Decode `entry` for catch-up replay, suppressing any `EpochBatch` at or
+    /// past the log index where this state machine halted so replay matches
+    /// live `apply`.
+    pub(crate) fn decode_replay_entry(&self, entry: &nodedb_raft::LogEntry) -> ReplayEntry {
+        let decoded = ReplayEntry::decode(entry);
+        if self
+            .halted_at_index
+            .is_some_and(|halt_idx| entry.index >= halt_idx)
+            && matches!(decoded, ReplayEntry::Batch { .. })
+        {
+            return ReplayEntry::Nothing;
+        }
+        decoded
     }
 
     /// Keep `batch`, the restored batch apply decoded from `raw_len` bytes at
@@ -420,5 +435,73 @@ mod tests {
         assert_eq!(cache.bytes, raw_len + ENTRY_CHARGE);
         cache.forget_below(None);
         assert_eq!((cache.len(), cache.bytes), (0, 0));
+    }
+
+    #[test]
+    fn halted_apply_caches_skipped_and_replay_window_suppresses_refused_batches() {
+        let homes = distinct_collections(1);
+        let vshard = homes[0].1;
+        let (mut sm_warm, _warm_rx) = armed_machine(&homes);
+
+        let batch0 = header(&homes);
+        let batch_regress = header(&homes);
+        let mut batch1 = header(&homes);
+        batch1.epoch = 1;
+        batch1.txns[0].epoch = 1;
+
+        let data1 = encode(&batch0);
+        let data2 = encode(&batch_regress);
+        let data3 = encode(&batch1);
+
+        // Apply epoch 0 at index 1, regressing epoch 0 at index 2 (halts), and
+        // epoch 1 at index 3 (refused while halted).
+        sm_warm.apply(1, &data1);
+        sm_warm.apply(2, &data2);
+        sm_warm.apply(3, &data3);
+        assert!(sm_warm.is_halted());
+
+        let warm = sm_warm
+            .replay_window_for_vshard(&[], vshard, 1, 3)
+            .expect("warm cache holds 1..=3");
+        assert_eq!(warm.len(), 1);
+        assert_eq!(warm[0].0, 1);
+
+        // Cold-cache replay after halt must suppress refused batches at and
+        // after the halt index too.
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut senders = HashMap::new();
+        senders.insert(vshard, tx);
+        let mut sm_cold =
+            SequencerStateMachine::new(senders, CalvinCompletionRegistry::new_detached());
+        sm_cold.apply(1, &data1);
+        sm_cold.apply(2, &data2);
+        sm_cold.apply(3, &data3);
+        assert!(sm_cold.is_halted());
+        assert_eq!(sm_cold.replay_cache_len(), 0);
+        assert!(matches!(rx.try_recv(), Ok(SchedulerInput::Txn(_))));
+        assert!(rx.try_recv().is_err());
+
+        let read = vec![
+            nodedb_raft::LogEntry {
+                term: 1,
+                index: 1,
+                data: data1,
+            },
+            nodedb_raft::LogEntry {
+                term: 1,
+                index: 2,
+                data: data2,
+            },
+            nodedb_raft::LogEntry {
+                term: 1,
+                index: 3,
+                data: data3,
+            },
+        ];
+        let cold = sm_cold
+            .replay_window_for_vshard(&read, vshard, 1, 3)
+            .expect("read covers 1..=3");
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].0, 1);
     }
 }
