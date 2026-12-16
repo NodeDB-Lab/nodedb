@@ -42,11 +42,15 @@ pub fn run(data: &[u8]) {
     let _ = nodedb_codec::fsst::decode_delimited(bounded, delimiter);
     let _ = nodedb_codec::gorilla::decode_f64(bounded);
     let _ = nodedb_codec::gorilla::decode_timestamps(bounded);
-    let mut gorilla = nodedb_codec::gorilla::GorillaDecoder::new(bounded);
-    let _ = gorilla.next_sample();
-    let _ = gorilla.next_sample();
-    let mut fixed_gorilla = nodedb_codec::gorilla::GorillaDecoder::new(&EMPTY_GORILLA_STREAM);
-    let _ = fixed_gorilla.decode_all();
+    if let Ok(mut gorilla) = nodedb_codec::gorilla::GorillaDecoder::new(bounded) {
+        let _ = gorilla.next_sample();
+        let _ = gorilla.next_sample();
+    }
+    if let Ok(mut fixed_gorilla) =
+        nodedb_codec::gorilla::GorillaDecoder::new(&EMPTY_GORILLA_STREAM)
+    {
+        let _ = fixed_gorilla.decode_all();
+    }
     let _ = nodedb_codec::lz4::decode(bounded);
     let _ = nodedb_codec::lz4::decode_block(bounded, 0);
     let _ = nodedb_codec::lz4::Lz4Decoder::decode_all(bounded);
