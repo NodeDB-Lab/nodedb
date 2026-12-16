@@ -14,9 +14,10 @@
 //! 1. reads one envelope from the QUIC stream,
 //! 2. verifies the MAC against the cluster MAC key held by
 //!    [`AuthContext`],
-//! 3. rejects replays via the per-peer sliding window,
-//!    3b. verifies the TLS peer certificate identity against the topology pin,
-//! 4. decodes the inner frame and dispatches to the handler,
+//! 3. decodes the inner frame and verifies the TLS peer certificate identity
+//!    against the topology pin (or join enrollment pins),
+//! 4. rejects replays via the per-peer sliding window and dispatches to the
+//!    handler,
 //! 5. wraps the handler's response in its own authenticated envelope
 //!    with `from_node_id = local_node_id` and a fresh outbound seq for
 //!    the caller's id. A handler error is answered with a typed
@@ -246,7 +247,23 @@ async fn handle_stream<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
         let envelope = read_envelope(&mut recv).await?;
         let (fields, inner_frame) = auth_envelope::parse_envelope(&envelope, &auth.mac_key)?;
 
-        // 2. Replay window — under the advertised from_node_id (MAC-verified).
+        // 2. Decode before the identity decision so an unknown, CA-verified
+        // peer can be restricted to exactly one enrollment operation.
+        let request = rpc_codec::decode(inner_frame, &auth.epoch)?;
+        validate_join_sender(&request, fields.from_node_id)?;
+
+        // 3. Bind the MAC-authenticated node id to the mTLS leaf identity
+        // before mutating the per-peer replay window.
+        verify_stream_identity(
+            &conn,
+            &*identity_store,
+            peer_cert_der.as_deref(),
+            &auth,
+            fields.from_node_id,
+            &request,
+        )?;
+
+        // 4. Replay window — under the identity-verified `from_node_id`.
         //    Self-addressed frames skip the window: when a node dispatches
         //    an RPC to itself over the transport, the shared `AuthContext`
         //    means one window is updated by both the server-side request
@@ -256,9 +273,9 @@ async fn handle_stream<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
         //    a self-addressed frame can't have been replayed by an
         //    external attacker by definition.
         //    A refused frame is answered with a typed `FrameRefused`, never a
-        //    dropped stream: the MAC verified, so the sender is genuine and
-        //    its link is up. It retries under a fresh sequence number, and a
-        //    dropped stream would count against this node's health instead.
+        //    dropped stream: the sender is authenticated and its link is up.
+        //    It retries under a fresh sequence number, and a dropped stream
+        //    would count against this node's health instead.
         if fields.from_node_id != auth.local_node_id
             && let Err(e) = auth.peer_seq_in.accept(fields.from_node_id, fields.seq)
         {
@@ -274,21 +291,6 @@ async fn handle_stream<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
             finish_stream(&mut send, "frame refusal")?;
             return Ok::<(), ClusterError>(());
         }
-
-        // 3. Decode before the identity decision so an unknown, CA-verified
-        // peer can be restricted to exactly one enrollment operation.
-        let request = rpc_codec::decode(inner_frame, &auth.epoch)?;
-        validate_join_sender(&request, fields.from_node_id)?;
-
-        // 3b. Bind the MAC-authenticated node id to the mTLS leaf identity.
-        verify_stream_identity(
-            &conn,
-            &*identity_store,
-            peer_cert_der.as_deref(),
-            &auth,
-            fields.from_node_id,
-            &request,
-        )?;
         // The handler can run the request from here on. A stream that ends
         // without an answer is reset, so the sender never resends it.
         send.arm();
@@ -443,5 +445,252 @@ mod tests {
                 .to_string()
                 .contains("does not match authenticated sender 8")
         );
+    }
+
+    struct StubRpcHandler;
+
+    impl RaftRpcHandler for StubRpcHandler {
+        async fn on_timeout_now(&self, _req: nodedb_raft::message::TimeoutNowRequest) {}
+
+        async fn handle_rpc(&self, rpc: RaftRpc) -> Result<RaftRpc> {
+            match rpc {
+                RaftRpc::AppendEntriesRequest(req) => {
+                    Ok(RaftRpc::AppendEntriesResponse(
+                        nodedb_raft::message::AppendEntriesResponse {
+                            term: req.term,
+                            success: true,
+                            last_log_index: req.prev_log_index + req.entries.len() as u64,
+                            round: req.round,
+                            replica: nodedb_raft::ReplicaState::Whole,
+                        },
+                    ))
+                }
+                other => Err(ClusterError::Transport {
+                    detail: format!("unexpected request: {other:?}"),
+                }),
+            }
+        }
+
+        async fn handle_rpc_streaming(
+            &self,
+            _req: crate::rpc_codec::ExecuteRequest,
+            _sink: impl ChunkSink,
+        ) -> Option<crate::rpc_codec::TypedClusterError> {
+            None
+        }
+
+        async fn on_shuffle_request(&self, _req: crate::rpc_codec::ShufflePushRequest) {}
+
+        async fn on_shuffle_chunk(
+            &self,
+            _shuffle_id: u64,
+            _part: u32,
+            _side: u8,
+            _payload: Vec<u8>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn on_shuffle_end(
+            &self,
+            _shuffle_id: u64,
+            _part: u32,
+            _side: u8,
+            _error: Option<crate::rpc_codec::TypedClusterError>,
+        ) {
+        }
+
+        async fn on_shuffle_produce(
+            &self,
+            _req: crate::rpc_codec::ShuffleProduceRequest,
+        ) -> crate::rpc_codec::ShuffleProduceResponse {
+            crate::rpc_codec::ShuffleProduceResponse {
+                error: None,
+                read_vshards: Vec::new(),
+            }
+        }
+
+        async fn on_shuffle_consume(
+            &self,
+            _req: crate::rpc_codec::ShuffleConsumeRequest,
+        ) -> crate::rpc_codec::ShuffleConsumeResponse {
+            crate::rpc_codec::ShuffleConsumeResponse {
+                rows: Vec::new(),
+                error: None,
+            }
+        }
+
+        async fn on_shuffle_aggregate(
+            &self,
+            _req: crate::rpc_codec::ShuffleAggregateConsumeRequest,
+        ) -> crate::rpc_codec::ShuffleAggregateConsumeResponse {
+            crate::rpc_codec::ShuffleAggregateConsumeResponse {
+                rows: Vec::new(),
+                error: None,
+            }
+        }
+
+        async fn on_assign_surrogate(
+            &self,
+            _req: crate::rpc_codec::AssignSurrogateRequest,
+        ) -> crate::rpc_codec::AssignSurrogateResponse {
+            crate::rpc_codec::AssignSurrogateResponse {
+                surrogates: Vec::new(),
+                error: None,
+            }
+        }
+
+        async fn on_submit_calvin_txn(
+            &self,
+            _req: crate::rpc_codec::SubmitCalvinTxnRequest,
+        ) -> crate::rpc_codec::SubmitCalvinTxnResponse {
+            crate::rpc_codec::SubmitCalvinTxnResponse {
+                error: None,
+                payload_bytes: None,
+                refused_sequences: None,
+            }
+        }
+
+        async fn on_submit_calvin_inbox(
+            &self,
+            _req: crate::rpc_codec::SubmitCalvinInboxRequest,
+        ) -> crate::rpc_codec::SubmitCalvinInboxResponse {
+            crate::rpc_codec::SubmitCalvinInboxResponse {
+                inbox_seq: 0,
+                epoch: 0,
+                position: 0,
+                participants: 0,
+                error: None,
+            }
+        }
+
+        async fn on_reserve_read(
+            &self,
+            _req: crate::rpc_codec::ReserveReadRequest,
+        ) -> crate::rpc_codec::ReserveReadResponse {
+            crate::rpc_codec::ReserveReadResponse {
+                owner_bytes: None,
+                error: None,
+            }
+        }
+
+        async fn on_release_reservation(
+            &self,
+            _req: crate::rpc_codec::ReleaseReservationRequest,
+        ) -> crate::rpc_codec::ReleaseReservationResponse {
+            crate::rpc_codec::ReleaseReservationResponse { error: None }
+        }
+    }
+
+    #[tokio::test]
+    async fn spoofed_from_node_id_does_not_poison_victim_replay_window() {
+        use std::sync::RwLock as StdRwLock;
+        use std::time::Duration;
+
+        use nodedb_raft::message::AppendEntriesRequest;
+        use nodedb_raft::transport::RaftTransport;
+
+        use crate::topology::{ClusterTopology, NodeInfo, NodeState};
+        use crate::transport::client::NexarTransport;
+        use crate::transport::config::{generate_node_credentials, issue_leaf_for_sans};
+        use crate::transport::credentials::TransportCredentials;
+        use crate::wire_version::handshake_io::perform_version_handshake_client;
+
+        let (ca, server_creds) = generate_node_credentials("nodedb").unwrap();
+        let mut victim_creds = issue_leaf_for_sans(&ca, &["nodedb"]).unwrap();
+        victim_creds.cluster_secret = server_creds.cluster_secret;
+        let mut attacker_creds = issue_leaf_for_sans(&ca, &["nodedb"]).unwrap();
+        attacker_creds.cluster_secret = server_creds.cluster_secret;
+
+        let server_pin = server_creds.spki_pin;
+        let victim_pin = victim_creds.spki_pin;
+        let attacker_pin = attacker_creds.spki_pin;
+
+        let server = Arc::new(
+            NexarTransport::new(
+                1,
+                "127.0.0.1:0".parse().unwrap(),
+                TransportCredentials::Mtls(server_creds),
+            )
+            .unwrap(),
+        );
+        let victim = Arc::new(
+            NexarTransport::new(
+                2,
+                "127.0.0.1:0".parse().unwrap(),
+                TransportCredentials::Mtls(victim_creds),
+            )
+            .unwrap(),
+        );
+        let attacker = Arc::new(
+            NexarTransport::new(
+                3,
+                "127.0.0.1:0".parse().unwrap(),
+                TransportCredentials::Mtls(attacker_creds),
+            )
+            .unwrap(),
+        );
+
+        let mut topo = ClusterTopology::new();
+        for (id, pin) in [(1, server_pin), (2, victim_pin), (3, attacker_pin)] {
+            topo.add_node(
+                NodeInfo::new(id, "127.0.0.1:0".parse().unwrap(), NodeState::Active)
+                    .with_spki_pin(Some(pin)),
+            );
+        }
+        let shared_topo = Arc::new(StdRwLock::new(topo));
+        server.install_identity_topology(shared_topo.clone());
+        victim.install_identity_topology(shared_topo.clone());
+        attacker.install_identity_topology(shared_topo);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv = Arc::clone(&server);
+        let serve_task = tokio::spawn(async move {
+            let _ = srv.serve(Arc::new(StubRpcHandler), shutdown_rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let conn = attacker.connect_raw(server.local_addr()).await.unwrap();
+        let (mut hs_send, mut hs_recv) = conn.open_bi().await.unwrap();
+        perform_version_handshake_client(&mut hs_send, &mut hs_recv)
+            .await
+            .unwrap();
+        let _ = hs_send.finish();
+
+        let (mut rpc_send, _rpc_recv) = conn.open_bi().await.unwrap();
+        let append = AppendEntriesRequest {
+            term: 7,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![],
+            leader_commit: 0,
+            group_id: 1,
+            round: 1,
+            replicated_floor: 0,
+        };
+        let inner = rpc_codec::encode(
+            &RaftRpc::AppendEntriesRequest(append.clone()),
+            &attacker.cluster_epoch(),
+        )
+        .unwrap();
+        let mut envelope = Vec::new();
+        auth_envelope::write_envelope(2, u64::MAX, &inner, &attacker.mac_key(), &mut envelope)
+            .unwrap();
+        rpc_send.write_all(&envelope).await.unwrap();
+        rpc_send.finish().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), conn.closed())
+            .await
+            .expect("server must close connection on spoofed from_node_id");
+        assert!(conn.close_reason().is_some());
+
+        victim.register_peer(1, server.local_addr());
+        let resp = victim.append_entries(1, append).await.unwrap();
+        assert!(resp.success);
+        assert_eq!(resp.term, 7);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), serve_task).await;
     }
 }
