@@ -180,7 +180,10 @@ mod tests {
         let mut dup = ColumnDef::nullable("good", ColumnType::String);
         dup.added_at_version = 2;
 
-        for bad in [corrupt, mismatch, dup] {
+        let mut non_null_no_backfill = ColumnDef::required("bad_non_null", ColumnType::Int64);
+        non_null_no_backfill.added_at_version = 2;
+
+        for bad in [corrupt, mismatch, dup, non_null_no_backfill] {
             let mut cols = base().columns;
             cols.push(good.clone());
             cols.push(bad);

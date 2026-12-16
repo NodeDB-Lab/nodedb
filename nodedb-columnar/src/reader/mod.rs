@@ -9,6 +9,7 @@ mod segment_reader;
 mod types;
 
 pub(crate) use absent::backfill_of;
+pub(crate) use absent::check_backfill_for_column;
 pub use absent::check_backfill;
 
 pub use block_select::BlockSelection;

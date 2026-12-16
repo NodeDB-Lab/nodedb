@@ -38,13 +38,26 @@ pub(crate) fn backfill_cell(def: &ColumnDef) -> Result<ColumnData, ColumnarError
     backfill_cell_from(def, &backfill_of(def)?)
 }
 
+/// Check that `value` is a backfill `def` can store.
+///
+/// Non-nullable columns reject `Value::Null` with [`ColumnarError::NullViolation`].
+pub(crate) fn check_backfill_for_column(
+    def: &ColumnDef,
+    value: &Value,
+) -> Result<(), ColumnarError> {
+    if !def.nullable && matches!(value, Value::Null) {
+        return Err(ColumnarError::NullViolation(def.name.clone()));
+    }
+    backfill_cell_from(def, value).map(|_| ())
+}
+
 /// Check that the backfill of `def` is a value its column stores.
 ///
 /// `ALTER ... ADD COLUMN` runs this before the catalog entry commits. A live
 /// engine stores the same value in each buffered row when it adopts the
 /// column, so the adopt never refuses a backfill this accepts.
 pub fn check_backfill(def: &ColumnDef) -> Result<(), ColumnarError> {
-    backfill_cell(def).map(|_| ())
+    check_backfill_for_column(def, &backfill_of(def)?)
 }
 
 /// The decoded column of `row_count` rows that each read the backfill of
