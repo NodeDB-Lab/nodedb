@@ -367,14 +367,14 @@ mod tests {
             collection: "counters".into(),
             fault: CounterFault::NotAnInteger,
         });
-        assert_eq!(e.code(), PublicCode::DATA_EXCEPTION);
+        assert_eq!(e.code(), PublicCode::INVALID_TEXT_REPRESENTATION);
         assert_eq!(
             e.message(),
             "value is not an integer or out of range on counters"
         );
         assert_eq!(
             e.details(),
-            &nodedb_types::error::ErrorDetails::DataException {
+            &nodedb_types::error::ErrorDetails::InvalidTextRepresentation {
                 detail: "value is not an integer or out of range on counters".into()
             }
         );

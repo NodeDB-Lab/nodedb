@@ -211,9 +211,9 @@ impl NodeDbError {
     /// the data-exception class (`22`) the SQL surfaces send:
     ///
     /// - `OVERFLOW` for a result out of range (SQLSTATE `22003`).
-    /// - `DATA_EXCEPTION` for a stored value that does not parse (SQLSTATE
-    ///   `22P02`). `TYPE_MISMATCH` is the class for a key that holds the
-    ///   wrong kind of value (SQLSTATE `42846`), a different condition.
+    /// - `INVALID_TEXT_REPRESENTATION` for a stored value that does not parse
+    ///   (SQLSTATE `22P02`). `TYPE_MISMATCH` is the class for a key that holds
+    ///   the wrong kind of value (SQLSTATE `42846`), a different condition.
     pub fn kv_counter_fault(
         collection: impl Into<String>,
         fault: impl fmt::Display,
@@ -229,12 +229,7 @@ impl NodeDbError {
                 cause: None,
             }
         } else {
-            Self {
-                code: ErrorCode::DATA_EXCEPTION,
-                message: message.clone(),
-                details: ErrorDetails::DataException { detail: message },
-                cause: None,
-            }
+            Self::invalid_text_representation(message)
         }
     }
 
@@ -282,5 +277,43 @@ impl NodeDbError {
             details: ErrorDetails::ActiveSqlTransaction { detail },
             cause: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_counter_fault_uses_invalid_text_representation_on_parse_fault() {
+        let parse_err = NodeDbError::kv_counter_fault(
+            "counters",
+            "value is not an integer or out of range",
+            false,
+        );
+        assert_eq!(parse_err.code(), ErrorCode::INVALID_TEXT_REPRESENTATION);
+        assert_eq!(
+            parse_err.message(),
+            "value is not an integer or out of range on counters"
+        );
+        assert_eq!(
+            parse_err.details(),
+            &ErrorDetails::InvalidTextRepresentation {
+                detail: "value is not an integer or out of range on counters".into(),
+            }
+        );
+
+        let overflow_err = NodeDbError::kv_counter_fault(
+            "counters",
+            "increment or decrement would overflow",
+            true,
+        );
+        assert_eq!(overflow_err.code(), ErrorCode::OVERFLOW);
+        assert_eq!(
+            overflow_err.details(),
+            &ErrorDetails::Overflow {
+                collection: "counters".into(),
+            }
+        );
     }
 }
