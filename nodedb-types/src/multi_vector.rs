@@ -12,15 +12,7 @@ use serde::{Deserialize, Serialize};
 /// Used for ColBERT/ColPali-style late interaction where each document
 /// produces one embedding per token. All vectors share a doc_id and are
 /// inserted as separate HNSW nodes with shared doc_id metadata.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    zerompk::ToMessagePack,
-    zerompk::FromMessagePack,
-)]
+#[derive(Debug, Clone, PartialEq, Serialize, zerompk::ToMessagePack)]
 pub struct MultiVector {
     /// Contiguous f32 data: `count × dim` elements.
     data: Vec<f32>,
@@ -28,6 +20,39 @@ pub struct MultiVector {
     count: usize,
     /// Dimensionality of each vector.
     dim: usize,
+}
+
+#[derive(Deserialize, zerompk::FromMessagePack)]
+#[cfg_attr(test, derive(Serialize, zerompk::ToMessagePack))]
+struct MultiVectorWire {
+    data: Vec<f32>,
+    count: usize,
+    dim: usize,
+}
+
+impl<'de> Deserialize<'de> for MultiVector {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = MultiVectorWire::deserialize(deserializer)?;
+        Self::from_raw(wire.data, wire.count, wire.dim).map_err(serde::de::Error::custom)
+    }
+}
+
+impl<'a> zerompk::FromMessagePack<'a> for MultiVector {
+    fn read<R: zerompk::Read<'a>>(reader: &mut R) -> zerompk::Result<Self> {
+        let wire = <MultiVectorWire as zerompk::FromMessagePack<'a>>::read(reader)?;
+        Self::from_raw(wire.data, wire.count, wire.dim).map_err(|err| match err {
+            MultiVectorError::DataLengthMismatch { expected, got } => {
+                zerompk::Error::ArrayLengthMismatch {
+                    expected,
+                    actual: got,
+                }
+            }
+            other => zerompk::Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                other,
+            )),
+        })
+    }
 }
 
 impl MultiVector {
@@ -41,7 +66,10 @@ impl MultiVector {
             return Err(MultiVectorError::ZeroDimension);
         }
         let count = vectors.len();
-        let mut data = Vec::with_capacity(count * dim);
+        let total = count
+            .checked_mul(dim)
+            .ok_or(MultiVectorError::DimensionsOverflow { count, dim })?;
+        let mut data = Vec::with_capacity(total);
         for (i, v) in vectors.iter().enumerate() {
             if v.len() != dim {
                 return Err(MultiVectorError::DimensionMismatch {
@@ -62,14 +90,23 @@ impl MultiVector {
 
     /// Create from contiguous f32 data with known count and dim.
     pub fn from_raw(data: Vec<f32>, count: usize, dim: usize) -> Result<Self, MultiVectorError> {
-        if count == 0 || dim == 0 {
+        if count == 0 {
             return Err(MultiVectorError::Empty);
         }
-        if data.len() != count * dim {
+        if dim == 0 {
+            return Err(MultiVectorError::ZeroDimension);
+        }
+        let expected = count
+            .checked_mul(dim)
+            .ok_or(MultiVectorError::DimensionsOverflow { count, dim })?;
+        if data.len() != expected {
             return Err(MultiVectorError::DataLengthMismatch {
-                expected: count * dim,
+                expected,
                 got: data.len(),
             });
+        }
+        if data.iter().any(|v| !v.is_finite()) {
+            return Err(MultiVectorError::NonFiniteValue);
         }
         Ok(Self { data, count, dim })
     }
@@ -89,16 +126,14 @@ impl MultiVector {
         if i >= self.count {
             return None;
         }
-        let start = i * self.dim;
-        Some(&self.data[start..start + self.dim])
+        let start = i.checked_mul(self.dim)?;
+        let end = start.checked_add(self.dim)?;
+        self.data.get(start..end)
     }
 
     /// Iterate over all vectors as slices.
     pub fn iter(&self) -> impl Iterator<Item = &[f32]> {
-        (0..self.count).map(move |i| {
-            let start = i * self.dim;
-            &self.data[start..start + self.dim]
-        })
+        self.data.chunks_exact(self.dim)
     }
 
     /// Extract all vectors as owned Vec<Vec<f32>>.
@@ -164,6 +199,10 @@ pub enum MultiVectorError {
         expected: usize,
         got: usize,
     },
+    DimensionsOverflow {
+        count: usize,
+        dim: usize,
+    },
 }
 
 impl std::fmt::Display for MultiVectorError {
@@ -182,6 +221,9 @@ impl std::fmt::Display for MultiVectorError {
             ),
             Self::DataLengthMismatch { expected, got } => {
                 write!(f, "data length mismatch: expected {expected}, got {got}")
+            }
+            Self::DimensionsOverflow { count, dim } => {
+                write!(f, "dimensions overflow: {count}×{dim}")
             }
         }
     }
@@ -234,6 +276,91 @@ mod tests {
         let bytes = zerompk::to_msgpack_vec(&mv).unwrap();
         let restored: MultiVector = zerompk::from_msgpack(&bytes).unwrap();
         assert_eq!(mv, restored);
+
+        let json = serde_json::to_string(&mv).unwrap();
+        let json_restored: MultiVector = serde_json::from_str(&json).unwrap();
+        assert_eq!(mv, json_restored);
+    }
+
+    #[test]
+    fn from_raw_rejects_overflow() {
+        let half = 1usize << (usize::BITS / 2);
+        assert!(matches!(
+            MultiVector::from_raw(vec![], half, half),
+            Err(MultiVectorError::DimensionsOverflow { count, dim })
+                if count == half && dim == half
+        ));
+        assert!(matches!(
+            MultiVector::from_raw(vec![], usize::MAX, 2),
+            Err(MultiVectorError::DimensionsOverflow { .. })
+        ));
+    }
+
+    #[test]
+    fn from_raw_rejects_invalid_invariants() {
+        assert!(matches!(
+            MultiVector::from_raw(vec![], 0, 2),
+            Err(MultiVectorError::Empty)
+        ));
+        assert!(matches!(
+            MultiVector::from_raw(vec![], 2, 0),
+            Err(MultiVectorError::ZeroDimension)
+        ));
+        assert!(matches!(
+            MultiVector::from_raw(vec![1.0], 2, 2),
+            Err(MultiVectorError::DataLengthMismatch {
+                expected: 4,
+                got: 1
+            })
+        ));
+        assert!(matches!(
+            MultiVector::from_raw(vec![1.0, f32::NAN], 1, 2),
+            Err(MultiVectorError::NonFiniteValue)
+        ));
+        assert!(matches!(
+            MultiVector::from_raw(vec![1.0, f32::INFINITY], 1, 2),
+            Err(MultiVectorError::NonFiniteValue)
+        ));
+    }
+
+    #[test]
+    fn deserialization_rejects_invalid_invariants() {
+        let invalid = [
+            MultiVectorWire {
+                data: vec![],
+                count: 0,
+                dim: 2,
+            },
+            MultiVectorWire {
+                data: vec![],
+                count: 2,
+                dim: 0,
+            },
+            MultiVectorWire {
+                data: vec![1.0],
+                count: 2,
+                dim: 2,
+            },
+            MultiVectorWire {
+                data: vec![],
+                count: usize::MAX,
+                dim: 2,
+            },
+        ];
+        for wire in &invalid {
+            let mp = zerompk::to_msgpack_vec(wire).unwrap();
+            assert!(zerompk::from_msgpack::<MultiVector>(&mp).is_err());
+            let json = serde_json::to_string(wire).unwrap();
+            assert!(serde_json::from_str::<MultiVector>(&json).is_err());
+        }
+
+        let non_finite = MultiVectorWire {
+            data: vec![1.0, f32::NAN],
+            count: 1,
+            dim: 2,
+        };
+        let mp = zerompk::to_msgpack_vec(&non_finite).unwrap();
+        assert!(zerompk::from_msgpack::<MultiVector>(&mp).is_err());
     }
 
     #[test]
