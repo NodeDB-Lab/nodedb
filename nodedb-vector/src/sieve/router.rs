@@ -53,9 +53,9 @@ impl<'a> SieveRouter<'a> {
     ) -> Result<Vec<SearchResult>, crate::error::VectorError> {
         // Fast path: subindex hit.
         if let Some(sig) = predicate_signature
-            && let Some(subindex) = self.collection.get(sig)
+            && let Some(results) = self.collection.search(sig, query, k, ef_search)?
         {
-            return subindex.search(query, k, ef_search);
+            return Ok(results);
         }
 
         // Slow path: NaviX adaptive-local filtered search on the global index.
@@ -195,5 +195,44 @@ mod tests {
         assert!(!results.is_empty());
         // Must include id=5 since fallback has all 20 vectors.
         assert_eq!(results[0].id, 5);
+    }
+
+    #[test]
+    fn route_subindex_returns_caller_ids() {
+        let mut coll = SieveCollection::new(8);
+        let sub_vecs = vec![
+            (10, vec![10.0, 0.0, 0.0]),
+            (15, vec![15.0, 0.0, 0.0]),
+            (19, vec![19.0, 0.0, 0.0]),
+        ];
+        coll.build_subindex("T".to_string(), &sub_vecs, 3, DistanceMetric::L2)
+            .expect("build subindex");
+
+        let fallback = build_fallback(20);
+        let router = SieveRouter {
+            collection: &coll,
+            fallback: &fallback,
+        };
+
+        let results = router
+            .route(
+                &[15.0, 0.0, 0.0],
+                Some(&"T".to_string()),
+                all_allowed(20),
+                3,
+                32,
+                DistanceMetric::L2,
+            )
+            .unwrap();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].id, 15);
+        for r in &results {
+            assert!(
+                [10, 15, 19].contains(&r.id),
+                "expected caller ID in {{10, 15, 19}}, got {}",
+                r.id
+            );
+        }
     }
 }
