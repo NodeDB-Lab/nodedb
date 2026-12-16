@@ -66,6 +66,28 @@ pub(crate) fn tokenize_with_stemmer(
     tokenize(text, Some(stemmer), lang, stop_list)
 }
 
+/// NFD-decompose `c`, drop Unicode combining marks, and push lowercase chars.
+pub(crate) fn push_nfd_stripped_lower(c: char, out: &mut String) {
+    for decomposed in c.nfd() {
+        if unicode_normalization::char::is_combining_mark(decomposed) {
+            continue;
+        }
+        for lc in decomposed.to_lowercase() {
+            out.push(lc);
+        }
+    }
+}
+
+/// Normalize a non-CJK/Hangul/Thai token with NFD combining-mark stripping and
+/// lowercasing, matching stage 1-2 of [`tokenize`].
+pub(crate) fn normalize_non_cjk_lower(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        push_nfd_stripped_lower(c, &mut out);
+    }
+    out
+}
+
 /// The one analysis pipeline. A `None` stemmer keeps each non-CJK token as
 /// the normalized word.
 fn tokenize(text: &str, stemmer: Option<&Stemmer>, lang: &str, stop_list: &[&str]) -> Vec<String> {
@@ -81,14 +103,7 @@ fn tokenize(text: &str, stemmer: Option<&Stemmer>, lang: &str, stop_list: &[&str
             }
         } else {
             // Latin/Cyrillic/etc: NFD decompose, strip combining marks, lowercase.
-            for decomposed in c.nfd() {
-                if unicode_normalization::char::is_combining_mark(decomposed) {
-                    continue;
-                }
-                for lc in decomposed.to_lowercase() {
-                    normalized.push(lc);
-                }
-            }
+            push_nfd_stripped_lower(c, &mut normalized);
         }
     }
 
