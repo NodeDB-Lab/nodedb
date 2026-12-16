@@ -8,7 +8,7 @@
 
 use redb::TableDefinition;
 
-use crate::error::ClusterError;
+use crate::error::{ClusterError, Result};
 
 /// Single-row table for the serialised `ClusterTopology`.
 pub(super) const TOPOLOGY_TABLE: TableDefinition<&str, &[u8]> =
@@ -64,4 +64,14 @@ pub(super) fn catalog_err(e: impl std::fmt::Display) -> ClusterError {
     ClusterError::Transport {
         detail: format!("cluster catalog: {e}"),
     }
+}
+
+/// Decode a fixed-width little-endian metadata value, failing on length mismatch.
+pub(super) fn decode_fixed_le<const N: usize>(key: &str, bytes: &[u8]) -> Result<[u8; N]> {
+    bytes.try_into().map_err(|_| {
+        catalog_err(format!(
+            "metadata key {key} has unexpected length {} (expected {N})",
+            bytes.len()
+        ))
+    })
 }
