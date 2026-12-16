@@ -79,6 +79,7 @@ fn decode_raw(body: &[u8]) -> ArrayResult<SparseTile> {
             detail: format!("raw tile decode: {e}"),
         })?;
     tile.check_stored_identities()?;
+    validate_dim_dicts(&tile.dim_dicts, tile.row_count())?;
     Ok(tile)
 }
 
@@ -104,6 +105,7 @@ fn decode_structural(body: &[u8], stored_mbr: Option<TileMBR>) -> ArrayResult<Sp
         let dict = decode_coord_axis_rle(axis_bytes, &mut inner_pos)?;
         dim_dicts.push(dict);
     }
+    validate_dim_dicts(&dim_dicts, cell_count)?;
 
     // Surrogates: live rows only, in row order.
     let surr_bytes = read_framed(body, &mut pos)?;
@@ -170,6 +172,30 @@ fn decode_structural(body: &[u8], stored_mbr: Option<TileMBR>) -> ArrayResult<Sp
     };
     tile.check_stored_identities()?;
     Ok(tile)
+}
+
+fn validate_dim_dicts(dim_dicts: &[DimDict], cell_count: usize) -> ArrayResult<()> {
+    for (axis, dict) in dim_dicts.iter().enumerate() {
+        if dict.indices.len() != cell_count {
+            return Err(ArrayError::SegmentCorruption {
+                detail: format!(
+                    "tile axis {axis} has {} indices, expected {cell_count}",
+                    dict.indices.len()
+                ),
+            });
+        }
+        let cardinality = dict.values.len();
+        for (row, &idx) in dict.indices.iter().enumerate() {
+            if (idx as usize) >= cardinality {
+                return Err(ArrayError::SegmentCorruption {
+                    detail: format!(
+                        "tile axis {axis} row {row} index {idx} out of bounds for dictionary cardinality {cardinality}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_col_len(actual: usize, expected: usize, col_name: &str) -> ArrayResult<()> {

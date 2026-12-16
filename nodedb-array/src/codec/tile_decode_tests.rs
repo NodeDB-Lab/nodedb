@@ -309,3 +309,108 @@ fn raw_tile_rejects_mismatched_timestamp_lengths() {
     let err = decode_sparse_tile(&payload).unwrap_err();
     assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
 }
+
+#[test]
+fn structural_with_mbr_rejects_short_and_long_dim_dict_indices() {
+    let s = schema();
+    let mut tile = make_tile(&s, 2);
+
+    tile.dim_dicts[0].indices = vec![0];
+    let short_payload =
+        encode_structural_with_timestamps(&tile, &tile.valid_from_ms, &tile.valid_until_ms);
+    let err = decode_sparse_tile_with_mbr(&short_payload, TileMBR::new(1, 1)).unwrap_err();
+    assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
+
+    tile.dim_dicts[0].indices = vec![0, 0, 0];
+    let long_payload =
+        encode_structural_with_timestamps(&tile, &tile.valid_from_ms, &tile.valid_until_ms);
+    let err = decode_sparse_tile_with_mbr(&long_payload, TileMBR::new(1, 1)).unwrap_err();
+    assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
+}
+
+#[test]
+fn structural_with_mbr_rejects_oob_dim_dict_index_in_delta_and_rle() {
+    let s = schema();
+
+    let mut delta_tile = make_tile(&s, 2);
+    delta_tile.dim_dicts[0] = DimDict {
+        values: vec![CoordValue::Int64(10)],
+        indices: vec![0, 1],
+    };
+    let delta_payload = encode_structural_with_timestamps(
+        &delta_tile,
+        &delta_tile.valid_from_ms,
+        &delta_tile.valid_until_ms,
+    );
+    let err = decode_sparse_tile_with_mbr(&delta_payload, TileMBR::new(1, 1)).unwrap_err();
+    assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
+
+    let mut rle_tile = make_tile(&s, 8);
+    rle_tile.dim_dicts[0] = DimDict {
+        values: vec![CoordValue::Int64(10)],
+        indices: vec![2; 8],
+    };
+    let rle_payload = encode_structural_with_timestamps(
+        &rle_tile,
+        &rle_tile.valid_from_ms,
+        &rle_tile.valid_until_ms,
+    );
+    let err = decode_sparse_tile_with_mbr(&rle_payload, TileMBR::new(1, 1)).unwrap_err();
+    assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
+}
+
+#[test]
+fn structural_without_mbr_rejects_oob_index_on_tombstone_row() {
+    let s = schema();
+    let mut b = SparseTileBuilder::new(&s);
+    b.push_row(SparseRow {
+        coord: &[CoordValue::Int64(1)],
+        attrs: &[CellValue::Int64(10)],
+        surrogate: Some(Surrogate::new(1)),
+        valid_from_ms: 0,
+        valid_until_ms: OPEN_UPPER,
+        kind: RowKind::Live,
+    })
+    .unwrap();
+    b.push_row(SparseRow {
+        coord: &[CoordValue::Int64(1)],
+        attrs: &[],
+        surrogate: None,
+        valid_from_ms: 0,
+        valid_until_ms: OPEN_UPPER,
+        kind: RowKind::Tombstone,
+    })
+    .unwrap();
+    let mut tile = b.build();
+    tile.dim_dicts[0] = DimDict {
+        values: vec![CoordValue::Int64(1)],
+        indices: vec![0, 9],
+    };
+    let payload =
+        encode_structural_with_timestamps(&tile, &tile.valid_from_ms, &tile.valid_until_ms);
+    let err = decode_sparse_tile(&payload).unwrap_err();
+    assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
+}
+
+#[test]
+fn raw_tile_rejects_mismatched_dim_dict_len_and_oob_index() {
+    let s = schema();
+    let base = make_tile(&s, 1);
+
+    let mut short_tile = base.clone();
+    short_tile.dim_dicts[0].indices.clear();
+    let mut short_payload = vec![CodecTag::Raw.as_byte(), SUPPORTED_PAYLOAD_VERSION];
+    short_payload.extend_from_slice(&zerompk::to_msgpack_vec(&short_tile).unwrap());
+    let err = decode_sparse_tile_with_mbr(&short_payload, base.mbr.clone()).unwrap_err();
+    assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
+
+    let mut oob_tile = base;
+    oob_tile.dim_dicts[0] = DimDict {
+        values: Vec::new(),
+        indices: vec![0],
+    };
+    let mut oob_payload = vec![CodecTag::Raw.as_byte(), SUPPORTED_PAYLOAD_VERSION];
+    oob_payload.extend_from_slice(&zerompk::to_msgpack_vec(&oob_tile).unwrap());
+    let err = decode_sparse_tile_with_mbr(&oob_payload, TileMBR::new(1, 1)).unwrap_err();
+    assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
+}
