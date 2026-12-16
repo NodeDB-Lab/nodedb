@@ -23,7 +23,7 @@ pub mod replication;
 pub mod store;
 pub mod types;
 
-pub use eval::{admit_compiled_write_image, admit_compiled_write_value};
+pub use eval::{admit_compiled_write_image, admit_compiled_write_value, admit_write_gate_images};
 pub use namespace::check_namespace_authz;
 pub use store::RlsPolicyStore;
 pub use types::{PolicyType, RlsPolicy};
