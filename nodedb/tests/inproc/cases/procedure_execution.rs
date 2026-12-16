@@ -285,7 +285,7 @@ fn routability_default_is_multi_collection() {
 fn execution_budget_exhaustion() {
     use nodedb::control::planner::procedural::executor::fuel::ExecutionBudget;
 
-    let mut budget = ExecutionBudget::new(3, 60);
+    let mut budget = ExecutionBudget::new(3, 60).expect("valid budget");
     assert!(budget.consume_iteration().is_ok());
     assert!(budget.consume_iteration().is_ok());
     assert!(budget.consume_iteration().is_ok());
