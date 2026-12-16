@@ -56,7 +56,7 @@ pub fn flush_postings_to_segment(
         term_bytes.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
 
         for block in &blocks {
-            let block_bytes = block.to_bytes();
+            let block_bytes = block.to_bytes()?;
             term_bytes.extend_from_slice(&(block_bytes.len() as u32).to_le_bytes());
             term_bytes.extend_from_slice(&block_bytes);
         }
@@ -123,7 +123,7 @@ pub fn build_from_blocks(
         let mut term_bytes = Vec::new();
         term_bytes.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
         for block in blocks {
-            let block_bytes = block.to_bytes();
+            let block_bytes = block.to_bytes()?;
             term_bytes.extend_from_slice(&(block_bytes.len() as u32).to_le_bytes());
             term_bytes.extend_from_slice(&block_bytes);
         }

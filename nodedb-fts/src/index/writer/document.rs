@@ -66,6 +66,9 @@ impl<B: FtsBackend> FtsIndex<B> {
             entry.0 += 1;
             entry.1.push(pos as u32);
         }
+        for (_, positions) in term_data.values() {
+            crate::block::check_positions_encodable(positions)?;
+        }
 
         let doc_len = tokens.len() as u32;
         let fieldnorm = smallfloat::encode(doc_len);
@@ -583,5 +586,17 @@ mod tests {
             .index_analyzed_document(DB, T, "docs", Surrogate(1), &[])
             .unwrap();
         assert!(empty.memtable.is_empty());
+    }
+
+    #[test]
+    fn index_analyzed_document_rejects_oversize_positions_before_memtable() {
+        let idx = make_index();
+        let tokens = vec!["a".to_string(); 32_768];
+        let err = idx
+            .index_analyzed_document(DB, T, "docs", Surrogate(1), &tokens)
+            .unwrap_err();
+        assert!(matches!(err, FtsIndexError::PositionsTooLarge { .. }));
+        assert!(idx.memtable.is_empty());
+        assert_eq!(idx.backend.collection_stats(DB, T, DOCS).unwrap(), (0, 0));
     }
 }

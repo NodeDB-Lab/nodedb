@@ -32,4 +32,16 @@ pub enum SegmentError {
     /// A term exceeds the maximum encodable length (u16::MAX bytes).
     #[error("term length {term_len} exceeds maximum {max}")]
     TermTooLong { term_len: usize, max: usize },
+
+    /// A document's position list or packed byte length exceeds u16::MAX.
+    #[error("position list ({count} positions, {packed_bytes} packed bytes) exceeds maximum {max}")]
+    PositionsTooLarge {
+        count: usize,
+        packed_bytes: usize,
+        max: usize,
+    },
+
+    /// A posting block violates block structural invariants.
+    #[error("invalid posting block: {reason}")]
+    InvalidBlock { reason: String },
 }
