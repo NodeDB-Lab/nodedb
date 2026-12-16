@@ -23,6 +23,15 @@ impl VersionRange {
         Self { min, max }
     }
 
+    /// Construct a new `VersionRange`, returning [`WireVersionError::InvalidRange`]
+    /// if `min > max`.
+    pub fn try_new(min: WireVersion, max: WireVersion) -> Result<Self, WireVersionError> {
+        if min > max {
+            return Err(WireVersionError::InvalidRange { min, max });
+        }
+        Ok(Self { min, max })
+    }
+
     /// Returns `true` if `version` falls within `[min, max]`.
     pub fn contains(&self, version: WireVersion) -> bool {
         version >= self.min && version <= self.max
@@ -39,6 +48,19 @@ pub fn negotiate(
     local: VersionRange,
     remote: VersionRange,
 ) -> Result<WireVersion, WireVersionError> {
+    if local.min > local.max {
+        return Err(WireVersionError::InvalidRange {
+            min: local.min,
+            max: local.max,
+        });
+    }
+    if remote.min > remote.max {
+        return Err(WireVersionError::InvalidRange {
+            min: remote.min,
+            max: remote.max,
+        });
+    }
+
     // Intersection: [max(local.min, remote.min), min(local.max, remote.max)]
     let intersect_min = local.min.max(remote.min);
     let intersect_max = local.max.min(remote.max);
@@ -123,9 +145,9 @@ impl VersionHandshake {
         }
     }
 
-    /// Recover the [`VersionRange`] from wire fields.
-    pub fn to_range(&self) -> VersionRange {
-        VersionRange::new(WireVersion(self.range.0), WireVersion(self.range.1))
+    /// Recover the [`VersionRange`] from wire fields, rejecting inverted ranges.
+    pub fn to_range(&self) -> Result<VersionRange, WireVersionError> {
+        VersionRange::try_new(WireVersion(self.range.0), WireVersion(self.range.1))
     }
 }
 
@@ -192,7 +214,68 @@ mod tests {
         let hs = VersionHandshake::from_range(r, "test-build".to_owned());
         let bytes = zerompk::to_msgpack_vec(&hs).unwrap();
         let decoded: VersionHandshake = zerompk::from_msgpack(&bytes).unwrap();
-        assert_eq!(decoded.to_range(), r);
+        assert_eq!(decoded.to_range().unwrap(), r);
         assert_eq!(decoded.build_id, "test-build");
+    }
+
+    #[test]
+    fn version_range_try_new_rejects_inverted_range() {
+        let err = VersionRange::try_new(v(2), v(1)).unwrap_err();
+        assert!(matches!(
+            err,
+            WireVersionError::InvalidRange { min, max } if min == v(2) && max == v(1)
+        ));
+        assert_eq!(
+            VersionRange::try_new(v(2), v(2)).unwrap(),
+            VersionRange {
+                min: v(2),
+                max: v(2)
+            }
+        );
+    }
+
+    #[test]
+    fn to_range_rejects_inverted_wire_range() {
+        let hs = VersionHandshake {
+            range: (5, 2),
+            capabilities: 0,
+            build_id: "test-build".to_owned(),
+        };
+        let bytes = zerompk::to_msgpack_vec(&hs).unwrap();
+        let decoded: VersionHandshake = zerompk::from_msgpack(&bytes).unwrap();
+        let err = decoded.to_range().unwrap_err();
+        assert!(matches!(
+            err,
+            WireVersionError::InvalidRange { min, max } if min == v(5) && max == v(2)
+        ));
+    }
+
+    #[test]
+    fn negotiate_rejects_inverted_range() {
+        let err = negotiate(
+            range(1, 3),
+            VersionRange {
+                min: v(3),
+                max: v(1),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WireVersionError::InvalidRange { min, max } if min == v(3) && max == v(1)
+        ));
+
+        let err_local = negotiate(
+            VersionRange {
+                min: v(4),
+                max: v(2),
+            },
+            range(1, 3),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_local,
+            WireVersionError::InvalidRange { min, max } if min == v(4) && max == v(2)
+        ));
     }
 }
