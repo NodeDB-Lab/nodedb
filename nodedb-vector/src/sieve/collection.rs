@@ -6,12 +6,17 @@
 use std::collections::HashMap;
 
 use crate::error::VectorError;
-use crate::hnsw::graph::HnswIndex;
+use crate::hnsw::graph::{HnswIndex, SearchResult};
 use nodedb_types::hnsw::HnswParams;
 use nodedb_types::vector_distance::DistanceMetric;
 
 /// A stable predicate signature string, e.g. `"tenant_id=42"` or `"lang=en"`.
 pub type PredicateSignature = String;
+
+struct Subindex {
+    index: HnswIndex,
+    external_ids: Vec<u32>,
+}
 
 /// A collection of specialized HNSW subindices, one per stable predicate.
 ///
@@ -20,7 +25,7 @@ pub type PredicateSignature = String;
 /// proportional to the per-predicate population rather than the global index.
 pub struct SieveCollection {
     /// Map from predicate signature → specialized HNSW subindex.
-    subindices: HashMap<PredicateSignature, HnswIndex>,
+    subindices: HashMap<PredicateSignature, Subindex>,
     /// `M` parameter used when creating subindices.
     /// Smaller than the global M because each subindex covers fewer vectors.
     sub_m: usize,
@@ -60,10 +65,13 @@ impl SieveCollection {
             dtype: nodedb_types::vector_dtype::VectorStorageDtype::F32,
         };
         let mut index = HnswIndex::new(dim, params);
-        for (_, vec) in vectors {
+        let mut external_ids = Vec::with_capacity(vectors.len());
+        for (id, vec) in vectors {
             index.insert(vec.clone())?;
+            external_ids.push(*id);
         }
-        self.subindices.insert(signature, index);
+        self.subindices
+            .insert(signature, Subindex { index, external_ids });
         Ok(())
     }
 
@@ -73,8 +81,41 @@ impl SieveCollection {
     }
 
     /// Returns a shared reference to the subindex for `signature`, or `None`.
+    ///
+    /// The returned `HnswIndex` stores dense `0..n` local node IDs. Callers
+    /// that require caller-provided vector IDs must use [`Self::search`] or
+    /// remap via [`Self::external_ids`].
     pub fn get(&self, signature: &PredicateSignature) -> Option<&HnswIndex> {
-        self.subindices.get(signature)
+        self.subindices.get(signature).map(|s| &s.index)
+    }
+
+    /// Returns the caller vector IDs indexed by dense `0..n` local node ID
+    /// for `signature`, or `None`.
+    pub fn external_ids(&self, signature: &PredicateSignature) -> Option<&[u32]> {
+        self.subindices
+            .get(signature)
+            .map(|s| s.external_ids.as_slice())
+    }
+
+    /// Search the subindex for `signature` and remap local `0..n` node IDs
+    /// to caller vector IDs.
+    ///
+    /// Returns `Ok(None)` when no subindex exists for `signature`.
+    pub fn search(
+        &self,
+        signature: &PredicateSignature,
+        query: &[f32],
+        k: usize,
+        ef_search: usize,
+    ) -> Result<Option<Vec<SearchResult>>, VectorError> {
+        let Some(sub) = self.subindices.get(signature) else {
+            return Ok(None);
+        };
+        let mut results = sub.index.search(query, k, ef_search)?;
+        for r in &mut results {
+            r.id = sub.external_ids[r.id as usize];
+        }
+        Ok(Some(results))
     }
 
     /// Remove the subindex for `signature`, freeing its memory.
@@ -150,5 +191,26 @@ mod tests {
         let idx = coll.get(&"tenant_id=1".to_string()).unwrap();
         let results = idx.search(&[2.0, 2.0, 2.0], 2, 32).unwrap();
         assert!(!results.is_empty());
+    }
+
+    #[test]
+    fn search_returns_caller_vector_ids() {
+        let mut coll = SieveCollection::new(8);
+        let vecs = vec![
+            (100, vec![0.0, 0.0, 0.0]),
+            (42, vec![2.0, 2.0, 2.0]),
+            (999, vec![10.0, 10.0, 10.0]),
+        ];
+        let sig = "tenant_id=7".to_string();
+        coll.build_subindex(sig.clone(), &vecs, 3, DistanceMetric::L2)
+            .expect("build");
+
+        let results = coll
+            .search(&sig, &[2.0, 2.0, 2.0], 1, 32)
+            .unwrap()
+            .expect("subindex must exist");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, 42);
+        assert_eq!(coll.external_ids(&sig), Some(&[100, 42, 999][..]));
     }
 }
