@@ -71,10 +71,10 @@ async fn native_counter_parse_fault_names_the_collection() {
     )
     .await;
     assert_eq!(err.code, sqlstate::INVALID_TEXT_REPRESENTATION);
-    assert_eq!(err.ndb_code, ErrorCode::DATA_EXCEPTION.0);
+    assert_eq!(err.ndb_code, ErrorCode::INVALID_TEXT_REPRESENTATION.0);
     let message = format!("value is not an integer or out of range on {COLLECTION}");
     assert_eq!(err.message, message);
-    let expected = ErrorDetails::DataException { detail: message };
+    let expected = ErrorDetails::InvalidTextRepresentation { detail: message };
     assert_eq!(err.details.as_ref(), Some(&expected));
 
     let typed = NodeDbError::from_wire_with_details(
