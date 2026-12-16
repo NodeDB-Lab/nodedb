@@ -76,11 +76,27 @@ impl SegmentFooter {
         }
         let mut u64_buf = [0u8; 8];
         u64_buf.copy_from_slice(&trailer[..8]);
-        let footer_off = u64::from_le_bytes(u64_buf) as usize;
+        let footer_off_raw = u64::from_le_bytes(u64_buf);
+        let footer_off =
+            usize::try_from(footer_off_raw).map_err(|_| ArrayError::SegmentCorruption {
+                detail: format!("footer offset exceeds address space: off={footer_off_raw}"),
+            })?;
         let mut u32_buf = [0u8; 4];
         u32_buf.copy_from_slice(&trailer[8..12]);
-        let footer_len = u32::from_le_bytes(u32_buf) as usize;
-        if footer_off + footer_len > segment.len() - TRAILER_SIZE {
+        let footer_len_raw = u32::from_le_bytes(u32_buf);
+        let footer_len =
+            usize::try_from(footer_len_raw).map_err(|_| ArrayError::SegmentCorruption {
+                detail: format!("footer length exceeds address space: len={footer_len_raw}"),
+            })?;
+        let footer_end =
+            footer_off
+                .checked_add(footer_len)
+                .ok_or_else(|| ArrayError::SegmentCorruption {
+                    detail: format!(
+                        "footer offset/length overflow: off={footer_off} len={footer_len}"
+                    ),
+                })?;
+        if footer_end > segment.len() - TRAILER_SIZE {
             return Err(ArrayError::SegmentCorruption {
                 detail: format!(
                     "footer offset/length out of bounds: off={footer_off} len={footer_len} \
@@ -89,7 +105,7 @@ impl SegmentFooter {
                 ),
             });
         }
-        let (body, _) = BlockFraming::decode(&segment[footer_off..footer_off + footer_len])?;
+        let (body, _) = BlockFraming::decode(&segment[footer_off..footer_end])?;
         zerompk::from_msgpack(body).map_err(|e| ArrayError::SegmentCorruption {
             detail: format!("footer body decode failed: {e}"),
         })
@@ -164,5 +180,29 @@ mod tests {
         // Round-trip validates schema_hash survives encode/decode.
         let decoded = SegmentFooter::decode(&buf).unwrap();
         assert_eq!(decoded.schema_hash, 0xCAFE_BABE_1234_5678);
+    }
+
+    #[test]
+    fn footer_rejects_overflowing_offset_and_length() {
+        let mut buf = vec![0u8; 32];
+        let trailer_start = buf.len() - TRAILER_SIZE;
+        buf[trailer_start..trailer_start + 8].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        buf[trailer_start + 8..trailer_start + 12].copy_from_slice(&16u32.to_le_bytes());
+        buf[trailer_start + 12..trailer_start + 16].copy_from_slice(&FOOTER_MAGIC);
+
+        let err = SegmentFooter::decode(&buf).unwrap_err();
+        assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
+    }
+
+    #[test]
+    fn footer_rejects_out_of_bounds_end() {
+        let mut buf = vec![0u8; 32];
+        let trailer_start = buf.len() - TRAILER_SIZE;
+        buf[trailer_start..trailer_start + 8].copy_from_slice(&8u64.to_le_bytes());
+        buf[trailer_start + 8..trailer_start + 12].copy_from_slice(&100u32.to_le_bytes());
+        buf[trailer_start + 12..trailer_start + 16].copy_from_slice(&FOOTER_MAGIC);
+
+        let err = SegmentFooter::decode(&buf).unwrap_err();
+        assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
     }
 }

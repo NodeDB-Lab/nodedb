@@ -35,8 +35,15 @@ impl BlockFraming {
                 detail: format!("framed block truncated: {} bytes", bytes.len()),
             });
         }
-        let len = u32::from_le_bytes(read_u32_le(bytes, 0)) as usize;
-        let total = FRAMING_OVERHEAD + len;
+        let len_raw = u32::from_le_bytes(read_u32_le(bytes, 0));
+        let len = usize::try_from(len_raw).map_err(|_| ArrayError::SegmentCorruption {
+            detail: format!("framed block length exceeds address space: len={len_raw}"),
+        })?;
+        let total = FRAMING_OVERHEAD
+            .checked_add(len)
+            .ok_or_else(|| ArrayError::SegmentCorruption {
+                detail: format!("framed block length overflow: len={len}"),
+            })?;
         if bytes.len() < total {
             return Err(ArrayError::SegmentCorruption {
                 detail: format!(
