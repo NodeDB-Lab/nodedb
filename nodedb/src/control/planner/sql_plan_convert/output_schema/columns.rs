@@ -19,7 +19,9 @@ use nodedb_types::columnar::schema::{TS_AUDIT_COLUMNS, is_reserved_bitemporal_co
 
 use crate::control::planner::computed_row_key::computed_display_name;
 use crate::control::planner::sql_plan_convert::group_key_name::computed_group_key_name;
-use crate::control::planner::sql_plan_convert::output_schema_types::infer_computed_expr_type;
+use crate::control::planner::sql_plan_convert::output_schema_types::{
+    ColumnTypes, infer_computed_expr_type, infer_computed_expr_type_scoped,
+};
 use crate::control::server::response_shape::schema::{
     CpComputedColumn, OutputColumn, OutputSchema, sql_data_type_to_ddl_col_type_with_width,
 };
@@ -39,7 +41,7 @@ use crate::control::server::response_shape::types::DdlColType;
 /// column and return `None`; the caller sets `is_star` instead.
 pub(super) fn projection_to_column(
     p: &Projection,
-    types: &HashMap<String, DdlColType>,
+    types: ColumnTypes<'_>,
 ) -> Option<OutputColumn> {
     match p {
         Projection::Column(qname) => {
@@ -48,15 +50,7 @@ pub(super) fn projection_to_column(
                 .next()
                 .map(str::to_string)
                 .unwrap_or_else(|| qname.clone());
-            // A join's map is keyed on the qualified name, because two
-            // sides can carry the same bare column with different types. A
-            // single-collection map holds bare names only, so the qualified
-            // lookup misses there and the bare name answers.
-            let ty = types
-                .get(qname)
-                .or_else(|| types.get(&display_name))
-                .copied()
-                .unwrap_or(DdlColType::Text);
+            let ty = types.resolve_name(qname).unwrap_or(DdlColType::Text);
             Some(OutputColumn {
                 display_name,
                 lookup_key: qname.clone(),
@@ -83,7 +77,7 @@ pub(super) fn projection_to_column(
             Some(OutputColumn {
                 display_name: computed_display_name(alias).to_string(),
                 lookup_key,
-                ty: infer_computed_expr_type(expr, types),
+                ty: infer_computed_expr_type_scoped(expr, types),
             })
         }
         // The Control Plane writes the evaluated value under the alias. A
@@ -110,7 +104,7 @@ pub(super) fn projection_to_column(
                 | SqlExpr::QuantifiedCompare { .. }
                 | SqlExpr::Between { .. }
                 | SqlExpr::Like { .. }
-                | SqlExpr::ArrayLiteral(_) => infer_computed_expr_type(expr, types),
+                | SqlExpr::ArrayLiteral(_) => infer_computed_expr_type_scoped(expr, types),
             };
             Some(OutputColumn {
                 display_name: computed_display_name(alias).to_string(),
@@ -416,7 +410,7 @@ impl StarSide {
 /// shaper evaluates it on the Control Plane before the projection runs.
 pub(super) fn schema_from_star_sides(
     projection: &[Projection],
-    types: &HashMap<String, DdlColType>,
+    types: ColumnTypes<'_>,
     sides: &[StarSide],
 ) -> OutputSchema {
     let mut columns = Vec::with_capacity(projection.len());
@@ -495,7 +489,7 @@ mod tests {
         let mut types = HashMap::new();
         types.insert("foo".to_string(), DdlColType::Int8);
         let p = Projection::Column("foo".to_string());
-        let col = projection_to_column(&p, &types).expect("Some for Column");
+        let col = projection_to_column(&p, ColumnTypes::single(&types)).expect("Some for Column");
         assert_eq!(col.lookup_key, "foo");
         assert_eq!(col.display_name, "foo");
         assert_eq!(col.ty, DdlColType::Int8);
@@ -505,7 +499,7 @@ mod tests {
     fn qualified_column_display_is_last_segment() {
         let types = HashMap::new();
         let p = Projection::Column("t.bar".to_string());
-        let col = projection_to_column(&p, &types).expect("Some for Column");
+        let col = projection_to_column(&p, ColumnTypes::single(&types)).expect("Some for Column");
         assert_eq!(col.lookup_key, "t.bar");
         assert_eq!(col.display_name, "bar");
         assert_eq!(col.ty, DdlColType::Text);
@@ -518,7 +512,8 @@ mod tests {
             expr: nodedb_sql::types_expr::SqlExpr::Wildcard,
             alias: "total".to_string(),
         };
-        let col = projection_to_column(&p, &types).expect("Some for Computed");
+        let col =
+            projection_to_column(&p, ColumnTypes::single(&types)).expect("Some for Computed");
         assert_eq!(col.lookup_key, "total");
         assert_eq!(col.display_name, "total");
         assert_eq!(col.ty, DdlColType::Text);
@@ -538,7 +533,8 @@ mod tests {
             expr: nextval.clone(),
             alias: "nextval".to_string(),
         };
-        let col = projection_to_column(&bare, &types).expect("Some for CpComputed");
+        let col =
+            projection_to_column(&bare, ColumnTypes::single(&types)).expect("Some for CpComputed");
         assert_eq!(col.display_name, "nextval");
         assert_eq!(col.lookup_key, "nextval");
         assert_eq!(col.ty, DdlColType::Int8);
@@ -551,7 +547,8 @@ mod tests {
             },
             alias: "positive".to_string(),
         };
-        let col = projection_to_column(&wider, &types).expect("Some for CpComputed");
+        let col =
+            projection_to_column(&wider, ColumnTypes::single(&types)).expect("Some for CpComputed");
         assert_eq!(col.lookup_key, "positive");
         assert_eq!(col.ty, DdlColType::Bool);
     }
@@ -577,8 +574,11 @@ mod tests {
                 alias: "c".to_string(),
             },
         ];
-        let schema =
-            schema_from_star_sides(&projection, &types, &[StarSide::single(Vec::new(), false)]);
+        let schema = schema_from_star_sides(
+            &projection,
+            ColumnTypes::single(&types),
+            &[StarSide::single(Vec::new(), false)],
+        );
         assert_eq!(schema.columns.len(), 3);
         assert_eq!(schema.columns[1].display_name, "n");
         assert_eq!(schema.columns[2].display_name, "c");
@@ -620,18 +620,24 @@ mod tests {
     fn a_star_is_expanded_only_over_a_closed_side() {
         let types = HashMap::new();
         let closed = StarSide::single(out(&["b", "a", "id"]), true);
-        let schema = schema_from_star_sides(&[Projection::Star], &types, &[closed]);
+        let schema =
+            schema_from_star_sides(&[Projection::Star], ColumnTypes::single(&types), &[closed]);
         assert_eq!(keys_of(&schema), ["b", "a", "id"]);
         assert!(schema.is_star && schema.star.expanded);
         assert_eq!(schema.star.spans[0].columns, 0..3);
         assert_eq!(schema.star.spans[0].reach, StarReach::WholeRow);
 
         let open = StarSide::single(out(&["id"]), false);
-        let schema = schema_from_star_sides(&[Projection::Star], &types, &[open]);
+        let schema =
+            schema_from_star_sides(&[Projection::Star], ColumnTypes::single(&types), &[open]);
         assert_eq!(keys_of(&schema), ["id"]);
         assert!(schema.is_star && !schema.star.expanded);
 
-        let named = schema_from_star_sides(&[Projection::Column("a".into())], &types, &[]);
+        let named = schema_from_star_sides(
+            &[Projection::Column("a".into())],
+            ColumnTypes::single(&types),
+            &[],
+        );
         assert!(!named.is_star && !named.star.expanded && named.star.spans.is_empty());
     }
 
@@ -652,7 +658,7 @@ mod tests {
             side(&["users", "u"], &["u.id", "u.name"]),
         ];
 
-        let star = schema_from_star_sides(&[Projection::Star], &types, &sides);
+        let star = schema_from_star_sides(&[Projection::Star], ColumnTypes::single(&types), &sides);
         assert_eq!(keys_of(&star), ["o.id", "o.amount", "u.id", "u.name"]);
         assert!(star.star.expanded);
         assert_eq!(
@@ -665,7 +671,7 @@ mod tests {
                 Projection::QualifiedStar("users".into()),
                 Projection::Column("o.amount".into()),
             ],
-            &types,
+            ColumnTypes::single(&types),
             &sides,
         );
         assert_eq!(keys_of(&right), ["u.id", "u.name", "o.amount"]);
@@ -676,8 +682,11 @@ mod tests {
             StarReach::Sides(vec!["u".into()])
         );
 
-        let unknown =
-            schema_from_star_sides(&[Projection::QualifiedStar("x".into())], &types, &sides);
+        let unknown = schema_from_star_sides(
+            &[Projection::QualifiedStar("x".into())],
+            ColumnTypes::single(&types),
+            &sides,
+        );
         assert!(unknown.is_star && !unknown.star.expanded);
         assert_eq!(
             unknown.star.spans[0].reach,
@@ -834,7 +843,7 @@ mod tests {
             },
             Projection::Star,
         ];
-        let schema = schema_from_star_sides(&projection, &types, &[side]);
+        let schema = schema_from_star_sides(&projection, ColumnTypes::single(&types), &[side]);
         let names: Vec<&str> = schema
             .columns
             .iter()
@@ -868,7 +877,7 @@ mod tests {
             },
             Projection::Star,
         ];
-        let schema = schema_from_star_sides(&projection, &types, &[side]);
+        let schema = schema_from_star_sides(&projection, ColumnTypes::single(&types), &[side]);
         assert_eq!(schema.star.computed_keys, ["u"]);
         assert_eq!(schema.star.spans[0].columns, 1..2);
         assert!(!schema.star.expanded);
@@ -877,9 +886,13 @@ mod tests {
     #[test]
     fn star_returns_none() {
         let types = HashMap::new();
-        assert!(projection_to_column(&Projection::Star, &types).is_none());
+        assert!(projection_to_column(&Projection::Star, ColumnTypes::single(&types)).is_none());
         assert!(
-            projection_to_column(&Projection::QualifiedStar("t".to_string()), &types).is_none()
+            projection_to_column(
+                &Projection::QualifiedStar("t".to_string()),
+                ColumnTypes::single(&types)
+            )
+            .is_none()
         );
     }
 }
