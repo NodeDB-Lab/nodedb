@@ -147,8 +147,9 @@ impl MigrationCheckpointPayload {
     /// Returns the target node ID recorded by this checkpoint, if present.
     pub fn target_node(&self) -> Option<u64> {
         match self {
-            Self::AddLearner { target_node, .. }
-            | Self::PromoteLearner { target_node, .. } => Some(*target_node),
+            Self::AddLearner { target_node, .. } | Self::PromoteLearner { target_node, .. } => {
+                Some(*target_node)
+            }
             Self::LeadershipTransfer {
                 new_leader_node_id, ..
             }

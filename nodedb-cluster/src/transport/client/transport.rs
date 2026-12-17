@@ -1179,7 +1179,10 @@ pub(super) mod tests {
             .await
             .expect("stall client sent initial packet")
             .unwrap();
-        proxy.send_to(&buf[..len], server.local_addr()).await.unwrap();
+        proxy
+            .send_to(&buf[..len], server.local_addr())
+            .await
+            .unwrap();
         drop(proxy);
 
         tokio::time::sleep(Duration::from_millis(20)).await;

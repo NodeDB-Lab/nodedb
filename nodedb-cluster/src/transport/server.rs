@@ -454,17 +454,15 @@ mod tests {
 
         async fn handle_rpc(&self, rpc: RaftRpc) -> Result<RaftRpc> {
             match rpc {
-                RaftRpc::AppendEntriesRequest(req) => {
-                    Ok(RaftRpc::AppendEntriesResponse(
-                        nodedb_raft::message::AppendEntriesResponse {
-                            term: req.term,
-                            success: true,
-                            last_log_index: req.prev_log_index + req.entries.len() as u64,
-                            round: req.round,
-                            replica: nodedb_raft::ReplicaState::Whole,
-                        },
-                    ))
-                }
+                RaftRpc::AppendEntriesRequest(req) => Ok(RaftRpc::AppendEntriesResponse(
+                    nodedb_raft::message::AppendEntriesResponse {
+                        term: req.term,
+                        success: true,
+                        last_log_index: req.prev_log_index + req.entries.len() as u64,
+                        round: req.round,
+                        replica: nodedb_raft::ReplicaState::Whole,
+                    },
+                )),
                 other => Err(ClusterError::Transport {
                     detail: format!("unexpected request: {other:?}"),
                 }),

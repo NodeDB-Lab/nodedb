@@ -110,7 +110,8 @@ fn install_staged_log(
         let mut storage = RedbLogStorage::open(staging)?;
         storage.commit_ops(&ops)?;
     }
-    std::fs::rename(staging, target).map_err(|e| refuse(target, format!("rename staged log: {e}")))?;
+    std::fs::rename(staging, target)
+        .map_err(|e| refuse(target, format!("rename staged log: {e}")))?;
     cleanup.disarm();
     sync_parent(target)
 }
