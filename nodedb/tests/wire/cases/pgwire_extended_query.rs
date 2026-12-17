@@ -603,7 +603,7 @@ async fn extended_query_timestamp_decodes_from_binary_with_sibling() {
         .query_text("SELECT ts FROM ev WHERE id = 'a'")
         .await
         .expect("simple-query text select should succeed");
-    assert_eq!(text_rows, vec!["2024-01-01T00:00:00.000000Z".to_string()]);
+    assert_eq!(text_rows, vec!["2024-01-01 00:00:00".to_string()]);
 }
 
 /// Regression lock: when the client declares a parameter's type (via

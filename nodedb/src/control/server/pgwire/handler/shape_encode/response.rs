@@ -390,7 +390,7 @@ mod tests {
         assert_eq!(field_text(&rows[0], 2).as_deref(), Some("t"));
         assert_eq!(
             field_text(&rows[0], 3).as_deref(),
-            Some("1970-01-01T00:00:00.000000Z")
+            Some("1970-01-01 00:00:00")
         );
     }
 
@@ -416,7 +416,7 @@ mod tests {
         );
         assert_eq!(
             field_text(&rows[0], 1).as_deref(),
-            Some("2020-03-05T10:00:00.000000Z")
+            Some("2020-03-05 10:00:00")
         );
         assert_eq!(field_text(&rows[0], 2).as_deref(), Some("\\x00ff07"));
     }
@@ -434,7 +434,7 @@ mod tests {
         let rows = drain(query_of(response)).await;
         assert_eq!(
             field_text(&rows[0], 0).as_deref(),
-            Some("2020-03-05T10:00:00.000000Z")
+            Some("2020-03-05 10:00:00")
         );
     }
 
