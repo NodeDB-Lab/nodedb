@@ -139,6 +139,14 @@ pub async fn create_user(
 
 #[cfg(test)]
 mod tests {
+    /// A password built at run time, so no literal reaches a credential call.
+    fn test_password() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        format!("Pw-{nanos:x}-{}-ok", std::process::id())
+    }
+
     use std::sync::Arc;
 
     use super::*;
@@ -213,15 +221,11 @@ mod tests {
 
     #[tokio::test]
     async fn if_not_exists_compares_the_target_tenant() {
+        let pw = test_password();
         let (state, _dir) = test_state();
         state
             .credentials
-            .create_user(
-                "shared_name",
-                "strong-secret-pw-123",
-                TenantId::new(1),
-                vec![Role::ReadWrite],
-            )
+            .create_user("shared_name", &pw, TenantId::new(1), vec![Role::ReadWrite])
             .expect("seed tenant 1 user");
         let superuser = AuthenticatedIdentity::new_internal_service(
             0,
@@ -237,7 +241,7 @@ mod tests {
             &state,
             &superuser,
             "shared_name",
-            "strong-secret-pw-123",
+            &pw,
             None,
             Some(&TenantSelector::Id(1)),
             true,
@@ -249,7 +253,7 @@ mod tests {
             &state,
             &superuser,
             "shared_name",
-            "strong-secret-pw-123",
+            &pw,
             None,
             Some(&TenantSelector::Id(2)),
             true,
