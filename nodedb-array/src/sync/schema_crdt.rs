@@ -165,12 +165,11 @@ impl SchemaDoc {
     ) -> ArrayResult<()> {
         remote_hlc.validate()?;
         let loro_bytes = admit_snapshot(bytes, limits)?;
-        let baseline =
-            self.doc
-                .export(loro::ExportMode::Snapshot)
-                .map_err(|e| ArrayError::SegmentCorruption {
-                    detail: format!("loro snapshot export failed: {e}"),
-                })?;
+        let baseline = self.doc.export(loro::ExportMode::Snapshot).map_err(|e| {
+            ArrayError::SegmentCorruption {
+                detail: format!("loro snapshot export failed: {e}"),
+            }
+        })?;
         let staged = LoroDoc::new();
         staged
             .import(&baseline)

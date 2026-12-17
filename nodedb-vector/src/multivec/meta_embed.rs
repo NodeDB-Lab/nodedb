@@ -219,8 +219,11 @@ mod tests {
         let res_256 =
             meta_embed_search(&store, None, &query_256, 0, 2, DistanceMetric::Cosine).unwrap();
         assert_eq!(res_256.len(), 2);
-        let expected_256 =
-            maxsim(&query_256, &store.get(0).unwrap().vectors, DistanceMetric::Cosine);
+        let expected_256 = maxsim(
+            &query_256,
+            &store.get(0).unwrap().vectors,
+            DistanceMetric::Cosine,
+        );
         assert!(expected_256 > 0.0);
         assert!(
             (res_256[0].1 - expected_256).abs() < 1e-4,
@@ -233,11 +236,20 @@ mod tests {
         let res_260 =
             meta_embed_search(&store, None, &query_260, 0, 2, DistanceMetric::Cosine).unwrap();
         assert_eq!(res_260.len(), 2);
-        assert_eq!(res_260[0].0, 1, "tail tokens 256..260 must rank doc 1 first");
-        let expected_doc1 =
-            maxsim(&query_260, &store.get(1).unwrap().vectors, DistanceMetric::Cosine);
-        let expected_doc0 =
-            maxsim(&query_260, &store.get(0).unwrap().vectors, DistanceMetric::Cosine);
+        assert_eq!(
+            res_260[0].0, 1,
+            "tail tokens 256..260 must rank doc 1 first"
+        );
+        let expected_doc1 = maxsim(
+            &query_260,
+            &store.get(1).unwrap().vectors,
+            DistanceMetric::Cosine,
+        );
+        let expected_doc0 = maxsim(
+            &query_260,
+            &store.get(0).unwrap().vectors,
+            DistanceMetric::Cosine,
+        );
         assert!(expected_doc1 > expected_doc0);
         assert!((res_260[0].1 - expected_doc1).abs() < 1e-4);
         assert!((res_260[1].1 - expected_doc0).abs() < 1e-4);

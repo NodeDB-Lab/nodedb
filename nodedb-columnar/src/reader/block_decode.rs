@@ -311,9 +311,8 @@ pub(super) fn decode_block(
             let converted: Vec<u32> = decoded
                 .iter()
                 .map(|&id| {
-                    u32::try_from(id).map_err(|_| {
-                        block_corruption(format!("dict-ID {id} is outside u32 range"))
-                    })
+                    u32::try_from(id)
+                        .map_err(|_| block_corruption(format!("dict-ID {id} is outside u32 range")))
                 })
                 .collect::<Result<_, _>>()?;
             ids.extend(converted);

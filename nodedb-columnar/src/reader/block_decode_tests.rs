@@ -4,9 +4,9 @@ use nodedb_codec::{ColumnCodec, ResolvedColumnCodec};
 use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
 use nodedb_types::value::Value;
 
-use super::decode_block;
 use super::super::segment_reader::SegmentReader;
 use super::super::types::DecodedColumn;
+use super::decode_block;
 use crate::error::ColumnarError;
 use crate::format::BlockLayout;
 use crate::memtable::ColumnarMemtable;
@@ -496,8 +496,8 @@ fn dict_encoded_roundtrip() {
 fn dict_encoded_roundtrip_with_nulls() {
     use crate::memtable::DICT_ENCODE_MAX_CARDINALITY;
 
-    let schema = ColumnarSchema::new(vec![ColumnDef::nullable("rcode", ColumnType::String)])
-        .expect("valid");
+    let schema =
+        ColumnarSchema::new(vec![ColumnDef::nullable("rcode", ColumnType::String)]).expect("valid");
 
     let mut mt = ColumnarMemtable::new(&schema);
     mt.append_row(&[Value::String("NOERROR".into())])

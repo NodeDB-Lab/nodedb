@@ -58,7 +58,9 @@ impl MutationEngine {
         self.memtable
             .add_backfilled_columns(&schema.columns[held..])
             .map_err(|err| match err {
-                ColumnarError::SchemaNotExtended { collection, reason } if collection.is_empty() => {
+                ColumnarError::SchemaNotExtended { collection, reason }
+                    if collection.is_empty() =>
+                {
                     refuse(reason)
                 }
                 other => other,

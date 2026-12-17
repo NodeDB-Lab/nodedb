@@ -76,9 +76,7 @@ impl IvfPqIndex {
                 )));
             }
             if snap.centroids.is_empty() {
-                return Err(corrupt(
-                    "trained IVF-PQ index has no centroids".to_string(),
-                ));
+                return Err(corrupt("trained IVF-PQ index has no centroids".to_string()));
             }
         }
         let m = pq.as_ref().map_or(0, |pq| pq.m);

@@ -121,12 +121,8 @@ fn pre_import_admission_rejections_preserve_schema_and_hlc() {
         max_bytes: 1,
         max_operations: 1,
     };
-    let result = doc.import_snapshot_with_limits(
-        &[LORO_FORMAT_VERSION, 0],
-        Hlc::ZERO,
-        &generator,
-        limits,
-    );
+    let result =
+        doc.import_snapshot_with_limits(&[LORO_FORMAT_VERSION, 0], Hlc::ZERO, &generator, limits);
     assert!(matches!(
         result,
         Err(ArrayError::LoroSnapshotTooLarge { .. })

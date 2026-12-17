@@ -381,7 +381,10 @@ mod tests {
         codec.train(&refs).expect("train must succeed");
 
         let v = det_vec(0, DIM);
-        let err = codec.prepare_query(&v).err().expect("must fail on tight budget");
+        let err = codec
+            .prepare_query(&v)
+            .err()
+            .expect("must fail on tight budget");
         assert!(
             matches!(err, RerankError::BudgetExhausted(_)),
             "expected BudgetExhausted, got {err:?}"
@@ -392,12 +395,9 @@ mod tests {
     fn prepare_query_on_restored_codec_budget_exhausted_returns_error() {
         let codec = trained();
         let bytes = codec.to_bytes().expect("to_bytes");
-        let restored = crate::rerank::codec::rerank_codec_from_bytes(
-            CodecName::Pq,
-            &bytes,
-            tight_memory(64),
-        )
-        .expect("restore");
+        let restored =
+            crate::rerank::codec::rerank_codec_from_bytes(CodecName::Pq, &bytes, tight_memory(64))
+                .expect("restore");
 
         let v = det_vec(0, DIM);
         let err = restored
