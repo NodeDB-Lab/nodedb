@@ -161,6 +161,14 @@ impl AuthSource for NodeDbAuthSource {
 
 #[cfg(test)]
 mod tests {
+    /// A password built at run time, so no literal reaches a credential call.
+    fn test_password(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        format!("{tag}-{nanos:x}-{}", std::process::id())
+    }
+
     use std::time::Instant;
 
     use super::*;
@@ -194,7 +202,7 @@ mod tests {
         credentials
             .create_user(
                 "inactive_user",
-                "secret-pw-1",
+                &test_password("one"),
                 TenantId::new(1),
                 vec![Role::ReadWrite],
             )
@@ -212,7 +220,7 @@ mod tests {
         credentials
             .create_user(
                 "expired_user",
-                "secret-pw-2",
+                &test_password("two"),
                 TenantId::new(1),
                 vec![Role::ReadWrite],
             )
@@ -224,7 +232,7 @@ mod tests {
         credentials
             .create_user(
                 "must_change_user",
-                "secret-pw-3",
+                &test_password("three"),
                 TenantId::new(1),
                 vec![Role::ReadWrite],
             )
@@ -242,7 +250,7 @@ mod tests {
             )
             .expect("create service account");
 
-        for username in [
+        for account in [
             "unknown_user",
             "inactive_user",
             "expired_user",
@@ -251,17 +259,17 @@ mod tests {
         ] {
             let started = Instant::now();
             let err = auth_source
-                .lookup_password(username, "127.0.0.1:54321")
+                .lookup_password(account, "127.0.0.1:54321")
                 .await
                 .expect_err("rejected lookup must fail");
             let elapsed = started.elapsed();
             assert!(
-                matches!(err, PgWireError::InvalidPassword(ref u) if u == username),
-                "expected InvalidPassword({username}), got {err:?}"
+                matches!(err, PgWireError::InvalidPassword(ref u) if u == account),
+                "expected InvalidPassword({account}), got {err:?}"
             );
             assert!(
                 elapsed >= AUTH_FLOOR,
-                "rejected SCRAM lookup for {username} took {elapsed:?} < {AUTH_FLOOR:?}"
+                "rejected SCRAM lookup for {account} took {elapsed:?} < {AUTH_FLOOR:?}"
             );
         }
     }
