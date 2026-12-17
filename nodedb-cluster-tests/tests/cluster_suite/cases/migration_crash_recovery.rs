@@ -20,11 +20,12 @@ use uuid::Uuid;
 
 use nodedb_cluster::decommission::MetadataProposer;
 use nodedb_cluster::error::Result;
-use nodedb_cluster::topology::ClusterTopology;
+use nodedb_cluster::topology::{ClusterTopology, NodeState};
 use nodedb_cluster::{
     ClusterError, Compensation, MetadataEntry, MigrationCheckpointError,
-    MigrationCheckpointPayload, MigrationId, MigrationPhaseTag, PersistedMigrationCheckpoint,
-    SharedMigrationStateTable, apply_migration_abort, apply_migration_checkpoint,
+    MigrationCheckpointPayload, MigrationId, MigrationPhaseTag, NodeInfo,
+    PersistedMigrationCheckpoint, SharedMigrationStateTable, apply_migration_abort,
+    apply_migration_checkpoint,
     metadata_group::migration_recovery::{
         DEFAULT_ABORT_TIMEOUT, RecoveryDecision, recover_in_flight_migrations,
     },
@@ -116,6 +117,16 @@ fn empty_topology() -> Arc<std::sync::RwLock<ClusterTopology>> {
     Arc::new(std::sync::RwLock::new(ClusterTopology::new()))
 }
 
+fn topology_with_node(node_id: u64) -> Arc<std::sync::RwLock<ClusterTopology>> {
+    let mut topo = ClusterTopology::new();
+    topo.add_node(NodeInfo::new(
+        node_id,
+        "127.0.0.1:9400".parse().unwrap(),
+        NodeState::Active,
+    ));
+    Arc::new(std::sync::RwLock::new(topo))
+}
+
 // ── Test: crash after AddLearner, stale → abort ────────────────────────────
 
 #[tokio::test]
@@ -142,7 +153,7 @@ async fn crash_after_add_learner_stale_aborts() {
     let proposer = RecordingProposer::new();
     let decisions = recover_in_flight_migrations(
         Arc::clone(&table),
-        empty_topology(),
+        topology_with_node(2),
         Arc::new(proposer.clone()),
         DEFAULT_ABORT_TIMEOUT,
     )
@@ -182,7 +193,7 @@ async fn completed_migration_is_cleaned_up() {
     let proposer = RecordingProposer::new();
     let decisions = recover_in_flight_migrations(
         Arc::clone(&table),
-        empty_topology(),
+        topology_with_node(2),
         Arc::new(proposer.clone()),
         DEFAULT_ABORT_TIMEOUT,
     )
@@ -208,6 +219,7 @@ async fn recent_migration_is_resumed() {
         id,
         MigrationCheckpointPayload::CatchUp {
             vshard_id: 5,
+            target_node: 2,
             learner_log_index_at_add: 10,
         },
         1,
@@ -218,7 +230,7 @@ async fn recent_migration_is_resumed() {
     let proposer = RecordingProposer::new();
     let decisions = recover_in_flight_migrations(
         Arc::clone(&table),
-        empty_topology(),
+        topology_with_node(2),
         Arc::new(proposer.clone()),
         DEFAULT_ABORT_TIMEOUT,
     )
@@ -239,6 +251,7 @@ fn idempotent_checkpoint_upsert() {
     let id = Uuid::new_v4();
     let payload = MigrationCheckpointPayload::CatchUp {
         vshard_id: 5,
+        target_node: 2,
         learner_log_index_at_add: 42,
     };
     let crc = payload.crc32c().unwrap();
@@ -268,6 +281,7 @@ fn crc32c_mismatch_is_rejected() {
     let id = Uuid::new_v4();
     let payload = MigrationCheckpointPayload::CatchUp {
         vshard_id: 7,
+        target_node: 2,
         learner_log_index_at_add: 1,
     };
 
@@ -414,6 +428,7 @@ async fn state_machine_fuzz_fixed_seed() {
             },
             MigrationPhaseTag::CatchUp => MigrationCheckpointPayload::CatchUp {
                 vshard_id: 1,
+                target_node: 2,
                 learner_log_index_at_add: 5,
             },
             MigrationPhaseTag::PromoteLearner => MigrationCheckpointPayload::PromoteLearner {
