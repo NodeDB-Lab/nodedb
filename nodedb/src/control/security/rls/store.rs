@@ -319,10 +319,10 @@ mod tests {
         let c1 = c1.as_str();
         let c2 = c2.as_str();
         store
-            .create_policy(make_policy("p_default", &c1, PolicyType::Read))
+            .create_policy(make_policy("p_default", c1, PolicyType::Read))
             .unwrap();
         store
-            .create_policy(make_policy("p_other", &c2, PolicyType::Read))
+            .create_policy(make_policy("p_other", c2, PolicyType::Read))
             .unwrap();
 
         let default_policies = store.all_policies_for_database(1, db1);
