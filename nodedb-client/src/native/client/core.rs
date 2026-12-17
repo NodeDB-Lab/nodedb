@@ -477,3 +477,7 @@ mod tests;
 #[cfg(test)]
 #[path = "core_pin_tests.rs"]
 mod pin_tests;
+
+#[cfg(test)]
+#[path = "core_session_text_tests.rs"]
+mod session_text_tests;
