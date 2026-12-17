@@ -252,8 +252,7 @@ mod tests {
 
     #[test]
     fn reject_overflowing_timeout_in_with_clause() {
-        let sql =
-            "CREATE PROCEDURE p() WITH (TIMEOUT = 18446744073709551615) AS BEGIN RETURN; END";
+        let sql = "CREATE PROCEDURE p() WITH (TIMEOUT = 18446744073709551615) AS BEGIN RETURN; END";
         let err = parse_create_procedure(sql).unwrap_err();
         assert_eq!(err.sqlstate, "22003");
     }

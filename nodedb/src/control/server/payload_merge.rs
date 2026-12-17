@@ -323,7 +323,11 @@ mod tests {
     fn merge_limited_zero_returns_empty_array() {
         let chunks = vec![int_array(0, 2), int_array(2, 2)];
         let merged = merge_msgpack_arrays_limited(&chunks, 0).expect("merge");
-        assert!(extract_msgpack_elements(&merged).expect("extract").is_empty());
+        assert!(
+            extract_msgpack_elements(&merged)
+                .expect("extract")
+                .is_empty()
+        );
     }
 
     #[test]
