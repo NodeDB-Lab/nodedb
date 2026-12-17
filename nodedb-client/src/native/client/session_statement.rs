@@ -99,8 +99,13 @@ fn split_statements(sql: &str) -> Vec<&str> {
     while i < bytes.len() {
         match bytes[i] {
             quote @ (b'\'' | b'"') => {
+                let escapes = quote == b'\'' && starts_escape_string(bytes, i);
                 i += 1;
                 while i < bytes.len() {
+                    if escapes && bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
                     if bytes[i] == quote {
                         if bytes.get(i + 1) == Some(&quote) {
                             i += 2;
@@ -111,6 +116,19 @@ fn split_statements(sql: &str) -> Vec<&str> {
                     i += 1;
                 }
                 i += 1;
+            }
+            b'$' if !i.checked_sub(1).is_some_and(|p| is_word_byte(bytes[p])) => {
+                match dollar_tag_len(&bytes[i..]) {
+                    Some(tag_len) => {
+                        let tag = &bytes[i..i + tag_len];
+                        i += tag_len;
+                        while i < bytes.len() && !bytes[i..].starts_with(tag) {
+                            i += 1;
+                        }
+                        i = (i + tag_len).min(bytes.len());
+                    }
+                    None => i += 1,
+                }
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 while i < bytes.len() && bytes[i] != b'\n' {
@@ -146,6 +164,51 @@ fn split_statements(sql: &str) -> Vec<&str> {
     parts
 }
 
+/// `block` after the `*/` that closes the comment whose `/*` was just read.
+/// A nested `/* */` pair stays inside the comment. An unclosed comment leaves
+/// an empty tail.
+fn after_block_comment(block: &str) -> &str {
+    let bytes = block.as_bytes();
+    let (mut depth, mut i) = (1, 0);
+    while i < bytes.len() {
+        match (bytes[i], bytes.get(i + 1)) {
+            (b'/', Some(b'*')) => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', Some(b'/')) => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return &block[i..];
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    ""
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// True when the `'` at `quote` opens an `E'...'` string, where a backslash
+/// escapes the next byte.
+fn starts_escape_string(bytes: &[u8], quote: usize) -> bool {
+    quote >= 1
+        && matches!(bytes[quote - 1], b'E' | b'e')
+        && !quote.checked_sub(2).is_some_and(|p| is_word_byte(bytes[p]))
+}
+
+/// Length of the dollar-quote tag (`$$` or `$name$`) that starts `rest`.
+fn dollar_tag_len(rest: &[u8]) -> Option<usize> {
+    let name = rest.get(1..)?;
+    let end = name.iter().position(|b| !is_word_byte(*b))?;
+    let valid = name[..end].first().is_none_or(|b| !b.is_ascii_digit());
+    (name[end] == b'$' && valid).then_some(end + 2)
+}
+
 /// `sql` with leading whitespace, `--` line comments and `/* */` block
 /// comments removed.
 fn skip_leading_comments(sql: &str) -> &str {
@@ -157,10 +220,7 @@ fn skip_leading_comments(sql: &str) -> &str {
                 .map_or("", |(_, tail)| tail)
                 .trim_start();
         } else if let Some(block) = rest.strip_prefix("/*") {
-            rest = block
-                .split_once("*/")
-                .map_or("", |(_, tail)| tail)
-                .trim_start();
+            rest = after_block_comment(block).trim_start();
         } else {
             return rest;
         }
@@ -189,6 +249,37 @@ mod tests {
         }
         assert_eq!(kind("/* c; x */ COMMIT"), Some(SessionStatement::Commit));
         assert_eq!(kind("COMMIT;"), Some(SessionStatement::Commit));
+    }
+
+    #[test]
+    fn a_nested_block_comment_is_skipped_whole() {
+        assert_eq!(kind("/* outer /* inner */ COMMIT */ SELECT 1"), None);
+        assert_eq!(
+            kind("/* outer /* inner */ */ COMMIT"),
+            Some(SessionStatement::Commit)
+        );
+        assert_eq!(
+            kind("/* a /* b /* c */ */ */ BEGIN"),
+            Some(SessionStatement::Begin)
+        );
+    }
+
+    #[test]
+    fn a_dollar_quoted_body_or_escape_string_does_not_split() {
+        for sql in [
+            "CREATE TRIGGER t AFTER INSERT ON c FOR EACH ROW AS $$ BEGIN SELECT 1; COMMIT; END $$",
+            "SELECT $$a; BEGIN; b$$",
+            "SELECT $tag$a; COMMIT; $$ b$tag$",
+            "SELECT E'it\\'s; COMMIT'",
+            "SELECT e'a\\\\'; ",
+        ] {
+            let parts = split_statements(sql);
+            let filled = parts.iter().filter(|p| !p.trim().is_empty()).count();
+            assert_eq!(filled, 1, "{sql}: {parts:?}");
+        }
+        assert_eq!(kind("SELECT $$a; BEGIN; b$$"), None);
+        assert_eq!(kind("SELECT E'it\\'s; COMMIT'"), None);
+        assert_eq!(kind("SELECT a$b$ FROM t; "), None);
     }
 
     #[test]
