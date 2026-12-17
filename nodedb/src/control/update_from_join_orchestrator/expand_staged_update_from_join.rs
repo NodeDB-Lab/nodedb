@@ -286,8 +286,8 @@ mod tests {
             txn_id: None,
         };
 
-        let res = resolve_and_emit_update_from_join_ops(&state, &identity, TenantId::new(1), &task)
-            .await;
+        let res =
+            resolve_and_emit_update_from_join_ops(&state, &identity, TenantId::new(1), &task).await;
         assert!(
             matches!(res, Err(crate::Error::Internal { .. })),
             "expected Error::Internal for PendingInjection, got {res:?}"

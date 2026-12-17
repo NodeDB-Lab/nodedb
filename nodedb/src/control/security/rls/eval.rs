@@ -688,7 +688,8 @@ mod tests {
         let compiled = encode_scan_filters(&filters).expect("encodes");
         let check = nodedb_types::RlsWriteCheck::from_injected(compiled);
         let crs = nodedb_crs::CrsContext::builtin_only();
-        let ok_image = nodedb_types::json_to_msgpack_or_empty(&serde_json::json!({"owner_id": "42"}));
+        let ok_image =
+            nodedb_types::json_to_msgpack_or_empty(&serde_json::json!({"owner_id": "42"}));
         let bad_image =
             nodedb_types::json_to_msgpack_or_empty(&serde_json::json!({"owner_id": "99"}));
 

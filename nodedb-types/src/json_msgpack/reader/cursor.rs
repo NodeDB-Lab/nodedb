@@ -36,7 +36,10 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     pub(crate) fn take_n(&mut self, n: usize) -> zerompk::Result<&'a [u8]> {
-        let end = self.pos.checked_add(n).ok_or(zerompk::Error::BufferTooSmall)?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(zerompk::Error::BufferTooSmall)?;
         let slice = self
             .data
             .get(self.pos..end)

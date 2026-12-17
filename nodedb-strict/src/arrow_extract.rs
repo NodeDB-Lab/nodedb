@@ -69,7 +69,7 @@ pub fn extract_column_to_arrow(
             ulid::Ulid::from_bytes(b).to_string()
         }),
         ColumnType::Duration => extract_int64(decoder, tuples, col_idx, n), // i64 microseconds
-        ColumnType::Regex => extract_string(decoder, tuples, col_idx, n), // stored as string
+        ColumnType::Regex => extract_string(decoder, tuples, col_idx, n),   // stored as string
         ColumnType::SparseVector => extract_string(decoder, tuples, col_idx, n), // stored as string
         ColumnType::Vector(dim) => extract_vector(decoder, tuples, col_idx, n, *dim as usize),
         // ColumnType is #[non_exhaustive]; unknown future types are extracted
@@ -554,9 +554,11 @@ mod tests {
 
     #[test]
     fn extract_decimal_column_with_nulls() {
-        let schema =
-            StrictSchema::new(vec![ColumnDef::nullable("amount", ColumnType::Decimal(None))])
-                .unwrap();
+        let schema = StrictSchema::new(vec![ColumnDef::nullable(
+            "amount",
+            ColumnType::Decimal(None),
+        )])
+        .unwrap();
         let decoder = TupleDecoder::new(&schema);
         let rows = vec![
             vec![Value::Decimal("123.45".parse().unwrap())],

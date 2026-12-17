@@ -47,10 +47,9 @@ impl<'a> zerompk::FromMessagePack<'a> for MultiVector {
                     actual: got,
                 }
             }
-            other => zerompk::Error::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                other,
-            )),
+            other => {
+                zerompk::Error::IoError(std::io::Error::new(std::io::ErrorKind::InvalidData, other))
+            }
         })
     }
 }

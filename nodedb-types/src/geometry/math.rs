@@ -15,9 +15,8 @@ pub fn haversine_distance(lng1: f64, lat1: f64, lng2: f64, lat2: f64) -> f64 {
     let dlat = (lat2 - lat1).to_radians();
     let dlng = (lng2 - lng1).to_radians();
 
-    let a = ((dlat / 2.0).sin().powi(2)
-        + lat1_r.cos() * lat2_r.cos() * (dlng / 2.0).sin().powi(2))
-    .clamp(0.0, 1.0);
+    let a = ((dlat / 2.0).sin().powi(2) + lat1_r.cos() * lat2_r.cos() * (dlng / 2.0).sin().powi(2))
+        .clamp(0.0, 1.0);
     let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
     EARTH_RADIUS_M * c
 }
