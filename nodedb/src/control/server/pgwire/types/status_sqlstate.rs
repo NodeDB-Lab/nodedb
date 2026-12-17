@@ -21,7 +21,7 @@ pub fn response_status_to_sqlstate(
     error_code: Option<&ErrorCode>,
 ) -> Option<(&'static str, &'static str, String)> {
     match status {
-        Status::Ok | Status::Partial => None,
+        Status::Ok | Status::Partial | Status::NotFound => None,
         Status::Error => {
             if let Some(code) = error_code {
                 Some(crate::control::server::shared::ddl::sqlstate::error_code_to_sqlstate(code))
