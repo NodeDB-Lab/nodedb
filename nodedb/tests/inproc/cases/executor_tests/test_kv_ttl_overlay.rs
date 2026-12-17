@@ -316,7 +316,7 @@ fn staged_expire_with_zero_ttl_makes_key_appear_absent_to_in_tx_get() {
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );
-    assert_eq!(resp.status, Status::Ok);
+    assert_eq!(resp.status, Status::NotFound);
     assert!(
         resp.payload.as_ref().is_empty(),
         "an already-expired staged EXPIRE must hide the key from an in-tx GET"

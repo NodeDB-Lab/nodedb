@@ -46,11 +46,11 @@ fn get(key: &[u8]) -> PhysicalPlan {
     })
 }
 
-/// A get of an absent key answers `Ok` with an empty payload; a stored
+/// A get of an absent key answers `NotFound` with an empty payload; a stored
 /// key answers its body.
 fn assert_absent(ctx: &mut TestCtx, key: &[u8]) {
     let resp = send_raw(&mut ctx.core, &mut ctx.tx, &mut ctx.rx, get(key));
-    assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+    assert_eq!(resp.status, Status::NotFound, "{:?}", resp.error_code);
     assert!(
         resp.payload.as_bytes().is_empty(),
         "the refused batch wrote `{}`",

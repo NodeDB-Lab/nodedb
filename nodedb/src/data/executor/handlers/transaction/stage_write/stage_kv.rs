@@ -660,7 +660,7 @@ mod tests {
                 system_time: nodedb_types::SystemTimeScope::Current,
             },
         );
-        assert_eq!(resp.status, Status::Ok);
+        assert_eq!(resp.status, Status::NotFound);
         assert!(
             resp.payload.is_empty(),
             "the row's staged TTL (expiry far in the past relative to \

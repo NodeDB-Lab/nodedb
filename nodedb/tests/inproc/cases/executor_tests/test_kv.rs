@@ -91,7 +91,7 @@ fn kv_put_get_delete() {
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );
-    assert_eq!(resp.status, Status::Ok);
+    assert_eq!(resp.status, Status::NotFound);
 }
 
 #[test]
