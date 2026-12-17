@@ -70,7 +70,8 @@ mod tests {
 
     use nodedb_physical::physical_plan::DocumentOp;
     use nodedb_physical::physical_task::PostSetOp;
-    use nodedb_types::{QualifiedCollection, RlsWriteCheck, SystemTimeScope, VShardId};
+    use nodedb_types::id::VShardId;
+    use nodedb_types::{QualifiedCollection, RlsWriteCheck, SystemTimeScope};
 
     use super::*;
     use crate::bridge::dispatch::Dispatcher;

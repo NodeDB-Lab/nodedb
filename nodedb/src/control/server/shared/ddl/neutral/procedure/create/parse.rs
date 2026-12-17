@@ -18,6 +18,7 @@ use super::super::parens::find_matching_paren;
 
 /// Output of [`parse_create_procedure`] — every field needed to
 /// assemble a `StoredProcedure`.
+#[derive(Debug)]
 pub struct ParsedCreateProcedure {
     pub or_replace: bool,
     pub name: String,
