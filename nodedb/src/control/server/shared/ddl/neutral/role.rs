@@ -63,7 +63,7 @@ pub async fn create_role(
     if if_not_exists
         && visible
             .get(name)
-            .is_some_and(|r| identity.is_superuser || r.tenant_id == identity.tenant_id)
+            .is_some_and(|r| r.tenant_id == identity.tenant_id)
     {
         return Ok(status("CREATE ROLE"));
     }

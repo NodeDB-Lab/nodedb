@@ -428,6 +428,12 @@ async fn create_if_not_exists_is_tenant_scoped_for_roles_users_and_service_accou
         "42710"
     );
 
+    // A superuser is held to the same rule: a role of another tenant is a
+    // name collision, not a no-op success.
+    server
+        .expect_error("CREATE ROLE IF NOT EXISTS r_beta", "already exists")
+        .await;
+
     drop(admin);
     h_admin.abort();
 }
