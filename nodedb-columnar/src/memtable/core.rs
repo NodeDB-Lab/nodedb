@@ -118,8 +118,12 @@ impl ColumnarMemtable {
         &mut self,
         defs: &[ColumnDef],
     ) -> Result<(), crate::error::ColumnarError> {
-        let mut seen: std::collections::HashSet<&str> =
-            self.schema.columns.iter().map(|c| c.name.as_str()).collect();
+        let mut seen: std::collections::HashSet<&str> = self
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         let mut prepared = Vec::with_capacity(defs.len());
         for def in defs {
             if !seen.insert(def.name.as_str()) {

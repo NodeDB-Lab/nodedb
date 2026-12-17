@@ -39,11 +39,12 @@ impl BlockFraming {
         let len = usize::try_from(len_raw).map_err(|_| ArrayError::SegmentCorruption {
             detail: format!("framed block length exceeds address space: len={len_raw}"),
         })?;
-        let total = FRAMING_OVERHEAD
-            .checked_add(len)
-            .ok_or_else(|| ArrayError::SegmentCorruption {
-                detail: format!("framed block length overflow: len={len}"),
-            })?;
+        let total =
+            FRAMING_OVERHEAD
+                .checked_add(len)
+                .ok_or_else(|| ArrayError::SegmentCorruption {
+                    detail: format!("framed block length overflow: len={len}"),
+                })?;
         if bytes.len() < total {
             return Err(ArrayError::SegmentCorruption {
                 detail: format!(

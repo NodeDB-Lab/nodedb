@@ -70,8 +70,13 @@ impl SieveCollection {
             index.insert(vec.clone())?;
             external_ids.push(*id);
         }
-        self.subindices
-            .insert(signature, Subindex { index, external_ids });
+        self.subindices.insert(
+            signature,
+            Subindex {
+                index,
+                external_ids,
+            },
+        );
         Ok(())
     }
 

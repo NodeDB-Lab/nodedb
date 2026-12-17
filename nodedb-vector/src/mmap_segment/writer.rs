@@ -277,8 +277,8 @@ mod tests {
     #[test]
     fn rejects_dim_exceeding_u32_max() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let err = write_segment(dir.path(), "huge.ndvs", (u32::MAX as usize) + 1, &[], &[])
-            .unwrap_err();
+        let err =
+            write_segment(dir.path(), "huge.ndvs", (u32::MAX as usize) + 1, &[], &[]).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!dir.path().join("huge.ndvs").exists());
     }

@@ -151,11 +151,10 @@ impl PostingBlock {
         let packed_ids = bitpack::try_pack(&deltas).ok_or_else(|| SegmentError::InvalidBlock {
             reason: format!("delta list length {} exceeds bitpack limit", deltas.len()),
         })?;
-        let packed_ids_len = u32::try_from(packed_ids.len()).map_err(|_| {
-            SegmentError::InvalidBlock {
+        let packed_ids_len =
+            u32::try_from(packed_ids.len()).map_err(|_| SegmentError::InvalidBlock {
                 reason: format!("packed doc IDs length {} exceeds u32", packed_ids.len()),
-            }
-        })?;
+            })?;
         buf.extend_from_slice(&packed_ids_len.to_le_bytes());
         buf.extend_from_slice(&packed_ids);
 
@@ -167,14 +166,13 @@ impl PostingBlock {
                     self.term_freqs.len()
                 ),
             })?;
-        let packed_freqs_len = u32::try_from(packed_freqs.len()).map_err(|_| {
-            SegmentError::InvalidBlock {
+        let packed_freqs_len =
+            u32::try_from(packed_freqs.len()).map_err(|_| SegmentError::InvalidBlock {
                 reason: format!(
                     "packed term_freqs length {} exceeds u32",
                     packed_freqs.len()
                 ),
-            }
-        })?;
+            })?;
         buf.extend_from_slice(&packed_freqs_len.to_le_bytes());
         buf.extend_from_slice(&packed_freqs);
 
@@ -332,11 +330,12 @@ pub(crate) fn check_positions_encodable(positions: &[u32]) -> Result<(), Segment
 
 fn encode_doc_positions(positions: &[u32], buf: &mut Vec<u8>) -> Result<(), SegmentError> {
     check_positions_encodable(positions)?;
-    let pos_count = u16::try_from(positions.len()).map_err(|_| SegmentError::PositionsTooLarge {
-        count: positions.len(),
-        packed_bytes: bitpack::packed_byte_len(positions),
-        max: bitpack::MAX_PACK_VALUES,
-    })?;
+    let pos_count =
+        u16::try_from(positions.len()).map_err(|_| SegmentError::PositionsTooLarge {
+            count: positions.len(),
+            packed_bytes: bitpack::packed_byte_len(positions),
+            max: bitpack::MAX_PACK_VALUES,
+        })?;
     if positions.is_empty() {
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());

@@ -56,7 +56,9 @@ pub fn is_stop_word(lang: &str, word: &str) -> bool {
     if matches!(
         lang,
         "zh" | "chinese" | "ja" | "japanese" | "ko" | "korean" | "th" | "thai"
-    ) || word.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    ) || word
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
     {
         return list.binary_search(&word).is_ok();
     }

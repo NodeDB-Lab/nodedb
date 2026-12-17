@@ -235,18 +235,18 @@ pub static ITALIAN: &[&str] = &[
     "dello", "di", "dove", "era", "fra", "gli", "ha", "ho", "il", "in", "io", "la", "le", "lei",
     "lo", "loro", "lui", "ma", "me", "mi", "mia", "mie", "miei", "mio", "ne", "nel", "nella",
     "nelle", "nello", "no", "noi", "non", "nostra", "nostro", "o", "ogni", "per", "piu", "quale",
-    "quello", "questa", "queste", "questi", "questo", "se", "si", "sia", "sono", "su", "sua", "sue",
-    "suo", "suoi", "ti", "tra", "tu", "tua", "tue", "tuo", "tuoi", "tutti", "tutto", "un", "una",
-    "uno", "vi", "voi",
+    "quello", "questa", "queste", "questi", "questo", "se", "si", "sia", "sono", "su", "sua",
+    "sue", "suo", "suoi", "ti", "tra", "tu", "tua", "tue", "tuo", "tuoi", "tutti", "tutto", "un",
+    "una", "uno", "vi", "voi",
 ];
 
 pub static PORTUGUESE: &[&str] = &[
     "ao", "aos", "com", "como", "da", "das", "de", "dela", "delas", "dele", "deles", "do", "dos",
     "ela", "elas", "ele", "eles", "em", "era", "essa", "essas", "esse", "esses", "esta", "estas",
     "este", "estes", "eu", "foi", "isso", "isto", "ja", "lhe", "lhes", "mais", "mas", "me", "meu",
-    "minha", "na", "nao", "nas", "nem", "no", "nos", "num", "numa", "o", "os", "ou", "para", "pela",
-    "pelas", "pelo", "pelos", "por", "qual", "quando", "que", "sao", "se", "seu", "sua", "te",
-    "tem", "tu", "tua", "tudo", "um", "uma", "uns", "voce",
+    "minha", "na", "nao", "nas", "nem", "no", "nos", "num", "numa", "o", "os", "ou", "para",
+    "pela", "pelas", "pelo", "pelos", "por", "qual", "quando", "que", "sao", "se", "seu", "sua",
+    "te", "tem", "tu", "tua", "tudo", "um", "uma", "uns", "voce",
 ];
 
 pub static DUTCH: &[&str] = &[
@@ -262,11 +262,11 @@ pub static SWEDISH: &[&str] = &[
     "alla", "allt", "an", "ar", "at", "att", "av", "blev", "bli", "blir", "de", "dem", "den",
     "denna", "deras", "dess", "det", "detta", "dig", "din", "dina", "dit", "du", "efter", "ej",
     "eller", "en", "er", "era", "ert", "ett", "for", "fran", "ha", "hade", "han", "hans", "har",
-    "hen", "hon", "honom", "hur", "i", "icke", "ingen", "inte", "jag", "kan", "kunde", "man", "med",
-    "men", "mig", "min", "mina", "mitt", "mot", "mycket", "nagot", "nagra", "nar", "ni", "nu",
-    "och", "om", "oss", "over", "pa", "sa", "samma", "sedan", "sig", "sin", "sina", "sitt", "ska",
-    "skall", "skulle", "som", "till", "under", "upp", "ur", "ut", "utan", "vad", "var", "vara",
-    "vart", "vi", "vid", "vilken", "vill", "ville",
+    "hen", "hon", "honom", "hur", "i", "icke", "ingen", "inte", "jag", "kan", "kunde", "man",
+    "med", "men", "mig", "min", "mina", "mitt", "mot", "mycket", "nagot", "nagra", "nar", "ni",
+    "nu", "och", "om", "oss", "over", "pa", "sa", "samma", "sedan", "sig", "sin", "sina", "sitt",
+    "ska", "skall", "skulle", "som", "till", "under", "upp", "ur", "ut", "utan", "vad", "var",
+    "vara", "vart", "vi", "vid", "vilken", "vill", "ville",
 ];
 
 pub static NORWEGIAN: &[&str] = &[
@@ -288,18 +288,18 @@ pub static DANISH: &[&str] = &[
     "her", "hos", "hun", "hvad", "hvis", "hvor", "i", "ikke", "ind", "jeg", "jer", "jeres", "kan",
     "kom", "kunne", "lad", "man", "mange", "med", "meget", "men", "mig", "min", "mine", "mit",
     "mod", "nar", "ned", "noget", "nogle", "nu", "og", "ogsa", "om", "op", "os", "over", "pa",
-    "selv", "sig", "sin", "sine", "sit", "skal", "skulle", "som", "til", "ud", "under", "var", "vi",
-    "vil", "ville", "vor", "være", "været",
+    "selv", "sig", "sin", "sine", "sit", "skal", "skulle", "som", "til", "ud", "under", "var",
+    "vi", "vil", "ville", "vor", "være", "været",
 ];
 
 pub static FINNISH: &[&str] = &[
     "ei", "emme", "en", "et", "etta", "ette", "han", "hanelle", "hanen", "hanet", "hanta", "he",
-    "heidan", "heita", "itse", "ja", "jo", "joka", "jokin", "joku", "jolla", "jonka", "jos", "jota",
-    "jotain", "joten", "kanssa", "ken", "kerran", "koska", "kuin", "kun", "me", "meidan", "meita",
-    "mika", "mina", "minulle", "minun", "minut", "mita", "mutta", "naiden", "nama", "ne", "niiden",
-    "niin", "nuo", "nyt", "ole", "olen", "oli", "olit", "olla", "ollut", "on", "ovat", "se", "seka",
-    "sen", "silla", "sina", "sinun", "sita", "tai", "tama", "taman", "tassa", "tata", "te",
-    "teidan", "tuo", "tuon", "vaan", "vai", "vain", "viela", "voi",
+    "heidan", "heita", "itse", "ja", "jo", "joka", "jokin", "joku", "jolla", "jonka", "jos",
+    "jota", "jotain", "joten", "kanssa", "ken", "kerran", "koska", "kuin", "kun", "me", "meidan",
+    "meita", "mika", "mina", "minulle", "minun", "minut", "mita", "mutta", "naiden", "nama", "ne",
+    "niiden", "niin", "nuo", "nyt", "ole", "olen", "oli", "olit", "olla", "ollut", "on", "ovat",
+    "se", "seka", "sen", "silla", "sina", "sinun", "sita", "tai", "tama", "taman", "tassa", "tata",
+    "te", "teidan", "tuo", "tuon", "vaan", "vai", "vain", "viela", "voi",
 ];
 
 pub static ROMANIAN: &[&str] = &[

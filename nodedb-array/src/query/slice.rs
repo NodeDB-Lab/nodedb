@@ -199,9 +199,7 @@ pub fn cell_in_slice(coord: &[CoordValue], slice: &Slice) -> bool {
             return false;
         };
         let cb = coord_to_bound(c);
-        if !same_bound_variant(&r.lo, &[&cb, &r.hi])
-            || bound_lt(&cb, &r.lo)
-            || bound_lt(&r.hi, &cb)
+        if !same_bound_variant(&r.lo, &[&cb, &r.hi]) || bound_lt(&cb, &r.lo) || bound_lt(&r.hi, &cb)
         {
             return false;
         }
