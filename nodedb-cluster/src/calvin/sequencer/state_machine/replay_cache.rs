@@ -301,14 +301,25 @@ mod tests {
                 })
                 .collect(),
         );
-        let tx_class = TxClass::new(
-            ReadWriteSet::new(vec![]),
-            write_set,
-            vec![],
-            TenantId::new(1),
-            None,
-            VersionedReadSet::default(),
-        )
+        let tx_class = if homes.len() <= 1 {
+            TxClass::new_single_vshard(
+                ReadWriteSet::new(vec![]),
+                write_set,
+                vec![],
+                TenantId::new(1),
+                None,
+                VersionedReadSet::default(),
+            )
+        } else {
+            TxClass::new(
+                ReadWriteSet::new(vec![]),
+                write_set,
+                vec![],
+                TenantId::new(1),
+                None,
+                VersionedReadSet::default(),
+            )
+        }
         .expect("valid TxClass");
         EpochBatch {
             epoch: 0,
