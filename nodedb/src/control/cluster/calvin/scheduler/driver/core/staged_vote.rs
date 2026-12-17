@@ -82,7 +82,7 @@ pub(super) fn staged_commit_vote(response: &Response) -> Result<StagedVote, Stag
     }
     match (response.stage_vote, status) {
         (Some(StageVote::Commit), Status::Ok) => Ok(StagedVote::Commit),
-        (Some(StageVote::Commit), Status::Partial | Status::Error) => {
+        (Some(StageVote::Commit), Status::Partial | Status::NotFound | Status::Error) => {
             Err(StageVoteError::CommitWithoutSuccess { status })
         }
         (Some(StageVote::SerializationConflict), _) => Ok(StagedVote::SerializationConflict),
@@ -99,7 +99,9 @@ pub(super) fn staged_commit_vote(response: &Response) -> Result<StagedVote, Stag
             Ok(StagedVote::ParticipantError { refusal })
         }
         (None, Status::Error) => Ok(StagedVote::ParticipantError { refusal: None }),
-        (None, Status::Ok | Status::Partial) => Err(StageVoteError::Missing { status }),
+        (None, Status::Ok | Status::Partial | Status::NotFound) => {
+            Err(StageVoteError::Missing { status })
+        }
     }
 }
 

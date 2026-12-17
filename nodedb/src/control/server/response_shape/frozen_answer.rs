@@ -66,7 +66,10 @@ pub fn shape_frozen_answer(
     let session = sequences
         .and_then(|sequences| sequences.recorder())
         .unwrap_or(&NO_SESSION);
-    let ctx = CalvinFoldCtx { session };
+    let ctx = CalvinFoldCtx {
+        session,
+        no_op: false,
+    };
     let sets = contract_rows(plan, reply, &ctx)?;
     let shaped = CalvinBatchFold::one_result_set(sets).ok_or_else(|| crate::Error::Internal {
         detail: "calvin RETURNING: a frozen answer holds no result set".into(),

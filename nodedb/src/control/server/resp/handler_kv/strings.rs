@@ -41,17 +41,13 @@ pub(in crate::control::server::resp) async fn handle_get(
     });
 
     match dispatch_kv(state, session, plan).await {
-        Ok(resp) if resp.status == Status::Ok && !resp.payload.is_empty() => {
+        Ok(resp) if resp.status == Status::Ok => {
             // The Data Plane returns the stored bytes verbatim (`kv get` is a
             // raw passthrough), so the masking hook is applied to those bytes
             // rather than to a decoded row map.
             let mut value = resp.payload.to_vec();
             redact_stored_value_bytes(redaction.as_ref(), &state.redaction, &mut value);
-            if value.is_empty() {
-                RespValue::nil()
-            } else {
-                RespValue::bulk(value)
-            }
+            RespValue::bulk(value)
         }
         Ok(_) => RespValue::nil(),
         Err(e) => RespValue::from_error(&e),

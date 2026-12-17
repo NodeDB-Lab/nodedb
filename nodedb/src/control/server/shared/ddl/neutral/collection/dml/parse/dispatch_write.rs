@@ -230,6 +230,7 @@ impl ReturningShape<'_> {
         let sequences = self.sequences();
         let shaped = shape_returning_materialized(MaterializedShapeRequest {
             payload,
+            found: !payload.is_empty(),
             plan,
             plan_kind: PlanKind::ReturningRows,
             projection: Some(self.output_schema),

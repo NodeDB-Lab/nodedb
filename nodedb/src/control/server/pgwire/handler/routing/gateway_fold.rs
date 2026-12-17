@@ -127,6 +127,7 @@ impl NodeDbPgHandler {
             // the shaper rather than NULL-filled. Any other one evaluates.
             (true, Some(plan)) => compose::shape_response_materialized(MaterializedShapeRequest {
                 payload,
+                found: !payload.is_empty(),
                 plan,
                 plan_kind,
                 projection: shaping.projection,

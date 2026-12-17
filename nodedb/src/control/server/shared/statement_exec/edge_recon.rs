@@ -36,6 +36,8 @@ pub(crate) struct CalvinApplied {
     pub(crate) plans: Vec<PhysicalPlan>,
     /// The database the statement's writes ran in.
     pub(crate) database_id: DatabaseId,
+    /// True when dependent recon short-circuited with `DependentOutcome::NoOp`.
+    pub(crate) no_op: bool,
 }
 
 /// What the gate did with a statement.
@@ -165,9 +167,11 @@ async fn run_recon(
         reads,
     )
     .await?;
+    let no_op = recon.tasks_dispatched == 0 && recon.apply_result.is_none();
     Ok(EdgeRecon::Applied(CalvinApplied {
         apply_result: recon.apply_result,
         plans,
         database_id,
+        no_op,
     }))
 }

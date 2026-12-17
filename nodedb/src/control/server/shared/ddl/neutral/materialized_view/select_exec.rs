@@ -171,11 +171,20 @@ pub(crate) async fn execute_select_in_txn_ordered(
                 require_ok_response(&response)?;
 
                 let payload = response.payload.as_ref();
-                if payload.is_empty() {
+                let is_kv_get = matches!(
+                    &plan_for_shape,
+                    crate::bridge::envelope::PhysicalPlan::Kv(
+                        nodedb_physical::physical_plan::KvOp::Get { .. }
+                    )
+                );
+                if payload.is_empty()
+                    && !(is_kv_get && response.status == crate::bridge::envelope::Status::Ok)
+                {
                     continue;
                 }
                 let outcome = shape_response_materialized(MaterializedShapeRequest {
                     payload,
+                    found: response.status != crate::bridge::envelope::Status::NotFound,
                     plan: &plan_for_shape,
                     plan_kind,
                     projection: Some(&output_schema),
@@ -233,7 +242,10 @@ pub(crate) async fn execute_select_in_txn_ordered(
 pub(super) fn require_ok_response(
     response: &crate::bridge::envelope::Response,
 ) -> Result<(), DdlError> {
-    if response.status == crate::bridge::envelope::Status::Ok {
+    if matches!(
+        response.status,
+        crate::bridge::envelope::Status::Ok | crate::bridge::envelope::Status::NotFound
+    ) {
         return Ok(());
     }
 

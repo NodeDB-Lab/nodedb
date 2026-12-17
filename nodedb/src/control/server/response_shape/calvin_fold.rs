@@ -29,6 +29,8 @@ pub struct CalvinFoldCtx<'a> {
     /// frozen answer carries, so its `currval` matches the direct path. The
     /// fold draws no sequence value.
     pub session: &'a (dyn SequenceRecorder + Sync),
+    /// True when dependent recon short-circuited with `DependentOutcome::NoOp`.
+    pub no_op: bool,
 }
 
 /// One Calvin task's contribution to the statement's response.
@@ -207,6 +209,9 @@ pub fn calvin_task_outcome(
     };
     match plan_kind {
         PlanKind::DmlResult(verb) => {
+            if apply_resp.is_none() && ctx.no_op {
+                return Ok(CalvinTaskOutcome::Dml(DmlOutcome { verb, affected: 0 }));
+            }
             let resp = applied(verb)?;
             Ok(CalvinTaskOutcome::Dml(dml_outcome_from_payload(
                 resp.payload.as_bytes(),
@@ -215,6 +220,12 @@ pub fn calvin_task_outcome(
         }
         // The verb is in the payload; the error text only names the kind.
         PlanKind::DmlResultByOp => {
+            if apply_resp.is_none() && ctx.no_op {
+                return Ok(CalvinTaskOutcome::Dml(DmlOutcome {
+                    verb: "UPDATE",
+                    affected: 0,
+                }));
+            }
             let resp = applied("insert-or-update")?;
             Ok(CalvinTaskOutcome::Dml(dml_outcome_by_op(
                 resp.payload.as_bytes(),
@@ -441,7 +452,10 @@ mod tests {
         };
         let resp = response(union.to_bytes().expect("encode union"));
         let access = CountingAccess::default();
-        let ctx = CalvinFoldCtx { session: &access };
+        let ctx = CalvinFoldCtx {
+            session: &access,
+            no_op: false,
+        };
         let (first, second) = (returning_insert("a", true), returning_insert("b", true));
 
         let fold = fold_calvin_batch(&[&first, &second], Some(&resp), &ctx)
@@ -480,7 +494,10 @@ mod tests {
     #[test]
     fn a_returning_plan_without_a_contract_fails() {
         let access = CountingAccess::default();
-        let ctx = CalvinFoldCtx { session: &access };
+        let ctx = CalvinFoldCtx {
+            session: &access,
+            no_op: false,
+        };
         let plan = returning_insert("a", false);
         assert!(matches!(
             fold_calvin_batch(&[&plan], Some(&response(vec![0x90])), &ctx),
@@ -501,7 +518,10 @@ mod tests {
         };
         let resp = response(union.to_bytes().expect("encode union"));
         let access = CountingAccess::default();
-        let ctx = CalvinFoldCtx { session: &access };
+        let ctx = CalvinFoldCtx {
+            session: &access,
+            no_op: false,
+        };
         let insert = returning_insert("a", true);
         let delta = PhysicalPlan::Document(DocumentOp::ApplyBalanceDelta {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "accts"),
@@ -551,12 +571,57 @@ mod tests {
             valid_time: Default::default(),
         });
         let access = CountingAccess::default();
-        let ctx = CalvinFoldCtx { session: &access };
+        let ctx = CalvinFoldCtx {
+            session: &access,
+            no_op: false,
+        };
 
         let fold = fold_calvin_batch(&[&bulk_update], None, &ctx).expect("fold 0-row predicate");
         assert_eq!(fold.rows.len(), 1);
         assert_eq!(fold.rows[0].columns, ["id", "n"]);
         assert!(fold.rows[0].rows.is_empty());
         assert_eq!(fold.tag, None);
+    }
+
+    #[test]
+    fn no_op_dml_result_folds_to_zero_affected_while_committed_missing_response_errors() {
+        let bulk_delete = PhysicalPlan::Document(DocumentOp::BulkDelete {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "items"),
+            filters: Vec::new(),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            ollp_predicted_surrogates: None,
+            ollp_predicted_edges: None,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: None,
+            system_time: Default::default(),
+        });
+        let access = CountingAccess::default();
+
+        let no_op_ctx = CalvinFoldCtx {
+            session: &access,
+            no_op: true,
+        };
+        let fold = fold_calvin_batch(&[&bulk_delete], None, &no_op_ctx)
+            .expect("0-row NoOp BulkDelete must fold to affected=0");
+        assert_eq!(
+            fold.tag,
+            Some(FoldedTag::Dml(DmlOutcome {
+                verb: "DELETE",
+                affected: 0,
+            }))
+        );
+        assert!(fold.rows.is_empty());
+
+        let committed_ctx = CalvinFoldCtx {
+            session: &access,
+            no_op: false,
+        };
+        let res = fold_calvin_batch(&[&bulk_delete], None, &committed_ctx);
+        assert!(matches!(
+            res,
+            Err(CalvinFoldError::Shape(crate::Error::Internal { .. }))
+        ));
     }
 }

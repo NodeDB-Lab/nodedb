@@ -60,7 +60,7 @@ pub(crate) fn kv_schema_for_collection(
 ///
 /// A native point-get body whose row does not encode.
 pub fn apply_kv_wrap(plan: &PhysicalPlan, payload: &[u8]) -> crate::Result<Vec<u8>> {
-    apply_kv_wrap_with(plan, payload, |_| None)
+    apply_kv_wrap_with(plan, payload, !payload.is_empty(), |_| None)
 }
 
 /// Schema-aware variant of [`apply_kv_wrap`] that looks up declared primary-key
@@ -75,8 +75,9 @@ pub fn apply_kv_wrap_for_state(
     tenant_id: TenantId,
     plan: &PhysicalPlan,
     payload: &[u8],
+    found: bool,
 ) -> crate::Result<Vec<u8>> {
-    apply_kv_wrap_with(plan, payload, |collection| {
+    apply_kv_wrap_with(plan, payload, found, |collection| {
         kv_schema_for_collection(state, tenant_id, collection)
     })
 }
@@ -84,15 +85,16 @@ pub fn apply_kv_wrap_for_state(
 fn apply_kv_wrap_with(
     plan: &PhysicalPlan,
     payload: &[u8],
+    found: bool,
     schema_for: impl FnOnce(&QualifiedCollection) -> Option<StrictSchema>,
 ) -> crate::Result<Vec<u8>> {
-    if payload.is_empty() {
-        return Ok(payload.to_vec());
-    }
     match plan {
         PhysicalPlan::Kv(KvOp::Get {
             collection, key, ..
         }) => {
+            if !found {
+                return Ok(Vec::new());
+            }
             let schema = schema_for(collection);
             let shape = schema
                 .as_ref()
@@ -107,6 +109,9 @@ fn apply_kv_wrap_with(
         PhysicalPlan::Kv(KvOp::BatchGet {
             collection, keys, ..
         }) => {
+            if payload.is_empty() {
+                return Ok(payload.to_vec());
+            }
             let schema = schema_for(collection);
             let shape = schema
                 .as_ref()
@@ -209,5 +214,29 @@ mod tests {
     fn wrap_batch_get_passes_a_non_array_payload_through() {
         let payload = nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("encode");
         assert_eq!(wrap_batch_get(&[b"k".to_vec()], &payload, None), payload);
+    }
+
+    #[test]
+    fn wrap_get_distinguishes_absent_from_empty_string() {
+        use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
+        use nodedb_types::{DatabaseId, SystemTimeScope};
+
+        let plan = PhysicalPlan::Kv(KvOp::Get {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "kv_coll"),
+            key: b"k1".to_vec(),
+            rls_filters: Vec::new(),
+            surrogate_ceiling: None,
+            system_time: SystemTimeScope::Current,
+        });
+
+        let absent = apply_kv_wrap_with(&plan, b"", false, |_| None).expect("absent");
+        assert!(absent.is_empty());
+
+        let present_empty = apply_kv_wrap_with(&plan, b"", true, |_| None).expect("present empty");
+        let Value::Object(row) = decode_payload_value(&present_empty).expect("decode") else {
+            panic!("wrapped row must be an object");
+        };
+        assert_eq!(row["key"], Value::String("k1".into()));
+        assert_eq!(row["value"], Value::String("".into()));
     }
 }

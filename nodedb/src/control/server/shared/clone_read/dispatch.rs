@@ -154,6 +154,7 @@ pub(super) async fn dispatch_augmented(
             source_task.tenant_id,
             &source_task.plan,
             source_resp.payload.as_ref(),
+            source_resp.status != crate::bridge::envelope::Status::NotFound,
         )?;
         // KvOp::Get responses arrive as a single map; normalize to a
         // 1-element array so tombstone filters and merge work uniformly.

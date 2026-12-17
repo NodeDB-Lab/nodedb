@@ -68,6 +68,21 @@ impl CoreLoop {
         }
     }
 
+    pub(in crate::data::executor) fn response_not_found(&self, task: &ExecutionTask) -> Response {
+        Response {
+            request_id: task.request_id(),
+            status: Status::NotFound,
+            attempt: 1,
+            partial: false,
+            payload: Payload::empty(),
+            watermark_lsn: self.watermark,
+            read_vshards: self.read_vshards(task),
+            error_code: None,
+            stage_vote: None,
+            write_set: Vec::new(),
+        }
+    }
+
     /// Build the response for a write reporting an affected-row count. A
     /// handler rendering `INSERT n` / `UPDATE n` / `DELETE n` must return
     /// through here — [`response_ok`](Self::response_ok) has no count to render.

@@ -86,7 +86,13 @@ impl NodeDbPgHandler {
             sequences: &sequences,
         };
         match shaper
-            .shape(plan, plan_kind, database_id, &response.payload)
+            .shape(
+                plan,
+                plan_kind,
+                database_id,
+                &response.payload,
+                response.status != crate::bridge::envelope::Status::NotFound,
+            )
             .await
             .map_err(|e| shape_error_to_pg(&e))?
         {

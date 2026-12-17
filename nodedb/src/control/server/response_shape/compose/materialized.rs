@@ -66,6 +66,7 @@ pub async fn shape_response_materialized(
 ) -> Result<ShapeOutcome, NodeDbError> {
     let MaterializedShapeRequest {
         payload,
+        found,
         plan,
         plan_kind,
         projection,
@@ -101,7 +102,7 @@ pub async fn shape_response_materialized(
     // KV wrap, then walk wrap, then search naming.
     let wrapped = apply_walk_wrap(
         plan,
-        &apply_kv_wrap_for_state(state, tenant_id, plan, payload)?,
+        &apply_kv_wrap_for_state(state, tenant_id, plan, payload, found)?,
     )?;
     let translated =
         translate_search_response(&wrapped, plan, state, database_id, tenant_id).await?;
@@ -124,6 +125,7 @@ pub fn shape_returning_materialized(
 ) -> Result<ShapedRows, NodeDbError> {
     let MaterializedShapeRequest {
         payload,
+        found,
         plan,
         plan_kind,
         projection,
@@ -151,7 +153,7 @@ pub fn shape_returning_materialized(
     }
     let wrapped = apply_walk_wrap(
         plan,
-        &apply_kv_wrap_for_state(state, tenant_id, plan, payload)?,
+        &apply_kv_wrap_for_state(state, tenant_id, plan, payload, found)?,
     )?;
     shape_returning_rows(
         &wrapped,
@@ -349,6 +351,7 @@ mod tests {
         let state = shared_state();
         let materialized = shape_response_materialized(MaterializedShapeRequest {
             payload: &payload,
+            found: !payload.is_empty(),
             plan: &plan,
             plan_kind: kind,
             projection: None,

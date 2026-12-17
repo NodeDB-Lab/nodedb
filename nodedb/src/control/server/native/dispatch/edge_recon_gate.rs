@@ -97,7 +97,10 @@ fn outcome(ctx: &DispatchCtx<'_>, seq: u64, routed: crate::Result<EdgeRecon>) ->
                 seq,
                 applied.apply_result,
                 &applied.plans,
-                &CalvinFoldCtx { session: &session },
+                &CalvinFoldCtx {
+                    session: &session,
+                    no_op: applied.no_op,
+                },
             )))
         }
         Err(error) => EdgeReconResult::Outcome(resp(error_to_native(seq, &error))),

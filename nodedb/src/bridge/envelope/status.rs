@@ -22,6 +22,8 @@ pub enum Status {
     Ok,
     /// Partial success — more response chunks follow.
     Partial,
+    /// Point lookup found no matching entry.
+    NotFound,
     /// Request failed with error.
     Error,
 }

@@ -20,6 +20,8 @@ use super::types::PlanKind;
 pub struct MaterializedShapeRequest<'a> {
     /// The raw Data-Plane response payload.
     pub payload: &'a [u8],
+    /// Whether a point lookup found a row (`true` for `Status::Ok`, `false` for `Status::NotFound`).
+    pub found: bool,
     /// The plan that produced `payload`.
     pub plan: &'a PhysicalPlan,
     /// The plan's response classification.
