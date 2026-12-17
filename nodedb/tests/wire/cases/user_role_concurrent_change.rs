@@ -21,7 +21,7 @@ async fn roles_of(server: &TestServer, username: &str) -> Vec<String> {
     let row = rows
         .iter()
         .find(|row| row.get("username").map(String::as_str) == Some(username))
-        .unwrap_or_else(|| panic!("no user {username}: {rows:?}"));
+        .unwrap_or_else(|| panic!("SHOW USERS has no row for the user asked about: {rows:?}"));
     let mut roles: Vec<String> = row
         .get("roles")
         .map(|roles| roles.split(", ").map(str::to_string).collect())
