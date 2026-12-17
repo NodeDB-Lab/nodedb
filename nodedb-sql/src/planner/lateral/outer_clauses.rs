@@ -146,11 +146,16 @@ impl LateralClauses<'_> {
             .inner_list()
             .iter()
             .any(|p| matches!(p, Projection::Computed { .. }));
+        let window_functions = crate::planner::window::extract_window_functions(
+            self.select,
+            self.functions,
+            &joined_scope,
+        )?;
         let direct = match &body {
             LateralBody::Join(_) => !renames_inner,
             LateralBody::TopK(_) | LateralBody::Loop(_) => !evaluates && joined.is_empty(),
         };
-        if !distinct && direct {
+        if !distinct && direct && window_functions.is_empty() {
             let projection = body.projection().to_vec();
             return Ok(body.into_plan(projection, joined));
         }
@@ -175,7 +180,7 @@ impl LateralClauses<'_> {
             input: Box::new(input),
             filters: joined,
             projection,
-            window_functions: Vec::new(),
+            window_functions,
             sort_keys: Vec::new(),
             offset: 0,
             distinct,
