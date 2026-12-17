@@ -128,7 +128,7 @@ pub async fn install_on_every_core(
 fn installed(resp: Response) -> crate::Result<()> {
     match resp.status {
         Status::Ok => Ok(()),
-        Status::Partial | Status::Error => Err(crate::Error::DataPlane(
+        Status::Partial | Status::NotFound | Status::Error => Err(crate::Error::DataPlane(
             resp.error_code
                 .as_deref()
                 .cloned()

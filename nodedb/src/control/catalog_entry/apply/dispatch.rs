@@ -248,8 +248,9 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             database_id,
             tenant_id,
             name,
+            collection,
             ..
-        } => index_registry::delete(*database_id, *tenant_id, name, catalog),
+        } => index_registry::delete(*database_id, *tenant_id, name, collection, catalog),
         CatalogEntry::PutOwner(stored) => owner::put(stored, catalog),
         CatalogEntry::DeleteOwner {
             object_type,

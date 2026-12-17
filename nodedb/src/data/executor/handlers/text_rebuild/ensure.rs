@@ -255,7 +255,7 @@ impl CoreLoop {
 
     /// End every rebuild of `target`: the record's, and every REINDEX
     /// rebuild still open. Each one is cancelled and never cuts over.
-    fn forget_text_rebuilds(&mut self, target: &RebuildTarget) {
+    pub(in crate::data::executor) fn forget_text_rebuilds(&mut self, target: &RebuildTarget) {
         if let Some(pos) = self.text_record_of(target) {
             let record = self.maintenance.text_rebuilds.swap_remove(pos);
             if let RecordState::Running { token, .. } = record.state {
