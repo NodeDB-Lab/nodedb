@@ -124,7 +124,15 @@ pub async fn create_vector_index(
         collection,
         CONTEXT,
     )?;
-    validate_strict_vector_column(state, database_id, tenant_id, collection, &field_name)?;
+    let resolved_field = validate_strict_vector_column(
+        state,
+        database_id,
+        tenant_id,
+        collection,
+        &field_name,
+        params.dim,
+    )?;
+    let field_name = resolved_field.unwrap_or(field_name);
     let is_vector_primary = super::support::is_vector_primary_target(
         state,
         database_id,
@@ -305,51 +313,79 @@ fn describe_column(field_name: &str) -> String {
     }
 }
 
+fn check_vector_dim(
+    collection: &str,
+    col_name: &str,
+    col_dim: u32,
+    params_dim: usize,
+) -> Result<(), DdlError> {
+    if params_dim != 0 && col_dim != 0 && params_dim != col_dim as usize {
+        return Err(ddl_err(
+            "22023",
+            format!(
+                "{CONTEXT}: vector dimension mismatch on '{collection}.{col_name}': \
+                 index DIM {params_dim} does not match column VECTOR({col_dim})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// On a `document_strict` collection, validate that the target column exists
 /// and is a `VECTOR` column (when named), or that the schema has exactly one
-/// `VECTOR` column (when omitted).
+/// `VECTOR` column (when omitted, returning its resolved name), and validate
+/// that `params_dim` matches the column's declared dimension when both are non-zero.
 fn validate_strict_vector_column(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: nodedb_types::TenantId,
     collection: &str,
     field_name: &str,
-) -> Result<(), DdlError> {
+    params_dim: usize,
+) -> Result<Option<String>, DdlError> {
     let Some(coll) = state
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id.as_u64(), collection)
         .map_err(|e| DdlError::from_error_in_context(CONTEXT, &e))?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Strict(schema)) =
         &coll.collection_type
     else {
-        return Ok(());
+        return Ok(None);
     };
 
     if field_name.is_empty() {
-        let vector_cols: Vec<&str> = schema
+        let vector_cols: Vec<(&str, u32)> = schema
             .columns
             .iter()
-            .filter(|c| matches!(c.column_type, nodedb_types::columnar::ColumnType::Vector(_)))
-            .map(|c| c.name.as_str())
+            .filter_map(|c| match c.column_type {
+                nodedb_types::columnar::ColumnType::Vector(dim) => Some((c.name.as_str(), dim)),
+                _ => None,
+            })
             .collect();
-        return match vector_cols.len() {
-            0 => Err(ddl_err(
+        return match vector_cols.as_slice() {
+            [] => Err(ddl_err(
                 "42703",
                 format!("{CONTEXT}: collection '{collection}' has no VECTOR column"),
             )),
-            1 => Ok(()),
-            _ => Err(ddl_err(
-                "42702",
-                format!(
-                    "{CONTEXT}: collection '{collection}' has multiple VECTOR columns ({}); \
-                     specify the column name",
-                    vector_cols.join(", ")
-                ),
-            )),
+            [(col_name, col_dim)] => {
+                check_vector_dim(collection, col_name, *col_dim, params_dim)?;
+                Ok(Some((*col_name).to_string()))
+            }
+            _ => {
+                let names: Vec<&str> = vector_cols.iter().map(|(n, _)| *n).collect();
+                Err(ddl_err(
+                    "42702",
+                    format!(
+                        "{CONTEXT}: collection '{collection}' has multiple VECTOR columns ({}); \
+                         specify the column name",
+                        names.join(", ")
+                    ),
+                ))
+            }
         };
     }
 
@@ -358,20 +394,18 @@ fn validate_strict_vector_column(
             "42703",
             format!("{CONTEXT}: column '{field_name}' does not exist on collection '{collection}'"),
         )),
-        Some(col)
-            if !matches!(
-                col.column_type,
-                nodedb_types::columnar::ColumnType::Vector(_)
-            ) =>
-        {
-            Err(ddl_err(
+        Some(col) => match col.column_type {
+            nodedb_types::columnar::ColumnType::Vector(col_dim) => {
+                check_vector_dim(collection, &col.name, col_dim, params_dim)?;
+                Ok(None)
+            }
+            _ => Err(ddl_err(
                 "42804",
                 format!(
                     "{CONTEXT}: column '{field_name}' on collection '{collection}' is not a VECTOR column"
                 ),
-            ))
-        }
-        Some(_) => Ok(()),
+            )),
+        },
     }
 }
 

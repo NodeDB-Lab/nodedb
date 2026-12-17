@@ -166,18 +166,32 @@ fn strict_collection_vector_column_validation() {
         .unwrap();
 
     // Missing column
-    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "nope").unwrap_err();
+    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "nope", 4).unwrap_err();
     assert!(err.message.contains("does not exist"));
 
     // Non-vector column
-    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "id").unwrap_err();
+    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "id", 4).unwrap_err();
     assert!(err.message.contains("not a VECTOR column"));
 
-    // Valid named vector column
-    assert!(validate_strict_vector_column(&state, db, tid, "single_vec", "emb").is_ok());
+    // Dimension mismatch on named column
+    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "emb", 8).unwrap_err();
+    assert!(err.message.contains("dimension mismatch"));
 
-    // Valid omitted column when exactly one VECTOR column exists
-    assert!(validate_strict_vector_column(&state, db, tid, "single_vec", "").is_ok());
+    // Dimension mismatch on omitted column
+    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "", 8).unwrap_err();
+    assert!(err.message.contains("dimension mismatch"));
+
+    // Valid named vector column
+    assert_eq!(
+        validate_strict_vector_column(&state, db, tid, "single_vec", "emb", 4).unwrap(),
+        None
+    );
+
+    // Valid omitted column resolves to the single VECTOR column's name
+    assert_eq!(
+        validate_strict_vector_column(&state, db, tid, "single_vec", "", 4).unwrap(),
+        Some("emb".to_string())
+    );
 
     // Multi-vector column collection
     let mut multi = StoredCollection::new(tid.as_u64(), "multi_vec", "admin");
@@ -197,9 +211,12 @@ fn strict_collection_vector_column_validation() {
         .unwrap();
 
     // Omitted column on multi-vector collection -> ambiguous error
-    let err = validate_strict_vector_column(&state, db, tid, "multi_vec", "").unwrap_err();
+    let err = validate_strict_vector_column(&state, db, tid, "multi_vec", "", 4).unwrap_err();
     assert!(err.message.contains("multiple VECTOR columns"));
 
     // Valid named column on multi-vector collection
-    assert!(validate_strict_vector_column(&state, db, tid, "multi_vec", "clip_emb").is_ok());
+    assert_eq!(
+        validate_strict_vector_column(&state, db, tid, "multi_vec", "clip_emb", 8).unwrap(),
+        None
+    );
 }
