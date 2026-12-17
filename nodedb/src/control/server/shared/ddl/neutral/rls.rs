@@ -321,7 +321,7 @@ pub fn show_rls_policies(
             .rls
             .all_policies(tenant_id, &db_qualified(database_id, coll))
     } else {
-        state.rls.all_policies_for_tenant(tenant_id)
+        state.rls.all_policies_for_database(tenant_id, database_id)
     };
 
     let columns = ColumnSpec::names(SHOW_RLS_POLICIES_COLUMNS);

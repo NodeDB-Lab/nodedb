@@ -201,6 +201,28 @@ impl RlsPolicyStore {
             .flat_map(|(_, list)| list.clone())
             .collect()
     }
+
+    /// Get all policies for a tenant scoped to a single database.
+    pub fn all_policies_for_database(
+        &self,
+        tenant_id: u64,
+        database_id: nodedb_types::DatabaseId,
+    ) -> Vec<RlsPolicy> {
+        let prefix = format!("{tenant_id}:");
+        let policies = self.lock_read();
+        policies
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .flat_map(|(_, list)| {
+                list.iter()
+                    .filter(|p| {
+                        nodedb_types::QualifiedCollection::database_of_stored(&p.collection).ok()
+                            == Some(database_id)
+                    })
+                    .cloned()
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +307,30 @@ mod tests {
 
         assert_eq!(store.read_policies(1, "data").len(), 1);
         assert_eq!(store.write_policies(1, "data").len(), 1);
+    }
+
+    #[test]
+    fn all_policies_for_database_isolates_databases() {
+        let store = RlsPolicyStore::new();
+        let db1 = nodedb_types::DatabaseId::DEFAULT;
+        let db2 = nodedb_types::DatabaseId::new(2);
+        let c1 = nodedb_types::QualifiedCollection::new(db1, "users");
+        let c2 = nodedb_types::QualifiedCollection::new(db2, "users");
+        let c1 = c1.as_str();
+        let c2 = c2.as_str();
+        store
+            .create_policy(make_policy("p_default", &c1, PolicyType::Read))
+            .unwrap();
+        store
+            .create_policy(make_policy("p_other", &c2, PolicyType::Read))
+            .unwrap();
+
+        let default_policies = store.all_policies_for_database(1, db1);
+        assert_eq!(default_policies.len(), 1);
+        assert_eq!(default_policies[0].name, "p_default");
+
+        let other_policies = store.all_policies_for_database(1, db2);
+        assert_eq!(other_policies.len(), 1);
+        assert_eq!(other_policies[0].name, "p_other");
     }
 }
