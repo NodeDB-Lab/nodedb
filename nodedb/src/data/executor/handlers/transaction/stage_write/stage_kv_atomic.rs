@@ -334,7 +334,7 @@ impl CoreLoop {
         image: &[u8],
         rls_write_check: &nodedb_types::RlsWriteCheck,
     ) -> crate::Result<()> {
-        self.stage_admit_write(
+        self.stage_admit_kv_write(
             rls_write_check,
             image,
             &ctx.document_id,
