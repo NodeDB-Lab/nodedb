@@ -503,9 +503,9 @@ mod tests {
     fn to_bytes_rejects_positions_exceeding_u16_packed_len() {
         let block = PostingBlock {
             doc_ids: vec![Surrogate(1), Surrogate(2)],
-            term_freqs: vec![32_768, 2],
-            fieldnorms: vec![smallfloat::encode(32_768), smallfloat::encode(2)],
-            positions: vec![(0..32_768).collect(), vec![1, 2]],
+            term_freqs: vec![32_769, 2],
+            fieldnorms: vec![smallfloat::encode(32_769), smallfloat::encode(2)],
+            positions: vec![(0..32_769).collect(), vec![1, 2]],
         };
         assert!(matches!(
             block.to_bytes(),

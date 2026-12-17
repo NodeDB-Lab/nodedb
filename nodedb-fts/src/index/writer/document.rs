@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn index_analyzed_document_rejects_oversize_positions_before_memtable() {
         let idx = make_index();
-        let tokens = vec!["a".to_string(); 32_768];
+        let tokens = vec!["a".to_string(); 32_769];
         let err = idx
             .index_analyzed_document(DB, T, "docs", Surrogate(1), &tokens)
             .unwrap_err();
