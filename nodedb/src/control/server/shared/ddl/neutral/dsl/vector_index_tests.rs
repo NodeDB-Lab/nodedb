@@ -150,7 +150,7 @@ fn strict_collection_vector_column_validation() {
     let col = |name: &str, column_type: ColumnType| ColumnDef::nullable(name, column_type);
 
     // Single vector column collection
-    let mut single = StoredCollection::new(tid.as_u64(), "single_vec", "admin");
+    let mut single = StoredCollection::stamped_for_test(tid.as_u64(), "single_vec", "admin");
     single.database_id = db;
     single.collection_type = CollectionType::Document(DocumentMode::Strict(
         StrictSchema::new(vec![
@@ -194,7 +194,7 @@ fn strict_collection_vector_column_validation() {
     );
 
     // Multi-vector column collection
-    let mut multi = StoredCollection::new(tid.as_u64(), "multi_vec", "admin");
+    let mut multi = StoredCollection::stamped_for_test(tid.as_u64(), "multi_vec", "admin");
     multi.database_id = db;
     multi.collection_type = CollectionType::Document(DocumentMode::Strict(
         StrictSchema::new(vec![
