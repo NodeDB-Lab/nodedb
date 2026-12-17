@@ -124,6 +124,7 @@ pub async fn create_vector_index(
         collection,
         CONTEXT,
     )?;
+    validate_strict_vector_column(state, database_id, tenant_id, collection, &field_name)?;
     let is_vector_primary = super::support::is_vector_primary_target(
         state,
         database_id,
@@ -301,6 +302,76 @@ fn describe_column(field_name: &str) -> String {
         String::new()
     } else {
         format!(" column '{field_name}'")
+    }
+}
+
+/// On a `document_strict` collection, validate that the target column exists
+/// and is a `VECTOR` column (when named), or that the schema has exactly one
+/// `VECTOR` column (when omitted).
+fn validate_strict_vector_column(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: nodedb_types::TenantId,
+    collection: &str,
+    field_name: &str,
+) -> Result<(), DdlError> {
+    let Some(coll) = state
+        .credentials
+        .catalog()
+        .get_collection(database_id, tenant_id.as_u64(), collection)
+        .map_err(|e| DdlError::from_error_in_context(CONTEXT, &e))?
+    else {
+        return Ok(());
+    };
+    let nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Strict(schema)) =
+        &coll.collection_type
+    else {
+        return Ok(());
+    };
+
+    if field_name.is_empty() {
+        let vector_cols: Vec<&str> = schema
+            .columns
+            .iter()
+            .filter(|c| matches!(c.column_type, nodedb_types::columnar::ColumnType::Vector(_)))
+            .map(|c| c.name.as_str())
+            .collect();
+        return match vector_cols.len() {
+            0 => Err(ddl_err(
+                "42703",
+                format!("{CONTEXT}: collection '{collection}' has no VECTOR column"),
+            )),
+            1 => Ok(()),
+            _ => Err(ddl_err(
+                "42702",
+                format!(
+                    "{CONTEXT}: collection '{collection}' has multiple VECTOR columns ({}); \
+                     specify the column name",
+                    vector_cols.join(", ")
+                ),
+            )),
+        };
+    }
+
+    match schema.columns.iter().find(|c| c.name == field_name) {
+        None => Err(ddl_err(
+            "42703",
+            format!("{CONTEXT}: column '{field_name}' does not exist on collection '{collection}'"),
+        )),
+        Some(col)
+            if !matches!(
+                col.column_type,
+                nodedb_types::columnar::ColumnType::Vector(_)
+            ) =>
+        {
+            Err(ddl_err(
+                "42804",
+                format!(
+                    "{CONTEXT}: column '{field_name}' on collection '{collection}' is not a VECTOR column"
+                ),
+            ))
+        }
+        Some(_) => Ok(()),
     }
 }
 
