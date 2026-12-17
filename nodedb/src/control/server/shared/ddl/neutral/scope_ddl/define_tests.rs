@@ -16,6 +16,14 @@ fn definition_keeps_grants_and_includes() {
 }
 
 #[test]
+fn a_quoted_name_followed_by_a_comma_loses_both_marks() {
+    let (grants, includes) =
+        parse_scope_definition(&["READ", "ON", "'c',", "INCLUDE", "'s',"]).unwrap();
+    assert_eq!(grants, vec![("read".to_string(), "c".to_string())]);
+    assert_eq!(includes, vec!["s".to_string()]);
+}
+
+#[test]
 fn definition_refuses_an_unread_clause() {
     for parts in [
         &["REDA", "ON", "c"][..],
