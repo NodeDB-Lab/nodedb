@@ -93,11 +93,24 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     payload: &[u8],
 ) -> crate::Result<()> {
-    let len = payload.len() as u32;
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(payload);
-    stream.write_all(&frame).await.map_err(crate::Error::Io)?;
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("native frame payload too large: {} bytes", payload.len()),
+        ))
+    })?;
+    if payload.len() <= 64 * 1024 {
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame).await.map_err(crate::Error::Io)?;
+    } else {
+        stream
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(crate::Error::Io)?;
+        stream.write_all(payload).await.map_err(crate::Error::Io)?;
+    }
     stream.flush().await.map_err(crate::Error::Io)?;
     Ok(())
 }
@@ -350,5 +363,48 @@ mod tests {
         let mut expected = (payload.len() as u32).to_be_bytes().to_vec();
         expected.extend_from_slice(payload);
         assert_eq!(writer.writes[0], expected);
+    }
+
+    #[tokio::test]
+    async fn write_frame_splits_large_payload_without_copy() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct RecordingWriter {
+            writes: Vec<Vec<u8>>,
+        }
+
+        impl AsyncWrite for RecordingWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.writes.push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut writer = RecordingWriter { writes: Vec::new() };
+        let payload = vec![0xAB; 64 * 1024 + 1];
+        write_frame(&mut writer, &payload).await.unwrap();
+
+        assert_eq!(writer.writes.len(), 2);
+        assert_eq!(writer.writes[0], (payload.len() as u32).to_be_bytes());
+        assert_eq!(writer.writes[1], payload);
     }
 }
