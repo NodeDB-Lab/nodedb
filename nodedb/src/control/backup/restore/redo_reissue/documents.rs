@@ -149,9 +149,8 @@ fn collection_shape(
     // decodes with the schema it was encoded with.
     let strict = match stored.collection_type {
         CollectionType::Document(DocumentMode::Strict(schema)) => Some(schema),
-        CollectionType::KeyValue(_)
-        | CollectionType::Document(DocumentMode::Schemaless)
-        | CollectionType::Columnar(_) => None,
+        CollectionType::KeyValue(config) => Some(config.schema),
+        CollectionType::Document(DocumentMode::Schemaless) | CollectionType::Columnar(_) => None,
     };
     Ok(CollectionShape {
         strict,

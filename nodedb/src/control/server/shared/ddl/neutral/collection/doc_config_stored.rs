@@ -33,8 +33,10 @@ fn storage_mode(coll: &StoredCollection) -> StorageMode {
                 schema: schema.clone(),
             }
         }
+        nodedb_types::CollectionType::KeyValue(config) => StorageMode::Strict {
+            schema: config.schema.clone(),
+        },
         nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
-        | nodedb_types::CollectionType::KeyValue(_)
         | nodedb_types::CollectionType::Columnar(_) => StorageMode::Schemaless,
     }
 }
@@ -177,29 +179,5 @@ pub(crate) fn doc_config_wire_from_stored<S: CollectionSource + ?Sized>(
         vector_primary: coll.vector_primary.clone(),
         declared_columns: declared_columns(coll),
         vector_fields: declared_vector_fields(coll),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nodedb_types::{
-        CollectionType, DatabaseId, KvConfig,
-        columnar::{ColumnDef, ColumnType, StrictSchema},
-    };
-
-    #[test]
-    fn kv_collection_with_schema_uses_schemaless_storage_mode() {
-        let schema =
-            StrictSchema::new(vec![ColumnDef::required("id", ColumnType::String)]).unwrap();
-        let mut coll = StoredCollection::new(1, "kv_test", "admin");
-        coll.database_id = DatabaseId::DEFAULT;
-        coll.collection_type = CollectionType::KeyValue(KvConfig {
-            schema,
-            ttl: None,
-            capacity_hint: 0,
-            inline_threshold: 256,
-        });
-        assert!(matches!(storage_mode(&coll), StorageMode::Schemaless));
     }
 }

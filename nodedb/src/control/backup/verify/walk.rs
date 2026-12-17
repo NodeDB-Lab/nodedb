@@ -47,9 +47,10 @@ impl DocShape {
     pub fn of(coll: &StoredCollection) -> Self {
         let strict = match &coll.collection_type {
             CollectionType::Document(DocumentMode::Strict(schema)) => Some(schema.clone()),
-            CollectionType::KeyValue(_)
-            | CollectionType::Document(DocumentMode::Schemaless)
-            | CollectionType::Columnar(_) => None,
+            CollectionType::KeyValue(config) => Some(config.schema.clone()),
+            CollectionType::Document(DocumentMode::Schemaless) | CollectionType::Columnar(_) => {
+                None
+            }
         };
         Self {
             strict,

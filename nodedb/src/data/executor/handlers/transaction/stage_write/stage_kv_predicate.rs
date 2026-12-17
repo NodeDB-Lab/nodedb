@@ -130,7 +130,7 @@ impl CoreLoop {
             // A rejected row fails the statement rather than being skipped:
             // skipping would under-report `affected` while the rest of the
             // predicate's matches were still rewritten.
-            if let Err(e) = self.stage_admit_write(
+            if let Err(e) = self.stage_admit_kv_write(
                 rls_write_check,
                 &computed.new_value,
                 &row.doc_id,
@@ -210,7 +210,7 @@ impl CoreLoop {
             nodedb_types::WriteGateDecision::AdmitAll
         ) {
             for row in &matched {
-                if let Err(e) = self.stage_admit_write(
+                if let Err(e) = self.stage_admit_kv_write(
                     rls_write_check,
                     &row.body,
                     &row.doc_id,

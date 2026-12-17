@@ -204,7 +204,13 @@ pub(super) async fn dispatch_augmented(
         merged_payload = unwrap_single_row(merged_payload);
     }
 
+    let status = if !merged_payload.is_empty() {
+        crate::bridge::envelope::Status::Ok
+    } else {
+        target_resp.status
+    };
     Ok(Response {
+        status,
         payload: merged_payload.into(),
         ..target_resp
     })

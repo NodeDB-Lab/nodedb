@@ -78,7 +78,7 @@ impl CoreLoop {
                     }
                 };
                 if let Some(body) = current
-                    && let Err(e) = self.stage_admit_write(
+                    && let Err(e) = self.stage_admit_kv_write(
                         rls_write_check,
                         &body,
                         &doc_id,

@@ -344,6 +344,11 @@ fn read_payload(
     context: &str,
     result: crate::Result<crate::bridge::envelope::Response>,
 ) -> Result<Option<Vec<u8>>, DdlError> {
+    if let Ok(resp) = &result
+        && resp.status == crate::bridge::envelope::Status::NotFound
+    {
+        return Ok(None);
+    }
     match result.and_then(payload_or_typed_error) {
         Ok(payload) => Ok(Some(payload)),
         Err(crate::Error::DataPlane(ErrorCode::NotFound)) => Ok(None),
