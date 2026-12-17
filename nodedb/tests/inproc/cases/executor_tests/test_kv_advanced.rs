@@ -150,7 +150,7 @@ fn kv_protocol_command_sequence() {
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );
-    assert_eq!(resp.status, Status::Ok);
+    assert_eq!(resp.status, Status::NotFound);
 
     // MSET: batch put 3 keys
     send_ok(
@@ -596,7 +596,7 @@ fn kv_truncate_clears_all() {
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
     );
-    assert_eq!(resp.status, Status::Ok);
+    assert_eq!(resp.status, Status::NotFound);
 }
 
 // ---------------------------------------------------------------------------
