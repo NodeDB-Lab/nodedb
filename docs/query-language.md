@@ -557,8 +557,7 @@ $$ BEGIN
 END; $$;
 
 -- SYNC: fires in the same transaction on the Data Plane (ACID, adds trigger latency)
-CREATE TRIGGER enforce_balance AFTER UPDATE ON accounts FOR EACH ROW
-WITH (EXECUTION = SYNC)
+CREATE SYNC TRIGGER enforce_balance AFTER UPDATE ON accounts FOR EACH ROW
 $$ BEGIN
     IF NEW.balance < 0 THEN
         RAISE EXCEPTION 'Balance cannot go negative';
@@ -566,8 +565,7 @@ $$ BEGIN
 END; $$;
 
 -- DEFERRED: fires at COMMIT time, batched (ACID)
-CREATE TRIGGER validate_totals AFTER INSERT ON line_items FOR EACH ROW
-WITH (EXECUTION = DEFERRED)
+CREATE DEFERRED TRIGGER validate_totals AFTER INSERT ON line_items FOR EACH ROW
 $$ BEGIN
     -- validation logic
 END; $$;
@@ -794,7 +792,7 @@ Indexes follow their collection's lifecycle: `DROP COLLECTION` hides them,
 
 ```sql
 -- CDC from strict to columnar (auto-refreshed on writes)
-CREATE MATERIALIZED VIEW order_stats AS
+CREATE MATERIALIZED VIEW order_stats ON orders AS
     SELECT status, COUNT(*), SUM(total) FROM orders GROUP BY status;
 
 -- Trigger a full refresh (re-executes the defining query against current data)

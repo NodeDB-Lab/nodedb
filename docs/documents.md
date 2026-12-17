@@ -131,7 +131,7 @@ SELECT * FROM orders WHERE id = '...';
 ALTER COLLECTION orders ADD COLUMN region STRING DEFAULT 'us-east';
 
 -- Create a materialized view for analytics (HTAP)
-CREATE MATERIALIZED VIEW order_stats AS
+CREATE MATERIALIZED VIEW order_stats ON orders AS
 SELECT status, COUNT(*), SUM(total)
 FROM orders
 GROUP BY status;
