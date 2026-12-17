@@ -81,6 +81,10 @@ impl OffsetStore {
             .map_err(|e| storage_err("offset image: commit", e))?;
         let cache = load_cache(&self.db)?;
         *self.cache.write().unwrap_or_else(|p| p.into_inner()) = cache;
+        self.consumed_offsets
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         Ok(())
     }
 }

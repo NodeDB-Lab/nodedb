@@ -430,8 +430,9 @@ impl OffsetStore {
 
     // ── Consumed-offset tracking (memory-only, for COMMIT OFFSETS) ────────
 
-    /// Record the highest offset delivered to this group per partition.
-    /// Monotonic: never moves a recorded consumed position backward.
+    /// Record the latest offset delivered to this group per partition.
+    /// Overwrites any prior uncommitted position so a smaller `LIMIT` batch
+    /// followed by `COMMIT OFFSETS` commits only what that batch delivered.
     pub fn record_consumed_offsets(
         &self,
         database_id: DatabaseId,
@@ -455,10 +456,7 @@ impl OffsetStore {
             .unwrap_or_else(|p| p.into_inner());
         let partitions = consumed.entry(key).or_default();
         for &(partition_id, offset) in offsets {
-            let entry = partitions.entry(partition_id).or_insert(CdcOffset::ZERO);
-            if offset > *entry {
-                *entry = offset;
-            }
+            partitions.insert(partition_id, offset);
         }
     }
 
@@ -787,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn consumed_offsets_track_monotonically_and_clear_on_drop() {
+    fn consumed_offsets_track_latest_batch_and_clear_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let store = OffsetStore::open(dir.path()).unwrap();
         let db = DatabaseId::new(7);
@@ -795,11 +793,11 @@ mod tests {
         assert!(store.get_consumed_offsets(db, 1, "s", "g").is_empty());
 
         store.record_consumed_offsets(db, 1, "s", "g", &[(0, CdcOffset::new(2, 1))]);
-        // Older offset must not regress the recorded consumed position.
+        // Subsequent batch overwrites the uncommitted consumed position.
         store.record_consumed_offsets(db, 1, "s", "g", &[(0, CdcOffset::new(1, 5))]);
         assert_eq!(
             store.get_consumed_offsets(db, 1, "s", "g"),
-            vec![(0, CdcOffset::new(2, 1))]
+            vec![(0, CdcOffset::new(1, 5))]
         );
 
         store.delete_group(db, 1, "s", "g").unwrap();
