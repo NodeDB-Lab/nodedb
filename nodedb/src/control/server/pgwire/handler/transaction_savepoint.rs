@@ -94,24 +94,23 @@ impl NodeDbPgHandler {
                     tenant_id,
                     &stream,
                 );
-                if let Some(buffer) =
-                    self.state
-                        .cdc_router
-                        .get_buffer(database_id, tenant_id, &stream)
-                {
-                    for (pid, offset) in buffer.partition_tails() {
-                        self.sessions.defer_offset_commit(
-                            session_id,
-                            PendingOffsetCommit {
-                                database_id,
-                                tenant_id,
-                                stream: stream.clone(),
-                                group: group.clone(),
-                                partition_id: pid,
-                                offset,
-                            },
-                        );
-                    }
+                for (pid, offset) in self.state.offset_store.get_consumed_offsets(
+                    database_id,
+                    tenant_id,
+                    &stream,
+                    &group,
+                ) {
+                    self.sessions.defer_offset_commit(
+                        session_id,
+                        PendingOffsetCommit {
+                            database_id,
+                            tenant_id,
+                            stream: stream.clone(),
+                            group: group.clone(),
+                            partition_id: pid,
+                            offset,
+                        },
+                    );
                 }
                 Some(Ok(vec![Response::Execution(Tag::new("COMMIT OFFSETS"))]))
             }
