@@ -60,7 +60,7 @@ pub fn create_auth_key(
                     let u = p.to_uppercase();
                     u != "RATE_LIMIT" && u != "EXPIRES"
                 })
-                .map(|s| s.trim_matches('\'').trim_end_matches(',').to_string())
+                .map(|s| s.trim_end_matches(',').trim_matches('\'').to_string())
                 .collect()
         })
         .unwrap_or_default();
