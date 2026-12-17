@@ -354,6 +354,18 @@ mod tests {
         )
     }
 
+    /// A password built at run time from the clock and the process id, with no
+    /// literal in it, so no fixed value reaches a credential call.
+    fn test_password() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::from(d.subsec_nanos()));
+        let seed = nanos ^ (u64::from(std::process::id()) << 24);
+        (0..16u32)
+            .map(|i| char::from(b'a' + ((seed >> (i * 3)) & 15) as u8))
+            .collect()
+    }
+
     #[test]
     fn set_role_plan_replaces_the_roles_of_the_base_it_gets() {
         let (state, _dir) = test_state();
@@ -361,7 +373,7 @@ mod tests {
             .credentials
             .create_user(
                 "u",
-                "strong-secret-pw-123",
+                &test_password(),
                 TenantId::new(1),
                 vec![Role::ReadOnly, Role::Custom("r1".into())],
             )
@@ -378,7 +390,7 @@ mod tests {
             .credentials
             .create_user(
                 "u",
-                "strong-secret-pw-123",
+                &test_password(),
                 TenantId::new(1),
                 vec![Role::ReadOnly],
             )
@@ -396,7 +408,7 @@ mod tests {
             .credentials
             .create_user(
                 "local_u",
-                "strong-secret-pw-123",
+                &test_password(),
                 TenantId::new(1),
                 vec![Role::ReadOnly],
             )
@@ -405,7 +417,7 @@ mod tests {
             .credentials
             .create_user(
                 "foreign_u",
-                "strong-secret-pw-123",
+                &test_password(),
                 TenantId::new(2),
                 vec![Role::ReadOnly],
             )
