@@ -172,8 +172,7 @@ mod tests {
 
     #[test]
     fn parse_literal_last_writer_wins() {
-        let sv =
-            SparseVector::parse_literal("'{5: 0.5, 2: 0.3, 5: 0.9, 7: 0.4, 7: 0.0}'").unwrap();
+        let sv = SparseVector::parse_literal("'{5: 0.5, 2: 0.3, 5: 0.9, 7: 0.4, 7: 0.0}'").unwrap();
         assert_eq!(sv.entries(), &[(2, 0.3), (5, 0.9)]);
     }
 

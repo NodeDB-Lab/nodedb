@@ -451,11 +451,7 @@ mod tests {
             assert!(plain_msgpack_keeps_type(v), "expected true for {v:?}");
         }
         let nested = crate::Value::Object(
-            [(
-                "arr".to_string(),
-                crate::Value::Array(lossless.to_vec()),
-            )]
-            .into(),
+            [("arr".to_string(), crate::Value::Array(lossless.to_vec()))].into(),
         );
         assert!(plain_msgpack_keeps_type(&nested));
     }
@@ -464,12 +460,24 @@ mod tests {
     fn document_body_round_trips_lossy_variants_via_native_object() {
         let doc = crate::Value::Object(
             [
-                ("ulid".into(), crate::Value::Ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV".into())),
+                (
+                    "ulid".into(),
+                    crate::Value::Ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV".into()),
+                ),
                 ("regex".into(), crate::Value::Regex("^foo.*".into())),
-                ("dur".into(), crate::Value::Duration(crate::NdbDuration::from_micros(-250))),
-                ("set".into(), crate::Value::Set(vec![crate::Value::Integer(7)])),
+                (
+                    "dur".into(),
+                    crate::Value::Duration(crate::NdbDuration::from_micros(-250)),
+                ),
+                (
+                    "set".into(),
+                    crate::Value::Set(vec![crate::Value::Integer(7)]),
+                ),
                 ("empty_set".into(), crate::Value::Set(vec![])),
-                ("vec".into(), crate::Value::Vector(vec![0.25_f32, -1.5_f32].into())),
+                (
+                    "vec".into(),
+                    crate::Value::Vector(vec![0.25_f32, -1.5_f32].into()),
+                ),
                 (
                     "cell".into(),
                     crate::Value::ArrayCell(crate::ArrayCell {

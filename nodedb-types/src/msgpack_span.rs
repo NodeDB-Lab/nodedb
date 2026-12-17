@@ -72,12 +72,7 @@ fn checked_advance(buf: &[u8], offset: usize, size: usize) -> Option<usize> {
 
 /// Return `Some(offset + header + len)` without overflowing `header + len`.
 #[inline(always)]
-fn checked_advance_sized(
-    buf: &[u8],
-    offset: usize,
-    header: usize,
-    len: usize,
-) -> Option<usize> {
+fn checked_advance_sized(buf: &[u8], offset: usize, header: usize, len: usize) -> Option<usize> {
     checked_advance(buf, offset, header.checked_add(len)?)
 }
 
