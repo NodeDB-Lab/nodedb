@@ -228,9 +228,11 @@ impl QueryContext {
             let plan_kind = describe_plan(&phys_plan);
             let redaction = QueryRedaction::for_plan(tenant_id, database_id, sec.auth, &phys_plan);
             let response = run_source_plan(&read_ctx, task.plan).await?;
+            let found = response.status != crate::bridge::envelope::Status::NotFound;
             let payload = payload_or_typed_error(response)?;
             let shaped = shape_response_materialized(MaterializedShapeRequest {
                 payload: &payload,
+                found,
                 plan: &phys_plan,
                 plan_kind,
                 projection: Some(&sel_output_schema),

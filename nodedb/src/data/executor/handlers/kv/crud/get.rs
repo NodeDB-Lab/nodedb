@@ -57,7 +57,7 @@ impl CoreLoop {
                     Err(e) => return self.response_error(task, e),
                 };
                 if matches!(staged_ttl, Some(StagedTtl::ExpireAt(t)) if t <= current_ms()) {
-                    return self.response_with_payload(task, Vec::new());
+                    return self.response_not_found(task);
                 }
                 let staged = match overlay.get_by_doc_id(&coll_key, &doc_id) {
                     Ok(staged) => staged,
@@ -71,17 +71,17 @@ impl CoreLoop {
                                 body,
                                 &self.crs_context(),
                             ) {
-                                self.response_with_payload(task, Vec::new())
+                                self.response_not_found(task)
                             } else {
                                 self.response_with_payload(task, body.clone())
                             }
                         }
-                        Staged::Tombstone => self.response_with_payload(task, Vec::new()),
+                        Staged::Tombstone => self.response_not_found(task),
                     };
                 }
                 // A staged TRUNCATE hides every base row with no staged put.
                 if overlay.is_truncated(&coll_key) {
-                    return self.response_with_payload(task, Vec::new());
+                    return self.response_not_found(task);
                 }
             }
         }
@@ -108,7 +108,7 @@ impl CoreLoop {
                     &value,
                     &self.crs_context(),
                 ) {
-                    return self.response_with_payload(task, Vec::new());
+                    return self.response_not_found(task);
                 }
                 if let Some(ref m) = self.metrics {
                     m.record_kv_get();
@@ -116,7 +116,7 @@ impl CoreLoop {
                 // Value is already standard msgpack — pass through directly.
                 self.response_with_payload(task, value)
             }
-            None => self.response_with_payload(task, Vec::new()),
+            None => self.response_not_found(task),
         }
     }
 }

@@ -85,7 +85,7 @@ impl CoreLoop {
         prov: &SyncProvenance,
     ) -> Response {
         match response.status {
-            Status::Ok | Status::Partial => {
+            Status::Ok | Status::Partial | Status::NotFound => {
                 self.sync_commit(prov);
                 self.sync_ack_response(task, AckStatus::Applied, prov.seq)
             }

@@ -53,6 +53,7 @@ pub(crate) async fn data_plane_response_to_native(
         QueryRedaction::for_plan(ctx.tenant_id(), ctx.database_id(), ctx.auth_context(), plan);
     match shape_response_materialized(MaterializedShapeRequest {
         payload: &response.payload,
+        found: response.status != crate::bridge::envelope::Status::NotFound,
         plan,
         plan_kind,
         projection: None,

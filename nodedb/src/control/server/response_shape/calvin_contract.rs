@@ -222,7 +222,10 @@ mod tests {
     }
 
     fn ctx(session: &(dyn SequenceRecorder + Sync)) -> CalvinFoldCtx<'_> {
-        CalvinFoldCtx { session }
+        CalvinFoldCtx {
+            session,
+            no_op: false,
+        }
     }
 
     /// A `RETURNING id, n` insert with a contract.

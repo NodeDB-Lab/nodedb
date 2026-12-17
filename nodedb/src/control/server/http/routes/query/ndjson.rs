@@ -353,14 +353,21 @@ async fn ndjson_at_consistency(
                     database_id,
                     tenant_id,
                 );
+                let is_kv_get = matches!(
+                    &plan_for_shape,
+                    crate::bridge::envelope::PhysicalPlan::Kv(
+                        nodedb_physical::physical_plan::KvOp::Get { .. }
+                    )
+                );
                 for payload in &payloads {
-                    if payload.is_empty() {
+                    if payload.is_empty() && !is_kv_get {
                         continue;
                     }
                     task_rows += append_ndjson_payload(
                         &mut ndjson,
                         MaterializedShapeRequest {
                             payload,
+                            found: !payload.is_empty() || is_kv_get,
                             plan: &plan_for_shape,
                             plan_kind,
                             projection: Some(&output_schema),

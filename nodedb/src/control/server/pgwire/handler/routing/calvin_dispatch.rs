@@ -208,6 +208,7 @@ impl NodeDbPgHandler {
                     database_id,
                     session_id,
                     projection,
+                    no_op: false,
                 },
             );
         }
@@ -271,6 +272,7 @@ impl NodeDbPgHandler {
                 database_id,
                 session_id,
                 projection,
+                no_op: outcome.tasks_dispatched == 0 && outcome.apply_result.is_none(),
             },
         )
     }
@@ -292,6 +294,7 @@ impl NodeDbPgHandler {
             database_id,
             session_id,
             projection,
+            no_op,
         } = shaping;
         // The session takes the sequence values the frozen RETURNING rows
         // drew, as the single-shard dispatch loop's evaluation records them,
@@ -306,11 +309,18 @@ impl NodeDbPgHandler {
         .with_read_only(self.sessions.is_read_only_transaction(session_id));
         let plans: Vec<&crate::bridge::envelope::PhysicalPlan> =
             tasks.iter().map(|task| &task.plan).collect();
-        let fold = fold_calvin_batch(&plans, apply_resp, &CalvinFoldCtx { session: &session })
-            .map_err(|e| match e {
-                CalvinFoldError::Verb(e) => dml_fold_error_to_pg(&e),
-                CalvinFoldError::Shape(e) => error_to_pg(&e),
-            })?;
+        let fold = fold_calvin_batch(
+            &plans,
+            apply_resp,
+            &CalvinFoldCtx {
+                session: &session,
+                no_op,
+            },
+        )
+        .map_err(|e| match e {
+            CalvinFoldError::Verb(e) => dml_fold_error_to_pg(&e),
+            CalvinFoldError::Shape(e) => error_to_pg(&e),
+        })?;
         let metered = calvin_metered_rows(&plans, apply_resp);
         for (task, rows) in tasks.iter().zip(metered) {
             meter_calvin_task(&self.state, metering_scope.as_ref(), task, rows);
@@ -352,4 +362,6 @@ struct CalvinBatchShaping<'a> {
     session_id: SessionId,
     /// Announced output columns/types for `RETURNING` projections.
     projection: Option<&'a crate::control::server::response_shape::schema::OutputSchema>,
+    /// Whether the OLLP reconnaissance found no rows to write.
+    no_op: bool,
 }

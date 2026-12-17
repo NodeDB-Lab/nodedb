@@ -435,7 +435,10 @@ pub(crate) async fn handle_direct_op(
                         seq,
                         apply,
                         &plans,
-                        &CalvinFoldCtx { session: &session },
+                        &CalvinFoldCtx {
+                            session: &session,
+                            no_op: false,
+                        },
                     )
                 }
                 Err(e) => error_to_native(seq, &e),

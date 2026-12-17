@@ -32,9 +32,11 @@ pub(crate) async fn read_query_rows(
     let response = run_source_plan(ctx, (*source.plan).clone()).await?;
     // A refused read keeps its Data-Plane code: an exhausted scan budget
     // reaches the client as the budget error.
+    let found = response.status != crate::bridge::envelope::Status::NotFound;
     let payload = payload_or_typed_error(response)?;
     let shaped = shape_response_materialized(MaterializedShapeRequest {
         payload: &payload,
+        found,
         plan: &source.plan,
         plan_kind: describe_plan(&source.plan),
         projection: None,

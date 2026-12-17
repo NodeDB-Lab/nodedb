@@ -41,10 +41,12 @@ impl StatementShaper<'_> {
         plan_kind: PlanKind,
         database_id: DatabaseId,
         payload: &[u8],
+        found: bool,
     ) -> Result<ShapeOutcome, NodeDbError> {
         let redaction = QueryRedaction::for_plan(self.tenant_id, database_id, self.auth, plan);
         shape_response_materialized(MaterializedShapeRequest {
             payload,
+            found,
             plan,
             plan_kind,
             projection: self.projection,

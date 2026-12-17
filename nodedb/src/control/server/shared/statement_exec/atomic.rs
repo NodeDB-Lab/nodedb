@@ -327,6 +327,7 @@ async fn commit_static(
         apply_result,
         plans,
         database_id: exec.database_id,
+        no_op: false,
     };
     meter_applied(exec, &applied);
     Ok(applied)
@@ -342,6 +343,7 @@ pub(crate) fn calvin_answer(
         apply_result,
         plans,
         database_id,
+        no_op,
     } = applied;
     let plan_refs: Vec<_> = plans.iter().collect();
     // The writes ran in `database_id`, so the session's values land there.
@@ -349,7 +351,10 @@ pub(crate) fn calvin_answer(
     let fold = fold_calvin_batch(
         &plan_refs,
         apply_result.as_ref(),
-        &CalvinFoldCtx { session: &session },
+        &CalvinFoldCtx {
+            session: &session,
+            no_op,
+        },
     )
     .map_err(|error| match error {
         CalvinFoldError::Verb(error) => StatementError::DmlFold(error),

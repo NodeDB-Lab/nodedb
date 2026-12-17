@@ -59,10 +59,11 @@ pub(super) async fn append_response(
     response: crate::bridge::envelope::Response,
     append: &ShapedAppend<'_>,
 ) -> Result<(), ApiError> {
-    if response.status != Status::Ok {
+    if response.status != Status::Ok && response.status != Status::NotFound {
         return Err(response_error(&response));
     }
-    append_payload(result, &response.payload.to_vec(), append).await
+    let found = response.status != Status::NotFound;
+    append_payload_with_found(result, &response.payload.to_vec(), append, found).await
 }
 
 /// Shape one payload into rows (preserving column headers even on an empty
@@ -73,11 +74,25 @@ pub(super) async fn append_payload(
     payload: &[u8],
     append: &ShapedAppend<'_>,
 ) -> Result<(), ApiError> {
+    append_payload_with_found(result, payload, append, !payload.is_empty()).await
+}
+
+async fn append_payload_with_found(
+    result: &mut ShapedJsonResult,
+    payload: &[u8],
+    append: &ShapedAppend<'_>,
+    found: bool,
+) -> Result<(), ApiError> {
+    let is_kv_get = matches!(
+        append.plan,
+        crate::bridge::envelope::PhysicalPlan::Kv(nodedb_physical::physical_plan::KvOp::Get { .. })
+    );
     if payload.is_empty()
         && matches!(
             append.plan_kind,
             PlanKind::Execution | PlanKind::DmlResult(_) | PlanKind::DmlResultByOp
         )
+        && !(is_kv_get && found)
     {
         return Ok(());
     }
@@ -91,6 +106,7 @@ pub(super) async fn append_payload(
     );
     match shape_http_payload(MaterializedShapeRequest {
         payload,
+        found,
         plan: append.plan,
         plan_kind: append.plan_kind,
         projection: Some(append.output_schema),

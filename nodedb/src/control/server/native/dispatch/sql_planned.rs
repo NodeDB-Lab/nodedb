@@ -187,6 +187,7 @@ pub(super) async fn execute_planned(
                 &applied.plans,
                 &CalvinFoldCtx {
                     session: &sequences.in_database(applied.database_id),
+                    no_op: applied.no_op,
                 },
             );
             return resp(mirror_confirmed(ctx, seq, sync_database, response).await);

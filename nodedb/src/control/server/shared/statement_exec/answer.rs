@@ -141,7 +141,7 @@ impl StatementFold {
             let mut combined: Option<ShapedRows> = None;
             for rows in &outcome.returning_rows {
                 match shaper
-                    .shape(plan, PlanKind::ReturningRows, exec.database_id, rows)
+                    .shape(plan, PlanKind::ReturningRows, exec.database_id, rows, true)
                     .await
                 {
                     Ok(ShapeOutcome::Rows(mut shaped)) => {
@@ -265,7 +265,13 @@ async fn shape_task_rows(
         sequences: exec.sequences,
     };
     match shaper
-        .shape(plan, plan_kind, exec.database_id, payload)
+        .shape(
+            plan,
+            plan_kind,
+            exec.database_id,
+            payload,
+            !payload.is_empty(),
+        )
         .await
     {
         Ok(ShapeOutcome::Rows(shaped)) => Ok(Some(shaped)),

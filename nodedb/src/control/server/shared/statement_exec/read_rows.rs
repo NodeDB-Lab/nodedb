@@ -87,7 +87,13 @@ pub(crate) async fn collect_read_rows(
             sequences: &sequences,
         };
         let outcome = shaper
-            .shape(&plan, describe_plan(&plan), database_id, &response.payload)
+            .shape(
+                &plan,
+                describe_plan(&plan),
+                database_id,
+                &response.payload,
+                response.status != crate::bridge::envelope::Status::NotFound,
+            )
             .await
             .map_err(StatementError::Shape)?;
         let ShapeOutcome::Rows(mut shaped) = outcome else {
