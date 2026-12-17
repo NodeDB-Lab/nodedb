@@ -649,7 +649,10 @@ mod tests {
             target_node: 3,
             write_pause_budget_us: 500_000,
         };
-        let exec_err = catchup_exec.execute(conflict_req.clone()).await.unwrap_err();
+        let exec_err = catchup_exec
+            .execute(conflict_req.clone())
+            .await
+            .unwrap_err();
         assert!(
             matches!(exec_err, ClusterError::MigrationInProgress { vshard_id: 0 }),
             "expected MigrationInProgress during CatchUp conflict, got: {exec_err:?}"
