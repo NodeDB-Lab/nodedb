@@ -79,5 +79,6 @@ fn resolved_outcome(vshard_id: VShardId, response: Response) -> GatewayOutcome {
         shard_watermarks: vec![(vshard_id, response.watermark_lsn)],
         read_vshards: response.read_vshards,
         not_found: false,
+        point_not_found: false,
     }
 }

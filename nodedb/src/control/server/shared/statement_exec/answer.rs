@@ -100,7 +100,7 @@ impl StatementFold {
         plan_kind: PlanKind,
         payload: &[u8],
     ) -> Result<Option<u64>, StatementError> {
-        match shape_task_rows(exec, plan, plan_kind, payload).await? {
+        match shape_task_rows(exec, plan, plan_kind, payload, !payload.is_empty()).await? {
             Some(shaped) => Ok(Some(self.fold_shaped(shaped))),
             None => Ok(None),
         }
@@ -188,6 +188,7 @@ impl StatementFold {
         exec: &StatementExec<'_>,
         plan: &PhysicalPlan,
         payload: &[u8],
+        found: bool,
     ) -> Result<Option<u64>, StatementError> {
         let plan_kind = describe_plan(plan);
         let count_bearing = matches!(plan_kind, PlanKind::DmlResult(_) | PlanKind::DmlResultByOp);
@@ -209,7 +210,7 @@ impl StatementFold {
             self.tag.fold_opaque();
             return Ok(None);
         }
-        if let Some(shaped) = shape_task_rows(exec, plan, plan_kind, payload).await? {
+        if let Some(shaped) = shape_task_rows(exec, plan, plan_kind, payload, found).await? {
             // An empty payload without announced columns (e.g. an unprojected
             // internal PointGet or maintenance op) carries no headers to keep.
             if payload.is_empty() && shaped.columns.is_empty() && shaped.rows.is_empty() {
@@ -256,6 +257,7 @@ async fn shape_task_rows(
     plan: &PhysicalPlan,
     plan_kind: PlanKind,
     payload: &[u8],
+    found: bool,
 ) -> Result<Option<ShapedRows>, StatementError> {
     let shaper = StatementShaper {
         state: exec.state,
@@ -265,13 +267,7 @@ async fn shape_task_rows(
         sequences: exec.sequences,
     };
     match shaper
-        .shape(
-            plan,
-            plan_kind,
-            exec.database_id,
-            payload,
-            !payload.is_empty(),
-        )
+        .shape(plan, plan_kind, exec.database_id, payload, found)
         .await
     {
         Ok(ShapeOutcome::Rows(shaped)) => Ok(Some(shaped)),
@@ -369,7 +365,7 @@ mod tests {
         };
         let mut fold_with_cols = StatementFold::for_tasks(&[]);
         let counted = fold_with_cols
-            .fold_answer(&exec_with_cols, &plan, &[])
+            .fold_answer(&exec_with_cols, &plan, &[], false)
             .await
             .expect("empty projected point get succeeds");
         assert_eq!(counted, Some(0));
@@ -384,7 +380,7 @@ mod tests {
         };
         let mut fold_without_cols = StatementFold::for_tasks(&[]);
         let unprojected = fold_without_cols
-            .fold_answer(&exec_without_cols, &plan, &[])
+            .fold_answer(&exec_without_cols, &plan, &[], false)
             .await
             .expect("empty unprojected point get succeeds");
         assert_eq!(unprojected, None);

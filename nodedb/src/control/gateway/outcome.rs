@@ -31,6 +31,8 @@ pub struct GatewayOutcome {
     ///
     /// Always `false` for a fan-out: there it means a shard holds no slice.
     pub not_found: bool,
+    /// A single-route point lookup missed (`Status::NotFound`, `error_code: None`).
+    pub point_not_found: bool,
 }
 
 impl GatewayOutcome {
@@ -49,6 +51,15 @@ impl GatewayOutcome {
             .unwrap_or(Lsn::ZERO);
         if self.not_found {
             return not_found_response(watermark_lsn, self.read_vshards);
+        }
+        if self.point_not_found {
+            return response(
+                Status::NotFound,
+                None,
+                Payload::empty(),
+                watermark_lsn,
+                self.read_vshards,
+            );
         }
         let payload = self
             .payloads
@@ -123,7 +134,7 @@ mod tests {
         ReadShards::single(VShardId::new(3))
     }
 
-    fn outcome(not_found: bool) -> GatewayOutcome {
+    fn outcome(not_found: bool, point_not_found: bool) -> GatewayOutcome {
         GatewayOutcome {
             payloads: vec![vec![0x90]],
             shard_watermarks: vec![
@@ -132,12 +143,13 @@ mod tests {
             ],
             read_vshards: read_vshards(),
             not_found,
+            point_not_found,
         }
     }
 
     #[test]
     fn a_not_found_verdict_keeps_its_error_status_and_code() {
-        let resp = outcome(true).into_response();
+        let resp = outcome(true, false).into_response();
         assert_eq!(resp.status, Status::Error);
         assert_eq!(resp.error_code.as_deref(), Some(&ErrorCode::NotFound));
         assert_eq!(resp.watermark_lsn, Lsn::new(9));
@@ -145,8 +157,18 @@ mod tests {
     }
 
     #[test]
+    fn a_point_not_found_verdict_keeps_its_not_found_status() {
+        let resp = outcome(false, true).into_response();
+        assert_eq!(resp.status, Status::NotFound);
+        assert!(resp.error_code.is_none());
+        assert!(resp.payload.is_empty());
+        assert_eq!(resp.watermark_lsn, Lsn::new(9));
+        assert_eq!(resp.read_vshards, read_vshards());
+    }
+
+    #[test]
     fn a_success_keeps_its_payload_watermark_and_read_vshards() {
-        let resp = outcome(false).into_response();
+        let resp = outcome(false, false).into_response();
         assert_eq!(resp.status, Status::Ok);
         assert!(resp.error_code.is_none());
         assert_eq!(resp.payload.to_vec(), vec![0x90u8]);

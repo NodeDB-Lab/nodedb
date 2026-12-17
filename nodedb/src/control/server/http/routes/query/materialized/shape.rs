@@ -172,16 +172,21 @@ pub(super) async fn run_task_loop(
             txn_id: None,
             linearizable: crate::control::server::shared::session::read_scope::linearizable(),
         };
-        let payloads = gateway
-            .execute(&gw_ctx, checked)
+        let resp = gateway
+            .execute_response(&gw_ctx, checked)
             .await
             .map_err(gateway_error)?;
         // Autocommit: the TRUNCATE is durable, so its sequences restart now.
         restart_plan_identity(&state.shared, task_database_id, tenant_id, &plan_for_shape)
             .map_err(gateway_error)?;
-        for payload in &payloads {
-            append_payload(&mut result, payload, &append).await?;
-        }
+        let found = resp.status != crate::bridge::envelope::Status::NotFound;
+        super::append::append_payload_with_found(
+            &mut result,
+            resp.payload.as_ref(),
+            &append,
+            found,
+        )
+        .await?;
         meter_task_dispatch(
             &state.shared,
             &scope,

@@ -130,6 +130,7 @@ pub(super) async fn dispatch_local(
             shard_watermarks: vec![(vshard_id, Lsn::ZERO)],
             read_vshards: crate::types::ReadShards::new(),
             not_found: false,
+            point_not_found: false,
         });
     }
 
@@ -154,6 +155,7 @@ pub(super) async fn dispatch_local(
         shard_watermarks: vec![(vshard_id, resp.watermark_lsn)],
         read_vshards: resp.read_vshards.clone(),
         not_found: crate::control::local_dispatch::is_not_found(&resp),
+        point_not_found: resp.status == crate::bridge::envelope::Status::NotFound,
     })
 }
 

@@ -111,10 +111,12 @@ impl NodeDbPgHandler {
     ///
     /// Returns the rows the payload decoded to, `None` for a passthrough
     /// payload with no row count.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn fold_gateway_payload(
         &self,
         fold: &mut GatewayFold,
         payload: &[u8],
+        found: bool,
         plan_kind: PlanKind,
         shape_plan: Option<&PhysicalPlan>,
         tag_role: TaskTagRole,
@@ -127,7 +129,7 @@ impl NodeDbPgHandler {
             // the shaper rather than NULL-filled. Any other one evaluates.
             (true, Some(plan)) => compose::shape_response_materialized(MaterializedShapeRequest {
                 payload,
-                found: !payload.is_empty(),
+                found,
                 plan,
                 plan_kind,
                 projection: shaping.projection,

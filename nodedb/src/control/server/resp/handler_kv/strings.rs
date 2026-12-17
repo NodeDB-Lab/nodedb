@@ -243,7 +243,7 @@ pub(in crate::control::server::resp) async fn handle_exists(
             system_time: nodedb_types::SystemTimeScope::Current,
         });
         match dispatch_kv(state, session, plan).await {
-            Ok(resp) if resp.status == Status::Ok && !resp.payload.is_empty() => count += 1,
+            Ok(resp) if resp.status == Status::Ok => count += 1,
             Ok(_) => {}
             // A policy refusal is not an absent key: reporting it as one will
             // let EXISTS answer a question the caller is not allowed to ask.

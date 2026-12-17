@@ -138,6 +138,7 @@ pub(crate) async fn handle_graph_match(
     // A MATCH issued inside a native transaction records the versions its
     // core reported, identical to every other read seam.
     if (response.status == Status::Ok
+        || response.status == Status::NotFound
         || response.error_code.as_deref() == Some(&crate::bridge::envelope::ErrorCode::NotFound))
         && ctx.sessions.transaction_state(ctx.peer_addr)
             == crate::control::server::shared::session::TransactionState::InBlock

@@ -171,8 +171,13 @@ pub(crate) async fn run_statement_loop(
                         continue;
                     }
                     Ok(TxnTaskOutcome::CloneHandled(clone_response)) => {
-                        fold.fold_answer(exec, &plan, clone_response.payload.as_ref())
-                            .await?;
+                        fold.fold_answer(
+                            exec,
+                            &plan,
+                            clone_response.payload.as_ref(),
+                            clone_response.status != Status::NotFound,
+                        )
+                        .await?;
                         continue;
                     }
                     Ok(TxnTaskOutcome::InsteadOf) => {
@@ -227,6 +232,7 @@ pub(crate) async fn run_statement_loop(
         // an absent-key point read (a `NotFound` from the Data Plane) is
         // captured too: a "not found" is a validatable phantom observation.
         let records_read = task_response.status == Status::Ok
+            || task_response.status == Status::NotFound
             || task_response.error_code.as_deref() == Some(&ErrorCode::NotFound);
         if records_read && let Some(txn) = txn {
             record_reads_for_response(
@@ -255,7 +261,12 @@ pub(crate) async fn run_statement_loop(
 
         fold.last_lsn = task_response.watermark_lsn.as_u64();
         let task_rows = fold
-            .fold_answer(exec, &plan, task_response.payload.as_ref())
+            .fold_answer(
+                exec,
+                &plan,
+                task_response.payload.as_ref(),
+                task_response.status != Status::NotFound,
+            )
             .await?;
 
         // Metered once per successfully dispatched task.

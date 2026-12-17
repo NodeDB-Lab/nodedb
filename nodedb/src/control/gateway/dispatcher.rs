@@ -41,6 +41,8 @@ pub struct DispatchOutcome {
     /// A fan-out reads it as a shard that holds no slice. A single-route
     /// task reports it as the Data Plane's verdict on that task.
     pub not_found: bool,
+    /// The owning core returned `Status::NotFound` (`error_code: None`) for a point lookup.
+    pub point_not_found: bool,
 }
 
 /// Parameters for [`dispatch_route`]. `txn_id` is session-transaction

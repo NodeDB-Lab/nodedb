@@ -341,7 +341,7 @@ async fn ndjson_at_consistency(
         };
 
         match dispatch_result {
-            Ok(payloads) => {
+            Ok((payloads, found)) => {
                 // Row count for metering below — a per-row shaping error doesn't
                 // change whether the task is billed, only how many rows count.
                 let mut task_rows: u64 = 0;
@@ -360,14 +360,14 @@ async fn ndjson_at_consistency(
                     )
                 );
                 for payload in &payloads {
-                    if payload.is_empty() && !is_kv_get {
+                    if !found || (payload.is_empty() && !is_kv_get) {
                         continue;
                     }
                     task_rows += append_ndjson_payload(
                         &mut ndjson,
                         MaterializedShapeRequest {
                             payload,
-                            found: !payload.is_empty() || is_kv_get,
+                            found,
                             plan: &plan_for_shape,
                             plan_kind,
                             projection: Some(&output_schema),

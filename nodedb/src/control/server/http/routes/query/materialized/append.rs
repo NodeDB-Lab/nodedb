@@ -77,7 +77,7 @@ pub(super) async fn append_payload(
     append_payload_with_found(result, payload, append, !payload.is_empty()).await
 }
 
-async fn append_payload_with_found(
+pub(super) async fn append_payload_with_found(
     result: &mut ShapedJsonResult,
     payload: &[u8],
     append: &ShapedAppend<'_>,

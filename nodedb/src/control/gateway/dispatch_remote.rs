@@ -119,6 +119,7 @@ pub(super) async fn dispatch_remote(
                 // read no vShard of its own to report.
                 read_vshards: resp.read_vshards,
                 not_found: false,
+                point_not_found: false,
             });
         }
         crate::control::server::exchange::Resolved::Plan(p, _) => *p,
@@ -138,6 +139,7 @@ pub(super) async fn dispatch_remote(
                 // this value.
                 read_vshards: crate::types::ReadShards::new(),
                 not_found: false,
+                point_not_found: false,
             });
         }
     };
@@ -229,6 +231,7 @@ pub(super) async fn dispatch_remote(
                 payloads: resp.payloads,
                 read_vshards: crate::types::ReadShards::from_wire(&resp.read_vshards),
                 not_found,
+                point_not_found: false,
             })
         }
         other => Err(Error::Internal {

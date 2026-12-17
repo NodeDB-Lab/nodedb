@@ -39,8 +39,9 @@ impl NodeDbPgHandler {
             txn,
             plan,
         } = task;
-        let records_read =
-            resp.status == Status::Ok || resp.error_code.as_deref() == Some(&ErrorCode::NotFound);
+        let records_read = resp.status == Status::Ok
+            || resp.status == Status::NotFound
+            || resp.error_code.as_deref() == Some(&ErrorCode::NotFound);
         if records_read && let Some(txn) = txn {
             record_reads_for_response(
                 &self.state,

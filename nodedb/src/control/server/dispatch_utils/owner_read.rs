@@ -267,6 +267,7 @@ mod tests {
             shard_watermarks: vec![(VShardId::new(3), Lsn::new(7))],
             read_vshards: ReadShards::single(VShardId::new(3)),
             not_found,
+            point_not_found: false,
         }
     }
 

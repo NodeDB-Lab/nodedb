@@ -302,6 +302,7 @@ impl Gateway {
         // single-route plan keeps it as the Data Plane's verdict.
         let single_route = routes.len() == 1;
         let mut not_found = false;
+        let mut point_not_found = false;
 
         // One deadline for every route and attempt of the statement.
         let deadline = StatementDeadline::of_statement(&shared).tokio_instant();
@@ -378,6 +379,7 @@ impl Gateway {
             // read produces one read-set entry per shard.
             all_shard_watermarks.extend(outcome.shard_watermarks);
             not_found = single_route && outcome.not_found;
+            point_not_found = single_route && outcome.point_not_found;
             read_vshards.merge(&outcome.read_vshards);
 
             for p in outcome.payloads {
@@ -407,6 +409,7 @@ impl Gateway {
             shard_watermarks: all_shard_watermarks,
             read_vshards,
             not_found,
+            point_not_found,
         })
     }
 

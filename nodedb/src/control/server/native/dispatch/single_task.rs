@@ -192,6 +192,7 @@ pub(super) async fn dispatch_single_task(
             // Track direct-op reads, including NotFound phantom observations,
             // identically to native SQL and pgwire conflict detection.
             let records_read = resp.status == Status::Ok
+                || resp.status == Status::NotFound
                 || resp.error_code.as_deref()
                     == Some(&crate::bridge::envelope::ErrorCode::NotFound);
             if records_read
