@@ -321,6 +321,7 @@ impl SystemCatalog {
         txn.commit()
             .map_err(|e| catalog_err("replicated image: commit", e))?;
         self.note_relations_written();
+        self.bump_all_collection_index_epochs();
         self.reload_event_definitions()?;
         Ok(())
     }

@@ -31,6 +31,9 @@ pub struct SystemCatalog {
     /// Moves on every committed write of a collection or array row. A count
     /// cached at one value stays right until it moves.
     pub(super) relations_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Floor for `collection_index_epoch`, bumped on metadata snapshot install
+    /// so every collection's epoch advances while clearing stale map entries.
+    pub(super) index_epoch_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Per-collection index epoch, bumped on every index-registry or vector
     /// index param mutation so per-session `PlanCache` entries for that
     /// collection miss on `CREATE VECTOR INDEX`, `DROP VECTOR INDEX`, etc.
@@ -89,6 +92,7 @@ impl SystemCatalog {
             ))),
             calvin_barrier_logs_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             relations_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            index_epoch_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             collection_index_epochs: Arc::new(std::sync::RwLock::new(
                 std::collections::HashMap::new(),
             )),
@@ -116,19 +120,26 @@ impl SystemCatalog {
     }
 
     /// Current in-memory index epoch for `(database_id, tenant_id, collection)`.
-    /// Starts at 0 and increments on every index-registry or vector-index-params apply.
+    /// Starts at 0 and increments on every index-registry or vector-index-params apply,
+    /// as well as on metadata snapshot install.
     pub fn collection_index_epoch(
         &self,
         database_id: u64,
         tenant_id: u64,
         collection: &str,
     ) -> u64 {
-        self.collection_index_epochs
+        let epochs = self
+            .collection_index_epochs
             .read()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|p| p.into_inner());
+        let floor = self
+            .index_epoch_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        epochs
             .get(&(database_id, tenant_id, collection.to_string()))
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(floor)
+            .max(floor)
     }
 
     /// Advance the in-memory index epoch for `(database_id, tenant_id, collection)`.
@@ -137,10 +148,36 @@ impl SystemCatalog {
             .collection_index_epochs
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        let floor = self
+            .index_epoch_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let entry = epochs
             .entry((database_id, tenant_id, collection.to_string()))
-            .or_insert(0);
-        *entry = entry.wrapping_add(1);
+            .or_insert(floor);
+        *entry = (*entry).max(floor).wrapping_add(1);
+    }
+
+    /// Advance the index epoch floor past all current entries and clear the map
+    /// so metadata snapshot installs invalidate cached plans without leaking
+    /// dropped-collection keys.
+    pub(super) fn bump_all_collection_index_epochs(&self) {
+        let mut epochs = self
+            .collection_index_epochs
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev_floor = self
+            .index_epoch_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let next_floor = epochs
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(prev_floor)
+            .max(prev_floor)
+            .wrapping_add(1);
+        self.index_epoch_generation
+            .store(next_floor, std::sync::atomic::Ordering::Release);
+        epochs.clear();
     }
 
     /// Bootstrap every `_system.*` table from the canonical registry —
