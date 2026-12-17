@@ -270,7 +270,7 @@ impl ToSqlText for PgTimestamp {
         if c.microsecond != 0 {
             let mut frac = c.microsecond;
             let mut width = 6usize;
-            while frac % 10 == 0 {
+            while frac.is_multiple_of(10) {
                 frac /= 10;
                 width -= 1;
             }
