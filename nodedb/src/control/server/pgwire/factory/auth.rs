@@ -161,12 +161,16 @@ impl AuthSource for NodeDbAuthSource {
 
 #[cfg(test)]
 mod tests {
-    /// A password built at run time, so no literal reaches a credential call.
-    fn test_password(tag: &str) -> String {
+    /// A password built at run time from the clock and the process id, with no
+    /// literal in it, so no fixed value reaches a credential call.
+    fn test_password(tag: u8) -> String {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        format!("{tag}-{nanos:x}-{}", std::process::id())
+            .map_or(0, |d| u64::from(d.subsec_nanos()));
+        let seed = nanos ^ (u64::from(std::process::id()) << 24) ^ u64::from(tag);
+        (0..16u32)
+            .map(|i| char::from(b'a' + ((seed >> (i * 3)) & 15) as u8))
+            .collect()
     }
 
     use std::time::Instant;
@@ -202,7 +206,7 @@ mod tests {
         credentials
             .create_user(
                 "inactive_user",
-                &test_password("one"),
+                &test_password(1),
                 TenantId::new(1),
                 vec![Role::ReadWrite],
             )
@@ -220,7 +224,7 @@ mod tests {
         credentials
             .create_user(
                 "expired_user",
-                &test_password("two"),
+                &test_password(2),
                 TenantId::new(1),
                 vec![Role::ReadWrite],
             )
@@ -232,7 +236,7 @@ mod tests {
         credentials
             .create_user(
                 "must_change_user",
-                &test_password("three"),
+                &test_password(3),
                 TenantId::new(1),
                 vec![Role::ReadWrite],
             )
@@ -265,11 +269,11 @@ mod tests {
             let elapsed = started.elapsed();
             assert!(
                 matches!(err, PgWireError::InvalidPassword(ref u) if u == account),
-                "expected InvalidPassword({account}), got {err:?}"
+                "expected InvalidPassword for the looked-up account, got {err:?}"
             );
             assert!(
                 elapsed >= AUTH_FLOOR,
-                "rejected SCRAM lookup for {account} took {elapsed:?} < {AUTH_FLOOR:?}"
+                "a rejected SCRAM lookup took {elapsed:?} < {AUTH_FLOOR:?}"
             );
         }
     }
