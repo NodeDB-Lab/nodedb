@@ -133,7 +133,7 @@ CREATE COLLECTION orders (
 ) WITH (engine='document_strict');
 
 -- OLAP: materialized view auto-replicates to columnar via CDC
-CREATE MATERIALIZED VIEW order_analytics AS
+CREATE MATERIALIZED VIEW order_analytics ON orders AS
 SELECT status, DATE_TRUNC('day', created_at) AS day, COUNT(*), SUM(total)
 FROM orders
 GROUP BY status, day;
