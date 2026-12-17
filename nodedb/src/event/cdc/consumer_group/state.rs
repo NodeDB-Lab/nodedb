@@ -42,6 +42,9 @@ pub struct OffsetStore {
     /// Used to compute `evicted_since_last_poll` in `PollResponse`.
     /// Not persisted — resets to 0 on restart, giving one cycle with delta=0.
     eviction_baselines: std::sync::RwLock<HashMap<GroupKey, u64>>,
+    /// Memory-only: per-group, per-partition last-delivered (consumed) composite offset.
+    /// Updated monotonically when `consume_*` delivers events, and cleared on group drop.
+    consumed_offsets: std::sync::RwLock<HashMap<GroupKey, HashMap<u32, CdcOffset>>>,
 }
 
 impl crate::storage::RedbBacked for OffsetStore {
@@ -88,6 +91,7 @@ impl OffsetStore {
             cache: std::sync::RwLock::new(cache),
             mutation_lock: std::sync::Mutex::new(()),
             eviction_baselines: std::sync::RwLock::new(HashMap::new()),
+            consumed_offsets: std::sync::RwLock::new(HashMap::new()),
         })
     }
 
@@ -365,9 +369,14 @@ impl OffsetStore {
             .eviction_baselines
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        let mut consumed = self
+            .consumed_offsets
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         for key in cache_keys {
             cache.remove(&key);
             baselines.remove(&key);
+            consumed.remove(&key);
         }
         Ok(())
     }
@@ -417,6 +426,65 @@ impl OffsetStore {
             .unwrap_or_else(|p| p.into_inner());
         let baseline = baselines.insert(key, current_total).unwrap_or(0);
         current_total.saturating_sub(baseline)
+    }
+
+    // ── Consumed-offset tracking (memory-only, for COMMIT OFFSETS) ────────
+
+    /// Record the highest offset delivered to this group per partition.
+    /// Monotonic: never moves a recorded consumed position backward.
+    pub fn record_consumed_offsets(
+        &self,
+        database_id: DatabaseId,
+        tenant_id: u64,
+        stream: &str,
+        group: &str,
+        offsets: &[(u32, CdcOffset)],
+    ) {
+        if offsets.is_empty() {
+            return;
+        }
+        let key = (
+            database_id,
+            tenant_id,
+            stream.to_string(),
+            group.to_string(),
+        );
+        let mut consumed = self
+            .consumed_offsets
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let partitions = consumed.entry(key).or_default();
+        for &(partition_id, offset) in offsets {
+            let entry = partitions.entry(partition_id).or_insert(CdcOffset::ZERO);
+            if offset > *entry {
+                *entry = offset;
+            }
+        }
+    }
+
+    /// Return all tracked consumed `(partition_id, offset)` pairs for a group.
+    /// Empty when nothing has been consumed yet for the group.
+    pub fn get_consumed_offsets(
+        &self,
+        database_id: DatabaseId,
+        tenant_id: u64,
+        stream: &str,
+        group: &str,
+    ) -> Vec<(u32, CdcOffset)> {
+        let key = (
+            database_id,
+            tenant_id,
+            stream.to_string(),
+            group.to_string(),
+        );
+        let consumed = self
+            .consumed_offsets
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        consumed
+            .get(&key)
+            .map(|m| m.iter().map(|(&pid, &offset)| (pid, offset)).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -716,5 +784,25 @@ mod tests {
             store.get_offset(database_id, 1, "s", "g", 1),
             CdcOffset::new(5, 2)
         );
+    }
+
+    #[test]
+    fn consumed_offsets_track_monotonically_and_clear_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OffsetStore::open(dir.path()).unwrap();
+        let db = DatabaseId::new(7);
+
+        assert!(store.get_consumed_offsets(db, 1, "s", "g").is_empty());
+
+        store.record_consumed_offsets(db, 1, "s", "g", &[(0, CdcOffset::new(2, 1))]);
+        // Older offset must not regress the recorded consumed position.
+        store.record_consumed_offsets(db, 1, "s", "g", &[(0, CdcOffset::new(1, 5))]);
+        assert_eq!(
+            store.get_consumed_offsets(db, 1, "s", "g"),
+            vec![(0, CdcOffset::new(2, 1))]
+        );
+
+        store.delete_group(db, 1, "s", "g").unwrap();
+        assert!(store.get_consumed_offsets(db, 1, "s", "g").is_empty());
     }
 }

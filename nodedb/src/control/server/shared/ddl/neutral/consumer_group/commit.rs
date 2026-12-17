@@ -172,16 +172,12 @@ pub async fn commit_offset(
 
         let def = registered_group(state, database_id, tenant_id, &stream_name, &group_name)?;
 
-        // Use the buffer's per-partition tail tracker — NOT a full
-        // buffer scan. A scan is O(N) and silently
-        // misses partitions whose events have been evicted by retention.
-        // Every replica positions events alike, so this node's tails name
-        // the same events on every node.
+        // Commit only up to the last position actually delivered to this
+        // consumer group (not the buffer tail, which may include unconsumed
+        // events beyond the last LIMIT batch).
         let raised: Vec<PartitionOffset> = state
-            .cdc_router
-            .get_buffer(database_id, tenant_id, &stream_name)
-            .map(|buffer| buffer.partition_tails())
-            .unwrap_or_default()
+            .offset_store
+            .get_consumed_offsets(database_id, tenant_id, &stream_name, &group_name)
             .into_iter()
             .filter(|(partition_id, offset)| {
                 *offset

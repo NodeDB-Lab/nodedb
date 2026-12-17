@@ -199,8 +199,19 @@ pub fn consume_local_with_offsets(
         ),
     };
 
+    let partition_offsets = batch_tails(&events);
+    if committed_offsets.is_none() && !partition_offsets.is_empty() {
+        state.offset_store.record_consumed_offsets(
+            params.database_id,
+            params.tenant_id,
+            params.stream_name,
+            params.group_name,
+            &partition_offsets,
+        );
+    }
+
     Ok(ConsumeResult {
-        partition_offsets: batch_tails(&events),
+        partition_offsets,
         events,
         evicted_since_last_poll,
         oldest_available_offset: buffer.earliest_offset().unwrap_or(CdcOffset::ZERO),
@@ -384,5 +395,106 @@ mod tests {
                 .expect("a cursor at the floor misses nothing");
         assert_eq!(served.events.len(), 1);
         assert_eq!(served.events[0].row_id, "after-install");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn limited_consume_records_batch_tail_not_buffer_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_cluster, _group, state_arc, _router, _stop) =
+            crate::event::test_utils::event_test_deps(&dir);
+        let state = state_arc.as_ref();
+        let database_id = crate::types::DatabaseId::DEFAULT;
+        let tenant_id = 1;
+        let stream = "orders_stream";
+        let group = "workers";
+        let retention = crate::event::cdc::stream_def::RetentionConfig {
+            max_events: 16,
+            max_age_secs: 60,
+        };
+        state
+            .stream_registry
+            .register(crate::event::cdc::stream_def::ChangeStreamDef {
+                database_id,
+                tenant_id,
+                name: stream.into(),
+                collection: "orders".into(),
+                op_filter: Default::default(),
+                format: Default::default(),
+                retention: retention.clone(),
+                compaction: Default::default(),
+                webhook: Default::default(),
+                late_data: Default::default(),
+                kafka: Default::default(),
+                owner: "admin".into(),
+                created_at: 0,
+                subscriber_roles: Vec::new(),
+                modification_hlc: nodedb_types::Hlc::ZERO,
+            });
+        state
+            .group_registry
+            .register(crate::event::cdc::consumer_group::ConsumerGroupDef {
+                database_id,
+                tenant_id,
+                name: group.into(),
+                stream_name: stream.into(),
+                owner: "admin".into(),
+                created_at: 0,
+                modification_hlc: nodedb_types::Hlc::ZERO,
+            });
+        let buffer = state
+            .cdc_router
+            .ensure_buffer(database_id, tenant_id, stream, &retention);
+        for seq in 1..=5 {
+            buffer.push(publish(1, seq, &format!("row-{seq}")));
+        }
+
+        // Consume only 2 of the 5 events.
+        let params = ConsumeParams {
+            database_id,
+            tenant_id,
+            stream_name: stream,
+            group_name: group,
+            partition: Some(0),
+            limit: 2,
+        };
+        let first = consume_local_with_offsets(&state_arc, &params, None).expect("first consume");
+        assert_eq!(first.events.len(), 2);
+        assert_eq!(
+            state
+                .offset_store
+                .get_consumed_offsets(database_id, tenant_id, stream, group),
+            vec![(0, CdcOffset::new(1, 2))]
+        );
+
+        // COMMIT OFFSETS commits only up to the consumed position (1:2), not the
+        // buffer tail (1:5), leaving events 3..=5 readable on the next consume.
+        let committed: Vec<crate::event::cdc::consumer_group::PartitionOffset> = state
+            .offset_store
+            .get_consumed_offsets(database_id, tenant_id, stream, group)
+            .into_iter()
+            .map(|(pid, off)| crate::event::cdc::consumer_group::PartitionOffset::new(pid, off))
+            .collect();
+        state
+            .offset_store
+            .advance_offsets(database_id, tenant_id, stream, group, &committed)
+            .expect("advance_offsets");
+        assert_eq!(
+            state
+                .offset_store
+                .get_offset(database_id, tenant_id, stream, group, 0),
+            CdcOffset::new(1, 2)
+        );
+
+        let rest = consume_local_with_offsets(
+            &state_arc,
+            &ConsumeParams {
+                limit: 10,
+                ..params
+            },
+            None,
+        )
+        .expect("remaining consume");
+        let row_ids: Vec<&str> = rest.events.iter().map(|e| e.row_id.as_str()).collect();
+        assert_eq!(row_ids, vec!["row-3", "row-4", "row-5"]);
     }
 }
