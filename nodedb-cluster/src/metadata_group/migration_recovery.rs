@@ -264,6 +264,12 @@ fn is_target_reachable(
 ) -> bool {
     let target_node = match payload {
         MigrationCheckpointPayload::AddLearner { target_node, .. } => *target_node,
+        MigrationCheckpointPayload::CatchUp { target_node, .. } => {
+            if *target_node == 0 {
+                return true;
+            }
+            *target_node
+        }
         MigrationCheckpointPayload::PromoteLearner { target_node, .. } => *target_node,
         MigrationCheckpointPayload::LeadershipTransfer {
             new_leader_node_id, ..
@@ -441,6 +447,7 @@ mod tests {
             id,
             MigrationCheckpointPayload::CatchUp {
                 vshard_id: 3,
+                target_node: 0,
                 learner_log_index_at_add: 5,
             },
             0,

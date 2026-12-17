@@ -625,6 +625,43 @@ mod tests {
             "expected MigrationInProgress for conflicting target, got: {err:?}"
         );
         assert!(exec.in_flight_vshards.lock().unwrap().is_empty());
+
+        let catchup_id = Uuid::new_v4();
+        let (catchup_exec, _catchup_dir) = make_executor();
+        let (catchup_table, _catchup_state_dir) = temp_migration_state();
+        catchup_table
+            .lock()
+            .unwrap()
+            .upsert(make_checkpoint_row(
+                catchup_id,
+                MigrationCheckpointPayload::CatchUp {
+                    vshard_id: 0,
+                    target_node: 2,
+                    learner_log_index_at_add: 10,
+                },
+                1,
+            ))
+            .unwrap();
+        let catchup_exec = catchup_exec.with_migration_state(catchup_table);
+        let conflict_req = MigrationRequest {
+            vshard_id: 0,
+            source_node: 1,
+            target_node: 3,
+            write_pause_budget_us: 500_000,
+        };
+        let exec_err = catchup_exec.execute(conflict_req.clone()).await.unwrap_err();
+        assert!(
+            matches!(exec_err, ClusterError::MigrationInProgress { vshard_id: 0 }),
+            "expected MigrationInProgress during CatchUp conflict, got: {exec_err:?}"
+        );
+        let resume_err = catchup_exec
+            .resume(catchup_id, conflict_req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(resume_err, ClusterError::MigrationRecovery(_)),
+            "expected MigrationRecovery error on CatchUp target mismatch, got: {resume_err:?}"
+        );
     }
 
     #[tokio::test]

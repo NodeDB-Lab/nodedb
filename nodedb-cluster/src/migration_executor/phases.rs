@@ -87,6 +87,7 @@ pub(super) async fn phase1_base_copy(
         1,
         MigrationCheckpointPayload::CatchUp {
             vshard_id: req.vshard_id,
+            target_node: req.target_node,
             learner_log_index_at_add: learner_log_index,
         },
     )

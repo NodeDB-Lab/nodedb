@@ -85,6 +85,7 @@ pub enum MigrationCheckpointPayload {
     /// Written just after `AddLearner` conf-change commits.
     CatchUp {
         vshard_id: u32,
+        target_node: u64,
         /// Log index at which `AddLearner` committed.  The resuming
         /// coordinator uses this to skip re-proposing `AddLearner` if
         /// the learner is already present in the group.
@@ -147,16 +148,16 @@ impl MigrationCheckpointPayload {
     /// Returns the target node ID recorded by this checkpoint, if present.
     pub fn target_node(&self) -> Option<u64> {
         match self {
-            Self::AddLearner { target_node, .. } | Self::PromoteLearner { target_node, .. } => {
-                Some(*target_node)
-            }
+            Self::AddLearner { target_node, .. }
+            | Self::CatchUp { target_node, .. }
+            | Self::PromoteLearner { target_node, .. } => Some(*target_node),
             Self::LeadershipTransfer {
                 new_leader_node_id, ..
             }
             | Self::Cutover {
                 new_leader_node_id, ..
             } => Some(*new_leader_node_id),
-            Self::CatchUp { .. } | Self::Complete { .. } => None,
+            Self::Complete { .. } => None,
         }
     }
 
@@ -421,6 +422,7 @@ mod tests {
         let id = Uuid::new_v4();
         let payload = MigrationCheckpointPayload::CatchUp {
             vshard_id: 3,
+            target_node: 2,
             learner_log_index_at_add: 10,
         };
         let row = make_row(id, payload, 0);
@@ -452,6 +454,7 @@ mod tests {
     fn payload_crc32c_detects_corruption() {
         let payload = MigrationCheckpointPayload::CatchUp {
             vshard_id: 9,
+            target_node: 2,
             learner_log_index_at_add: 42,
         };
         let mut bytes = payload.to_bytes().unwrap();
