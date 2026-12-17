@@ -296,7 +296,7 @@ async fn cross_node_join_compares_time_keys_in_one_unit() {
     // The joined TIME_KEY is a typed instant on every node, so the
     // coordinator's gather step renders it as ISO-8601 UTC. The stored
     // 1583402400000 milliseconds read as a number would denote 1970-01-19.
-    const EARLY_ISO: &str = "2020-03-05T10:00:00.000000Z";
+    const EARLY_ISO: &str = "2020-03-05 10:00:00";
     let time_key_sql = format!(
         "SELECT {EVENTS}.captured_at FROM {EVENTS} INNER JOIN {FEATURES} \
          ON {EVENTS}.host = {FEATURES}.host"
