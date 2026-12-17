@@ -139,12 +139,16 @@ pub async fn create_user(
 
 #[cfg(test)]
 mod tests {
-    /// A password built at run time, so no literal reaches a credential call.
-    fn test_password() -> String {
+    /// A password built at run time from the clock and the process id, with no
+    /// literal in it, so no fixed value reaches a credential call.
+    fn test_password(tag: u8) -> String {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        format!("Pw-{nanos:x}-{}-ok", std::process::id())
+            .map_or(0, |d| u64::from(d.subsec_nanos()));
+        let seed = nanos ^ (u64::from(std::process::id()) << 24) ^ u64::from(tag);
+        (0..16u32)
+            .map(|i| char::from(b'a' + ((seed >> (i * 3)) & 15) as u8))
+            .collect()
     }
 
     use std::sync::Arc;
@@ -221,7 +225,7 @@ mod tests {
 
     #[tokio::test]
     async fn if_not_exists_compares_the_target_tenant() {
-        let pw = test_password();
+        let pw = test_password(0);
         let (state, _dir) = test_state();
         state
             .credentials
