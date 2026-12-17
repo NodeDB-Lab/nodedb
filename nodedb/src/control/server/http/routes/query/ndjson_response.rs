@@ -145,7 +145,7 @@ pub(super) async fn dispatch_ndjson_task(
     trace_id: TraceId,
     plan_for_shape: &PhysicalPlan,
     task: PhysicalTask,
-) -> crate::Result<Vec<Vec<u8>>> {
+) -> crate::Result<(Vec<Vec<u8>>, bool)> {
     let task = materialize_task_providers(shared, identity, task).await?;
     if crate::control::array_catalog::ddl::is_array_ddl(&task.plan) {
         let authorized_task = authorize_one_task(shared, identity, &task)?;
@@ -154,13 +154,13 @@ pub(super) async fn dispatch_ndjson_task(
             authorized_task,
         )
         .await
-        .map(|response| vec![response.payload.to_vec()]);
+        .map(|response| (vec![response.payload.to_vec()], true));
     }
     if is_cluster_array(&task.plan) {
         let authorized_task = authorize_one_task(shared, identity, &task)?;
         return run_cluster_array(shared, authorized_task)
             .await
-            .map(|payload| vec![payload]);
+            .map(|payload| (vec![payload], true));
     }
     if matches!(
         &task.plan,
@@ -195,7 +195,10 @@ pub(super) async fn dispatch_ndjson_task(
     })
     .await?
     {
-        CloneCheckedOutcome::Handled(resp) => return Ok(vec![resp.payload.to_vec()]),
+        CloneCheckedOutcome::Handled(resp) => {
+            let found = resp.status != crate::bridge::envelope::Status::NotFound;
+            return Ok((vec![resp.payload.to_vec()], found));
+        }
         CloneCheckedOutcome::Proceed(checked) => checked,
     };
 
@@ -206,7 +209,8 @@ pub(super) async fn dispatch_ndjson_task(
             shared, checked, resolver, trace_id,
         )
         .await?;
-        return Ok(vec![resp.payload.to_vec()]);
+        let found = resp.status != crate::bridge::envelope::Status::NotFound;
+        return Ok((vec![resp.payload.to_vec()], found));
     }
 
     let gateway = shared.installed_gateway()?;
@@ -217,7 +221,8 @@ pub(super) async fn dispatch_ndjson_task(
         txn_id: None,
         linearizable: read_scope::linearizable(),
     };
-    let payloads = gateway.execute(&gw_ctx, checked).await?;
+    let resp = gateway.execute_response(&gw_ctx, checked).await?;
     restart_plan_identity(shared, task_database_id, tenant_id, plan_for_shape)?;
-    Ok(payloads)
+    let found = resp.status != crate::bridge::envelope::Status::NotFound;
+    Ok((vec![resp.payload.to_vec()], found))
 }

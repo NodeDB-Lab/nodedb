@@ -188,6 +188,7 @@ impl NodeDbPgHandler {
                             .fold_gateway_payload(
                                 &mut fold,
                                 resp.payload.as_ref(),
+                                resp.status != crate::bridge::envelope::Status::NotFound,
                                 plan_kind,
                                 shape_plan.as_ref(),
                                 tag_role,
@@ -221,6 +222,7 @@ impl NodeDbPgHandler {
                                 .fold_gateway_payload(
                                     &mut fold,
                                     resp.payload.as_ref(),
+                                    resp.status != crate::bridge::envelope::Status::NotFound,
                                     plan_kind,
                                     shape_plan.as_ref(),
                                     tag_role,
@@ -238,49 +240,30 @@ impl NodeDbPgHandler {
                         checked
                     }
                 };
-            let payloads = gateway.execute(&gw_ctx, checked).await.map_err(|e| {
-                let (code, msg) = GatewayErrorMap::to_pgwire(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    code.to_owned(),
-                    msg,
-                )))
-            })?;
+            let resp = gateway
+                .execute_response(&gw_ctx, checked)
+                .await
+                .map_err(|e| {
+                    let (code, msg) = GatewayErrorMap::to_pgwire(&e);
+                    PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "ERROR".to_owned(),
+                        code.to_owned(),
+                        msg,
+                    )))
+                })?;
 
-            // One task can yield several payloads (e.g. a multi-page scan).
-            // Metered once per task, on the total row count across every
-            // payload — never per payload, which bills a single task
-            // multiple times. A task with no payload at all folds one empty
-            // payload: an opaque execution folds as such, a count-bearing
-            // write is refused by the count reader.
-            let mut task_rows: Option<u64> = None;
-            if payloads.is_empty() {
-                task_rows = self
-                    .fold_gateway_payload(
-                        &mut fold,
-                        &[],
-                        plan_kind,
-                        shape_plan.as_ref(),
-                        tag_role,
-                        &shaping,
-                    )
-                    .await?;
-            }
-            for payload in &payloads {
-                if let Some(rows) = self
-                    .fold_gateway_payload(
-                        &mut fold,
-                        payload,
-                        plan_kind,
-                        shape_plan.as_ref(),
-                        tag_role,
-                        &shaping,
-                    )
-                    .await?
-                {
-                    task_rows = Some(task_rows.unwrap_or(0) + rows);
-                }
-            }
+            let found = resp.status != crate::bridge::envelope::Status::NotFound;
+            let task_rows = self
+                .fold_gateway_payload(
+                    &mut fold,
+                    resp.payload.as_ref(),
+                    found,
+                    plan_kind,
+                    shape_plan.as_ref(),
+                    tag_role,
+                    &shaping,
+                )
+                .await?;
             meter_gateway_task(
                 &self.state,
                 metering_scope.as_ref(),

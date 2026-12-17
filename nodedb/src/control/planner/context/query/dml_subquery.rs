@@ -229,7 +229,11 @@ impl QueryContext {
             let redaction = QueryRedaction::for_plan(tenant_id, database_id, sec.auth, &phys_plan);
             let response = run_source_plan(&read_ctx, task.plan).await?;
             let found = response.status != crate::bridge::envelope::Status::NotFound;
-            let payload = payload_or_typed_error(response)?;
+            let payload = if found {
+                payload_or_typed_error(response)?
+            } else {
+                Vec::new()
+            };
             let shaped = shape_response_materialized(MaterializedShapeRequest {
                 payload: &payload,
                 found,
