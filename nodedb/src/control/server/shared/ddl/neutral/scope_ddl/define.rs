@@ -23,7 +23,7 @@ fn parse_scope_definition(def_parts: &[&str]) -> Result<ScopeDefinition, DdlErro
         match token.as_str() {
             "INCLUDE" => {
                 if i + 1 < def_parts.len() {
-                    let inc = def_parts[i + 1].trim_matches('\'').trim_end_matches(',');
+                    let inc = def_parts[i + 1].trim_end_matches(',').trim_matches('\'');
                     includes.push(inc.to_string());
                     i += 2;
                 } else {
@@ -34,7 +34,7 @@ fn parse_scope_definition(def_parts: &[&str]) -> Result<ScopeDefinition, DdlErro
                 // <perm> ON <collection>. `BACKUP ON 'tenant:<id>'` covers
                 // the backups and restores of that tenant.
                 if i + 2 < def_parts.len() && def_parts[i + 1].to_uppercase() == "ON" {
-                    let coll = def_parts[i + 2].trim_matches('\'').trim_end_matches(',');
+                    let coll = def_parts[i + 2].trim_end_matches(',').trim_matches('\'');
                     grants.push((token.to_lowercase(), coll.to_string()));
                     i += 3;
                 } else {
