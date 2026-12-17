@@ -119,7 +119,7 @@ pub(super) async fn dispatch_remote(
                 // read no vShard of its own to report.
                 read_vshards: resp.read_vshards,
                 not_found: false,
-                point_not_found: false,
+                point_not_found: resp.status == crate::bridge::envelope::Status::NotFound,
             });
         }
         crate::control::server::exchange::Resolved::Plan(p, _) => *p,
@@ -223,6 +223,12 @@ pub(super) async fn dispatch_remote(
             // vShard this route routed to (mirroring `dispatch_local`), NOT
             // the `vshard_id % COUNT` retry hint — the read-set validator
             // expects the true owning vShard as the entry key.
+            let is_kv_get = matches!(
+                plan,
+                crate::bridge::envelope::PhysicalPlan::Kv(
+                    nodedb_physical::physical_plan::KvOp::Get { .. }
+                )
+            );
             Ok(DispatchOutcome {
                 shard_watermarks: vec![(
                     VShardId::new(vshard_id as u32),
@@ -230,8 +236,8 @@ pub(super) async fn dispatch_remote(
                 )],
                 payloads: resp.payloads,
                 read_vshards: crate::types::ReadShards::from_wire(&resp.read_vshards),
-                not_found,
-                point_not_found: false,
+                not_found: not_found && !is_kv_get,
+                point_not_found: not_found && is_kv_get,
             })
         }
         other => Err(Error::Internal {

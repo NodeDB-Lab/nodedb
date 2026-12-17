@@ -72,7 +72,8 @@ pub(crate) async fn execute_received_plan(
             )
             .await?;
             Ok(NodeLevelResult {
-                not_found: crate::control::local_dispatch::is_not_found(&resp),
+                not_found: crate::control::local_dispatch::is_not_found(&resp)
+                    || resp.status == crate::bridge::envelope::Status::NotFound,
                 payload: resp.payload.to_vec(),
                 watermark_lsn: resp.watermark_lsn,
                 read_vshards: resp.read_vshards,
