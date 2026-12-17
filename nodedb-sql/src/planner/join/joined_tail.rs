@@ -13,7 +13,7 @@
 use sqlparser::ast::{self, Select};
 
 use super::distinct_on::{DistinctOn, SelectDistinct, plan_distinct_on, select_distinct};
-use crate::error::Result;
+use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::subquery::{SelectListQuery, SelectListScalars, extract_select_list_scalars};
 use crate::resolver::columns::{ColumnNaming, TableScope};
@@ -112,6 +112,11 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         crate::planner::select::wrap_subquery_joins_filtered(plan, subquery_joins, Vec::new());
 
     if crate::planner::select::has_aggregation(select, functions) {
+        if !window_functions.is_empty() {
+            return Err(SqlError::FeatureNotSupported {
+                detail: "window functions with GROUP BY or aggregates on joined tables are not supported".into(),
+            });
+        }
         // The WHERE predicates filter the joined rows before grouping. Pass
         // `order_by` so PK-dependent ORDER BY columns expand `group_by`.
         let input = with_filters(plan, filters);
@@ -180,7 +185,7 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         } else {
             aggregate
         };
-        return Ok(wrap_windows(grouped, window_functions));
+        return Ok(grouped);
     }
 
     // Every WHERE conjunct holds below the SELECT-list scalar joins, so a
@@ -213,7 +218,13 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
             filters,
             true,
         )),
-        SelectDistinct::On(on) => Ok(wrap_windows(
+        SelectDistinct::On(on) => {
+            if !window_functions.is_empty() {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: "window functions with DISTINCT ON on joined tables are not supported"
+                        .into(),
+                });
+            }
             plan_distinct_on(DistinctOn {
                 input: plan,
                 filters,
@@ -221,25 +232,7 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
                 on,
                 order_by,
                 scope: &item_scope,
-            })?,
-            window_functions,
-        )),
-    }
-}
-
-fn wrap_windows(plan: SqlPlan, window_functions: Vec<crate::WindowSpec>) -> SqlPlan {
-    if window_functions.is_empty() {
-        plan
-    } else {
-        SqlPlan::Subquery {
-            input: Box::new(plan),
-            filters: Vec::new(),
-            projection: Vec::new(),
-            sort_keys: Vec::new(),
-            limit: None,
-            offset: 0,
-            distinct: false,
-            window_functions,
+            })
         }
     }
 }
@@ -400,5 +393,43 @@ mod tests {
         ));
         assert_eq!(window_functions.len(), 1);
         assert_eq!(window_functions[0].alias, "running_total");
+    }
+
+    fn plan_err(sql: &str) -> crate::error::SqlError {
+        let mut stmts = parse_sql(sql).expect("sql parses");
+        let Statement::Query(query) = stmts.remove(0) else {
+            panic!("expected query");
+        };
+        plan_query(
+            &query,
+            &JoinWindowCatalog,
+            &FunctionRegistry::new(),
+            crate::temporal::TemporalScope::default(),
+        )
+        .expect_err("plan should fail")
+    }
+
+    #[test]
+    fn join_with_group_by_and_window_returns_feature_not_supported() {
+        let err = plan_err(
+            "SELECT a.id, row_number() OVER (ORDER BY a.id) AS rn \
+             FROM a JOIN b ON b.id = a.b_id GROUP BY a.id",
+        );
+        assert!(
+            matches!(err, crate::error::SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn join_with_distinct_on_and_window_returns_feature_not_supported() {
+        let err = plan_err(
+            "SELECT DISTINCT ON (a.id) a.id, row_number() OVER (ORDER BY a.id) AS rn \
+             FROM a JOIN b ON b.id = a.b_id ORDER BY a.id",
+        );
+        assert!(
+            matches!(err, crate::error::SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported, got {err:?}"
+        );
     }
 }
