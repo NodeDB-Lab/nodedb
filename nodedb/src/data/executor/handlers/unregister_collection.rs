@@ -221,6 +221,16 @@ impl CoreLoop {
         let inv_removed = retry_reclaim("inverted.purge_collection", tid_raw, collection, || {
             self.inverted.purge_collection(db_raw, tid, collection)
         })?;
+        // Forget any prior text rebuild record for this collection so a
+        // drop + recreate of the same name starts a fresh backfill rather than
+        // observing a stale `Installed` record.
+        self.forget_text_rebuilds(
+            &crate::data::executor::handlers::control::reindex::RebuildTarget {
+                database_id: db,
+                tenant_id: tid,
+                collection: coll.clone(),
+            },
+        );
         // The purge drops the collection's analyzer and fuzzy default with
         // its postings. A clear that keeps the registration installs them
         // again from it, before any row it installs is tokenized.
@@ -662,5 +672,94 @@ mod tests {
         );
         assert!(!core.is_node_deleted(db, tid, "g", "a"));
         assert!(core.is_node_deleted(db, tid, "other", "a"));
+    }
+
+    #[test]
+    fn clear_collection_forgets_text_rebuild_so_recreate_rebuilds() {
+        use crate::data::executor::handlers::control::reindex::RebuildTarget;
+        use crate::data::executor::handlers::text_rebuild::ensure::TextRebuildOutcome;
+        use nodedb_physical::physical_plan::TextRebuildProgress;
+
+        let (mut core, _dir) = open_core();
+        let database = DatabaseId::DEFAULT;
+        let tenant = TenantId::new(1);
+        let target = RebuildTarget {
+            database_id: database,
+            tenant_id: tenant,
+            collection: "articles".to_string(),
+        };
+        let fields = vec!["body".to_string()];
+        core.doc_configs.insert(
+            (database, tenant, "articles".to_string()),
+            crate::engine::document::store::CollectionConfig::new("articles"),
+        );
+
+        // Start a rebuild and mark it Installed.
+        let first = core
+            .ensure_text_rebuild(&target, fields.clone())
+            .expect("first ensure_text_rebuild");
+        let token = match first {
+            TextRebuildProgress::Running { .. } => {
+                // While running, calling ensure_text_rebuild again returns Running.
+                let second = core
+                    .ensure_text_rebuild(&target, fields.clone())
+                    .expect("second ensure_text_rebuild");
+                assert!(matches!(second, TextRebuildProgress::Running { .. }));
+                // Simulate completion via note_text_rebuild_outcome by reading token from
+                // the first pending_reindex entry.
+                core.maintenance
+                    .pending_reindex
+                    .iter()
+                    .find_map(|p| match &p.build {
+                        crate::data::executor::handlers::control::reindex::pending::PendingBuild::Fts {
+                            token,
+                            ..
+                        } if p.target == target => Some(*token),
+                        _ => None,
+                    })
+                    .unwrap_or(1)
+            }
+            TextRebuildProgress::Installed { .. } => 0,
+        };
+        core.note_text_rebuild_outcome(
+            &target,
+            token,
+            TextRebuildOutcome::Installed { replayed: 7 },
+        );
+        assert_eq!(
+            core.maintenance.text_rebuilds.len(),
+            1,
+            "rebuild record must exist before drop"
+        );
+
+        // Drop the collection via clear_collection_all_engines.
+        core.clear_collection_all_engines(
+            database,
+            tenant,
+            "articles",
+            CollectionClear::Drop,
+            true,
+            true,
+        )
+        .expect("clear collection");
+
+        assert!(
+            core.maintenance.text_rebuilds.is_empty(),
+            "clear_collection_all_engines must forget text rebuild records"
+        );
+
+        // Re-creating and calling ensure_text_rebuild must not reuse the stale
+        // Installed { replayed: 7 } record from the dropped collection.
+        core.doc_configs.insert(
+            (database, tenant, "articles".to_string()),
+            crate::engine::document::store::CollectionConfig::new("articles"),
+        );
+        let after_drop = core
+            .ensure_text_rebuild(&target, fields)
+            .expect("ensure_text_rebuild after drop");
+        assert!(
+            !matches!(after_drop, TextRebuildProgress::Installed { replayed: 7 }),
+            "must not reuse stale Installed record after drop, got {after_drop:?}"
+        );
     }
 }
