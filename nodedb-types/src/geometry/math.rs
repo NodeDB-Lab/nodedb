@@ -12,12 +12,15 @@ pub const EARTH_RADIUS_M: f64 = 6_371_000.0;
 pub fn haversine_distance(lng1: f64, lat1: f64, lng2: f64, lat2: f64) -> f64 {
     let lat1_r = lat1.to_radians();
     let lat2_r = lat2.to_radians();
-    let dlat = (lat2 - lat1).to_radians();
     let dlng = (lng2 - lng1).to_radians();
 
-    let a = ((dlat / 2.0).sin().powi(2) + lat1_r.cos() * lat2_r.cos() * (dlng / 2.0).sin().powi(2))
-        .clamp(0.0, 1.0);
-    let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
+    // Spherical Vincenty form avoids `sqrt(1 - a)` cancellation near antipodal points.
+    let (s1, c1) = lat1_r.sin_cos();
+    let (s2, c2) = lat2_r.sin_cos();
+    let (sdl, cdl) = dlng.sin_cos();
+    let num = ((c2 * sdl).powi(2) + (c1 * s2 - s1 * c2 * cdl).powi(2)).sqrt();
+    let den = s1 * s2 + c1 * c2 * cdl;
+    let c = num.atan2(den);
     EARTH_RADIUS_M * c
 }
 
