@@ -238,7 +238,7 @@ async fn select_star_preserves_oids_across_closed_engines() {
             ("v", Type::FLOAT8),
             ("ok", Type::BOOL),
         ],
-        &["2020-03-05T10:00:00.000000Z", "h1", "1.5", "f"],
+        &["2020-03-05 10:00:00", "h1", "1.5", "f"],
     )
     .await;
 

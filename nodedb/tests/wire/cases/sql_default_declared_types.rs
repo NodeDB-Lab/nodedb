@@ -36,7 +36,7 @@ async fn a_numeric_default_on_a_timestamp_column_is_epoch_milliseconds_on(engine
         .unwrap_or_else(|e| panic!("select from {name}: {e}"));
     assert_eq!(rows.len(), 1, "row should exist");
     assert_eq!(
-        rows[0], "2020-03-05T10:00:00.000000Z",
+        rows[0], "2020-03-05 10:00:00",
         "DEFAULT 1583402400000 on a TIMESTAMP column must render as epoch milliseconds: {:?}",
         rows[0]
     );
@@ -78,7 +78,7 @@ async fn a_numeric_default_on_a_timestamp_column_is_epoch_milliseconds_timeserie
         .expect("select from def_ts_epoch_timeseries");
     assert_eq!(
         rows,
-        vec!["2020-03-05T10:00:00.000000Z".to_string()],
+        vec!["2020-03-05 10:00:00".to_string()],
         "DEFAULT 1583402400000 on TIME_KEY is the row's time key, in epoch milliseconds"
     );
 }
@@ -109,7 +109,7 @@ async fn a_text_default_on_a_timestamp_column_is_parsed() {
         .expect("select from def_ts_text");
     assert_eq!(rows.len(), 1, "row should exist");
     assert_eq!(
-        rows[0], "2020-03-05T10:00:00.000000Z",
+        rows[0], "2020-03-05 10:00:00",
         "DEFAULT '2020-03-05 10:00:00' must parse to the same instant: {:?}",
         rows[0]
     );

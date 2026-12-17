@@ -11,6 +11,7 @@
 //! the RowDescription already told the client how many bytes to read.
 
 use std::error::Error;
+use std::fmt::Write as _;
 
 use bytes::{BufMut, BytesMut};
 use pgwire::api::Type;
@@ -256,11 +257,28 @@ impl ToSql for PgTimestamp {
 impl ToSqlText for PgTimestamp {
     fn to_sql_text(
         &self,
-        _ty: &Type,
+        ty: &Type,
         out: &mut BytesMut,
         _format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        out.put_slice(self.0.to_iso8601().as_bytes());
+        let c = self.0.components();
+        write!(
+            out,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            c.year, c.month, c.day, c.hour, c.minute, c.second
+        )?;
+        if c.microsecond != 0 {
+            let mut frac = c.microsecond;
+            let mut width = 6usize;
+            while frac % 10 == 0 {
+                frac /= 10;
+                width -= 1;
+            }
+            write!(out, ".{frac:0width$}")?;
+        }
+        if *ty == Type::TIMESTAMPTZ {
+            out.extend_from_slice(b"+00");
+        }
         Ok(IsNull::No)
     }
 }
@@ -342,25 +360,38 @@ mod tests {
     }
 
     #[test]
-    fn typed_instant_under_timestamp_renders_iso8601() {
+    fn typed_instant_under_timestamp_renders_pg_text() {
         let at = NdbDateTime::from_micros(EARLY_MICROS);
         assert_eq!(
             encode_text(DdlColType::Timestamp, &Value::NaiveDateTime(at))
                 .expect("encodes")
                 .as_deref(),
-            Some("2020-03-05T10:00:00.000000Z")
+            Some("2020-03-05 10:00:00")
         );
         assert_eq!(
             encode_text(DdlColType::Timestamptz, &Value::DateTime(at))
                 .expect("encodes")
                 .as_deref(),
-            Some("2020-03-05T10:00:00.000000Z")
+            Some("2020-03-05 10:00:00+00")
+        );
+        let with_micros = NdbDateTime::from_micros(EARLY_MICROS + 123_400);
+        assert_eq!(
+            encode_text(DdlColType::Timestamp, &Value::NaiveDateTime(with_micros))
+                .expect("encodes")
+                .as_deref(),
+            Some("2020-03-05 10:00:00.1234")
+        );
+        assert_eq!(
+            encode_text(DdlColType::Timestamptz, &Value::DateTime(with_micros))
+                .expect("encodes")
+                .as_deref(),
+            Some("2020-03-05 10:00:00.1234+00")
         );
     }
 
     /// An ISO string re-parses, so its rendering is canonical, not verbatim.
     #[test]
-    fn iso_text_under_timestamp_renders_canonical_iso8601() {
+    fn iso_text_under_timestamp_renders_canonical_pg_text() {
         assert_eq!(
             encode_text(
                 DdlColType::Timestamp,
@@ -368,7 +399,7 @@ mod tests {
             )
             .expect("encodes")
             .as_deref(),
-            Some("2020-03-05T10:00:00.000000Z")
+            Some("2020-03-05 10:00:00")
         );
     }
 
