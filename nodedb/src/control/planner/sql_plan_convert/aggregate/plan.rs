@@ -452,8 +452,7 @@ mod tests {
         use crate::control::security::credential::CredentialStore;
         use crate::types::{DatabaseId, TenantId};
 
-        let credentials =
-            Arc::new(CredentialStore::new().expect("in-memory credential store"));
+        let credentials = Arc::new(CredentialStore::new().expect("in-memory credential store"));
         credentials
             .catalog()
             .put_column_stats(&StoredColumnStats {

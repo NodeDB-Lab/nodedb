@@ -65,7 +65,11 @@ impl<'a> ColumnTypes<'a> {
     pub fn resolve_qualified(self, table: &str, name: &str) -> Option<DdlColType> {
         self.map
             .get(&format!("{table}.{name}"))
-            .or_else(|| (!self.strict_qualified).then(|| self.map.get(name)).flatten())
+            .or_else(|| {
+                (!self.strict_qualified)
+                    .then(|| self.map.get(name))
+                    .flatten()
+            })
             .copied()
     }
 
@@ -255,14 +259,11 @@ fn arithmetic_type(left: DdlColType, right: DdlColType) -> DdlColType {
 /// - `power`, `sqrt`, `exp` and the logarithms are `Numeric` when an
 ///   argument is numeric and none is a float, else `Float8`. `log(b, x)` is
 ///   `Numeric` over integers too. An untyped argument is `Text`.
-fn math_function_type(
-    name: &str,
-    args: &[SqlExpr],
-    types: ColumnTypes<'_>,
-) -> Option<DdlColType> {
+fn math_function_type(name: &str, args: &[SqlExpr], types: ColumnTypes<'_>) -> Option<DdlColType> {
     let arg = |i: usize| {
-        args.get(i)
-            .map_or(DdlColType::Text, |a| infer_computed_expr_type_scoped(a, types))
+        args.get(i).map_or(DdlColType::Text, |a| {
+            infer_computed_expr_type_scoped(a, types)
+        })
     };
     let first = || numeric_class(arg(0));
     let exact_or_float = || match first() {

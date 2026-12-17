@@ -17,9 +17,8 @@ use crate::wal::WalManager;
 #[test]
 fn kv_clone_rewrite_clamps_system_time_and_rejects_all_versions() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let wal = Arc::new(
-        WalManager::open_for_testing(&dir.path().join("kv-rewrite.wal")).expect("wal"),
-    );
+    let wal =
+        Arc::new(WalManager::open_for_testing(&dir.path().join("kv-rewrite.wal")).expect("wal"));
     let (dispatcher, _sides) = Dispatcher::new(1, 4);
     let state = SharedState::new(dispatcher, wal).expect("state");
 
@@ -172,9 +171,8 @@ fn kv_clone_rewrite_clamps_system_time_and_rejects_all_versions() {
 #[tokio::test]
 async fn doc_point_get_clone_rewrite_propagates_surrogate_lookup_error() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let wal = Arc::new(
-        WalManager::open_for_testing(&dir.path().join("doc-rewrite.wal")).expect("wal"),
-    );
+    let wal =
+        Arc::new(WalManager::open_for_testing(&dir.path().join("doc-rewrite.wal")).expect("wal"));
     let (dispatcher, _sides) = Dispatcher::new(1, 4);
     let mut state = SharedState::new(dispatcher, wal).expect("state");
     let mut routing = RoutingTable::uniform(1, &[1], 1);
@@ -216,8 +214,7 @@ async fn doc_point_get_clone_rewrite_propagates_surrogate_lookup_error() {
     };
     let plan = PhysicalPlan::Document(op.clone());
 
-    let expected_vshard =
-        VShardId::from_collection(CollectionKey::from_bare(src_db, "items"));
+    let expected_vshard = VShardId::from_collection(CollectionKey::from_bare(src_db, "items"));
     let err = rewrite_document(&plan, &op, &ctx)
         .await
         .expect_err("lookup error must propagate");

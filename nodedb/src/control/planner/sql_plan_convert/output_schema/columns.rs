@@ -39,10 +39,7 @@ use crate::control::server::response_shape::types::DdlColType;
 ///
 /// `Projection::Star` / `Projection::QualifiedStar` have no single concrete
 /// column and return `None`; the caller sets `is_star` instead.
-pub(super) fn projection_to_column(
-    p: &Projection,
-    types: ColumnTypes<'_>,
-) -> Option<OutputColumn> {
+pub(super) fn projection_to_column(p: &Projection, types: ColumnTypes<'_>) -> Option<OutputColumn> {
     match p {
         Projection::Column(qname) => {
             let display_name = qname
@@ -512,8 +509,7 @@ mod tests {
             expr: nodedb_sql::types_expr::SqlExpr::Wildcard,
             alias: "total".to_string(),
         };
-        let col =
-            projection_to_column(&p, ColumnTypes::single(&types)).expect("Some for Computed");
+        let col = projection_to_column(&p, ColumnTypes::single(&types)).expect("Some for Computed");
         assert_eq!(col.lookup_key, "total");
         assert_eq!(col.display_name, "total");
         assert_eq!(col.ty, DdlColType::Text);

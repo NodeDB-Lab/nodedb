@@ -163,7 +163,8 @@ mod tests {
             truncate_task(db, tenant, "edges"),
         ];
         assert_eq!(
-            plan_needs_implicit_edge_recon(&state, &truncate_tasks, tenant).expect("truncate check"),
+            plan_needs_implicit_edge_recon(&state, &truncate_tasks, tenant)
+                .expect("truncate check"),
             Some(("1/edges".to_string(), db))
         );
     }
