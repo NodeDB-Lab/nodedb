@@ -62,7 +62,9 @@ pub fn put_params(entry: &StoredVectorIndexParams, catalog: &SystemCatalog) -> c
             ),
             e,
         )
-    })
+    })?;
+    catalog.bump_collection_index_epoch(entry.database_id, entry.tenant_id, &entry.collection);
+    Ok(())
 }
 
 /// Apply a `DeleteVectorIndexParams` entry.
@@ -82,8 +84,9 @@ pub fn delete_params(
                 &format!("delete_vector_index_params '{collection}.{field_name}'"),
                 e,
             )
-        })
-        .map(|_| ())
+        })?;
+    catalog.bump_collection_index_epoch(database_id, tenant_id, collection);
+    Ok(())
 }
 
 #[cfg(test)]

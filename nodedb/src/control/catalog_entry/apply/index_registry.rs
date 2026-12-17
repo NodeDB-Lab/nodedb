@@ -17,13 +17,16 @@ pub(super) fn put(record: &StoredIndexRecord, catalog: &SystemCatalog) -> crate:
             ),
             e,
         )
-    })
+    })?;
+    catalog.bump_collection_index_epoch(record.database_id, record.tenant_id, &record.collection);
+    Ok(())
 }
 
 pub(super) fn delete(
     database_id: u64,
     tenant_id: u64,
     name: &str,
+    collection: &str,
     catalog: &SystemCatalog,
 ) -> crate::Result<()> {
     catalog
@@ -35,6 +38,7 @@ pub(super) fn delete(
                 ),
                 e,
             )
-        })
-        .map(|_| ())
+        })?;
+    catalog.bump_collection_index_epoch(database_id, tenant_id, collection);
+    Ok(())
 }
