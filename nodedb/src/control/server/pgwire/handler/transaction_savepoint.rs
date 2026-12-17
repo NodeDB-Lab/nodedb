@@ -94,6 +94,18 @@ impl NodeDbPgHandler {
                     tenant_id,
                     &stream,
                 );
+                if self
+                    .state
+                    .group_registry
+                    .get(database_id, tenant_id, &stream, &group)
+                    .is_none()
+                {
+                    return Some(Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "ERROR".to_owned(),
+                        "42704".to_owned(),
+                        format!("consumer group '{group}' does not exist on stream '{stream}'"),
+                    )))));
+                }
                 for (pid, offset) in self.state.offset_store.get_consumed_offsets(
                     database_id,
                     tenant_id,
