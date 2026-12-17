@@ -45,10 +45,8 @@ fn storage_mode_of(collection_type: &nodedb_types::CollectionType) -> StorageMod
                 schema: schema.clone(),
             }
         }
-        nodedb_types::CollectionType::KeyValue(config) => StorageMode::Strict {
-            schema: config.schema.clone(),
-        },
         nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
+        | nodedb_types::CollectionType::KeyValue(_)
         | nodedb_types::CollectionType::Columnar(_) => StorageMode::Schemaless,
     }
 }

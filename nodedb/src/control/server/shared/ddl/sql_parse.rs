@@ -12,12 +12,11 @@ pub(crate) use super::sql_split::{split_value_tuples, split_values};
 
 /// Parse one `VALUES` cell to a typed value.
 ///
-/// The cell resolves through the planner's own `VALUES` cell rule first, so
-/// a typed literal, a cast (`'...'::uuid`, `12.50::decimal`), a typed object
-/// and a fractional literal (an exact `Decimal`) keep the type the SQL
-/// `INSERT` path gives them. Text that spells no value of its type is
-/// refused with the planner's error. A cell the rule cannot read as a
-/// constant falls back to the forms below, and finally to its own text.
+/// The cell resolves through the planner's own `VALUES` cell rule, so typed
+/// literals, casts, typed objects, fractional literals, constant/session/volatile
+/// scalar expressions, and arrays all keep the exact SQL `INSERT` semantics.
+/// Bare identifiers and unknown functions are refused instead of falling back
+/// to literal strings.
 #[cfg(test)]
 pub(crate) fn parse_sql_value(
     val: &str,
@@ -33,72 +32,12 @@ pub(crate) fn parse_sql_value_with_session(
     crs: &nodedb_crs::CrsContext<'_>,
     session: &nodedb_sql::SessionEvalContext,
 ) -> Result<nodedb_types::Value, nodedb_sql::SqlError> {
-    let trimmed = val.trim();
-    match nodedb_sql::planner::dml_helpers::parse_values_cell_with_session(trimmed, crs, session) {
-        Ok((value, _)) => return Ok(sql_value_to_ndb_value(value)),
-        Err(error) if is_data_error(&error) => return Err(error),
-        Err(_) => {}
-    }
-    if nodedb_types::starts_with_ascii_case_insensitive(trimmed, "ARRAY[") && trimmed.ends_with(']')
-    {
-        let inner = trimmed
-            .get("ARRAY[".len()..trimmed.len().saturating_sub(1))
-            .unwrap_or_default();
-        // An inner list the tokenizer refuses stays the cell's text, as any
-        // other cell this reader cannot read.
-        let items = if inner.trim().is_empty() {
-            Some(Vec::new())
-        } else {
-            match split_values(inner) {
-                Ok(items) => Some(
-                    items
-                        .into_iter()
-                        .map(|item| parse_sql_value_with_session(item, crs, session))
-                        .collect::<Result<Vec<_>, _>>()?,
-                ),
-                Err(_) => None,
-            }
-        };
-        if let Some(items) = items {
-            return Ok(nodedb_types::Value::Array(items));
-        }
-    }
-    if trimmed.eq_ignore_ascii_case("NULL") {
-        return Ok(nodedb_types::Value::Null);
-    }
-    if trimmed.eq_ignore_ascii_case("TRUE") {
-        return Ok(nodedb_types::Value::Bool(true));
-    }
-    if trimmed.eq_ignore_ascii_case("FALSE") {
-        return Ok(nodedb_types::Value::Bool(false));
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        let unescaped = inner.replace("''", "'");
-        return Ok(nodedb_types::Value::String(unescaped));
-    }
-    if let Ok(i) = trimmed.parse::<i64>() {
-        return Ok(nodedb_types::Value::Integer(i));
-    }
-    if let Ok(f) = trimmed.parse::<f64>() {
-        return Ok(nodedb_types::Value::Float(f));
-    }
-    // Scalar function call like `now()` or `date_add(now(), '1h')`, or a
-    // bare identifier like `current_timestamp` that SQL treats as a
-    // zero-arg function. Route through the shared evaluator so the
-    // UPSERT fast-path stays aligned with the SQL planner's VALUES path.
-    // Unknown names fall through to the cell's text.
-    if let Some(v) = try_eval_scalar_function(trimmed, crs, session) {
-        return Ok(v);
-    }
-    Ok(nodedb_types::Value::String(trimmed.to_string()))
+    parse_constant_sql_value_with_session(val, crs, session)
 }
 
 /// Parse a single SQL argument as a constant value with no raw-identifier
-/// fallback. Refuses column references, subqueries, volatile/unknown
-/// functions, and trailing tokens.
+/// fallback. Refuses column references, subqueries, unknown functions, and
+/// trailing tokens.
 pub(crate) fn parse_constant_sql_value_with_session(
     val: &str,
     crs: &nodedb_crs::CrsContext<'_>,
@@ -113,89 +52,6 @@ pub(crate) fn parse_constant_sql_value_with_session(
     let (value, _) =
         nodedb_sql::planner::dml_helpers::parse_values_cell_with_session(trimmed, crs, session)?;
     Ok(sql_value_to_ndb_value(value))
-}
-
-/// Whether `error` refuses the cell's value itself (text that spells no
-/// value of its type, an overflow), rather than saying the cell is not a
-/// constant the `VALUES` rule reads.
-fn is_data_error(error: &nodedb_sql::SqlError) -> bool {
-    use nodedb_sql::SqlError;
-    matches!(
-        error,
-        SqlError::InvalidTextRepresentation { .. }
-            | SqlError::InvalidDatetimeFormat { .. }
-            | SqlError::ConstantOverflow { .. }
-            | SqlError::NumericLiteralOutOfRange { .. }
-            | SqlError::DivisionByZero
-            | SqlError::DataException { .. }
-            | SqlError::MathDomain(_)
-            | SqlError::UndefinedFunctionSignature { .. }
-    )
-}
-
-/// Evaluate a scalar function expression like `now()` or a bare SQL
-/// keyword like `current_timestamp` via the shared `nodedb_query`
-/// evaluator. Returns `None` if the input isn't a recognizable call
-/// form or the function is unknown.
-fn try_eval_scalar_function(
-    s: &str,
-    crs: &nodedb_crs::CrsContext<'_>,
-    session: &nodedb_sql::SessionEvalContext,
-) -> Option<nodedb_types::Value> {
-    // Bare identifier: SQL treats `current_timestamp`, `current_date`,
-    // etc. as zero-arg function references without parentheses.
-    let is_bare_ident = s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !s.is_empty()
-        && !s.chars().next().is_some_and(|c| c.is_ascii_digit());
-
-    if is_bare_ident {
-        let name = s.to_lowercase();
-        // Only fold if the registry knows this name. Gate via nodedb-sql's
-        // registry so we don't accidentally evaluate user identifiers.
-        let registry = nodedb_sql::planner::const_fold::default_registry();
-        if registry.lookup(&name).is_some() {
-            // Zero-arg call: `math::try_eval`'s zero-modulus arm (the only
-            // fallible arm in the scalar-function table) cannot be reached
-            // with an empty argument list, so folding the
-            // `Result` to `Value::Null` on error is unreachable in practice,
-            // not a silent swallow.
-            let val = nodedb_query::functions::eval_function_with_session(&name, &[], crs, session)
-                .unwrap_or(nodedb_types::Value::Null);
-            if !matches!(val, nodedb_types::Value::Null) {
-                return Some(val);
-            }
-        }
-        return None;
-    }
-
-    // Call form `name(args...)`. Parse via sqlparser + fold via const_fold.
-    if !s.ends_with(')') || !s.contains('(') {
-        return None;
-    }
-    let stmt_sql = format!("SELECT {s}");
-    let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    // reconstructed-sql: parser-only validates one constant-expression AST without execution
-    let stmts = sqlparser::parser::Parser::parse_sql(&dialect, &stmt_sql).ok()?;
-    let stmt = stmts.into_iter().next()?;
-    let sqlparser::ast::Statement::Query(query) = stmt else {
-        return None;
-    };
-    let sqlparser::ast::SetExpr::Select(select) = *query.body else {
-        return None;
-    };
-    let item = select.projection.into_iter().next()?;
-    let ast_expr = match item {
-        sqlparser::ast::SelectItem::UnnamedExpr(e)
-        | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => e,
-        _ => return None,
-    };
-    // A DDL constant expression has no FROM clause, so no identifier is
-    // checkable against a relation here.
-    let scope = nodedb_sql::resolver::ColumnScope::Unchecked;
-    let mut sql_expr = nodedb_sql::resolver::expr::convert_expr(&ast_expr, &scope).ok()?;
-    nodedb_sql::planner::session_substitute::resolve_session_expr(&mut sql_expr, session, crs);
-    let folded = nodedb_sql::planner::const_fold::fold_constant_default(&sql_expr, crs).ok()??;
-    Some(sql_value_to_ndb_value(folded))
 }
 
 fn sql_value_to_ndb_value(v: nodedb_sql::types::SqlValue) -> nodedb_types::Value {
@@ -482,10 +338,40 @@ mod tests {
             parse_sql_value("'nope'::uuid", &crs),
             Err(nodedb_sql::SqlError::InvalidTextRepresentation { .. })
         ));
-        assert_eq!(
-            parse_sql_value("some_identifier", &crs),
-            Ok(nodedb_types::Value::String("some_identifier".into()))
+        assert!(
+            parse_sql_value("some_identifier", &crs).is_err(),
+            "bare column identifier must not silently become a string literal"
         );
+        assert!(matches!(
+            parse_sql_value("no_such_function(1)", &crs),
+            Err(nodedb_sql::SqlError::UndefinedFunction { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_sql_value_evaluates_volatile_functions() {
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        assert!(matches!(
+            parse_sql_value("now()", &crs),
+            Ok(nodedb_types::Value::DateTime(_))
+        ));
+        assert!(matches!(
+            parse_sql_value("CURRENT_TIMESTAMP", &crs),
+            Ok(nodedb_types::Value::DateTime(_))
+        ));
+        let u1 = parse_sql_value("gen_random_uuid()", &crs).expect("gen_random_uuid() #1");
+        let u2 = parse_sql_value("gen_random_uuid()", &crs).expect("gen_random_uuid() #2");
+        assert!(
+            matches!(&u1, nodedb_types::Value::Uuid(_))
+                || matches!(&u1, nodedb_types::Value::String(s) if s.len() == 36 && s.contains('-')),
+            "expected UUID value, got {u1:?}"
+        );
+        assert!(
+            matches!(&u2, nodedb_types::Value::Uuid(_))
+                || matches!(&u2, nodedb_types::Value::String(s) if s.len() == 36 && s.contains('-')),
+            "expected UUID value, got {u2:?}"
+        );
+        assert_ne!(u1, u2);
     }
 
     #[test]
