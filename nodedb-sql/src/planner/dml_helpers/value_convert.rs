@@ -288,8 +288,14 @@ fn fold_constant_value(
         crate::resolver::expr::convert_expr(expr, &crate::resolver::ColumnScope::Unchecked)?;
     let used_session =
         crate::planner::session_substitute::resolve_session_expr(&mut sql_expr, session, crs);
-    if let Some(value) = crate::planner::const_fold::fold_constant_default(&sql_expr, crs)? {
-        return Ok((value, used_session));
+    let is_volatile = crate::types::plan::expr_is_volatile(&sql_expr);
+    if let Some(value) = crate::planner::const_fold::fold_constant_scoped(
+        &sql_expr,
+        crate::planner::const_fold::default_registry(),
+        crate::planner::const_fold::FoldScope::Once,
+        crs,
+    )? {
+        return Ok((value, used_session || is_volatile));
     }
     if describing && expr_uses_null_placeholder(&sql_expr, crs) {
         return Ok((SqlValue::Null, used_session));
@@ -424,5 +430,49 @@ mod tests {
             expr_to_sql_value_for(&parse("unknown_col + NULL"), &crs(), true).is_err(),
             "column refs stay rejected during Describe"
         );
+    }
+
+    #[test]
+    fn volatile_functions_fold_with_volatile_flag_and_unknown_or_bare_idents_fail() {
+        let session = SessionEvalContext::default();
+
+        let (now_val, now_volatile) =
+            parse_values_cell_with_session("now()", &crs(), &session).expect("now()");
+        assert!(matches!(now_val, SqlValue::Timestamptz(_)));
+        assert!(now_volatile, "now() must mark plan volatile");
+
+        let (ts_val, ts_volatile) =
+            parse_values_cell_with_session("CURRENT_TIMESTAMP", &crs(), &session)
+                .expect("CURRENT_TIMESTAMP");
+        assert!(matches!(ts_val, SqlValue::Timestamptz(_)));
+        assert!(ts_volatile, "CURRENT_TIMESTAMP must mark plan volatile");
+
+        let (uuid1, u1_volatile) =
+            parse_values_cell_with_session("gen_random_uuid()", &crs(), &session)
+                .expect("gen_random_uuid() #1");
+        let (uuid2, u2_volatile) =
+            parse_values_cell_with_session("gen_random_uuid()", &crs(), &session)
+                .expect("gen_random_uuid() #2");
+        assert!(
+            matches!(&uuid1, SqlValue::Uuid(_))
+                || matches!(&uuid1, SqlValue::String(s) if s.len() == 36 && s.contains('-')),
+            "expected UUID value, got {uuid1:?}"
+        );
+        assert!(
+            matches!(&uuid2, SqlValue::Uuid(_))
+                || matches!(&uuid2, SqlValue::String(s) if s.len() == 36 && s.contains('-')),
+            "expected UUID value, got {uuid2:?}"
+        );
+        assert_ne!(uuid1, uuid2);
+        assert!(u1_volatile && u2_volatile);
+
+        assert!(matches!(
+            parse_values_cell_with_session("no_such_function(1)", &crs(), &session),
+            Err(SqlError::UndefinedFunction { .. })
+        ));
+        assert!(matches!(
+            parse_values_cell_with_session("some_column", &crs(), &session),
+            Err(SqlError::Unsupported { .. })
+        ));
     }
 }
