@@ -124,6 +124,7 @@ impl Listener {
                 result = self.tcp.accept() => {
                     match result {
                         Ok((stream, peer_addr)) => {
+                            let _ = stream.set_nodelay(true);
                             // Acquire connection permit. try_acquire is non-blocking:
                             // if no permits are available, drop the socket immediately
                             // (TCP RST) rather than queueing.
