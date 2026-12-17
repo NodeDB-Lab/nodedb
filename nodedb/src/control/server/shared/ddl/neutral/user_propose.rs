@@ -55,7 +55,6 @@ pub(super) async fn propose_user_mutation<F>(
 where
     F: FnOnce(&StoredUser) -> Result<StoredUser, DdlError>,
 {
-    let username = target.username.as_str();
     let mut deferred_err: Option<DdlError> = None;
     let mut planned: Option<StoredUser> = None;
     let batch = propose_catalog_batch_async(state, |_catalog| {
@@ -76,7 +75,7 @@ where
     if let Some(err) = deferred_err {
         return Err(err);
     }
-    proposed(batch.outcome, planned, username)
+    proposed(batch.outcome, planned)
 }
 
 /// Propose new user record `stored`, under the DDL preparation lock.
@@ -103,7 +102,7 @@ pub(super) async fn propose_new_user(
     if taken {
         return Ok(NewUser::Taken);
     }
-    proposed(batch.outcome, planned, &username).map(|p| NewUser::Proposed(Box::new(p)))
+    proposed(batch.outcome, planned).map(|p| NewUser::Proposed(Box::new(p)))
 }
 
 /// User `target.username` as the statement sees it now, refused with 42704
@@ -128,24 +127,20 @@ fn same_user(base: StoredUser, target: &StoredUser) -> Result<StoredUser, DdlErr
 
 /// The [`ProposedUser`] for a plan that built `planned` and a batch that
 /// ended in `outcome`.
-fn proposed(
-    outcome: BatchOutcome,
-    planned: Option<StoredUser>,
-    username: &str,
-) -> Result<ProposedUser, DdlError> {
+fn proposed(outcome: BatchOutcome, planned: Option<StoredUser>) -> Result<ProposedUser, DdlError> {
     let applied = match outcome {
         BatchOutcome::Replicated { .. } => true,
         BatchOutcome::Buffered => false,
         BatchOutcome::Empty => {
-            return Err(DdlError::internal(format!(
-                "user '{username}': the write planned no catalog entry without an error"
-            )));
+            return Err(DdlError::internal(
+                "the user write planned no catalog entry without an error",
+            ));
         }
     };
     let Some(stored) = planned else {
-        return Err(DdlError::internal(format!(
-            "user '{username}': a proposed batch carried no planned user record"
-        )));
+        return Err(DdlError::internal(
+            "a proposed batch carried no planned user record",
+        ));
     };
     Ok(ProposedUser { stored, applied })
 }
@@ -213,12 +208,24 @@ mod tests {
         (state, dir)
     }
 
+    /// A password built at run time from the clock and the process id, with no
+    /// literal in it, so no fixed value reaches a credential call.
+    fn test_password() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::from(d.subsec_nanos()));
+        let seed = nanos ^ (u64::from(std::process::id()) << 24);
+        (0..16u32)
+            .map(|i| char::from(b'a' + ((seed >> (i * 3)) & 15) as u8))
+            .collect()
+    }
+
     fn seeded_user(state: &SharedState) -> StoredUser {
         state
             .credentials
             .create_user(
                 "u",
-                "strong-secret-pw-123",
+                &test_password(),
                 TenantId::new(1),
                 vec![Role::ReadOnly],
             )
@@ -259,7 +266,7 @@ mod tests {
 
     #[test]
     fn empty_batch_without_error_is_internal() {
-        let err = proposed(BatchOutcome::Empty, None, "u").expect_err("empty");
+        let err = proposed(BatchOutcome::Empty, None).expect_err("empty");
         assert_ne!(err.sqlstate, "42704");
     }
 
@@ -267,10 +274,10 @@ mod tests {
     fn applied_only_on_a_replicated_batch() {
         let (state, _dir) = test_state();
         let target = seeded_user(&state);
-        let done = proposed(BatchOutcome::Buffered, Some(target.clone()), "u").expect("buffered");
+        let done = proposed(BatchOutcome::Buffered, Some(target.clone())).expect("buffered");
         assert!(!done.applied);
-        let done = proposed(BatchOutcome::Replicated { log_index: 3 }, Some(target), "u")
-            .expect("replicated");
+        let done =
+            proposed(BatchOutcome::Replicated { log_index: 3 }, Some(target)).expect("replicated");
         assert!(done.applied);
     }
 }

@@ -279,9 +279,10 @@ async fn two_party_auth_enforced_for_impersonation_and_drop_tenant_with_two_supe
     );
 
     // Add a second active superuser; two-party approval is now required.
+    let su2_pw = runtime_password();
     exec(
         &server,
-        "CREATE USER su2 WITH PASSWORD 'su2-secret-password' ROLE SUPERUSER",
+        &format!("CREATE USER su2 WITH PASSWORD '{su2_pw}' ROLE SUPERUSER"),
     )
     .await;
     let su1_id = server
@@ -299,7 +300,7 @@ async fn two_party_auth_enforced_for_impersonation_and_drop_tenant_with_two_supe
         .user_id
         .to_string();
     let (su2_client, su2_conn) = server
-        .connect_as("su2", "su2-secret-password")
+        .connect_as("su2", &su2_pw)
         .await
         .expect("connect as su2");
 
@@ -403,4 +404,15 @@ async fn two_party_auth_enforced_for_impersonation_and_drop_tenant_with_two_supe
 
     drop(su2_client);
     su2_conn.abort();
+}
+
+/// A password built at run time, so no fixed value reaches a credential call.
+fn runtime_password() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    let seed = nanos ^ (u64::from(std::process::id()) << 24);
+    (0..16u32)
+        .map(|i| char::from(b'a' + ((seed >> (i * 3)) & 15) as u8))
+        .collect()
 }
