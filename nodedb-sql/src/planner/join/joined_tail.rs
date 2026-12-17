@@ -80,6 +80,16 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
     let projection = crate::planner::cp_projection::cp_entries_over_merged_rows(
         crate::planner::select::convert_projection(items, &item_scope)?,
     );
+    let window_select;
+    let window_source = match &select_scalars {
+        Some(scalars) => {
+            window_select = crate::planner::select::with_projection(select, scalars.items.clone());
+            &window_select
+        }
+        None => select,
+    };
+    let window_functions =
+        crate::planner::window::extract_window_functions(window_source, functions, &item_scope)?;
     let filters = match &effective_where {
         Some(expr) => crate::planner::select::convert_where_to_filters_with_catalog(
             expr,
@@ -141,7 +151,7 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         };
         let having_joins = clauses.having_joins;
         let having_filters = clauses.having_filters;
-        return if select_scalars.is_some() || !having_joins.is_empty() {
+        let grouped = if select_scalars.is_some() || !having_joins.is_empty() {
             // The group rows key each field by bare column name.
             let scalars = select_scalars
                 .unwrap_or_else(|| SelectListScalars::without_scalars(&select.projection));
@@ -166,10 +176,11 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
                 distinct: select_distinct(select)?,
                 functions,
                 scope: &scope.clone().with_column_naming(ColumnNaming::OutputRow),
-            })
+            })?
         } else {
-            Ok(aggregate)
+            aggregate
         };
+        return Ok(wrap_windows(grouped, window_functions));
     }
 
     // Every WHERE conjunct holds below the SELECT-list scalar joins, so a
@@ -188,16 +199,48 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
     };
 
     match select_distinct(select)? {
-        SelectDistinct::None => Ok(with_select_list(plan, projection, filters, false)),
-        SelectDistinct::All => Ok(with_select_list(plan, projection, filters, true)),
-        SelectDistinct::On(on) => plan_distinct_on(DistinctOn {
-            input: plan,
-            filters,
+        SelectDistinct::None => Ok(with_select_list(
+            plan,
             projection,
-            on,
-            order_by,
-            scope: &item_scope,
-        }),
+            window_functions,
+            filters,
+            false,
+        )),
+        SelectDistinct::All => Ok(with_select_list(
+            plan,
+            projection,
+            window_functions,
+            filters,
+            true,
+        )),
+        SelectDistinct::On(on) => Ok(wrap_windows(
+            plan_distinct_on(DistinctOn {
+                input: plan,
+                filters,
+                projection,
+                on,
+                order_by,
+                scope: &item_scope,
+            })?,
+            window_functions,
+        )),
+    }
+}
+
+fn wrap_windows(plan: SqlPlan, window_functions: Vec<crate::WindowSpec>) -> SqlPlan {
+    if window_functions.is_empty() {
+        plan
+    } else {
+        SqlPlan::Subquery {
+            input: Box::new(plan),
+            filters: Vec::new(),
+            projection: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            window_functions,
+        }
     }
 }
 
@@ -233,10 +276,12 @@ pub(crate) fn with_filters(mut plan: SqlPlan, filters: Vec<Filter>) -> SqlPlan {
 fn with_select_list(
     mut plan: SqlPlan,
     projection: Vec<Projection>,
+    window_functions: Vec<WindowSpec>,
     filters: Vec<Filter>,
     distinct: bool,
 ) -> SqlPlan {
-    if !distinct
+    if window_functions.is_empty()
+        && !distinct
         && !crate::planner::cp_projection::star_beside_evaluated(&projection)
         && let SqlPlan::Join {
             projection: own_projection,
@@ -252,10 +297,108 @@ fn with_select_list(
         input: Box::new(plan),
         filters,
         projection,
-        window_functions: Vec::new(),
+        window_functions,
         sort_keys: Vec::new(),
         offset: 0,
         distinct,
         limit: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::ast::Statement;
+
+    use crate::functions::registry::FunctionRegistry;
+    use crate::parser::statement::parse_sql;
+    use crate::planner::select::plan_query;
+    use crate::types::*;
+
+    struct JoinWindowCatalog;
+
+    impl SqlCatalog for JoinWindowCatalog {
+        fn get_collection(
+            &self,
+            _: nodedb_types::DatabaseId,
+            name: &str,
+        ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+            match name {
+                "a" | "b" => Ok(Some(CollectionInfo {
+                    name: name.into(),
+                    engine: EngineType::DocumentSchemaless,
+                    columns: Vec::new(),
+                    primary_key: Some("id".into()),
+                    has_auto_tier: false,
+                    indexes: Vec::new(),
+                    bitemporal: false,
+                    primary: nodedb_types::PrimaryEngine::Document,
+                    vector_primary: None,
+                    partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                    open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
+                    text_indexes: None,
+                    vector_indexes: None,
+                })),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    fn plan(sql: &str) -> SqlPlan {
+        let mut stmts = parse_sql(sql).expect("sql parses");
+        let Statement::Query(query) = stmts.remove(0) else {
+            panic!("expected query");
+        };
+        plan_query(
+            &query,
+            &JoinWindowCatalog,
+            &FunctionRegistry::new(),
+            crate::temporal::TemporalScope::default(),
+        )
+        .expect("plan succeeds")
+    }
+
+    #[test]
+    fn join_with_row_number_window_wraps_in_subquery() {
+        let p = plan(
+            "SELECT a.id, row_number() OVER (ORDER BY a.id) AS rn FROM a JOIN b ON b.id = a.b_id",
+        );
+        let SqlPlan::Subquery {
+            input,
+            window_functions,
+            projection,
+            ..
+        } = p
+        else {
+            panic!("expected Subquery wrapping Join, got {p:?}");
+        };
+        assert!(matches!(*input, SqlPlan::Join { .. }));
+        assert_eq!(window_functions.len(), 1);
+        assert_eq!(window_functions[0].alias, "rn");
+        assert_eq!(projection.len(), 2);
+    }
+
+    #[test]
+    fn left_join_with_sum_window_wraps_in_subquery() {
+        let p = plan(
+            "SELECT a.id, sum(a.total) OVER (ORDER BY a.id) AS running_total \
+             FROM a LEFT JOIN b ON b.id = a.b_id",
+        );
+        let SqlPlan::Subquery {
+            input,
+            window_functions,
+            ..
+        } = p
+        else {
+            panic!("expected Subquery wrapping Join, got {p:?}");
+        };
+        assert!(matches!(
+            *input,
+            SqlPlan::Join {
+                join_type: JoinType::Left,
+                ..
+            }
+        ));
+        assert_eq!(window_functions.len(), 1);
+        assert_eq!(window_functions[0].alias, "running_total");
     }
 }
