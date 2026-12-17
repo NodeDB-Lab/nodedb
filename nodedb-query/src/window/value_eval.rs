@@ -88,13 +88,7 @@ pub fn evaluate_window_functions_value(
                 "lead" => {
                     apply_v_lead(rows, partition_indices, column_index, crs, spec, write_col)?
                 }
-                "sum"
-                | "count"
-                | "avg"
-                | "min"
-                | "max"
-                | "first_value"
-                | "last_value"
+                "sum" | "count" | "avg" | "min" | "max" | "first_value" | "last_value"
                 | "nth_value" => {
                     apply_v_aggregate(rows, partition_indices, column_index, crs, spec, write_col)?
                 }

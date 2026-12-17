@@ -136,9 +136,8 @@ mod tests {
 
     #[test]
     fn mixed_decimal_nan_and_overflow_text_sort_is_total_and_transitive() {
-        let encode_val = |v: &nodedb_types::Value| {
-            nodedb_types::value_to_msgpack(v).expect("encode value")
-        };
+        let encode_val =
+            |v: &nodedb_types::Value| nodedb_types::value_to_msgpack(v).expect("encode value");
         let ordered = vec![
             encode_val(&nodedb_types::Value::Null),
             encode_val(&nodedb_types::Value::Bool(false)),
@@ -151,9 +150,8 @@ mod tests {
             encode_val(&nodedb_types::Value::String("1e100".into())),
             encode_val(&nodedb_types::Value::String("abc".into())),
         ];
-        let cmp_bytes = |a: &[u8], b: &[u8]| {
-            compare_decimal_field_bytes(a, (0, a.len()), b, (0, b.len()))
-        };
+        let cmp_bytes =
+            |a: &[u8], b: &[u8]| compare_decimal_field_bytes(a, (0, a.len()), b, (0, b.len()));
 
         for (i, a) in ordered.iter().enumerate() {
             assert_eq!(cmp_bytes(a, a), Ordering::Equal);

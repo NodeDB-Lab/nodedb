@@ -58,16 +58,8 @@ pub fn evaluate_window_functions(
                 }
                 "lag" => apply_lag(rows, partition_indices, spec, crs)?,
                 "lead" => apply_lead(rows, partition_indices, spec, crs)?,
-                "sum"
-                | "count"
-                | "avg"
-                | "min"
-                | "max"
-                | "first_value"
-                | "last_value"
-                | "nth_value" => {
-                    apply_aggregate_window(rows, partition_indices, spec, crs)?
-                }
+                "sum" | "count" | "avg" | "min" | "max" | "first_value" | "last_value"
+                | "nth_value" => apply_aggregate_window(rows, partition_indices, spec, crs)?,
                 other => {
                     return Err(crate::expr::EvalError::UnknownFunction {
                         name: other.to_string(),
