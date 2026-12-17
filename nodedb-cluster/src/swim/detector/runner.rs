@@ -202,8 +202,10 @@ impl FailureDetector {
                     refutations.push(MemberUpdate::from(&stored));
                 }
             }
-            MergeOutcome::Insert | MergeOutcome::Apply
-            | MergeOutcome::Ignore | MergeOutcome::TerminalLeft => {}
+            MergeOutcome::Insert
+            | MergeOutcome::Apply
+            | MergeOutcome::Ignore
+            | MergeOutcome::TerminalLeft => {}
         }
     }
 
@@ -220,7 +222,8 @@ impl FailureDetector {
     async fn ingest_piggyback(&self, piggyback: &[MemberUpdate]) -> Vec<MemberUpdate> {
         let mut refutations = Vec::new();
         for update in piggyback {
-            self.apply_and_handle_outcome(update, &mut refutations).await;
+            self.apply_and_handle_outcome(update, &mut refutations)
+                .await;
         }
         refutations
     }
@@ -1175,7 +1178,10 @@ mod tests {
             }])
             .await;
 
-        assert_eq!(det_a.membership.get(&b).unwrap().state, MemberState::Suspect);
+        assert_eq!(
+            det_a.membership.get(&b).unwrap().state,
+            MemberState::Suspect
+        );
         assert_eq!(det_a.suspicion.lock().await.len(), 1);
 
         let wait = SuspicionTimer::compute_timeout(&cfg(), 2) + cfg().probe_interval * 2;

@@ -424,10 +424,7 @@ mod tests {
             let _ = txn.open_table(MigrationStateTable::TABLE).unwrap();
         }
         txn.commit().unwrap();
-        (
-            crate::metadata_group::migration_state::new_shared(db),
-            dir,
-        )
+        (crate::metadata_group::migration_state::new_shared(db), dir)
     }
 
     fn make_checkpoint_row(

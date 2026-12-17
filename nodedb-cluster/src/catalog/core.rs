@@ -176,10 +176,8 @@ impl ClusterCatalog {
             // Dead record at that same number, which is the exact stick this
             // key exists to break.
             if let Some(guard) = table.get(KEY_SWIM_INCARNATION).map_err(catalog_err)? {
-                let prev = u64::from_le_bytes(decode_fixed_le::<8>(
-                    KEY_SWIM_INCARNATION,
-                    guard.value(),
-                )?);
+                let prev =
+                    u64::from_le_bytes(decode_fixed_le::<8>(KEY_SWIM_INCARNATION, guard.value())?);
                 if prev >= incarnation {
                     return Ok(());
                 }

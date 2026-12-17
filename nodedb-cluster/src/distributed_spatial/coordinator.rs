@@ -360,10 +360,9 @@ mod tests {
         };
         assert!(matches!(
             coord.record_response(&failed),
-            Err(ClusterError::SpatialGather(SpatialGatherError::ShardFailed {
-                vshard_id: 1,
-                ..
-            }))
+            Err(ClusterError::SpatialGather(
+                SpatialGatherError::ShardFailed { vshard_id: 1, .. }
+            ))
         ));
 
         coord
