@@ -14,7 +14,8 @@ const EARLY: &str = "2020-03-05 10:00:00";
 /// `EARLY` as a declared timestamp column renders it: the engine stores the
 /// instant as epoch microseconds and hands the encoder a typed instant,
 /// which renders as ISO-8601 UTC.
-const EARLY_ISO: &str = "2020-03-05T10:00:00.000000Z";
+const EARLY_ISO: &str = "2020-03-05 10:00:00";
+const EARLY_TZ_ISO: &str = "2020-03-05 10:00:00+00";
 /// `EARLY` as seconds since the Unix epoch.
 const EARLY_UNIX_SECS: u64 = 1_583_402_400;
 /// `EARLY` as milliseconds since the Unix epoch, the unit an integer literal
@@ -78,8 +79,8 @@ async fn a_strict_timestamptz_column_renders_the_stored_instant() {
         .expect("SELECT of a strict TIMESTAMPTZ column must succeed");
     assert_eq!(
         rows,
-        vec![EARLY_ISO.to_string()],
-        "a strict TIMESTAMPTZ column must render {EARLY} as {EARLY_ISO}"
+        vec![EARLY_TZ_ISO.to_string()],
+        "a strict TIMESTAMPTZ column must render {EARLY} as {EARLY_TZ_ISO}"
     );
 }
 

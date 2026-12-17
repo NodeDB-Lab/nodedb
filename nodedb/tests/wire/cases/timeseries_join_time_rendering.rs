@@ -22,7 +22,7 @@ const EARLY: &str = "2020-03-05 10:00:00";
 /// `EARLY` as a declared `TIMESTAMP` column renders it. The engine stores
 /// 1583402400000 epoch milliseconds and emits the cell as a typed instant,
 /// which the pgwire encoder writes as ISO-8601 UTC.
-const EARLY_ISO: &str = "2020-03-05T10:00:00.000000Z";
+const EARLY_ISO: &str = "2020-03-05 10:00:00";
 
 /// Create a timeseries collection and a document collection that join on the
 /// event's `host`, then insert exactly one row into each so the join yields

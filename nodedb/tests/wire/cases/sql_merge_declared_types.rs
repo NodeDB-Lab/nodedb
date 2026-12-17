@@ -65,7 +65,7 @@ async fn merge_insert_literals_take_the_declared_column_types_on(engine: &str, i
     assert_eq!(rows.len(), 1, "one row inserted: {rows:?}");
     assert_eq!(
         rows[0],
-        vec!["1".to_string(), "2020-03-05T10:00:00.000000Z".to_string()],
+        vec!["1".to_string(), "2020-03-05 10:00:00".to_string()],
         "n and at must take the declared column types: {rows:?}"
     );
 
@@ -122,7 +122,7 @@ async fn merge_update_literals_take_the_declared_column_types_on(engine: &str) {
         .expect("select updated row");
     assert_eq!(
         rows,
-        vec![vec!["2020-03-05T10:00:00.001000Z".to_string()]],
+        vec![vec!["2020-03-05 10:00:00.001".to_string()]],
         "at must take the declared TIMESTAMP type: {rows:?}"
     );
 

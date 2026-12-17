@@ -37,7 +37,7 @@ const AFTER_BOTH: &str = "2021-01-01 00:00:00";
 /// 1583402400000 epoch milliseconds and emits the cell as a typed instant,
 /// which the pgwire encoder writes as ISO-8601 UTC. A star projection reads
 /// the same typed cell, so it renders the same.
-const EARLY_ISO: &str = "2020-03-05T10:00:00.000000Z";
+const EARLY_ISO: &str = "2020-03-05 10:00:00";
 
 #[tokio::test]
 async fn time_key_named_ts_round_trips() {

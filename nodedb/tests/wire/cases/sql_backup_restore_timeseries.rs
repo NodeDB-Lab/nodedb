@@ -28,7 +28,7 @@ const TENANT: u64 = 1;
 /// separable from the inserted value.
 const EARLY: &str = "2020-03-05 10:00:00";
 /// `EARLY` as a declared instant column renders it over pgwire.
-const EARLY_ISO: &str = "2020-03-05T10:00:00.000000Z";
+const EARLY_ISO: &str = "2020-03-05 10:00:00";
 /// A `BIGINT` time key value in epoch milliseconds.
 const EARLY_MS: &str = "1700000000000";
 

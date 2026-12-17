@@ -14,7 +14,7 @@ use crate::harness::TestServer;
 /// directly in each SQL clause.
 const EARLY: &str = "2020-03-05 10:00:00";
 /// `EARLY` rendered by a `SELECT` of a `TIMESTAMP` column.
-const EARLY_ISO: &str = "2020-03-05T10:00:00.000000Z";
+const EARLY_ISO: &str = "2020-03-05 10:00:00";
 
 /// A predicate against `at`, and the row ids it must select, in `ORDER BY
 /// id` order.
