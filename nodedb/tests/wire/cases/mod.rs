@@ -11,6 +11,7 @@ mod alert_webhook_egress;
 mod alter_add_column_columnar_family;
 mod alter_add_column_engines;
 mod alter_rename_primary_key;
+mod api_key_scope_list;
 mod array_agg_group_types;
 mod array_agg_relation;
 mod array_attr_meta;

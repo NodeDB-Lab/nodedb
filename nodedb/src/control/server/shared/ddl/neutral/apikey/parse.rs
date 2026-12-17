@@ -40,7 +40,7 @@ pub(super) fn parse_key_scopes(
             let up = p.to_uppercase();
             !up.starts_with("EXPIRES") && !up.starts_with("DATABASES") && up != "WITH"
         })
-        .map(|s| s.trim_matches('\'').trim_end_matches(','))
+        .map(|s| s.trim_end_matches(',').trim_matches('\''))
         .collect();
 
     let mut key_scopes = Vec::new();
