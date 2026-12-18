@@ -106,6 +106,7 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         })
     }
 

@@ -84,6 +84,7 @@ fn insert_active(ctx: &mut TestCtx, id: &str) {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 }
@@ -118,6 +119,7 @@ fn insert_active_edge(ctx: &mut TestCtx, id: &str, from: &str, to: &str, etype: 
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 }
@@ -334,6 +336,7 @@ fn bulk_update_stale_prediction_returns_ollp_retry_required() {
             valid_at_ms: None,
             surrogate: Some(surrogate_for("z1")),
             pk_bytes: "z1".as_bytes().to_vec(),
+            include_version: false,
         }),
     );
     let val = payload_value(&payload);
@@ -454,6 +457,7 @@ fn bulk_delete_changed_edge_endpoint_returns_ollp_retry_required() {
             valid_at_ms: None,
             surrogate: Some(surrogate_for("e1")),
             pk_bytes: "e1".as_bytes().to_vec(),
+            include_version: false,
         }),
     );
     let val = payload_value(&payload);
@@ -598,8 +602,10 @@ fn bulk_update_retry_with_corrected_prediction_succeeds() {
                 valid_at_ms: None,
                 surrogate: Some(surrogate_for(id)),
                 pk_bytes: id.as_bytes().to_vec(),
+                include_version: false,
             }),
         );
+
         let val = payload_value(&payload);
         let name = val.get("name").and_then(|n| n.as_str()).unwrap_or_default();
         assert_eq!(

@@ -34,6 +34,7 @@ fn put(ctx: &mut super::super::helpers::TestCtx, collection: &str, id: &str) {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 }

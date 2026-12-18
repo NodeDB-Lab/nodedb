@@ -60,6 +60,7 @@ pub(super) fn entry_pressure_engines(
             }
         }
         ReplicatedWrite::PointPut { collection, .. }
+        | ReplicatedWrite::PointPutIfVersion { collection, .. }
         | ReplicatedWrite::PointInsert { collection, .. }
         | ReplicatedWrite::PointUpdate { collection, .. }
         | ReplicatedWrite::DocUpsert { collection, .. }

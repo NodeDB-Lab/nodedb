@@ -157,6 +157,7 @@ pub fn doc_put(collection: &str, doc_id: &str, text: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     })
 }
 
@@ -169,6 +170,7 @@ pub fn doc_get(collection: &str, doc_id: &str) -> PhysicalPlan {
         valid_at_ms: None,
         surrogate: Some(crate::kv_rows::kv_row_surrogate(doc_id.as_bytes())),
         pk_bytes: Vec::new(),
+        include_version: false,
     })
 }
 

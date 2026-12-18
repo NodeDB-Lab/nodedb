@@ -36,6 +36,8 @@ pub(in crate::data::executor) struct PointPutExec<'a> {
     /// The change the put makes to the stored interval. The default keeps
     /// it, and a new row then stores all time.
     pub valid_time: ValidTimeChange,
+    /// Optional optimistic CAS precondition (`sys_from` ordinal).
+    pub expected_version: Option<u64>,
 }
 
 impl CoreLoop {
@@ -55,6 +57,7 @@ impl CoreLoop {
             rls_write_check,
             resolved_sum_targets,
             valid_time,
+            expected_version,
         } = params;
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document", collection, surrogate,
@@ -108,6 +111,50 @@ impl CoreLoop {
                 return self.response_error(task, e);
             }
         };
+
+        if let Some(exp) = expected_version {
+            let current = match self.sparse.versioned_get_current_with_sys_from_in_txn(
+                &txn,
+                database_id,
+                tid,
+                collection,
+                &storage_key,
+            ) {
+                Ok(current) => current,
+                Err(e) => {
+                    drop(txn);
+                    chain.restore(self);
+                    return self.response_error(task, crate::bridge::envelope::ErrorCode::from(e));
+                }
+            };
+            let matched =
+                matches!(current, Some((sys_from, _)) if sys_from >= 0 && (sys_from as u64) == exp);
+            if !matched {
+                drop(txn);
+                chain.restore(self);
+                return match returning {
+                    Some(spec) => {
+                        let strict_schema = self.strict_schema_for(
+                            task.request.database_id,
+                            crate::types::TenantId::new(tid),
+                            collection,
+                        );
+                        match self.prepare_stored_returning_response(
+                            task,
+                            spec,
+                            rls_filters,
+                            strict_schema.as_ref(),
+                            &self.identity_column(database_id, tid, collection),
+                            &[],
+                        ) {
+                            Ok(response) => response,
+                            Err(error) => self.response_error(task, error),
+                        }
+                    }
+                    None => self.response_affected(task, 0),
+                };
+            }
+        }
 
         let mut prior = match self
             .prepare_point_put(
@@ -295,7 +342,11 @@ impl CoreLoop {
             prior.installed.clone(),
             event.clone(),
         );
-        response.write_set = versioned_point_images(image);
+        response.write_set = if expected_version.is_some() {
+            vec![image]
+        } else {
+            versioned_point_images(image)
+        };
         response.write_set.extend(target_write_set);
 
         if let Err(e) = txn.commit() {
@@ -454,6 +505,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &targets,
                 valid_time: Default::default(),
+                expected_version: None,
             },
         )
         .status
@@ -521,6 +573,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &[],
                 valid_time: Default::default(),
+                expected_version: None,
             },
         );
         assert_eq!(
@@ -569,6 +622,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &targets,
                 valid_time: Default::default(),
+                expected_version: None,
             },
         );
         assert!(matches!(

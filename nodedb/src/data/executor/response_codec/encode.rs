@@ -137,6 +137,46 @@ pub(crate) fn encode_affected_with_op(affected: u64, op: &str) -> Vec<u8> {
     payload
 }
 
+struct VersionedPointGetRef<'a>(u64, &'a [u8]);
+
+impl zerompk::ToMessagePack for VersionedPointGetRef<'_> {
+    fn write<W: zerompk::Write>(&self, writer: &mut W) -> zerompk::Result<()> {
+        writer.write_array_len(2)?;
+        writer.write_u64(self.0)?;
+        writer.write_binary(self.1)
+    }
+}
+
+/// Encode a versioned `PointGet` reply `(version, body)` as a 2-element
+/// MessagePack array `[version_u64, body_bin]`.
+pub(crate) fn encode_versioned_point_get(version: u64, body: &[u8]) -> crate::Result<Vec<u8>> {
+    zerompk::to_msgpack_vec(&VersionedPointGetRef(version, body)).map_err(|e| crate::Error::Codec {
+        detail: format!("versioned point get encode: {e}"),
+    })
+}
+
+/// Decode a versioned `PointGet` reply `(version, body)` produced by
+/// [`encode_versioned_point_get`].
+pub(crate) fn decode_versioned_point_get(payload: &[u8]) -> crate::Result<(u64, Vec<u8>)> {
+    use zerompk::Read;
+    let mut reader = zerompk::SliceReader::new(payload);
+    let len = reader.read_array_len().map_err(|e| crate::Error::Codec {
+        detail: format!("versioned point get header decode: {e}"),
+    })?;
+    if len != 2 {
+        return Err(crate::Error::Codec {
+            detail: format!("versioned point get expected 2-element array, got {len}"),
+        });
+    }
+    let version = reader.read_u64().map_err(|e| crate::Error::Codec {
+        detail: format!("versioned point get version decode: {e}"),
+    })?;
+    let body = reader.read_binary().map_err(|e| crate::Error::Codec {
+        detail: format!("versioned point get body decode: {e}"),
+    })?;
+    Ok((version, body.into_owned()))
+}
+
 /// Deserialize a Data-Plane response payload into `T`.
 ///
 /// THE counterpart to the encoders above, and the only correct way for a

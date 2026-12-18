@@ -91,6 +91,7 @@ fn put_plan(doc_id: &str, surrogate: u32, payload: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     })
 }
 
@@ -180,8 +181,10 @@ fn emergency_strict_throttles_intake_drains_exempt_ops_and_recovers_on_purge() {
             rls_filters: Vec::new(),
             system_time: SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         }),
     );
+
     next_id += 1;
     assert_eq!(read.status, Status::Ok);
 

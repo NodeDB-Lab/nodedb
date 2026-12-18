@@ -261,6 +261,7 @@ mod tests {
                     rls_filters: Vec::new(),
                     system_time: nodedb_types::SystemTimeScope::Current,
                     valid_at_ms: None,
+                    include_version: false,
                 }))
             }))
             .unwrap();
@@ -347,6 +348,7 @@ mod tests {
                         rls_filters: Vec::new(),
                         system_time: nodedb_types::SystemTimeScope::Current,
                         valid_at_ms: None,
+                        include_version: false,
                     }),
                 )))
                 .expect("queue request");
@@ -391,6 +393,7 @@ mod tests {
                     rls_filters: Vec::new(),
                     system_time: nodedb_types::SystemTimeScope::Current,
                     valid_at_ms: None,
+                    include_version: false,
                 }),
             )))
             .unwrap();
@@ -414,6 +417,7 @@ mod tests {
                     rls_filters: Vec::new(),
                     system_time: nodedb_types::SystemTimeScope::Current,
                     valid_at_ms: None,
+                    include_version: false,
                 }))
             }))
             .unwrap();
@@ -465,6 +469,7 @@ mod tests {
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     valid_time: Default::default(),
+                    expected_version: None,
                 }),
             )))
             .unwrap();
@@ -526,6 +531,7 @@ mod tests {
                         resolved_sum_targets: Vec::new(),
                         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                         valid_time: Default::default(),
+                        expected_version: None,
                     }),
                 )))
                 .unwrap();

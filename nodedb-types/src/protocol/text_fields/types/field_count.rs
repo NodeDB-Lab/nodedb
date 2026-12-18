@@ -306,6 +306,9 @@ impl TextFields {
         if self.request_auth.is_some() {
             n += 1;
         }
+        if self.expected_version.is_some() {
+            n += 1;
+        }
         n
     }
 }

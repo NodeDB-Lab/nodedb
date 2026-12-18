@@ -58,6 +58,7 @@ pub(super) fn classify_write(write: &ReplicatedWrite) -> WriteClass<'_> {
             WriteClass::Refused("another mirror's aggregate image")
         }
         ReplicatedWrite::PointPut { .. }
+        | ReplicatedWrite::PointPutIfVersion { .. }
         | ReplicatedWrite::PointInsert { .. }
         | ReplicatedWrite::PointDelete { .. }
         | ReplicatedWrite::PointUpdate { .. }

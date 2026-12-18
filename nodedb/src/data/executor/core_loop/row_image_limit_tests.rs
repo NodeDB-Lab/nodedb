@@ -126,6 +126,7 @@ fn put(value: Vec<u8>) -> DocumentOp {
         resolved_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     }
 }
 

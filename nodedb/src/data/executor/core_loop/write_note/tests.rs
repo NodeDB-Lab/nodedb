@@ -60,6 +60,7 @@ fn point_get() -> PhysicalPlan {
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         valid_at_ms: None,
+        include_version: false,
     })
 }
 
@@ -163,6 +164,7 @@ pub(crate) fn point_put(
             resolved_sum_targets: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         },
     )
 }

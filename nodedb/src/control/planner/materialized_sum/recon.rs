@@ -153,6 +153,7 @@ pub(crate) async fn recon_point_row(
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         valid_at_ms: None,
+        include_version: false,
     });
 
     let payloads =

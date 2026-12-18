@@ -23,7 +23,14 @@ pub(crate) async fn build_plan(
     match op {
         // Point operations (collection-type-aware).
         OpCode::PointGet => document::build_point_get(ctx, fields, collection).await,
+        OpCode::PointGetVersioned => {
+            document::build_point_get_versioned(ctx, fields, collection).await
+        }
         OpCode::PointPut => document::build_point_put(ctx, fields, collection).await,
+        OpCode::PointPutIfVersion => {
+            document::build_point_put_if_version(ctx, fields, collection).await
+        }
+
         OpCode::PointDelete => document::build_point_delete(ctx, fields, collection).await,
         OpCode::RangeScan => document::build_range_scan(ctx, fields, collection).await,
         OpCode::DocumentBatchInsert => document::build_batch_insert(ctx, fields, collection).await,

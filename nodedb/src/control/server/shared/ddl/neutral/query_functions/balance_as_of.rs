@@ -66,7 +66,9 @@ pub async fn balance_as_of(
                     rls_filters: Vec::new(),
                     system_time: nodedb_types::SystemTimeScope::Current,
                     valid_at_ms: None,
+                    include_version: false,
                 });
+
             gate.inject_rls(&mut get_plan)?;
 
             let get_resp = dispatch_utils::dispatch_to_data_plane(

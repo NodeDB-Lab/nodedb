@@ -326,8 +326,10 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_point_get(
                 rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version: false,
             })
         }
+
         // Columnar point get: emit a ColumnarOp::Scan with an `Eq` filter
         // on the PK column and limit=1. Columnar collections have no
         // document store, so routing to `DocumentOp::PointGet` silently

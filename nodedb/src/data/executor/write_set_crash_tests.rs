@@ -229,6 +229,7 @@ fn put(note: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     })
 }
 
@@ -405,6 +406,7 @@ fn put_row(id: &str, surrogate: u32, note: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     })
 }
 

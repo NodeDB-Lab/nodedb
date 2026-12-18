@@ -240,7 +240,9 @@ mod tests {
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version: false,
             }),
+
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
             trace_id: TraceId::generate(),

@@ -180,8 +180,18 @@ impl CoreLoop {
                 rls_filters,
                 rls_write_check,
                 valid_time,
+                expected_version,
                 ..
             } => {
+                if expected_version.is_some() {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Unsupported {
+                            detail: "PointPutIfVersion is not supported inside an explicit transaction block"
+                                .into(),
+                        },
+                    );
+                }
                 let ctx = StageCtx::new(
                     task,
                     tid,

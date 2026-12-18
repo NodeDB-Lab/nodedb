@@ -26,7 +26,9 @@ pub(crate) fn make_request(vshard: u32) -> envelope::Request {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         }),
+
         deadline: Instant::now() + Duration::from_secs(5),
         priority: Priority::Normal,
         trace_id: TraceId::ZERO,
@@ -62,7 +64,9 @@ pub(crate) fn make_request_for_db(vshard: u32, db: u64, req_id: u64) -> envelope
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         }),
+
         deadline: Instant::now() + Duration::from_secs(5),
         priority: Priority::Normal,
         trace_id: TraceId::ZERO,

@@ -51,6 +51,7 @@ fn purge_removes_all_tenant_data() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }
@@ -144,6 +145,7 @@ fn purge_removes_all_tenant_data() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -187,8 +189,10 @@ fn purge_removes_all_tenant_data() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("u0")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(resp.error_code, None, "Tenant A documents should be purged");
 
     // Graph: edges gone.
@@ -293,8 +297,10 @@ fn purge_removes_all_tenant_data() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("u0")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(
         b_resp.status,
         Status::Ok,
@@ -331,6 +337,7 @@ fn purge_is_idempotent() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 

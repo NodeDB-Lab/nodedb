@@ -168,6 +168,12 @@ pub enum OpCode {
     /// `payload` holds a zerompk
     /// [`EdgeDeleteBatch`](super::edge_batch::EdgeDeleteBatch).
     EdgeDeleteBatch = 0x9E,
+
+    // ── Optimistic document CAS ──────────────────────────────────
+    /// Point get returning the document and its `sys_from` version ordinal.
+    PointGetVersioned = 0x9F,
+    /// Conditional point put that succeeds only when current `sys_from == expected_version`.
+    PointPutIfVersion = 0xA0,
 }
 
 impl OpCode {
@@ -215,6 +221,7 @@ impl OpCode {
                 | OpCode::ArrayPutBatch
                 | OpCode::EdgePutBatch
                 | OpCode::EdgeDeleteBatch
+                | OpCode::PointPutIfVersion
         )
     }
 }
@@ -317,6 +324,8 @@ impl TryFrom<u8> for OpCode {
             0x9C => Ok(OpCode::ArrayPutBatch),
             0x9D => Ok(OpCode::EdgePutBatch),
             0x9E => Ok(OpCode::EdgeDeleteBatch),
+            0x9F => Ok(OpCode::PointGetVersioned),
+            0xA0 => Ok(OpCode::PointPutIfVersion),
             other => Err(UnknownOpCode(other)),
         }
     }
@@ -417,5 +426,15 @@ mod tests {
         assert!(OpCode::CrdtListInsert.is_write());
         assert!(OpCode::CrdtListDelete.is_write());
         assert!(OpCode::CrdtListMove.is_write());
+    }
+
+    #[test]
+    fn document_cas_opcodes_roundtrip_and_write_classification() {
+        assert_eq!(OpCode::try_from(0x9F), Ok(OpCode::PointGetVersioned));
+        assert_eq!(OpCode::try_from(0xA0), Ok(OpCode::PointPutIfVersion));
+        assert_eq!(u8::from(OpCode::PointGetVersioned), 0x9F);
+        assert_eq!(u8::from(OpCode::PointPutIfVersion), 0xA0);
+        assert!(!OpCode::PointGetVersioned.is_write());
+        assert!(OpCode::PointPutIfVersion.is_write());
     }
 }

@@ -45,12 +45,14 @@ mod stamped;
 pub use arrow::encode_as_arrow_ipc;
 pub(in crate::data::executor) use decode::decode_response_to_docs;
 pub use encode::{decode_payload, decode_payload_to_json, decode_payload_value};
+pub(crate) use encode::{
+    decode_versioned_point_get, encode_affected, encode_affected_with_op, encode_count,
+    encode_native_rows, encode_versioned_point_get,
+};
 pub(in crate::data::executor) use encode::{
     encode, encode_json_as_msgpack, encode_json_vec_as_msgpack, encode_serde,
 };
-pub(crate) use encode::{
-    encode_affected, encode_affected_with_op, encode_count, encode_native_rows,
-};
+
 pub(crate) use graph_rag::{GraphRagMetadata, GraphRagResponse, GraphRagResult};
 #[allow(unused_imports)]
 pub(crate) use hits::ArrayAggregateResponse;

@@ -147,6 +147,7 @@ pub(super) async fn handle_explain(ctx: &DispatchCtx<'_>, seq: u64, sql: &str) -
             error: None,
             auth: None,
             warnings: Vec::new(),
+            version: None,
         };
     }
 
@@ -224,6 +225,7 @@ pub(super) async fn handle_explain(ctx: &DispatchCtx<'_>, seq: u64, sql: &str) -
                 error: None,
                 auth: None,
                 warnings: Vec::new(),
+                version: None,
             }
         }
         Err(e) => error_to_native(seq, &e),

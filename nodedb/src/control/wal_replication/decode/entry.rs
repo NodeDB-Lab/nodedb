@@ -110,6 +110,7 @@ fn to_physical_plan(
     match write {
         // Document family (`PhysicalPlan::Document`).
         ReplicatedWrite::PointPut { .. }
+        | ReplicatedWrite::PointPutIfVersion { .. }
         | ReplicatedWrite::PointInsert { .. }
         | ReplicatedWrite::PointDelete { .. }
         | ReplicatedWrite::PointUpdate { .. }

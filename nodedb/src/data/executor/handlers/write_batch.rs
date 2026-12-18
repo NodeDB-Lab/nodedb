@@ -30,6 +30,7 @@ fn is_batchable_put(task: &ExecutionTask) -> bool {
         task.plan(),
         PhysicalPlan::Document(DocumentOp::PointPut {
             returning: None,
+            expected_version: None,
             value,
             ..
         }) if value.len() <= nodedb_types::MAX_ROW_IMAGE_BYTES

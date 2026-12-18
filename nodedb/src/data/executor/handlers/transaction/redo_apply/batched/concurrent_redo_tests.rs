@@ -81,6 +81,7 @@ fn point_get(id: u64, collection: &str) -> Request {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         }),
     )
 }

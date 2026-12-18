@@ -318,8 +318,10 @@ mod tests {
             rls_filters: Vec::new(),
             system_time,
             valid_at_ms: None,
+            include_version: false,
         }
     }
+
 
     fn update_from_join(target_system_time: SystemTimeScope) -> PhysicalPlan {
         PhysicalPlan::Document(DocumentOp::UpdateFromJoin {

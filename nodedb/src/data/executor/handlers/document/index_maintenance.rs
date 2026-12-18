@@ -380,8 +380,10 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             },
         ))));
+
         assert_eq!(response.status, Status::Ok, "{response:?}");
     }
 

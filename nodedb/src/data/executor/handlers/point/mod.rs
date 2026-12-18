@@ -20,4 +20,6 @@ pub mod update;
 pub mod update_reindex_text;
 
 #[cfg(test)]
+mod cas_tests;
+#[cfg(test)]
 mod put_input_tests;

@@ -40,7 +40,9 @@ impl ReplicatedWrite {
             | Self::ColumnarBulkDmlResolvedChecked { .. }
             | Self::ColumnarTruncate { .. }
             | Self::PointPut { .. }
+            | Self::PointPutIfVersion { .. }
             | Self::PointInsert { .. }
+
             | Self::PointDelete { .. }
             | Self::PointUpdate { .. }
             | Self::DocUpsert { .. }

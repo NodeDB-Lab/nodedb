@@ -273,6 +273,7 @@ fn rollback_matrix_doc_doc_second_fails() {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
     let resp = commit_plans(
         &mut core,
@@ -299,8 +300,10 @@ fn rollback_matrix_doc_doc_second_fails() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(99)),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     // Rolled back: either NotFound or empty payload.
     assert!(
         r.status == Status::Error || r.payload.is_empty() || r.payload.len() <= 3,

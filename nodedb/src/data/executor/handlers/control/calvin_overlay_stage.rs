@@ -95,8 +95,18 @@ impl CoreLoop {
                 surrogate,
                 rls_write_check,
                 valid_time,
+                expected_version,
                 ..
             }) => {
+                if expected_version.is_some() {
+                    return Self::stage_result(&self.response_error(
+                        task,
+                        ErrorCode::Unsupported {
+                            detail: "PointPutIfVersion is not supported inside Calvin overlay staging"
+                                .into(),
+                        },
+                    ));
+                }
                 let ctx = StageCtx::new(
                     task,
                     tid,
@@ -108,6 +118,7 @@ impl CoreLoop {
                 let resp = self.stage_point_put(&ctx, value, rls_write_check, *valid_time);
                 Self::stage_result(&resp)
             }
+
             PhysicalPlan::Document(DocumentOp::PointDelete {
                 collection,
                 document_id,

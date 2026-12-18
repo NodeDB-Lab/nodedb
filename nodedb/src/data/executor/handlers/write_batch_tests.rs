@@ -30,7 +30,9 @@ fn put_task_in(id: u64, priority: Priority, collection: &str) -> ExecutionTask {
         resolved_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
+
     ExecutionTask::new(req)
 }
 

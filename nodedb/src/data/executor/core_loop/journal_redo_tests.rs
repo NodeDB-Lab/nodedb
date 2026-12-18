@@ -261,6 +261,7 @@ fn a_recursive_query_with_the_root_request_id_cannot_consume_the_journal() {
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         valid_at_ms: None,
+        include_version: false,
     });
     let response = core.execute_plan(&task, &query);
     assert_eq!(response.status, Status::Ok);
@@ -316,7 +317,9 @@ pub(in crate::data::executor::core_loop) fn ordinary_task(id: u64) -> ExecutionT
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
+
     ExecutionTask::new(request)
 }
 

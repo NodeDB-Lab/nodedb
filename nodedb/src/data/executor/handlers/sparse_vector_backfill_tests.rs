@@ -194,8 +194,10 @@ fn strict_collection_preexisting_rows_backfill_replaces_implicit_index() {
                     rls_write_check: &RlsWriteCheck::NoPolicyApplies,
                     resolved_sum_targets: &[],
                     valid_time: Default::default(),
+                    expected_version: None,
                 },
             );
+
             assert_eq!(put_resp.status, Status::Ok, "{put_resp:?}");
         }
 

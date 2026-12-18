@@ -51,6 +51,7 @@ pub(super) fn wire_target_bindings(resolved: &[ResolvedSumTarget]) -> Vec<Replic
 pub(super) struct PutBody<'a> {
     pub value: &'a [u8],
     pub valid_time: ValidTimeChange,
+    pub expected_version: Option<u64>,
 }
 
 pub(super) fn point_put(
@@ -61,16 +62,30 @@ pub(super) fn point_put(
     resolved_sum_targets: &[ResolvedSumTarget],
     fields: WirePut<'_>,
 ) -> ReplicatedWrite {
-    ReplicatedWrite::PointPut {
-        collection: collection.to_owned(),
-        document_id: document_id.to_owned(),
-        value: body.value.to_vec(),
-        surrogate,
-        resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
-        returning: fields.returning.returning,
-        rls_filters: fields.returning.rls_filters.to_vec(),
-        rls_write_check: fields.rls_write_check.clone(),
-        valid_time: body.valid_time,
+    match body.expected_version {
+        Some(expected_version) => ReplicatedWrite::PointPutIfVersion {
+            collection: collection.to_owned(),
+            document_id: document_id.to_owned(),
+            value: body.value.to_vec(),
+            surrogate,
+            resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
+            returning: fields.returning.returning,
+            rls_filters: fields.returning.rls_filters.to_vec(),
+            rls_write_check: fields.rls_write_check.clone(),
+            valid_time: body.valid_time,
+            expected_version,
+        },
+        None => ReplicatedWrite::PointPut {
+            collection: collection.to_owned(),
+            document_id: document_id.to_owned(),
+            value: body.value.to_vec(),
+            surrogate,
+            resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
+            returning: fields.returning.returning,
+            rls_filters: fields.returning.rls_filters.to_vec(),
+            rls_write_check: fields.rls_write_check.clone(),
+            valid_time: body.valid_time,
+        },
     }
 }
 

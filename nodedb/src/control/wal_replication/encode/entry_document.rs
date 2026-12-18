@@ -33,12 +33,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // resolve the target row's identity itself — see `document`'s module doc.
             resolved_sum_targets,
             valid_time,
+            expected_version,
         } => document::point_put(
             collection.as_str(),
             document_id,
             document::PutBody {
                 value,
                 valid_time: *valid_time,
+                expected_version: *expected_version,
             },
             surrogate.as_u32(),
             resolved_sum_targets,

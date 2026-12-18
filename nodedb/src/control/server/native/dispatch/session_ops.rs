@@ -94,6 +94,7 @@ pub(crate) fn show_all(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResponse {
         error: None,
         auth: None,
         warnings: Vec::new(),
+        version: None,
     }
 }
 
@@ -110,6 +111,7 @@ fn setting_row(seq: u64, value: String) -> NativeResponse {
         error: None,
         auth: None,
         warnings: Vec::new(),
+        version: None,
     }
 }
 

@@ -44,6 +44,7 @@ fn cross_join_uses_inline_right_scalar_aggregate_for_post_filter() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }
@@ -167,6 +168,7 @@ fn cross_join_uses_unaliased_scalar_aggregate_key_for_post_filter() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }
@@ -283,6 +285,7 @@ fn semi_join_uses_nested_scalar_subquery_result_as_inline_right() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }
@@ -321,6 +324,7 @@ fn semi_join_uses_nested_scalar_subquery_result_as_inline_right() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }

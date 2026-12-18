@@ -203,6 +203,35 @@ pub trait NodeDb: NodeDbGraph {
         )
     }
 
+    /// Get a document and its current version (`sys_from` ordinal) from
+    /// `collection`.
+    ///
+    /// A missing document is `Ok(None)`. Implementations without versioned
+    /// point gets return `Err`.
+    async fn document_get_with_version(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> NodeDbResult<Option<(Document, u64)>> {
+        default_impls::document_get_with_version_default(collection, id)
+    }
+
+    /// Put (replace) a document into `collection` only if its current stored
+    /// version equals `expected_version`.
+    ///
+    /// Returns `Ok(true)` if the version matched and the document was written,
+    /// `Ok(false)` if the document is absent, deleted, or has a different
+    /// version. Implementations without conditional document writes return
+    /// `Err`.
+    async fn document_put_if_version(
+        &self,
+        collection: &str,
+        doc: Document,
+        expected_version: u64,
+    ) -> NodeDbResult<bool> {
+        default_impls::document_put_if_version_default(collection, doc, expected_version)
+    }
+
     /// Insert a new block into a document's movable list at `index`.
     ///
     /// `list_path` addresses the list (dot-path for nested containers).

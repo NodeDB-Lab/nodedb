@@ -294,6 +294,7 @@ async fn emit_arms(
                     // The planner refuses a MERGE that names a valid-time
                     // column, so an updated row keeps its interval.
                     valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
+                    expected_version: None,
                 }),
             ),
         ));

@@ -64,6 +64,7 @@ fn doc_put_conflict_seed(coll: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     })
 }
 
@@ -92,6 +93,7 @@ fn doc_get(coll: &str, doc_id: &str) -> PhysicalPlan {
         valid_at_ms: None,
         surrogate: Some(doc_surrogate(doc_id)),
         pk_bytes: Vec::new(),
+        include_version: false,
     })
 }
 

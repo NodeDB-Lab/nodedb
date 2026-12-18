@@ -1252,4 +1252,19 @@ pub enum ReplicatedWrite {
         /// row at `key` and each incoming row.
         rls_write_check: nodedb_types::RlsWriteCheck,
     },
+    /// Optimistic CAS form of [`ReplicatedWrite::PointPut`], carrying the
+    /// expected `sys_from` version ordinal. Appended at the end of
+    /// `ReplicatedWrite` to preserve existing enum discriminators.
+    PointPutIfVersion {
+        collection: String,
+        document_id: String,
+        value: Vec<u8>,
+        surrogate: u32,
+        resolved_sum_targets: Vec<ReplicatedSumTarget>,
+        returning: Option<Vec<u8>>,
+        rls_filters: Vec<u8>,
+        rls_write_check: nodedb_types::RlsWriteCheck,
+        valid_time: ValidTimeChange,
+        expected_version: u64,
+    },
 }

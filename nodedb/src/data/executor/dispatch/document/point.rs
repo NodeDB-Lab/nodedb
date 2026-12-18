@@ -32,6 +32,7 @@ impl CoreLoop {
                 rls_filters,
                 system_time,
                 valid_at_ms,
+                include_version,
             } => {
                 let Some(system_as_of) = point_cut(system_time) else {
                     return self.response_error(task, all_versions_refused("point gets"));
@@ -47,6 +48,7 @@ impl CoreLoop {
                         system_as_of,
                         valid_at_ms: *valid_at_ms,
                         merge_overlay: merges_overlay(system_time),
+                        include_version: *include_version,
                     },
                 )
             }
@@ -62,6 +64,7 @@ impl CoreLoop {
                 rls_write_check,
                 resolved_sum_targets,
                 valid_time,
+                expected_version,
             } => self.execute_point_put(
                 task,
                 point::put::PointPutExec {
@@ -75,6 +78,7 @@ impl CoreLoop {
                     rls_write_check,
                     resolved_sum_targets,
                     valid_time: *valid_time,
+                    expected_version: *expected_version,
                 },
             ),
 

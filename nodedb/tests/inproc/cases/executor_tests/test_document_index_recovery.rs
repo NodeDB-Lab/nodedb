@@ -41,6 +41,7 @@ fn document_indexes_consistent_after_simulated_crash() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -66,6 +67,7 @@ fn document_indexes_consistent_after_simulated_crash() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -192,6 +194,7 @@ fn document_indexes_consistent_after_simulated_crash() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(1)),
             pk_bytes: b"a1".to_vec(),
+            include_version: false,
         }),
     );
     assert_eq!(get_a1.error_code, None);
@@ -211,7 +214,9 @@ fn document_indexes_consistent_after_simulated_crash() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(2)),
             pk_bytes: b"a2".to_vec(),
+            include_version: false,
         }),
     );
+
     assert_eq!(get_a2.status, Status::Ok);
 }

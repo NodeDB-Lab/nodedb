@@ -280,6 +280,18 @@ fn all_write_variants_serialize() {
             rls_filters: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         },
+        ReplicatedWrite::PointPutIfVersion {
+            collection: "docs".into(),
+            document_id: "d1".into(),
+            value: vec![1, 2, 3],
+            surrogate: 7,
+            resolved_sum_targets: Vec::new(),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
+            expected_version: 42,
+        },
     ];
 
     for write in writes {

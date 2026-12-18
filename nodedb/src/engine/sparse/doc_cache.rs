@@ -167,6 +167,30 @@ impl DocCache {
         document_id: &StorageKey,
         cutoff: Option<i64>,
     ) -> Option<&[u8]> {
+        self.get_entry_at(database_id, tenant_id, collection, document_id, cutoff)
+            .map(|(_, body)| body)
+    }
+
+    /// Look up a row's current `sys_from` ordinal and body. Returns
+    /// `Some((sys_from, &[u8]))` on hit.
+    pub fn get_with_sys_from(
+        &self,
+        database_id: u64,
+        tenant_id: u64,
+        collection: &str,
+        document_id: &StorageKey,
+    ) -> Option<(i64, &[u8])> {
+        self.get_entry_at(database_id, tenant_id, collection, document_id, None)
+    }
+
+    fn get_entry_at(
+        &self,
+        database_id: u64,
+        tenant_id: u64,
+        collection: &str,
+        document_id: &StorageKey,
+        cutoff: Option<i64>,
+    ) -> Option<(i64, &[u8])> {
         let key = Self::make_key(database_id, tenant_id, collection, document_id);
         match self
             .shards
@@ -176,7 +200,7 @@ impl DocCache {
         {
             Some(v) => {
                 self.hits.set(self.hits.get() + 1);
-                Some(v.body.as_slice())
+                Some((v.sys_from, v.body.as_slice()))
             }
             None => {
                 self.misses.set(self.misses.get() + 1);

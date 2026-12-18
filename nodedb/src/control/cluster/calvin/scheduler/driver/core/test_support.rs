@@ -314,7 +314,9 @@ fn filler_request(request_id: RequestId, tenant_id: TenantId) -> Request {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         }),
+
         // no-determinism: test-only filler deadline, never Calvin WAL data.
         deadline: Instant::now() + Duration::from_secs(60),
         priority: Priority::Normal,

@@ -17,7 +17,8 @@ pub(super) use collections::{
     undrop_collection_default,
 };
 pub(super) use dispatch::{
-    document_get_as_of_default, document_put_with_valid_time_default,
-    document_put_with_vector_default, vector_insert_field_default, vector_search_field_default,
+    document_get_as_of_default, document_get_with_version_default, document_put_if_version_default,
+    document_put_with_valid_time_default, document_put_with_vector_default,
+    vector_insert_field_default, vector_search_field_default,
 };
 pub(super) use graph::{graph_pagerank_default, graph_shortest_path_default};

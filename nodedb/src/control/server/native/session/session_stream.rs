@@ -188,6 +188,7 @@ pub(super) async fn emit_sql_stream(
             error: None,
             auth: None,
             warnings: Vec::new(),
+            version: None,
         };
         let bytes = codec::encode_response(&frame, format)?;
         codec::write_frame(stream, &bytes).await?;
@@ -227,6 +228,7 @@ pub(super) async fn emit_sql_stream(
         // Notices raised below the response shaper while the stream ran
         // (`session::statement_notice`).
         warnings: crate::control::server::shared::session::statement_notice::take(),
+        version: None,
     };
     let bytes = codec::encode_response(&terminal, format)?;
     codec::write_frame(stream, &bytes).await?;

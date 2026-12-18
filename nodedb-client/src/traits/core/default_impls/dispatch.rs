@@ -47,6 +47,27 @@ pub(in crate::traits::core) fn document_put_with_valid_time_default(
     ))
 }
 
+pub(in crate::traits::core) fn document_get_with_version_default(
+    collection: &str,
+    id: &str,
+) -> NodeDbResult<Option<(Document, u64)>> {
+    let _ = (collection, id);
+    Err(NodeDbError::storage(
+        "document_get_with_version is not implemented on this client",
+    ))
+}
+
+pub(in crate::traits::core) fn document_put_if_version_default(
+    collection: &str,
+    doc: Document,
+    expected_version: u64,
+) -> NodeDbResult<bool> {
+    let _ = (collection, doc, expected_version);
+    Err(NodeDbError::storage(
+        "document_put_if_version is not implemented on this client",
+    ))
+}
+
 pub(in crate::traits::core) fn vector_insert_field_default(
     collection: &str,
     field_name: &str,

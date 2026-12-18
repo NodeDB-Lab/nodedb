@@ -91,6 +91,7 @@ fn point_get_not_found() {
             valid_at_ms: None,
             surrogate: None,
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(resp.status, Status::Ok);
@@ -120,6 +121,7 @@ fn point_put_and_get() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -138,8 +140,10 @@ fn point_put_and_get() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(1)),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(resp.status, Status::Ok);
     assert_eq!(doc_text(&resp.payload).as_deref(), Some("hello world"));
 }
@@ -167,6 +171,7 @@ fn point_delete_removes() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -204,8 +209,10 @@ fn point_delete_removes() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(1)),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(resp.status, Status::Ok);
     assert!(resp.payload.is_empty());
     assert_eq!(resp.error_code, None);
@@ -253,6 +260,7 @@ fn range_scan_returns_results() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
     send_ok(
@@ -273,6 +281,7 @@ fn range_scan_returns_results() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 

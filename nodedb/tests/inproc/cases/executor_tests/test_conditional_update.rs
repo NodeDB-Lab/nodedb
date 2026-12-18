@@ -69,6 +69,7 @@ fn insert_product(
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 }
@@ -95,8 +96,10 @@ fn get_stock(
             valid_at_ms: None,
             surrogate: Some(surrogate_for(id)),
             pk_bytes: id.as_bytes().to_vec(),
+            include_version: false,
         }),
     );
+
     let v = payload_value(&payload);
     v.get("stock").and_then(|s| s.as_u64()).unwrap_or_default()
 }

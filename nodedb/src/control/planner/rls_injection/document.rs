@@ -383,6 +383,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             valid_time: Default::default(),
+            expected_version: None,
         });
         inject(&mut plan, &store).expect("compile authenticated policy");
         assert!(

@@ -316,6 +316,7 @@ pub(crate) fn ddl_result_to_native(
                     error: None,
                     auth: None,
                     warnings: Vec::new(),
+                    version: None,
                 }
             }
             Some(DdlResult::Empty) | None => NativeResponse::ok(seq),
