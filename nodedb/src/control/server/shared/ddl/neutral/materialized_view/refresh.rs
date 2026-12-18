@@ -228,6 +228,20 @@ async fn stage_sql(
         .map_err(|error| {
             DdlError::new(error.sqlstate, format!("plan '{sql}': {}", error.message))
         })?;
+    // The old per-task dispatch ran every write through the clone-write gate.
+    // A system transaction has no copy-on-write step, so a write to a clone
+    // target is refused before it stages.
+    for task in &tasks {
+        crate::control::server::shared::clone_write::refuse_clone_target_write(
+            state,
+            task,
+            identity.tenant_id,
+        )
+        .map_err(|e| {
+            let (_, code, message) = error_to_sqlstate(&e);
+            err(code, format!("clone-check: {message}"))
+        })?;
+    }
     txn.stage(SystemTxnStatement {
         tasks,
         lease_scope: std::sync::Arc::new(lease_scope),

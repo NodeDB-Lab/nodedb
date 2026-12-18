@@ -119,6 +119,40 @@ pub(in crate::control::server) async fn maybe_intercept_clone_write_in_txn(
     }
 }
 
+/// Refuse a write that a system transaction stages when it targets a
+/// `Shadowed`/`Materializing` clone.
+///
+/// A system transaction stages its tasks together and has no session
+/// transaction, so the copy-on-write steps of
+/// [`maybe_intercept_clone_write_in_txn`] cannot run for it. The write is
+/// refused with the same error as an unsupported clone write: the clone must
+/// be materialized first. A task that is not a write, or whose collection is
+/// not a clone target, passes.
+pub(in crate::control::server) fn refuse_clone_target_write(
+    state: &SharedState,
+    task: &PhysicalTask,
+    tenant_id: TenantId,
+) -> crate::Result<()> {
+    if !plan_is_write(&task.plan) {
+        return Ok(());
+    }
+    let Some(qualified) = extract_collection(&task.plan) else {
+        return Ok(());
+    };
+    let db_id = task.database_id;
+    let Some(clone) = load_shadowed_clone(state, tenant_id, db_id, qualified, "clone write gate")?
+    else {
+        return Ok(());
+    };
+    Err(clone_write_requires_materialize(
+        state,
+        db_id,
+        &clone.coll_name,
+        clone_engine_name(&clone.desc),
+        "has no copy-on-write step when a system transaction writes it",
+    )?)
+}
+
 /// Route a write by plan shape to its engine's copy-on-write protocol.
 async fn intercept(
     state: &SharedState,
