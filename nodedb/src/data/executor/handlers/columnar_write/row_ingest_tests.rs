@@ -565,6 +565,7 @@ fn write_policy_blocks_owner_takeover_on_insert_and_on_conflict_but_allows_own_r
             rls_write_check: &RlsWriteCheck::pending_injection(),
             provenance: None,
             collect_stored_rows: false,
+            collect_events: false,
         },
     );
     assert!(res.is_err());

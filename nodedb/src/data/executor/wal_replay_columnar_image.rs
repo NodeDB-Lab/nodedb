@@ -299,6 +299,24 @@ impl CoreLoop {
             });
         }
 
+        let emit_events =
+            self.applying_committed_redo() && self.columnar_emits_events(task, collection);
+        let prior_rows: Vec<Option<Vec<Value>>> = if emit_events {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let prior = match &row.prior_pk {
+                    Some(pk) => self
+                        .read_columnar_row_by_pk(&key, &encode_pk(pk))
+                        .map_err(ErrorCode::from)?,
+                    None => None,
+                };
+                out.push(prior);
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
         let removals = self.image_removals(&key, &schema, rows)?;
         let mut undo = Vec::new();
         let removed = match &removals {
@@ -379,6 +397,37 @@ impl CoreLoop {
                     )
                 })?;
         }
+        let event_items = if emit_events {
+            let mut items = Vec::with_capacity(rows.len());
+            let mut img_iter = images.iter();
+            for (row, prior) in rows.iter().zip(prior_rows) {
+                if row.image.is_some()
+                    && let Some((surrogate, values, _, _)) = img_iter.next()
+                {
+                    let op = if prior.is_some() {
+                        crate::event::WriteOp::Update
+                    } else {
+                        crate::event::WriteOp::Insert
+                    };
+                    let row_id = crate::data::executor::handlers::columnar_write::columnar_row_id(
+                        &schema,
+                        values,
+                        Some(*surrogate),
+                    );
+                    items.push((op, row_id, Some(values.clone()), prior));
+                } else if let Some(prior) = prior {
+                    let row_id = crate::data::executor::handlers::columnar_write::columnar_row_id(
+                        &schema,
+                        &prior,
+                        Some(row.surrogate),
+                    );
+                    items.push((crate::event::WriteOp::Delete, row_id, None, Some(prior)));
+                }
+            }
+            items
+        } else {
+            Vec::new()
+        };
         let needs_search =
             self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, &schema);
         let mut search_rows = Vec::new();
@@ -427,6 +476,17 @@ impl CoreLoop {
             self.checkpoint_coordinator.mark_dirty("columnar", written);
             self.note_collection_write(task, collection)
                 .map_err(ErrorCode::from)?;
+            for (op, row_id, new_row, old_row) in &event_items {
+                self.emit_columnar_row_event(
+                    task,
+                    collection,
+                    &schema,
+                    *op,
+                    row_id.clone(),
+                    new_row.as_deref(),
+                    old_row.as_deref(),
+                );
+            }
         }
         Ok(written)
     }

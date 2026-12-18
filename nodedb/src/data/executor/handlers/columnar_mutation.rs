@@ -179,6 +179,16 @@ impl CoreLoop {
             if let Err(e) = self.note_collection_write(task, collection) {
                 return self.response_error(task, e);
             }
+            if self.columnar_emits_events(task, collection) {
+                self.emit_columnar_update_events(
+                    task,
+                    collection,
+                    &schema,
+                    &outcome.pre_images,
+                    &outcome.post_images,
+                    &outcome.event_surrogates,
+                );
+            }
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar update complete");
@@ -276,11 +286,13 @@ impl CoreLoop {
             Ok(rows) => rows,
             Err(e) => return self.response_error(task, e),
         };
-        let (pk_values, pre_images): (Vec<Value>, Vec<Vec<Value>>) = if returning.is_some() {
-            matched.into_iter().unzip()
-        } else {
-            (matched.into_iter().map(|(pk, _)| pk).collect(), Vec::new())
-        };
+        let emit_events = self.columnar_emits_events(task, collection);
+        let (pk_values, pre_images): (Vec<Value>, Vec<Vec<Value>>) =
+            if returning.is_some() || emit_events {
+                matched.into_iter().unzip()
+            } else {
+                (matched.into_iter().map(|(pk, _)| pk).collect(), Vec::new())
+            };
 
         // Undo capture (only on the durable COMMIT-replay path): the location
         // and PK bytes of each removed row, so the undo can cut a close's
@@ -316,6 +328,22 @@ impl CoreLoop {
             );
             if let Err(e) = self.note_collection_write(task, collection) {
                 return self.response_error(task, e);
+            }
+            if emit_events {
+                for row in &pre_images {
+                    let row_id = crate::data::executor::handlers::columnar_write::columnar_row_id(
+                        &schema, row, None,
+                    );
+                    self.emit_columnar_row_event(
+                        task,
+                        collection,
+                        &schema,
+                        crate::event::WriteOp::Delete,
+                        row_id,
+                        None,
+                        Some(row),
+                    );
+                }
             }
         }
 

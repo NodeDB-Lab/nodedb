@@ -494,4 +494,6 @@ pub struct CoreLoop {
     pub(in crate::data::executor) install_fence: Option<super::install_fence::InstallFence>,
     /// True while executing `QueryOp::UnbudgetedScan` for coordinator-spilled inputs.
     pub(in crate::data::executor) unbudgeted_scan: bool,
+    /// True while `replay_all_wal` is replaying WAL records at startup/restart.
+    pub(in crate::data::executor) replaying_wal: bool,
 }

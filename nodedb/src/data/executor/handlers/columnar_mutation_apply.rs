@@ -40,6 +40,11 @@ pub(in crate::data::executor) struct ColumnarUpdateOutcome {
     /// Post-update row images in apply order, with any `_ts_system` stamp
     /// already installed.
     pub post_images: Vec<Vec<Value>>,
+    /// Pre-update row images captured when an Event Plane consumer reads the
+    /// collection. Empty otherwise.
+    pub pre_images: Vec<Option<Vec<Value>>>,
+    /// Fallback surrogates for event `RowId`s when a schema has no PK.
+    pub event_surrogates: Vec<Option<nodedb_types::Surrogate>>,
 }
 
 /// How [`CoreLoop::apply_columnar_delete_pks`] removes a key.
@@ -141,13 +146,17 @@ impl CoreLoop {
         };
         let has_geometry = schema_has_geometry(schema);
         let collection = key.2.as_str();
+        let emit_events = self.columnar_emits_events(task, collection);
         let row_count_before = self
             .columnar_engines
             .get(key)
             .map(|engine| engine.memtable().row_count())
             .ok_or_else(|| engine_missing(collection))?;
-        let pre_images =
-            self.read_geometry_pre_images(key, has_geometry, rows.iter().map(|r| &r.0))?;
+        let pre_images = self.read_geometry_pre_images(
+            key,
+            has_geometry || emit_events,
+            rows.iter().map(|r| &r.0),
+        )?;
         if has_geometry {
             let post: Vec<_> = rows
                 .iter()
@@ -178,7 +187,39 @@ impl CoreLoop {
             Self::push_geometry_index_undo(log, state.geometry_delta);
         }
         state.outcome.post_images = rows.iter().map(|(_, new_row)| new_row.clone()).collect();
+        if emit_events {
+            state.outcome.pre_images = pre_images;
+            state.outcome.event_surrogates = prepared.iter().map(|p| p.old_surrogate).collect();
+        }
         Ok(state.outcome)
+    }
+
+    /// Emit `WriteOp::Update` events for every `(pre_image, post_image)` pair
+    /// captured by [`Self::apply_columnar_update_rows`].
+    pub(in crate::data::executor) fn emit_columnar_update_events(
+        &mut self,
+        task: &ExecutionTask,
+        collection: &str,
+        schema: &ColumnarSchema,
+        pre_images: &[Option<Vec<Value>>],
+        post_images: &[Vec<Value>],
+        surrogates: &[Option<Surrogate>],
+    ) {
+        for ((pre_image, new_row), surrogate) in pre_images.iter().zip(post_images).zip(surrogates)
+        {
+            let row_id = crate::data::executor::handlers::columnar_write::columnar_row_id(
+                schema, new_row, *surrogate,
+            );
+            self.emit_columnar_row_event(
+                task,
+                collection,
+                schema,
+                crate::event::WriteOp::Update,
+                row_id,
+                Some(new_row),
+                pre_image.as_deref(),
+            );
+        }
     }
 
     fn apply_columnar_update_phases(
@@ -467,6 +508,8 @@ impl UpdateRollback {
                 displaced: Vec::new(),
                 restored: Vec::new(),
                 post_images: Vec::new(),
+                pre_images: Vec::new(),
+                event_surrogates: Vec::new(),
             },
             undo: Vec::new(),
             spatial_removed: Vec::new(),

@@ -174,6 +174,20 @@ impl CoreLoop {
             Ok(pks) => pks,
             Err(e) => return self.response_error(task, e),
         };
+        let emit_events = self.columnar_emits_events(task, collection);
+        let pre_images = if emit_events {
+            let mut out = Vec::with_capacity(pks.len());
+            for pk in &pks {
+                match self.read_columnar_row_by_pk(key, &nodedb_columnar::pk_index::encode_pk(pk)) {
+                    Ok(Some(row)) => out.push(row),
+                    Ok(None) => {}
+                    Err(e) => return self.response_error(task, e),
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
         let mut undo_log = undo_log;
         let outcome = match self.apply_columnar_delete_pks(
             key,
@@ -194,6 +208,22 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
         self.invalidate_aggregate_cache_for_collection(key.0.as_u64(), key.1.as_u64(), collection);
+        if closed > 0 && emit_events {
+            for row in &pre_images {
+                let row_id = crate::data::executor::handlers::columnar_write::columnar_row_id(
+                    &schema, row, None,
+                );
+                self.emit_columnar_row_event(
+                    task,
+                    collection,
+                    &schema,
+                    crate::event::WriteOp::Delete,
+                    row_id,
+                    None,
+                    Some(row),
+                );
+            }
+        }
         debug!(core = self.core_id, %collection, closed, "versioned columnar truncate complete");
         self.truncate_response(task, closed)
     }
