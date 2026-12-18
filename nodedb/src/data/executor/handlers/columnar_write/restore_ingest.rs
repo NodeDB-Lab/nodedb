@@ -201,6 +201,7 @@ impl CoreLoop {
         Ok(RowIngestOutcome {
             accepted,
             stored_rows,
+            event_rows: Vec::new(),
             geometry_rows: accepted_geometry,
             search_rows,
         })

@@ -213,6 +213,7 @@ impl CoreLoop {
             write_set_journal: super::write_set_journal::WriteSetJournalState::default(),
             install_fence: None,
             unbudgeted_scan: false,
+            replaying_wal: false,
         })
     }
 }

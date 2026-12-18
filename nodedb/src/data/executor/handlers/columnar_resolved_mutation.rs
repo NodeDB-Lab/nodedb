@@ -303,6 +303,16 @@ impl CoreLoop {
             if let Err(e) = self.note_collection_write(task, collection) {
                 return self.response_error(task, e);
             }
+            if self.columnar_emits_events(task, collection) {
+                self.emit_columnar_update_events(
+                    task,
+                    collection,
+                    &schema,
+                    &outcome.pre_images,
+                    &outcome.post_images,
+                    &outcome.event_surrogates,
+                );
+            }
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar resolved update complete");
@@ -421,8 +431,10 @@ impl CoreLoop {
             return self.response_error(task, code);
         }
 
-        // Read pre-images before tombstoning so RETURNING observes the removed rows.
-        let pre_images = if returning.is_some() {
+        // Read pre-images before tombstoning so RETURNING and Event Plane events
+        // observe the removed rows.
+        let emit_events = self.columnar_emits_events(task, collection);
+        let pre_images = if returning.is_some() || emit_events {
             let mut out = Vec::with_capacity(pks.len());
             for pk in pks {
                 let row = match self.read_columnar_row_by_pk(&key, &encode_pk(pk)) {
@@ -462,6 +474,22 @@ impl CoreLoop {
             );
             if let Err(e) = self.note_collection_write(task, collection) {
                 return self.response_error(task, e);
+            }
+            if emit_events {
+                for row in &pre_images {
+                    let row_id = crate::data::executor::handlers::columnar_write::columnar_row_id(
+                        &schema, row, None,
+                    );
+                    self.emit_columnar_row_event(
+                        task,
+                        collection,
+                        &schema,
+                        crate::event::WriteOp::Delete,
+                        row_id,
+                        None,
+                        Some(row),
+                    );
+                }
             }
         }
 

@@ -306,6 +306,7 @@ fn restore_projection_preserves_stamps_and_excludes_clone_copy_skips() {
                 rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
                 provenance: None,
                 collect_stored_rows: true,
+                collect_events: false,
             },
         )
         .unwrap_or_else(|response| panic!("restore: {:?}", response.error_code));

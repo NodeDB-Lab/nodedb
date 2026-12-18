@@ -50,6 +50,16 @@ pub(in crate::data::executor) struct RowIngestParams<'a> {
     /// actually written. Only a `RETURNING` clause sets this; the row images
     /// are cloned, so a plain insert must not pay for them.
     pub collect_stored_rows: bool,
+    /// Whether an Event Plane consumer reads this collection, requiring
+    /// `(prior, new_row)` event capture for accepted rows.
+    pub collect_events: bool,
+}
+
+/// One accepted row's event payload captured during ingest.
+pub(in crate::data::executor) struct ColumnarIngestEventRow {
+    pub prior: Option<Vec<Value>>,
+    pub new_row: Vec<Value>,
+    pub surrogate: Option<Surrogate>,
 }
 
 /// What an ingest run produced: how many rows landed, and — when the caller
@@ -63,6 +73,7 @@ pub(in crate::data::executor) struct RowIngestOutcome {
     /// Schema-ordered stored values, one entry per accepted row, in insert
     /// order. Empty unless `collect_stored_rows` was set.
     pub stored_rows: Vec<Vec<Value>>,
+    pub event_rows: Vec<ColumnarIngestEventRow>,
     pub(super) geometry_rows: Vec<(PreparedGeometryRow, i64)>,
     pub(super) search_rows: Vec<ColumnarSearchRow>,
 }
@@ -102,6 +113,7 @@ impl CoreLoop {
         let RowIngestParams {
             engine_key,
             collect_stored_rows,
+            collect_events,
             ..
         } = params;
         let conflict = match intent {
@@ -168,6 +180,7 @@ impl CoreLoop {
         // row is neither counted nor returned, as it was never stored.
         let mut accepted = 0u64;
         let mut stored_rows: Vec<Vec<Value>> = Vec::new();
+        let mut event_rows: Vec<ColumnarIngestEventRow> = Vec::new();
         let mut accepted_geometry = Vec::new();
         let mut search_rows = Vec::new();
         for ((mut row, result), geometry) in resolved.into_iter().zip(results).zip(geometry_rows) {
@@ -186,11 +199,23 @@ impl CoreLoop {
             ColumnarSearchRow::push_if_enabled(
                 &mut search_rows,
                 collect_search,
-                collect_stored_rows,
+                collect_stored_rows || collect_events,
                 row.surrogate,
                 &mut row.values,
                 sys_from,
             );
+            if collect_events {
+                let new_row = if collect_stored_rows {
+                    row.values.clone()
+                } else {
+                    std::mem::take(&mut row.values)
+                };
+                event_rows.push(ColumnarIngestEventRow {
+                    prior: row.prior,
+                    new_row,
+                    surrogate: row.surrogate,
+                });
+            }
             if collect_stored_rows {
                 stored_rows.push(row.values);
             }
@@ -199,6 +224,7 @@ impl CoreLoop {
         Ok(RowIngestOutcome {
             accepted,
             stored_rows,
+            event_rows,
             geometry_rows: accepted_geometry,
             search_rows,
         })
@@ -230,12 +256,14 @@ impl CoreLoop {
         let mut resolved: Vec<ResolvedRow> = Vec::with_capacity(ndb_rows.len());
         let merging = intent == StampedIntent::Put && !on_conflict_updates.is_empty();
         let unique = intent == StampedIntent::InsertUnique;
+        let collect_prior =
+            params.collect_events && matches!(intent, StampedIntent::Insert | StampedIntent::Put);
         let checks_replaced = matches!(intent, StampedIntent::Insert | StampedIntent::Put)
             && !matches!(
                 rls_write_check.decision(),
                 nodedb_types::WriteGateDecision::AdmitAll
             );
-        let track_batch = merging || checks_replaced;
+        let track_batch = merging || checks_replaced || collect_prior;
         // Primary key → values of the latest earlier row of this batch.
         let mut batch_rows: std::collections::HashMap<Vec<u8>, Vec<Value>> =
             std::collections::HashMap::new();
@@ -308,7 +336,7 @@ impl CoreLoop {
                 Vec::new()
             };
 
-            let final_values: Vec<Value> = if track_batch {
+            let (final_values, event_prior): (Vec<Value>, Option<Vec<Value>>) = if track_batch {
                 // Read corrupt/unreadable prior rows loudly so an upsert never
                 // inserts a duplicate key or skips write-policy enforcement.
                 let prior_row =
@@ -322,7 +350,12 @@ impl CoreLoop {
                 {
                     return Err(self.response_error(task, e));
                 }
-                match prior_row {
+                let event_prior = if collect_prior {
+                    prior_row.clone()
+                } else {
+                    None
+                };
+                let final_values = match prior_row {
                     Some(prior) if merging => {
                         let mut merged = self.merge_on_conflict(
                             task,
@@ -337,9 +370,10 @@ impl CoreLoop {
                         merged
                     }
                     _ => values,
-                }
+                };
+                (final_values, event_prior.map(|c| c.into_owned()))
             } else {
-                values
+                (values, None)
             };
 
             // Evaluate the row that will persist (and fail closed on
@@ -408,6 +442,7 @@ impl CoreLoop {
             }
             resolved.push(ResolvedRow {
                 values: final_values,
+                prior: event_prior,
                 surrogate: surrogates.get(row_idx).copied(),
                 stamp,
             });
@@ -470,6 +505,7 @@ enum StampedIntent {
 /// One batch row resolved to the values it writes.
 struct ResolvedRow {
     values: Vec<Value>,
+    prior: Option<Vec<Value>>,
     surrogate: Option<Surrogate>,
     /// The system-time ordinal the row's version starts from.
     stamp: i64,

@@ -7,6 +7,7 @@
 //! schema the plan carries. Only a plan with no schema infers one from the
 //! first row.
 
+pub mod events;
 pub mod flush;
 pub mod geometry_index;
 mod geometry_prepare;
@@ -24,6 +25,7 @@ pub mod search_index;
 pub mod search_remove;
 pub mod system_stamp;
 
+pub(in crate::data::executor) use events::columnar_row_id;
 pub(in crate::data::executor) use geometry_index::GeometryIndexDelta;
 pub(in crate::data::executor) use geometry_remove::{
     RemovedColumnarRow, RemovedSpatialEntry, schema_has_geometry,

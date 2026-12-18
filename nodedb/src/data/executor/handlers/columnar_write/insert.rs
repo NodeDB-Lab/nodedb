@@ -139,6 +139,7 @@ impl CoreLoop {
             }
         };
 
+        let emit_events = self.columnar_emits_events(task, collection);
         let outcome = match self.insert_columnar_rows(
             task,
             RowIngestParams {
@@ -154,6 +155,7 @@ impl CoreLoop {
                 rls_write_check,
                 provenance,
                 collect_stored_rows: returning.is_some(),
+                collect_events: emit_events,
             },
         ) {
             Ok(outcome) => outcome,
@@ -216,6 +218,26 @@ impl CoreLoop {
             && let Err(e) = self.note_collection_write(task, collection)
         {
             return self.response_error(task, e);
+        }
+
+        if accepted > 0 && emit_events {
+            for ev in &outcome.event_rows {
+                let op = if ev.prior.is_some() {
+                    crate::event::WriteOp::Update
+                } else {
+                    crate::event::WriteOp::Insert
+                };
+                let row_id = super::columnar_row_id(&schema, &ev.new_row, ev.surrogate);
+                self.emit_columnar_row_event(
+                    task,
+                    collection,
+                    &schema,
+                    op,
+                    row_id,
+                    Some(&ev.new_row),
+                    ev.prior.as_deref(),
+                );
+            }
         }
 
         // On the sync path, advance the HWM and return SyncAckResult payload.

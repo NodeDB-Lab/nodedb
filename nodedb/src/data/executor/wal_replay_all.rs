@@ -74,6 +74,7 @@ impl CoreLoop {
 
         // Every arm below installs a logged record.
         let previous_journaled = std::mem::replace(&mut self.apply_scope.journaled, true);
+        let previous_replaying = std::mem::replace(&mut self.replaying_wal, true);
 
         // Every engine-bearing record class — standalone (autocommit) records
         // and the sub-records of committed `TransactionRedo` groups alike —
@@ -88,6 +89,7 @@ impl CoreLoop {
         // A committed record whose install has no outcome is judged at its
         // place in the stream, as its live install would have judged it.
         let replayed = self.replay_engines_judging(records, num_cores, tombstones);
+        self.replaying_wal = previous_replaying;
         self.apply_scope.journaled = previous_journaled;
         // Replay is over: no arm applies a registered record again.
         self.record_stamps.clear();

@@ -16,13 +16,14 @@
 //! source instead ([`EventSource::committed_row_override`]). A label delta is
 //! listed by its node id on the label stream.
 //!
-//! Graph edges, CRDT rows and timeseries rows emit from the handlers their
-//! replay arms call. The install holds those events and gives each its
-//! listed source and the record's commit HLC. A timeseries sub-record emits
-//! the event images it carries, present only when some Event Plane consumer
-//! read its collection at resolve. The index engines
-//! (vector, FTS, spatial), arrays, columnar and spatial collections emit no
-//! Data-Plane events on either path.
+//! Graph edges, CRDT rows, timeseries rows and columnar rows emit from the
+//! handlers their replay arms call. The install holds those events and gives
+//! each its listed source and the record's commit HLC. A timeseries sub-record
+//! emits the event images it carries, present only when some Event Plane
+//! consumer read its collection at resolve; a columnar image install emits
+//! when an Event Plane consumer reads its collection. The index engines
+//! (vector, FTS, spatial), arrays and spatial collections emit no Data-Plane
+//! events on either path.
 //!
 //! After its rows, the record emits one publish event per `PUBLISH TO`
 //! message its transaction's bodies sent (see `crate::event::topic::committed`).
