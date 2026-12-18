@@ -94,6 +94,7 @@ mod tests {
             EngineType::KeyValue,
             EngineType::Columnar,
             EngineType::ContinuousAggregate,
+            EngineType::StreamingMaterializedView,
         ] {
             let plan = engine_rules::resolve_engine_rules(engine).plan_bulk_load(BulkLoadParams {
                 collection: "c".into(),

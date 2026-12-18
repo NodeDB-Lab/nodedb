@@ -34,7 +34,8 @@ pub(crate) fn collection(name: &str, engine: EngineType, bitemporal: bool) -> Co
         | EngineType::Columnar
         | EngineType::Spatial
         | EngineType::Array
-        | EngineType::ContinuousAggregate => vec![
+        | EngineType::ContinuousAggregate
+        | EngineType::StreamingMaterializedView => vec![
             column("id", SqlDataType::Int64, true),
             column("v", SqlDataType::Int64, false),
         ],

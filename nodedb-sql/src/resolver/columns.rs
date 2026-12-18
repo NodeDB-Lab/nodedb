@@ -43,7 +43,8 @@ impl ResolvedTable {
             | EngineType::Columnar
             | EngineType::Timeseries
             | EngineType::Spatial
-            | EngineType::ContinuousAggregate => Some(self.ref_name()),
+            | EngineType::ContinuousAggregate
+            | EngineType::StreamingMaterializedView => Some(self.ref_name()),
         }
     }
 }

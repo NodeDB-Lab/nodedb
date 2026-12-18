@@ -42,6 +42,15 @@ pub fn continuous_aggregate_of_key(key: &str, database_id: u64, tenant_id: u64) 
         .strip_prefix(&format!("{database_id}:{tenant_id}:"))
 }
 
+/// Prefix for the synthetic entry carrying a streaming MV's catalog version.
+const STREAMING_MV_VERSION_KEY_PREFIX: &str = "\0__streaming_mv::";
+
+/// The synthetic pseudo-collection key a streaming MV's catalog version is
+/// folded into the set under, so a plan that reads the MV as a relation stops
+/// matching once the MV is dropped or re-created.
+pub fn streaming_mv_version_key(database_id: u64, tenant_id: u64, name: &str) -> String {
+    format!("{STREAMING_MV_VERSION_KEY_PREFIX}{database_id}:{tenant_id}:{name}")
+}
 /// Prefix for the synthetic entry carrying an array's catalog version.
 const ARRAY_VERSION_KEY_PREFIX: &str = "\0__array::";
 

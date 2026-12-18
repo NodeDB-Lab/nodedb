@@ -12,6 +12,7 @@ mod params;
 mod resolve;
 mod rules;
 pub mod spatial;
+pub mod streaming_mv;
 pub mod timeseries;
 mod timeseries_native;
 

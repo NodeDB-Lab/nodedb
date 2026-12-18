@@ -147,12 +147,12 @@ pub(super) fn convert_truncate(
                 ),
             });
         }
-        // `ContinuousAggregateRules::plan_truncate` refuses before a plan is
-        // built.
-        EngineType::ContinuousAggregate => {
+        // `ContinuousAggregateRules::plan_truncate` / `StreamingMvRules::plan_truncate`
+        // refuses before a plan is built.
+        EngineType::ContinuousAggregate | EngineType::StreamingMaterializedView => {
             return Err(crate::Error::Internal {
                 detail: format!(
-                    "TRUNCATE reached plan conversion for continuous aggregate '{collection}'"
+                    "TRUNCATE reached plan conversion for read-only relation '{collection}'"
                 ),
             });
         }

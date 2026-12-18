@@ -10,6 +10,33 @@ use crate::types::DatabaseId;
 use super::types::{STREAMING_MVS, SystemCatalog, catalog_err};
 
 impl SystemCatalog {
+    pub fn get_streaming_mv(
+        &self,
+        database_id: DatabaseId,
+        tenant_id: u64,
+        name: &str,
+    ) -> crate::Result<Option<StreamingMvDef>> {
+        let key = mv_key(database_id, tenant_id, name);
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| catalog_err("read txn", e))?;
+        let table = read_txn
+            .open_table(STREAMING_MVS)
+            .map_err(|e| catalog_err("open streaming_mvs", e))?;
+        match table
+            .get(key.as_str())
+            .map_err(|e| catalog_err("get streaming_mv", e))?
+        {
+            Some(value) => {
+                let def = zerompk::from_msgpack::<StreamingMvDef>(value.value())
+                    .map_err(|e| catalog_err("deser streaming_mv", e))?;
+                Ok(Some(def))
+            }
+            None => Ok(None),
+        }
+    }
+
     pub fn put_streaming_mv(&self, def: &StreamingMvDef) -> crate::Result<()> {
         let key = mv_key(def.database_id, def.tenant_id, &def.name);
         let bytes =

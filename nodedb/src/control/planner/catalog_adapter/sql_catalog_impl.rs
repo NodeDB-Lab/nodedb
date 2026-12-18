@@ -75,9 +75,17 @@ impl SqlCatalog for OriginCatalog {
             .ok()
             .flatten()
         else {
-            // Collections and continuous aggregates share one relation
-            // namespace, so a name no collection holds can be an aggregate.
-            return super::cagg_relation::continuous_aggregate_relation(
+            // Collections, continuous aggregates, and streaming MVs share one
+            // relation namespace.
+            if let Some(info) = super::cagg_relation::continuous_aggregate_relation(
+                catalog,
+                self.database_id,
+                self.tenant_id,
+                name,
+            )? {
+                return Ok(Some(info));
+            }
+            return super::streaming_mv_relation::streaming_mv_relation(
                 catalog,
                 self.database_id,
                 self.tenant_id,

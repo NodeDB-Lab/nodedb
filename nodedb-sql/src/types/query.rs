@@ -21,6 +21,9 @@ pub enum EngineType {
     /// A continuous aggregate read as a relation. Read-only: routes through
     /// `ContinuousAggregateRules`, which refuses every write.
     ContinuousAggregate,
+    /// A streaming materialized view read as a relation. Read-only: routes
+    /// through `StreamingMvRules`, which refuses every write.
+    StreamingMaterializedView,
 }
 
 /// SQL join type.

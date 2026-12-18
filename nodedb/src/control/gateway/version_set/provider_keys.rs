@@ -10,7 +10,7 @@
 use nodedb_physical::physical_plan::{ExchangeOp, PhysicalPlan, QueryOp};
 
 use super::GatewayVersionSet;
-use super::keys::continuous_aggregate_version_key;
+use super::keys::{continuous_aggregate_version_key, streaming_mv_version_key};
 use crate::control::security::catalog::SystemCatalog;
 
 /// The catalog version of continuous aggregate `name`: the HLC of its last
@@ -41,6 +41,16 @@ pub fn with_continuous_aggregates(
             set = set.with_extra(
                 continuous_aggregate_version_key(database_id, tenant_id, &name),
                 version,
+            );
+        }
+        if let Some(def) = catalog.get_streaming_mv(
+            nodedb_types::DatabaseId::new(database_id),
+            tenant_id,
+            &name,
+        )? {
+            set = set.with_extra(
+                streaming_mv_version_key(database_id, tenant_id, &name),
+                def.created_at.max(1),
             );
         }
     }
