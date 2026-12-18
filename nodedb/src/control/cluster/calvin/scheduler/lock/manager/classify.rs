@@ -37,7 +37,7 @@ impl LockManager {
         };
         if let Some(own) = entry.mode_of(txn) {
             let raised = own.merge(mode);
-            if raised == own || entry.others_compatible(txn, raised) {
+            if raised == own || (entry.others_compatible(txn, raised) && entry.waiters.is_empty()) {
                 return KeyState::Held;
             }
             return KeyState::Conflict;
@@ -112,6 +112,12 @@ impl LockManager {
         entry.waiters.push_back((txn, wanted));
         self.waiting.entry(txn).or_default().insert(key.clone());
         if held.is_some() {
+            if let Some(held_set) = self.held_locks.get_mut(&txn) {
+                held_set.remove(key);
+                if held_set.is_empty() {
+                    self.held_locks.remove(&txn);
+                }
+            }
             self.promote_waiters(key, promoted);
         }
     }

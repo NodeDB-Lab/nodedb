@@ -609,4 +609,37 @@ mod tests {
         let got: BTreeSet<TxnId> = dispatched.into_iter().collect();
         assert_eq!(got, expected, "all non-conflicting txns are ready");
     }
+
+    #[test]
+    fn shared_holder_upgrade_yields_to_queued_exclusive_waiter() {
+        let mut lm = LockManager::new();
+        let r_a = TxnId::new(1, TxnId::RESERVATION_POSITION_BAND);
+        let r_b = TxnId::new(1, TxnId::RESERVATION_POSITION_BAND + 1);
+
+        // Both reservations hold Shared on k.
+        assert_eq!(
+            lm.acquire_shared(r_a, key("k")).outcome,
+            AcquireOutcome::Ready
+        );
+        assert_eq!(
+            lm.acquire_shared(r_b, key("k")).outcome,
+            AcquireOutcome::Ready
+        );
+
+        // Younger r_b requests Exclusive first: drops its Shared hold and waits
+        // behind older r_a.
+        let b_acq = lm.acquire(r_b, exclusive(&["k"]));
+        assert_eq!(b_acq.outcome, AcquireOutcome::Blocked);
+        assert!(b_acq.promoted.is_empty());
+
+        // Now r_a requests Exclusive: because r_b is already queued ahead in
+        // global Calvin sequence order, r_a must NOT jump ahead in place; it
+        // drops its Shared hold, queues behind r_b, and promotes r_b.
+        let a_acq = lm.acquire(r_a, exclusive(&["k"]));
+        assert_eq!(a_acq.outcome, AcquireOutcome::Blocked);
+        assert_eq!(a_acq.promoted, vec![r_b]);
+
+        // Releasing r_b then promotes r_a.
+        assert_eq!(lm.release(r_b), vec![r_a]);
+    }
 }
