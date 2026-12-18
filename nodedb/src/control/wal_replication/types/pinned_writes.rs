@@ -110,7 +110,13 @@ impl ReplicatedWrite {
                 resolved_sum_targets,
                 ..
             }
+            | ReplicatedWrite::PointPutIfVersion {
+                collection,
+                resolved_sum_targets,
+                ..
+            }
             | ReplicatedWrite::PointDelete {
+
                 collection,
                 resolved_sum_targets,
                 ..

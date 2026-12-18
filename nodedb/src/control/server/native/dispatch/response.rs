@@ -49,10 +49,27 @@ pub(crate) async fn data_plane_response_to_native(
         }
         return native;
     }
+    let (version, decoded_payload): (Option<u64>, std::borrow::Cow<'_, [u8]>) = if !response
+        .payload
+        .is_empty()
+        && matches!(
+            plan,
+            PhysicalPlan::Document(nodedb_physical::physical_plan::DocumentOp::PointGet {
+                include_version: true,
+                ..
+            })
+        ) {
+        match crate::data::executor::response_codec::decode_versioned_point_get(&response.payload) {
+            Ok((ver, body)) => (Some(ver), std::borrow::Cow::Owned(body)),
+            Err(e) => return error_to_native(seq, &e),
+        }
+    } else {
+        (None, std::borrow::Cow::Borrowed(response.payload.as_ref()))
+    };
     let redaction =
         QueryRedaction::for_plan(ctx.tenant_id(), ctx.database_id(), ctx.auth_context(), plan);
     match shape_response_materialized(MaterializedShapeRequest {
-        payload: &response.payload,
+        payload: decoded_payload.as_ref(),
         found: response.status != crate::bridge::envelope::Status::NotFound,
         plan,
         plan_kind,
@@ -80,8 +97,10 @@ pub(crate) async fn data_plane_response_to_native(
                 error: None,
                 auth: None,
                 warnings: shaped.notice.into_iter().collect(),
+                version,
             }
         }
+
         // A count-bearing write reports the count and verb the payload
         // carries; an opaque execution reports neither.
         Ok(ShapeOutcome::Passthrough) => {

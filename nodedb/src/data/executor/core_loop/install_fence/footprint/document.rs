@@ -88,6 +88,7 @@ mod tests {
             resolved_sum_targets: targets,
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }
     }
 
@@ -174,7 +175,9 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         };
+
         assert_eq!(class(get), Footprint::Keys(vec![key("a")]));
     }
 }

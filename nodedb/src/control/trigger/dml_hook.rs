@@ -384,7 +384,9 @@ pub async fn fetch_old_row(
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         valid_at_ms: None,
+        include_version: false,
     });
+
     crate::control::planner::rls_injection::inject_rls_for_single_plan(
         tenant_id.as_u64(),
         database_id,

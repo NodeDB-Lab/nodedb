@@ -27,6 +27,9 @@ pub(in crate::data::executor) struct PointGetParams<'a> {
     /// reading transaction's staged write of the row answers before the
     /// stored versions.
     pub merge_overlay: bool,
+    /// When `true`, encode `(sys_from as u64, body)` so the Control Plane can
+    /// populate `NativeResponse::version`.
+    pub include_version: bool,
 }
 
 impl CoreLoop {
@@ -44,6 +47,7 @@ impl CoreLoop {
             system_as_of,
             valid_at_ms,
             merge_overlay,
+            include_version,
         } = p;
         // A key unbound in this database names no row here.
         let Some(surrogate) = surrogate else {
@@ -117,16 +121,37 @@ impl CoreLoop {
             _ => None,
         };
 
+        if include_version && is_temporal_read {
+            return self.response_error(
+                task,
+                ErrorCode::Unsupported {
+                    detail: "versioned point get does not support temporal queries".into(),
+                },
+            );
+        }
+
         // Fetch data from the overlay, the cache, or storage. A temporal read
         // that the cache cannot answer reads the version visible at the cut
         // with one seek.
-        let data = if let Some(staged) = staged {
+        let (data, version_sys_from): (Vec<u8>, Option<i64>) = if let Some(staged) = staged {
             match staged {
-                Ok(data) => data,
+                Ok(data) => {
+                    if include_version {
+                        return self.response_error(
+                            task,
+                            ErrorCode::Unsupported {
+                                detail:
+                                    "versioned point get cannot observe an uncommitted staged write"
+                                        .into(),
+                            },
+                        );
+                    }
+                    (data, None)
+                }
                 Err(response) => return response,
             }
         } else if let Some(data) = cached_at_cut {
-            data
+            (data, None)
         } else if is_temporal_read {
             match self.sparse.versioned_get_as_of(
                 database_id,
@@ -136,7 +161,7 @@ impl CoreLoop {
                 system_as_of,
                 valid_at_ms,
             ) {
-                Ok(Some(data)) => data,
+                Ok(Some(data)) => (data, None),
                 Ok(None) => return self.response_with_payload(task, Vec::new()),
                 Err(e) => {
                     return self.response_error(task, ErrorCode::from(e));
@@ -145,10 +170,10 @@ impl CoreLoop {
         } else {
             let cached = self
                 .doc_cache
-                .get(database_id, tid, collection, &storage_key)
-                .map(|v| v.to_vec());
-            if let Some(data) = cached {
-                data
+                .get_with_sys_from(database_id, tid, collection, &storage_key)
+                .map(|(sys_from, v)| (sys_from, v.to_vec()));
+            if let Some((sys_from, data)) = cached {
+                (data, Some(sys_from))
             } else {
                 match self.sparse.versioned_get_current_with_sys_from(
                     database_id,
@@ -165,7 +190,7 @@ impl CoreLoop {
                             sys_from,
                             &data,
                         );
-                        data
+                        (data, Some(sys_from))
                     }
                     Ok(None) => return self.response_with_payload(task, Vec::new()),
                     Err(e) => {
@@ -226,7 +251,7 @@ impl CoreLoop {
 
         let body = transcoded.unwrap_or(data);
         // A vector-primary row reads with its vector, as a scan of it does.
-        if matches!(
+        let body = if matches!(
             body_format,
             crate::data::executor::sparse_body_format::SparseBodyFormat::VectorSidecar
         ) && let Some(field) = self.vector_primary_field(database_id, tid, collection)
@@ -236,7 +261,7 @@ impl CoreLoop {
                 crate::types::TenantId::new(tid),
                 collection.to_string(),
             );
-            let with_vector = self
+            match self
                 .current_primary_vector(
                     task.request.txn_id.filter(|_| merge_overlay),
                     &coll_key,
@@ -246,10 +271,42 @@ impl CoreLoop {
                 )
                 .and_then(|vector| {
                     super::super::vector_row_column::with_vector_column(&body, &field, &vector)
-                });
-            return match with_vector {
-                Ok(row) => self.response_with_payload(task, row),
-                Err(e) => self.response_error(task, e),
+                }) {
+                Ok(row) => row,
+                Err(e) => return self.response_error(task, e),
+            }
+        } else {
+            body
+        };
+
+        if include_version {
+            let sys_from = match version_sys_from {
+                Some(v) => v,
+                None => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: "versioned point get missing sys_from".into(),
+                        },
+                    );
+                }
+            };
+            let version = match u64::try_from(sys_from) {
+                Ok(v) => v,
+                Err(_) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("negative sys_from ordinal: {sys_from}"),
+                        },
+                    );
+                }
+            };
+            return match crate::data::executor::response_codec::encode_versioned_point_get(
+                version, &body,
+            ) {
+                Ok(encoded) => self.response_with_payload(task, encoded),
+                Err(e) => self.response_error(task, ErrorCode::from(e)),
             };
         }
         self.response_with_payload(task, body)

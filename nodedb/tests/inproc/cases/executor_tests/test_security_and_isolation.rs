@@ -40,6 +40,7 @@ fn security_tenant_isolation() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -59,6 +60,7 @@ fn security_tenant_isolation() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("s1")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(resp.status, Status::Ok);
@@ -209,6 +211,7 @@ fn linearizability_read_after_write() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
 
@@ -227,6 +230,7 @@ fn linearizability_read_after_write() {
                 valid_at_ms: None,
                 surrogate: Some(doc_surrogate(&doc_id)),
                 pk_bytes: Vec::new(),
+                include_version: false,
             }),
         );
         assert_eq!(
@@ -259,6 +263,7 @@ fn linearizability_delete_visibility() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -297,7 +302,9 @@ fn linearizability_delete_visibility() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("del1")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(resp.error_code, None);
 }

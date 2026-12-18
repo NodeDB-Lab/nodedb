@@ -47,6 +47,7 @@ fn wal_replay_deterministic() {
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     valid_time: Default::default(),
+                    expected_version: None,
                 }),
             );
         }
@@ -68,6 +69,7 @@ fn wal_replay_deterministic() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("d1")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(d1.status, Status::Ok);
@@ -93,6 +95,7 @@ fn wal_replay_deterministic() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("d2")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(d2.status, Status::Ok);
@@ -112,6 +115,7 @@ fn wal_replay_deterministic() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("d3")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(d3.status, Status::Ok);
@@ -145,6 +149,7 @@ fn mixed_engine_isolation_no_cross_eviction() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }
@@ -211,6 +216,7 @@ fn mixed_engine_isolation_no_cross_eviction() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("doc_25")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(doc.status, Status::Ok, "sparse engine should be intact");

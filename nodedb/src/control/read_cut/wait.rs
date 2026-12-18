@@ -185,6 +185,7 @@ mod tests {
                 cut_marker: 5,
             },
             valid_at_ms: None,
+            include_version: false,
         });
         assert_eq!(plan_marked_cuts(&plan), vec![(21, 5)]);
         let unmarked =
@@ -199,7 +200,9 @@ mod tests {
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::AsOf(21),
                 valid_at_ms: None,
+                include_version: false,
             });
+
         assert!(plan_marked_cuts(&unmarked).is_empty());
     }
 

@@ -418,7 +418,9 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }
+
     }
 
     fn upsert() -> DocumentOp {
@@ -658,7 +660,9 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         };
+
         let scope = stored_row_scope(&op, None).expect("a put names its stored row");
         let stored = serde_json::json!({"account_id": "acc-1", "amount": 25});
         let images = images_of(

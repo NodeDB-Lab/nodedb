@@ -22,10 +22,14 @@ use super::types::DmlOutcome;
 /// read or write, answers `None`.
 pub fn calvin_tag_for_plan(plan: &PhysicalPlan) -> Option<DmlOutcome> {
     match plan {
-        PhysicalPlan::Document(DocumentOp::PointPut { .. }) => Some(DmlOutcome {
+        PhysicalPlan::Document(DocumentOp::PointPut {
+            expected_version: None,
+            ..
+        }) => Some(DmlOutcome {
             verb: "INSERT",
             affected: 1,
         }),
+
         // The SQL `UPSERT` statement: same tag as its `DocumentOp::Upsert`
         // sibling and as `describe_plan`'s `DmlResult("UPSERT")` arm.
         PhysicalPlan::Kv(KvOp::Put { .. }) => Some(DmlOutcome {

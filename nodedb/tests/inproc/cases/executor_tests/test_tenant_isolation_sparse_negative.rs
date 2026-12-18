@@ -35,6 +35,7 @@ fn sparse_cross_tenant_put_does_not_overwrite() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -58,6 +59,7 @@ fn sparse_cross_tenant_put_does_not_overwrite() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -78,6 +80,7 @@ fn sparse_cross_tenant_put_does_not_overwrite() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("user_1")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(resp_a.status, Status::Ok);
@@ -117,6 +120,7 @@ fn sparse_cross_tenant_delete_does_not_affect_owner() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -167,8 +171,10 @@ fn sparse_cross_tenant_delete_does_not_affect_owner() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("rec_42")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(resp_a.status, Status::Ok);
     let json_a = payload_json(&resp_a.payload);
     assert!(

@@ -89,6 +89,7 @@ pub(super) fn entry_scope(
             None => EntryScope::Exempt,
         },
         ReplicatedWrite::PointPut { .. }
+        | ReplicatedWrite::PointPutIfVersion { .. }
         | ReplicatedWrite::PointInsert { .. }
         | ReplicatedWrite::PointDelete { .. }
         | ReplicatedWrite::PointUpdate { .. }

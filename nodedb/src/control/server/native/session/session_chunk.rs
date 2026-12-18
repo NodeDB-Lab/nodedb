@@ -41,6 +41,7 @@ pub(super) fn chunk_large_response(
         error: None,
         auth: None,
         warnings: Vec::new(),
+        version: None,
     };
     let sample_bytes = codec::encode_response(&sample_resp, format)?;
     let sample_count = total_rows.min(100);
@@ -88,6 +89,7 @@ pub(super) fn chunk_large_response(
             },
             auth: None,
             warnings: Vec::new(),
+            version: if is_last { response.version } else { None },
         };
         frames.push(codec::encode_response(&frame_resp, format)?);
     }
@@ -125,6 +127,7 @@ mod tests {
             error: None,
             auth: None,
             warnings: Vec::new(),
+            version: None,
         };
 
         let frames = chunk_large_response(response, codec::FrameFormat::MessagePack).unwrap();
@@ -158,6 +161,7 @@ mod tests {
             error: None,
             auth: None,
             warnings: Vec::new(),
+            version: None,
         };
 
         let frames = chunk_large_response(response, codec::FrameFormat::MessagePack).unwrap();
@@ -194,6 +198,7 @@ mod tests {
             error: None,
             auth: None,
             warnings: Vec::new(),
+            version: None,
         };
 
         let frames = chunk_large_response(response, codec::FrameFormat::MessagePack).unwrap();

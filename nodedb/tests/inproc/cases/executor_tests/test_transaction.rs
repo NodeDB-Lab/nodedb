@@ -38,6 +38,7 @@ fn a_transaction_commits_atomically() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
             PhysicalPlan::Document(DocumentOp::PointPut {
                 collection: nodedb_types::QualifiedCollection::new(
@@ -53,6 +54,7 @@ fn a_transaction_commits_atomically() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         ],
         10,
@@ -75,6 +77,7 @@ fn a_transaction_commits_atomically() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(1)),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(r1.status, Status::Ok);
@@ -94,6 +97,7 @@ fn a_transaction_commits_atomically() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(2)),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     assert_eq!(r2.status, Status::Ok);
@@ -124,6 +128,7 @@ fn a_transaction_batch_is_refused_on_an_origin_core() {
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     valid_time: Default::default(),
+                    expected_version: None,
                 })],
             }),
         ),
@@ -163,6 +168,7 @@ fn a_refused_transaction_commits_nothing() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -185,6 +191,7 @@ fn a_refused_transaction_commits_nothing() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         })]),
         20,
     );
@@ -206,8 +213,10 @@ fn a_refused_transaction_commits_nothing() {
             valid_at_ms: None,
             surrogate: Some(doc_surrogate("d1")),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(r.status, Status::Ok);
     assert_eq!(doc_text(&r.payload).as_deref(), Some("original"));
 }

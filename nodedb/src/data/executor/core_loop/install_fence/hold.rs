@@ -207,6 +207,7 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         })
     }
 
@@ -222,6 +223,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         })
     }
 
@@ -315,7 +317,9 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         });
+
         core.task_queue.push(ExecutionTask::new(Request {
             database_id: other,
             ..request(4, plan)

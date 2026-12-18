@@ -90,6 +90,9 @@ pub struct NativeResponse {
     /// Empty in the common case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Document version (`sys_from` ordinal) returned by `PointGetVersioned`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
 }
 
 /// Error details in a response.
@@ -150,6 +153,7 @@ impl NativeResponse {
             error: None,
             auth: None,
             warnings: Vec::new(),
+            version: None,
         }
     }
 
@@ -166,6 +170,7 @@ impl NativeResponse {
             error: None,
             auth: None,
             warnings: Vec::new(),
+            version: None,
         }
     }
 
@@ -205,6 +210,7 @@ impl NativeResponse {
             }),
             auth: None,
             warnings: Vec::new(),
+            version: None,
         }
     }
 
@@ -251,6 +257,7 @@ impl NativeResponse {
                 tenant_id,
             }),
             warnings: Vec::new(),
+            version: None,
         }
     }
 
@@ -267,6 +274,7 @@ impl NativeResponse {
             error: None,
             auth: None,
             warnings: Vec::new(),
+            version: None,
         }
     }
 }
@@ -402,5 +410,14 @@ mod tests {
             partial.extend_from_slice(value.as_bytes());
         }
         assert!(zerompk::from_msgpack::<ErrorPayload>(&partial).is_err());
+    }
+
+    #[test]
+    fn native_response_version_roundtrips() {
+        let mut resp = NativeResponse::ok(9);
+        resp.version = Some(12345);
+        let bytes = zerompk::to_msgpack_vec(&resp).expect("encode");
+        let decoded: NativeResponse = zerompk::from_msgpack(&bytes).expect("decode");
+        assert_eq!(decoded.version, Some(12345));
     }
 }

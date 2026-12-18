@@ -25,6 +25,7 @@ pub fn doc_put(coll: &str, text: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     })
 }
 
@@ -38,6 +39,7 @@ pub fn doc_get(coll: &str) -> PhysicalPlan {
         valid_at_ms: None,
         surrogate: Some(DOC1),
         pk_bytes: Vec::new(),
+        include_version: false,
     })
 }
 

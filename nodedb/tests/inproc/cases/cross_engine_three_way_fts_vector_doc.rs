@@ -221,6 +221,7 @@ fn three_way_fts_vector_doc_bitmap() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }
@@ -250,6 +251,7 @@ fn three_way_fts_vector_doc_bitmap() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }

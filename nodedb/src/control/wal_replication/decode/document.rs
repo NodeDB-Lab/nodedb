@@ -47,6 +47,7 @@ pub(super) fn plan_targets(wire: &[ReplicatedSumTarget]) -> Vec<ResolvedSumTarge
 pub(super) struct PutBody<'a> {
     pub value: &'a [u8],
     pub valid_time: ValidTimeChange,
+    pub expected_version: Option<u64>,
 }
 
 pub(super) fn point_put(
@@ -64,6 +65,7 @@ pub(super) fn point_put(
         document_id: document_id.to_owned(),
         value: body.value.to_vec(),
         valid_time: body.valid_time,
+        expected_version: body.expected_version,
         surrogate: nodedb_types::Surrogate::new(surrogate),
         pk_bytes,
         // Carried on the record — a replay re-executes for the originating request.
@@ -525,7 +527,9 @@ mod tests {
                 rls_write_check: check.clone(),
                 resolved_sum_targets: Vec::new(),
                 valid_time: Default::default(),
+                expected_version: None,
             }),
+
             PhysicalPlan::Document(DocumentOp::PointInsert {
                 collection: collection.clone(),
                 document_id: "a".into(),
@@ -860,6 +864,7 @@ mod tests {
             valid_time: ValidTimeChange::replace_with(
                 ValidTimeBounds::new(100, 200).expect("non-empty"),
             ),
+            expected_version: None,
         });
         let entry = to_replicated_entry(
             TenantId::new(1),
@@ -1098,6 +1103,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         });
         let mut entry = to_replicated_entry(
             TenantId::new(1),

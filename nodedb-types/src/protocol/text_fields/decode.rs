@@ -329,6 +329,9 @@ impl<'a> zerompk::FromMessagePack<'a> for TextFields {
                     }
                     out.request_auth = Some(s.into_owned());
                 }
+                FID_EXPECTED_VERSION => {
+                    out.expected_version = Some(reader.read_u64()?);
+                }
                 // A field ID the encoder never writes is a malformed frame.
                 unknown => {
                     return Err(zerompk::Error::UnknownKey(format!(
@@ -673,5 +676,15 @@ mod tests {
             matches!(err, zerompk::Error::IoError(_)),
             "expected IoError, got {err:?}"
         );
+    }
+
+    #[test]
+    fn expected_version_roundtrips() {
+        let tf = TextFields {
+            expected_version: Some(42),
+            ..Default::default()
+        };
+        let decoded = roundtrip(&tf);
+        assert_eq!(decoded.expected_version, Some(42));
     }
 }

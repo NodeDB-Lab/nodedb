@@ -144,6 +144,7 @@ async fn fetch_document_row(
         rls_filters: Vec::new(),
         system_time,
         valid_at_ms: None,
+        include_version: false,
     });
     let plan = with_caller_rls(state, identity, tenant_id, db_id, plan).await?;
     let vshard_id =
@@ -489,6 +490,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version: false,
             }),
         )
         .await
@@ -553,6 +555,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version: false,
             }),
         )
         .await

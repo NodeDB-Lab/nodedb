@@ -277,6 +277,7 @@ fn point_get(collection: &str) -> PhysicalPlan {
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         valid_at_ms: None,
+        include_version: false,
     })
 }
 
@@ -315,6 +316,7 @@ fn foreign_put(id: u64) -> Request {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
     request.database_id = OTHER_DB;
@@ -342,6 +344,7 @@ fn fenced_put(id: u64) -> Request {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
     request.vshard_id = OTHER_VSHARD;
@@ -1484,8 +1487,10 @@ fn a_write_to_a_read_set_collection_waits_after_its_chunk_was_checked() {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
     ring.push(write, None);
+
     ring.push(request(READ_A, scan(LEDGER)), None);
     tick_until_answered_while_waiting(&mut ring, INSTALL, &[FENCED_WRITE, READ_A]);
     assert_ok(ring.answer(INSTALL).expect("the install answered"));

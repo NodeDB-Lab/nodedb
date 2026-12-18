@@ -342,10 +342,25 @@ impl SparseEngine {
         coll: &str,
         doc_id: &StorageKey,
     ) -> crate::Result<Option<Vec<u8>>> {
+        Ok(self
+            .versioned_get_current_with_sys_from_in_txn(txn, database_id, tenant, coll, doc_id)?
+            .map(|(_, body)| body))
+    }
+
+    /// [`Self::versioned_get_current_with_sys_from`] read inside `txn`, so it
+    /// sees the versions `txn` staged. A tombstone or an erasure hides the row.
+    pub fn versioned_get_current_with_sys_from_in_txn(
+        &self,
+        txn: &redb::WriteTransaction,
+        database_id: u64,
+        tenant: u64,
+        coll: &str,
+        doc_id: &StorageKey,
+    ) -> crate::Result<Option<(i64, Vec<u8>)>> {
         let t = txn
             .open_table(DOCUMENTS_VERSIONED)
             .map_err(|e| redb_err("open table", e))?;
-        Ok(visible_body(
+        visible_body(
             &t,
             RowRef {
                 database_id,
@@ -354,8 +369,7 @@ impl SparseEngine {
                 doc_id,
             },
             None,
-        )?
-        .map(|(_, body)| body))
+        )
     }
 
     /// Read the newest version key in the caller's transaction, including pending tombstones and erasures.

@@ -382,4 +382,9 @@ pub struct TextFields {
     /// capped at 4096 bytes on decode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_auth: Option<String>,
+
+    // ── Optimistic CAS ───────────────────────────────────────
+    /// Expected `sys_from` version for `OpCode::PointPutIfVersion`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
 }

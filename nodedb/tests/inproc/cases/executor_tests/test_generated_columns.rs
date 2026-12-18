@@ -84,6 +84,7 @@ fn get_doc(
             valid_at_ms: None,
             surrogate: Some(doc_surrogate(id)),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
     payload_value(&payload)
@@ -130,6 +131,7 @@ fn insert_materializes_generated_column() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -178,6 +180,7 @@ fn insert_materializes_concat() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -228,6 +231,7 @@ fn update_recomputes_generated_column() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -300,6 +304,7 @@ fn update_generated_column_directly_rejected() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -383,6 +388,7 @@ fn chained_generated_columns() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 

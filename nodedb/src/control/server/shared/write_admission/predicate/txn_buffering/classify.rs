@@ -603,6 +603,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version: false,
             }),
             PhysicalPlan::Document(DocumentOp::PointPut {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -615,6 +616,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
             PhysicalPlan::Document(DocumentOp::PointInsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

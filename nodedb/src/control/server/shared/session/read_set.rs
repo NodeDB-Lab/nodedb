@@ -682,6 +682,7 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: Default::default(),
             valid_at_ms: None,
+            include_version: false,
         })
     }
 
@@ -908,6 +909,7 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: Default::default(),
             valid_at_ms: None,
+            include_version: false,
         });
         assert_eq!(
             read_key_of(&plan, true),

@@ -137,6 +137,7 @@ async fn a_read_runs_and_its_error_fails_the_transaction() {
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         valid_at_ms: None,
+        include_version: false,
     });
 
     let result =

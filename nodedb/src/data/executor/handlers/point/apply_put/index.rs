@@ -310,6 +310,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -358,6 +359,7 @@ mod tests {
                 resolved_sum_targets: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             },
         );
         assert_eq!(resp.status, Status::Ok);
@@ -404,6 +406,7 @@ mod tests {
                 resolved_sum_targets: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             },
         );
         assert_eq!(resp.status, Status::Ok);
@@ -460,6 +463,7 @@ mod tests {
                     resolved_sum_targets: &[],
                     rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     valid_time: Default::default(),
+                    expected_version: None,
                 },
             );
             assert_eq!(resp.status, Status::Ok, "put of '{document_id}' refused");
@@ -515,6 +519,7 @@ mod tests {
                     resolved_sum_targets: &[],
                     rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     valid_time: Default::default(),
+                    expected_version: None,
                 },
             )
         };
@@ -608,6 +613,7 @@ mod tests {
                 resolved_sum_targets: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             },
         );
         assert_eq!(resp.status, Status::Ok);
@@ -709,6 +715,7 @@ mod tests {
                     resolved_sum_targets: &[],
                     rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     valid_time: Default::default(),
+                    expected_version: None,
                 },
             );
             assert_eq!(resp.status, Status::Ok);

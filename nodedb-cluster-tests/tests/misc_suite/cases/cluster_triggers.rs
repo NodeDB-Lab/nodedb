@@ -51,6 +51,7 @@ fn async_trigger_not_in_raft_log() {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
 
     // to_replicated_entry converts the plan to a Raft log entry.
@@ -258,6 +259,7 @@ fn read_ops_not_replicated() {
         valid_at_ms: None,
         surrogate: None,
         pk_bytes: Vec::new(),
+        include_version: false,
     });
     let entry = encode_entry(
         TenantId::new(1),
@@ -289,6 +291,7 @@ fn procedure_dml_is_normal_write() {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
     // This is a normal write → replicates via Raft.
     assert!(

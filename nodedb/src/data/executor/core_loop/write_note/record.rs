@@ -395,7 +395,9 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         })));
+
         point_put(&mut core, &task, "orders", "o1", 7, "1");
         assert_eq!(core.watermark, Lsn::ZERO);
     }

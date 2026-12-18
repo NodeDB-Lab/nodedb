@@ -139,7 +139,9 @@ fn make_dummy_task() -> ExecutionTask {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         }),
+
         deadline: Instant::now() + Duration::from_secs(30),
         priority: Priority::Normal,
         trace_id: TraceId::generate(),

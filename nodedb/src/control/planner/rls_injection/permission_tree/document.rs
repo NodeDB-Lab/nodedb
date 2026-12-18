@@ -285,6 +285,7 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: Default::default(),
             valid_at_ms: None,
+            include_version: false,
         });
         assert!(apply(&mut plan, &cache).is_ok());
         match &plan {
@@ -406,7 +407,9 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             resolved_sum_targets: Vec::new(),
             valid_time: Default::default(),
+            expected_version: None,
         });
+
         assert!(apply(&mut put, &cache).is_ok());
         match &put {
             PhysicalPlan::Document(DocumentOp::PointPut {

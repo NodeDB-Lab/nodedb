@@ -34,6 +34,7 @@ fn sparse_point_get_isolated() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
 
@@ -54,8 +55,10 @@ fn sparse_point_get_isolated() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(1)),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(resp_a.status, Status::Ok);
     let json_a = payload_json(&resp_a.payload);
     assert!(json_a.contains("alice"), "Tenant A should see own data");
@@ -77,8 +80,10 @@ fn sparse_point_get_isolated() {
             valid_at_ms: None,
             surrogate: Some(nodedb_types::Surrogate::new(1)),
             pk_bytes: Vec::new(),
+            include_version: false,
         }),
     );
+
     assert_eq!(
         resp_b.error_code, None,
         "Tenant B must NOT see Tenant A's document"
@@ -110,6 +115,7 @@ fn sparse_range_scan_isolated() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
     }

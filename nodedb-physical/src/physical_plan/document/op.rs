@@ -47,6 +47,10 @@ pub enum DocumentOp {
         system_time: SystemTimeScope,
         /// `FOR VALID_TIME CONTAINS <ms>` filter.
         valid_at_ms: Option<i64>,
+        /// When `true`, the Data Plane returns `(version, body)` so the
+        /// Control Plane can populate `NativeResponse::version`.
+        #[serde(default)]
+        include_version: bool,
     },
 
     /// Point write: insert/update a document.
@@ -85,6 +89,12 @@ pub enum DocumentOp {
         /// default keeps the stored interval. A new row then stores all time.
         #[serde(default)]
         valid_time: ValidTimeChange,
+        /// Optional optimistic CAS precondition (`sys_from` ordinal). When
+        /// `Some(expected)`, the write applies only if the current live row's
+        /// `sys_from == expected`; otherwise the write aborts cleanly with
+        /// `rows_affected = 0` and no storage or WAL mutation.
+        #[serde(default)]
+        expected_version: Option<u64>,
     },
 
     /// Point insert: write one document, fail on duplicate primary key

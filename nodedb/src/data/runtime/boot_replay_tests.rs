@@ -111,6 +111,7 @@ fn boot_replay_at_emergency_completes_and_drains_exempt_recovery_ops() {
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: RlsWriteCheck::NoPolicyApplies,
                     valid_time: Default::default(),
+                    expected_version: None,
                 }),
             );
             assert_eq!(put.status, Status::Ok);
@@ -130,6 +131,7 @@ fn boot_replay_at_emergency_completes_and_drains_exempt_recovery_ops() {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
         );
         assert_eq!(k2_put.status, Status::Ok);
@@ -210,6 +212,7 @@ fn boot_replay_at_emergency_completes_and_drains_exempt_recovery_ops() {
             rls_filters: Vec::new(),
             system_time: SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         }),
     );
     assert_eq!(
@@ -233,6 +236,7 @@ fn boot_replay_at_emergency_completes_and_drains_exempt_recovery_ops() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
     assert_eq!(blocked.status, Status::Error);
@@ -258,6 +262,7 @@ fn boot_replay_at_emergency_completes_and_drains_exempt_recovery_ops() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
     assert_eq!(
@@ -338,6 +343,7 @@ fn boot_replay_at_emergency_completes_and_drains_exempt_recovery_ops() {
             resolved_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }),
     );
     assert_eq!(recovered.status, Status::Ok);

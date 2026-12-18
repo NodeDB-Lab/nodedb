@@ -34,6 +34,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             document::PutBody {
                 value,
                 valid_time: *valid_time,
+                expected_version: None,
             },
             *surrogate,
             resolved_sum_targets,
@@ -45,6 +46,37 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                 rls_write_check,
             },
         ),
+        ReplicatedWrite::PointPutIfVersion {
+            collection,
+            document_id,
+            value,
+            surrogate,
+            resolved_sum_targets,
+            returning,
+            rls_filters,
+            rls_write_check,
+            valid_time,
+            expected_version,
+        } => document::point_put(
+            database_id,
+            collection,
+            document_id,
+            document::PutBody {
+                value,
+                valid_time: *valid_time,
+                expected_version: Some(*expected_version),
+            },
+            *surrogate,
+            resolved_sum_targets,
+            PutFields {
+                returning: ReturningFields {
+                    returning: decode_returning(returning)?,
+                    rls_filters,
+                },
+                rls_write_check,
+            },
+        ),
+
         ReplicatedWrite::PointInsert {
             collection,
             document_id,

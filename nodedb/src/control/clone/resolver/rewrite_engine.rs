@@ -56,6 +56,7 @@ pub(super) async fn rewrite_document(
             rls_filters,
             system_time,
             valid_at_ms,
+            include_version,
         } if ctx.is_target(collection) => {
             // The target surrogate is invalid in the source database — each
             // maintains its own pk→surrogate mapping. The source collection's
@@ -87,6 +88,7 @@ pub(super) async fn rewrite_document(
                     rls_filters: rls_filters.clone(),
                     system_time,
                     valid_at_ms: *valid_at_ms,
+                    include_version: *include_version,
                 },
             )))
         }
