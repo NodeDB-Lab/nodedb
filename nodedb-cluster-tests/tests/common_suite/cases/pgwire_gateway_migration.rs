@@ -143,6 +143,8 @@ async fn pgwire_gateway_migration_plan_cache_hits() {
             database_id: 0,
             sql_text_hash: hash_sql("SELECT * FROM pgwire_gw_cache"),
             placeholder_types_hash: hash_placeholder_types(&[]),
+            rls_policy_version: 0,
+            role_set_hash: 0,
             version_set: GatewayVersionSet::from_pairs(vec![("pgwire_gw_cache".into(), 1)]),
         };
         let plan = Arc::new(PhysicalPlan::Kv(KvOp::Get {
@@ -226,15 +228,15 @@ async fn pgwire_gateway_migration_plan_cache_hits() {
         let size_before = gateway.plan_cache.len();
 
         gateway
-            .execute_sql(&ctx, sql, &[], make_plan, &authorize_plan)
+            .execute_sql(&ctx, sql, &[], &[], make_plan, &authorize_plan)
             .await
             .expect("call 1");
         gateway
-            .execute_sql(&ctx, sql, &[], make_plan, &authorize_plan)
+            .execute_sql(&ctx, sql, &[], &[], make_plan, &authorize_plan)
             .await
             .expect("call 2");
         gateway
-            .execute_sql(&ctx, sql, &[], make_plan, &authorize_plan)
+            .execute_sql(&ctx, sql, &[], &[], make_plan, &authorize_plan)
             .await
             .expect("call 3");
 

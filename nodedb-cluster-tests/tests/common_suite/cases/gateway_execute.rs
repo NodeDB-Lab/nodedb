@@ -157,7 +157,7 @@ async fn gateway_execute_sql_plan_cache_populated() {
 
     // First call: cache miss — plan_fn is invoked; cache grows to 1.
     let _ = gateway
-        .execute_sql(&ctx, sql, &[], make_plan, |plan| async {
+        .execute_sql(&ctx, sql, &[], &[], make_plan, |plan| async {
             Ok(common::authorize_gateway_plan(&node.shared, &ctx, plan).await)
         })
         .await
@@ -172,7 +172,7 @@ async fn gateway_execute_sql_plan_cache_populated() {
     // Second call with same SQL + same descriptor versions: the actual key is
     // identical, so insert is a no-op and len stays 1.
     let _ = gateway
-        .execute_sql(&ctx, sql, &[], make_plan, |plan| async {
+        .execute_sql(&ctx, sql, &[], &[], make_plan, |plan| async {
             Ok(common::authorize_gateway_plan(&node.shared, &ctx, plan).await)
         })
         .await
@@ -201,6 +201,8 @@ fn plan_cache_key_construction_and_lookup() {
         database_id: 0,
         sql_text_hash: hash_sql("GET gw_kv_smoke smoke-key"),
         placeholder_types_hash: hash_placeholder_types(&[]),
+        rls_policy_version: 0,
+        role_set_hash: 0,
         version_set: vs.clone(),
     };
 
