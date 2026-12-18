@@ -223,13 +223,9 @@ async fn create_streaming_mv(
     let tenant_id = identity.tenant_id.as_u64();
     let catalog = state.credentials.catalog();
     if catalog
-        .get_collection(database_id, tenant_id, name)
+        .get_materialized_view(database_id.as_u64(), tenant_id, name)
         .map_err(|e| err("XX000", e.to_string()))?
         .is_some()
-        || catalog
-            .get_materialized_view(database_id.as_u64(), tenant_id, name)
-            .map_err(|e| err("XX000", e.to_string()))?
-            .is_some()
         || catalog
             .get_continuous_aggregate(database_id.as_u64(), tenant_id, name)
             .map_err(|e| err("XX000", e.to_string()))?
