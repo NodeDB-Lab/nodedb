@@ -508,6 +508,8 @@ mod tests {
             database_id: 0,
             sql_text_hash: hash_sql(&format!("SELECT * FROM {col}")),
             placeholder_types_hash: 0,
+            rls_policy_version: 0,
+            role_set_hash: 0,
             version_set: GatewayVersionSet::from_pairs(vec![(col.into(), 1)]),
         };
         let plan = Arc::new(PhysicalPlan::Kv(KvOp::Get {

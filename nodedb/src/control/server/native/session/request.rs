@@ -8,7 +8,9 @@ use nodedb_types::protocol::{AuthMethod, NativeResponse, OpCode, RequestFields, 
 
 use super::NativeSession;
 use super::dispatch::{self, DispatchCtx};
+use super::request_auth::resolve_frame_request_auth;
 use crate::config::auth::AuthMode;
+use crate::control::security::auth_context::generate_session_id;
 use crate::control::server::native::sqlstate_code::sqlstate_error;
 use crate::control::server::shared::session::TransactionState;
 use nodedb_sql::txn_control::TxnModes;
@@ -183,6 +185,94 @@ impl NativeSession {
             return SqlOutcome::Response(Box::new(dispatch::error_to_native(seq, &e)));
         }
 
+        let fields = match &req.fields {
+            RequestFields::Text(f) => f,
+            _ => {
+                return SqlOutcome::Response(Box::new(sqlstate_error(
+                    seq,
+                    "0A000",
+                    "unsupported request field format for this server version",
+                )));
+            }
+        };
+
+        let current_database = self
+            .sessions
+            .get_current_database(self.peer_addr)
+            .unwrap_or(crate::types::DatabaseId::DEFAULT);
+        let prev_txn_state = self.sessions.transaction_state(self.peer_addr);
+        let is_txn_control = matches!(op, OpCode::Begin | OpCode::Commit | OpCode::Rollback);
+
+        // Per-request `FID_REQUEST_AUTH = 99`: verify and construct an ephemeral
+        // `(AuthenticatedIdentity, VerifiedJwtClaims)` for THIS frame only,
+        // never mutating `self.identity` or `self.verified_jwt` on the session.
+        let request_auth_override = match fields.request_auth.as_deref() {
+            Some(token) => {
+                match resolve_frame_request_auth(
+                    &self.state,
+                    identity,
+                    current_database,
+                    seq,
+                    token,
+                )
+                .await
+                {
+                    Ok(resolved) => Some(resolved),
+                    Err(resp) => {
+                        if prev_txn_state == TransactionState::InBlock {
+                            self.sessions.fail_transaction(self.peer_addr);
+                        }
+                        return SqlOutcome::Response(resp);
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let (effective_identity, effective_verified_jwt, session_id) = match &request_auth_override
+        {
+            Some((ephemeral_identity, ephemeral_verified, ephemeral_sid)) => (
+                ephemeral_identity,
+                Some(ephemeral_verified),
+                ephemeral_sid.clone(),
+            ),
+            None => {
+                let sid = match &self.auth_context {
+                    Some(ctx) => ctx.session_id.clone(),
+                    None => match generate_session_id() {
+                        Ok(session_id) => session_id,
+                        Err(e) => {
+                            return SqlOutcome::Response(Box::new(dispatch::error_to_native(
+                                seq, &e,
+                            )));
+                        }
+                    },
+                };
+                (identity, self.verified_jwt.as_ref(), sid)
+            }
+        };
+
+        let frame_owner = (
+            effective_identity.tenant_id,
+            effective_identity.user_id,
+            effective_identity.username.clone(),
+        );
+        // An active transaction block is bound to the identity that opened it.
+        // Reject mid-transaction identity switches (including committing a
+        // per-request-authenticated transaction under the pool's base identity).
+        if prev_txn_state == TransactionState::InBlock
+            && let Some(owner) = self.active_txn_owner.as_ref()
+            && *owner != frame_owner
+            && op != OpCode::Rollback
+        {
+            self.sessions.fail_transaction(self.peer_addr);
+            return SqlOutcome::Response(Box::new(sqlstate_error(
+                seq,
+                "28000",
+                "transaction identity mismatch: cannot change request_auth inside an active transaction",
+            )));
+        }
+
         // Build the single request-scoped auth contract for this request:
         // resolves `database_id` once (bound to the database selected for
         // this request, including a later `USE DATABASE`) and stamps it into
@@ -192,39 +282,23 @@ impl NativeSession {
         // not just the SQL path. Preserving the session's established
         // `session_id` (rather than letting the builder generate a fresh
         // one) keeps `$auth.session_id` stable across requests on this
-        // connection.
-        let session_id = match self.auth_context.as_ref() {
-            Some(ctx) => ctx.session_id.clone(),
-            None => match crate::control::security::auth_context::generate_session_id() {
-                Ok(session_id) => session_id,
-                Err(e) => {
-                    return SqlOutcome::Response(Box::new(dispatch::error_to_native(seq, &e)));
-                }
-            },
-        };
-        let current_database = self
-            .sessions
-            .get_current_database(self.peer_addr)
-            .unwrap_or(crate::types::DatabaseId::DEFAULT);
-        // `verified_jwt` is `Some` only when this connection authenticated
-        // via an OIDC bearer token — it re-derives the same claim-derived
-        // `$auth.*` enrichment (email, org, groups, permissions, metadata)
-        // the auth frame established, on every request, not just the first.
-        // Authority still comes from `identity` alone; `with_optional_verified_jwt`
-        // never lets the token elevate it (see `AuthContext::from_verified_jwt`).
+        // connection when no per-request assertion is supplied.
         let peer_addr = self.peer_addr.to_string();
         let request_scope =
             match crate::control::security::request_scope::RequestAuthScope::builder(
-                identity,
+                effective_identity,
                 self.state.auth_stores(),
             )
             .with_session_database(Some(current_database))
             .with_session_id(session_id)
-            .with_optional_verified_jwt(self.verified_jwt.as_ref())
+            .with_optional_verified_jwt(effective_verified_jwt)
             .build_for_client(&peer_addr)
             {
                 Ok(request_scope) => request_scope,
                 Err(e) => {
+                    if !is_txn_control && prev_txn_state == TransactionState::InBlock {
+                        self.sessions.fail_transaction(self.peer_addr);
+                    }
                     return SqlOutcome::Response(Box::new(dispatch::error_to_native(seq, &e)));
                 }
             };
@@ -241,27 +315,19 @@ impl NativeSession {
             &request_scope,
             operation,
         ) {
+            if !is_txn_control && prev_txn_state == TransactionState::InBlock {
+                self.sessions.fail_transaction(self.peer_addr);
+            }
             return SqlOutcome::Response(Box::new(dispatch::error_to_native(seq, &e)));
         }
 
         let ctx = DispatchCtx {
             state: &self.state,
-            identity,
+            identity: effective_identity,
             scope: request_scope.into_resolved_scope(),
             query_ctx: &self.query_ctx,
             sessions: &self.sessions,
             peer_addr: &self.peer_addr,
-        };
-
-        let fields = match &req.fields {
-            RequestFields::Text(f) => f,
-            _ => {
-                return SqlOutcome::Response(Box::new(sqlstate_error(
-                    seq,
-                    "0A000",
-                    "unsupported request field format for this server version",
-                )));
-            }
         };
 
         // SQL / DDL is the only path that can stream — handle it before the
@@ -270,6 +336,9 @@ impl NativeSession {
             let sql = match &fields.sql {
                 Some(s) => s.as_str(),
                 None => {
+                    if prev_txn_state == TransactionState::InBlock {
+                        self.sessions.fail_transaction(self.peer_addr);
+                    }
                     return SqlOutcome::Response(Box::new(sqlstate_error(
                         seq,
                         "42601",
@@ -277,17 +346,16 @@ impl NativeSession {
                     )));
                 }
             };
-            return dispatch::handle_sql_streaming(&ctx, seq, sql, fields.sql_params.as_deref())
-                .await;
+            let outcome =
+                dispatch::handle_sql_streaming(&ctx, seq, sql, fields.sql_params.as_deref()).await;
+            self.sync_active_txn_owner(prev_txn_state, frame_owner);
+            return outcome;
         }
 
         // An aborted block admits only transaction control, as on pgwire.
         // Any other opcode that errors inside a block aborts the block, the
         // rule pgwire applies to every extended-query message.
-        let is_txn_control = matches!(op, OpCode::Begin | OpCode::Commit | OpCode::Rollback);
-        if !is_txn_control
-            && self.sessions.transaction_state(self.peer_addr) == TransactionState::Failed
-        {
+        if !is_txn_control && prev_txn_state == TransactionState::Failed {
             return SqlOutcome::Response(Box::new(dispatch::aborted_block_error(seq)));
         }
 
@@ -298,7 +366,23 @@ impl NativeSession {
         {
             self.sessions.fail_transaction(self.peer_addr);
         }
+        self.sync_active_txn_owner(prev_txn_state, frame_owner);
         outcome
+    }
+
+    fn sync_active_txn_owner(
+        &mut self,
+        prev_txn_state: TransactionState,
+        frame_owner: (crate::types::TenantId, u64, String),
+    ) {
+        let next_txn_state = self.sessions.transaction_state(self.peer_addr);
+        if next_txn_state == TransactionState::Idle {
+            self.active_txn_owner = None;
+        } else if prev_txn_state == TransactionState::Idle
+            && next_txn_state == TransactionState::InBlock
+        {
+            self.active_txn_owner = Some(frame_owner);
+        }
     }
 }
 
@@ -502,3 +586,7 @@ async fn route_opcode(
 
     SqlOutcome::Response(Box::new(response))
 }
+
+#[cfg(test)]
+#[path = "request_tests.rs"]
+mod tests;

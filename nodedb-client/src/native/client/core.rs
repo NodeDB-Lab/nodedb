@@ -13,7 +13,7 @@ use super::super::pool::{Pool, PoolConfig, PooledConnection};
 /// Connects via the binary MessagePack protocol. Supports all operations:
 /// SQL, DDL, direct Data Plane ops, transactions, session parameters.
 pub struct NativeClient {
-    pub(super) pool: Pool,
+    pub(in crate::native) pool: Pool,
 }
 
 impl NativeClient {
@@ -155,7 +155,7 @@ macro_rules! __with_pooled_conn {
 pub(super) use __with_pooled_conn as with_pooled_conn;
 
 /// Check if an error is a connection-level failure (worth retrying).
-pub(super) fn is_connection_error(e: &NodeDbError) -> bool {
+pub(in crate::native) fn is_connection_error(e: &NodeDbError) -> bool {
     matches!(e.details(), ErrorDetails::SyncConnectionFailed)
 }
 

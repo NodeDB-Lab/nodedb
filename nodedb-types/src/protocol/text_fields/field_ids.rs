@@ -104,3 +104,4 @@ pub(super) const FID_BM25_QUERY: u16 = 95;
 pub(super) const FID_BM25_FIELD: u16 = 96;
 pub(super) const FID_TEXT_K: u16 = 97;
 pub(super) const FID_EDGE_ID: u16 = 98;
+pub(super) const FID_REQUEST_AUTH: u16 = 99;

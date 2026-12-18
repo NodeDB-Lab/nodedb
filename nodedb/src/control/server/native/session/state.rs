@@ -91,6 +91,12 @@ pub struct NativeSession {
     /// The registry row and kill signal. Set once, by the auth frame: a second
     /// auth frame is refused, so nothing replaces it.
     pub(super) binding: Option<crate::control::security::sessions::SessionBinding>,
+    /// Identity that opened the active transaction block
+    /// `(tenant_id, user_id, username)`. Set when transitioning from `Idle`
+    /// into `InBlock` and cleared when returning to `Idle`, preventing
+    /// mid-transaction `FID_REQUEST_AUTH` identity switching or unauthenticated
+    /// commits of per-request-authenticated transactions.
+    pub(super) active_txn_owner: Option<(crate::types::TenantId, u64, String)>,
 }
 
 impl NativeSession {
@@ -128,6 +134,7 @@ impl NativeSession {
             connection_permit: None,
             connection_guard: None,
             binding: None,
+            active_txn_owner: None,
         }
     }
 

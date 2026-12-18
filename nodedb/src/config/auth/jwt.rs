@@ -110,6 +110,13 @@ pub struct JwtAuthConfig {
     /// Enforced by `control::security::jwt_policy::enforce_declared_scopes`.
     #[serde(default)]
     pub enforce_scopes: bool,
+
+    /// Maximum age in seconds of a cached revocation feed before a
+    /// fail-closed provider rejects tokens as unavailable (default: 60).
+    /// Decoupled from `revocation_poll_secs` so brief network blips at fast
+    /// poll cadences do not trip fail-closed outages.
+    #[serde(default = "default_revocation_stale_threshold_secs")]
+    pub revocation_stale_threshold_secs: u64,
 }
 
 /// Configuration for a single JWT identity provider.
@@ -216,10 +223,29 @@ impl JwtAuthConfig {
                 detail: "auth.jwt max_token_lifetime_secs must be greater than zero".into(),
             });
         }
+        if self.revocation_stale_threshold_secs == 0 {
+            return Err(crate::Error::Config {
+                detail: "auth.jwt revocation_stale_threshold_secs must be greater than zero".into(),
+            });
+        }
         crate::control::security::jwt_policy::validate_claim_remap(&self.claims)?;
         let mut provider_names = HashSet::with_capacity(self.providers.len());
         for provider in &self.providers {
             provider.validate(policy)?;
+            if provider.revocation_url.is_some()
+                && provider.revocation_fail_closed
+                && self.revocation_stale_threshold_secs <= provider.revocation_poll_secs
+            {
+                return Err(crate::Error::Config {
+                    detail: format!(
+                        "auth.jwt revocation_stale_threshold_secs ({}) must exceed \
+                         provider '{}' revocation_poll_secs ({}) when revocation_fail_closed is enabled",
+                        self.revocation_stale_threshold_secs,
+                        provider.name,
+                        provider.revocation_poll_secs
+                    ),
+                });
+            }
             if !provider_names.insert(provider.name.as_str()) {
                 return Err(crate::Error::Config {
                     detail: format!(
@@ -278,6 +304,9 @@ fn default_allowed_algorithms() -> Vec<String> {
 fn default_revocation_poll_secs() -> u64 {
     30
 }
+fn default_revocation_stale_threshold_secs() -> u64 {
+    60
+}
 fn default_true() -> bool {
     true
 }
@@ -298,6 +327,7 @@ impl Default for JwtAuthConfig {
             status_claim: None,
             blocked_statuses: Vec::new(),
             enforce_scopes: false,
+            revocation_stale_threshold_secs: default_revocation_stale_threshold_secs(),
         }
     }
 }
@@ -395,5 +425,60 @@ mod tests {
             "#,
         );
         assert!(zero_poll.validate(&strict).is_err());
+    }
+
+    #[test]
+    fn revocation_stale_threshold_defaults_to_60_and_validates_against_poll() {
+        let strict = crate::control::security::egress::EgressPolicy::strict();
+        let default_cfg = JwtAuthConfig::default();
+        assert_eq!(default_cfg.revocation_stale_threshold_secs, 60);
+        default_cfg.validate(&strict).expect("default config valid");
+
+        let parsed = jwt_section(
+            r#"
+            revocation_stale_threshold_secs = 15
+            max_token_lifetime_secs = 60
+            [[providers]]
+            name = "fast-poll"
+            jwks_url = "https://idp.example.com/jwks.json"
+            issuer = "https://idp.example.com"
+            tenant_id = 1
+            revocation_url = "https://idp.example.com/revocations"
+            revocation_poll_secs = 2
+            revocation_fail_closed = true
+            "#,
+        );
+        let allow_idp = crate::control::security::egress::EgressPolicy::from_parts(
+            true,
+            &["idp.example.com".into()],
+            &[],
+        )
+        .expect("policy");
+        parsed
+            .validate(&allow_idp)
+            .expect("decoupled threshold > poll_secs valid");
+        assert_eq!(parsed.revocation_stale_threshold_secs, 15);
+        assert_eq!(parsed.max_token_lifetime_secs, 60);
+
+        let zero = jwt_section("revocation_stale_threshold_secs = 0");
+        assert!(zero.validate(&strict).is_err());
+
+        let self_dos = jwt_section(
+            r#"
+            revocation_stale_threshold_secs = 15
+            [[providers]]
+            name = "slow-poll"
+            jwks_url = "https://idp.example.com/jwks.json"
+            issuer = "https://idp.example.com"
+            tenant_id = 1
+            revocation_url = "https://idp.example.com/revocations"
+            revocation_poll_secs = 30
+            revocation_fail_closed = true
+            "#,
+        );
+        assert!(
+            self_dos.validate(&allow_idp).is_err(),
+            "fail_closed with stale_threshold <= poll_secs must be rejected"
+        );
     }
 }

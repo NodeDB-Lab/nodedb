@@ -44,3 +44,17 @@ pub(super) struct DecodedToken<'a> {
     pub(super) header: JwtHeader,
     pub(super) claims: JwtClaims,
 }
+
+#[cfg(test)]
+impl JwksRegistry {
+    pub(crate) fn insert_static_test_key(
+        &self,
+        provider_name: &str,
+        key: crate::control::security::jwks::key::VerificationKey,
+    ) {
+        self.cache.update_provider(
+            &super::cache_identity::static_cache_identity(provider_name),
+            vec![key],
+        );
+    }
+}

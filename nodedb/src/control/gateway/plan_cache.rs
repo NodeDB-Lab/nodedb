@@ -27,8 +27,11 @@ use super::version_set::GatewayVersionSet;
 pub const DEFAULT_CAPACITY: usize = 1024;
 
 /// Cache key: tenant + database + SQL hash + placeholder-type hash +
-/// descriptor version set. Two callers share a plan only when tenant and
-/// database match.
+/// RLS policy version + role-set hash + descriptor version set.
+///
+/// Two callers share a plan only when tenant, database, RLS policy version,
+/// and role set all match — and only when RLS does not inline `$auth.*`
+/// literals into the compiled plan (see [`can_reuse_plan_cache`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlanCacheKey {
     /// Tenant the plan was built for.
@@ -39,6 +42,10 @@ pub struct PlanCacheKey {
     pub sql_text_hash: u64,
     /// Hash of the placeholder type list (0 if no placeholders).
     pub placeholder_types_hash: u64,
+    /// Tenant RLS policy version observed when the plan was built.
+    pub rls_policy_version: u64,
+    /// Order-independent FNV-1a hash of the caller's role set (0 when empty).
+    pub role_set_hash: u64,
     /// Descriptor versions the plan was built against.
     pub version_set: GatewayVersionSet,
 }
@@ -50,24 +57,28 @@ impl PlanCacheKey {
             database_id: self.database_id,
             sql_text_hash: self.sql_text_hash,
             placeholder_types_hash: self.placeholder_types_hash,
+            rls_policy_version: self.rls_policy_version,
+            role_set_hash: self.role_set_hash,
         }
     }
 }
 
 /// Compact key for the version-set side cache:
-/// `(tenant_id, database_id, sql_text_hash, placeholder_types_hash)`.
+/// `(tenant_id, database_id, sql_text_hash, placeholder_types_hash, rls_policy_version, role_set_hash)`.
 ///
 /// Used by `lookup_version_set` / `insert_version_set` to bridge the gap between
 /// "we have SQL text" (at the start of `execute_sql`) and "we have a
-/// `DescriptorVersionSet`" (after planning). Scoping by tenant and database
-/// keeps two tenants or databases running identical SQL from overwriting each
-/// other's side-cache entries.
+/// `DescriptorVersionSet`" (after planning). Scoping by tenant, database,
+/// RLS policy version, and role set keeps callers under distinct security
+/// contexts from overwriting each other's side-cache entries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SqlKey {
     pub tenant_id: u64,
     pub database_id: u64,
     pub sql_text_hash: u64,
     pub placeholder_types_hash: u64,
+    pub rls_policy_version: u64,
+    pub role_set_hash: u64,
 }
 
 /// An entry in the plan cache.
@@ -346,302 +357,43 @@ pub fn hash_placeholder_types(types: &[&str]) -> u64 {
     h
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::control::gateway::version_set::GatewayVersionSet;
-    use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
-
-    fn kv_plan(collection: &str) -> Arc<PhysicalPlan> {
-        Arc::new(PhysicalPlan::Kv(KvOp::Get {
-            collection: nodedb_types::QualifiedCollection::new(
-                nodedb_types::DatabaseId::DEFAULT,
-                collection,
-            ),
-            key: vec![],
-            rls_filters: vec![],
-            surrogate_ceiling: None,
-            system_time: nodedb_types::SystemTimeScope::Current,
-        }))
+/// Order-independent FNV-1a 64-bit hash for a caller's role set.
+///
+/// Sorts and deduplicates role names so equivalent role sets (`["a", "b"]` and
+/// `["b", "a"]`) share one hash while distinct role sets produce distinct keys.
+pub fn hash_role_set(roles: &[&str]) -> u64 {
+    if roles.is_empty() {
+        return 0;
     }
-
-    fn key(sql: &str, collection: &str, version: u64) -> PlanCacheKey {
-        PlanCacheKey {
-            tenant_id: 1,
-            database_id: 0,
-            sql_text_hash: hash_sql(sql),
-            placeholder_types_hash: 0,
-            version_set: GatewayVersionSet::from_pairs(vec![(collection.into(), version)]),
+    let mut sorted: Vec<&str> = roles.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for role in sorted {
+        for byte in role.as_bytes() {
+            h ^= *byte as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        h ^= 0xFF;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-
-    #[test]
-    fn cache_hit_and_miss() {
-        let cache = PlanCache::new(16);
-        let k = key("SELECT 1", "users", 1);
-        let plan = kv_plan("users");
-
-        assert!(cache.get(&k).is_none());
-        cache.insert(k.clone(), Arc::clone(&plan));
-        assert!(cache.get(&k).is_some());
-    }
-
-    #[test]
-    fn version_bump_invalidates_entry() {
-        let cache = PlanCache::new(16);
-        let k = key("SELECT 1", "users", 1);
-        cache.insert(k.clone(), kv_plan("users"));
-        assert_eq!(cache.len(), 1);
-
-        // New version bumped — entry at version=1 should be evicted.
-        cache.invalidate_descriptor("users", 2);
-        assert_eq!(cache.len(), 0);
-    }
-
-    #[test]
-    fn invalidate_descriptor_keeps_unrelated_entries() {
-        let cache = PlanCache::new(16);
-        let k_users = key("q1", "users", 1);
-        let k_orders = key("q2", "orders", 5);
-        cache.insert(k_users, kv_plan("users"));
-        cache.insert(k_orders, kv_plan("orders"));
-        assert_eq!(cache.len(), 2);
-
-        // Bump `users` — only the `users` entry should be evicted.
-        cache.invalidate_descriptor("users", 2);
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[test]
-    fn lru_eviction_at_capacity() {
-        let cap = 4usize;
-        let cache = PlanCache::new(cap);
-        for i in 0..=cap {
-            let k = key(&format!("q{i}"), &format!("col{i}"), 1);
-            cache.insert(k, kv_plan("col"));
-        }
-        // One entry evicted when capacity exceeded.
-        assert_eq!(cache.len(), cap);
-    }
-
-    #[test]
-    fn current_version_entry_survives_invalidation() {
-        let cache = PlanCache::new(16);
-        let k = key("q", "users", 3);
-        cache.insert(k.clone(), kv_plan("users"));
-
-        // Invalidating with the same version keeps the entry.
-        cache.invalidate_descriptor("users", 3);
-        assert_eq!(cache.len(), 1);
-        assert!(cache.get(&k).is_some());
-    }
-
-    #[test]
-    fn concurrent_access_no_panic() {
-        use std::sync::Arc;
-        use std::thread;
-
-        let cache = Arc::new(PlanCache::new(256));
-        let mut handles = Vec::new();
-
-        for i in 0..8u64 {
-            let c = Arc::clone(&cache);
-            handles.push(thread::spawn(move || {
-                let k = PlanCacheKey {
-                    tenant_id: 1,
-                    database_id: 0,
-                    sql_text_hash: i,
-                    placeholder_types_hash: 0,
-                    version_set: GatewayVersionSet::from_pairs(vec![(format!("col{i}"), i)]),
-                };
-                c.insert(k.clone(), kv_plan("col"));
-                let _ = c.get(&k);
-                c.invalidate_descriptor(&format!("col{i}"), i + 1);
-            }));
-        }
-        for h in handles {
-            h.join().expect("thread panicked");
-        }
-    }
-
-    #[test]
-    fn plan_cache_and_version_set_are_isolated_by_tenant_and_database() {
-        let cache = PlanCache::new(16);
-        let sql_hash = hash_sql("SELECT * FROM items");
-        let vs_t1 = GatewayVersionSet::from_pairs(vec![("items".into(), 1)]);
-
-        let sql_key_t1 = SqlKey {
-            tenant_id: 1,
-            database_id: 0,
-            sql_text_hash: sql_hash,
-            placeholder_types_hash: 0,
-        };
-        let key_t1 = PlanCacheKey {
-            tenant_id: 1,
-            database_id: 0,
-            sql_text_hash: sql_hash,
-            placeholder_types_hash: 0,
-            version_set: vs_t1.clone(),
-        };
-        cache.insert_version_set(sql_key_t1.clone(), vs_t1.clone());
-        cache.insert(key_t1.clone(), kv_plan("items"));
-
-        let sql_key_t2 = SqlKey {
-            tenant_id: 2,
-            database_id: 0,
-            sql_text_hash: sql_hash,
-            placeholder_types_hash: 0,
-        };
-        let key_t2 = PlanCacheKey {
-            tenant_id: 2,
-            database_id: 0,
-            sql_text_hash: sql_hash,
-            placeholder_types_hash: 0,
-            version_set: vs_t1.clone(),
-        };
-        assert!(cache.lookup_version_set(&sql_key_t2).is_none());
-        assert!(cache.get(&key_t2).is_none());
-
-        let sql_key_db2 = SqlKey {
-            tenant_id: 1,
-            database_id: 7,
-            sql_text_hash: sql_hash,
-            placeholder_types_hash: 0,
-        };
-        let key_db2 = PlanCacheKey {
-            tenant_id: 1,
-            database_id: 7,
-            sql_text_hash: sql_hash,
-            placeholder_types_hash: 0,
-            version_set: vs_t1,
-        };
-        assert!(cache.lookup_version_set(&sql_key_db2).is_none());
-        assert!(cache.get(&key_db2).is_none());
-        assert!(cache.lookup_version_set(&sql_key_t1).is_some());
-        assert!(cache.get(&key_t1).is_some());
-    }
-
-    #[test]
-    fn zero_capacity_never_caches_plans_or_version_sets() {
-        let cache = PlanCache::new(0);
-        let sql_key = SqlKey {
-            tenant_id: 1,
-            database_id: 0,
-            sql_text_hash: hash_sql("SELECT * FROM users"),
-            placeholder_types_hash: 0,
-        };
-        let vs = GatewayVersionSet::from_pairs(vec![("users".into(), 1)]);
-        let full_key = PlanCacheKey {
-            tenant_id: 1,
-            database_id: 0,
-            sql_text_hash: sql_key.sql_text_hash,
-            placeholder_types_hash: 0,
-            version_set: vs.clone(),
-        };
-
-        cache.insert_version_set(sql_key.clone(), vs);
-        cache.insert(full_key.clone(), kv_plan("users"));
-
-        assert_eq!(cache.len(), 0);
-        assert!(cache.is_empty());
-        assert!(cache.lookup_version_set(&sql_key).is_none());
-        assert!(cache.get(&full_key).is_none());
-        let inner = cache.inner.lock().unwrap();
-        assert_eq!(inner.version_set_index.len(), 0);
-        assert_eq!(inner.version_set_order.len(), 0);
-    }
-
-    #[test]
-    fn eviction_synchronizes_version_set_index_and_preserves_hot_keys() {
-        let cache = PlanCache::new(2);
-
-        let make_pair = |sql: &str, col: &str| {
-            let sql_hash = hash_sql(sql);
-            let vs = GatewayVersionSet::from_pairs(vec![(col.into(), 1)]);
-            let sql_key = SqlKey {
-                tenant_id: 1,
-                database_id: 0,
-                sql_text_hash: sql_hash,
-                placeholder_types_hash: 0,
-            };
-            let full_key = PlanCacheKey {
-                tenant_id: 1,
-                database_id: 0,
-                sql_text_hash: sql_hash,
-                placeholder_types_hash: 0,
-                version_set: vs.clone(),
-            };
-            (sql_key, vs, full_key)
-        };
-
-        let (sk1, vs1, k1) = make_pair("SELECT 1", "c1");
-        let (sk2, vs2, k2) = make_pair("SELECT 2", "c2");
-        let (sk3, vs3, k3) = make_pair("SELECT 3", "c3");
-
-        cache.insert_version_set(sk1.clone(), vs1);
-        cache.insert(k1.clone(), kv_plan("c1"));
-        cache.insert_version_set(sk2.clone(), vs2);
-        cache.insert(k2.clone(), kv_plan("c2"));
-
-        // Touch k1 so it becomes the hot (MRU) entry while k2 becomes LRU.
-        assert!(cache.get(&k1).is_some());
-
-        // Inserting k3 (mirroring execute_sql order: version_set then plan) must
-        // evict k2 and sk2 while keeping hot k1 and sk1 intact.
-        cache.insert_version_set(sk3.clone(), vs3);
-        cache.insert(k3.clone(), kv_plan("c3"));
-
-        assert_eq!(cache.len(), 2);
-        assert!(cache.get(&k1).is_some(), "hot plan k1 must stay cached");
-        assert!(
-            cache.lookup_version_set(&sk1).is_some(),
-            "hot version_set sk1 must stay cached"
-        );
-        assert!(cache.get(&k2).is_none(), "cold plan k2 must be evicted");
-        assert!(
-            cache.lookup_version_set(&sk2).is_none(),
-            "cold version_set sk2 must be evicted"
-        );
-        assert!(cache.get(&k3).is_some());
-        assert!(cache.lookup_version_set(&sk3).is_some());
-
-        let inner = cache.inner.lock().unwrap();
-        assert_eq!(inner.version_set_index.len(), 2);
-        assert_eq!(inner.version_set_order.len(), 2);
-    }
-
-    #[test]
-    fn insert_version_set_prunes_orphans_before_evicting_cached_sql_keys() {
-        let cache = PlanCache::new(2);
-        let k1 = key("SELECT * FROM live", "live", 1);
-        let sk_live = k1.sql_key();
-        let sk_orphan_a = SqlKey {
-            tenant_id: 1,
-            database_id: 0,
-            sql_text_hash: hash_sql("ORPHAN A"),
-            placeholder_types_hash: 0,
-        };
-        let sk_orphan_b = SqlKey {
-            tenant_id: 1,
-            database_id: 0,
-            sql_text_hash: hash_sql("ORPHAN B"),
-            placeholder_types_hash: 0,
-        };
-
-        let vs = GatewayVersionSet::from_pairs(vec![("live".into(), 1)]);
-        cache.insert_version_set(sk_orphan_a.clone(), vs.clone());
-        cache.insert_version_set(sk_live.clone(), vs.clone());
-        cache.insert(k1.clone(), kv_plan("live"));
-
-        // Side cache is full (2). Inserting another orphan must evict the
-        // older orphan (sk_orphan_a), keeping sk_live backed by k1 intact.
-        cache.insert_version_set(sk_orphan_b.clone(), vs);
-
-        assert!(cache.lookup_version_set(&sk_orphan_a).is_none());
-        assert!(cache.lookup_version_set(&sk_live).is_some());
-        assert!(cache.lookup_version_set(&sk_orphan_b).is_some());
-        assert_eq!(cache.inner.lock().unwrap().version_set_index.len(), 2);
-    }
+    h
 }
+
+/// Whether a compiled plan may be reused across executions via `PlanCache`.
+///
+/// When RLS policies are active on the database (`has_rls_policies`),
+/// plan-time RLS substitution inlines `$auth.*` literal values (such as
+/// `tenant_key`, `org_id`, or `id`) directly into physical `ScanFilter`s.
+/// Reusing such a plan across requests could leak one actor's `$auth.*`
+/// literals into another actor's execution, so cache reuse is disabled while
+/// policies are present. `rls_policy_version` in [`PlanCacheKey`] / [`SqlKey`]
+/// separately isolates pre-policy and post-policy entries if policies are
+/// later created and dropped.
+pub fn can_reuse_plan_cache(has_rls_policies: bool) -> bool {
+    !has_rls_policies
+}
+
+#[cfg(test)]
+#[path = "plan_cache_tests.rs"]
+mod tests;

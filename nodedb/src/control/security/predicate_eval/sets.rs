@@ -53,7 +53,16 @@ pub(super) fn substitute_contains(
             let needle = element.resolve_scan_value(auth)?;
             Some(vec![compare_filter(field, FilterOp::ArrayContains, needle)])
         }
-        (Operand::Session(_), Operand::Session(_) | Operand::Doc(_))
+        // `$auth.org_ids CONTAINS doc_field` / `$auth.roles CONTAINS doc_field`:
+        // session array set checked against the document scalar per row.
+        (Operand::Session(set), Operand::Doc(field)) => {
+            let members = set.resolve_scan_value(auth)?;
+            if !matches!(members, nodedb_types::Value::Array(_)) {
+                return None;
+            }
+            Some(vec![compare_filter(field, FilterOp::In, members)])
+        }
+        (Operand::Session(_), Operand::Session(_))
         | (Operand::Doc(_), Operand::Doc(_))
         | (Operand::Constant(_), _) => None,
     }
@@ -181,5 +190,65 @@ mod tests {
             assert_eq!(filters[0].field, "allowed");
             assert_eq!(filters[0].op, FilterOp::ArrayOverlap);
         }
+    }
+
+    /// `$auth.roles CONTAINS col` / `$auth.org_ids CONTAINS col` /
+    /// `$auth.permissions CONTAINS col` lower to `FilterOp::In` with the
+    /// resolved session array members; a scalar session field still denies.
+    #[test]
+    fn session_set_contains_doc_field_lowers_to_filter_in() {
+        let mut auth = auth();
+        auth.org_ids = vec!["org_a".into(), "org_b".into()];
+        auth.permissions = vec!["scope:read".into(), "scope:write".into()];
+
+        let role_filters = substitute_contains(
+            &PredicateValue::AuthRef("roles".into()),
+            &PredicateValue::Field("required_role".into()),
+            &auth,
+        )
+        .expect("roles CONTAINS doc_field resolves");
+        assert_eq!(role_filters.len(), 1);
+        assert_eq!(role_filters[0].field, "required_role");
+        assert_eq!(role_filters[0].op, FilterOp::In);
+        assert_eq!(
+            role_filters[0].value,
+            nodedb_types::Value::Array(vec![nodedb_types::Value::String("readwrite".into())])
+        );
+
+        let org_filters = substitute_contains(
+            &PredicateValue::AuthRef("org_ids".into()),
+            &PredicateValue::Field("organization_id".into()),
+            &auth,
+        )
+        .expect("org_ids CONTAINS doc_field resolves");
+        assert_eq!(org_filters.len(), 1);
+        assert_eq!(org_filters[0].field, "organization_id");
+        assert_eq!(org_filters[0].op, FilterOp::In);
+        assert_eq!(
+            org_filters[0].value,
+            nodedb_types::Value::Array(vec![
+                nodedb_types::Value::String("org_a".into()),
+                nodedb_types::Value::String("org_b".into()),
+            ])
+        );
+
+        let scope_filters = substitute_contains(
+            &PredicateValue::AuthRef("permissions".into()),
+            &PredicateValue::Field("required_scope".into()),
+            &auth,
+        )
+        .expect("permissions CONTAINS doc_field resolves");
+        assert_eq!(scope_filters.len(), 1);
+        assert_eq!(scope_filters[0].field, "required_scope");
+        assert_eq!(scope_filters[0].op, FilterOp::In);
+
+        assert!(
+            substitute_contains(
+                &PredicateValue::AuthRef("username".into()),
+                &PredicateValue::Field("owner".into()),
+                &auth,
+            )
+            .is_none()
+        );
     }
 }

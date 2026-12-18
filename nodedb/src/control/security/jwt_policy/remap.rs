@@ -26,7 +26,7 @@ use crate::control::security::jwt_policy::{resolve_claim, string_list};
 ///
 /// Closed on purpose — a target outside this set would name a field no reader
 /// consults, making the mapping silently inert. Config validation rejects it.
-pub const REMAPPABLE_FIELDS: [&str; 9] = [
+pub const REMAPPABLE_FIELDS: [&str; 10] = [
     "email",
     "groups",
     "metadata",
@@ -36,6 +36,7 @@ pub const REMAPPABLE_FIELDS: [&str; 9] = [
     "roles",
     "scope_expires",
     "status",
+    "tenant_key",
 ];
 
 /// Validate a `[auth.jwt.claims]` table. Called from `JwtAuthConfig::validate`

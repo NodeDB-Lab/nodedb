@@ -67,9 +67,10 @@ impl JwksRegistry {
         let mut revocation_pollers = Vec::new();
         for provider in &config.providers {
             if let Some(revocation_url) = &provider.revocation_url {
-                let index = RevocationIndexHandle::new(
+                let index = RevocationIndexHandle::with_stale_threshold(
                     provider.revocation_poll_secs,
                     provider.revocation_fail_closed,
+                    config.revocation_stale_threshold_secs,
                 );
                 let mut poller = RevocationPoller::new(
                     provider.name.clone(),
