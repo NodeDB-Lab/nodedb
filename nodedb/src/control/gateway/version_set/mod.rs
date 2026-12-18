@@ -15,7 +15,7 @@ mod set;
 pub use array_keys::{array_names, array_version, with_arrays};
 pub use keys::{
     array_of_key, array_version_key, continuous_aggregate_of_key, continuous_aggregate_version_key,
-    permission_tree_version_key, rls_version_key,
+    permission_tree_version_key, rls_version_key, streaming_mv_version_key,
 };
 pub use plan_keys::touched_collections;
 pub use provider_keys::{continuous_aggregate_version, provider_names, with_continuous_aggregates};

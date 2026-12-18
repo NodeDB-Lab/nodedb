@@ -220,8 +220,26 @@ async fn create_streaming_mv(
     )?;
     crate::control::relation_name::check_relation_name("materialized view", name)?;
 
-    let parsed = super::streaming_parse::parse_streaming_mv(query_sql, identity.tenant_id)?;
     let tenant_id = identity.tenant_id.as_u64();
+    let catalog = state.credentials.catalog();
+    if catalog
+        .get_collection(database_id, tenant_id, name)
+        .map_err(|e| err("XX000", e.to_string()))?
+        .is_some()
+        || catalog
+            .get_materialized_view(database_id.as_u64(), tenant_id, name)
+            .map_err(|e| err("XX000", e.to_string()))?
+            .is_some()
+        || catalog
+            .get_continuous_aggregate(database_id.as_u64(), tenant_id, name)
+            .map_err(|e| err("XX000", e.to_string()))?
+            .is_some()
+        || crate::control::server::pgwire::catalog::schema::catalog_collection_info(name).is_some()
+    {
+        return Err(err("42P07", format!("relation '{name}' already exists")));
+    }
+
+    let parsed = super::streaming_parse::parse_streaming_mv(query_sql, identity.tenant_id)?;
 
     // Verify the source change stream exists.
     let Some(source_def) = state

@@ -68,7 +68,15 @@ pub(super) async fn materialize_providers(
             .await?
             {
                 Some(rows) => rows,
-                None => catalog::catalog_rows(&name, state, identity, database_id).await?,
+                None => match super::streaming_mv_rows::streaming_mv_rows(
+                    state,
+                    identity,
+                    database_id,
+                    &name,
+                )? {
+                    Some(rows) => rows,
+                    None => catalog::catalog_rows(&name, state, identity, database_id).await?,
+                },
             };
             let encoded = encode_binary_rows(&rows);
             Ok(PhysicalPlan::Query(QueryOp::ProviderScan {

@@ -114,6 +114,12 @@ impl PermissionStore {
             identity.tenant_id,
             collection,
             &identity.username,
+        ) || self.is_owner(
+            crate::control::security::catalog::auth_types::object_type::STREAMING_MATERIALIZED_VIEW,
+            database_id,
+            identity.tenant_id,
+            collection,
+            &identity.username,
         ) {
             return true;
         }

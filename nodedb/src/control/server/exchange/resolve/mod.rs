@@ -43,6 +43,7 @@ mod materialize;
 mod peers;
 mod shuffle;
 mod shuffle_aggregate;
+mod streaming_mv_rows;
 
 pub use capture::DistributedReadCapture;
 pub use exchange::{Resolved, resolve_and_materialize, resolve_exchange_in_plan};

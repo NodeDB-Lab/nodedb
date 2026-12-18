@@ -166,10 +166,30 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         CatalogEntry::DeleteMaterializedView { .. } => {
             // no-op: same as PutMaterializedView.
         }
-        CatalogEntry::PutStreamingMaterializedView(_)
-        | CatalogEntry::DeleteStreamingMaterializedView { .. } => {
-            // no-op: streaming MV definitions are consumed by the Event Plane
-            // and never alter a PhysicalPlan's shape.
+        CatalogEntry::PutStreamingMaterializedView(def) => {
+            inv.invalidate(
+                &crate::control::gateway::version_set::streaming_mv_version_key(
+                    def.database_id.as_u64(),
+                    def.tenant_id,
+                    &def.name,
+                ),
+                def.created_at.max(1),
+            );
+        }
+        CatalogEntry::DeleteStreamingMaterializedView {
+            database_id,
+            tenant_id,
+            name,
+            ..
+        } => {
+            inv.invalidate(
+                &crate::control::gateway::version_set::streaming_mv_version_key(
+                    *database_id,
+                    *tenant_id,
+                    name,
+                ),
+                0,
+            );
         }
 
         // ── Continuous aggregate: read as a relation through a provider scan ─

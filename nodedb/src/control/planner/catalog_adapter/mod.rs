@@ -34,6 +34,7 @@ mod adapter;
 mod cagg_relation;
 mod sequence_access;
 mod sql_catalog_impl;
+mod streaming_mv_relation;
 mod text_index_fields;
 mod type_convert;
 mod vector_index_specs;

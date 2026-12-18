@@ -46,7 +46,8 @@ pub(super) fn check_by_name_inner_side(
             | EngineType::Timeseries
             | EngineType::Spatial
             | EngineType::Array
-            | EngineType::ContinuousAggregate => {
+            | EngineType::ContinuousAggregate
+            | EngineType::StreamingMaterializedView => {
                 return Err(SqlError::Unsupported {
                     detail: format!(
                         "LATERAL with LIMIT or a non-equality correlation scans its inner \
