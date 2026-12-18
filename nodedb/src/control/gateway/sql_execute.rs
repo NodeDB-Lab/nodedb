@@ -13,7 +13,9 @@ use nodedb_physical::physical_plan::PhysicalPlan;
 use super::admit::Admitted;
 use super::core::{Gateway, QueryContext};
 use super::lowered_plan::LoweredPlan;
-use super::plan_cache::{PlanCacheKey, SqlKey, hash_placeholder_types, hash_sql};
+use super::plan_cache::{
+    PlanCacheKey, SqlKey, can_reuse_plan_cache, hash_placeholder_types, hash_role_set, hash_sql,
+};
 use super::version_set::{
     array_of_key, continuous_aggregate_of_key, permission_tree_version_key, rls_version_key,
 };
@@ -34,30 +36,40 @@ impl Gateway {
         ctx: &QueryContext,
         sql: &str,
         placeholder_types: &[&str],
+        roles: &[&str],
         plan_fn: impl FnOnce() -> Result<LoweredPlan, Error>,
         authorize_fn: Authorize,
     ) -> Result<Vec<Vec<u8>>, Error>
     where
         Authorize: Fn(PhysicalPlan) -> AuthorizeFut,
-        AuthorizeFut: std::future::Future<Output = Result<CloneCheckedTask, Error>>,
+        AuthorizeFut: Future<Output = Result<CloneCheckedTask, Error>>,
     {
         let sql_hash = hash_sql(sql);
         let ph_hash = hash_placeholder_types(placeholder_types);
+        let role_set_hash = hash_role_set(roles);
         let tenant_id = ctx.tenant_id.as_u64();
         let database_id = ctx.database_id.as_u64();
+        let shared = self.shared()?;
+        let rls_version = shared.rls.tenant_version(tenant_id);
+        let has_rls_policies = !shared
+            .rls
+            .all_policies_for_database(tenant_id, ctx.database_id)
+            .is_empty();
+        let allow_cache_reuse = can_reuse_plan_cache(has_rls_policies);
         let sql_key = SqlKey {
             tenant_id,
             database_id,
             sql_text_hash: sql_hash,
             placeholder_types_hash: ph_hash,
+            rls_policy_version: rls_version,
+            role_set_hash,
         };
 
         // Recover the prior version set, verify it against current catalog
         // descriptors, then use the complete cache key only while current.
-        if let Some(stored_vs) = self.plan_cache.lookup_version_set(&sql_key) {
-            let shared = self.shared()?;
+        // Never reuse across callers when RLS inlines `$auth.*` literals.
+        if allow_cache_reuse && let Some(stored_vs) = self.plan_cache.lookup_version_set(&sql_key) {
             let catalog = shared.credentials.catalog();
-            let tenant_id = ctx.tenant_id.as_u64();
             // Read before reverify runs, not derived per-name inside it: both
             // pseudo-entries share one live tenant snapshot the same way the
             // real collection entries share one catalog snapshot.
@@ -65,7 +77,6 @@ impl Gateway {
                 crate::control::security::auth_fence::permission_view(&shared, ctx.tenant_id)
                     .await?
                     .tenant_version(tenant_id);
-            let rls_version = shared.rls.tenant_version(tenant_id);
             let ptree_key = permission_tree_version_key(tenant_id);
             let rls_key = rls_version_key(tenant_id);
             let current_vs = stored_vs.reverify(|name| {
@@ -101,6 +112,8 @@ impl Gateway {
                     database_id,
                     sql_text_hash: sql_hash,
                     placeholder_types_hash: ph_hash,
+                    rls_policy_version: rls_version,
+                    role_set_hash,
                     version_set: stored_vs.clone(),
                 };
                 if let Some(cached_plan) = self.plan_cache.get(&full_key) {
@@ -124,12 +137,16 @@ impl Gateway {
         // The side cache is skipped too: its entry is pruned only alongside the
         // plan entry it maps to, so storing one without a plan leaves an orphan
         // that survives every DDL invalidation and buys no hit.
-        if cacheable {
+        // Plans built under active RLS likewise skip caching so `$auth.*`
+        // literals cannot leak across actors.
+        if cacheable && allow_cache_reuse {
             let actual_key = PlanCacheKey {
                 tenant_id,
                 database_id,
                 sql_text_hash: sql_hash,
                 placeholder_types_hash: ph_hash,
+                rls_policy_version: rls_version,
+                role_set_hash,
                 version_set: actual_vs.clone(),
             };
             self.plan_cache

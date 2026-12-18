@@ -376,4 +376,10 @@ pub struct TextFields {
     /// `valid_from_ms` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_until_ms: Option<i64>,
+
+    // ── Per-request auth ─────────────────────────────────────
+    /// Optional per-request authentication token (e.g. short-lived ES256 JWS),
+    /// capped at 4096 bytes on decode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_auth: Option<String>,
 }

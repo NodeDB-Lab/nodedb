@@ -185,16 +185,34 @@ pub struct RevocationIndexState {
 pub struct RevocationIndexHandle {
     state: Arc<RwLock<RevocationIndexState>>,
     poll_secs: u64,
+    stale_threshold_secs: u64,
     fail_closed: bool,
 }
 
 impl RevocationIndexHandle {
     pub fn new(poll_secs: u64, fail_closed: bool) -> Self {
+        Self::with_stale_threshold(poll_secs, fail_closed, poll_secs.saturating_mul(2))
+    }
+
+    pub fn with_stale_threshold(
+        poll_secs: u64,
+        fail_closed: bool,
+        stale_threshold_secs: u64,
+    ) -> Self {
         Self {
             state: Arc::new(RwLock::new(RevocationIndexState::default())),
             poll_secs,
+            stale_threshold_secs,
             fail_closed,
         }
+    }
+
+    pub fn poll_secs(&self) -> u64 {
+        self.poll_secs
+    }
+
+    pub fn stale_threshold_secs(&self) -> u64 {
+        self.stale_threshold_secs
     }
 
     /// Absorb a page, record `last_success = now`, and reset `failed_polls`.
@@ -231,9 +249,8 @@ impl RevocationIndexHandle {
             if guard.index.as_of().is_none() {
                 return Err(JwtError::RevocationUnavailable);
             }
-            let stale_window = Duration::seconds(
-                i64::try_from(self.poll_secs.saturating_mul(2)).unwrap_or(i64::MAX),
-            );
+            let stale_window =
+                Duration::seconds(i64::try_from(self.stale_threshold_secs).unwrap_or(i64::MAX));
             let is_stale = match guard.last_success {
                 Some(last) => now.signed_duration_since(last) >= stale_window,
                 None => true,
@@ -481,6 +498,53 @@ mod tests {
         assert_eq!(
             fail_closed.check_active(Some("j2"), None, "alice", 500, ts(1_131)),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn fail_closed_uses_decoupled_stale_threshold_secs() {
+        let handle = RevocationIndexHandle::with_stale_threshold(2, true, 15);
+        assert_eq!(handle.poll_secs(), 2);
+        assert_eq!(handle.stale_threshold_secs(), 15);
+
+        handle.apply_at(
+            feed(
+                1_000,
+                vec![entry(
+                    RevocationScope::Token {
+                        jti: "revoked-jti".into(),
+                    },
+                    1_000,
+                    2_000,
+                )],
+                true,
+            ),
+            ts(1_000),
+        );
+
+        // At 5s (> poll_secs * 2 = 4s, < stale_threshold_secs = 15s), cached
+        // revocations remain active and clean tokens still pass.
+        assert_eq!(
+            handle.check_active(Some("clean-jti"), None, "alice", 500, ts(1_005)),
+            Ok(())
+        );
+        assert_eq!(
+            handle.check_active(Some("revoked-jti"), None, "alice", 500, ts(1_005)),
+            Err(JwtError::Revoked)
+        );
+        assert_eq!(
+            handle.check_active(Some("clean-jti"), None, "alice", 500, ts(1_014)),
+            Ok(())
+        );
+
+        // At >= 15s, fail-closed rejects as RevocationUnavailable.
+        assert_eq!(
+            handle.check_active(Some("clean-jti"), None, "alice", 500, ts(1_015)),
+            Err(JwtError::RevocationUnavailable)
+        );
+        assert_eq!(
+            handle.check_active(Some("revoked-jti"), None, "alice", 500, ts(1_016)),
+            Err(JwtError::RevocationUnavailable)
         );
     }
 }

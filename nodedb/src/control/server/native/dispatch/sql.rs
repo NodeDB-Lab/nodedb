@@ -187,9 +187,12 @@ async fn handle_sql_inner(
         return resp(error_to_native(seq, &e));
     }
 
-    // DataFusion planning + dispatch. The streaming fast path (when
-    // `allow_stream`) can return a `SqlStream`; otherwise this collapses to a
-    // single materialized `NativeResponse`.
+    // DataFusion planning + dispatch. Bound params were inlined above and RLS
+    // substitutes `$auth.*` literals per request inside `execute_planned`, so
+    // `execute_planned` never reuses a cached plan across actors when RLS is
+    // active. The streaming fast path (when `allow_stream`) can return a
+    // `SqlStream`; otherwise this collapses to a single materialized
+    // `NativeResponse`.
     let _request = ctx.state.tenant_request_guard(ctx.tenant_id());
     let outcome = execute_planned(ctx, seq, sql_trimmed, database_id, allow_stream).await;
 

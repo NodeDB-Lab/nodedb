@@ -319,6 +319,16 @@ impl<'a> zerompk::FromMessagePack<'a> for TextFields {
                 FID_EDGE_ID => {
                     out.edge_id = Some(reader.read_string()?.into_owned());
                 }
+                FID_REQUEST_AUTH => {
+                    let s = reader.read_string()?;
+                    if s.len() > 4096 {
+                        return Err(zerompk::Error::IoError(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("request_auth exceeds 4096-byte limit ({} bytes)", s.len()),
+                        )));
+                    }
+                    out.request_auth = Some(s.into_owned());
+                }
                 // A field ID the encoder never writes is a malformed frame.
                 unknown => {
                     return Err(zerompk::Error::UnknownKey(format!(
@@ -625,5 +635,43 @@ mod tests {
         };
         let decoded = roundtrip(&tf);
         assert_eq!(decoded.edge_labels, Some(Vec::new()));
+    }
+
+    #[test]
+    fn request_auth_roundtrip_and_4k_limit() {
+        let token = ["eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1MSJ9", "sig"].join(".");
+        let tf = TextFields {
+            request_auth: Some(token.clone()),
+            ..Default::default()
+        };
+        let decoded = roundtrip(&tf);
+        assert_eq!(decoded.request_auth.as_deref(), Some(token.as_str()));
+
+        // Exactly 4096 bytes succeeds.
+        let at_limit = "a".repeat(4096);
+        let tf_limit = TextFields {
+            request_auth: Some(at_limit.clone()),
+            ..Default::default()
+        };
+        let decoded_limit = roundtrip(&tf_limit);
+        assert_eq!(
+            decoded_limit.request_auth.as_deref(),
+            Some(at_limit.as_str())
+        );
+
+        // 4097 bytes is rejected on decode.
+        let over_limit = "a".repeat(4097);
+        let tf_over = TextFields {
+            request_auth: Some(over_limit),
+            ..Default::default()
+        };
+        let bytes = zerompk::to_msgpack_vec(&tf_over).expect("encode TextFields");
+        let err = zerompk::from_msgpack::<TextFields>(&bytes)
+            .expect_err("request_auth > 4096 bytes must be rejected");
+
+        assert!(
+            matches!(err, zerompk::Error::IoError(_)),
+            "expected IoError, got {err:?}"
+        );
     }
 }

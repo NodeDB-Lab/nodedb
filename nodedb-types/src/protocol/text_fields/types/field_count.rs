@@ -303,6 +303,9 @@ impl TextFields {
         if self.edge_id.is_some() {
             n += 1;
         }
+        if self.request_auth.is_some() {
+            n += 1;
+        }
         n
     }
 }

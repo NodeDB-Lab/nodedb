@@ -378,6 +378,7 @@ pub fn validate_auth_refs(predicate: &RlsPredicate) -> crate::Result<()> {
         "username",
         "email",
         "tenant_id",
+        "tenant_key",
         "org_id",
         "org_ids",
         "roles",
@@ -526,6 +527,20 @@ mod tests {
                 op: CompareOp::Eq,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn tenant_key_parses_and_validates() {
+        let pred = parse_predicate("tenant_id = $auth.tenant_key").expect("parse tenant_key");
+        validate_auth_refs(&pred).expect("tenant_key must be a known $auth field");
+        assert!(matches!(
+            &pred,
+            RlsPredicate::Compare {
+                field,
+                op: CompareOp::Eq,
+                value: PredicateValue::AuthRef(auth_field),
+            } if field == "tenant_id" && auth_field == "tenant_key"
         ));
     }
 }

@@ -27,6 +27,10 @@ use super::{DispatchCtx, error_to_native};
 
 /// Plan SQL via DataFusion and dispatch tasks to the Data Plane.
 ///
+/// Planning runs fresh per request under `ctx.scope` (never sharing a cached
+/// plan when RLS inlines `$auth.*` literals, when bound params were inlined,
+/// or across different `(database_id, rls_policy_version, role_set_hash)`).
+///
 /// When `allow_stream` is set and the planned statement is an eligible
 /// autocommit, single-task, unordered multi-row SELECT, returns
 /// [`SqlOutcome::Stream`] for lazy frame emission. Every other case — writes,
@@ -295,3 +299,7 @@ pub(super) async fn mirror_confirmed(
         Err(error) => error_to_native(seq, &error),
     }
 }
+
+#[cfg(test)]
+#[path = "sql_planned_tests.rs"]
+mod tests;

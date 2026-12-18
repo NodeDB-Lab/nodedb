@@ -24,4 +24,22 @@ impl NativeClient {
             .execute_sql_with_params(query, params)
             .await)
     }
+
+    /// Execute a SQL query with bound parameters and an optional per-request
+    /// authentication token (`FID_REQUEST_AUTH = 99`).
+    ///
+    /// Does not alter the pool's handshake identity. Per-request assertion
+    /// failures return SQLSTATE `28000` (`AUTHENTICATION_FAILED`) and leave the healthy
+    /// pooled socket intact, while transport failures and pool-handshake
+    /// `AUTH_EXPIRED` errors are recovered via `with_pooled_conn!`.
+    pub async fn execute_sql_with_request_auth(
+        &self,
+        query: &str,
+        params: &[Value],
+        request_auth: Option<&str>,
+    ) -> NodeDbResult<QueryResult> {
+        with_pooled_conn!(self, |conn| conn
+            .execute_sql_with_params_and_auth(query, params, request_auth)
+            .await)
+    }
 }

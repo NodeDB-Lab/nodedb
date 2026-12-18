@@ -4,6 +4,7 @@
 
 mod auth;
 mod request;
+mod request_auth;
 mod run;
 mod session_chunk;
 mod session_stream;

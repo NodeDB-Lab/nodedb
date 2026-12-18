@@ -28,6 +28,8 @@ fn plan_cache_populated_on_execute_sql() {
         database_id: 0,
         sql_text_hash: hash_sql("SELECT * FROM users"),
         placeholder_types_hash: 0,
+        rls_policy_version: 0,
+        role_set_hash: 0,
         version_set: vs.clone(),
     };
 
@@ -63,6 +65,8 @@ fn two_phase_lookup_stores_and_retrieves_version_set() {
         database_id: 0,
         sql_text_hash: hash_sql("SELECT * FROM widgets"),
         placeholder_types_hash: 0,
+        rls_policy_version: 0,
+        role_set_hash: 0,
     };
 
     // Initially absent.
@@ -87,6 +91,8 @@ fn invalidate_descriptor_removes_side_cache_entry() {
         database_id: 0,
         sql_text_hash: hash_sql("GET widgets k"),
         placeholder_types_hash: 0,
+        rls_policy_version: 0,
+        role_set_hash: 0,
     };
     let vs = GatewayVersionSet::from_pairs(vec![("widgets".into(), 1)]);
 
@@ -96,6 +102,8 @@ fn invalidate_descriptor_removes_side_cache_entry() {
         database_id: 0,
         sql_text_hash: sql_key.sql_text_hash,
         placeholder_types_hash: sql_key.placeholder_types_hash,
+        rls_policy_version: 0,
+        role_set_hash: 0,
         version_set: vs.clone(),
     };
     cache.insert_version_set(sql_key.clone(), vs.clone());
@@ -148,6 +156,8 @@ fn two_phase_execute_sql_plan_fn_called_once_then_cache_hits() {
                 database_id: 0,
                 sql_text_hash: sql_hash,
                 placeholder_types_hash: ph_hash,
+                rls_policy_version: 0,
+                role_set_hash: 0,
             };
 
             // Phase 1: side cache.
@@ -161,6 +171,8 @@ fn two_phase_execute_sql_plan_fn_called_once_then_cache_hits() {
                         database_id: 0,
                         sql_text_hash: sql_hash,
                         placeholder_types_hash: ph_hash,
+                        rls_policy_version: 0,
+                        role_set_hash: 0,
                         version_set: stored_vs.clone(),
                     };
                     if cache.get(&full_key).is_some() {
@@ -177,6 +189,8 @@ fn two_phase_execute_sql_plan_fn_called_once_then_cache_hits() {
                 database_id: 0,
                 sql_text_hash: sql_hash,
                 placeholder_types_hash: ph_hash,
+                rls_policy_version: 0,
+                role_set_hash: 0,
                 version_set: vs.clone(),
             };
             cache.insert_version_set(sql_key, vs);

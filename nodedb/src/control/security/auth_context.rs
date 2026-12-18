@@ -143,6 +143,8 @@ pub struct AuthContext {
     pub email: Option<String>,
     /// Tenant this session belongs to.
     pub tenant_id: TenantId,
+    /// String tenant key (from JWT `tenant_key` claim, e.g. ULID/UUID text).
+    pub tenant_key: Option<String>,
     /// Current organization context (from JWT `org_id` or session SET).
     pub org_id: Option<String>,
     /// All organization memberships (from JWT `org_ids` array claim).
@@ -205,6 +207,12 @@ impl AuthContext {
             .get("email")
             .and_then(|v| v.as_str())
             .map(String::from);
+        let tenant_key = claims
+            .extra
+            .get("tenant_key")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let org_id = claims
             .extra
             .get("org_id")
@@ -212,7 +220,15 @@ impl AuthContext {
             .map(String::from);
         let org_ids = extract_string_array(&claims.extra, "org_ids");
         let groups = extract_string_array(&claims.extra, "groups");
-        let permissions = extract_string_array(&claims.extra, "permissions");
+        let mut permissions = extract_string_array(&claims.extra, "permissions");
+        if permissions.is_empty() {
+            permissions = extract_string_array(&claims.extra, "scopes");
+        }
+        if permissions.is_empty()
+            && let Some(scope_str) = claims.extra.get("scope").and_then(|v| v.as_str())
+        {
+            permissions = scope_str.split_whitespace().map(String::from).collect();
+        }
 
         let status = match claims.extra.get("status") {
             None => AuthStatus::Active,
@@ -266,6 +282,7 @@ impl AuthContext {
             username: identity.username.clone(),
             email,
             tenant_id: identity.tenant_id,
+            tenant_key,
             org_id,
             org_ids,
             is_superuser: identity.is_superuser(),
@@ -313,6 +330,7 @@ impl AuthContext {
             username: identity.username.clone(),
             email: None,
             tenant_id: identity.tenant_id,
+            tenant_key: None,
             org_id: None,
             org_ids: Vec::new(),
             is_superuser: identity.is_superuser(),
@@ -404,6 +422,11 @@ impl AuthContext {
                 .as_ref()
                 .map(|e| serde_json::Value::String(e.clone())),
             "tenant_id" => Some(serde_json::json!(self.tenant_id.as_u64())),
+            "tenant_key" => self
+                .tenant_key
+                .as_ref()
+                .filter(|k| !k.is_empty())
+                .map(|k| serde_json::Value::String(k.clone())),
             "org_id" => self
                 .org_id
                 .as_ref()
@@ -1072,6 +1095,7 @@ mod tests {
     fn from_jwt_populates_extended_fields() {
         let mut extra = HashMap::new();
         extra.insert("email".into(), serde_json::json!("alice@example.com"));
+        extra.insert("tenant_key".into(), serde_json::json!("01JTENANT_ACME"));
         extra.insert("org_id".into(), serde_json::json!("org_acme"));
         extra.insert(
             "org_ids".into(),
@@ -1110,6 +1134,11 @@ mod tests {
         assert_eq!(ctx.id, "42");
         assert_eq!(ctx.username, "alice");
         assert_eq!(ctx.email, Some("alice@example.com".into()));
+        assert_eq!(ctx.tenant_key, Some("01JTENANT_ACME".into()));
+        assert_eq!(
+            ctx.resolve_variable("tenant_key"),
+            Some(serde_json::Value::String("01JTENANT_ACME".into()))
+        );
         assert_eq!(ctx.org_id, Some("org_acme".into()));
         assert_eq!(ctx.org_ids, vec!["org_acme", "org_beta"]);
         assert_eq!(ctx.groups, vec!["engineering", "leads"]);
@@ -1117,5 +1146,35 @@ mod tests {
         assert_eq!(ctx.auth_time, Some(1_700_000_000));
         assert_eq!(ctx.metadata.get("plan"), Some(&"enterprise".into()));
         assert_eq!(ctx.metadata.get("region"), Some(&"us-west".into()));
+    }
+
+    #[test]
+    fn tenant_key_absent_or_empty_resolves_to_none() {
+        let ctx = AuthContext::from_identity(&test_identity(), "s_tk_none".into());
+        assert!(ctx.tenant_key.is_none());
+        assert_eq!(ctx.resolve_variable("tenant_key"), None);
+
+        let mut extra = HashMap::new();
+        extra.insert("tenant_key".into(), serde_json::json!(""));
+        let claims = JwtClaims {
+            sub: "alice".into(),
+            tenant_id: 1,
+            roles: vec!["readwrite".into()],
+            exp: 9_999_999_999,
+            nbf: 0,
+            iat: 1_700_000_000,
+            iss: "nodedb-auth".into(),
+            aud: vec!["nodedb".into()],
+            user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
+            is_superuser: false,
+            extra,
+        };
+        let empty_ctx =
+            AuthContext::from_verified_claims(&claims, &test_identity(), "s_tk_empty".into());
+        assert!(empty_ctx.tenant_key.is_none());
+        assert_eq!(empty_ctx.resolve_variable("tenant_key"), None);
     }
 }
