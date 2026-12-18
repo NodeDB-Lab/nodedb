@@ -6,7 +6,7 @@
 ///
 /// `SERIAL` yields `INT DEFAULT nextval('{collection}_{field}_seq')` and
 /// `BIGSERIAL` yields `BIGINT DEFAULT nextval(...)`. The sequence name matches
-/// the one `create_serial_sequences` materializes, so the column reads the
+/// the one `serial_sequence_entries` builds, so the column reads the
 /// sequence its own declaration created. Returns `None` for every other type.
 ///
 /// Trailing modifiers such as `PRIMARY KEY` follow the DEFAULT clause, where

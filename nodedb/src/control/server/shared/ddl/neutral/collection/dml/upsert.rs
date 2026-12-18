@@ -111,8 +111,9 @@ async fn upsert_parsed(
     // fires a row body, after its BEFORE bodies. Typeguards are enforced on
     // the Data Plane, on the body every write form stores.
     let catalog = state.credentials.catalog();
-    if let Ok(Some(coll_def)) =
-        catalog.get_collection(database_id, tenant_id.as_u64(), &parsed.coll_name)
+    if let Some(coll_def) = catalog
+        .get_collection(database_id, tenant_id.as_u64(), &parsed.coll_name)
+        .map_err(|e| DdlError::from_error_in_context("read collection metadata", &e))?
     {
         // Subquery CHECK constraints (Control Plane enforcement). Simple
         // CHECKs run on the Data Plane against the actual post-image.
@@ -326,6 +327,88 @@ mod tests {
                 ),
                 ("x".to_string(), nodedb_sql::types::SqlValue::Int(1)),
             ]
+        );
+    }
+
+    #[test]
+    fn upsert_sql_plans_mixed_case_keyword_and_space_collection_names() {
+        struct QuotedCatalog;
+        impl nodedb_sql::SqlCatalog for QuotedCatalog {
+            fn get_collection(
+                &self,
+                _: DatabaseId,
+                name: &str,
+            ) -> Result<Option<nodedb_sql::types::CollectionInfo>, nodedb_sql::SqlCatalogError>
+            {
+                if !matches!(name, "MixedCase" | "select" | "my coll" | "a\"b") {
+                    return Ok(None);
+                }
+                Ok(Some(nodedb_sql::types::CollectionInfo {
+                    name: name.into(),
+                    engine: nodedb_sql::types::EngineType::DocumentSchemaless,
+                    columns: Vec::new(),
+                    primary_key: Some("id".into()),
+                    has_auto_tier: false,
+                    indexes: Vec::new(),
+                    bitemporal: false,
+                    primary: nodedb_types::PrimaryEngine::Document,
+                    vector_primary: None,
+                    partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                    open_schema: nodedb_sql::types::CollectionInfo::open_schema_for(
+                        nodedb_sql::types::EngineType::DocumentSchemaless,
+                    ),
+                    text_indexes: None,
+                    vector_indexes: None,
+                }))
+            }
+        }
+
+        let (_dir, state) = test_state();
+        let identity = test_identity();
+        for (raw_token, expected_name) in [
+            ("\"MixedCase\"", "MixedCase"),
+            ("\"select\"", "select"),
+            ("\"my coll\"", "my coll"),
+        ] {
+            let parsed = super::parse_write_statement(
+                &state,
+                &identity,
+                DatabaseId::DEFAULT,
+                &format!("UPSERT INTO {raw_token} {{ id: 'r1', val: 7 }}"),
+                "UPSERT INTO ",
+            )
+            .expect("recognized")
+            .expect("parses");
+            assert_eq!(parsed.coll_name, expected_name);
+            let rows: Vec<HashMap<String, nodedb_types::Value>> =
+                parsed.rows.into_iter().map(|r| r.fields).collect();
+            let sqls = super::fields_to_upsert_sqls(&parsed.coll_name, &rows).expect("renders");
+            let plans = nodedb_sql::plan_sql(&sqls[0], &QuotedCatalog).expect("plans");
+            let nodedb_sql::types::SqlPlan::Upsert(ref up) = plans[0] else {
+                panic!("expected Upsert plan");
+            };
+            assert_eq!(up.collection, expected_name);
+        }
+
+        // A doubled quote inside a quoted name reaches the planner as one name,
+        // which the planner refuses as an invalid identifier.
+        let parsed = super::parse_write_statement(
+            &state,
+            &identity,
+            DatabaseId::DEFAULT,
+            "UPSERT INTO \"a\"\"b\" { id: 'r1', val: 7 }",
+            "UPSERT INTO ",
+        )
+        .expect("recognized")
+        .expect("parses");
+        assert_eq!(parsed.coll_name, "a\"b");
+        let rows: Vec<HashMap<String, nodedb_types::Value>> =
+            parsed.rows.into_iter().map(|r| r.fields).collect();
+        let sqls = super::fields_to_upsert_sqls(&parsed.coll_name, &rows).expect("renders");
+        let refusal = nodedb_sql::plan_sql(&sqls[0], &QuotedCatalog).expect_err("refused");
+        assert!(
+            matches!(refusal, nodedb_sql::SqlError::InvalidIdentifier { ref name, .. } if name == "a\"b"),
+            "{refusal:?}"
         );
     }
 }

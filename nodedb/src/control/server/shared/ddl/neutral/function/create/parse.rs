@@ -29,7 +29,7 @@ pub struct ParsedCreateFunction {
 /// ```
 pub fn parse_create_function(sql: &str) -> Result<ParsedCreateFunction, DdlError> {
     // Use shared header parser — SQL functions terminate return type at AS/volatility.
-    let header = parse_function_header(sql, &[" AS ", " IMMUTABLE ", " STABLE ", " VOLATILE "])?;
+    let header = parse_function_header(sql, &["AS", "IMMUTABLE", "STABLE", "VOLATILE"])?;
 
     let (volatility, body_part) = extract_volatility_and_body(&header.rest)?;
 
@@ -207,5 +207,14 @@ mod tests {
             err_msg.contains("side-effecting"),
             "error should reject side-effecting SQL, got: {err_msg}"
         );
+    }
+
+    #[test]
+    fn a_newline_before_as_does_not_move_the_body() {
+        let parsed =
+            parse_create_function("CREATE FUNCTION f(x INT) RETURNS INT\nAS SELECT x AS alias")
+                .unwrap();
+        assert_eq!(parsed.return_type, "INT");
+        assert_eq!(parsed.body_sql, "SELECT x AS alias");
     }
 }

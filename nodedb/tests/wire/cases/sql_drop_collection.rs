@@ -241,3 +241,58 @@ async fn drop_then_recreate_discards_predecessor_grouped_aggregates() {
         "empty replacement must not inherit predecessor groups: {replacement:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unauthorized_drop_collection_with_dependents_returns_42501_without_disclosure() {
+    let srv = TestServer::start().await;
+    let password = "drop-auth-secret-123";
+    srv.exec(&format!("CREATE USER drop_non_owner PASSWORD '{password}'"))
+        .await
+        .unwrap();
+    srv.exec("GRANT ROLE readwrite TO drop_non_owner")
+        .await
+        .unwrap();
+
+    srv.exec("CREATE COLLECTION protected_src (id TEXT PRIMARY KEY, val INTEGER)")
+        .await
+        .unwrap();
+    srv.exec(
+        "CREATE MATERIALIZED VIEW secret_dep_mv ON protected_src AS \
+         SELECT id, val FROM protected_src",
+    )
+    .await
+    .unwrap();
+
+    let (client, handle) = srv.connect_as("drop_non_owner", password).await.unwrap();
+
+    for sql in [
+        "DROP COLLECTION protected_src",
+        "DROP COLLECTION protected_src CASCADE",
+        "DROP COLLECTION protected_src PURGE",
+    ] {
+        let err = client
+            .simple_query(sql)
+            .await
+            .expect_err(&format!("{sql} must be denied for non-owner"));
+        let db_err = err.as_db_error().expect("pgwire DbError");
+        assert_eq!(
+            db_err.code().code(),
+            "42501",
+            "{sql} must fail with 42501, got {} ({})",
+            db_err.code().code(),
+            db_err.message()
+        );
+        assert!(
+            !db_err.message().contains("secret_dep_mv"),
+            "{sql} must not disclose dependent object name: {}",
+            db_err.message()
+        );
+    }
+
+    drop(client);
+    handle.abort();
+
+    // Authorized owner/superuser still receives 2BP01 naming the dependent.
+    srv.expect_error("DROP COLLECTION protected_src", "2BP01")
+        .await;
+}

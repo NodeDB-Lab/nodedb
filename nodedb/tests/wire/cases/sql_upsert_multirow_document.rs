@@ -139,3 +139,51 @@ async fn a_multi_row_schemaless_upsert_merges_fields() {
         .unwrap();
     assert_eq!(stored, vec!["b\t3\tkeep".to_string()]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn insert_and_upsert_preserve_quoted_special_collection_names() {
+    let server = TestServer::start().await;
+
+    for ident in ["\"MixedCase\"", "\"select\""] {
+        server
+            .exec(&format!("CREATE COLLECTION {ident}"))
+            .await
+            .unwrap_or_else(|e| panic!("CREATE COLLECTION {ident}: {e}"));
+
+        server
+            .exec(&format!("INSERT INTO {ident} {{ id: 'r1', n: 10 }}"))
+            .await
+            .unwrap_or_else(|e| panic!("object INSERT {ident}: {e}"));
+
+        server
+            .exec(&format!("INSERT INTO {ident} (id, n) VALUES ('r2', 20)"))
+            .await
+            .unwrap_or_else(|e| panic!("values INSERT {ident}: {e}"));
+
+        server
+            .exec(&format!(
+                "UPSERT INTO {ident} (id, n) VALUES ('r1', 11), ('r3', 30)"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("values UPSERT {ident}: {e}"));
+
+        server
+            .exec(&format!("UPSERT INTO {ident} {{ id: 'r2', n: 22 }}"))
+            .await
+            .unwrap_or_else(|e| panic!("object UPSERT {ident}: {e}"));
+
+        let rows = server
+            .query_text_joined(&format!("SELECT id, n FROM {ident} ORDER BY id"))
+            .await
+            .unwrap_or_else(|e| panic!("SELECT {ident}: {e}"));
+        assert_eq!(
+            rows,
+            vec![
+                "r1\t11".to_string(),
+                "r2\t22".to_string(),
+                "r3\t30".to_string(),
+            ],
+            "for collection {ident}"
+        );
+    }
+}

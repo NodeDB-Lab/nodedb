@@ -17,6 +17,7 @@ pub(super) struct CatalogTestFaults {
     pub(super) fail_next_user_counter_write: Arc<AtomicBool>,
     pub(super) fail_next_function_wasm_write: Arc<AtomicBool>,
     pub(super) fail_next_collection_write: Arc<AtomicBool>,
+    pub(super) fail_next_collection_read: Arc<AtomicBool>,
     pub(super) fail_next_surrogate_write: Arc<AtomicBool>,
     pub(super) fail_next_redo_snapshot_owed_write: Arc<AtomicBool>,
     /// Audit rows the DML position read decoded, so a test can tell a range
@@ -41,6 +42,14 @@ impl SystemCatalog {
     pub(crate) fn fail_next_collection_write_for_test(&self) {
         self.faults
             .fail_next_collection_write
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Make the next committed collection read raise, so a reader's error
+    /// path runs.
+    pub(crate) fn fail_next_collection_read_for_test(&self) {
+        self.faults
+            .fail_next_collection_read
             .store(true, Ordering::SeqCst);
     }
 

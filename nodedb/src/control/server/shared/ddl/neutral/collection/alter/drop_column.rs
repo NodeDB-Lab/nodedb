@@ -16,10 +16,10 @@ use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
 
 use super::strict_schema::{
-    load_strict_collection, persist_schema_change, remove_field, write_schema_back,
+    load_strict_collection, persist_schema_change_with, remove_field, write_schema_back,
 };
 use super::support::{err, status};
-use super::vector_model::drop_vector_model_row;
+use super::vector_model::vector_model_drop_entries;
 
 /// ALTER COLLECTION <name> DROP COLUMN <column_name>
 pub(super) async fn alter_collection_drop_column(
@@ -66,12 +66,12 @@ pub(super) async fn alter_collection_drop_column(
     let mut updated = coll;
     write_schema_back(&mut updated, schema)?;
     remove_field(&mut updated, column_name);
-    persist_schema_change(state, &updated).await?;
-
     // The embedding-model row is keyed by column name and outlives the column
     // otherwise. A re-added column then inherits the old dimensions and
     // `strict_dimensions`.
-    drop_vector_model_row(state, database_id, tenant_id.as_u64(), name, column_name).await?;
+    let companions =
+        vector_model_drop_entries(state, database_id, tenant_id.as_u64(), name, column_name)?;
+    persist_schema_change_with(state, &updated, companions).await?;
 
     state.audit_record(
         AuditEvent::AdminAction,

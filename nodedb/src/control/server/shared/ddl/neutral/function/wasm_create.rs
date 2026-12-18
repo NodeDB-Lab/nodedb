@@ -109,7 +109,7 @@ struct ParsedWasmCreate {
 /// Parse: CREATE [OR REPLACE] FUNCTION name(params) RETURNS type LANGUAGE WASM
 ///        [WITH (FUEL = N, MEMORY = N)] AS '<base64>'
 fn parse_wasm_create(sql: &str) -> Result<ParsedWasmCreate, DdlError> {
-    let header = parse_function_header(sql, &[" LANGUAGE "])?;
+    let header = parse_function_header(sql, &["LANGUAGE"])?;
 
     // rest starts with "LANGUAGE ..."
     let after_lang_kw = if header

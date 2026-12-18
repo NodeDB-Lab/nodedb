@@ -41,8 +41,9 @@ pub fn source_descriptors(
 }
 
 /// Refuse the move when the target already holds an array a source array
-/// will land on. The rekey renames each store into the target key, so that
-/// key must be free.
+/// will land on, or a collection, aggregate or view under a source array's
+/// name. The rekey renames each store into the target key, so that key must
+/// be free, and arrays share one relation namespace with those objects.
 pub fn preflight(
     catalog: &SystemCatalog,
     source_db_id: DatabaseId,
@@ -67,6 +68,43 @@ pub fn preflight(
             return Err(failed(format!(
                 "array '{}' exists in both the source database and target database \
                  '{target_db_name}'; drop one of them before the move",
+                array.name
+            )));
+        }
+        let (database, tenant_id) = (target_db_id.as_u64(), tenant.as_u64());
+        let held_by =
+            |lookup: crate::Result<bool>, kind: &str| -> Result<Option<String>, NodeDbError> {
+                lookup
+                    .map(|held| held.then(|| kind.to_owned()))
+                    .map_err(|e| {
+                        failed(format!(
+                            "catalog lookup for relation '{}' in target failed: {e}",
+                            array.name
+                        ))
+                    })
+            };
+        let holder = held_by(
+            catalog
+                .get_collection(target_db_id, tenant_id, &array.name)
+                .map(|found| found.is_some()),
+            "collection",
+        )?
+        .or(held_by(
+            catalog
+                .get_continuous_aggregate(database, tenant_id, &array.name)
+                .map(|found| found.is_some()),
+            "continuous aggregate",
+        )?)
+        .or(held_by(
+            catalog
+                .get_materialized_view(database, tenant_id, &array.name)
+                .map(|found| found.is_some()),
+            "materialized view",
+        )?);
+        if let Some(kind) = holder {
+            return Err(failed(format!(
+                "array '{}' in the source database has the name of a {kind} in target \
+                 database '{target_db_name}'; rename or drop one of them before the move",
                 array.name
             )));
         }
@@ -186,5 +224,24 @@ mod tests {
 
         catalog.put_array(&array(tgt, "grid")).expect("seed");
         assert!(preflight(&catalog, src, tgt, "t", "tgt").is_err());
+    }
+
+    #[test]
+    fn preflight_refuses_a_target_collection_with_a_source_array_name() {
+        let (_dir, catalog) = catalog();
+        let (src, tgt) = (DatabaseId::new(10), DatabaseId::new(11));
+        catalog.put_array(&array(src, "grid")).expect("seed");
+        let mut collection = crate::control::security::catalog::StoredCollection::stamped_for_test(
+            5, "grid", "admin",
+        );
+        for is_active in [true, false] {
+            collection.is_active = is_active;
+            catalog.put_collection(tgt, &collection).expect("seed");
+            assert!(
+                preflight(&catalog, src, tgt, "t", "tgt").is_err(),
+                "a target collection named like a source array refuses the move \
+                 (active: {is_active})"
+            );
+        }
     }
 }

@@ -14,11 +14,12 @@ use std::collections::HashMap;
 
 use nodedb_sql::parser::preprocess::lex::{
     find_ascii_case_insensitive, find_ascii_case_insensitive_from,
+    keyword_position_outside_literals,
 };
 use nodedb_types::{DatabaseId, strip_prefix_ascii_case_insensitive};
 
 use super::with_ast::{
-    extract_with_collection, extract_with_insert_fields, extract_with_update_fields,
+    extract_with_collection, extract_with_insert_rows, extract_with_update_fields,
     extract_with_where_id,
 };
 
@@ -27,6 +28,7 @@ use crate::control::security::auth_context::AuthContext;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::server::shared::authorization::authorize_collection;
 use crate::control::server::shared::ddl::result::DdlError;
+use crate::control::server::shared::ddl::sql_split::{leading_value_tuples, split_values};
 use crate::control::state::SharedState;
 use crate::control::trigger::statement_txn::fires_joined_body;
 use crate::control::trigger::{DmlEvent, TriggerScope};
@@ -87,9 +89,11 @@ pub async fn enforce_statement_checks(
     }
 
     let catalog = state.credentials.catalog();
-    let coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &coll_name) {
-        Ok(Some(c)) => c,
-        _ => return Ok(()),
+    let Some(coll) = catalog
+        .get_collection(database_id, tenant_id.as_u64(), &coll_name)
+        .map_err(|e| DdlError::from_error_in_context("read collection metadata", &e))?
+    else {
+        return Ok(());
     };
     if !coll.check_constraints.iter().any(|c| c.has_subquery) {
         return Ok(());
@@ -106,49 +110,50 @@ pub async fn enforce_statement_checks(
         .with_current_database(current_database);
     let crs = crate::control::crs_context::crs_context_for(state);
 
-    let mut fields = if is_insert {
-        extract_insert_fields_with_session(sql, Some((&crs, &session)))
-            .map_err(|e| DdlError::new("42601", e))?
+    let rows = if is_insert {
+        extract_insert_rows(sql, Some((&crs, &session))).map_err(|e| DdlError::new("42601", e))?
     } else {
-        extract_update_fields_with_session(sql, Some((&crs, &session)))
-            .map_err(|e| DdlError::new("42601", e))?
+        let mut fields = extract_update_fields_with_session(sql, Some((&crs, &session)))
+            .map_err(|e| DdlError::new("42601", e))?;
+        // Merge SET values over the current row for cross-field CHECK.
+        if !fields.is_empty()
+            && let Some(doc_id) = extract_where_id_with_session(sql, Some((&crs, &session)))
+        {
+            let old = crate::control::trigger::dml_hook::fetch_old_row(
+                state,
+                identity,
+                database_id,
+                auth,
+                &nodedb_types::QualifiedCollection::new(database_id, &coll_name),
+                &doc_id,
+                txn_id,
+            )
+            .await
+            .map_err(|error| {
+                let (_, sqlstate, message) =
+                    crate::control::server::pgwire::types::error_to_sqlstate(&error);
+                DdlError::new(sqlstate, message)
+            })?;
+            let mut merged = old;
+            for (k, v) in &fields {
+                merged.insert(k.clone(), v.clone());
+            }
+            fields = merged;
+        }
+        vec![fields]
     };
-    if fields.is_empty() {
-        return Ok(());
-    }
 
-    // For UPDATE: merge SET values over the current row for cross-field CHECK.
-    if !is_insert && let Some(doc_id) = extract_where_id_with_session(sql, Some((&crs, &session))) {
-        let old = crate::control::trigger::dml_hook::fetch_old_row(
+    for fields in rows.iter().filter(|fields| !fields.is_empty()) {
+        enforce_check_constraints(
             state,
             identity,
             database_id,
-            auth,
-            &nodedb_types::QualifiedCollection::new(database_id, &coll_name),
-            &doc_id,
-            txn_id,
+            &coll.check_constraints,
+            fields,
         )
-        .await
-        .map_err(|error| {
-            let (_, sqlstate, message) =
-                crate::control::server::pgwire::types::error_to_sqlstate(&error);
-            DdlError::new(sqlstate, message)
-        })?;
-        let mut merged = old;
-        for (k, v) in &fields {
-            merged.insert(k.clone(), v.clone());
-        }
-        fields = merged;
+        .await?;
     }
-
-    enforce_check_constraints(
-        state,
-        identity,
-        database_id,
-        &coll.check_constraints,
-        &fields,
-    )
-    .await
+    Ok(())
 }
 
 /// Validate the enum-typed column values of the INSERT or UPDATE in `sql`
@@ -165,36 +170,40 @@ pub fn enforce_statement_enum_labels(
     };
 
     let catalog = state.credentials.catalog();
-    let coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &coll_name) {
-        Ok(Some(c)) => c,
-        _ => return Ok(()),
+    let Some(coll) = catalog
+        .get_collection(database_id, tenant_id.as_u64(), &coll_name)
+        .map_err(|e| DdlError::from_error_in_context("read collection metadata", &e))?
+    else {
+        return Ok(());
     };
     // Quick path: no user-defined types means nothing to validate.
     if coll.fields.is_empty() {
         return Ok(());
     }
 
-    let fields = if is_insert {
-        extract_insert_fields(sql)
+    let rows = if is_insert {
+        extract_insert_rows(sql, None)
     } else {
-        extract_update_fields(sql)
+        extract_update_fields(sql).map(|fields| vec![fields])
     };
     // Unparseable text is the planner's to refuse.
-    let Ok(fields) = fields else {
+    let Ok(rows) = rows else {
         return Ok(());
     };
 
-    for (field_name, type_name) in &coll.fields {
-        let Some(nodedb_types::Value::String(label)) = fields.get(field_name.as_str()) else {
-            continue;
-        };
-        if let Err(msg) = state.custom_type_registry.validate_enum_label(
-            database_id.as_u64(),
-            tenant_id.as_u64(),
-            type_name,
-            label,
-        ) {
-            return Err(DdlError::new("22P02", msg));
+    for fields in &rows {
+        for (field_name, type_name) in &coll.fields {
+            let Some(nodedb_types::Value::String(label)) = fields.get(field_name.as_str()) else {
+                continue;
+            };
+            if let Err(msg) = state.custom_type_registry.validate_enum_label(
+                database_id.as_u64(),
+                tenant_id.as_u64(),
+                type_name,
+                label,
+            ) {
+                return Err(DdlError::new("22P02", msg));
+            }
         }
     }
     Ok(())
@@ -220,69 +229,53 @@ pub(super) fn extract_collection_from_sql(sql: &str) -> Option<(String, bool)> {
     }
 }
 
+/// The first row of [`extract_insert_rows`].
+#[cfg(test)]
 fn extract_insert_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Value>, String> {
-    extract_insert_fields_with_session(sql, None)
+    extract_insert_rows(sql, None).map(|rows| rows.into_iter().next().unwrap_or_default())
 }
 
-/// Extract column/value pairs from `INSERT INTO x (col1, col2) VALUES (val1, val2)`.
-fn extract_insert_fields_with_session(
+/// The column/value pairs of every row of
+/// `INSERT INTO x (col1, col2) VALUES (val1, val2), ...`.
+fn extract_insert_rows(
     sql: &str,
     session_ctx: Option<(&nodedb_crs::CrsContext<'_>, &nodedb_sql::SessionEvalContext)>,
-) -> Result<HashMap<String, nodedb_types::Value>, String> {
-    if let Some(fields) = extract_with_insert_fields(sql) {
-        return Ok(fields);
+) -> Result<Vec<HashMap<String, nodedb_types::Value>>, String> {
+    if let Some(rows) = extract_with_insert_rows(sql) {
+        return Ok(rows);
     }
-    let cols_start = sql.find('(').ok_or_else(|| {
-        let preview: String = sql.chars().take(60).collect();
-        format!("missing '(' in INSERT: {preview}")
-    })?;
-    let cols_end = sql[cols_start + 1..]
-        .find(')')
-        .map(|p| cols_start + 1 + p)
-        .ok_or_else(|| "missing ')' after column list in INSERT".to_string())?;
-    let cols: Vec<&str> = sql[cols_start + 1..cols_end]
-        .split(',')
-        .map(|s| s.trim())
-        .collect();
-
-    let values_pos = find_ascii_case_insensitive(sql, "VALUES")
-        .ok_or_else(|| "missing VALUES keyword in INSERT".to_string())?
-        + 6;
-    let vals_start = sql[values_pos..]
+    let preview = || sql.chars().take(60).collect::<String>();
+    // A keyword, parenthesis or comma inside a literal or comment is text.
+    let values_pos = keyword_position_outside_literals(sql, "VALUES")
+        .ok_or_else(|| format!("missing VALUES keyword in INSERT: {}", preview()))?;
+    let head = &sql[..values_pos];
+    let cols_start = head
         .find('(')
-        .map(|p| values_pos + p + 1)
-        .ok_or_else(|| "missing '(' after VALUES in INSERT".to_string())?;
+        .ok_or_else(|| format!("missing '(' in INSERT: {}", preview()))?;
+    let cols_end = head
+        .rfind(')')
+        .filter(|end| *end > cols_start)
+        .ok_or_else(|| "missing ')' after column list in INSERT".to_string())?;
+    let cols = split_values(&head[cols_start + 1..cols_end])?;
 
-    let mut depth = 1i32;
-    let mut vals_end = vals_start;
-    for (i, ch) in sql[vals_start..].char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    vals_end = vals_start + i;
-                    break;
-                }
-            }
-            _ => {}
+    let body = sql[values_pos + "VALUES".len()..]
+        .trim_end()
+        .trim_end_matches(';');
+    let mut rows = Vec::new();
+    for tuple in leading_value_tuples(body)? {
+        let values = split_values(tuple)?;
+        let mut fields = HashMap::new();
+        for (col, value) in cols.iter().zip(&values) {
+            let name = col
+                .trim()
+                .trim_matches('"')
+                .trim_matches('`')
+                .to_lowercase();
+            fields.insert(name, parse_check_value(value.trim(), session_ctx));
         }
+        rows.push(fields);
     }
-    if depth != 0 {
-        return Err("unmatched parentheses in VALUES clause".to_string());
-    }
-
-    let vals = split_top_level_commas(&sql[vals_start..vals_end]);
-    let mut fields = HashMap::new();
-    for (i, col) in cols.iter().enumerate() {
-        if let Some(val_str) = vals.get(i) {
-            let col_name = col.trim_matches('"').trim_matches('`').to_lowercase();
-            let val = parse_check_value(val_str.trim(), session_ctx);
-            fields.insert(col_name, val);
-        }
-    }
-
-    Ok(fields)
+    Ok(rows)
 }
 
 fn extract_update_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Value>, String> {
@@ -297,11 +290,12 @@ fn extract_update_fields_with_session(
     if let Some(fields) = extract_with_update_fields(sql) {
         return Ok(fields);
     }
-    let set_pos = find_ascii_case_insensitive(sql, " SET ")
+    let set_pos = keyword_position_outside_literals(sql, "SET")
         .ok_or_else(|| "missing SET keyword in UPDATE".to_string())?
-        + 5;
+        + "SET".len();
 
-    let where_pos = find_ascii_case_insensitive_from(sql, " WHERE ", set_pos).unwrap_or(sql.len());
+    let where_pos = keyword_position_outside_literals(&sql[set_pos..], "WHERE")
+        .map_or(sql.len(), |at| set_pos + at);
     let assignments_str = &sql[set_pos..where_pos];
 
     let mut fields = HashMap::new();
@@ -564,5 +558,23 @@ mod tests {
         );
         assert_eq!(fields.get("n"), Some(&nodedb_types::Value::Integer(6)));
         assert_eq!(extract_where_id(sql), Some("o1".to_string()));
+    }
+
+    #[test]
+    fn insert_rows_are_read_past_quoted_structure() {
+        let rows = extract_insert_rows(
+            "INSERT INTO t (a, b) VALUES ('a)', 'x'), ('(', 'VALUES') ON CONFLICT DO NOTHING",
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].get("b"),
+            Some(&nodedb_types::Value::String("x".into()))
+        );
+        assert_eq!(
+            rows[1].get("a"),
+            Some(&nodedb_types::Value::String("(".into()))
+        );
     }
 }

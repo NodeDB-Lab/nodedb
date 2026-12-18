@@ -10,7 +10,7 @@ use nodedb_sql::parser::preprocess::value_to_sql_literal;
 /// identifiers are the SQL standard form; embedded double quotes are
 /// escaped by doubling.
 fn quote_column_identifier(key: &str) -> String {
-    format!("\"{}\"", key.replace('"', "\"\""))
+    ::nodedb_types::quote_ident(key)
 }
 
 /// Build a SQL INSERT statement from field map.
@@ -102,7 +102,7 @@ fn fields_to_write_sql(
 
     Ok(format!(
         "{keyword} {} ({}) VALUES {}",
-        collection,
+        ::nodedb_types::quote_ident(collection),
         cols.join(", "),
         tuples.join(", ")
     ))
@@ -193,7 +193,7 @@ mod tests {
         let sqls = fields_to_upsert_sqls("t", &[first, second]).expect("renders");
         assert_eq!(sqls.len(), 1);
         assert!(
-            sqls[0].starts_with("UPSERT INTO t (\"id\", \"n\") VALUES ("),
+            sqls[0].starts_with("UPSERT INTO \"t\" (\"id\", \"n\") VALUES ("),
             "{}",
             sqls[0]
         );
@@ -217,6 +217,29 @@ mod tests {
             assert!(!sqls[1].contains("NULL"), "{}", sqls[1]);
             assert!(!sqls[1].contains("\"n\""), "{}", sqls[1]);
             assert!(sqls[2].contains("\"n\""), "{}", sqls[2]);
+        }
+    }
+
+    #[test]
+    fn write_sql_quotes_special_collection_names() {
+        let fields = one_field("n", nodedb_types::Value::Integer(1));
+        for (coll, expected_prefix) in [
+            ("MixedCase", "INSERT INTO \"MixedCase\" ("),
+            ("select", "INSERT INTO \"select\" ("),
+            ("my coll", "INSERT INTO \"my coll\" ("),
+            ("a\"b", "INSERT INTO \"a\"\"b\" ("),
+        ] {
+            let insert_sql = fields_to_insert_sql(coll, &fields).expect("insert renders");
+            assert!(
+                insert_sql.starts_with(expected_prefix),
+                "collection={coll}, got={insert_sql}"
+            );
+            let upsert_sql = &fields_to_upsert_sqls(coll, std::slice::from_ref(&fields))
+                .expect("upsert renders")[0];
+            assert!(
+                upsert_sql.starts_with(&expected_prefix.replacen("INSERT INTO", "UPSERT INTO", 1)),
+                "collection={coll}, got={upsert_sql}"
+            );
         }
     }
 }

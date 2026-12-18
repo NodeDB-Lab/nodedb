@@ -144,6 +144,27 @@ fn entry_for(
                     detail: format!("CREATE ARRAY {}: already exists", array_id.name),
                 });
             }
+            // Arrays share the relation namespace, and bind surrogates in a
+            // scope keyed by name. A dropped collection keeps its name until
+            // it is purged, so UNDROP never meets an array in its place.
+            if catalog
+                .get_collection(database_id, tenant_id.as_u64(), &array_id.name)?
+                .is_some()
+                || catalog
+                    .get_continuous_aggregate(
+                        database_id.as_u64(),
+                        tenant_id.as_u64(),
+                        &array_id.name,
+                    )?
+                    .is_some()
+            {
+                return Err(crate::Error::PlanError {
+                    detail: format!(
+                        "CREATE ARRAY {}: a relation with this name already exists",
+                        array_id.name
+                    ),
+                });
+            }
             Ok(CatalogEntry::PutArray(Box::new(ArrayCatalogEntry {
                 array_id: array_id.clone(),
                 name: array_id.name.clone(),
@@ -306,6 +327,22 @@ mod tests {
         );
         assert!(refuse_name_under_redaction(&store, &array(DatabaseId::DEFAULT, "other")).is_ok());
         assert!(refuse_name_under_redaction(&store, &array(DatabaseId::new(7), "grid")).is_ok());
+    }
+
+    #[test]
+    fn a_collection_name_refuses_an_array_even_once_dropped() {
+        let (store, _tmp) = catalog();
+        let catalog = store.catalog();
+        let mut collection = crate::control::security::catalog::StoredCollection::stamped_for_test(
+            1, "grid", "admin",
+        );
+        for is_active in [true, false] {
+            collection.is_active = is_active;
+            catalog
+                .put_collection(DatabaseId::DEFAULT, &collection)
+                .expect("put collection");
+            assert!(entry(catalog, &open_plan("grid")).is_err(), "{is_active}");
+        }
     }
 
     #[test]
