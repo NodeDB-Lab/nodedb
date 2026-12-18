@@ -191,6 +191,7 @@ async fn http_gateway_migration_cross_node_query() {
                 &ctx,
                 get_sql,
                 &[],
+                &[],
                 || {
                     Ok(LoweredPlan::cacheable(PhysicalPlan::Kv(KvOp::Get {
                         collection: QualifiedCollection::new(
