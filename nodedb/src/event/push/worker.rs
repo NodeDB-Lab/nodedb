@@ -17,7 +17,7 @@ use super::fcm_validate::{
     DEFAULT_TTL_SECS, DeliveryOutcome, FcmSendRequest, FcmTarget, PushPriority,
     build_fcm_v1_payload_bytes,
 };
-use super::store_ops::now_unix_ms;
+use super::store_ops::{DeliveryStatusUpdate, now_unix_ms};
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 use tokio::sync::watch;
@@ -43,6 +43,7 @@ pub struct ResolvedPushTarget {
     pub target_key: String,
     pub user_id: Option<String>,
     pub device_id: Option<String>,
+    pub platform: Option<String>,
     pub target: FcmTarget,
 }
 
@@ -118,6 +119,15 @@ impl PushOutboxItem {
     }
 }
 
+/// Parse push priority case-insensitively (`"normal"` vs default `"high"`).
+pub fn parse_priority(raw: &str) -> PushPriority {
+    if raw.trim().eq_ignore_ascii_case("normal") {
+        PushPriority::Normal
+    } else {
+        PushPriority::High
+    }
+}
+
 /// Bounded exponential backoff combined with server `Retry-After` if present.
 pub fn compute_retry_delay_ms(attempts: u32, retry_after: Option<Duration>) -> u64 {
     let shift = attempts.saturating_sub(1).min(16);
@@ -185,7 +195,7 @@ pub trait PushDispatchSink: Send + Sync {
         access_token: &str,
         req: &FcmSendRequest,
     ) -> impl Future<Output = Result<DeliveryOutcome, PushError>> + Send;
-    fn record_status(&self, outbox_id: &str, target_key: &str, status: &str, error: Option<&str>);
+    fn record_status(&self, update: &DeliveryStatusUpdate<'_>);
     fn record_provider_ok(&self, database_id: DatabaseId, tenant_id: u64, at_ms: i64);
     fn record_provider_error(&self, database_id: DatabaseId, tenant_id: u64, error: String);
     fn invalidate_device(&self, device_id: &str);
@@ -212,9 +222,23 @@ pub async fn dispatch_outbox_item<S: PushDispatchSink>(
 ) -> Result<Vec<TargetDispatchResult>, PushError> {
     let mut results = Vec::with_capacity(item.targets.len());
     for target in &item.targets {
-        // Validate payload before acquiring permits or hitting OAuth/network.
+        // Validate payload per target before acquiring permits or hitting OAuth/network.
         let req = item.to_send_request(target.target.clone());
-        build_fcm_v1_payload_bytes(&req)?;
+        if let Err(err) = build_fcm_v1_payload_bytes(&req) {
+            let msg = err.to_string();
+            sink.record_status(&DeliveryStatusUpdate {
+                outbox_id: &item.outbox_id,
+                target_key: &target.target_key,
+                user_id: target.user_id.as_deref(),
+                platform: target.platform.as_deref(),
+                status: "failed",
+                fcm_message_id: None,
+                error_code: Some(&msg),
+                attempts: 0,
+            });
+            results.push(TargetDispatchResult::FailedPermanent);
+            continue;
+        }
 
         if sink.is_already_sent(&item.outbox_id, &target.target_key) {
             results.push(TargetDispatchResult::SkippedAlreadySent);
@@ -240,12 +264,24 @@ pub async fn handle_single_target<S: PushDispatchSink>(
     now_ms: u64,
 ) -> TargetDispatchResult {
     let db_id = DatabaseId::new(item.database_id);
+    let record = |status: &str, msg_id: Option<&str>, error_code: Option<&str>| {
+        sink.record_status(&DeliveryStatusUpdate {
+            outbox_id: &item.outbox_id,
+            target_key: &target.target_key,
+            user_id: target.user_id.as_deref(),
+            platform: target.platform.as_deref(),
+            status,
+            fcm_message_id: msg_id,
+            error_code,
+            attempts,
+        });
+    };
     let token = match sink.get_oauth_token(db_id, item.tenant_id).await {
         Ok(tok) => tok,
         Err(err) => {
             let msg = err.to_string();
             sink.record_provider_error(db_id, item.tenant_id, msg.clone());
-            sink.record_status(&item.outbox_id, &target.target_key, "failed", Some(&msg));
+            record("failed", None, Some(&msg));
             sink.enqueue_dlq(item.to_queue_entry(target, msg, attempts, now_ms, now_ms));
             return TargetDispatchResult::DeadLettered;
         }
@@ -256,7 +292,7 @@ pub async fn handle_single_target<S: PushDispatchSink>(
         Err(err) => {
             let msg = err.to_string();
             sink.record_provider_error(db_id, item.tenant_id, msg.clone());
-            sink.record_status(&item.outbox_id, &target.target_key, "failed", Some(&msg));
+            record("failed", None, Some(&msg));
             return TargetDispatchResult::FailedPermanent;
         }
     };
@@ -271,12 +307,7 @@ pub async fn handle_single_target<S: PushDispatchSink>(
                     Err(err) => {
                         let msg = err.to_string();
                         sink.record_provider_error(db_id, item.tenant_id, msg.clone());
-                        sink.record_status(
-                            &item.outbox_id,
-                            &target.target_key,
-                            "failed",
-                            Some(&msg),
-                        );
+                        record("failed", None, Some(&msg));
                         return TargetDispatchResult::FailedPermanent;
                     }
                 };
@@ -291,41 +322,26 @@ pub async fn handle_single_target<S: PushDispatchSink>(
     }
 
     match outcome {
-        DeliveryOutcome::Sent { .. } => {
+        DeliveryOutcome::Sent { message_id } => {
             sink.record_provider_ok(db_id, item.tenant_id, now_ms as i64);
-            sink.record_status(&item.outbox_id, &target.target_key, "sent", None);
+            record("sent", Some(&message_id), None);
             TargetDispatchResult::Sent
         }
         DeliveryOutcome::InvalidToken { .. } => {
             if let Some(device_id) = &target.device_id {
                 sink.invalidate_device(device_id);
             }
-            sink.record_status(
-                &item.outbox_id,
-                &target.target_key,
-                "unregistered",
-                Some("UNREGISTERED"),
-            );
+            record("unregistered", None, Some("UNREGISTERED"));
             TargetDispatchResult::Unregistered
         }
         DeliveryOutcome::PermanentPayloadError { error_code, .. } => {
             // Do NOT invalidate the device on payload errors.
-            sink.record_status(
-                &item.outbox_id,
-                &target.target_key,
-                "failed",
-                Some(&error_code),
-            );
+            record("failed", None, Some(&error_code));
             TargetDispatchResult::FailedPermanent
         }
         DeliveryOutcome::AuthExpired => {
             sink.record_provider_error(db_id, item.tenant_id, "AUTH_EXPIRED".to_string());
-            sink.record_status(
-                &item.outbox_id,
-                &target.target_key,
-                "failed",
-                Some("AUTH_EXPIRED"),
-            );
+            record("failed", None, Some("AUTH_EXPIRED"));
             sink.enqueue_dlq(item.to_queue_entry(
                 target,
                 "AUTH_EXPIRED".to_string(),
@@ -337,12 +353,7 @@ pub async fn handle_single_target<S: PushDispatchSink>(
         }
         DeliveryOutcome::PermanentConfigError { error_code } => {
             sink.record_provider_error(db_id, item.tenant_id, error_code.clone());
-            sink.record_status(
-                &item.outbox_id,
-                &target.target_key,
-                "failed",
-                Some(&error_code),
-            );
+            record("failed", None, Some(&error_code));
             TargetDispatchResult::FailedPermanent
         }
         DeliveryOutcome::Retryable {
@@ -350,23 +361,13 @@ pub async fn handle_single_target<S: PushDispatchSink>(
             error_code,
         } => {
             if attempts >= MAX_RETRIES {
-                sink.record_status(
-                    &item.outbox_id,
-                    &target.target_key,
-                    "failed",
-                    Some(&error_code),
-                );
+                record("failed", None, Some(&error_code));
                 sink.enqueue_dlq(item.to_queue_entry(target, error_code, attempts, now_ms, now_ms));
                 TargetDispatchResult::DeadLettered
             } else {
                 let delay = compute_retry_delay_ms(attempts, retry_after);
                 let next_attempt_at_ms = now_ms.saturating_add(delay);
-                sink.record_status(
-                    &item.outbox_id,
-                    &target.target_key,
-                    "retrying",
-                    Some(&error_code),
-                );
+                record("retrying", None, Some(&error_code));
                 sink.enqueue_retry(item.to_queue_entry(
                     target,
                     error_code,

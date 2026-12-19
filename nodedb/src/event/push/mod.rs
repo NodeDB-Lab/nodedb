@@ -25,10 +25,12 @@ pub use secret::{
     parse_service_account_json, seal_fcm_provider,
 };
 pub use store_ops::{
-    PUSH_DELIVERIES_COLLECTION, PUSH_DEVICES_COLLECTION, PUSH_OUTBOX_COLLECTION,
-    PUSH_OUTBOX_STREAM, PushDeviceRow, build_delivery_status_doc, delivery_doc_key, device_doc_key,
-    ensure_push_collections, fetch_active_devices_for_users, is_delivery_already_sent,
-    mark_device_invalidated, now_unix_ms, parse_device_row, upsert_delivery_status,
+    DeliveryStatusUpdate, PUSH_DELIVERIES_COLLECTION, PUSH_DEVICES_COLLECTION,
+    PUSH_OUTBOX_COLLECTION, PUSH_OUTBOX_STREAM, PushDeviceRow, build_delivery_status_doc,
+    decode_scan_rows, delivery_doc_key, device_doc_key, encode_scan_filters,
+    ensure_push_collections, eq_scan_filter, fetch_active_devices_for_users,
+    is_delivery_already_sent, mark_device_invalidated, now_unix_ms, parse_device_row,
+    scan_push_collection_page, upsert_delivery_status,
 };
 pub use types::{
     EncryptedFcmProvider, FCM_PROVIDER_NAME, FcmProviderView, ProviderHealth, PushProviderKey,
@@ -38,5 +40,5 @@ pub use worker::{
     BASE_BACKOFF_MS, GLOBAL_CONCURRENCY_LIMIT, MAX_BACKOFF_MS, MAX_RETRIES, PushConcurrency,
     PushDispatchSink, PushOutboxItem, RETRY_BATCH_SIZE, RETRY_POLL_INTERVAL_MS, ResolvedPushTarget,
     TargetDispatchResult, compute_retry_delay_ms, dispatch_outbox_item, handle_single_target,
-    spawn_push_retry_loop,
+    parse_priority, spawn_push_retry_loop,
 };

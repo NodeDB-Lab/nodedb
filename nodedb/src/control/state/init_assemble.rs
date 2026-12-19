@@ -156,6 +156,13 @@ impl SharedState {
         );
         let webhook_manager = crate::event::webhook::WebhookManager::new(shutdown.raw_receiver());
         let kafka_manager = crate::event::kafka::KafkaManager::new(shutdown.raw_receiver());
+        let fcm_oauth_cache = Arc::new(
+            crate::event::push::FcmOAuthCache::new(Arc::clone(remote_sources.egress())).map_err(
+                |e| crate::Error::Internal {
+                    detail: format!("fcm oauth cache init failed: {e}"),
+                },
+            )?,
+        );
 
         Ok(Arc::new(Self {
             outcome_floor,
@@ -404,7 +411,7 @@ impl SharedState {
                 crate::control::server::shuffle::ShuffleReceiverRegistry::new(shuffle_dir),
             ),
             push_providers: Arc::new(crate::event::push::PushProviderRegistry::new()),
-            fcm_oauth_cache: Arc::new(crate::event::push::FcmOAuthCache::new()),
+            fcm_oauth_cache,
             push_queues: OnceLock::new(),
             shutdown,
             loop_registry,

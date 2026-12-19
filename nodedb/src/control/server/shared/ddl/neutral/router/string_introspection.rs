@@ -126,28 +126,31 @@ fn classify(sql: &str, upper: &str, database_id: DatabaseId) -> Option<Arm> {
     if upper.starts_with("REQUEUE TRIGGER DLQ") {
         return Some(Arm::RequeueTriggerDlq);
     }
-    if upper.starts_with("CREATE OR REPLACE PUSH PROVIDER")
-        || upper.starts_with("CREATE PUSH PROVIDER")
-    {
-        return Some(Arm::CreatePushProvider);
-    }
-    if upper.starts_with("DROP PUSH PROVIDER") {
-        return Some(Arm::DropPushProvider);
-    }
-    if upper.starts_with("SHOW PUSH PROVIDERS") {
-        return Some(Arm::ShowPushProviders);
-    }
-    if upper.starts_with("SHOW PUSH DEVICES") {
-        return Some(Arm::ShowPushDevices);
-    }
-    if upper.starts_with("SHOW PUSH DELIVERIES") {
-        return Some(Arm::ShowPushDeliveries);
-    }
-    if upper.starts_with("TEST PUSH") {
-        return Some(Arm::TestPush);
-    }
-    if upper.starts_with("REQUEUE PUSH DLQ") {
-        return Some(Arm::RequeuePushDlq);
+    if super::route_tokens::mentions(sql, "PUSH") {
+        let t = super::route_tokens::RouteTokens::new(sql);
+        if t.leads_with(&["CREATE", "OR", "REPLACE", "PUSH", "PROVIDER"])
+            || t.leads_with(&["CREATE", "PUSH", "PROVIDER"])
+        {
+            return Some(Arm::CreatePushProvider);
+        }
+        if t.leads_with(&["DROP", "PUSH", "PROVIDER"]) {
+            return Some(Arm::DropPushProvider);
+        }
+        if t.leads_with(&["SHOW", "PUSH", "PROVIDERS"]) {
+            return Some(Arm::ShowPushProviders);
+        }
+        if t.leads_with(&["SHOW", "PUSH", "DEVICES"]) {
+            return Some(Arm::ShowPushDevices);
+        }
+        if t.leads_with(&["SHOW", "PUSH", "DELIVERIES"]) {
+            return Some(Arm::ShowPushDeliveries);
+        }
+        if t.leads_with(&["TEST", "PUSH"]) {
+            return Some(Arm::TestPush);
+        }
+        if t.leads_with(&["REQUEUE", "PUSH", "DLQ"]) {
+            return Some(Arm::RequeuePushDlq);
+        }
     }
     if upper.starts_with("SHOW GRANTS") {
         return Some(Arm::ShowGrants);
@@ -298,7 +301,7 @@ pub(super) async fn try_string(
     database_id: DatabaseId,
     read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
-    if read_only && let Some(cmd) = introspection_prefix_write(upper) {
+    if read_only && let Some(cmd) = introspection_prefix_write(sql) {
         return Some(Err(read_only_ddl_error(cmd)));
     }
     let arm = classify(sql, upper, database_id)?;

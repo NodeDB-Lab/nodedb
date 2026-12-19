@@ -58,3 +58,16 @@ fn validate_rejects_oversized_app_version() {
     r.app_version = Some("v".repeat(MAX_APP_VERSION_LEN + 1));
     assert!(validate_register_device(&r).is_err());
 }
+
+#[test]
+fn validate_rejects_control_chars_in_device_id_and_trims_token_len() {
+    let mut r = valid_req();
+    r.device_id = "dev\u{0001}1".into();
+    assert!(validate_register_device(&r).is_err());
+    r.device_id = "dev\n1".into();
+    assert!(validate_register_device(&r).is_err());
+
+    let mut padded = valid_req();
+    padded.fcm_token = format!("  {}  ", "t".repeat(MAX_TOKEN_LEN));
+    assert!(validate_register_device(&padded).is_ok());
+}

@@ -6,19 +6,35 @@
 use std::sync::Arc;
 
 use super::dlq::PushQueueEntry;
-use super::fcm::FcmClient;
-use super::fcm_validate::{
-    DEFAULT_TTL_SECS, DeliveryOutcome, FcmSendRequest, FcmTarget, PushPriority,
-};
+use super::fcm_validate::{DEFAULT_TTL_SECS, DeliveryOutcome, FcmSendRequest, FcmTarget};
 use super::secret::open_fcm_private_key;
 use super::store_ops::{
-    fetch_active_devices_for_users, is_delivery_already_sent, mark_device_invalidated,
-    upsert_delivery_status,
+    DeliveryStatusUpdate, fetch_active_devices_for_users, is_delivery_already_sent,
+    mark_device_invalidated, upsert_delivery_status,
 };
 use super::types::PushProviderKey;
-use super::worker::{MAX_RETRIES, compute_retry_delay_ms};
+use super::worker::{MAX_RETRIES, compute_retry_delay_ms, parse_priority};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
+
+fn delivery_update<'a>(
+    entry: &'a PushQueueEntry,
+    platform: Option<&'a str>,
+    status: &'a str,
+    fcm_message_id: Option<&'a str>,
+    error_code: Option<&'a str>,
+) -> DeliveryStatusUpdate<'a> {
+    DeliveryStatusUpdate {
+        outbox_id: &entry.outbox_id,
+        target_key: &entry.target_key,
+        user_id: entry.user_id.as_deref(),
+        platform,
+        status,
+        fcm_message_id,
+        error_code,
+        attempts: entry.attempts,
+    }
+}
 
 fn enqueue_dlq_entry(
     state: &SharedState,
@@ -35,6 +51,25 @@ fn enqueue_dlq_entry(
     {
         let _ = dlq.enqueue(entry);
     }
+}
+
+async fn fail_and_dlq(
+    state: &SharedState,
+    provider_key: &PushProviderKey,
+    entry: PushQueueEntry,
+    platform: Option<&str>,
+    error_code: String,
+) {
+    let db_id = DatabaseId::new(entry.database_id);
+    let tenant_id = TenantId::new(entry.tenant_id);
+    let _ = upsert_delivery_status(
+        state,
+        db_id,
+        tenant_id,
+        &delivery_update(&entry, platform, "failed", None, Some(&error_code)),
+    )
+    .await;
+    enqueue_dlq_entry(state, provider_key, entry, error_code);
 }
 
 /// Process a single due retry entry popped from `PushRetryQueue`.
@@ -62,18 +97,25 @@ pub(super) async fn process_due_retry_entry(
             state,
             db_id,
             tenant_id,
-            &entry.outbox_id,
-            &entry.target_key,
-            "failed",
-            Some("PROVIDER_REMOVED"),
+            &DeliveryStatusUpdate {
+                outbox_id: &entry.outbox_id,
+                target_key: &entry.target_key,
+                user_id: entry.user_id.as_deref(),
+                platform: None,
+                status: "failed",
+                fcm_message_id: None,
+                error_code: Some("PROVIDER_REMOVED"),
+                attempts: entry.attempts,
+            },
         )
         .await;
         return;
     };
     let provider_key = PushProviderKey::fcm(db_id, entry.tenant_id);
 
-    let (target, device_id) = if let Some(topic) = entry.target_key.strip_prefix("topic:") {
-        (FcmTarget::Topic(topic.to_string()), None)
+    let (target, device_id, platform) = if let Some(topic) = entry.target_key.strip_prefix("topic:")
+    {
+        (FcmTarget::Topic(topic.to_string()), None, None)
     } else if let Some(user_id) = &entry.user_id {
         let devices =
             fetch_active_devices_for_users(state, db_id, tenant_id, std::slice::from_ref(user_id))
@@ -87,24 +129,40 @@ pub(super) async fn process_due_retry_entry(
                 state,
                 db_id,
                 tenant_id,
-                &entry.outbox_id,
-                &entry.target_key,
-                "unregistered",
-                Some("DEVICE_INACTIVE"),
+                &DeliveryStatusUpdate {
+                    outbox_id: &entry.outbox_id,
+                    target_key: &entry.target_key,
+                    user_id: entry.user_id.as_deref(),
+                    platform: None,
+                    status: "unregistered",
+                    fcm_message_id: None,
+                    error_code: Some("DEVICE_INACTIVE"),
+                    attempts: entry.attempts,
+                },
             )
             .await;
             return;
         };
-        (FcmTarget::Token(dev.fcm_token), Some(dev.device_id))
+        (
+            FcmTarget::Token(dev.fcm_token),
+            Some(dev.device_id),
+            dev.platform,
+        )
     } else {
         let _ = upsert_delivery_status(
             state,
             db_id,
             tenant_id,
-            &entry.outbox_id,
-            &entry.target_key,
-            "unregistered",
-            Some("NO_USER_ID"),
+            &DeliveryStatusUpdate {
+                outbox_id: &entry.outbox_id,
+                target_key: &entry.target_key,
+                user_id: None,
+                platform: None,
+                status: "unregistered",
+                fcm_message_id: None,
+                error_code: Some("NO_USER_ID"),
+                attempts: entry.attempts,
+            },
         )
         .await;
         return;
@@ -122,34 +180,46 @@ pub(super) async fn process_due_retry_entry(
         } else {
             entry.ttl_secs
         }),
-        priority: if entry.priority == "normal" {
-            PushPriority::Normal
-        } else {
-            PushPriority::High
-        },
+        priority: parse_priority(&entry.priority),
         collapse_key: entry.collapse_key.clone(),
     };
 
     let Some(kek) = state.remote_sources.credential_kek.as_deref() else {
-        enqueue_dlq_entry(
+        fail_and_dlq(
             state,
             &provider_key,
             entry,
+            platform.as_deref(),
             "ENCRYPTION_KEY_MISSING".to_string(),
-        );
+        )
+        .await;
         return;
     };
     let private_key_pem = match open_fcm_private_key(Some(kek), &provider) {
         Ok(pem) => pem,
         Err(err) => {
-            enqueue_dlq_entry(state, &provider_key, entry, err.to_string());
+            fail_and_dlq(
+                state,
+                &provider_key,
+                entry,
+                platform.as_deref(),
+                err.to_string(),
+            )
+            .await;
             return;
         }
     };
-    let client = match FcmClient::new(Arc::clone(state.remote_sources.egress())) {
+    let client = match state.fcm_oauth_cache.fcm_client() {
         Ok(c) => c,
         Err(err) => {
-            enqueue_dlq_entry(state, &provider_key, entry, err.to_string());
+            fail_and_dlq(
+                state,
+                &provider_key,
+                entry,
+                platform.as_deref(),
+                err.to_string(),
+            )
+            .await;
             return;
         }
     };
@@ -167,7 +237,14 @@ pub(super) async fn process_due_retry_entry(
     {
         Ok(tok) => tok,
         Err(err) => {
-            enqueue_dlq_entry(state, &provider_key, entry, err.to_string());
+            fail_and_dlq(
+                state,
+                &provider_key,
+                entry,
+                platform.as_deref(),
+                err.to_string(),
+            )
+            .await;
             return;
         }
     };
@@ -183,10 +260,16 @@ pub(super) async fn process_due_retry_entry(
                 state,
                 db_id,
                 tenant_id,
-                &entry.outbox_id,
-                &entry.target_key,
-                "failed",
-                Some(&msg),
+                &DeliveryStatusUpdate {
+                    outbox_id: &entry.outbox_id,
+                    target_key: &entry.target_key,
+                    user_id: entry.user_id.as_deref(),
+                    platform: platform.as_deref(),
+                    status: "failed",
+                    fcm_message_id: None,
+                    error_code: Some(&msg),
+                    attempts: entry.attempts,
+                },
             )
             .await;
             return;
@@ -212,16 +295,13 @@ pub(super) async fn process_due_retry_entry(
     }
 
     match outcome {
-        DeliveryOutcome::Sent { .. } => {
+        DeliveryOutcome::Sent { message_id } => {
             state.push_providers.record_ok(&provider_key, now_ms as i64);
             let _ = upsert_delivery_status(
                 state,
                 db_id,
                 tenant_id,
-                &entry.outbox_id,
-                &entry.target_key,
-                "sent",
-                None,
+                &delivery_update(&entry, platform.as_deref(), "sent", Some(&message_id), None),
             )
             .await;
         }
@@ -235,10 +315,13 @@ pub(super) async fn process_due_retry_entry(
                 state,
                 db_id,
                 tenant_id,
-                &entry.outbox_id,
-                &entry.target_key,
-                "unregistered",
-                Some("UNREGISTERED"),
+                &delivery_update(
+                    &entry,
+                    platform.as_deref(),
+                    "unregistered",
+                    None,
+                    Some("UNREGISTERED"),
+                ),
             )
             .await;
         }
@@ -248,10 +331,13 @@ pub(super) async fn process_due_retry_entry(
                 state,
                 db_id,
                 tenant_id,
-                &entry.outbox_id,
-                &entry.target_key,
-                "failed",
-                Some(&error_code),
+                &delivery_update(
+                    &entry,
+                    platform.as_deref(),
+                    "failed",
+                    None,
+                    Some(&error_code),
+                ),
             )
             .await;
         }
@@ -260,10 +346,13 @@ pub(super) async fn process_due_retry_entry(
                 state,
                 db_id,
                 tenant_id,
-                &entry.outbox_id,
-                &entry.target_key,
-                "failed",
-                Some("AUTH_EXPIRED"),
+                &delivery_update(
+                    &entry,
+                    platform.as_deref(),
+                    "failed",
+                    None,
+                    Some("AUTH_EXPIRED"),
+                ),
             )
             .await;
             enqueue_dlq_entry(state, &provider_key, entry, "AUTH_EXPIRED".to_string());
@@ -279,10 +368,13 @@ pub(super) async fn process_due_retry_entry(
                     state,
                     db_id,
                     tenant_id,
-                    &entry.outbox_id,
-                    &entry.target_key,
-                    "failed",
-                    Some(&error_code),
+                    &delivery_update(
+                        &entry,
+                        platform.as_deref(),
+                        "failed",
+                        None,
+                        Some(&error_code),
+                    ),
                 )
                 .await;
                 if let Ok(mut dlq) = queues.dlq.lock() {
@@ -295,10 +387,13 @@ pub(super) async fn process_due_retry_entry(
                     state,
                     db_id,
                     tenant_id,
-                    &entry.outbox_id,
-                    &entry.target_key,
-                    "retrying",
-                    Some(&error_code),
+                    &delivery_update(
+                        &entry,
+                        platform.as_deref(),
+                        "retrying",
+                        None,
+                        Some(&error_code),
+                    ),
                 )
                 .await;
                 if let Ok(mut q) = queues.retry_queue.lock() {

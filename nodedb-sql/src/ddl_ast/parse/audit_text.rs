@@ -25,7 +25,7 @@ pub fn audit_text_for(sql: &str) -> Option<String> {
     if let Some(text) = credential::audit_text(trimmed, &upper) {
         return Some(text);
     }
-    if let Some(text) = push_audit_text(trimmed, &upper) {
+    if let Some(text) = push_audit_text(trimmed) {
         return Some(text);
     }
     let create = upper.starts_with("CREATE USER ");
@@ -72,28 +72,76 @@ pub fn audit_text_for(sql: &str) -> Option<String> {
     }
 }
 
-fn push_audit_text(trimmed: &str, upper: &str) -> Option<String> {
-    if upper.starts_with("CREATE OR REPLACE PUSH PROVIDER") {
-        let name = trimmed
-            .split_whitespace()
-            .nth(5)
-            .filter(|tok| !tok.eq_ignore_ascii_case("WITH"));
-        return Some(match name {
+fn is_safe_provider_name(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.eq_ignore_ascii_case("WITH")
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn push_audit_text(trimmed: &str) -> Option<String> {
+    use crate::parser::preprocess::lex::{SqlSegment, segments};
+
+    let segs = segments(trimmed);
+    let mut words: Vec<(&str, bool)> = Vec::with_capacity(7);
+    for (seg_idx, seg) in segs.iter().enumerate() {
+        match seg {
+            SqlSegment::LineComment(_) | SqlSegment::BlockComment(_) => continue,
+            SqlSegment::SingleQuotedString(_) | SqlSegment::QuotedIdent(_) => {
+                words.push(("", false));
+                if words.len() == 7 {
+                    break;
+                }
+            }
+            SqlSegment::Text(text) => {
+                let ends_with_ws = text.bytes().last().is_some_and(|b| b.is_ascii_whitespace());
+                let mut iter = text.split_ascii_whitespace().peekable();
+                while let Some(raw) = iter.next() {
+                    let is_last = iter.peek().is_none();
+                    let next_is_opaque = is_last
+                        && !ends_with_ws
+                        && matches!(
+                            segs.get(seg_idx + 1),
+                            Some(SqlSegment::SingleQuotedString(_) | SqlSegment::QuotedIdent(_))
+                        );
+                    words.push((raw, !next_is_opaque));
+                    if words.len() == 7 {
+                        break;
+                    }
+                }
+                if words.len() == 7 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let eq = |idx: usize, kw: &str| {
+        words
+            .get(idx)
+            .is_some_and(|(w, _)| w.eq_ignore_ascii_case(kw))
+    };
+    let name_at = |idx: usize| {
+        words
+            .get(idx)
+            .filter(|(w, clean)| *clean && is_safe_provider_name(w))
+            .map(|(w, _)| *w)
+    };
+
+    if eq(0, "CREATE") && eq(1, "OR") && eq(2, "REPLACE") && eq(3, "PUSH") && eq(4, "PROVIDER") {
+        return Some(match name_at(5) {
             Some(n) => format!("CREATE OR REPLACE PUSH PROVIDER {n} /* redacted */"),
             None => "CREATE OR REPLACE PUSH PROVIDER /* redacted */".to_string(),
         });
     }
-    if upper.starts_with("CREATE PUSH PROVIDER") {
-        let name = trimmed
-            .split_whitespace()
-            .nth(3)
-            .filter(|tok| !tok.eq_ignore_ascii_case("WITH"));
-        return Some(match name {
+    if eq(0, "CREATE") && eq(1, "PUSH") && eq(2, "PROVIDER") {
+        return Some(match name_at(3) {
             Some(n) => format!("CREATE PUSH PROVIDER {n} /* redacted */"),
             None => "CREATE PUSH PROVIDER /* redacted */".to_string(),
         });
     }
-    if upper.starts_with("TEST PUSH TO TOKEN") {
+    if eq(0, "TEST") && eq(1, "PUSH") && eq(2, "TO") && eq(3, "TOKEN") {
         return Some("TEST PUSH TO TOKEN /* redacted */".to_string());
     }
     None
@@ -140,6 +188,38 @@ mod tests {
         assert_eq!(
             audit_text_for("TEST PUSH TO USER 'u1' TITLE 'hi' BODY 'there'"),
             None
+        );
+        assert_eq!(
+            audit_text_for("/* c */ CREATE  OR\nREPLACE PUSH PROVIDER fcm WITH (service_account_json = 'secret')")
+                .as_deref(),
+            Some("CREATE OR REPLACE PUSH PROVIDER fcm /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("-- c\nTEST  PUSH\tTO  TOKEN 'fcm-tok-secret-123' TITLE 'hi'")
+                .as_deref(),
+            Some("TEST PUSH TO TOKEN /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("CREATE /* x */ PUSH /* y */ PROVIDER 'secret-json'").as_deref(),
+            Some("CREATE PUSH PROVIDER /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("CREATE PUSH PROVIDER fcm'secret-tok' WITH ()").as_deref(),
+            Some("CREATE PUSH PROVIDER /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("CREATE OR REPLACE PUSH PROVIDER {\"private_key\":\"SECRET\"}")
+                .as_deref(),
+            Some("CREATE OR REPLACE PUSH PROVIDER /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("CREATE PUSH PROVIDER sk=supersecret WITH ()").as_deref(),
+            Some("CREATE PUSH PROVIDER /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("CREATE PUSH PROVIDER my-fcm_1 WITH (service_account_json = 's')")
+                .as_deref(),
+            Some("CREATE PUSH PROVIDER my-fcm_1 /* redacted */")
         );
     }
 

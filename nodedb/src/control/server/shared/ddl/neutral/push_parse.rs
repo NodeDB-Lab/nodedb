@@ -45,9 +45,46 @@ fn syntax_err(msg: impl Into<String>) -> DdlError {
     DdlError::new("42601", msg)
 }
 
-/// Strip trailing whitespace and optional semicolons.
+/// Skip leading ASCII whitespace, `--` line comments, and nestable `/* ... */`
+/// block comments.
+fn skip_leading_comments_and_ws(mut input: &str) -> &str {
+    loop {
+        input = input.trim_start();
+        if let Some(after) = input.strip_prefix("--") {
+            input = match after.find('\n') {
+                Some(idx) => &after[idx + 1..],
+                None => "",
+            };
+            continue;
+        }
+        if let Some(after) = input.strip_prefix("/*") {
+            let bytes = after.as_bytes();
+            let mut i = 0;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            input = if depth == 0 { &after[i..] } else { "" };
+            continue;
+        }
+        return input;
+    }
+}
+
+/// Strip leading comments/whitespace and trailing whitespace/semicolons.
 fn strip_stmt(sql: &str) -> &str {
-    sql.trim().trim_end_matches(';').trim()
+    skip_leading_comments_and_ws(sql)
+        .trim()
+        .trim_end_matches(';')
+        .trim()
 }
 
 /// Parse a single-quoted SQL string literal from the start of `input`.
@@ -55,7 +92,7 @@ fn strip_stmt(sql: &str) -> &str {
 /// Handles doubled single quotes (`''`) and embedded newlines (e.g. PEM keys).
 /// Returns `(decoded_string, remaining_slice)`.
 pub(crate) fn parse_sql_string_literal(input: &str) -> Result<(String, &str), DdlError> {
-    let s = input.trim_start();
+    let s = skip_leading_comments_and_ws(input);
     let Some(after_open) = s.strip_prefix('\'') else {
         return Err(syntax_err("expected single-quoted string literal"));
     };
@@ -79,7 +116,7 @@ pub(crate) fn parse_sql_string_literal(input: &str) -> Result<(String, &str), Dd
 
 /// Consume a leading case-insensitive keyword followed by whitespace or end.
 fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
-    let s = input.trim_start();
+    let s = skip_leading_comments_and_ws(input);
     if s.len() < kw.len() {
         return None;
     }
@@ -88,6 +125,8 @@ fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
         return None;
     }
     if tail.is_empty()
+        || tail.starts_with("--")
+        || tail.starts_with("/*")
         || tail
             .chars()
             .next()
@@ -101,7 +140,7 @@ fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
 
 /// Parse an identifier token (alphanumeric, `_`, `-`).
 fn parse_ident(input: &str) -> Result<(&str, &str), DdlError> {
-    let s = input.trim_start();
+    let s = skip_leading_comments_and_ws(input);
     let end = s
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .unwrap_or(s.len());
@@ -160,7 +199,7 @@ pub(crate) fn parse_create_push_provider(sql: &str) -> Result<CreatePushProvider
         .trim_start()
         .strip_prefix(')')
         .ok_or_else(|| syntax_err("expected ')' after service_account_json value"))?;
-    if !rest.trim().is_empty() {
+    if !skip_leading_comments_and_ws(rest).is_empty() {
         return Err(syntax_err(
             "unexpected trailing tokens in CREATE PUSH PROVIDER",
         ));
@@ -179,7 +218,7 @@ pub(crate) fn parse_drop_push_provider(sql: &str) -> Result<String, DdlError> {
         .and_then(|r| strip_keyword(r, "PROVIDER"))
         .ok_or_else(|| syntax_err("syntax: DROP PUSH PROVIDER fcm"))?;
     let (provider, rest) = parse_ident(rest)?;
-    if !rest.trim().is_empty() {
+    if !skip_leading_comments_and_ws(rest).is_empty() {
         return Err(syntax_err(
             "unexpected trailing tokens in DROP PUSH PROVIDER",
         ));
@@ -188,7 +227,7 @@ pub(crate) fn parse_drop_push_provider(sql: &str) -> Result<String, DdlError> {
 }
 
 fn parse_limit(rest: &str) -> Result<(usize, &str), DdlError> {
-    let s = rest.trim_start();
+    let s = skip_leading_comments_and_ws(rest);
     let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     if end == 0 {
         return Err(syntax_err("expected positive integer after LIMIT"));
@@ -230,7 +269,7 @@ pub(crate) fn parse_show_push_devices(sql: &str) -> Result<ShowPushDevicesCmd, D
         rest = next;
     }
 
-    if !rest.trim().is_empty() {
+    if !skip_leading_comments_and_ws(rest).is_empty() {
         return Err(syntax_err(
             "unexpected trailing tokens in SHOW PUSH DEVICES",
         ));
@@ -268,7 +307,7 @@ pub(crate) fn parse_show_push_deliveries(sql: &str) -> Result<ShowPushDeliveries
         rest = next;
     }
 
-    if !rest.trim().is_empty() {
+    if !skip_leading_comments_and_ws(rest).is_empty() {
         return Err(syntax_err(
             "unexpected trailing tokens in SHOW PUSH DELIVERIES",
         ));
@@ -313,7 +352,7 @@ pub(crate) fn parse_test_push(sql: &str) -> Result<TestPushCmd, DdlError> {
         rest = next;
     }
 
-    if !rest.trim().is_empty() {
+    if !skip_leading_comments_and_ws(rest).is_empty() {
         return Err(syntax_err("unexpected trailing tokens in TEST PUSH"));
     }
 
@@ -338,7 +377,7 @@ pub(crate) fn parse_requeue_push_dlq(sql: &str) -> Result<usize, DdlError> {
         limit = n;
         rest = next;
     }
-    if !rest.trim().is_empty() {
+    if !skip_leading_comments_and_ws(rest).is_empty() {
         return Err(syntax_err("unexpected trailing tokens in REQUEUE PUSH DLQ"));
     }
     Ok(limit)
@@ -356,6 +395,22 @@ mod tests {
         assert_eq!(
             cmd.service_account_json,
             "{\"note\":\"it's ok\",\"private_key\":\"line1\nline2\"}"
+        );
+    }
+
+    #[test]
+    fn parses_push_ddl_with_leading_and_inline_comments() {
+        let create = "/* c1 /* nested */ */ CREATE /* c2 */ OR\nREPLACE PUSH PROVIDER fcm WITH (service_account_json = '{}');";
+        assert_eq!(
+            parse_create_push_provider(create).expect("create").provider,
+            "fcm"
+        );
+        let drop_sql = "-- leading comment\nDROP\tPUSH  PROVIDER fcm;";
+        assert_eq!(parse_drop_push_provider(drop_sql).expect("drop"), "fcm");
+        let test_sql = "-- note\nTEST  PUSH\tTO  TOKEN 'tok' TITLE 'hi' BODY 'yo'";
+        assert_eq!(
+            parse_test_push(test_sql).expect("test").target,
+            TestPushTargetCmd::Token("tok".to_string())
         );
     }
 

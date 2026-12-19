@@ -6,28 +6,22 @@
 //! keys and raw FCM device tokens are never logged or returned in query results.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::time::Duration;
 
-use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan};
-use nodedb_types::{CollectionKey, DatabaseId, QualifiedCollection, TenantId, Value};
+use nodedb_types::{DatabaseId, Value};
 use serde_json::{Map, Value as JsonValue};
 
-use crate::bridge::envelope::Status;
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
-use crate::control::server::shared::ddl::sync_dispatch::{SystemReason, SystemTask};
-use crate::control::server::shared::session::deadline::StatementDeadline;
 use crate::control::state::SharedState;
-use crate::event::push::store_ops::dispatch_internal_sink;
 use crate::event::push::{
-    DeliveryOutcome, FCM_PROVIDER_NAME, FcmClient, FcmProviderView, FcmSendRequest, FcmTarget,
-    PUSH_DELIVERIES_COLLECTION, PUSH_DEVICES_COLLECTION, PushPriority, PushProviderKey,
-    ensure_push_collections, fetch_active_devices_for_users, now_unix_ms, open_fcm_private_key,
-    parse_device_row, parse_service_account_json, seal_fcm_provider,
+    DeliveryOutcome, FCM_PROVIDER_NAME, FcmProviderView, FcmSendRequest, FcmTarget,
+    PUSH_DELIVERIES_COLLECTION, PUSH_DEVICES_COLLECTION, PushError, PushPriority, PushProviderKey,
+    ensure_push_collections, eq_scan_filter, fetch_active_devices_for_users, now_unix_ms,
+    open_fcm_private_key, parse_device_row, parse_service_account_json, scan_push_collection_page,
+    seal_fcm_provider,
 };
 
 use super::super::result::{DdlError, DdlResult};
@@ -36,8 +30,7 @@ use super::push_parse::{
     parse_requeue_push_dlq, parse_show_push_deliveries, parse_show_push_devices, parse_test_push,
 };
 
-const SCAN_LIMIT: usize = 4_096;
-const INTERNAL_TIMEOUT: Duration = Duration::from_secs(10);
+const SCAN_PAGE_SIZE: usize = 4_096;
 
 fn require_superuser(
     state: &SharedState,
@@ -109,22 +102,6 @@ fn mask_token_suffix(token: &str) -> String {
     chars[start..].iter().collect()
 }
 
-fn decode_scan_objects(bytes: &[u8]) -> Vec<Value> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    if let Ok(rows) = zerompk::from_msgpack::<Vec<Value>>(bytes) {
-        return rows;
-    }
-    if let Ok(Value::Array(rows)) = zerompk::from_msgpack::<Value>(bytes) {
-        return rows;
-    }
-    if let Ok(row) = zerompk::from_msgpack::<Value>(bytes) {
-        return vec![row];
-    }
-    Vec::new()
-}
-
 fn value_str(map: &HashMap<String, Value>, key: &str) -> Option<String> {
     match map.get(key) {
         Some(Value::String(s)) => Some(s.clone()),
@@ -133,45 +110,63 @@ fn value_str(map: &HashMap<String, Value>, key: &str) -> Option<String> {
     }
 }
 
-async fn scan_collection_objects(
+fn opt_str(map: &HashMap<String, Value>, key: &str) -> JsonValue {
+    value_str(map, key)
+        .map(JsonValue::String)
+        .unwrap_or(JsonValue::Null)
+}
+
+fn map_fcm_send_err(err: PushError) -> DdlError {
+    match err {
+        PushError::InvalidPayload { .. } => DdlError::new("22023", err.to_string()),
+        other => DdlError::internal(format!("fcm send failed: {other}")),
+    }
+}
+
+async fn scan_matching_rows<F>(
     state: &SharedState,
     database_id: DatabaseId,
-    tenant_id: TenantId,
-    collection_name: &str,
-) -> Result<Vec<Value>, DdlError> {
-    let key = CollectionKey::from_qualified_str(database_id, collection_name)
-        .map_err(|e| DdlError::internal(format!("push collection key: {e}")))?;
-    let collection = QualifiedCollection::from_stored(database_id, collection_name.to_string())
-        .map_err(|e| DdlError::internal(format!("push qualified collection: {e}")))?;
-    let plan = PhysicalPlan::Document(DocumentOp::Scan {
-        collection,
-        limit: SCAN_LIMIT,
-        offset: 0,
-        sort_keys: Vec::new(),
-        filters: Vec::new(),
-        rls_filters: Vec::new(),
-        distinct: false,
-        projection: Vec::new(),
-        computed_columns: Vec::new(),
-        window_functions: Vec::new(),
-        system_time: Default::default(),
-        valid_at_ms: None,
-        prefilter: None,
-    });
-    let task = SystemTask::new(SystemReason::AdmittedContinuation, tenant_id, key, plan);
-    let resp = dispatch_internal_sink(state, task, StatementDeadline::after(INTERNAL_TIMEOUT))
+    identity: &AuthenticatedIdentity,
+    collection: &str,
+    filters: &[nodedb_query::scan_filter::ScanFilter],
+    limit: usize,
+    mut map_row: F,
+) -> Result<Vec<Vec<JsonValue>>, DdlError>
+where
+    F: FnMut(Value) -> Option<Vec<JsonValue>>,
+{
+    let mut rows = Vec::new();
+    let mut offset = 0usize;
+    while rows.len() < limit {
+        let Some(page) = scan_push_collection_page(
+            state,
+            database_id,
+            identity.tenant_id,
+            collection,
+            filters,
+            offset,
+            SCAN_PAGE_SIZE,
+        )
         .await
-        .map_err(|e| DdlError::internal(format!("scan {collection_name}: {e}")))?;
-    if resp.status == Status::Ok {
-        Ok(decode_scan_objects(resp.payload.as_bytes()))
-    } else if resp.status == Status::NotFound {
-        Ok(Vec::new())
-    } else {
-        Err(DdlError::internal(format!(
-            "scan {collection_name} failed with status {:?}",
-            resp.status
-        )))
+        .map_err(|e| DdlError::internal(format!("scan {collection}: {e}")))?
+        else {
+            break;
+        };
+        let page_len = page.len();
+        for obj in page {
+            if rows.len() >= limit {
+                break;
+            }
+            if let Some(row) = map_row(obj) {
+                rows.push(row);
+            }
+        }
+        if page_len < SCAN_PAGE_SIZE {
+            break;
+        }
+        offset = offset.saturating_add(page_len);
     }
+    Ok(rows)
 }
 
 pub(crate) async fn create_or_replace_provider(
@@ -265,13 +260,11 @@ pub(crate) async fn show_devices(
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_superuser(state, identity, "SHOW PUSH DEVICES")?;
     let cmd = parse_show_push_devices(sql)?;
-    let objects = scan_collection_objects(
-        state,
-        database_id,
-        identity.tenant_id,
-        PUSH_DEVICES_COLLECTION,
-    )
-    .await?;
+    let filters: Vec<_> = cmd
+        .user_id
+        .as_deref()
+        .map(|u| vec![eq_scan_filter("user_id", Value::String(u.to_string()))])
+        .unwrap_or_default();
     const COLS: &[(&str, DdlColType)] = &[
         ("user_id", DdlColType::Text),
         ("device_id", DdlColType::Text),
@@ -280,37 +273,37 @@ pub(crate) async fn show_devices(
         ("updated_at", DdlColType::Text),
         ("invalidated_at", DdlColType::Text),
     ];
-    let mut rows = Vec::new();
-    for obj in objects {
-        if rows.len() >= cmd.limit {
-            break;
-        }
-        let Some(dev) = parse_device_row(&obj) else {
-            continue;
-        };
-        if let Some(filter_user) = cmd.user_id.as_deref()
-            && dev.user_id != filter_user
-        {
-            continue;
-        }
-        let (updated_at, invalidated_at) = match &obj {
-            Value::Object(m) => (
-                value_str(m, "updated_at_ms").unwrap_or_default(),
-                value_str(m, "invalidated_at_ms")
-                    .map(JsonValue::String)
-                    .unwrap_or(JsonValue::Null),
-            ),
-            _ => (String::new(), JsonValue::Null),
-        };
-        rows.push(vec![
-            JsonValue::String(dev.user_id),
-            JsonValue::String(dev.device_id),
-            JsonValue::String(dev.platform.unwrap_or_default()),
-            JsonValue::String(mask_token_suffix(&dev.fcm_token)),
-            JsonValue::String(updated_at),
-            invalidated_at,
-        ]);
-    }
+    let filter_user = cmd.user_id.as_deref();
+    let rows = scan_matching_rows(
+        state,
+        database_id,
+        identity,
+        PUSH_DEVICES_COLLECTION,
+        &filters,
+        cmd.limit,
+        |obj| {
+            let dev = parse_device_row(&obj)?;
+            if filter_user.is_some_and(|u| dev.user_id != u) {
+                return None;
+            }
+            let (updated_at, invalidated_at) = match &obj {
+                Value::Object(m) => (
+                    value_str(m, "updated_at_ms").unwrap_or_default(),
+                    opt_str(m, "invalidated_at_ms"),
+                ),
+                _ => (String::new(), JsonValue::Null),
+            };
+            Some(vec![
+                JsonValue::String(dev.user_id),
+                JsonValue::String(dev.device_id),
+                JsonValue::String(dev.platform.unwrap_or_default()),
+                JsonValue::String(mask_token_suffix(&dev.fcm_token)),
+                JsonValue::String(updated_at),
+                invalidated_at,
+            ])
+        },
+    )
+    .await?;
     Ok(vec![shaped_rows(COLS, rows)])
 }
 
@@ -322,13 +315,16 @@ pub(crate) async fn show_deliveries(
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_superuser(state, identity, "SHOW PUSH DELIVERIES")?;
     let cmd = parse_show_push_deliveries(sql)?;
-    let objects = scan_collection_objects(
-        state,
-        database_id,
-        identity.tenant_id,
-        PUSH_DELIVERIES_COLLECTION,
-    )
-    .await?;
+    let filters: Vec<_> = cmd
+        .status
+        .as_deref()
+        .map(|s| {
+            vec![eq_scan_filter(
+                "status",
+                Value::String(s.to_ascii_lowercase()),
+            )]
+        })
+        .unwrap_or_default();
     const COLS: &[(&str, DdlColType)] = &[
         ("outbox_id", DdlColType::Text),
         ("target_key", DdlColType::Text),
@@ -340,43 +336,39 @@ pub(crate) async fn show_deliveries(
         ("attempts", DdlColType::Int8),
         ("updated_at", DdlColType::Text),
     ];
-    let mut rows = Vec::new();
-    for obj in objects {
-        if rows.len() >= cmd.limit {
-            break;
-        }
-        let Value::Object(m) = obj else {
-            continue;
-        };
-        let status = value_str(&m, "status").unwrap_or_default();
-        if let Some(filter) = cmd.status.as_deref()
-            && !status.eq_ignore_ascii_case(filter)
-        {
-            continue;
-        }
-        let attempts = value_str(&m, "attempts")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        rows.push(vec![
-            JsonValue::String(value_str(&m, "outbox_id").unwrap_or_default()),
-            JsonValue::String(value_str(&m, "target_key").unwrap_or_default()),
-            value_str(&m, "user_id")
-                .map(JsonValue::String)
-                .unwrap_or(JsonValue::Null),
-            value_str(&m, "platform")
-                .map(JsonValue::String)
-                .unwrap_or(JsonValue::Null),
-            JsonValue::String(status),
-            value_str(&m, "fcm_message_id")
-                .map(JsonValue::String)
-                .unwrap_or(JsonValue::Null),
-            value_str(&m, "error_code")
-                .map(JsonValue::String)
-                .unwrap_or(JsonValue::Null),
-            JsonValue::Number(attempts.into()),
-            JsonValue::String(value_str(&m, "updated_at_ms").unwrap_or_default()),
-        ]);
-    }
+    let filter_status = cmd.status.as_deref();
+    let rows = scan_matching_rows(
+        state,
+        database_id,
+        identity,
+        PUSH_DELIVERIES_COLLECTION,
+        &filters,
+        cmd.limit,
+        |obj| {
+            let Value::Object(m) = obj else {
+                return None;
+            };
+            let status = value_str(&m, "status").unwrap_or_default();
+            if filter_status.is_some_and(|f| !status.eq_ignore_ascii_case(f)) {
+                return None;
+            }
+            let attempts = value_str(&m, "attempts")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            Some(vec![
+                JsonValue::String(value_str(&m, "outbox_id").unwrap_or_default()),
+                JsonValue::String(value_str(&m, "target_key").unwrap_or_default()),
+                opt_str(&m, "user_id"),
+                opt_str(&m, "platform"),
+                JsonValue::String(status),
+                opt_str(&m, "fcm_message_id"),
+                opt_str(&m, "error_code"),
+                JsonValue::Number(attempts.into()),
+                JsonValue::String(value_str(&m, "updated_at_ms").unwrap_or_default()),
+            ])
+        },
+    )
+    .await?;
     Ok(vec![shaped_rows(COLS, rows)])
 }
 
@@ -437,7 +429,9 @@ pub(crate) async fn test_push_send(
         )
         .await
         .map_err(|e| DdlError::internal(format!("oauth2 token refresh failed: {e}")))?;
-    let client = FcmClient::new(Arc::clone(state.remote_sources.egress()))
+    let client = state
+        .fcm_oauth_cache
+        .fcm_client()
         .map_err(|e| DdlError::internal(format!("fcm client init failed: {e}")))?;
     let req = FcmSendRequest {
         target: FcmTarget::Token(first_token),
@@ -450,10 +444,28 @@ pub(crate) async fn test_push_send(
         collapse_key: None,
         ttl_secs: None,
     };
-    let outcome = client
+    let mut outcome = client
         .send(&provider.project_id, &access_token, &req)
         .await
-        .map_err(|e| DdlError::internal(format!("fcm send failed: {e}")))?;
+        .map_err(map_fcm_send_err)?;
+    if matches!(outcome, DeliveryOutcome::AuthExpired) {
+        state.fcm_oauth_cache.invalidate(database_id, tenant_id);
+        let fresh = state
+            .fcm_oauth_cache
+            .get_token(
+                database_id,
+                tenant_id,
+                &pem,
+                &provider.private_key_id,
+                &provider.client_email,
+            )
+            .await
+            .map_err(|e| DdlError::internal(format!("oauth2 token refresh failed: {e}")))?;
+        outcome = client
+            .send(&provider.project_id, &fresh, &req)
+            .await
+            .map_err(map_fcm_send_err)?;
+    }
     let key = PushProviderKey::fcm(database_id, tenant_id);
     let (status, msg_id, err_code) = match outcome {
         DeliveryOutcome::Sent { message_id } => {
