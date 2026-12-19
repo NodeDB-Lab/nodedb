@@ -314,16 +314,20 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 system_time,
+                limit,
             } => autocommit_match_cut(system_time, "a KV predicate DELETE").and_then(|()| {
-                self.resolve_kv_predicate_delete(KvPredicateCtx {
-                    did,
-                    tid,
-                    collection: collection.as_str(),
-                    filters,
-                    rls_write_check,
-                    returning: returning.as_ref(),
-                    rls_filters,
-                })
+                self.resolve_kv_predicate_delete(
+                    KvPredicateCtx {
+                        did,
+                        tid,
+                        collection: collection.as_str(),
+                        filters,
+                        rls_write_check,
+                        returning: returning.as_ref(),
+                        rls_filters,
+                    },
+                    *limit,
+                )
             }),
             KvOp::InsertIfAbsent {
                 collection,

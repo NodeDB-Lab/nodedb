@@ -129,6 +129,32 @@ pub async fn gate_change_collection(
     Ok(roles)
 }
 
+/// Gate a single collection for a caller that evaluates RLS read predicates
+/// in-memory on every emitted frame (`/v1/ws` `LIVE SELECT`).
+///
+/// Still enforces database access, RBAC `Permission::Read`, permission-tree
+/// refusal (`0A000`), and primary-key redaction refusal (`0A000`).
+pub async fn gate_change_collection_allowing_rls(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    collection: &str,
+    what: &str,
+) -> Result<Vec<String>, DdlError> {
+    let gate = CollectionReadGate::open(state, identity, database_id, collection)?;
+    gate.refuse_if_permission_tree(collection, what).await?;
+    let roles = gate.auth().roles.clone();
+    refuse_if_primary_key_redacted(
+        state,
+        database_id,
+        gate.tenant_id(),
+        collection,
+        &roles,
+        what,
+    )?;
+    Ok(roles)
+}
+
 /// Gate a wildcard (`*`) change feed in `database_id`.
 ///
 /// Requires `Permission::Read` on every active collection in `database_id`,

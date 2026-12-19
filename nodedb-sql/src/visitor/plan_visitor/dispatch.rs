@@ -222,12 +222,14 @@ pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Ou
             filters,
             target_keys,
             selection_query: _,
+            limit,
         } => visitor.delete(
             collection,
             *engine,
             filters,
             target_keys,
             returning.as_ref(),
+            *limit,
         ),
         SqlPlan::Truncate {
             collection,

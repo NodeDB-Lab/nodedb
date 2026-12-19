@@ -13,8 +13,11 @@ use std::sync::Arc;
 use super::cache_identity::catalog_cache_identity;
 use super::state::JwksRegistry;
 use super::targets::RefreshTarget;
+use super::verified::ProviderKey;
 use crate::control::security::catalog::StoredOidcProvider;
+use crate::control::security::egress::url_host_for_log;
 use crate::control::security::jwks::fetch;
+use crate::control::security::revocation::{RevocationIndexHandle, RevocationPoller};
 
 impl JwksRegistry {
     /// Register catalog provider `name` with its JWKS endpoint, replacing a
@@ -35,12 +38,112 @@ impl JwksRegistry {
         target
     }
 
-    /// Unregister catalog provider `name` and drop its cached keys.
+    /// Unregister catalog provider `name`, drop its cached keys, and detach any
+    /// revocation feed index.
     pub fn unregister_catalog_provider(&self, name: &str) {
         let removed = self.targets.write().remove_catalog(name);
         if let Some(old) = removed {
             self.cache.remove_provider(&old.cache_identity);
         }
+        self.detach_catalog_revocation(name);
+    }
+
+    /// Attach or replace a revocation feed index handle for catalog provider `name`.
+    /// When `revocation_url` is `Some` and a Tokio runtime is active, spawns a
+    /// live background [`RevocationPoller`] whose stop signal is cancelled on
+    /// re-attach or [`Self::detach_catalog_revocation`].
+    pub fn attach_catalog_revocation(
+        &self,
+        name: &str,
+        revocation_url: Option<&str>,
+        poll_secs: u64,
+        fail_closed: bool,
+    ) -> RevocationIndexHandle {
+        if let Some(old_stop) = self.catalog_revocation_stops.lock().remove(name) {
+            let _ = old_stop.send(true);
+        }
+        let effective_poll_secs = if poll_secs == 0 { 60 } else { poll_secs };
+        let index = RevocationIndexHandle::with_stale_threshold(
+            effective_poll_secs,
+            fail_closed,
+            self.config.revocation_stale_threshold_secs,
+        );
+        self.revocations
+            .write()
+            .insert(ProviderKey::Catalog(name.to_owned()), index.clone());
+        if let Some(url) = revocation_url {
+            match RevocationPoller::new(
+                name.to_owned(),
+                url.to_owned(),
+                effective_poll_secs,
+                index.clone(),
+                Arc::clone(&self.policy),
+            ) {
+                Ok(mut poller) => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+                        self.catalog_revocation_stops
+                            .lock()
+                            .insert(name.to_owned(), stop_tx);
+                        let session_registry = self.session_registry.read().clone();
+                        let provider_name = name.to_owned();
+                        let url_owned = url.to_owned();
+                        handle.spawn(async move {
+                            let mut interval = tokio::time::interval(
+                                std::time::Duration::from_secs(effective_poll_secs.max(1)),
+                            );
+                            loop {
+                                tokio::select! {
+                                    res = stop_rx.changed() => {
+                                        if res.is_err() || *stop_rx.borrow() {
+                                            return;
+                                        }
+                                    }
+                                    _ = interval.tick() => {}
+                                }
+                                let result = tokio::select! {
+                                    res = stop_rx.changed() => {
+                                        if res.is_err() || *stop_rx.borrow() {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    res = poller.poll_once(session_registry.as_deref()) => res,
+                                };
+                                if let Err(err) = result {
+                                    tracing::warn!(
+                                        provider = %provider_name,
+                                        host = %url_host_for_log(&url_owned),
+                                        error = err.category(),
+                                        "catalog revocation feed poll failed — preserving cached index"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        provider = %name,
+                        host = %url_host_for_log(url),
+                        error = %err,
+                        "catalog revocation poller init failed"
+                    );
+                }
+            }
+        }
+        index
+    }
+
+    /// Detach any revocation feed index handle and stop any live poller for
+    /// catalog provider `name`.
+    pub fn detach_catalog_revocation(&self, name: &str) {
+        if let Some(old_stop) = self.catalog_revocation_stops.lock().remove(name) {
+            let _ = old_stop.send(true);
+        }
+        self.revocations
+            .write()
+            .remove(&ProviderKey::Catalog(name.to_owned()));
     }
 
     /// Make the registered catalog providers exactly `providers`.
@@ -63,6 +166,16 @@ impl JwksRegistry {
         for provider in providers {
             let target =
                 self.register_catalog_provider(&provider.provider_name, &provider.jwks_uri);
+            if let Some(revocation_url) = provider.revocation_url.as_deref() {
+                self.attach_catalog_revocation(
+                    &provider.provider_name,
+                    Some(revocation_url),
+                    provider.revocation_poll_secs,
+                    provider.revocation_fail_closed,
+                );
+            } else {
+                self.detach_catalog_revocation(&provider.provider_name);
+            }
             let registry = Arc::clone(self);
             tokio::spawn(async move {
                 registry.prefetch(&target).await;
@@ -105,6 +218,9 @@ mod tests {
             audience: None,
             tenant_id: 1,
             claim_mapping: Vec::new(),
+            revocation_url: None,
+            revocation_poll_secs: 0,
+            revocation_fail_closed: false,
             created_at_lsn: 1,
         }
     }

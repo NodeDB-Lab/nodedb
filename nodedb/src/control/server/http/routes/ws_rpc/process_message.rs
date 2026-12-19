@@ -5,12 +5,17 @@
 use std::sync::Arc;
 
 use crate::control::change_stream::{CursorStep, LiveSubscriptionSet, Subscription};
+use crate::control::security::auth_context::AuthContext;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::jwks::registry::VerifiedJwtClaims;
+use crate::control::security::sessions::KillReason;
+use crate::control::server::session_auth::check_verified_jwt_active;
 use crate::control::server::shared::ddl::neutral::change_read_gate::{
-    current_delivery_identity, gate_change_collection,
+    current_delivery_identity, gate_change_collection_allowing_rls,
 };
-use crate::control::server::shared::ddl::neutral::live_select::subscribe_live_select;
+use crate::control::server::shared::ddl::neutral::live_select::{
+    live_event_passes_rls, subscribe_live_select_with_rls_filter,
+};
 use crate::control::server::shared::session::read_consistency::parse_request_field;
 use crate::control::server::shared::session::read_scope::with_request_consistency;
 use crate::control::state::SharedState;
@@ -180,15 +185,21 @@ pub(super) async fn process_message(
                 .and_then(|params| params.get("sql"))
                 .and_then(|sql| sql.as_str())
                 .unwrap_or("");
-            let live_sub = match subscribe_live_select(&shared, identity, database_id, sql).await {
-                Ok(sub) => sub,
-                Err(err) => {
-                    return (
-                        error_response(id, &format!("{} (SQLSTATE {})", err.message, err.sqlstate)),
-                        false,
-                    );
-                }
-            };
+            let live_sub =
+                match subscribe_live_select_with_rls_filter(&shared, identity, database_id, sql)
+                    .await
+                {
+                    Ok(sub) => sub,
+                    Err(err) => {
+                        return (
+                            error_response(
+                                id,
+                                &format!("{} (SQLSTATE {})", err.message, err.sqlstate),
+                            ),
+                            false,
+                        );
+                    }
+                };
             let sub_id = live_sub.subscription_id;
             let collection = live_sub.collection;
             spawn_live_forwarder(
@@ -199,6 +210,8 @@ pub(super) async fn process_message(
                 collection.clone(),
                 live_sub.subscription,
                 live_tx.clone(),
+                verified_jwt.cloned(),
+                session_id.to_owned(),
             );
             (
                 serde_json::json!({
@@ -220,6 +233,7 @@ pub(super) async fn process_message(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_live_forwarder(
     live_set: &mut LiveSubscriptionSet,
     shared: Arc<SharedState>,
@@ -228,6 +242,8 @@ fn spawn_live_forwarder(
     collection: String,
     mut sub: Subscription,
     live_tx: tokio::sync::mpsc::Sender<String>,
+    verified_jwt: Option<VerifiedJwtClaims>,
+    session_id: String,
 ) {
     let sub_id = sub.id;
     // The subscription receives exactly the events past its start.
@@ -237,6 +253,32 @@ fn spawn_live_forwarder(
             match sub.recv_sequenced().await {
                 Ok(event) => match cursor.accept(&event) {
                     CursorStep::Deliver => {
+                        if let Some(verified) = verified_jwt.as_ref()
+                            && let Err(err) = check_verified_jwt_active(&shared, verified)
+                        {
+                            let reason = if matches!(err, crate::Error::SessionTokenRevoked) {
+                                KillReason::TokenRevoked
+                            } else {
+                                KillReason::TokenExpired
+                            };
+                            shared
+                                .session_registry
+                                .kill_session_by_id(&session_id, reason);
+                            let _ = live_tx
+                                .send(
+                                    serde_json::json!({
+                                        "method": "error",
+                                        "params": {
+                                            "subscription_id": sub_id,
+                                            "sqlstate": "28000",
+                                            "error": err.to_string(),
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            break;
+                        }
                         if let Err((sqlstate, msg)) =
                             recheck_ws_collection(&shared, &mut identity, database_id, &collection)
                                 .await
@@ -255,6 +297,27 @@ fn spawn_live_forwarder(
                                 )
                                 .await;
                             break;
+                        }
+                        let mut auth = match verified_jwt.as_ref() {
+                            Some(verified) => AuthContext::from_verified_jwt(
+                                verified,
+                                &identity,
+                                session_id.clone(),
+                            ),
+                            None => AuthContext::from_identity(&identity, session_id.clone()),
+                        };
+                        auth.database_id = Some(database_id);
+                        let crs = crate::control::crs_context::catalog_crs_context(
+                            shared.credentials.catalog(),
+                        );
+                        if !live_event_passes_rls(
+                            &shared.rls,
+                            &auth,
+                            &collection,
+                            event.event(),
+                            &crs,
+                        ) {
+                            continue;
                         }
                         if live_tx
                             .send(format_sequenced_live_notification(sub_id, &event, &cursor))
@@ -333,7 +396,7 @@ async fn recheck_ws_collection(
         )
     })?;
     *identity = current;
-    gate_change_collection(shared, identity, database_id, collection, "LIVE SELECT")
+    gate_change_collection_allowing_rls(shared, identity, database_id, collection, "LIVE SELECT")
         .await
         .map(|_| ())
         .map_err(|err| (err.sqlstate, err.message))

@@ -173,6 +173,9 @@ mod tests {
             audience: None,
             tenant_id: 1,
             claim_mapping: vec![],
+            revocation_url: None,
+            revocation_poll_secs: 0,
+            revocation_fail_closed: false,
             created_at_lsn: 0,
         };
         assert_eq!(

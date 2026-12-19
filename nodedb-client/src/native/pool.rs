@@ -186,14 +186,36 @@ impl Pool {
                 break;
             };
 
-            if entry.token_exp.is_some_and(|exp| exp <= now_unix_secs())
+            let leeway = self.config.token_expiry_leeway_secs;
+            if entry
+                .token_exp
+                .is_some_and(|exp| exp <= now_unix_secs().saturating_add(leeway))
                 && allow_auth_refresh
                 && !auth_refreshed
                 && self.config.token_provider.is_some()
             {
-                drop(entry.conn);
                 auth_refreshed = true;
-                self.refresh_token_if_stale(entry.auth_gen).await?;
+                let new_gen = self.refresh_token_if_stale(entry.auth_gen).await?;
+                if let Some((token, tok_gen, tok_exp)) = self.cached_token()
+                    && tok_gen == new_gen
+                {
+                    let auth_method = self.oidc_auth(token);
+                    if entry
+                        .conn
+                        .reauth(auth_method, self.config.database.as_deref())
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(PooledConnection {
+                            conn: Some(entry.conn),
+                            auth_gen: new_gen,
+                            token_exp: tok_exp,
+                            inner: Arc::clone(&self.inner),
+                            _permit: permit,
+                        });
+                    }
+                }
+                drop(entry.conn);
                 continue;
             }
 
@@ -316,7 +338,11 @@ impl Pool {
             }
         };
 
-        if exp.is_some_and(|e| e <= now_unix_secs()) && allow_auth_refresh && !*auth_refreshed {
+        let leeway = self.config.token_expiry_leeway_secs;
+        if exp.is_some_and(|e| e <= now_unix_secs().saturating_add(leeway))
+            && allow_auth_refresh
+            && !*auth_refreshed
+        {
             *auth_refreshed = true;
             self.refresh_token_if_stale(auth_gen).await?;
             if let Some(fresh) = self.cached_token() {

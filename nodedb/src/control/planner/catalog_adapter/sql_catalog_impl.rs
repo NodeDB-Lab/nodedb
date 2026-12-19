@@ -34,6 +34,7 @@ impl SqlCatalog for OriginCatalog {
             .with_session_user(&self.session_user)
             .with_current_database(current_database)
             .with_client_encoding(&self.client_encoding)
+            .with_jwt_claims(self.jwt_claims.clone())
     }
 
     /// Resolve any relation name to planner metadata. Catalog tables

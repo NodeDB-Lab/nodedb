@@ -157,6 +157,7 @@ impl CoreLoop {
                 resolved_sum_targets,
                 declared_primary_key,
                 system_time,
+                limit,
             } => {
                 if let Err(e) = autocommit_match_cut(system_time, "a predicate DELETE") {
                     return self.response_error(task, e);
@@ -177,6 +178,7 @@ impl CoreLoop {
                         },
                         declared_primary_key: declared_primary_key.as_deref(),
                     },
+                    *limit,
                 )
             }
 

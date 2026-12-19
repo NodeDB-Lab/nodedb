@@ -117,7 +117,14 @@ impl JwksRegistry {
             sub = %claims.sub,
             "JWKS JWT validated via catalog provider"
         );
-        Ok(VerifiedJwtClaims::for_catalog_provider(claims))
+        self.check_key_not_revoked(
+            &super::verified::ProviderKey::Catalog(provider_name.to_owned()),
+            &claims,
+        )?;
+        Ok(VerifiedJwtClaims::for_catalog_provider(
+            claims,
+            provider_name.to_owned(),
+        ))
     }
 
     /// Check if any providers are configured.
@@ -191,12 +198,13 @@ impl JwksRegistry {
         )
     }
 
-    pub(crate) fn check_provider_not_revoked(
+    pub(crate) fn check_key_not_revoked(
         &self,
-        provider_name: &str,
+        provider_key: &super::verified::ProviderKey,
         claims: &JwtClaims,
     ) -> Result<(), JwtError> {
-        let Some(handle) = self.revocations.get(provider_name) else {
+        let handle = self.revocations.read().get(provider_key).cloned();
+        let Some(handle) = handle else {
             return Ok(());
         };
         handle.check_active(
@@ -208,13 +216,24 @@ impl JwksRegistry {
         )
     }
 
+    pub(crate) fn check_provider_not_revoked(
+        &self,
+        provider_name: &str,
+        claims: &JwtClaims,
+    ) -> Result<(), JwtError> {
+        self.check_key_not_revoked(
+            &super::verified::ProviderKey::Static(provider_name.to_owned()),
+            claims,
+        )
+    }
+
     pub(crate) fn check_verified_jwt_active(
         &self,
         verified: &VerifiedJwtClaims,
     ) -> Result<(), JwtError> {
         self.check_not_expired(verified)?;
-        if let Some(provider_name) = verified.static_provider() {
-            self.check_provider_not_revoked(provider_name, verified.claims())?;
+        if let Some(provider_key) = verified.provider_key() {
+            self.check_key_not_revoked(provider_key, verified.claims())?;
         }
         Ok(())
     }
@@ -223,8 +242,13 @@ impl JwksRegistry {
     pub(crate) fn revocation_index(
         &self,
         provider_name: &str,
-    ) -> Option<&crate::control::security::revocation::RevocationIndexHandle> {
-        self.revocations.get(provider_name)
+    ) -> Option<crate::control::security::revocation::RevocationIndexHandle> {
+        self.revocations
+            .read()
+            .get(&super::verified::ProviderKey::Static(
+                provider_name.to_owned(),
+            ))
+            .cloned()
     }
 }
 
@@ -461,5 +485,35 @@ mod tests {
         let just_expired = VerifiedJwtClaims::new_for_test(claims(now - 200, now - 60));
 
         assert_eq!(registry.check_not_expired(&just_expired), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn catalog_revocation_is_enforced_and_isolated_from_static() {
+        let registry = JwksRegistry::init(JwtAuthConfig::default(), strict())
+            .await
+            .expect("registry with no static providers must initialize");
+        let now = now_secs();
+        let catalog_tok = VerifiedJwtClaims::new_for_test_with_catalog_provider(
+            claims(now - 10, now + 3_600),
+            "idp",
+        );
+        let static_tok =
+            VerifiedJwtClaims::new_for_test_with_provider(claims(now - 10, now + 3_600), "idp");
+
+        // No revocation feed attached yet -> both active.
+        assert_eq!(registry.check_verified_jwt_active(&catalog_tok), Ok(()));
+        assert_eq!(registry.check_verified_jwt_active(&static_tok), Ok(()));
+
+        // Fail-closed catalog feed with no successful poll yet blocks catalog only.
+        registry.attach_catalog_revocation("idp", None, 60, true);
+        assert_eq!(
+            registry.check_verified_jwt_active(&catalog_tok),
+            Err(JwtError::RevocationUnavailable)
+        );
+        assert_eq!(registry.check_verified_jwt_active(&static_tok), Ok(()));
+
+        // Detaching restores catalog pass-through.
+        registry.detach_catalog_revocation("idp");
+        assert_eq!(registry.check_verified_jwt_active(&catalog_tok), Ok(()));
     }
 }

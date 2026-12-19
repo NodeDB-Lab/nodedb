@@ -179,6 +179,7 @@ impl CoreLoop {
         &self,
         task: &ExecutionTask,
         args: ResolveBulkDelete<'_>,
+        limit: Option<usize>,
     ) -> ResolveResult {
         let ResolveBulkDelete {
             tid,
@@ -192,7 +193,11 @@ impl CoreLoop {
         } = args;
         let ctx = self.doc_resolve_ctx(task, tid, collection);
         let filters = decode_bulk_filters(filter_bytes).map_err(ErrorCode::from)?;
-        let matched = self.resolve_matched_rows(task, &ctx, collection, &filters, system_time)?;
+        let mut matched =
+            self.resolve_matched_rows(task, &ctx, collection, &filters, system_time)?;
+        if let Some(max) = limit {
+            matched.truncate(max);
+        }
 
         let mut mutations = Vec::with_capacity(matched.len());
         let mut rows: Vec<(RowIdentity, Vec<u8>)> = Vec::new();

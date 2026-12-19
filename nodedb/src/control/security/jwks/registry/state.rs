@@ -11,9 +11,11 @@ use crate::control::security::egress::EgressPolicy;
 use crate::control::security::jwks::cache::JwksCache;
 use crate::control::security::jwt::JwtClaims;
 use crate::control::security::revocation::{RevocationIndexHandle, RevocationPoller};
+use crate::control::security::sessions::SessionRegistry;
 
 use super::header::JwtHeader;
 use super::targets::RefreshTargets;
+use super::verified::ProviderKey;
 
 /// Multi-provider JWKS registry.
 ///
@@ -27,10 +29,15 @@ pub struct JwksRegistry {
     /// The endpoints the refresh task fetches: static providers and every
     /// catalog provider registered on this node.
     pub(super) targets: Arc<parking_lot::RwLock<RefreshTargets>>,
-    /// Per-static-provider revocation feed index handles.
-    pub(super) revocations: HashMap<String, RevocationIndexHandle>,
+    /// Per-provider (static and catalog) revocation feed index handles.
+    pub(super) revocations: parking_lot::RwLock<HashMap<ProviderKey, RevocationIndexHandle>>,
     /// Revocation pollers primed during `init` and moved into background tasks.
     pub(super) revocation_pollers: parking_lot::Mutex<Vec<RevocationPoller>>,
+    /// Per-catalog-provider stop signals for live revocation poll loops.
+    pub(super) catalog_revocation_stops:
+        parking_lot::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    /// Shared session registry passed to runtime-spawned catalog revocation pollers.
+    pub(super) session_registry: parking_lot::RwLock<Option<Arc<SessionRegistry>>>,
 }
 
 /// JWT broken into its three base64url-encoded parts plus the decoded

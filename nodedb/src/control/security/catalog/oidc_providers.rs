@@ -56,6 +56,18 @@ pub struct StoredOidcProvider {
     pub tenant_id: u64,
     /// Ordered claim-mapping rules evaluated at login to derive databases and roles.
     pub claim_mapping: Vec<StoredClaimMappingRule>,
+    /// Optional revocation feed endpoint URL polled by `RevocationPoller`.
+    #[serde(default)]
+    #[msgpack(default)]
+    pub revocation_url: Option<String>,
+    /// Poll interval in seconds for `revocation_url` (0 = poller default).
+    #[serde(default)]
+    #[msgpack(default)]
+    pub revocation_poll_secs: u64,
+    /// When `true`, an unavailable or stale revocation feed denies tokens fail-closed.
+    #[serde(default)]
+    #[msgpack(default)]
+    pub revocation_fail_closed: bool,
     /// WAL LSN at which this provider was created or last altered.
     pub created_at_lsn: u64,
 }

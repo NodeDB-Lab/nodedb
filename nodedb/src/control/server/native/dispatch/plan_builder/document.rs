@@ -329,6 +329,7 @@ fn edge_bearing_key_delete(
         resolved_sum_targets: Vec::new(),
         declared_primary_key,
         system_time: nodedb_types::SystemTimeScope::Current,
+        limit: None,
     }))
 }
 

@@ -222,6 +222,7 @@ impl CoreLoop {
         task: &ExecutionTask,
         dml: ColumnarDml<'_>,
         undo_log: Option<&mut Vec<UndoEntry>>,
+        limit: Option<usize>,
     ) -> Response {
         let ColumnarDml {
             collection,
@@ -283,7 +284,12 @@ impl CoreLoop {
             tid: task.request.tenant_id.as_u64(),
             collection,
         }) {
-            Ok(rows) => rows,
+            Ok(mut rows) => {
+                if let Some(max) = limit {
+                    rows.truncate(max);
+                }
+                rows
+            }
             Err(e) => return self.response_error(task, e),
         };
         let emit_events = self.columnar_emits_events(task, collection);
@@ -498,6 +504,7 @@ mod tests {
                 rls_filters: &rls,
             },
             None,
+            None,
         );
         assert_eq!(del_resp.status, Status::Ok, "{:?}", del_resp.error_code);
         let del_rows: RowsPayload =
@@ -518,6 +525,7 @@ mod tests {
                 returning: Some(&del_named),
                 rls_filters: &[],
             },
+            None,
             None,
         );
         assert_eq!(none_resp.status, Status::Ok, "{:?}", none_resp.error_code);
@@ -686,6 +694,7 @@ mod tests {
                 returning: None,
                 rls_filters: &[],
             },
+            None,
             None,
         );
         assert_eq!(hit_del.status, Status::Ok, "{:?}", hit_del.error_code);

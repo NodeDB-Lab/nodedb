@@ -210,6 +210,7 @@ pub(super) fn columnar_delete(id_filter: Option<&str>) -> PhysicalPlan {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: returning(&["id", "note"]),
         rls_filters: Vec::new(),
+        limit: None,
     })
 }
 

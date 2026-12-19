@@ -420,7 +420,6 @@ mod tests {
             valid_time: Default::default(),
             expected_version: None,
         }
-
     }
 
     fn upsert() -> DocumentOp {

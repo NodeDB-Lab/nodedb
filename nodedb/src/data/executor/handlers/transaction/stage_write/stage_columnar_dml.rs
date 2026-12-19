@@ -82,6 +82,7 @@ pub(in crate::data::executor) struct StageColumnarDeleteParams<'a> {
     /// the block's snapshot ordinal.
     pub system_as_of: Option<i64>,
     pub returning: Option<StageReturning<'a>>,
+    pub limit: Option<usize>,
 }
 
 /// Routing identity + payload for one staged columnar predicate `UPDATE`.
@@ -120,6 +121,7 @@ impl CoreLoop {
             rls_write_check,
             system_as_of,
             returning,
+            limit,
         } = params;
 
         let coll_key = (
@@ -148,7 +150,12 @@ impl CoreLoop {
             filter_bytes,
             system_as_of,
         ) {
-            Ok(rows) => rows,
+            Ok(mut rows) => {
+                if let Some(max) = limit {
+                    rows.truncate(max);
+                }
+                rows
+            }
             Err(resp) => return resp,
         };
 

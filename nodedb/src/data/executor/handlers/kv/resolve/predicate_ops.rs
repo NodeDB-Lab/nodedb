@@ -100,7 +100,11 @@ impl CoreLoop {
 
     /// Resolve a predicate `DELETE`. Counts and replies exactly as
     /// `resolve_kv_delete` does for a keyed one, pre-image `RETURNING` included.
-    pub(super) fn resolve_kv_predicate_delete(&self, ctx: KvPredicateCtx<'_>) -> ResolveResult {
+    pub(super) fn resolve_kv_predicate_delete(
+        &self,
+        ctx: KvPredicateCtx<'_>,
+        limit: Option<usize>,
+    ) -> ResolveResult {
         let KvPredicateCtx {
             did,
             tid,
@@ -111,7 +115,10 @@ impl CoreLoop {
             rls_filters,
         } = ctx;
         let now_ms = current_ms();
-        let matched = self.kv_predicate_matches(did, tid, collection, filters, now_ms)?;
+        let mut matched = self.kv_predicate_matches(did, tid, collection, filters, now_ms)?;
+        if let Some(max) = limit {
+            matched.truncate(max);
+        }
 
         for (key, body) in &matched {
             admit_kv_row(

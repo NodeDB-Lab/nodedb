@@ -184,6 +184,16 @@ pub(super) fn misc_functions() -> Vec<FunctionMeta> {
         )
         .volatile(),
         m(
+            "jwt_claim",
+            Scalar,
+            1,
+            1,
+            no_trigger(),
+            None,
+            arg_types::STRING_1_ARGS,
+        )
+        .volatile(),
+        m(
             "pg_encoding_to_char",
             Scalar,
             1,

@@ -242,6 +242,7 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
             filters,
             target_keys,
             selection_query,
+            limit,
         } => SqlPlan::Delete {
             returning: returning.clone(),
             collection: collection.clone(),
@@ -253,6 +254,7 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
                 cte_name,
                 cte_plan,
             ),
+            limit: *limit,
         },
         SqlPlan::VectorPrimaryDelete(vp) => {
             super::inline_dml::inline_vector_delete(vp, cte_name, cte_plan)

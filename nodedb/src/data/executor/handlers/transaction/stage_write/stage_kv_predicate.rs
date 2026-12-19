@@ -63,6 +63,7 @@ pub(in crate::data::executor) struct StageKvPredicateDeleteParams<'a> {
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// See `StageKvPredicateUpdateParams::system_as_of`.
     pub system_as_of: Option<i64>,
+    pub limit: Option<usize>,
 }
 
 /// One matched row under BASE ∪ OVERLAY: its key, its overlay identity, the
@@ -193,6 +194,7 @@ impl CoreLoop {
             filter_bytes,
             rls_write_check,
             system_as_of,
+            limit,
         } = params;
         let did = task.request.database_id;
         let coll_key: (DatabaseId, TenantId, String) =
@@ -201,7 +203,12 @@ impl CoreLoop {
         let matched =
             match self.stage_kv_predicate_rows(task, txn_id, &coll_key, filter_bytes, system_as_of)
             {
-                Ok(rows) => rows,
+                Ok(mut rows) => {
+                    if let Some(max) = limit {
+                        rows.truncate(max);
+                    }
+                    rows
+                }
                 Err(resp) => return resp,
             };
 
@@ -449,6 +456,7 @@ mod tests {
             filter_bytes: &filters_n_gt(2),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: None,
+            limit: None,
         });
         assert_eq!(resp.status, Status::Ok);
         assert_eq!(count_field(&resp, "deleted"), 1);
@@ -543,6 +551,7 @@ mod tests {
             filter_bytes: &filters_n_gt(100),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: None,
+            limit: None,
         });
         assert_eq!(resp.status, Status::Ok);
         assert_eq!(count_field(&resp, "deleted"), 0);
@@ -596,6 +605,7 @@ mod tests {
             filter_bytes: &filters_n_gt(2),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: Some(snapshot),
+            limit: None,
         });
         assert_eq!(resp.status, Status::Ok);
         assert_eq!(
@@ -624,6 +634,7 @@ mod tests {
             filter_bytes: &filters_n_gt(2),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: None,
+            limit: None,
         });
         assert_eq!(count_field(&resp, "deleted"), 2, "current `a` and `b`");
     }
@@ -683,6 +694,7 @@ mod tests {
             filter_bytes: &filters_n_gt(12),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: None,
+            limit: None,
         });
         assert_eq!(del_resp.status, Status::Ok);
         assert_eq!(count_field(&del_resp, "deleted"), 1);

@@ -29,3 +29,4 @@ zerompk = { workspace = true }
 [dev-dependencies]
 # Tests resolve EPSG CRSs outside the always-built-in set.
 nodedb-crs = { workspace = true, features = ["epsg"] }
+serde_json = { workspace = true }

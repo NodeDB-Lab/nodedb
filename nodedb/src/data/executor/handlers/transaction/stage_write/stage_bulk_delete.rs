@@ -55,6 +55,7 @@ impl CoreLoop {
     pub(in crate::data::executor) fn stage_bulk_delete(
         &mut self,
         params: StageBulkDeleteParams<'_>,
+        limit: Option<usize>,
     ) -> Response {
         let StageBulkDeleteParams {
             task,
@@ -74,9 +75,13 @@ impl CoreLoop {
 
         // The BASE ∪ OVERLAY matching set, BASE read at the match's cut: the
         // block's snapshot, or each row's current version.
-        let rows = match decode_bulk_filters(filter_bytes)
-            .and_then(|filters| self.txn_matching_rows(txn_id, &coll_key, &filters, system_as_of))
-        {
+        let rows = match decode_bulk_filters(filter_bytes).and_then(|filters| {
+            let mut matched = self.txn_matching_rows(txn_id, &coll_key, &filters, system_as_of)?;
+            if let Some(max) = limit {
+                matched.truncate(max);
+            }
+            Ok(matched)
+        }) {
             Ok(rows) => rows,
             Err(e) => return self.response_error(task, e),
         };
@@ -198,6 +203,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time,
+            limit: None,
         })
     }
 

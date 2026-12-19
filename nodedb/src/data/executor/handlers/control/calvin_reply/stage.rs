@@ -247,6 +247,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         });
         let response = commit(&[update, bulk_delete], |core| {
             let body = crate::data::executor::doc_format::canonicalize_document_for_storage(

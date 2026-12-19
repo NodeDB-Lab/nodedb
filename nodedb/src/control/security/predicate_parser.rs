@@ -384,11 +384,15 @@ pub fn validate_auth_refs(predicate: &RlsPredicate) -> crate::Result<()> {
         "roles",
         "groups",
         "permissions",
+        "scopes",
+        "impersonated_by",
+        "act",
         "status",
         "auth_method",
         "auth_time",
         "session_id",
         "database_id",
+        "risk_score",
     ];
 
     fn check(pred: &RlsPredicate, known: &[&str]) -> crate::Result<()> {

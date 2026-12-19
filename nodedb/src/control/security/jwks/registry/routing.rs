@@ -176,6 +176,9 @@ mod tests {
             audience: audience.map(str::to_owned),
             tenant_id,
             claim_mapping: Vec::new(),
+            revocation_url: None,
+            revocation_poll_secs: 0,
+            revocation_fail_closed: false,
             created_at_lsn: 0,
         }
     }

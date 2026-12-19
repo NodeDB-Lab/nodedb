@@ -38,6 +38,9 @@ pub struct PoolConfig {
     pub token_provider: Option<Arc<dyn TokenProvider>>,
     /// Maximum auth-refresh retries per operation on `AUTH_EXPIRED` (default: 1).
     pub max_auth_retries: usize,
+    /// Proactive JWT expiry skew leeway in seconds (default: 30).
+    /// Tokens with `exp <= now + leeway` are refreshed before reuse/connect.
+    pub token_expiry_leeway_secs: u64,
 }
 
 impl fmt::Debug for PoolConfig {
@@ -79,6 +82,7 @@ impl fmt::Debug for PoolConfig {
             .field("tls", &self.tls)
             .field("token_provider", &tp_dbg)
             .field("max_auth_retries", &self.max_auth_retries)
+            .field("token_expiry_leeway_secs", &self.token_expiry_leeway_secs)
             .finish()
     }
 }
@@ -99,6 +103,7 @@ impl PoolConfig {
             tls: Default::default(),
             token_provider: None,
             max_auth_retries: 1,
+            token_expiry_leeway_secs: 30,
         }
     }
 
@@ -106,6 +111,12 @@ impl PoolConfig {
     /// and automatic refresh on `AUTH_EXPIRED`.
     pub fn with_token_provider(mut self, provider: Arc<dyn TokenProvider>) -> Self {
         self.token_provider = Some(provider);
+        self
+    }
+
+    /// Set the proactive JWT expiry skew leeway in seconds.
+    pub fn token_expiry_leeway_secs(mut self, secs: u64) -> Self {
+        self.token_expiry_leeway_secs = secs;
         self
     }
 }

@@ -322,7 +322,6 @@ mod tests {
         }
     }
 
-
     fn update_from_join(target_system_time: SystemTimeScope) -> PhysicalPlan {
         PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
             target_collection: nodedb_types::QualifiedCollection::new(

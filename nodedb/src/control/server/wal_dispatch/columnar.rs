@@ -101,6 +101,7 @@ pub(super) fn wal_append_columnar_op(
             system_time,
             returning: _,
             rls_filters: _,
+            limit: _,
         } => {
             require_current_match(collection.as_str(), system_time)?;
             // Mirrors the `Update` arm above; delete is idempotent (mark +

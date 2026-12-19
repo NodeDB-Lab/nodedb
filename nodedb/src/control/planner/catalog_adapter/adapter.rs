@@ -2,6 +2,7 @@
 
 //! `OriginCatalog` struct definition, construction, and small helpers.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::control::planner::descriptor_set::DescriptorVersionSet;
@@ -75,6 +76,8 @@ pub struct OriginCatalog {
     pub(super) session_user: String,
     /// Session client encoding (`pg_client_encoding()`).
     pub(super) client_encoding: String,
+    /// Optional verified JWT claims snapshot for `jwt_claim(path)`.
+    pub(super) jwt_claims: Option<Arc<HashMap<String, serde_json::Value>>>,
 }
 
 impl OriginCatalog {
@@ -112,6 +115,7 @@ impl OriginCatalog {
             current_user: "nodedb".to_owned(),
             session_user: "nodedb".to_owned(),
             client_encoding: "UTF8".to_owned(),
+            jwt_claims: None,
         }
     }
 
@@ -143,6 +147,7 @@ impl OriginCatalog {
             current_user: "nodedb".to_owned(),
             session_user: "nodedb".to_owned(),
             client_encoding: "UTF8".to_owned(),
+            jwt_claims: None,
         }
     }
 
@@ -194,6 +199,15 @@ impl OriginCatalog {
     /// Bind the calling connection's `client_encoding` value.
     pub fn with_client_encoding(mut self, encoding: impl Into<String>) -> Self {
         self.client_encoding = encoding.into();
+        self
+    }
+
+    /// Bind the caller's verified JWT claims snapshot for `jwt_claim(path)`.
+    pub fn with_jwt_claims(
+        mut self,
+        claims: Option<Arc<HashMap<String, serde_json::Value>>>,
+    ) -> Self {
+        self.jwt_claims = claims;
         self
     }
 

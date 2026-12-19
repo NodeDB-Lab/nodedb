@@ -725,6 +725,9 @@ pub enum KvOp {
         /// See `PredicateUpdate::system_time`.
         #[serde(default)]
         system_time: SystemTimeScope,
+        /// Optional cap on rows deleted (`DELETE ... LIMIT N`).
+        #[serde(default)]
+        limit: Option<usize>,
     },
 }
 

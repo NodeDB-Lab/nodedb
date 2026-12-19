@@ -216,6 +216,7 @@ impl CoreLoop {
                 returning: _,
                 rls_filters: _,
                 system_time,
+                limit,
             } => match write_match_cut(system_time, "a KV predicate DELETE") {
                 Ok(system_as_of) => {
                     self.stage_kv_predicate_delete(StageKvPredicateDeleteParams {
@@ -226,6 +227,7 @@ impl CoreLoop {
                         filter_bytes: filters,
                         rls_write_check,
                         system_as_of,
+                        limit: *limit,
                     })
                 }
                 Err(e) => self.response_error(task, e),

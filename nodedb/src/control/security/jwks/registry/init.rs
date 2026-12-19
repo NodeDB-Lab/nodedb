@@ -19,6 +19,7 @@ use crate::control::security::sessions::SessionRegistry;
 use super::cache_identity::static_cache_identity;
 use super::state::JwksRegistry;
 use super::targets::{RefreshTarget, RefreshTargets};
+use super::verified::ProviderKey;
 
 impl JwksRegistry {
     /// Create and initialize the registry.
@@ -93,7 +94,7 @@ impl JwksRegistry {
                         "initial revocation feed poll failed"
                     );
                 }
-                revocations.insert(provider.name.clone(), index);
+                revocations.insert(ProviderKey::Static(provider.name.clone()), index);
                 revocation_pollers.push(poller);
             }
         }
@@ -104,9 +105,17 @@ impl JwksRegistry {
             config,
             policy,
             targets,
-            revocations,
+            revocations: parking_lot::RwLock::new(revocations),
             revocation_pollers: parking_lot::Mutex::new(revocation_pollers),
+            catalog_revocation_stops: parking_lot::Mutex::new(HashMap::new()),
+            session_registry: parking_lot::RwLock::new(None),
         })
+    }
+
+    /// Attach the shared [`SessionRegistry`] used by runtime-spawned catalog
+    /// revocation pollers to kill active sessions when a token is revoked.
+    pub fn set_session_registry(&self, session_registry: Arc<SessionRegistry>) {
+        *self.session_registry.write() = Some(session_registry);
     }
 
     /// Start the periodic key refresh, joined at the Control Plane drain.
@@ -139,6 +148,7 @@ impl JwksRegistry {
         registry: &crate::control::shutdown::LoopRegistry,
         shutdown: &crate::control::shutdown::ShutdownWatch,
     ) {
+        self.set_session_registry(Arc::clone(&session_registry));
         let pollers = std::mem::take(&mut *self.revocation_pollers.lock());
         for poller in pollers {
             spawn_revocation_poll_loop(poller, Arc::clone(&session_registry), registry, shutdown);

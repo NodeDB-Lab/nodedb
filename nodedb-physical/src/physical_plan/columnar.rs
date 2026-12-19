@@ -263,6 +263,9 @@ pub enum ColumnarOp {
         /// Read filters gating the rows `returning` emits.
         #[serde(default)]
         rls_filters: Vec<u8>,
+        /// Optional cap on rows deleted (`DELETE ... LIMIT N`).
+        #[serde(default)]
+        limit: Option<usize>,
     },
 
     /// Update rows the Control Plane already resolved to concrete images.

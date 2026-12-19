@@ -131,7 +131,7 @@ impl SessionTokenClaims {
             token_sid: claims.sid.clone(),
             token_sub: claims.sub.clone(),
             token_iat: claims.iat,
-            token_provider: verified.static_provider().map(str::to_owned),
+            token_provider: verified.provider_name().map(str::to_owned),
         }
     }
 }

@@ -23,6 +23,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
     engine: &EngineType,
     filters: &[Filter],
     target_keys: &[SqlValue],
+    limit: Option<usize>,
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<Vec<PhysicalTask>> {
@@ -35,7 +36,12 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
     let collection = coll_qualified.as_str();
     let vshard = collection_key.vshard();
     let filtered_keys = super::shared::filter_non_null_keys(target_keys);
-    let target_keys = filtered_keys.as_ref();
+    let mut target_keys = filtered_keys.as_ref();
+    if let Some(max) = limit
+        && target_keys.len() > max
+    {
+        target_keys = &target_keys[..max];
+    }
 
     if matches!(engine, EngineType::KeyValue) {
         // A KV collection has no document store; a WHERE with no primary key
@@ -54,6 +60,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
                     returning: None,
                     rls_filters: Vec::new(),
                     system_time: nodedb_types::SystemTimeScope::Current,
+                    limit,
                 }),
                 post_set_op: PostSetOp::None,
                 txn_id: None,
@@ -115,6 +122,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
                 system_time: nodedb_types::SystemTimeScope::Current,
                 returning: None,
                 rls_filters: Vec::new(),
+                limit,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
@@ -194,6 +202,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
@@ -284,6 +293,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
@@ -358,6 +368,7 @@ mod tests {
             &EngineType::DocumentSchemaless,
             &[],
             &keys,
+            None,
             TenantId::new(0),
             &ctx,
         )
@@ -384,6 +395,7 @@ mod tests {
             &EngineType::DocumentSchemaless,
             &[],
             &keys,
+            None,
             TenantId::new(0),
             &ctx,
         )
@@ -410,6 +422,7 @@ mod tests {
             &EngineType::DocumentSchemaless,
             &[],
             &keys,
+            None,
             TenantId::new(0),
             &ctx,
         )
@@ -440,6 +453,7 @@ mod tests {
             &EngineType::DocumentSchemaless,
             &[],
             &keys,
+            None,
             TenantId::new(0),
             &ctx,
         )
@@ -489,6 +503,7 @@ mod tests {
             &EngineType::DocumentSchemaless,
             &[],
             &keys,
+            None,
             TenantId::new(0),
             &ctx,
         )
@@ -518,6 +533,7 @@ mod tests {
             &EngineType::DocumentSchemaless,
             &[],
             &keys,
+            None,
             TenantId::new(0),
             &ctx,
         )
@@ -550,10 +566,53 @@ mod tests {
             &EngineType::DocumentSchemaless,
             &[],
             &[],
+            None,
             TenantId::new(0),
             &ctx,
         )
         .expect_err("predicate DELETE on crdt must reject");
         assert!(matches!(err, crate::Error::BadRequest { .. }));
+    }
+
+    #[test]
+    fn delete_limit_truncates_target_keys_and_threads_into_bulk_delete() {
+        let (ctx, _dir) = ctx_with_catalog();
+        let keys = vec![
+            SqlValue::String("a".to_string()),
+            SqlValue::String("b".to_string()),
+            SqlValue::String("c".to_string()),
+        ];
+        let tasks = convert_delete(
+            "plain",
+            &EngineType::DocumentSchemaless,
+            &[],
+            &keys,
+            Some(1),
+            TenantId::new(0),
+            &ctx,
+        )
+        .expect("convert_delete with limit 1");
+        assert_eq!(tasks.len(), 1);
+        assert!(matches!(
+            &tasks[0].plan,
+            PhysicalPlan::Document(DocumentOp::PointDelete { document_id, .. })
+                if document_id == "a"
+        ));
+
+        let pred_tasks = convert_delete(
+            "plain",
+            &EngineType::DocumentSchemaless,
+            &[],
+            &[],
+            Some(2),
+            TenantId::new(0),
+            &ctx,
+        )
+        .expect("convert_delete predicate with limit 2");
+        assert_eq!(pred_tasks.len(), 1);
+        assert!(matches!(
+            &pred_tasks[0].plan,
+            PhysicalPlan::Document(DocumentOp::BulkDelete { limit: Some(2), .. })
+        ));
     }
 }

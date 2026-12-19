@@ -404,10 +404,24 @@ fn update_limit_is_rejected() {
     expect_rejected("UPDATE articles SET name = 'x' WHERE id = '1' LIMIT 1");
 }
 
-/// `DELETE ... LIMIT` is the same MySQL extension on the DELETE side.
+/// `DELETE ... LIMIT` accepts constant non-negative integer limits and rejects
+/// negative, NULL, non-integer, and subquery limits.
 #[test]
-fn delete_limit_is_rejected() {
-    expect_rejected("DELETE FROM articles WHERE id = '1' LIMIT 1");
+fn delete_limit_accepts_constant_int_and_rejects_invalid() {
+    let plan = plan_one("DELETE FROM articles WHERE id = '1' LIMIT 5");
+    assert!(matches!(
+        plan,
+        nodedb_sql::types::SqlPlan::Delete { limit: Some(5), .. }
+    ));
+    let zero = plan_one("DELETE FROM articles LIMIT 0");
+    assert!(matches!(
+        zero,
+        nodedb_sql::types::SqlPlan::Delete { limit: Some(0), .. }
+    ));
+    expect_rejected("DELETE FROM articles LIMIT -1");
+    expect_rejected("DELETE FROM articles LIMIT NULL");
+    expect_rejected("DELETE FROM articles LIMIT 'abc'");
+    expect_rejected("DELETE FROM articles LIMIT (SELECT 1)");
 }
 
 /// Control: `UPDATE` without a LIMIT still plans — the guard rejects only

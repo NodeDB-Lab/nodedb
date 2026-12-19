@@ -7,9 +7,13 @@
 use nodedb_types::protocol::{NativeResponse, RequestFields};
 
 use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::sessions::{SessionBindRequest, bind_session};
+use crate::control::security::auth_context::AuthContext;
+use crate::control::security::identity::AuthMethod as IdentityAuthMethod;
+use crate::control::security::request_scope::RequestAuthScope;
+use crate::control::security::sessions::{SessionBindRequest, SessionTokenClaims, bind_session};
 use crate::control::server::admission::{AdmissionError, ConnectionPermit, ScopedConnectionPermit};
 use crate::control::server::shared::authorization::authorize_database;
+use crate::control::server::shared::session::TransactionState;
 
 use super::NativeSession;
 use super::dispatch;
@@ -21,17 +25,12 @@ use crate::control::server::native::sqlstate_code::sqlstate_error;
 impl NativeSession {
     /// Handle authentication request.
     pub(super) async fn handle_auth(&mut self, seq: u64, fields: &RequestFields) -> NativeResponse {
-        // Re-authentication is not supported on the native protocol. Once a
-        // session has assembled its three-level admission permit, the identity
-        // is fixed for the connection's lifetime — allowing re-auth would let
-        // a client silently swap to a different (database, tenant) scope while
-        // still holding the original scope's connection slots.
+        // Once a session has assembled its three-level admission permit, only
+        // in-band `OidcBearer` token rotation for the exact same principal and
+        // database scope is allowed — never outside `Idle`/`Failed` or across
+        // principals, because the original admission permit stays attached.
         if self.identity.is_some() || self.connection_permit.is_some() {
-            return sqlstate_error(
-                seq,
-                "0A000",
-                "already authenticated; reconnect to switch identity",
-            );
+            return self.handle_reauth(seq, fields).await;
         }
 
         let auth = match fields {
@@ -262,6 +261,171 @@ impl NativeSession {
             ),
             Err(e) => sqlstate_error(seq, "28P01", format!("{e}")),
         }
+    }
+}
+
+impl NativeSession {
+    async fn handle_reauth(&mut self, seq: u64, fields: &RequestFields) -> NativeResponse {
+        let (auth, requested_database) = match fields {
+            RequestFields::Text(f) => match &f.auth {
+                Some(a @ nodedb_types::protocol::AuthMethod::OidcBearer { .. }) => {
+                    (a, f.database.as_deref().filter(|name| !name.is_empty()))
+                }
+                _ => {
+                    return sqlstate_error(
+                        seq,
+                        "0A000",
+                        "already authenticated; reconnect to switch identity",
+                    );
+                }
+            },
+            _ => {
+                return sqlstate_error(
+                    seq,
+                    "0A000",
+                    "already authenticated; reconnect to switch identity",
+                );
+            }
+        };
+
+        if self.sessions.transaction_state(self.peer_addr) == TransactionState::InBlock {
+            return sqlstate_error(
+                seq,
+                "25001",
+                "cannot re-authenticate inside an active transaction",
+            );
+        }
+
+        let Some(existing) = self.identity.clone() else {
+            return sqlstate_error(
+                seq,
+                "0A000",
+                "already authenticated; reconnect to switch identity",
+            );
+        };
+        if existing.auth_method != IdentityAuthMethod::OidcBearer {
+            return sqlstate_error(
+                seq,
+                "0A000",
+                "re-authentication is only supported for OidcBearer sessions",
+            );
+        }
+
+        let current_db = self
+            .sessions
+            .get_current_database(self.peer_addr)
+            .unwrap_or(nodedb_types::DatabaseId::DEFAULT);
+        if let Some(name) = requested_database {
+            match self
+                .state
+                .credentials
+                .catalog()
+                .get_database_id_by_name(name)
+            {
+                Ok(Some(db_id)) if db_id == current_db => {}
+                Ok(Some(_)) => {
+                    return sqlstate_error(
+                        seq,
+                        "42501",
+                        "re-authentication cannot change database scope",
+                    );
+                }
+                Ok(None) => {
+                    return sqlstate_error(seq, "3D000", "selected database does not exist");
+                }
+                Err(e) => {
+                    return error_to_native_in_context(seq, "database catalog lookup failed", &e);
+                }
+            }
+        }
+
+        let peer = self.peer_addr.to_string();
+        let outcome = match dispatch::handle_auth(&self.state, &self.auth_mode, auth, &peer).await {
+            Ok(outcome) => outcome,
+            Err(e @ crate::Error::RateExceeded { .. }) => {
+                return error_to_native_with_sqlstate(
+                    seq,
+                    nodedb_types::error::sqlstate::TOO_MANY_CONNECTIONS,
+                    &e,
+                );
+            }
+            Err(e) => return sqlstate_error(seq, "28P01", format!("{e}")),
+        };
+
+        let dispatch::NativeAuthOutcome {
+            identity: new_identity,
+            warning,
+            verified_jwt: Some(bearer),
+        } = outcome
+        else {
+            return sqlstate_error(seq, "28P01", "re-authentication returned no verified JWT");
+        };
+
+        if new_identity.tenant_id != existing.tenant_id
+            || new_identity.user_id != existing.user_id
+            || new_identity.username != existing.username
+        {
+            return sqlstate_error(
+                seq,
+                "42501",
+                "re-authentication principal does not match existing session",
+            );
+        }
+
+        let audit = ArcAuditEmitter(std::sync::Arc::clone(&self.state.audit));
+        if authorize_database(&new_identity, current_db, &audit).is_err() {
+            return sqlstate_error(seq, "42501", "permission denied for database");
+        }
+
+        if let Err(err) = crate::control::server::session_auth::check_verified_jwt_active(
+            &self.state,
+            &bearer.claims,
+        ) {
+            return error_to_native_with_sqlstate(seq, "28000", &err);
+        }
+
+        let session_id = self
+            .binding
+            .as_ref()
+            .map(|b| b.session_id().to_owned())
+            .unwrap_or_else(|| bearer.session_id.clone());
+        let mut auth_context =
+            AuthContext::from_verified_jwt(&bearer.claims, &new_identity, session_id);
+        auth_context.database_id = Some(current_db);
+
+        let req_scope = match RequestAuthScope::builder(&new_identity, self.state.auth_stores())
+            .with_session_database(Some(current_db))
+            .with_verified_jwt(&bearer.claims)
+            .build_for_client(&peer)
+        {
+            Ok(s) => s,
+            Err(e) => return error_to_native_with_sqlstate(seq, "28000", &e),
+        };
+        if let Err(e) = crate::control::server::session_auth::check_blacklist_and_status(
+            &self.state,
+            &req_scope,
+        ) {
+            return error_to_native_with_sqlstate(seq, "28000", &e);
+        }
+
+        if let Some(binding) = self.binding.as_ref() {
+            binding.set_token_expiry_ms(new_identity.token_expiry_ms.unwrap_or(0));
+            binding.set_token_claims(SessionTokenClaims::from_verified(&bearer.claims));
+        }
+
+        let mut resp = NativeResponse::auth_ok(
+            seq,
+            new_identity.username.clone(),
+            new_identity.tenant_id.as_u64(),
+        );
+        if let Some(w) = warning {
+            resp.warnings.push(w);
+        }
+        self.verified_jwt = Some(bearer.claims);
+        self.auth_context = Some(auth_context);
+        self.cleanup.publish_identity(new_identity.clone());
+        self.identity = Some(new_identity);
+        resp
     }
 }
 

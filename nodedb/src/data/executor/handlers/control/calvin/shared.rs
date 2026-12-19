@@ -231,6 +231,7 @@ pub(in crate::data::executor) mod test_support {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         })
     }
 

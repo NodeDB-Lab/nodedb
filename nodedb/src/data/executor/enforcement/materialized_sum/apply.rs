@@ -948,6 +948,7 @@ mod tests {
                 },
                 declared_primary_key: None,
             },
+            None,
         );
 
         assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
@@ -1136,6 +1137,7 @@ mod tests {
                 },
                 declared_primary_key: None,
             },
+            None,
         );
 
         assert_eq!(
@@ -1215,6 +1217,7 @@ mod tests {
                 },
                 declared_primary_key: None,
             },
+            None,
         );
 
         assert_eq!(
@@ -1282,6 +1285,7 @@ mod tests {
                 },
                 declared_primary_key: None,
             },
+            None,
         );
 
         assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);

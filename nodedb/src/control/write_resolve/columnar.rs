@@ -64,6 +64,7 @@ pub(super) fn resolver_for_columnar_op(op: &ColumnarOp) -> Option<Box<dyn Engine
             system_time: _,
             returning,
             rls_filters,
+            limit: _,
         } => (
             collection,
             filters,
@@ -297,6 +298,7 @@ mod tests {
             system_time: SystemTimeScope::Current,
             returning: Some(spec.clone()),
             rls_filters: rls_filters.clone(),
+            limit: None,
         };
         let resolver = resolver_for_columnar_op(&delete_op).expect("delete resolver");
         let resolved = resolver

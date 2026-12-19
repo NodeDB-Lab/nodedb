@@ -211,6 +211,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
             post_set_op: nodedb_physical::physical_task::PostSetOp::None,
             txn_id: None,

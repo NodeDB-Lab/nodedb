@@ -19,6 +19,16 @@ pub fn put(provider: &StoredOidcProvider, shared: &Arc<SharedState>) {
         return;
     };
     let target = registry.register_catalog_provider(&provider.provider_name, &provider.jwks_uri);
+    if let Some(revocation_url) = provider.revocation_url.as_deref() {
+        registry.attach_catalog_revocation(
+            &provider.provider_name,
+            Some(revocation_url),
+            provider.revocation_poll_secs,
+            provider.revocation_fail_closed,
+        );
+    } else {
+        registry.detach_catalog_revocation(&provider.provider_name);
+    }
     let registry = Arc::clone(registry);
     tokio::spawn(async move {
         registry.prefetch(&target).await;

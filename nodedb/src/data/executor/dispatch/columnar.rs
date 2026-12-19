@@ -132,6 +132,7 @@ impl CoreLoop {
                 system_time,
                 returning,
                 rls_filters,
+                limit,
             } => {
                 if let Err(e) = autocommit_match_cut(system_time, "a columnar predicate DELETE") {
                     return self.response_error(task, e);
@@ -147,6 +148,7 @@ impl CoreLoop {
                         rls_filters,
                     },
                     None,
+                    *limit,
                 )
             }
 

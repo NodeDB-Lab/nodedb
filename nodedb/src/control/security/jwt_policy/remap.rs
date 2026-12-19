@@ -26,9 +26,11 @@ use crate::control::security::jwt_policy::{resolve_claim, string_list};
 ///
 /// Closed on purpose — a target outside this set would name a field no reader
 /// consults, making the mapping silently inert. Config validation rejects it.
-pub const REMAPPABLE_FIELDS: [&str; 10] = [
+pub const REMAPPABLE_FIELDS: [&str; 12] = [
+    "act",
     "email",
     "groups",
+    "impersonated_by",
     "metadata",
     "org_id",
     "org_ids",

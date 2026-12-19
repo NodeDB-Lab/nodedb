@@ -265,3 +265,115 @@ async fn proactive_jwt_exp_refreshes_before_connect() {
     assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
     assert_eq!(*seen_token.lock().await, valid_jwt);
 }
+
+#[tokio::test]
+async fn token_expiry_leeway_refreshes_soon_to_expire_token_before_connect() {
+    let default_cfg = PoolConfig::new(
+        "127.0.0.1:1",
+        AuthMethod::OidcBearer {
+            token: String::new(),
+            provider: None,
+        },
+    );
+    assert_eq!(default_cfg.token_expiry_leeway_secs, 30);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let seen_tokens = Arc::new(TokioMutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_tokens);
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let s = Arc::clone(&seen_srv);
+            tokio::spawn(async move {
+                let mut hello = [0u8; HelloFrame::WIRE_SIZE];
+                if sock.read_exact(&mut hello).await.is_err() {
+                    return;
+                }
+                let ack = HelloAckFrame {
+                    proto_version: 1,
+                    capabilities: CAP_STREAMING | CAP_MSGPACK,
+                    server_version: "NodeDB/mock".into(),
+                    limits: Limits::default(),
+                };
+                if sock.write_all(&ack.encode()).await.is_err() || sock.flush().await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut len_buf = [0u8; FRAME_HEADER_LEN];
+                    if sock.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    if sock.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = zerompk::from_msgpack::<NativeRequest>(&payload) else {
+                        return;
+                    };
+                    if req.op == OpCode::Auth
+                        && let RequestFields::Text(f) = req.fields
+                        && let Some(AuthMethod::OidcBearer { token, .. }) = f.auth
+                    {
+                        s.lock().await.push(token);
+                    }
+                    let resp = NativeResponse::ok(req.seq);
+                    let bytes = zerompk::to_msgpack_vec(&resp).expect("encode resp");
+                    let hdr = (bytes.len() as u32).to_be_bytes();
+                    if sock.write_all(&hdr).await.is_err()
+                        || sock.write_all(&bytes).await.is_err()
+                        || sock.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    // Expires in 20s -> inside the 60s leeway, so pool must refresh before connect.
+    let soon_jwt = make_jwt(now_unix_secs() + 20);
+    let fresh_jwt = make_jwt(now_unix_secs() + 3_600);
+    let provider = Arc::new(TwoStepProvider {
+        initial: soon_jwt,
+        refreshed: fresh_jwt.clone(),
+        refresh_calls: AtomicUsize::new(0),
+    });
+    let pool = Pool::new(
+        PoolConfig::new(
+            addr,
+            AuthMethod::OidcBearer {
+                token: String::new(),
+                provider: None,
+            },
+        )
+        .token_expiry_leeway_secs(60)
+        .with_token_provider(Arc::clone(&provider) as Arc<dyn TokenProvider>),
+    );
+
+    let acquired = pool.acquire().await.expect("acquire must succeed");
+    assert_eq!(acquired.auth_gen(), 1);
+    assert_eq!(provider.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*seen_tokens.lock().await, vec![fresh_jwt.clone()]);
+    drop(acquired);
+
+    // Force the idle connection's token_exp into the leeway window: next acquire
+    // should re-authenticate in place on the same TCP connection.
+    {
+        let mut idle = pool.inner.idle.lock().expect("idle lock");
+        if let Some(entry) = idle.front_mut() {
+            entry.token_exp = Some(now_unix_secs() + 10);
+        }
+    }
+    let reauthed = pool.acquire().await.expect("in-place reauth must succeed");
+    assert_eq!(reauthed.auth_gen(), 2);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.refresh_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(seen_tokens.lock().await.len(), 2);
+}

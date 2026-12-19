@@ -687,6 +687,9 @@ pub enum DocumentOp {
         /// See `BulkUpdate::system_time`.
         #[serde(default)]
         system_time: SystemTimeScope,
+        /// Optional cap on rows deleted (`DELETE ... LIMIT N`).
+        #[serde(default)]
+        limit: Option<usize>,
     },
 
     /// MERGE: join-based multi-action DML (INSERT/UPDATE/DELETE per WHEN

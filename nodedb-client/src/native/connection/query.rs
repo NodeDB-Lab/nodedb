@@ -35,6 +35,12 @@ impl NativeConnection {
         Ok(())
     }
 
+    /// Re-authenticate an existing connection in place with a rotated bearer
+    /// token for the same principal and database scope.
+    pub async fn reauth(&mut self, method: AuthMethod, database: Option<&str>) -> NodeDbResult<()> {
+        self.authenticate(method, database).await
+    }
+
     /// Send a ping and await the pong.
     pub async fn ping(&mut self) -> NodeDbResult<()> {
         let resp = self.send(OpCode::Ping, TextFields::default()).await?;

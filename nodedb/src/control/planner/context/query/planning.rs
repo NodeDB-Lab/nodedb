@@ -122,7 +122,8 @@ impl QueryContext {
                     purpose != PlanningPurpose::Metadata && self.read_only_transaction(),
                 )
                 .with_session_users(&sec.auth.username, &sec.identity.username)
-                .with_client_encoding(self.client_encoding()),
+                .with_client_encoding(self.client_encoding())
+                .with_jwt_claims(sec.auth.jwt_claims.clone()),
         );
         let planned = nodedb_sql::plan_sql_with_eligibility(sql, catalog.as_ref())
             .map_err(|e| map_plan_error(e, tenant_id))?;
@@ -344,7 +345,8 @@ impl QueryContext {
                 .with_session_sequences(self.session_sequences())
                 .with_read_only_transaction(self.read_only_transaction())
                 .with_session_users(&sec.auth.username, &sec.identity.username)
-                .with_client_encoding(self.client_encoding()),
+                .with_client_encoding(self.client_encoding())
+                .with_jwt_claims(sec.auth.jwt_claims.clone()),
         );
         let raw_plans = nodedb_sql::plan_sql_with_params(sql, params, catalog.as_ref())
             .map_err(|error| map_plan_error(error, tenant_id))?;

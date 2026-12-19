@@ -63,6 +63,7 @@ impl CoreLoop {
         task: &ExecutionTask,
         tid: u64,
         params: BulkDeleteParams<'_>,
+        limit: Option<usize>,
     ) -> Response {
         let BulkDeleteParams {
             collection,
@@ -84,7 +85,12 @@ impl CoreLoop {
         let matching_ids = match super::decode_bulk_filters(filter_bytes)
             .and_then(|filters| self.current_matching_rows(database_id, tid, collection, &filters))
         {
-            Ok(rows) => rows.into_iter().map(|(key, _)| key).collect(),
+            Ok(mut rows) => {
+                if let Some(max) = limit {
+                    rows.truncate(max);
+                }
+                rows.into_iter().map(|(key, _)| key).collect()
+            }
             Err(e) => return self.response_error(task, ErrorCode::from(e)),
         };
 
@@ -557,6 +563,7 @@ mod tests {
                 },
                 declared_primary_key: None,
             },
+            None,
         );
 
         assert_eq!(response.status, Status::Error);
@@ -599,6 +606,7 @@ mod tests {
                 },
                 declared_primary_key: None,
             },
+            None,
         )
     }
 
