@@ -87,7 +87,7 @@ impl ScopeGrantStore {
     /// List grants expiring within the given window (seconds from now).
     pub fn expiring_within(&self, window_secs: u64) -> Vec<ScopeGrant> {
         let now = now_secs();
-        let deadline = now + window_secs;
+        let deadline = now.saturating_add(window_secs);
         let grants = self.grants.read().unwrap_or_else(|p| p.into_inner());
         grants
             .values()
