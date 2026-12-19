@@ -189,11 +189,18 @@ impl SchemaDoc {
             .map_err(|e| ArrayError::LoroError {
                 detail: format!("loro staged baseline import failed: {e}"),
             })?;
-        staged
+        let status = staged
             .import(loro_bytes)
             .map_err(|e| ArrayError::LoroError {
                 detail: format!("loro import failed: {e}"),
             })?;
+        // Ops that wait on history this doc lacks are not applied. Taking
+        // the import as done would drop them without a trace.
+        if status.pending.is_some() {
+            return Err(ArrayError::LoroError {
+                detail: "loro import holds ops that depend on missing history".into(),
+            });
+        }
         Ok(staged)
     }
 
