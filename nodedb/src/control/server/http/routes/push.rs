@@ -90,26 +90,30 @@ pub async fn register_device(
     let is_existing_device = existing
         .iter()
         .any(|d| d.user_id == user_id && d.device_id == device_id);
-    if !is_existing_device && existing.len() >= MAX_DEVICES_PER_USER {
+    let stale_ids: Vec<String> = existing
+        .iter()
+        .filter(|d| d.user_id == user_id && d.device_id != device_id && d.fcm_token == fcm_token)
+        .map(|d| d.device_id.clone())
+        .collect();
+    if !is_existing_device && existing.len().saturating_sub(stale_ids.len()) >= MAX_DEVICES_PER_USER
+    {
         return Err(ApiError::BadRequest(format!(
             "maximum active devices per user ({MAX_DEVICES_PER_USER}) reached"
         )));
     }
 
     let now_ms = now_unix_ms();
-    for dev in existing {
-        if dev.user_id == user_id && dev.device_id != device_id && dev.fcm_token == fcm_token {
-            mark_device_invalidated(
-                &state.shared,
-                database_id,
-                tenant_id,
-                &user_id,
-                &dev.device_id,
-                now_ms,
-            )
-            .await
-            .map_err(|e| ApiError::Internal(format!("invalidate stale device: {e}")))?;
-        }
+    for stale_id in stale_ids {
+        mark_device_invalidated(
+            &state.shared,
+            database_id,
+            tenant_id,
+            &user_id,
+            &stale_id,
+            now_ms,
+        )
+        .await
+        .map_err(|e| ApiError::Internal(format!("invalidate stale device: {e}")))?;
     }
 
     let doc_key = device_doc_key(&user_id, &device_id);

@@ -25,39 +25,52 @@ pub(crate) async fn replay_dlq_entries(
             .lock()
             .map_err(|_| DdlError::internal("push dlq lock poisoned"))?
             .claim_unresolved(db_u64, tenant_id, limit);
-        let now_ms = now_unix_ms();
-        let mut replayed = 0u64;
-        for mut entry in claimed {
-            let entry_id = entry.entry_id;
-            entry.attempts = 0;
-            entry.next_attempt_at_ms = now_ms;
-            entry.resolved = false;
-            let enqueued = queues
-                .retry_queue
-                .lock()
-                .map_err(|_| DdlError::internal("push retry queue lock poisoned"))?
-                .enqueue(entry);
-            match enqueued {
-                Ok(_) => {
-                    let mut dlq = queues
-                        .dlq
-                        .lock()
-                        .map_err(|_| DdlError::internal("push dlq lock poisoned"))?;
-                    if let Err(e) = dlq.resolve(entry_id) {
-                        dlq.release_claim(entry_id);
-                        return Err(DdlError::internal(format!("resolve push dlq entry: {e}")));
-                    }
-                    replayed = replayed.saturating_add(1);
-                }
-                Err(e) => {
-                    if let Ok(mut dlq) = queues.dlq.lock() {
-                        dlq.release_claim(entry_id);
-                    }
-                    return Err(DdlError::internal(format!("re-enqueue push retry: {e}")));
+        if claimed.is_empty() {
+            return Ok(0);
+        }
+        let release_all = |ids: &[u64]| {
+            if let Ok(mut dlq) = queues.dlq.lock() {
+                for &id in ids {
+                    dlq.release_claim(id);
                 }
             }
+        };
+        let claimed_ids: Vec<u64> = claimed.iter().map(|e| e.entry_id).collect();
+        let now_ms = now_unix_ms();
+        let to_enqueue: Vec<_> = claimed
+            .into_iter()
+            .map(|mut entry| {
+                entry.attempts = 0;
+                entry.next_attempt_at_ms = now_ms;
+                entry.resolved = false;
+                entry
+            })
+            .collect();
+        let enqueue_res = match queues.retry_queue.lock() {
+            Ok(mut rq) => rq.enqueue_batch(to_enqueue),
+            Err(_) => {
+                release_all(&claimed_ids);
+                return Err(DdlError::internal("push retry queue lock poisoned"));
+            }
+        };
+        if let Err(e) = enqueue_res {
+            release_all(&claimed_ids);
+            return Err(DdlError::internal(format!("re-enqueue push retry: {e}")));
         }
-        Ok(replayed)
+        let resolve_res = match queues.dlq.lock() {
+            Ok(mut dlq) => dlq.resolve_batch(&claimed_ids),
+            Err(_) => {
+                release_all(&claimed_ids);
+                return Err(DdlError::internal("push dlq lock poisoned"));
+            }
+        };
+        match resolve_res {
+            Ok(count) => Ok(count as u64),
+            Err(e) => {
+                release_all(&claimed_ids);
+                Err(DdlError::internal(format!("resolve push dlq entry: {e}")))
+            }
+        }
     })
     .await
     .map_err(|e| DdlError::internal(format!("push dlq replay task failed: {e}")))?

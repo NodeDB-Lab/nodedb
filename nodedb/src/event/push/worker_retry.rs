@@ -119,7 +119,7 @@ async fn retry_or_dlq(
 ) {
     entry.attempts = entry.attempts.saturating_add(1);
     entry.error_code = error_code.clone();
-    if entry.attempts > MAX_RETRIES {
+    if entry.attempts >= MAX_RETRIES {
         fail_and_dlq(state, provider_key, entry, platform, error_code).await;
         return;
     }
@@ -134,7 +134,10 @@ async fn retry_or_dlq(
         &delivery_update(&entry, platform, "retrying", None, Some(&error_code)),
     )
     .await;
-    let _ = update_retry_in_place(state, entry).await;
+    let entry_id = entry.entry_id;
+    if !update_retry_in_place(state, entry).await {
+        tracing::warn!(entry_id, "failed to persist updated push retry entry");
+    }
 }
 
 /// Process a single due retry entry popped from `PushRetryQueue`.
@@ -150,13 +153,18 @@ pub(super) async fn process_due_retry_entry(
     let db_id = DatabaseId::new(entry.database_id);
     let tenant_id = TenantId::new(entry.tenant_id);
 
-    if matches!(
-        is_delivery_already_sent(state, db_id, tenant_id, &entry.outbox_id, &entry.target_key)
-            .await,
-        Ok(true)
-    ) {
-        ack_remove_retry(state, entry_id).await;
-        return;
+    match is_delivery_already_sent(state, db_id, tenant_id, &entry.outbox_id, &entry.target_key)
+        .await
+    {
+        Ok(true) => {
+            ack_remove_retry(state, entry_id).await;
+            return;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(entry_id, error = %e, "push retry dedup check failed; leaving entry leased");
+            return;
+        }
     }
 
     let Some(provider) = state.push_providers.get_fcm(db_id, entry.tenant_id) else {
@@ -274,41 +282,32 @@ pub(super) async fn process_due_retry_entry(
     };
 
     let Some(kek) = state.remote_sources.credential_kek.as_deref() else {
-        fail_and_dlq(
-            state,
-            &provider_key,
-            entry,
-            platform.as_deref(),
-            "ENCRYPTION_KEY_MISSING".to_string(),
-        )
-        .await;
+        let msg = "ENCRYPTION_KEY_MISSING".to_string();
+        state
+            .push_providers
+            .record_error(&provider_key, msg.clone());
+        fail_and_dlq(state, &provider_key, entry, platform.as_deref(), msg).await;
         return;
     };
     let private_key_pem = match open_fcm_private_key(Some(kek), &provider) {
         Ok(pem) => pem,
         Err(err) => {
-            fail_and_dlq(
-                state,
-                &provider_key,
-                entry,
-                platform.as_deref(),
-                err.to_string(),
-            )
-            .await;
+            let msg = err.to_string();
+            state
+                .push_providers
+                .record_error(&provider_key, msg.clone());
+            fail_and_dlq(state, &provider_key, entry, platform.as_deref(), msg).await;
             return;
         }
     };
     let client = match state.fcm_oauth_cache.fcm_client() {
         Ok(c) => c,
         Err(err) => {
-            fail_and_dlq(
-                state,
-                &provider_key,
-                entry,
-                platform.as_deref(),
-                err.to_string(),
-            )
-            .await;
+            let msg = err.to_string();
+            state
+                .push_providers
+                .record_error(&provider_key, msg.clone());
+            fail_and_dlq(state, &provider_key, entry, platform.as_deref(), msg).await;
             return;
         }
     };
@@ -460,8 +459,26 @@ pub(super) async fn process_due_retry_entry(
             .await;
             ack_remove_retry(state, entry_id).await;
         }
-        DeliveryOutcome::PermanentPayloadError { error_code, .. }
-        | DeliveryOutcome::PermanentConfigError { error_code } => {
+        DeliveryOutcome::PermanentPayloadError { error_code, .. } => {
+            let _ = upsert_delivery_status(
+                state,
+                db_id,
+                tenant_id,
+                &delivery_update(
+                    &entry,
+                    platform.as_deref(),
+                    "failed",
+                    None,
+                    Some(&error_code),
+                ),
+            )
+            .await;
+            ack_remove_retry(state, entry_id).await;
+        }
+        DeliveryOutcome::PermanentConfigError { error_code } => {
+            state
+                .push_providers
+                .record_error(&provider_key, error_code.clone());
             let _ = upsert_delivery_status(
                 state,
                 db_id,
@@ -478,14 +495,11 @@ pub(super) async fn process_due_retry_entry(
             ack_remove_retry(state, entry_id).await;
         }
         DeliveryOutcome::AuthExpired => {
-            fail_and_dlq(
-                state,
-                &provider_key,
-                entry,
-                platform.as_deref(),
-                "AUTH_EXPIRED".to_string(),
-            )
-            .await;
+            let msg = "AUTH_EXPIRED".to_string();
+            state
+                .push_providers
+                .record_error(&provider_key, msg.clone());
+            fail_and_dlq(state, &provider_key, entry, platform.as_deref(), msg).await;
         }
         DeliveryOutcome::Retryable {
             retry_after,

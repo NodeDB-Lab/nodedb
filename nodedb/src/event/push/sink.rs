@@ -261,8 +261,10 @@ async fn process_scope_batch(
     };
 
     let mut processed = 0usize;
+    let mut aborted = false;
     for event in &consume_result.events {
         if *shutdown.borrow() || !fence.holds() {
+            aborted = true;
             break;
         }
         if !event.op.eq_ignore_ascii_case("INSERT") {
@@ -282,6 +284,7 @@ async fn process_scope_batch(
             Ok(res) => res,
             Err(e) => {
                 warn!(error = %e, tenant_id, "failed to resolve push targets; stopping batch before offset commit");
+                aborted = true;
                 break;
             }
         };
@@ -307,6 +310,7 @@ async fn process_scope_batch(
             }
         }
         if dedup_failed {
+            aborted = true;
             break;
         }
         let item = PushOutboxItem {
@@ -342,11 +346,13 @@ async fn process_scope_batch(
         if let Err(e) = flush_effects(state, database_id, tenant_id, &device_owners, effects).await
         {
             warn!(error = %e, tenant_id, "failed to flush push dispatch effects; stopping batch before offset commit");
+            aborted = true;
             break;
         }
         processed += 1;
     }
 
+    let mut commit_ok = true;
     if processed > 0 && fence.holds() {
         let offsets = crate::event::cdc::consume::batch_tails(&consume_result.events[..processed])
             .into_iter()
@@ -365,12 +371,13 @@ async fn process_scope_batch(
             )
             .await
         {
+            commit_ok = false;
             warn!(error = %e.message, "failed to commit push sink offset");
         } else {
             trace!(tenant_id, processed, "committed push sink batch");
         }
     }
-    consume_result.events.len() < SINK_BATCH_SIZE
+    !aborted && commit_ok && consume_result.events.len() < SINK_BATCH_SIZE
 }
 
 /// Spawn the Event Plane sink loop for `_push_outbox_stream` and periodic retention GC.
@@ -379,7 +386,7 @@ pub fn spawn_push_sink_loop(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let concurrency = PushConcurrency::new();
+        let fallback_concurrency = Arc::new(PushConcurrency::new());
         let mut interval = tokio::time::interval(SINK_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let first_gc_delay = Duration::from_secs(60);
@@ -396,10 +403,13 @@ pub fn spawn_push_sink_loop(
                 }
                 _ = interval.tick() => {
                     let scopes = state.push_providers.list_scopes();
+                    let concurrency = state
+                        .push_queues
+                        .get()
+                        .map(|q| Arc::clone(&q.concurrency))
+                        .unwrap_or_else(|| Arc::clone(&fallback_concurrency));
                     let run_gc = last_gc.elapsed() >= RETENTION_GC_INTERVAL;
-                    if run_gc {
-                        last_gc = Instant::now();
-                    }
+                    let mut gc_backlogged = false;
                     for (database_id, tenant_id) in scopes {
                         if *shutdown.borrow() {
                             break;
@@ -416,7 +426,7 @@ pub fn spawn_push_sink_loop(
                             && sink_lease(&state, database_id, PUSH_OUTBOX_STREAM).is_some()
                         {
                             let now_ms = now_unix_ms();
-                            if let Err(e) = prune_expired_push_rows(
+                            match prune_expired_push_rows(
                                 &state,
                                 database_id,
                                 tenant_id,
@@ -425,9 +435,18 @@ pub fn spawn_push_sink_loop(
                             )
                             .await
                             {
-                                warn!(error = %e, tenant_id, "push retention GC failed");
+                                Ok(deleted) if deleted >= super::retention::MAX_GC_BATCH => {
+                                    gc_backlogged = true;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    warn!(error = %e, tenant_id, "push retention GC failed");
+                                }
                             }
                         }
+                    }
+                    if run_gc && !gc_backlogged {
+                        last_gc = Instant::now();
                     }
                 }
             }
