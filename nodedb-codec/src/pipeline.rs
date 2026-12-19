@@ -535,11 +535,11 @@ mod tests {
         assert!(decode_bytes_pipeline(&[1, 2, 3], ColumnCodec::FastLanesLz4).is_err());
 
         // A raw frame for a 4-byte-aligned payload must not be accepted as FastLanesLz4 fallback.
-        let aligned_raw_frame = crate::raw::encode(&[1, 2, 3, 4]);
+        let aligned_raw_frame = crate::raw::encode(&[1, 2, 3, 4]).unwrap();
         assert!(decode_bytes_pipeline(&aligned_raw_frame, ColumnCodec::FastLanesLz4).is_err());
 
         // Trailing bytes beyond the declared raw frame length must be rejected.
-        let mut padded_raw_frame = crate::raw::encode(&[1, 2, 3]);
+        let mut padded_raw_frame = crate::raw::encode(&[1, 2, 3]).unwrap();
         padded_raw_frame.push(0);
         assert!(decode_bytes_pipeline(&padded_raw_frame, ColumnCodec::FastLanesLz4).is_err());
 
