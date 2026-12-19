@@ -2,6 +2,7 @@
 
 mod executor;
 mod phases;
+mod promote;
 mod recovery;
 mod tracker;
 

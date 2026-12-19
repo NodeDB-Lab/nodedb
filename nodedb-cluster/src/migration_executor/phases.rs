@@ -235,6 +235,11 @@ pub(super) async fn phase3_cutover(
 ) -> Result<()> {
     let estimated_pause_us = 10_000;
 
+    if let Err(e) = super::promote::ensure_target_voter(ex, group_id, req.target_node).await {
+        state.fail(format!("target is not a voter: {e}"));
+        return Err(e);
+    }
+
     state.start_cutover(estimated_pause_us).map_err(|e| {
         state.fail(format!("cutover rejected: {e}"));
         e
