@@ -159,8 +159,9 @@ pub async fn recover_in_flight_migrations(
             continue;
         }
 
-        // 4. Migration is resumable — the caller (`MigrationExecutor`) will
-        //    re-invoke `execute` starting from the checkpoint's next phase.
+        // 4. Migration is resumable. The decision names the migration only;
+        //    `MigrationExecutor::resume` takes it from the checkpoint's next
+        //    phase once a caller holds the original request.
         info!(
             migration_id = %migration_id,
             phase = ?row.payload.phase_tag(),

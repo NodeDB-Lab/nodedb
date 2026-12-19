@@ -232,6 +232,10 @@ impl MigrationExecutor {
     }
 
     /// Resume a persisted migration from its last recorded checkpoint phase.
+    ///
+    /// Open API: recovery reports `RecoveryDecision::Resumed` with the
+    /// migration id only. A later phase's checkpoint holds no source node and
+    /// no write-pause budget, so no caller can build `req` from it yet.
     pub async fn resume(
         &self,
         migration_id: MigrationId,
