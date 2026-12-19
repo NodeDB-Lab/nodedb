@@ -279,11 +279,49 @@ fn round(args: &[Value]) -> Result<Value, EvalError> {
     })
 }
 
-/// Round `d` to a multiple of `10^k`. A multiple past the decimal range
-/// rounds to zero, since `d` is closer to zero than to it.
+/// Whether `strategy` rounds `d` to zero when the unit is `10^k` and `10^k`
+/// lies past the decimal range (`k` above 28). Then `|d| < 10^k`, so `d`
+/// rounds to zero or to one unit away from it.
+fn rounds_to_zero_past_range(d: Decimal, k: u32, strategy: RoundingStrategy) -> bool {
+    if d.is_zero() {
+        return true;
+    }
+    let positive = d.is_sign_positive();
+    match strategy {
+        RoundingStrategy::ToZero => true,
+        RoundingStrategy::AwayFromZero => false,
+        RoundingStrategy::ToPositiveInfinity => !positive,
+        RoundingStrategy::ToNegativeInfinity => positive,
+        // A midpoint strategy leaves zero unless `|d|` reaches half the unit.
+        // Half of `10^29` is `5 * 10^28`, inside the range. Half of any larger
+        // unit is past it.
+        _ => {
+            if k > 29 {
+                return true;
+            }
+            let half = Decimal::from_i128_with_scale(5 * 10i128.pow(28), 0);
+            let magnitude = d.abs();
+            match magnitude.cmp(&half) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => {
+                    !matches!(strategy, RoundingStrategy::MidpointAwayFromZero)
+                }
+            }
+        }
+    }
+}
+
+/// Round `d` to a multiple of `10^k`. A multiple past the decimal range is
+/// zero when `d` rounds to zero, and an out-of-range error when it rounds to
+/// one unit away from zero.
 fn round_to_tens(d: Decimal, k: u32, strategy: RoundingStrategy) -> Result<Decimal, EvalError> {
     if k > 28 {
-        return Ok(Decimal::ZERO);
+        return if rounds_to_zero_past_range(d, k, strategy) {
+            Ok(Decimal::ZERO)
+        } else {
+            Err(EvalError::OutOfRange(OutOfRange::Numeric))
+        };
     }
     let unit = Decimal::from_i128_with_scale(10i128.pow(k), 0);
     d.checked_div(unit)
@@ -412,6 +450,40 @@ mod tests {
         assert_eq!(
             call("round", vec![dec("15"), Value::Integer(-40)]),
             dec("0")
+        );
+    }
+
+    #[test]
+    fn round_past_the_decimal_range_is_zero_or_out_of_range() {
+        let round = |value: &str, places: i64, mode: Option<&str>| {
+            let mut args = vec![dec(value), Value::Integer(places)];
+            args.extend(mode.map(|m| Value::String(m.into())));
+            try_eval("round", &args).expect("known function")
+        };
+        // Rounds toward zero: zero.
+        assert_eq!(round("5", -40, None), Ok(dec("0")));
+        assert_eq!(round("5", -40, Some("FLOOR")), Ok(dec("0")));
+        assert_eq!(round("-5", -40, Some("CEIL")), Ok(dec("0")));
+        assert_eq!(
+            round("40000000000000000000000000000", -29, None),
+            Ok(dec("0"))
+        );
+        // Rounds away from zero to a unit past the range: an error.
+        let out_of_range = Err(EvalError::OutOfRange(OutOfRange::Numeric));
+        assert_eq!(round("5", -40, Some("CEIL")), out_of_range);
+        assert_eq!(round("-5", -40, Some("FLOOR")), out_of_range);
+        assert_eq!(
+            round("60000000000000000000000000000", -29, None),
+            out_of_range
+        );
+        // A tie at half the unit follows the tie rule.
+        assert_eq!(
+            round("50000000000000000000000000000", -29, Some("HALF_EVEN")),
+            Ok(dec("0"))
+        );
+        assert_eq!(
+            round("50000000000000000000000000000", -29, None),
+            out_of_range
         );
     }
 
