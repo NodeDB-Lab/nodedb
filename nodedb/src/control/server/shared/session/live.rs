@@ -91,6 +91,27 @@ impl SessionStore {
     /// Non-blocking: uses `try_recv` to avoid waiting. Called between
     /// queries to deliver notifications in the PostgreSQL standard way.
     pub fn drain_live_notifications(&self, addr: impl Into<SessionId>) -> Vec<(String, String)> {
+        self.drain_live_notifications_filtered(addr, |_, _, _| true)
+    }
+
+    /// Drain pending change events from all LIVE SELECT subscriptions for a
+    /// connection, emitting only events for which
+    /// `allow_event(database_id, collection, event)` returns `true`.
+    ///
+    /// Dropped events are skipped silently while still advancing the cursor.
+    /// Non-blocking: uses `try_recv` to avoid waiting.
+    pub fn drain_live_notifications_filtered<F>(
+        &self,
+        addr: impl Into<SessionId>,
+        mut allow_event: F,
+    ) -> Vec<(String, String)>
+    where
+        F: FnMut(
+            crate::types::DatabaseId,
+            &str,
+            &crate::control::change_stream::ChangeEvent,
+        ) -> bool,
+    {
         self.write_session(addr, |session| {
             let mut notifications = Vec::new();
             let mut index = 0;
@@ -104,10 +125,16 @@ impl SessionStore {
                         match live.subscription.try_recv_sequenced() {
                             Ok(event) => match live.accept(event) {
                                 LiveCursorResult::Deliver(event) => {
-                                    notifications.push((
-                                        live.channel.clone(),
-                                        live_payload(&event, &live.cursor),
-                                    ));
+                                    if allow_event(
+                                        live.database_id,
+                                        &live.collection,
+                                        event.event(),
+                                    ) {
+                                        notifications.push((
+                                            live.channel.clone(),
+                                            live_payload(&event, &live.cursor),
+                                        ));
+                                    }
                                 }
                                 LiveCursorResult::Skip => {}
                                 LiveCursorResult::Reset => {
