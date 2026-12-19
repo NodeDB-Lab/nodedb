@@ -18,21 +18,20 @@ use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 use crate::event::push::{
     DeliveryOutcome, FCM_PROVIDER_NAME, FcmProviderView, FcmSendRequest, FcmTarget,
-    PUSH_DELIVERIES_COLLECTION, PUSH_DEVICES_COLLECTION, PushError, PushPriority, PushProviderKey,
-    ensure_push_collections, eq_scan_filter, fetch_active_devices_for_users, now_unix_ms,
-    open_fcm_private_key, parse_device_row, parse_service_account_json, scan_push_collection_page,
-    seal_fcm_provider,
+    PUSH_DEVICES_COLLECTION, PushError, PushPriority, PushProviderKey, ensure_push_collections,
+    eq_scan_filter, fetch_active_devices_for_users, now_unix_ms, open_fcm_private_key,
+    parse_device_row, parse_service_account_json, scan_push_collection_page, seal_fcm_provider,
 };
 
 use super::super::result::{DdlError, DdlResult};
 use super::push_parse::{
     TestPushTargetCmd, parse_create_push_provider, parse_drop_push_provider,
-    parse_requeue_push_dlq, parse_show_push_deliveries, parse_show_push_devices, parse_test_push,
+    parse_requeue_push_dlq, parse_show_push_devices, parse_test_push,
 };
 
 const SCAN_PAGE_SIZE: usize = 4_096;
 
-fn require_superuser(
+pub(super) fn require_superuser(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     action: &str,
@@ -53,7 +52,7 @@ fn require_superuser(
     ))
 }
 
-fn shaped_rows(spec: &[(&str, DdlColType)], raw: Vec<Vec<JsonValue>>) -> DdlResult {
+pub(super) fn shaped_rows(spec: &[(&str, DdlColType)], raw: Vec<Vec<JsonValue>>) -> DdlResult {
     let columns: Vec<String> = spec.iter().map(|(name, _)| (*name).to_string()).collect();
     let types: Vec<DdlColType> = spec.iter().map(|(_, ty)| *ty).collect();
     let rows = raw
@@ -102,7 +101,7 @@ fn mask_token_suffix(token: &str) -> String {
     chars[start..].iter().collect()
 }
 
-fn value_str(map: &HashMap<String, Value>, key: &str) -> Option<String> {
+pub(super) fn value_str(map: &HashMap<String, Value>, key: &str) -> Option<String> {
     match map.get(key) {
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Integer(i)) => Some(i.to_string()),
@@ -110,7 +109,7 @@ fn value_str(map: &HashMap<String, Value>, key: &str) -> Option<String> {
     }
 }
 
-fn opt_str(map: &HashMap<String, Value>, key: &str) -> JsonValue {
+pub(super) fn opt_str(map: &HashMap<String, Value>, key: &str) -> JsonValue {
     value_str(map, key)
         .map(JsonValue::String)
         .unwrap_or(JsonValue::Null)
@@ -123,7 +122,7 @@ fn map_fcm_send_err(err: PushError) -> DdlError {
     }
 }
 
-async fn scan_matching_rows<F>(
+pub(super) async fn scan_matching_rows<F>(
     state: &SharedState,
     database_id: DatabaseId,
     identity: &AuthenticatedIdentity,
@@ -188,6 +187,15 @@ pub(crate) async fn create_or_replace_provider(
     }
     let parsed = parse_service_account_json(cmd.service_account_json.as_bytes())
         .map_err(|e| DdlError::new("22023", e.to_string()))?;
+    state
+        .fcm_oauth_cache
+        .verify_credentials(
+            &parsed.private_key_pem,
+            &parsed.private_key_id,
+            &parsed.client_email,
+        )
+        .await
+        .map_err(|e| DdlError::new("22023", format!("FCM credential verification failed: {e}")))?;
     let sealed = seal_fcm_provider(
         state.remote_sources.credential_kek.as_deref(),
         database_id,
@@ -307,70 +315,7 @@ pub(crate) async fn show_devices(
     Ok(vec![shaped_rows(COLS, rows)])
 }
 
-pub(crate) async fn show_deliveries(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    sql: &str,
-    database_id: DatabaseId,
-) -> Result<Vec<DdlResult>, DdlError> {
-    require_superuser(state, identity, "SHOW PUSH DELIVERIES")?;
-    let cmd = parse_show_push_deliveries(sql)?;
-    let filters: Vec<_> = cmd
-        .status
-        .as_deref()
-        .map(|s| {
-            vec![eq_scan_filter(
-                "status",
-                Value::String(s.to_ascii_lowercase()),
-            )]
-        })
-        .unwrap_or_default();
-    const COLS: &[(&str, DdlColType)] = &[
-        ("outbox_id", DdlColType::Text),
-        ("target_key", DdlColType::Text),
-        ("user_id", DdlColType::Text),
-        ("platform", DdlColType::Text),
-        ("status", DdlColType::Text),
-        ("fcm_message_id", DdlColType::Text),
-        ("error_code", DdlColType::Text),
-        ("attempts", DdlColType::Int8),
-        ("updated_at", DdlColType::Text),
-    ];
-    let filter_status = cmd.status.as_deref();
-    let rows = scan_matching_rows(
-        state,
-        database_id,
-        identity,
-        PUSH_DELIVERIES_COLLECTION,
-        &filters,
-        cmd.limit,
-        |obj| {
-            let Value::Object(m) = obj else {
-                return None;
-            };
-            let status = value_str(&m, "status").unwrap_or_default();
-            if filter_status.is_some_and(|f| !status.eq_ignore_ascii_case(f)) {
-                return None;
-            }
-            let attempts = value_str(&m, "attempts")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            Some(vec![
-                JsonValue::String(value_str(&m, "outbox_id").unwrap_or_default()),
-                JsonValue::String(value_str(&m, "target_key").unwrap_or_default()),
-                opt_str(&m, "user_id"),
-                opt_str(&m, "platform"),
-                JsonValue::String(status),
-                opt_str(&m, "fcm_message_id"),
-                opt_str(&m, "error_code"),
-                JsonValue::Number(attempts.into()),
-                JsonValue::String(value_str(&m, "updated_at_ms").unwrap_or_default()),
-            ])
-        },
-    )
-    .await?;
-    Ok(vec![shaped_rows(COLS, rows)])
-}
+pub(crate) use super::push_dlq::show_deliveries;
 
 pub(crate) async fn test_push_send(
     state: &SharedState,
@@ -511,6 +456,4 @@ pub(crate) fn requeue_dlq(
     )])
 }
 
-#[path = "push_dlq.rs"]
-mod push_dlq;
-pub(crate) use push_dlq::replay_dlq_entries;
+pub(crate) use super::push_dlq::replay_dlq_entries;

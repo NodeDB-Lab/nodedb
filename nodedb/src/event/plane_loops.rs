@@ -310,3 +310,15 @@ pub(super) fn spawn_push_retry(shared_state: &Arc<SharedState>, shutdown: &Shutd
         handle,
     );
 }
+
+/// FCM push outbox sink loop and periodic retention GC.
+pub(super) fn spawn_push_sink(shared_state: &Arc<SharedState>, shutdown: &ShutdownWatch) {
+    let handle =
+        super::push::sink::spawn_push_sink_loop(Arc::clone(shared_state), shutdown.raw_receiver());
+    register_event_loop(
+        shared_state,
+        "event_plane::push_sink",
+        ShutdownPhase::DrainingEventPlane,
+        handle,
+    );
+}

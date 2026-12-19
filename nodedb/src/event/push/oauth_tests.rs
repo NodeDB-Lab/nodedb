@@ -195,3 +195,43 @@ async fn shared_fcm_client_and_strict_egress_policy_block_loopback() {
     ));
     assert!(cache.state.read().refresh_locks.is_empty());
 }
+
+#[tokio::test]
+async fn verify_credentials_succeeds_without_caching_and_errors_on_400() {
+    let (pem, _) = test_keypair();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (url, server) = spawn_mock_oauth_server(Arc::clone(&hits)).await;
+    let cache = FcmOAuthCache::with_token_endpoint(url, reqwest::Client::new());
+
+    cache
+        .verify_credentials(&pem, "kid-1", "fcm@demo.iam.gserviceaccount.com")
+        .await
+        .expect("verify succeeds");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(cache.state.read().tokens.is_empty());
+    server.abort();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let err_server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"error":"invalid_grant"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let err_cache =
+        FcmOAuthCache::with_token_endpoint(format!("http://{addr}/token"), reqwest::Client::new());
+    let err = err_cache
+        .verify_credentials(&pem, "kid-1", "fcm@demo.iam.gserviceaccount.com")
+        .await
+        .expect_err("invalid_grant must fail verification");
+    assert!(matches!(err, PushError::TokenExchange { .. }));
+    err_server.abort();
+}

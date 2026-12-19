@@ -119,6 +119,7 @@ impl EventPlane {
         loops::spawn_cross_shard_dispatcher(&shared_state, &shutdown);
         loops::spawn_crdt_sync_delivery(&shared_state, &shutdown);
         loops::spawn_push_retry(&shared_state, &shutdown);
+        loops::spawn_push_sink(&shared_state, &shutdown);
 
         // Set the origin peer ID for CRDT delta packaging.
         super::crdt_sync::packager::set_origin_peer_id(shared_state.node_id);
@@ -252,10 +253,14 @@ fn publish_operator_surfaces(
     let push_queues = match super::push::PushQueues::open(&shared_state.data_dir) {
         Ok(queues) => queues,
         Err(error) => {
-            warn!(%error, "failed to open push queues; falling back to in-memory queues");
+            error!(
+                %error,
+                "failed to open durable push queues; falling back to in-memory queues (retries and DLQ will not survive restart)"
+            );
             super::push::PushQueues::in_memory()
         }
     };
+
     if shared_state.push_queues.set(Arc::new(push_queues)).is_err() {
         warn!("push queues already published; the Event Plane started twice");
     }

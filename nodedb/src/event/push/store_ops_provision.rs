@@ -16,7 +16,8 @@ use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
 use super::{
-    PUSH_DELIVERIES_COLLECTION, PUSH_DEVICES_COLLECTION, PUSH_OUTBOX_COLLECTION, now_unix_ms,
+    PUSH_DELIVERIES_COLLECTION, PUSH_DEVICES_COLLECTION, PUSH_OUTBOX_COLLECTION,
+    PUSH_OUTBOX_STREAM, now_unix_ms,
 };
 
 fn stored_index(name: &str, path: &str) -> StoredIndex {
@@ -132,8 +133,51 @@ pub async fn ensure_push_collections(
         propose_catalog_entry_async(state, &entry).await?;
     }
     attach_default_rls_policies(state, database_id, tenant_id).await?;
+    ensure_push_outbox_stream(state, database_id, tenant_id).await?;
     state
         .push_providers
         .mark_scope_provisioned(database_id, tid);
+    Ok(())
+}
+
+/// Ensure the internal `_push_outbox_stream` change stream watching
+/// `_push_outbox` (`INSERT` events) exists in the catalog / stream registry.
+pub async fn ensure_push_outbox_stream(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+) -> crate::Result<()> {
+    let tid = tenant_id.as_u64();
+    if state
+        .stream_registry
+        .get(database_id, tid, PUSH_OUTBOX_STREAM)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let def = crate::event::cdc::stream_def::ChangeStreamDef {
+        database_id,
+        tenant_id: tid,
+        name: PUSH_OUTBOX_STREAM.to_string(),
+        collection: PUSH_OUTBOX_COLLECTION.to_string(),
+        op_filter: crate::event::cdc::stream_def::OpFilter {
+            insert: true,
+            update: false,
+            delete: false,
+        },
+        format: crate::event::cdc::stream_def::StreamFormat::Json,
+
+        retention: crate::event::cdc::stream_def::RetentionConfig::default(),
+        compaction: crate::event::cdc::stream_def::CompactionConfig::default(),
+        webhook: Default::default(),
+        late_data: crate::event::cdc::stream_def::LateDataPolicy::default(),
+        kafka: Default::default(),
+        owner: "system".to_string(),
+        created_at: now_unix_ms() / 1_000,
+        subscriber_roles: Vec::new(),
+        modification_hlc: nodedb_types::Hlc::ZERO,
+    };
+    let entry = CatalogEntry::PutChangeStream(Box::new(def));
+    propose_catalog_entry_async(state, &entry).await?;
     Ok(())
 }
