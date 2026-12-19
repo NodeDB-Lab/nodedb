@@ -231,6 +231,10 @@ fn round(args: &[Value]) -> Result<Value, EvalError> {
         None
     };
     let decimals = places.unwrap_or(0).max(0) as u32;
+    // A negative place count rounds to tens, hundreds and so on.
+    let tens = places
+        .filter(|p| *p < 0)
+        .map(|p| p.unsigned_abs().min(64) as u32);
     let mode = if args.len() >= 3 {
         let Some(m) = req_text_arg(args, 2, "round")? else {
             return Ok(Value::Null);
@@ -254,22 +258,38 @@ fn round(args: &[Value]) -> Result<Value, EvalError> {
         _ => None,
     };
     if let Some(d) = exact {
-        return Ok(Value::Decimal(d.round_dp_with_strategy(
-            decimals,
-            strategy(RoundingStrategy::MidpointAwayFromZero),
-        )));
+        let strategy = strategy(RoundingStrategy::MidpointAwayFromZero);
+        return match tens {
+            Some(k) => round_to_tens(d, k, strategy).map(Value::Decimal),
+            None => Ok(Value::Decimal(d.round_dp_with_strategy(decimals, strategy))),
+        };
     }
     if !num.is_finite() || (places.is_none() && mode.is_none()) {
         return Ok(Value::Float(num.round_ties_even()));
     }
     // Places or a mode round the float through its decimal expansion.
+    let strategy = strategy(RoundingStrategy::MidpointNearestEven);
     Ok(match Decimal::try_from(num).ok() {
-        Some(d) => d
-            .round_dp_with_strategy(decimals, strategy(RoundingStrategy::MidpointNearestEven))
-            .to_f64()
-            .map_or(Value::Null, Value::Float),
+        Some(d) => match tens {
+            Some(k) => round_to_tens(d, k, strategy)?.to_f64(),
+            None => d.round_dp_with_strategy(decimals, strategy).to_f64(),
+        }
+        .map_or(Value::Null, Value::Float),
         None => Value::Float(num),
     })
+}
+
+/// Round `d` to a multiple of `10^k`. A multiple past the decimal range
+/// rounds to zero, since `d` is closer to zero than to it.
+fn round_to_tens(d: Decimal, k: u32, strategy: RoundingStrategy) -> Result<Decimal, EvalError> {
+    if k > 28 {
+        return Ok(Decimal::ZERO);
+    }
+    let unit = Decimal::from_i128_with_scale(10i128.pow(k), 0);
+    d.checked_div(unit)
+        .map(|q| q.round_dp_with_strategy(0, strategy))
+        .and_then(|q| q.checked_mul(unit))
+        .ok_or(EvalError::OutOfRange(OutOfRange::Numeric))
 }
 
 #[cfg(test)]
@@ -368,6 +388,30 @@ mod tests {
         assert_eq!(
             call("power", vec![dec("2"), Value::Float(3.0)]),
             Value::Float(8.0)
+        );
+    }
+
+    #[test]
+    fn round_with_negative_places_rounds_to_tens() {
+        assert_eq!(
+            call("round", vec![dec("1234.5"), Value::Integer(-2)]),
+            dec("1200")
+        );
+        assert_eq!(
+            call("round", vec![Value::Integer(1250), Value::Integer(-2)]),
+            dec("1300")
+        );
+        assert_eq!(
+            call("round", vec![dec("-1250"), Value::Integer(-2)]),
+            dec("-1300")
+        );
+        assert_eq!(
+            call("round", vec![Value::Float(1234.0), Value::Integer(-1)]),
+            Value::Float(1230.0)
+        );
+        assert_eq!(
+            call("round", vec![dec("15"), Value::Integer(-40)]),
+            dec("0")
         );
     }
 
