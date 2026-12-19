@@ -15,12 +15,15 @@
 //! back as a field that holds the document id.
 
 use nodedb_types::DEFAULT_IDENTITY_COLUMN;
+#[cfg(any(feature = "remote", test))]
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
 /// `DESCRIBE` output column naming each field.
+#[cfg(any(feature = "remote", test))]
 const DESCRIBE_FIELD_COLUMN: &str = "field";
 /// `DESCRIBE` output column marking the key field.
+#[cfg(any(feature = "remote", test))]
 const DESCRIBE_KEY_COLUMN: &str = "primary_key";
 
 /// Whether a stored cell is the document's implicit identity cell.
@@ -36,6 +39,7 @@ pub(crate) fn is_identity_cell(name: &str, value: &Value, document_id: &str) -> 
 /// The result holds one row per field, with a `primary_key` cell marking the
 /// key. `is_key` decodes that cell in the transport's own shape. Exactly one
 /// row must be the key: none or several is an error naming the collection.
+#[cfg(any(feature = "remote", test))]
 pub(crate) fn identity_column_from_describe(
     collection: &str,
     columns: &[String],
@@ -86,6 +90,7 @@ pub(crate) fn identity_column_from_describe(
     }
 }
 
+#[cfg(any(feature = "remote", test))]
 fn describe_error(collection: &str, detail: impl std::fmt::Display) -> NodeDbError {
     NodeDbError::serialization(
         "describe",

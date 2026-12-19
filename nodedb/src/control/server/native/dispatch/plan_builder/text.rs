@@ -2,9 +2,9 @@
 
 //! Text search plan builders.
 
-use nodedb_types::QualifiedCollection;
 use nodedb_types::protocol::TextFields;
 use nodedb_types::text_search::TextSearchParams;
+use nodedb_types::{QualifiedCollection, SurrogateBitmap};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::server::native::dispatch::DispatchCtx;
@@ -54,6 +54,22 @@ pub(crate) async fn build_search(
     let field = fields.field.clone().filter(|f| !f.is_empty());
     check_text_read(ctx, collection, field.as_deref())?;
 
+    // The allowed ids restrict the candidates before ranking: an id bound to
+    // no row names no candidate.
+    let prefilter = match &fields.allowed_ids {
+        Some(ids) => {
+            let pks: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes()).collect();
+            let surrogates = super::helpers::existing_surrogates(ctx, collection, &pks).await?;
+            Some(
+                surrogates
+                    .into_iter()
+                    .flatten()
+                    .collect::<SurrogateBitmap>(),
+            )
+        }
+        None => None,
+    };
+
     Ok(PhysicalPlan::Text(TextOp::Search {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
         field,
@@ -61,7 +77,7 @@ pub(crate) async fn build_search(
         top_k,
         mode: params.mode,
         fuzzy: params.fuzzy,
-        prefilter: None,
+        prefilter,
         filters: Vec::new(),
         rls_filters: Vec::new(),
         scores: Vec::new(),

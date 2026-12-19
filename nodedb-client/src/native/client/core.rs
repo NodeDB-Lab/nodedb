@@ -129,8 +129,12 @@ impl NativeClient {
         err: NodeDbError,
         auth_retries: &mut usize,
         conn_retried: &mut bool,
+        is_request_auth: bool,
     ) -> NodeDbResult<PooledConnection<'a>> {
         if err.code() == ErrorCode::AUTH_EXPIRED {
+            if is_request_auth {
+                return Err(err);
+            }
             if self.pool.has_token_provider() && *auth_retries < self.pool.max_auth_retries() {
                 *auth_retries += 1;
                 return self.pool.refresh_and_acquire(conn).await;
@@ -407,8 +411,8 @@ impl NativeClient {
     }
 }
 
-macro_rules! __with_pooled_conn {
-    ($client:expr, |$conn:ident| $body:expr) => {{
+macro_rules! __with_pooled_conn_request_auth {
+    ($client:expr, $is_request_auth:expr, |$conn:ident| $body:expr) => {{
         let mut pinned_guard = $client.pinned.lock().await;
         pinned_guard.purge_if_tainted();
         if pinned_guard.tx_lost {
@@ -435,6 +439,7 @@ macro_rules! __with_pooled_conn {
                 Ok(mut $conn) => {
                     let mut auth_retries = 0usize;
                     let mut conn_retried = false;
+                    let is_request_auth: bool = $is_request_auth;
                     loop {
                         match { $body } {
                             Ok(res) => break Ok(res),
@@ -445,12 +450,12 @@ macro_rules! __with_pooled_conn {
                                         e,
                                         &mut auth_retries,
                                         &mut conn_retried,
+                                        is_request_auth,
                                     )
                                     .await
                                 {
                                     Ok(next) => $conn = next,
                                     Err(err) => break Err(err),
-                                }
                             }
                         }
                     }
@@ -458,6 +463,13 @@ macro_rules! __with_pooled_conn {
             }
         }
     }};
+}
+pub(super) use __with_pooled_conn_request_auth as with_pooled_conn_request_auth;
+
+macro_rules! __with_pooled_conn {
+    ($client:expr, |$conn:ident| $body:expr) => {
+        $crate::native::client::core::with_pooled_conn_request_auth!($client, false, |$conn| $body)
+    };
 }
 pub(super) use __with_pooled_conn as with_pooled_conn;
 
