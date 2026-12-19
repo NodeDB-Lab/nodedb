@@ -398,8 +398,7 @@ fn encode_string(table: &SymbolTable, input: &[u8]) -> Result<Vec<u8>, CodecErro
 }
 
 fn decode_string(symbols: &[Vec<u8>], encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let expanded_capacity = checked_mul(encoded.len(), MAX_SYMBOL_LEN, "FSST decoded string")?;
-    let capacity = decoded_len(expanded_capacity, "FSST decoded string")?;
+    let capacity = decoded_len(encoded.len(), "FSST encoded string")?;
     let mut out = Vec::with_capacity(capacity);
     let mut pos = 0;
 
@@ -414,6 +413,8 @@ fn decode_string(symbols: &[Vec<u8>], encoded: &[u8]) -> Result<Vec<u8>, CodecEr
                     detail: "FSST escape at end of encoded data".into(),
                 });
             }
+            let next_len = checked_add(out.len(), 1, "FSST decoded string")?;
+            decoded_len(next_len, "FSST decoded string")?;
             out.push(encoded[pos]);
             pos += 1;
         } else {
@@ -620,5 +621,45 @@ mod tests {
         for (a, b) in strings.iter().zip(decoded.iter()) {
             assert_eq!(a.as_slice(), b.as_slice());
         }
+    }
+
+    #[test]
+    fn single_string_over_eight_mib_encoded_roundtrips() {
+        // One-byte symbol, so the encoded length is the decoded length. It
+        // exceeds `MAX_DECODED_BYTES / MAX_SYMBOL_LEN` while the decoded bytes
+        // stay under the limit.
+        let repeat_count = crate::bounds::MAX_DECODED_BYTES / MAX_SYMBOL_LEN + 1;
+        let total_encoded = u32::try_from(repeat_count).unwrap();
+        let mut frame = Vec::with_capacity(16 + repeat_count);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.push(1);
+        frame.push(b'a');
+        frame.extend_from_slice(&total_encoded.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&total_encoded.to_le_bytes());
+        frame.resize(frame.len() + repeat_count, 0u8);
+
+        let decoded = decode(&frame).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0], vec![b'a'; repeat_count]);
+    }
+
+    #[test]
+    fn decode_string_rejects_actual_decoded_bytes_over_limit() {
+        let repeat_count = (crate::bounds::MAX_DECODED_BYTES / MAX_SYMBOL_LEN) + 1;
+        let total_encoded = u32::try_from(repeat_count).unwrap();
+        let mut frame = Vec::with_capacity(23 + repeat_count);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.push(MAX_SYMBOL_LEN as u8);
+        frame.extend_from_slice(b"12345678");
+        frame.extend_from_slice(&total_encoded.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&total_encoded.to_le_bytes());
+        frame.resize(frame.len() + repeat_count, 0u8);
+
+        assert!(matches!(
+            decode(&frame),
+            Err(CodecError::ResourceLimit { .. })
+        ));
     }
 }

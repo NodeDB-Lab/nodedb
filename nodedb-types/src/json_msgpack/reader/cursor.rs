@@ -36,11 +36,15 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     pub(crate) fn take_n(&mut self, n: usize) -> zerompk::Result<&'a [u8]> {
-        if self.pos + n > self.data.len() {
-            return Err(zerompk::Error::BufferTooSmall);
-        }
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(zerompk::Error::BufferTooSmall)?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or(zerompk::Error::BufferTooSmall)?;
+        self.pos = end;
         Ok(slice)
     }
 
@@ -128,5 +132,16 @@ mod tests {
         assert!(json_from_msgpack(&[]).is_err());
         assert!(value_from_msgpack(&[]).is_err());
         assert_eq!(msgpack_to_json_string(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn take_n_rejects_usize_overflow() {
+        let buf = [0u8; 8];
+        let mut cursor = super::Cursor::new(&buf);
+        cursor.pos = 5;
+        assert!(matches!(
+            cursor.take_n(usize::MAX - 3),
+            Err(zerompk::Error::BufferTooSmall)
+        ));
     }
 }

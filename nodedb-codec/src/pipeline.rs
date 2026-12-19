@@ -41,7 +41,7 @@ pub fn encode_i64_pipeline(values: &[i64], codec: ColumnCodec) -> Result<Vec<u8>
         ColumnCodec::Gorilla => Ok(crate::gorilla::encode_timestamps(values)),
         ColumnCodec::Raw => {
             let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            Ok(crate::raw::encode(&raw))
+            crate::raw::encode(&raw)
         }
         ColumnCodec::Lz4 => {
             let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -74,7 +74,7 @@ pub fn encode_f64_pipeline(values: &[f64], codec: ColumnCodec) -> Result<Vec<u8>
         ColumnCodec::Gorilla => Ok(crate::gorilla::encode_f64(values)),
         ColumnCodec::Raw => {
             let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            Ok(crate::raw::encode(&raw))
+            crate::raw::encode(&raw)
         }
         ColumnCodec::Lz4 => {
             let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -100,7 +100,7 @@ pub fn encode_bytes_pipeline(raw: &[u8], codec: ColumnCodec) -> Result<Vec<u8>, 
             let fsst_bytes = crate::fsst::encode(&[raw])?;
             crate::rans::encode(&fsst_bytes)
         }
-        ColumnCodec::Raw => Ok(crate::raw::encode(raw)),
+        ColumnCodec::Raw => crate::raw::encode(raw),
         ColumnCodec::Lz4 => crate::lz4::encode(raw),
         ColumnCodec::Zstd => crate::zstd_codec::encode(raw),
         ColumnCodec::FastLanesLz4 => {
@@ -114,10 +114,10 @@ pub fn encode_bytes_pipeline(raw: &[u8], codec: ColumnCodec) -> Result<Vec<u8>, 
                     .collect();
                 encode_fastlanes_lz4_i64(&i64_vals)
             } else {
-                Ok(crate::raw::encode(raw))
+                crate::raw::encode(raw)
             }
         }
-        _ => Ok(crate::raw::encode(raw)),
+        _ => crate::raw::encode(raw),
     }
 }
 
@@ -535,11 +535,11 @@ mod tests {
         assert!(decode_bytes_pipeline(&[1, 2, 3], ColumnCodec::FastLanesLz4).is_err());
 
         // A raw frame for a 4-byte-aligned payload must not be accepted as FastLanesLz4 fallback.
-        let aligned_raw_frame = crate::raw::encode(&[1, 2, 3, 4]);
+        let aligned_raw_frame = crate::raw::encode(&[1, 2, 3, 4]).unwrap();
         assert!(decode_bytes_pipeline(&aligned_raw_frame, ColumnCodec::FastLanesLz4).is_err());
 
         // Trailing bytes beyond the declared raw frame length must be rejected.
-        let mut padded_raw_frame = crate::raw::encode(&[1, 2, 3]);
+        let mut padded_raw_frame = crate::raw::encode(&[1, 2, 3]).unwrap();
         padded_raw_frame.push(0);
         assert!(decode_bytes_pipeline(&padded_raw_frame, ColumnCodec::FastLanesLz4).is_err());
 

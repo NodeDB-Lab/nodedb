@@ -250,8 +250,18 @@ impl SyncSession {
         }
 
         // Decode Gorilla blocks to verify integrity.
-        let timestamps = nodedb_codec::GorillaDecoder::new(&msg.ts_block).decode_all();
-        let values = nodedb_codec::GorillaDecoder::new(&msg.val_block).decode_all();
+        let Ok(mut ts_dec) = nodedb_codec::GorillaDecoder::new(&msg.ts_block) else {
+            error!(collection = %msg.collection, batch_id = msg.batch_id,
+                "timeseries sample blocks have truncated Gorilla header; closing without a verdict");
+            return None;
+        };
+        let Ok(mut val_dec) = nodedb_codec::GorillaDecoder::new(&msg.val_block) else {
+            error!(collection = %msg.collection, batch_id = msg.batch_id,
+                "timeseries sample blocks have truncated Gorilla header; closing without a verdict");
+            return None;
+        };
+        let timestamps = ts_dec.decode_all();
+        let values = val_dec.decode_all();
 
         let decoded_count = timestamps.len();
         if decoded_count == 0

@@ -70,6 +70,12 @@ fn checked_advance(buf: &[u8], offset: usize, size: usize) -> Option<usize> {
     if end <= buf.len() { Some(end) } else { None }
 }
 
+/// Return `Some(offset + header + len)` without overflowing `header + len`.
+#[inline(always)]
+fn checked_advance_sized(buf: &[u8], offset: usize, header: usize, len: usize) -> Option<usize> {
+    checked_advance(buf, offset, header.checked_add(len)?)
+}
+
 fn skip_value_depth(buf: &[u8], offset: usize, depth: u16) -> Option<usize> {
     if depth > MAX_DEPTH {
         return None;
@@ -114,33 +120,33 @@ fn skip_value_depth(buf: &[u8], offset: usize, depth: u16) -> Option<usize> {
         // fixstr (0xa0..=0xbf)
         0xa0..=0xbf => {
             let len = (tag & 0x1f) as usize;
-            checked_advance(buf, offset, 1 + len)
+            checked_advance_sized(buf, offset, 1, len)
         }
         STR8 => {
             let len = get(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 2 + len)
+            checked_advance_sized(buf, offset, 2, len)
         }
         STR16 => {
             let len = read_u16_be(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 3 + len)
+            checked_advance_sized(buf, offset, 3, len)
         }
         STR32 => {
             let len = read_u32_be(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 5 + len)
+            checked_advance_sized(buf, offset, 5, len)
         }
 
         // bin
         BIN8 => {
             let len = get(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 2 + len)
+            checked_advance_sized(buf, offset, 2, len)
         }
         BIN16 => {
             let len = read_u16_be(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 3 + len)
+            checked_advance_sized(buf, offset, 3, len)
         }
         BIN32 => {
             let len = read_u32_be(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 5 + len)
+            checked_advance_sized(buf, offset, 5, len)
         }
 
         // fixed-width numerics (bounds-check against buffer length)
@@ -159,15 +165,15 @@ fn skip_value_depth(buf: &[u8], offset: usize, depth: u16) -> Option<usize> {
         FIXEXT16 => checked_advance(buf, offset, 18),
         EXT8 => {
             let len = get(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 3 + len)
+            checked_advance_sized(buf, offset, 3, len)
         }
         EXT16 => {
             let len = read_u16_be(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 4 + len)
+            checked_advance_sized(buf, offset, 4, len)
         }
         EXT32 => {
             let len = read_u32_be(buf, offset + 1)? as usize;
-            checked_advance(buf, offset, 6 + len)
+            checked_advance_sized(buf, offset, 6, len)
         }
 
         // 0xc1 is never used in the spec
@@ -339,6 +345,14 @@ mod tests {
         // EXT32: claims max length
         let buf = [0xc9u8, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00];
         assert_eq!(skip_value(&buf, 0), None);
+    }
+
+    #[test]
+    fn checked_advance_sized_rejects_usize_overflow() {
+        let buf = [0u8; 8];
+        assert_eq!(checked_advance_sized(&buf, 0, 5, usize::MAX - 4), None);
+        assert_eq!(checked_advance_sized(&buf, 0, 5, usize::MAX), None);
+        assert_eq!(checked_advance_sized(&buf, 0, 6, usize::MAX - 5), None);
     }
 
     /// Deeply nested maps/arrays must cause `skip_value` to return `None`

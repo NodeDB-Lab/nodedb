@@ -62,29 +62,33 @@ pub(crate) async fn resolve_and_emit_merge_ops(
     let target_collection = target_collection.clone();
     let rls_write_check = rls_write_check.clone();
 
+    crate::control::security::rls::admit_write_gate_images(
+        &rls_write_check,
+        std::iter::empty(),
+        tenant_id.as_u64(),
+        target_collection.as_str(),
+        &crate::control::crs_context::crs_context_for(state),
+    )?;
+
     let arms = resolve_merge_arms(state, identity, tenant_id, task).await?;
 
     // Gate every resolved arm on the target's write policy (post-image for
     // UPDATE/INSERT, pre-image for DELETE): this expansion rewrites the
     // statement past RLS injection, so without this check a governed MERGE
     // launders into ungoverned point writes.
-    if let nodedb_types::WriteGateDecision::Evaluate(predicate) = rls_write_check.decision() {
-        let bodies = arms
-            .updates
-            .iter()
-            .map(|(_, _, body, _)| body)
-            .chain(arms.deletes.iter().map(|(_, _, body)| body))
-            .chain(arms.inserts.iter().map(|(_, body)| body));
-        for body in bodies {
-            crate::control::security::rls::admit_compiled_write_image(
-                predicate,
-                body,
-                tenant_id.as_u64(),
-                target_collection.as_str(),
-                &crate::control::crs_context::crs_context_for(state),
-            )?;
-        }
-    }
+    let bodies = arms
+        .updates
+        .iter()
+        .map(|(_, _, body, _)| body.as_slice())
+        .chain(arms.deletes.iter().map(|(_, _, body)| body.as_slice()))
+        .chain(arms.inserts.iter().map(|(_, body)| body.as_slice()));
+    crate::control::security::rls::admit_write_gate_images(
+        &rls_write_check,
+        bodies,
+        tenant_id.as_u64(),
+        target_collection.as_str(),
+        &crate::control::crs_context::crs_context_for(state),
+    )?;
 
     let catalog = state.credentials.catalog();
     let target_bare =
@@ -243,6 +247,23 @@ async fn emit_arms(
             .ok_or_else(|| crate::Error::PlanError {
                 detail: "MERGE expansion carries no write policy".into(),
             })?;
+    let delete_write_check = match rls_write_check.decision() {
+        // Already decided against the merge's write predicate by
+        // `admit_write_gate_images` above; this op removes that same row,
+        // and PointDelete cannot carry a live Predicate across replication.
+        nodedb_types::WriteGateDecision::Evaluate(_) => {
+            nodedb_types::RlsWriteCheck::decided_earlier_in_request()
+        }
+        nodedb_types::WriteGateDecision::AdmitAll => rls_write_check.clone(),
+        nodedb_types::WriteGateDecision::DenyNotInjected => {
+            return Err(crate::Error::Internal {
+                detail: format!(
+                    "write plan for '{target_collection}' reached MERGE emit_arms before RLS \
+                     injection ran; this is an internal invariant break, not a policy rejection"
+                ),
+            });
+        }
+    };
     // Each arm answers the statement's `RETURNING` from the row it stages,
     // under the target's read policy: an updated or inserted row's new
     // image, a removed row's old image. The rows stage in the join's output
@@ -361,10 +382,10 @@ async fn emit_arms(
                     pk_bytes,
                     returning: returning.clone(),
                     rls_filters: rls_filters.clone(),
-                    // Already decided against the merge's write predicate by
-                    // `admit_compiled_write_image` above; this op removes that
-                    // same row, so re-checking re-runs the same test.
-                    rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+                    // Stamped `DecidedEarlierInRequest` when a predicate applied
+                    // (already checked by `admit_write_gate_images` above), or kept
+                    // as the original non-predicate check; never launders `PendingInjection`.
+                    rls_write_check: delete_write_check.clone(),
                     resolved_sum_targets: Vec::new(),
                 }),
             ),
@@ -388,3 +409,7 @@ fn point_task(task: &PhysicalTask, vshard_id: VShardId, plan: PhysicalPlan) -> P
         txn_id: task.txn_id,
     }
 }
+
+#[cfg(test)]
+#[path = "expand_staged_merge_tests.rs"]
+mod tests;

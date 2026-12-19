@@ -156,14 +156,16 @@ pub(crate) fn run_valid_frames(seed: &[u8]) {
         nodedb_codec::rans::decode,
     );
 
-    let raw_frame = nodedb_codec::raw::encode(&bytes);
-    decode_raw_frame(&raw_frame);
-    decode_near_valid_variants(seed, &raw_frame, decode_raw_frame);
+    if let Ok(raw_frame) = nodedb_codec::raw::encode(&bytes) {
+        decode_raw_frame(&raw_frame);
+        decode_near_valid_variants(seed, &raw_frame, decode_raw_frame);
+    }
     let mut raw_encoder = nodedb_codec::raw::RawEncoder::new();
     raw_encoder.push(&bytes);
-    let raw_frame = raw_encoder.finish();
-    decode_raw_frame(&raw_frame);
-    decode_near_valid_variants(seed, &raw_frame, decode_raw_frame);
+    if let Ok(raw_frame) = raw_encoder.finish() {
+        decode_raw_frame(&raw_frame);
+        decode_near_valid_variants(seed, &raw_frame, decode_raw_frame);
+    }
 
     let dims = f32_values.len();
     decode_generated_frame(

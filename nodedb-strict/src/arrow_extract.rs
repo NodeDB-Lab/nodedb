@@ -59,11 +59,17 @@ pub fn extract_column_to_arrow(
         | ColumnType::Set
         | ColumnType::Range
         | ColumnType::Record => extract_binary(decoder, tuples, col_idx, n),
-        ColumnType::Decimal { .. } => extract_decimal_as_string(decoder, tuples, col_idx, n),
-        ColumnType::Uuid => extract_uuid(decoder, tuples, col_idx, n),
-        ColumnType::Ulid => extract_uuid(decoder, tuples, col_idx, n), // same 16-byte layout
+        ColumnType::Decimal { .. } => extract_fixed_16_string(decoder, tuples, col_idx, n, |b| {
+            rust_decimal::Decimal::deserialize(b).to_string()
+        }),
+        ColumnType::Uuid => extract_fixed_16_string(decoder, tuples, col_idx, n, |b| {
+            uuid::Uuid::from_bytes(b).to_string()
+        }),
+        ColumnType::Ulid => extract_fixed_16_string(decoder, tuples, col_idx, n, |b| {
+            ulid::Ulid::from_bytes(b).to_string()
+        }),
         ColumnType::Duration => extract_int64(decoder, tuples, col_idx, n), // i64 microseconds
-        ColumnType::Regex => extract_string(decoder, tuples, col_idx, n), // stored as string
+        ColumnType::Regex => extract_string(decoder, tuples, col_idx, n),   // stored as string
         ColumnType::SparseVector => extract_string(decoder, tuples, col_idx, n), // stored as string
         ColumnType::Vector(dim) => extract_vector(decoder, tuples, col_idx, n, *dim as usize),
         // ColumnType is #[non_exhaustive]; unknown future types are extracted
@@ -262,59 +268,23 @@ fn extract_binary(
     }
 }
 
-/// Decimal → String representation for Arrow (DataFusion handles decimal as strings
-/// or Decimal128 — we use string for lossless representation).
-fn extract_decimal_as_string(
+/// Extract a 16-byte fixed-size column (`Decimal`, `Uuid`, `Ulid`) as formatted strings.
+fn extract_fixed_16_string(
     decoder: &TupleDecoder,
     tuples: &[&[u8]],
     col_idx: usize,
     n: usize,
+    format: fn([u8; 16]) -> String,
 ) -> Result<ArrayRef, StrictError> {
     let (null_buf, null_count) = build_null_buffer(decoder, tuples, col_idx)?;
     let mut strs: Vec<Option<String>> = Vec::with_capacity(n);
 
     for tuple in tuples {
         if let Some(raw) = decoder.extract_fixed_raw(tuple, col_idx)? {
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&raw[..16]);
-            let dec = rust_decimal::Decimal::deserialize(bytes);
-            strs.push(Some(dec.to_string()));
-        } else {
-            strs.push(None);
-        }
-    }
-
-    let array = StringArray::from(strs);
-    if null_count > 0 {
-        let data = array
-            .into_data()
-            .into_builder()
-            .null_bit_buffer(Some(null_buf.into_inner().into_inner()))
-            .build()
-            .expect("arrow array builder lengths are consistent");
-        Ok(Arc::new(StringArray::from(data)))
-    } else {
-        Ok(Arc::new(array))
-    }
-}
-
-fn extract_uuid(
-    decoder: &TupleDecoder,
-    tuples: &[&[u8]],
-    col_idx: usize,
-    n: usize,
-) -> Result<ArrayRef, StrictError> {
-    let (null_buf, null_count) = build_null_buffer(decoder, tuples, col_idx)?;
-    let mut strs: Vec<Option<String>> = Vec::with_capacity(n);
-
-    for tuple in tuples {
-        if let Some(raw) = decoder.extract_fixed_raw(tuple, col_idx)? {
-            let uuid = uuid::Uuid::from_bytes(
-                raw[..16]
-                    .try_into()
-                    .expect("extract_fixed_raw guarantees exact size"),
-            );
-            strs.push(Some(uuid.to_string()));
+            let bytes: [u8; 16] = raw[..16]
+                .try_into()
+                .expect("extract_fixed_raw guarantees exact size");
+            strs.push(Some(format(bytes)));
         } else {
             strs.push(None);
         }
@@ -545,5 +515,65 @@ mod tests {
         assert_eq!(int_arr.len(), 10_000);
         assert_eq!(int_arr.value(0), 0);
         assert_eq!(int_arr.value(9999), 9999);
+    }
+
+    #[test]
+    fn extract_ulid_and_uuid_columns_preserve_canonical_formatting() {
+        let schema = StrictSchema::new(vec![
+            ColumnDef::nullable("ulid_col", ColumnType::Ulid),
+            ColumnDef::nullable("uuid_col", ColumnType::Uuid),
+        ])
+        .unwrap();
+        let decoder = TupleDecoder::new(&schema);
+        let rows = vec![
+            vec![
+                Value::Ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV".into()),
+                Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into()),
+            ],
+            vec![Value::Null, Value::Null],
+        ];
+        let encoded = encode_rows(&schema, &rows);
+        let refs: Vec<&[u8]> = encoded.iter().map(|v| v.as_slice()).collect();
+
+        let ulid_arr = extract_column_to_arrow(&schema, &decoder, &refs, 0).unwrap();
+        let ulid_strs = ulid_arr.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(ulid_strs.len(), 2);
+        assert_eq!(ulid_strs.value(0), "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        assert_eq!(ulid_strs.value(0).len(), 26);
+        assert!(ulid_strs.is_null(1));
+        assert_eq!(ulid_strs.null_count(), 1);
+
+        let uuid_arr = extract_column_to_arrow(&schema, &decoder, &refs, 1).unwrap();
+        let uuid_strs = uuid_arr.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(uuid_strs.len(), 2);
+        assert_eq!(uuid_strs.value(0), "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(uuid_strs.value(0).len(), 36);
+        assert!(uuid_strs.is_null(1));
+        assert_eq!(uuid_strs.null_count(), 1);
+    }
+
+    #[test]
+    fn extract_decimal_column_with_nulls() {
+        let schema = StrictSchema::new(vec![ColumnDef::nullable(
+            "amount",
+            ColumnType::Decimal(None),
+        )])
+        .unwrap();
+        let decoder = TupleDecoder::new(&schema);
+        let rows = vec![
+            vec![Value::Decimal("123.45".parse().unwrap())],
+            vec![Value::Null],
+            vec![Value::Decimal("-0.005".parse().unwrap())],
+        ];
+        let encoded = encode_rows(&schema, &rows);
+        let refs: Vec<&[u8]> = encoded.iter().map(|v| v.as_slice()).collect();
+
+        let arr = extract_column_to_arrow(&schema, &decoder, &refs, 0).unwrap();
+        let dec_strs = arr.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(dec_strs.len(), 3);
+        assert_eq!(dec_strs.value(0), "123.45");
+        assert!(dec_strs.is_null(1));
+        assert_eq!(dec_strs.value(2), "-0.005");
+        assert_eq!(dec_strs.null_count(), 1);
     }
 }

@@ -14,14 +14,21 @@
 //! The length header is included for consistency with other codecs
 //! (allows the decoder to validate data integrity).
 
+use crate::bounds::{checked_add, encode_u32_len};
 use crate::error::CodecError;
 
+fn encode_len_header(len: usize) -> Result<[u8; 4], CodecError> {
+    encode_u32_len(len, "Raw").map(u32::to_le_bytes)
+}
+
 /// Encode raw bytes (identity codec with length header).
-pub fn encode(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + data.len());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+pub fn encode(data: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let header = encode_len_header(data.len())?;
+    let total_len = checked_add(4, data.len(), "Raw encoded output")?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&header);
     out.extend_from_slice(data);
-    out
+    Ok(out)
 }
 
 /// Decode raw bytes (validates length header).
@@ -98,7 +105,7 @@ impl RawEncoder {
         self.buf.is_empty()
     }
 
-    pub fn finish(self) -> Vec<u8> {
+    pub fn finish(self) -> Result<Vec<u8>, CodecError> {
         encode(&self.buf)
     }
 }
@@ -128,7 +135,7 @@ mod tests {
 
     #[test]
     fn empty_roundtrip() {
-        let encoded = encode(&[]);
+        let encoded = encode(&[]).unwrap();
         let decoded = decode(&encoded).unwrap();
         assert!(decoded.is_empty());
     }
@@ -136,7 +143,7 @@ mod tests {
     #[test]
     fn data_roundtrip() {
         let data = b"hello world";
-        let encoded = encode(data);
+        let encoded = encode(data).unwrap();
         let decoded = decode(&encoded).unwrap();
         assert_eq!(decoded, data);
         // 4 header + 11 data = 15
@@ -146,7 +153,7 @@ mod tests {
     #[test]
     fn zero_copy_decode() {
         let data = b"test data";
-        let encoded = encode(data);
+        let encoded = encode(data).unwrap();
         let slice = decode_ref(&encoded).unwrap();
         assert_eq!(slice, data.as_ref());
     }
@@ -154,7 +161,7 @@ mod tests {
     #[test]
     fn binary_data() {
         let data: Vec<u8> = (0..256).map(|i| i as u8).collect();
-        let encoded = encode(&data);
+        let encoded = encode(&data).unwrap();
         let decoded = decode(&encoded).unwrap();
         assert_eq!(decoded, data);
     }
@@ -164,7 +171,7 @@ mod tests {
         // Typical symbol column: array of u32 IDs as LE bytes.
         let ids: Vec<u32> = (0..1000).collect();
         let raw: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-        let encoded = encode(&raw);
+        let encoded = encode(&raw).unwrap();
         let decoded = decode(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
@@ -174,9 +181,37 @@ mod tests {
         let mut enc = RawEncoder::new();
         enc.push(b"hello ");
         enc.push(b"world");
-        let encoded = enc.finish();
+        let encoded = enc.finish().unwrap();
         let decoded = decode(&encoded).unwrap();
         assert_eq!(decoded, b"hello world");
+    }
+
+    #[test]
+    fn encode_len_header_accepts_u32_max() {
+        assert_eq!(
+            encode_len_header(u32::MAX as usize).unwrap(),
+            u32::MAX.to_le_bytes()
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn encode_len_header_rejects_above_u32_max() {
+        let err = encode_len_header(u32::MAX as usize + 1).unwrap_err();
+        assert!(matches!(
+            err,
+            CodecError::ResourceLimit { limit, .. } if limit == u32::MAX as usize
+        ));
+    }
+
+    #[test]
+    fn streaming_encoder_roundtrips_via_raw_decoder() {
+        let mut enc = RawEncoder::new();
+        enc.push(b"alpha ");
+        enc.push(b"beta");
+        let encoded = enc.finish().unwrap();
+        assert_eq!(RawDecoder::decode_all(&encoded).unwrap(), b"alpha beta");
+        assert_eq!(RawDecoder::decode_ref(&encoded).unwrap(), b"alpha beta");
     }
 
     #[test]
