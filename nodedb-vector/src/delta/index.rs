@@ -47,9 +47,11 @@ impl DeltaIndex {
         Ok(())
     }
 
-    /// Mark `id` as tombstoned.  It will be excluded from `search` results
-    /// and from the patch applied to the main HNSW.
+    /// Mark `id` as tombstoned.  A fresh vector staged under `id` is dropped
+    /// now, and the patch deletes `id` from the main HNSW. A vector inserted
+    /// under `id` after this call is a new vector and survives.
     pub fn tombstone(&mut self, id: u32) {
+        self.fresh.retain(|(fresh_id, _)| *fresh_id != id);
         self.tombstones.insert(id);
     }
 
@@ -63,7 +65,7 @@ impl DeltaIndex {
         self.fresh.len()
     }
 
-    /// Brute-force scan over fresh vectors (excluding tombstones), returning
+    /// Brute-force scan over fresh vectors, returning
     /// the top-`k` results sorted ascending by distance. A query without
     /// the index dimension fails with [`VectorError::DimensionMismatch`].
     pub fn search(
@@ -80,7 +82,6 @@ impl DeltaIndex {
         let mut scored: Vec<(u32, f32)> = self
             .fresh
             .iter()
-            .filter(|(id, _)| !self.tombstones.contains(id))
             .map(|(id, vec)| (*id, distance(query, vec, metric)))
             .collect();
 

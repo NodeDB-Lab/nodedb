@@ -107,13 +107,7 @@ impl<'a> LirePatcher<'a> {
         let mut patched_ids: std::collections::HashSet<u32> =
             std::collections::HashSet::with_capacity(fresh.len());
 
-        for (user_id, vector) in fresh {
-            // Skip tombstoned fresh inserts — they were deleted before we
-            // could patch them.
-            if tombstone_ids.contains(&user_id) {
-                continue;
-            }
-
+        for (_, vector) in fresh {
             // The HNSW uses its own internal monotonic IDs (insertion order).
             // We record what the next id will be before the insert.
             let new_internal_id = self.main.len() as u32;
@@ -177,6 +171,7 @@ mod tests {
     use super::*;
     use crate::hnsw::HnswIndex;
     use nodedb_types::hnsw::HnswParams;
+    use nodedb_types::vector_distance::DistanceMetric;
 
     fn small_params() -> HnswParams {
         HnswParams {
@@ -247,6 +242,30 @@ mod tests {
         assert_eq!(stats.patched, 0);
         assert_eq!(stats.tombstoned_marked, 0);
         assert_eq!(main.len(), initial_len);
+    }
+
+    #[test]
+    fn insert_after_tombstone_of_the_same_id_is_patched_into_main() {
+        let mut main = HnswIndex::with_seed(3, small_params(), 5);
+        for i in 0u32..5 {
+            main.insert(vec![(i + 1) as f32, 0.0, 0.0])
+                .expect("insert failed");
+        }
+
+        let mut delta = DeltaIndex::new(3, 16);
+        delta.insert(10, vec![0.0, 10.0, 0.0]).unwrap();
+        delta.tombstone(10);
+        delta.insert(10, vec![0.0, 0.0, 12.0]).unwrap();
+        let found = delta
+            .search(&[0.0, 0.0, 12.0], 1, DistanceMetric::L2)
+            .unwrap();
+        assert_eq!(found.first().map(|hit| hit.0), Some(10));
+
+        let mut patcher = LirePatcher::new(&mut main, &mut delta);
+        let stats = patcher.patch(4, 20).expect("patch failed");
+
+        assert_eq!(stats.patched, 1);
+        assert_eq!(main.len(), 6);
     }
 
     #[test]
