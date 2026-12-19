@@ -132,6 +132,29 @@ pub(super) fn build_router(state: AppState) -> Router {
                 routes::wasm_upload::MAX_WASM_MODULE_BYTES,
             )),
         )
+        .route(
+            "/v1/push/devices",
+            post(routes::push::register_device).layer(DefaultBodyLimit::max(
+                routes::push::REGISTER_DEVICE_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/v1/push/devices/{device_id}",
+            axum::routing::delete(routes::push::delete_device),
+        )
+        .route(
+            "/v1/admin/push/fcm",
+            get(routes::push::get_fcm_provider)
+                .put(routes::push::put_fcm_provider)
+                .delete(routes::push::delete_fcm_provider)
+                .layer(DefaultBodyLimit::max(routes::push::PUT_PROVIDER_MAX_BYTES)),
+        )
+        .route(
+            "/v1/admin/push/test",
+            post(routes::push::test_push)
+                .layer(DefaultBodyLimit::max(routes::push::TEST_PUSH_MAX_BYTES)),
+        )
+        .route("/v1/admin/push/dlq/replay", post(routes::push::replay_dlq))
         .route("/v1/cdc/{collection}/poll", get(routes::cdc::poll_changes))
         .route(
             "/v1/streams/{stream}/poll",

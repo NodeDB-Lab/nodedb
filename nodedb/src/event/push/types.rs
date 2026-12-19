@@ -87,7 +87,7 @@ pub struct ProviderHealth {
 /// Redacted view of an FCM provider suitable for SQL/HTTP responses.
 ///
 /// Never includes `sealed_private_key_pem`, plaintext private keys, or tokens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FcmProviderView {
     pub database_id: DatabaseId,
     pub tenant_id: u64,

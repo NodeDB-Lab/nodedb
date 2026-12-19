@@ -62,6 +62,14 @@ pub(super) fn engine_ops_prefix_write(upper: &str) -> Option<&'static str> {
 pub(super) fn introspection_prefix_write(upper: &str) -> Option<&'static str> {
     const PREFIXES: &[(&str, &str)] = &[
         ("REQUEUE TRIGGER DLQ", "REQUEUE TRIGGER DLQ"),
+        ("CREATE PUSH PROVIDER", "CREATE PUSH PROVIDER"),
+        (
+            "CREATE OR REPLACE PUSH PROVIDER",
+            "CREATE OR REPLACE PUSH PROVIDER",
+        ),
+        ("DROP PUSH PROVIDER", "DROP PUSH PROVIDER"),
+        ("TEST PUSH", "TEST PUSH"),
+        ("REQUEUE PUSH DLQ", "REQUEUE PUSH DLQ"),
         ("IMPERSONATE AUTH USER ", "IMPERSONATE AUTH USER"),
         ("STOP IMPERSONATION", "STOP IMPERSONATION"),
         ("DELEGATE AUTH USER ", "DELEGATE AUTH USER"),

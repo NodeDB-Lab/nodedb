@@ -25,6 +25,9 @@ pub fn audit_text_for(sql: &str) -> Option<String> {
     if let Some(text) = credential::audit_text(trimmed, &upper) {
         return Some(text);
     }
+    if let Some(text) = push_audit_text(trimmed, &upper) {
+        return Some(text);
+    }
     let create = upper.starts_with("CREATE USER ");
     if !create && !upper.starts_with("ALTER USER ") {
         return None;
@@ -69,9 +72,76 @@ pub fn audit_text_for(sql: &str) -> Option<String> {
     }
 }
 
+fn push_audit_text(trimmed: &str, upper: &str) -> Option<String> {
+    if upper.starts_with("CREATE OR REPLACE PUSH PROVIDER") {
+        let name = trimmed
+            .split_whitespace()
+            .nth(5)
+            .filter(|tok| !tok.eq_ignore_ascii_case("WITH"));
+        return Some(match name {
+            Some(n) => format!("CREATE OR REPLACE PUSH PROVIDER {n} /* redacted */"),
+            None => "CREATE OR REPLACE PUSH PROVIDER /* redacted */".to_string(),
+        });
+    }
+    if upper.starts_with("CREATE PUSH PROVIDER") {
+        let name = trimmed
+            .split_whitespace()
+            .nth(3)
+            .filter(|tok| !tok.eq_ignore_ascii_case("WITH"));
+        return Some(match name {
+            Some(n) => format!("CREATE PUSH PROVIDER {n} /* redacted */"),
+            None => "CREATE PUSH PROVIDER /* redacted */".to_string(),
+        });
+    }
+    if upper.starts_with("TEST PUSH TO TOKEN") {
+        return Some("TEST PUSH TO TOKEN /* redacted */".to_string());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::audit_text_for;
+
+    #[test]
+    fn push_provider_and_test_token_are_redacted() {
+        let sql = "CREATE OR REPLACE PUSH PROVIDER fcm WITH (service_account_json = '{\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nSECRET\"}')";
+        assert_eq!(
+            audit_text_for(sql).as_deref(),
+            Some("CREATE OR REPLACE PUSH PROVIDER fcm /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("create push provider fcm with (service_account_json = 'secret')")
+                .as_deref(),
+            Some("CREATE PUSH PROVIDER fcm /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("CREATE OR REPLACE PUSH PROVIDER").as_deref(),
+            Some("CREATE OR REPLACE PUSH PROVIDER /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("CREATE PUSH PROVIDER").as_deref(),
+            Some("CREATE PUSH PROVIDER /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("CREATE PUSH PROVIDER WITH (service_account_json = 'secret')")
+                .as_deref(),
+            Some("CREATE PUSH PROVIDER /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("TEST PUSH TO TOKEN 'fcm-tok-secret-123' TITLE 'hi' BODY 'there'")
+                .as_deref(),
+            Some("TEST PUSH TO TOKEN /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("test push to token").as_deref(),
+            Some("TEST PUSH TO TOKEN /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("TEST PUSH TO USER 'u1' TITLE 'hi' BODY 'there'"),
+            None
+        );
+    }
 
     #[test]
     fn a_credential_keeps_its_name_and_type_only() {

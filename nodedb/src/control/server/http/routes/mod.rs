@@ -14,6 +14,7 @@ pub mod metrics;
 mod ndjson_error;
 mod neutral_ddl;
 pub mod promql;
+pub mod push;
 pub mod query;
 pub mod query_stream;
 mod result_shape;

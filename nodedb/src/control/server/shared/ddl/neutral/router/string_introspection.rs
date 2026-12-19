@@ -17,6 +17,7 @@ use super::super::inspect_audit;
 use super::super::metering_ddl;
 use super::super::observability;
 use super::super::org_ddl;
+use super::super::push;
 use super::super::quota_ddl;
 use super::super::scope_ddl;
 use super::super::scope_query_ddl;
@@ -39,6 +40,13 @@ enum Arm {
     ShowAuditLog,
     ShowTriggerDlq,
     RequeueTriggerDlq,
+    CreatePushProvider,
+    DropPushProvider,
+    ShowPushProviders,
+    ShowPushDevices,
+    ShowPushDeliveries,
+    TestPush,
+    RequeuePushDlq,
     ShowGrants,
     Impersonate,
     StopImpersonation,
@@ -117,6 +125,29 @@ fn classify(sql: &str, upper: &str, database_id: DatabaseId) -> Option<Arm> {
     }
     if upper.starts_with("REQUEUE TRIGGER DLQ") {
         return Some(Arm::RequeueTriggerDlq);
+    }
+    if upper.starts_with("CREATE OR REPLACE PUSH PROVIDER")
+        || upper.starts_with("CREATE PUSH PROVIDER")
+    {
+        return Some(Arm::CreatePushProvider);
+    }
+    if upper.starts_with("DROP PUSH PROVIDER") {
+        return Some(Arm::DropPushProvider);
+    }
+    if upper.starts_with("SHOW PUSH PROVIDERS") {
+        return Some(Arm::ShowPushProviders);
+    }
+    if upper.starts_with("SHOW PUSH DEVICES") {
+        return Some(Arm::ShowPushDevices);
+    }
+    if upper.starts_with("SHOW PUSH DELIVERIES") {
+        return Some(Arm::ShowPushDeliveries);
+    }
+    if upper.starts_with("TEST PUSH") {
+        return Some(Arm::TestPush);
+    }
+    if upper.starts_with("REQUEUE PUSH DLQ") {
+        return Some(Arm::RequeuePushDlq);
     }
     if upper.starts_with("SHOW GRANTS") {
         return Some(Arm::ShowGrants);
@@ -311,6 +342,15 @@ pub(super) async fn try_string(
             };
             inspect::requeue_trigger_dlq(state, identity, entry_id)
         }
+        Arm::CreatePushProvider => {
+            push::create_or_replace_provider(state, identity, sql, database_id).await
+        }
+        Arm::DropPushProvider => push::drop_provider(state, identity, sql, database_id).await,
+        Arm::ShowPushProviders => push::show_providers(state, identity, database_id),
+        Arm::ShowPushDevices => push::show_devices(state, identity, sql, database_id).await,
+        Arm::ShowPushDeliveries => push::show_deliveries(state, identity, sql, database_id).await,
+        Arm::TestPush => push::test_push_send(state, identity, sql, database_id).await,
+        Arm::RequeuePushDlq => push::requeue_dlq(state, identity, sql, database_id),
         Arm::ShowGrants => inspect::show_grants(state, identity, &parts),
         Arm::Impersonate => impersonation::impersonate(state, identity, &parts),
         Arm::StopImpersonation => impersonation::stop_impersonation(state, identity, &parts),
