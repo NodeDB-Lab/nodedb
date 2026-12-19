@@ -22,6 +22,7 @@ pub const DELIVERIES_RETENTION_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
 pub const RETENTION_GC_INTERVAL: Duration = Duration::from_secs(3_600);
 
 const GC_SCAN_PAGE_SIZE: usize = 500;
+const MAX_GC_BATCH: usize = 2_048;
 
 /// Compute the inclusive expiration cutoff timestamp in Unix epoch ms.
 pub fn retention_cutoff_ms(now_ms: u64, retention_ms: u64) -> u64 {
@@ -131,6 +132,9 @@ async fn prune_collection(
     let mut to_delete = Vec::new();
     let mut offset = 0usize;
     loop {
+        if to_delete.len() >= MAX_GC_BATCH {
+            break;
+        }
         let Some(rows) = scan_push_collection_page(
             state,
             database_id,
@@ -157,6 +161,9 @@ async fn prune_collection(
             }
             if let Some(id) = row_id(&row) {
                 to_delete.push(id);
+                if to_delete.len() >= MAX_GC_BATCH {
+                    break;
+                }
             }
         }
         if fetched < GC_SCAN_PAGE_SIZE {

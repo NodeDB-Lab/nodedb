@@ -286,6 +286,22 @@ pub async fn handle_single_target<S: PushDispatchSink>(
         Err(err) => {
             let msg = err.to_string();
             sink.record_provider_error(db_id, item.tenant_id, msg.clone());
+            if target.target_key.starts_with("raw:") {
+                record("failed", None, Some("TOKEN_RETRY_UNSUPPORTED"));
+                return TargetDispatchResult::FailedPermanent;
+            }
+            if matches!(err, PushError::TokenExchange { .. }) && attempts < MAX_RETRIES {
+                let delay = compute_retry_delay_ms(attempts, None);
+                record("retrying", None, Some(&msg));
+                sink.enqueue_retry(item.to_queue_entry(
+                    target,
+                    msg,
+                    attempts,
+                    now_ms.saturating_add(delay),
+                    now_ms,
+                ));
+                return TargetDispatchResult::Retrying;
+            }
             record("failed", None, Some(&msg));
             sink.enqueue_dlq(item.to_queue_entry(target, msg, attempts, now_ms, now_ms));
             return TargetDispatchResult::DeadLettered;
@@ -320,6 +336,10 @@ pub async fn handle_single_target<S: PushDispatchSink>(
             Err(err) => {
                 let msg = err.to_string();
                 sink.record_provider_error(db_id, item.tenant_id, msg.clone());
+                if target.target_key.starts_with("raw:") {
+                    record("failed", None, Some("TOKEN_RETRY_UNSUPPORTED"));
+                    return TargetDispatchResult::FailedPermanent;
+                }
                 record("failed", None, Some(&msg));
                 sink.enqueue_dlq(item.to_queue_entry(target, msg, attempts, now_ms, now_ms));
                 return TargetDispatchResult::DeadLettered;
@@ -347,6 +367,10 @@ pub async fn handle_single_target<S: PushDispatchSink>(
         }
         DeliveryOutcome::AuthExpired => {
             sink.record_provider_error(db_id, item.tenant_id, "AUTH_EXPIRED".to_string());
+            if target.target_key.starts_with("raw:") {
+                record("failed", None, Some("TOKEN_RETRY_UNSUPPORTED"));
+                return TargetDispatchResult::FailedPermanent;
+            }
             record("failed", None, Some("AUTH_EXPIRED"));
             sink.enqueue_dlq(item.to_queue_entry(
                 target,
@@ -398,6 +422,8 @@ pub fn spawn_push_retry_loop(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let concurrency = PushConcurrency::new();
         let mut interval = tokio::time::interval(Duration::from_millis(RETRY_POLL_INTERVAL_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -432,10 +458,8 @@ pub fn spawn_push_retry_loop(
                         }
                     };
                     let mut leases = HashMap::new();
+                    let mut futs = FuturesUnordered::new();
                     for entry in due {
-                        if *shutdown.borrow() {
-                            break;
-                        }
                         let db_id = DatabaseId::new(entry.database_id);
                         let lease_opt = *leases.entry(entry.database_id).or_insert_with(|| {
                             crate::event::cdc::sink_owner::sink_lease(
@@ -447,17 +471,25 @@ pub fn spawn_push_retry_loop(
                         let Some(lease) = lease_opt else {
                             continue;
                         };
-                        let fence = crate::event::cdc::sink_owner::SinkFence {
-                            state: &state,
-                            database_id: db_id,
-                            stream_name: super::store_ops::PUSH_OUTBOX_STREAM,
-                            lease,
-                        };
-                        if !fence.holds() {
-                            continue;
-                        }
-                        super::worker_retry::process_due_retry_entry(&state, entry, now_ms).await;
+                        let (state, concurrency, shutdown) = (Arc::clone(&state), &concurrency, &shutdown);
+                        futs.push(async move {
+                            if *shutdown.borrow() {
+                                return;
+                            }
+                            let fence = crate::event::cdc::sink_owner::SinkFence {
+                                state: &state, database_id: db_id,
+                                stream_name: super::store_ops::PUSH_OUTBOX_STREAM, lease,
+                            };
+                            if !fence.holds() {
+                                return;
+                            }
+                            let Some(_p) = concurrency.acquire(entry.database_id, entry.tenant_id).await else {
+                                return;
+                            };
+                            super::worker_retry::process_due_retry_entry(&state, entry, now_unix_ms()).await;
+                        });
                     }
+                    while futs.next().await.is_some() {}
                 }
 
             }

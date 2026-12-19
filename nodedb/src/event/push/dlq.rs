@@ -359,7 +359,8 @@ impl PushDlq {
         Ok(id)
     }
 
-    /// Persist a batch of DLQ entries in a single redb write transaction.
+    /// Persist a batch of DLQ entries in a single redb write transaction,
+    /// evicting the oldest unclaimed entries to stay within `max_entries`.
     pub fn enqueue_batch(&mut self, entries: Vec<PushQueueEntry>) -> crate::Result<Vec<u64>> {
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -371,10 +372,38 @@ impl PushDlq {
             assigned.push((next_id, entry));
             next_id = next_id.saturating_add(1);
         }
+        let total = self.entries.len().saturating_add(assigned.len());
+        let mut excess = total.saturating_sub(self.max_entries);
+        let mut evicted_ids = Vec::new();
+        let mut evicted_positions = Vec::new();
+        if excess > 0 {
+            for (idx, existing) in self.entries.iter().enumerate() {
+                if excess == 0 {
+                    break;
+                }
+                if !self.claimed.contains(&existing.entry_id) {
+                    evicted_ids.push(existing.entry_id);
+                    evicted_positions.push(idx);
+                    excess = excess.saturating_sub(1);
+                }
+            }
+        }
         if let Some(store) = &self.store {
             let batch: Vec<(u64, &PushQueueEntry)> =
                 assigned.iter().map(|(id, e)| (*id, e)).collect();
             store.put_batch(&batch)?;
+            if !evicted_ids.is_empty() {
+                store.remove_keys(&evicted_ids)?;
+            }
+        }
+        for pos in evicted_positions.into_iter().rev() {
+            if let Some(evicted) = self.entries.remove(pos) {
+                warn!(
+                    entry_id = evicted.entry_id,
+                    outbox_id = %evicted.outbox_id,
+                    "evicted oldest unclaimed push DLQ entry at capacity"
+                );
+            }
         }
         let mut ids = Vec::with_capacity(assigned.len());
         self.next_entry_id = next_id;

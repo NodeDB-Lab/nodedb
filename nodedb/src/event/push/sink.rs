@@ -198,16 +198,20 @@ async fn process_scope_batch(
         stream_name: PUSH_OUTBOX_STREAM,
         lease,
     };
-    if state
+    let group_name = push_consumer_group(tenant_id);
+    if (state
         .stream_registry
         .get(database_id, tenant_id, PUSH_OUTBOX_STREAM)
         .is_none()
+        || state
+            .group_registry
+            .get(database_id, tenant_id, PUSH_OUTBOX_STREAM, &group_name)
+            .is_none())
         && let Err(e) = ensure_push_outbox_stream(state, database_id, tid).await
     {
         warn!(error = %e, tenant_id, "failed to ensure _push_outbox_stream");
         return false;
     }
-    let group_name = push_consumer_group(tenant_id);
     let consume_params = crate::event::cdc::consume::ConsumeParams {
         database_id,
         tenant_id,
@@ -274,20 +278,36 @@ async fn process_scope_batch(
             processed += 1;
             continue;
         };
-        let (targets, device_owners) = resolve_targets(state, database_id, tid, &doc).await;
+        let (targets, device_owners) = match resolve_targets(state, database_id, tid, &doc).await {
+            Ok(res) => res,
+            Err(e) => {
+                warn!(error = %e, tenant_id, "failed to resolve push targets; stopping batch before offset commit");
+                break;
+            }
+        };
         if targets.is_empty() {
             processed += 1;
             continue;
         }
         let mut already_sent = HashSet::new();
+        let mut dedup_failed = false;
         for t in &targets {
-            if matches!(
-                is_delivery_already_sent(state, database_id, tid, &doc.outbox_id, &t.target_key)
-                    .await,
-                Ok(true)
-            ) {
-                already_sent.insert((doc.outbox_id.clone(), t.target_key.clone()));
+            match is_delivery_already_sent(state, database_id, tid, &doc.outbox_id, &t.target_key)
+                .await
+            {
+                Ok(true) => {
+                    already_sent.insert((doc.outbox_id.clone(), t.target_key.clone()));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(error = %e, tenant_id, "failed to check push delivery dedup; stopping batch before offset commit");
+                    dedup_failed = true;
+                    break;
+                }
             }
+        }
+        if dedup_failed {
+            break;
         }
         let item = PushOutboxItem {
             database_id: database_id.as_u64(),
@@ -350,7 +370,7 @@ async fn process_scope_batch(
             trace!(tenant_id, processed, "committed push sink batch");
         }
     }
-    false
+    consume_result.events.len() < SINK_BATCH_SIZE
 }
 
 /// Spawn the Event Plane sink loop for `_push_outbox_stream` and periodic retention GC.

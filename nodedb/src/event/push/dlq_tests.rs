@@ -141,3 +141,27 @@ fn retry_queue_lease_retains_across_reopen_and_ack_removes() {
     let q = PushRetryQueue::open(dir.path()).expect("reopen after ack");
     assert!(q.is_empty());
 }
+
+#[test]
+fn dlq_enqueue_batch_evicts_oldest_to_stay_bounded() {
+    let mut dlq = PushDlq::in_memory(3);
+    let ids = dlq
+        .enqueue_batch(vec![
+            sample_entry("o1", "t1", 0),
+            sample_entry("o2", "t2", 0),
+        ])
+        .expect("batch 1");
+    assert_eq!(ids.len(), 2);
+    let ids2 = dlq
+        .enqueue_batch(vec![
+            sample_entry("o3", "t3", 0),
+            sample_entry("o4", "t4", 0),
+            sample_entry("o5", "t5", 0),
+        ])
+        .expect("batch 2");
+    assert_eq!(ids2.len(), 3);
+    let remaining = dlq.list(1, 7, 10);
+    assert_eq!(remaining.len(), 3);
+    let outbox_ids: Vec<&str> = remaining.iter().map(|e| e.outbox_id.as_str()).collect();
+    assert_eq!(outbox_ids, vec!["o3", "o4", "o5"]);
+}

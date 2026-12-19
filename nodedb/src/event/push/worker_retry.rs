@@ -66,13 +66,10 @@ async fn update_retry_in_place(state: &SharedState, entry: PushQueueEntry) -> bo
 
 async fn enqueue_dlq_entry(
     state: &SharedState,
-    provider_key: &PushProviderKey,
+    _provider_key: &PushProviderKey,
     mut entry: PushQueueEntry,
     error_code: String,
 ) -> bool {
-    state
-        .push_providers
-        .record_error(provider_key, error_code.clone());
     entry.error_code = error_code;
     let Some(queues) = state.push_queues.get().cloned() else {
         return false;
@@ -188,10 +185,29 @@ pub(super) async fn process_due_retry_entry(
     {
         (FcmTarget::Topic(topic.to_string()), None, None)
     } else if let Some(user_id) = &entry.user_id {
-        let devices =
-            fetch_active_devices_for_users(state, db_id, tenant_id, std::slice::from_ref(user_id))
-                .await
-                .unwrap_or_default();
+        let devices = match fetch_active_devices_for_users(
+            state,
+            db_id,
+            tenant_id,
+            std::slice::from_ref(user_id),
+        )
+        .await
+        {
+            Ok(devs) => devs,
+            Err(_) => {
+                retry_or_dlq(
+                    state,
+                    &provider_key,
+                    entry,
+                    None,
+                    "DEVICE_LOOKUP_FAILED".to_string(),
+                    None,
+                    now_ms,
+                )
+                .await;
+                return;
+            }
+        };
         let Some(dev) = devices.into_iter().find(|d| {
             super::store_ops::device_doc_key(&d.user_id, &d.device_id) == entry.target_key
                 || d.device_id == entry.target_key

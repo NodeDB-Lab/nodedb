@@ -88,8 +88,14 @@ fn push_audit_text(trimmed: &str) -> Option<String> {
     for (seg_idx, seg) in segs.iter().enumerate() {
         match seg {
             SqlSegment::LineComment(_) | SqlSegment::BlockComment(_) => continue,
-            SqlSegment::SingleQuotedString(_) | SqlSegment::QuotedIdent(_) => {
+            SqlSegment::SingleQuotedString(_) => {
                 words.push(("", false));
+                if words.len() == 7 {
+                    break;
+                }
+            }
+            SqlSegment::QuotedIdent(q) => {
+                words.push((q, false));
                 if words.len() == 7 {
                     break;
                 }
@@ -144,8 +150,39 @@ fn push_audit_text(trimmed: &str) -> Option<String> {
     if eq(0, "TEST") && eq(1, "PUSH") && eq(2, "TO") && eq(3, "TOKEN") {
         return Some("TEST PUSH TO TOKEN /* redacted */".to_string());
     }
-    if eq(0, "INSERT") && eq(1, "INTO") && eq(2, "_push_outbox") {
-        return Some("INSERT INTO _push_outbox /* redacted */".to_string());
+    let push_table_at = |idx: usize| -> Option<String> {
+        let (w, clean) = words.get(idx)?;
+        let combined = if !clean && w.ends_with('.') {
+            let (next, _) = words.get(idx + 1)?;
+            format!("{w}{next}")
+        } else {
+            (*w).to_string()
+        };
+        let table = combined.rsplit('.').next().unwrap_or(&combined);
+        let unquoted = table
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(table);
+        (unquoted.eq_ignore_ascii_case("_push_outbox")
+            || unquoted.eq_ignore_ascii_case("_push_devices"))
+        .then_some(combined)
+    };
+    if eq(0, "INSERT")
+        && eq(1, "INTO")
+        && let Some(target) = push_table_at(2)
+    {
+        return Some(format!("INSERT INTO {target} /* redacted */"));
+    }
+    if eq(0, "UPSERT")
+        && eq(1, "INTO")
+        && let Some(target) = push_table_at(2)
+    {
+        return Some(format!("UPSERT INTO {target} /* redacted */"));
+    }
+    if eq(0, "UPDATE")
+        && let Some(target) = push_table_at(1)
+    {
+        return Some(format!("UPDATE {target} /* redacted */"));
     }
     None
 }
@@ -191,6 +228,26 @@ mod tests {
         assert_eq!(
             audit_text_for("TEST PUSH TO USER 'u1' TITLE 'hi' BODY 'there'"),
             None
+        );
+        assert_eq!(
+            audit_text_for("INSERT INTO _push_outbox (token) VALUES ('secret')").as_deref(),
+            Some("INSERT INTO _push_outbox /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("INSERT INTO \"_push_outbox\" (token) VALUES ('secret')").as_deref(),
+            Some("INSERT INTO \"_push_outbox\" /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("UPSERT INTO db._push_outbox (token) VALUES ('secret')").as_deref(),
+            Some("UPSERT INTO db._push_outbox /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("UPDATE db.\"_push_devices\" SET fcm_token = 'secret'").as_deref(),
+            Some("UPDATE db.\"_push_devices\" /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("UPDATE _push_devices SET fcm_token = 'secret'").as_deref(),
+            Some("UPDATE _push_devices /* redacted */")
         );
         assert_eq!(
             audit_text_for("/* c */ CREATE  OR\nREPLACE PUSH PROVIDER fcm WITH (service_account_json = 'secret')")
