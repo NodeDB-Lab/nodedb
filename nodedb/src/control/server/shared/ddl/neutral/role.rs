@@ -10,10 +10,14 @@
 
 use nodedb_sql::ddl_ast::AlterRoleOp;
 
+use std::collections::HashMap;
+
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::security::audit::AuditEvent;
+use crate::control::security::catalog::StoredRole;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::role::CustomRole;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
@@ -306,18 +310,62 @@ pub async fn set_role_parent(
     role_name: &str,
     parent: Option<&str>,
 ) -> Result<(), DdlError> {
-    // Roles created earlier in this transaction count, as they do for
-    // `CREATE ROLE`.
-    let visible = super::role_checks::visible_roles(state);
+    // The record is built under the DDL preparation lock, from the roles as
+    // they stand there. A parent set by a concurrent statement is part of
+    // that read, so two opposite grants cannot both pass the cycle check.
+    let mut deferred_err: Option<DdlError> = None;
+    let batch = propose_catalog_batch_async(state, |_catalog| {
+        let visible = super::role_checks::visible_roles(state);
+        let created_at = state
+            .roles
+            .get_role(role_name)
+            .map_or_else(now_secs, |role| role.created_at);
+        match plan_role_parent(&visible, role_name, parent, created_at) {
+            Ok(stored) => Ok(vec![CatalogEntry::PutRole(Box::new(stored))]),
+            Err(err) => {
+                deferred_err = Some(err);
+                Ok(Vec::new())
+            }
+        }
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    if let Some(err) = deferred_err {
+        return Err(err);
+    }
+    match batch.outcome {
+        BatchOutcome::Replicated { .. } => {
+            super::role_checks::confirm_role(state, role_name, parent)
+        }
+        BatchOutcome::Buffered => Ok(()),
+        BatchOutcome::Empty => Err(DdlError::internal(
+            "the role parent write planned no catalog entry without an error",
+        )),
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The record that gives role `role_name` the parent `parent`, built against
+/// `visible`. A cycle, a missing parent, or a missing role is refused.
+/// `created_at` is the time the role was created, which the record keeps.
+fn plan_role_parent(
+    visible: &HashMap<String, CustomRole>,
+    role_name: &str,
+    parent: Option<&str>,
+    created_at: u64,
+) -> Result<StoredRole, DdlError> {
     let old_role = visible
         .get(role_name)
-        .cloned()
         .ok_or_else(|| DdlError::new("42704", format!("role '{role_name}' not found")))?;
 
     if let Some(parent) = parent {
-        let parent_is_builtin =
-            crate::control::security::role_assignment::is_builtin_role_name(parent);
-        if !parent_is_builtin {
+        if !crate::control::security::role_assignment::is_builtin_role_name(parent) {
             let Some(parent_role) = visible.get(parent) else {
                 return Err(DdlError::new(
                     "42704",
@@ -332,32 +380,17 @@ pub async fn set_role_parent(
             }
         }
         // Reject self-inheritance and multi-hop cycles, and enforce the
-        // inheritance-depth cap — the same invariant `CREATE ROLE` checks.
-        crate::control::security::role::check_inheritance_cycle_against(
-            role_name, parent, &visible,
-        )
-        .map_err(|e| DdlError::new("42P16", e.to_string()))?;
+        // inheritance-depth cap, the same invariant `CREATE ROLE` checks.
+        crate::control::security::role::check_inheritance_cycle_against(role_name, parent, visible)
+            .map_err(|e| DdlError::new("42P16", e.to_string()))?;
     }
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let stored = crate::control::security::catalog::StoredRole {
+    Ok(StoredRole {
         name: role_name.to_string(),
         tenant_id: old_role.tenant_id.as_u64(),
         parent: parent.unwrap_or("").to_string(),
-        created_at: now,
-    };
-
-    let entry = crate::control::catalog_entry::CatalogEntry::PutRole(Box::new(stored));
-    let outcome = crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    if outcome.is_durable() {
-        super::role_checks::confirm_role(state, role_name, parent)?;
-    }
-    Ok(())
+        created_at,
+    })
 }
 
 #[cfg(test)]
@@ -368,6 +401,51 @@ mod tests {
     use crate::control::cluster::test_one_node::boot;
     use crate::control::security::identity::{DatabaseSet, Role};
     use crate::types::TenantId;
+
+    fn role(name: &str, parent: Option<&str>) -> (String, CustomRole) {
+        (
+            name.to_string(),
+            CustomRole {
+                name: name.to_string(),
+                tenant_id: TenantId::new(1),
+                parent: parent.map(str::to_string),
+                created_at: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn a_new_parent_keeps_the_role_creation_time() {
+        let visible: HashMap<_, _> = [role("a", None), role("b", None)].into();
+        let stored = plan_role_parent(&visible, "a", Some("b"), 777).expect("plan");
+        assert_eq!(stored.created_at, 777);
+        assert_eq!(stored.parent, "b");
+        assert_eq!(stored.tenant_id, 1);
+    }
+
+    #[test]
+    fn clearing_the_parent_keeps_the_role_creation_time() {
+        let visible: HashMap<_, _> = [role("a", Some("b")), role("b", None)].into();
+        let stored = plan_role_parent(&visible, "a", None, 555).expect("plan");
+        assert_eq!(stored.created_at, 555);
+        assert_eq!(stored.parent, "");
+    }
+
+    #[test]
+    fn a_parent_that_already_inherits_the_role_is_a_cycle() {
+        let visible: HashMap<_, _> = [role("a", Some("b")), role("b", None)].into();
+        let refused = plan_role_parent(&visible, "b", Some("a"), 1).expect_err("cycle");
+        assert_eq!(refused.sqlstate, "42P16");
+    }
+
+    #[test]
+    fn a_missing_role_or_parent_is_refused() {
+        let visible: HashMap<_, _> = [role("a", None)].into();
+        let no_role = plan_role_parent(&visible, "gone", Some("a"), 1).expect_err("role");
+        assert_eq!(no_role.sqlstate, "42704");
+        let no_parent = plan_role_parent(&visible, "a", Some("gone"), 1).expect_err("parent");
+        assert_eq!(no_parent.sqlstate, "42704");
+    }
 
     fn superuser() -> AuthenticatedIdentity {
         AuthenticatedIdentity::new_internal_service(

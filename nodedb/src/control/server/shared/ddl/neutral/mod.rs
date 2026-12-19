@@ -30,6 +30,7 @@ pub mod consumer_group;
 pub mod continuous_agg;
 pub mod convert;
 pub mod crdt_ops;
+mod create_propose;
 pub mod credential;
 pub mod custom_type;
 pub mod database;
