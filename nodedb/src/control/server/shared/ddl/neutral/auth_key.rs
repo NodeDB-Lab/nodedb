@@ -21,6 +21,7 @@ use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
+use super::auth_support::scope_names_in;
 
 /// Construct a [`DdlError`] from a SQLSTATE code and a message.
 fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
@@ -60,7 +61,7 @@ pub fn create_auth_key(
                     let u = p.to_uppercase();
                     u != "RATE_LIMIT" && u != "EXPIRES"
                 })
-                .map(|s| s.trim_end_matches(',').trim_matches('\'').to_string())
+                .flat_map(|s| scope_names_in(s))
                 .collect()
         })
         .unwrap_or_default();
@@ -73,8 +74,8 @@ pub fn create_auth_key(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    // Parse expires. 0 means the key never expires, so an unreadable value
-    // is refused.
+    // Parse expires. 0 means the key never expires, so an unreadable or zero
+    // value is refused. Omit EXPIRES for a key that never expires.
     let expires_days = match parts.iter().position(|p| p.eq_ignore_ascii_case("EXPIRES")) {
         None => 0,
         Some(at) => {
@@ -84,7 +85,9 @@ pub fn create_auth_key(
                 .strip_suffix('d')
                 .unwrap_or_else(|| value.trim_matches('\''))
                 .parse::<u64>()
-                .map_err(|_| err("42601", format!("invalid EXPIRES days: '{value}'")))?
+                .ok()
+                .filter(|days| *days > 0)
+                .ok_or_else(|| err("42601", format!("invalid EXPIRES days: '{value}'")))?
         }
     };
 
@@ -367,7 +370,7 @@ mod tests {
     fn create_auth_key_refuses_an_unreadable_expiry() {
         let (state, _dir) = test_state();
         let su = superuser();
-        for value in ["abc", "-3d", "1.5d", "''"] {
+        for value in ["abc", "-3d", "1.5d", "0", "0d", "''"] {
             let parts = [
                 "CREATE", "AUTH", "KEY", "FOR", "AUTH", "USER", "'u1'", "WITH", "SCOPES", "'read'",
                 "EXPIRES", value,

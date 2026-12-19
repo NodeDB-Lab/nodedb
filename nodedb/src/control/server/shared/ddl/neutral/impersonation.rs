@@ -27,6 +27,7 @@ use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
+use super::auth_support::scope_names_in;
 
 fn is_delegator_or_superuser(identity: &AuthenticatedIdentity, delegator_id: &str) -> bool {
     identity.is_superuser
@@ -152,10 +153,7 @@ fn parse_delegation<'a>(parts: &[&'a str]) -> Result<Delegation<'a>, DdlError> {
         if token.eq_ignore_ascii_case("EXPIRES") || token.eq_ignore_ascii_case("REASON") {
             break;
         }
-        let scope = token.trim_end_matches(',').trim_matches('\'');
-        if !scope.is_empty() {
-            scopes.push(scope.to_string());
-        }
+        scopes.extend(scope_names_in(token));
         at += 1;
     }
     if scopes.is_empty() {
