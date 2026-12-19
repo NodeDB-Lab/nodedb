@@ -74,6 +74,11 @@ pub fn merge_update(
     // Bump past whatever the rumour claimed and broadcast Alive at the new
     // incarnation so our authoritative record wins.
     if &update.node_id == local_node_id {
+        // A rumour at the largest incarnation cannot be refuted: the bump
+        // saturates, so accepting it pins the local incarnation for good.
+        if update.incarnation.get() == u64::MAX {
+            return MergeOutcome::Ignore;
+        }
         let local_inc = stored.map(|m| m.incarnation).unwrap_or(Incarnation::ZERO);
         if update.state != MemberState::Alive
             || stored.is_some_and(|m| update.incarnation > m.incarnation)
@@ -216,6 +221,16 @@ mod tests {
         let cur = member("local", MemberState::Alive, 2);
         let upd = update("local", MemberState::Alive, 2);
         assert_eq!(merge_update(&me(), Some(&cur), &upd), MergeOutcome::Ignore);
+    }
+
+    #[test]
+    fn self_rumour_at_max_incarnation_is_ignored() {
+        let me = me();
+        let stored = member("local", MemberState::Alive, 3);
+        for state in [MemberState::Alive, MemberState::Suspect, MemberState::Dead] {
+            let upd = update("local", state, u64::MAX);
+            assert_eq!(merge_update(&me, Some(&stored), &upd), MergeOutcome::Ignore);
+        }
     }
 
     #[test]
