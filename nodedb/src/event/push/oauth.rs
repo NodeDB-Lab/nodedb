@@ -216,24 +216,25 @@ impl FcmOAuthCache {
         result
     }
 
-    async fn refresh_locked(
+    /// Perform a live OAuth2 token exchange without mutating the cache.
+    pub async fn verify_credentials(
         &self,
-        key: &ScopeKey,
         private_key_pem: &str,
         private_key_id: &str,
         client_email: &str,
-    ) -> Result<Zeroizing<String>, PushError> {
-        let (global_epoch, scope_epoch) = {
-            let state = self.state.read();
-            if let Some(tok) = Self::fresh_from_state(&state, key) {
-                return Ok(tok);
-            }
-            (
-                state.global_epoch,
-                state.scope_epochs.get(key).copied().unwrap_or(0),
-            )
-        };
+    ) -> Result<(), PushError> {
+        let _ = self
+            .exchange_jwt_for_token(private_key_pem, private_key_id, client_email)
+            .await?;
+        Ok(())
+    }
 
+    async fn exchange_jwt_for_token(
+        &self,
+        private_key_pem: &str,
+        private_key_id: &str,
+        client_email: &str,
+    ) -> Result<(Zeroizing<String>, u64), PushError> {
         if let Some(policy) = &self.egress_policy {
             policy.check_url(&self.token_endpoint)?;
         }
@@ -300,10 +301,34 @@ impl FcmOAuthCache {
                 detail: "empty access_token".to_string(),
             });
         }
+        Ok((Zeroizing::new(parsed.access_token), parsed.expires_in))
+    }
 
-        let ttl = Duration::from_secs(parsed.expires_in);
+    async fn refresh_locked(
+        &self,
+        key: &ScopeKey,
+        private_key_pem: &str,
+        private_key_id: &str,
+        client_email: &str,
+    ) -> Result<Zeroizing<String>, PushError> {
+        let (global_epoch, scope_epoch) = {
+            let state = self.state.read();
+            if let Some(tok) = Self::fresh_from_state(&state, key) {
+                return Ok(tok);
+            }
+            (
+                state.global_epoch,
+                state.scope_epochs.get(key).copied().unwrap_or(0),
+            )
+        };
+
+        let (token, expires_in) = self
+            .exchange_jwt_for_token(private_key_pem, private_key_id, client_email)
+            .await?;
+
+        let ttl = Duration::from_secs(expires_in);
         let refresh_after = ttl.saturating_sub(REFRESH_SKEW);
-        let token = Zeroizing::new(parsed.access_token);
+
         let mut state = self.state.write();
         let cur_scope_epoch = state.scope_epochs.get(key).copied().unwrap_or(0);
         if state.global_epoch == global_epoch && cur_scope_epoch == scope_epoch {

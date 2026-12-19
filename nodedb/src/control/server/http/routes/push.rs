@@ -219,6 +219,16 @@ pub async fn put_fcm_provider(
     let database_id = identity_database(&identity);
     let parsed = parse_service_account_json(req.service_account_json.as_bytes())
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    state
+        .shared
+        .fcm_oauth_cache
+        .verify_credentials(
+            &parsed.private_key_pem,
+            &parsed.private_key_id,
+            &parsed.client_email,
+        )
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("FCM credential verification failed: {e}")))?;
     let sealed = seal_fcm_provider(
         state.shared.remote_sources.credential_kek.as_deref(),
         database_id,

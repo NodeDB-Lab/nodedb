@@ -41,7 +41,7 @@ mod store_ops_point;
 #[path = "store_ops_provision.rs"]
 mod store_ops_provision;
 pub(crate) use store_ops_point::{internal_point_delete, internal_point_get, internal_point_put};
-pub use store_ops_provision::ensure_push_collections;
+pub use store_ops_provision::{ensure_push_collections, ensure_push_outbox_stream};
 
 /// Active device record read from `_push_devices`.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -187,6 +187,20 @@ impl PushProviderRegistry {
         out
     }
 
+    /// Return all unique `(database_id, tenant_id)` scopes with a configured FCM provider.
+    pub fn list_scopes(&self) -> Vec<(DatabaseId, u64)> {
+        let inner = self.inner.read();
+        let mut scopes: Vec<(DatabaseId, u64)> = inner
+            .providers
+            .keys()
+            .filter(|k| k.provider == FCM_PROVIDER_NAME)
+            .map(|k| (k.database_id, k.tenant_id))
+            .collect();
+        scopes.sort_by_key(|(db, tid)| (db.as_u64(), *tid));
+        scopes.dedup();
+        scopes
+    }
+
     pub fn record_ok(&self, key: &PushProviderKey, at_ms: i64) {
         let mut inner = self.inner.write();
         if !inner.providers.contains_key(key) {
