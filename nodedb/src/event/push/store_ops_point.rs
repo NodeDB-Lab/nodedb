@@ -30,14 +30,8 @@ pub(crate) async fn internal_point_get(
     doc_id: &str,
 ) -> crate::Result<Option<Value>> {
     let key = push_collection_key(database_id, collection_name)?;
-    let Some(surrogate) = lookup_surrogate_routed(
-        state,
-        key.clone(),
-        tenant_id,
-        doc_id.as_bytes(),
-        TraceId::ZERO,
-    )
-    .await?
+    let Some(surrogate) =
+        lookup_surrogate_routed(state, key, tenant_id, doc_id.as_bytes(), TraceId::ZERO).await?
     else {
         return Ok(None);
     };
@@ -73,7 +67,7 @@ pub(crate) async fn internal_point_put(
     let key = push_collection_key(database_id, collection_name)?;
     let pk_bytes = doc_id.as_bytes().to_vec();
     let surrogate =
-        assign_surrogate_routed(state, key.clone(), tenant_id, &pk_bytes, TraceId::ZERO).await?;
+        assign_surrogate_routed(state, key, tenant_id, &pk_bytes, TraceId::ZERO).await?;
     let collection = push_qualified_collection(database_id, collection_name)?;
     let plan = PhysicalPlan::Document(DocumentOp::PointPut {
         collection,
@@ -110,14 +104,8 @@ pub(crate) async fn internal_point_delete(
     op: &str,
 ) -> crate::Result<bool> {
     let key = push_collection_key(database_id, collection_name)?;
-    let Some(surrogate) = lookup_surrogate_routed(
-        state,
-        key.clone(),
-        tenant_id,
-        doc_id.as_bytes(),
-        TraceId::ZERO,
-    )
-    .await?
+    let Some(surrogate) =
+        lookup_surrogate_routed(state, key, tenant_id, doc_id.as_bytes(), TraceId::ZERO).await?
     else {
         return Ok(false);
     };
@@ -162,7 +150,7 @@ pub async fn mark_device_invalidated(
             .push_providers
             .user_registration_lock(database_id, tenant_id.as_u64(), user_id);
     let _guard = reg_lock.lock().await;
-    mark_device_invalidated_unlocked(
+    let res = mark_device_invalidated_unlocked(
         state,
         database_id,
         tenant_id,
@@ -171,7 +159,13 @@ pub async fn mark_device_invalidated(
         expected_token,
         now_ms,
     )
-    .await
+    .await;
+    drop(_guard);
+    drop(reg_lock);
+    state
+        .push_providers
+        .prune_user_registration_lock(database_id, tenant_id.as_u64(), user_id);
+    res
 }
 
 /// Mark a device row as invalidated (`invalidated_at_ms = now_ms`) while the

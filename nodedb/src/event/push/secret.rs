@@ -168,10 +168,11 @@ pub fn open_fcm_private_key(
         &provider.private_key_id,
     );
     let bytes = open_bytes(kek, &aad, &provider.sealed_private_key_pem)?;
-    let pem = String::from_utf8(bytes.to_vec()).map_err(|e| PushError::InvalidPrivateKey {
-        detail: format!("decrypted private key is not UTF-8: {e}"),
-    })?;
-    Ok(Zeroizing::new(pem))
+    let pem_str =
+        std::str::from_utf8(bytes.as_slice()).map_err(|e| PushError::InvalidPrivateKey {
+            detail: format!("decrypted private key is not UTF-8: {e}"),
+        })?;
+    Ok(Zeroizing::new(pem_str.to_owned()))
 }
 
 #[cfg(test)]

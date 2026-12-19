@@ -6,138 +6,26 @@
 use std::sync::Arc;
 
 use super::dlq::PushQueueEntry;
+use super::error::PushError;
 use super::fcm_validate::{DEFAULT_TTL_SECS, DeliveryOutcome, FcmSendRequest, FcmTarget};
 use super::secret::open_fcm_private_key;
 use super::store_ops::{
     DeliveryStatusUpdate, fetch_active_devices_for_users, is_delivery_already_sent,
-    mark_device_invalidated, upsert_delivery_status,
+    mark_device_invalidated,
 };
 use super::types::PushProviderKey;
-use super::worker::{MAX_RETRIES, compute_retry_delay_ms, parse_priority};
+use super::worker::parse_priority;
+use super::worker_retry_persist::{
+    ack_remove_retry, delivery_update, fail_and_dlq, record_status_and_ack, retry_or_dlq,
+};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
-fn delivery_update<'a>(
-    entry: &'a PushQueueEntry,
-    platform: Option<&'a str>,
-    status: &'a str,
-    fcm_message_id: Option<&'a str>,
-    error_code: Option<&'a str>,
-) -> DeliveryStatusUpdate<'a> {
-    DeliveryStatusUpdate {
-        outbox_id: &entry.outbox_id,
-        target_key: &entry.target_key,
-        user_id: entry.user_id.as_deref(),
-        platform,
-        status,
-        fcm_message_id,
-        error_code,
-        attempts: entry.attempts,
-    }
-}
-
-async fn ack_remove_retry(state: &SharedState, entry_id: u64) {
-    let Some(queues) = state.push_queues.get().cloned() else {
-        return;
-    };
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(mut q) = queues.retry_queue.lock() {
-            let _ = q.ack_remove(entry_id);
-        }
-    })
-    .await;
-}
-
-async fn update_retry_in_place(state: &SharedState, entry: PushQueueEntry) -> bool {
-    let Some(queues) = state.push_queues.get().cloned() else {
-        return false;
-    };
-    tokio::task::spawn_blocking(move || {
-        queues
-            .retry_queue
-            .lock()
-            .ok()
-            .and_then(|mut q| q.update_attempt(entry).ok())
-            .is_some()
-    })
-    .await
-    .unwrap_or(false)
-}
-
-async fn enqueue_dlq_entry(
-    state: &SharedState,
-    _provider_key: &PushProviderKey,
-    mut entry: PushQueueEntry,
-    error_code: String,
-) -> bool {
-    entry.error_code = error_code;
-    let Some(queues) = state.push_queues.get().cloned() else {
-        return false;
-    };
-    tokio::task::spawn_blocking(move || {
-        queues
-            .dlq
-            .lock()
-            .ok()
-            .and_then(|mut dlq| dlq.enqueue(entry).ok())
-            .is_some()
-    })
-    .await
-    .unwrap_or(false)
-}
-
-async fn fail_and_dlq(
-    state: &SharedState,
-    provider_key: &PushProviderKey,
-    entry: PushQueueEntry,
-    platform: Option<&str>,
-    error_code: String,
-) {
-    let entry_id = entry.entry_id;
-    let db_id = DatabaseId::new(entry.database_id);
-    let tenant_id = TenantId::new(entry.tenant_id);
-    let _ = upsert_delivery_status(
-        state,
-        db_id,
-        tenant_id,
-        &delivery_update(&entry, platform, "failed", None, Some(&error_code)),
+fn is_retryable_send_error(err: &PushError) -> bool {
+    matches!(
+        err,
+        PushError::TokenExchange { .. } | PushError::Storage { .. }
     )
-    .await;
-    if enqueue_dlq_entry(state, provider_key, entry, error_code).await {
-        ack_remove_retry(state, entry_id).await;
-    }
-}
-
-async fn retry_or_dlq(
-    state: &SharedState,
-    provider_key: &PushProviderKey,
-    mut entry: PushQueueEntry,
-    platform: Option<&str>,
-    error_code: String,
-    retry_after: Option<std::time::Duration>,
-    now_ms: u64,
-) {
-    entry.attempts = entry.attempts.saturating_add(1);
-    entry.error_code = error_code.clone();
-    if entry.attempts >= MAX_RETRIES {
-        fail_and_dlq(state, provider_key, entry, platform, error_code).await;
-        return;
-    }
-    let delay = compute_retry_delay_ms(entry.attempts, retry_after);
-    entry.next_attempt_at_ms = now_ms.saturating_add(delay);
-    let db_id = DatabaseId::new(entry.database_id);
-    let tenant_id = TenantId::new(entry.tenant_id);
-    let _ = upsert_delivery_status(
-        state,
-        db_id,
-        tenant_id,
-        &delivery_update(&entry, platform, "retrying", None, Some(&error_code)),
-    )
-    .await;
-    let entry_id = entry.entry_id;
-    if !update_retry_in_place(state, entry).await {
-        tracing::warn!(entry_id, "failed to persist updated push retry entry");
-    }
 }
 
 /// Process a single due retry entry popped from `PushRetryQueue`.
@@ -168,10 +56,11 @@ pub(super) async fn process_due_retry_entry(
     }
 
     let Some(provider) = state.push_providers.get_fcm(db_id, entry.tenant_id) else {
-        let _ = upsert_delivery_status(
+        record_status_and_ack(
             state,
             db_id,
             tenant_id,
+            entry_id,
             &DeliveryStatusUpdate {
                 outbox_id: &entry.outbox_id,
                 target_key: &entry.target_key,
@@ -184,7 +73,6 @@ pub(super) async fn process_due_retry_entry(
             },
         )
         .await;
-        ack_remove_retry(state, entry_id).await;
         return;
     };
     let provider_key = PushProviderKey::fcm(db_id, entry.tenant_id);
@@ -202,7 +90,12 @@ pub(super) async fn process_due_retry_entry(
             .await
             {
                 Ok(devs) => devs,
-                Err(_) => {
+                Err(e) => {
+                    tracing::warn!(
+                        entry_id,
+                        error = %e,
+                        "failed to fetch active push devices during retry"
+                    );
                     retry_or_dlq(
                         state,
                         &provider_key,
@@ -220,10 +113,11 @@ pub(super) async fn process_due_retry_entry(
                 super::store_ops::device_doc_key(&d.user_id, &d.device_id) == entry.target_key
                     || d.device_id == entry.target_key
             }) else {
-                let _ = upsert_delivery_status(
+                record_status_and_ack(
                     state,
                     db_id,
                     tenant_id,
+                    entry_id,
                     &DeliveryStatusUpdate {
                         outbox_id: &entry.outbox_id,
                         target_key: &entry.target_key,
@@ -236,7 +130,6 @@ pub(super) async fn process_due_retry_entry(
                     },
                 )
                 .await;
-                ack_remove_retry(state, entry_id).await;
                 return;
             };
             (
@@ -246,10 +139,11 @@ pub(super) async fn process_due_retry_entry(
                 dev.platform,
             )
         } else {
-            let _ = upsert_delivery_status(
+            record_status_and_ack(
                 state,
                 db_id,
                 tenant_id,
+                entry_id,
                 &DeliveryStatusUpdate {
                     outbox_id: &entry.outbox_id,
                     target_key: &entry.target_key,
@@ -262,7 +156,6 @@ pub(super) async fn process_due_retry_entry(
                 },
             )
             .await;
-            ack_remove_retry(state, entry_id).await;
             return;
         };
 
@@ -330,11 +223,7 @@ pub(super) async fn process_due_retry_entry(
             state
                 .push_providers
                 .record_error(&provider_key, msg.clone());
-            if matches!(
-                err,
-                super::error::PushError::TokenExchange { .. }
-                    | super::error::PushError::Storage { .. }
-            ) {
+            if is_retryable_send_error(&err) {
                 retry_or_dlq(
                     state,
                     &provider_key,
@@ -359,16 +248,27 @@ pub(super) async fn process_due_retry_entry(
             state
                 .push_providers
                 .record_error(&provider_key, msg.clone());
-            retry_or_dlq(
-                state,
-                &provider_key,
-                entry,
-                platform.as_deref(),
-                msg,
-                None,
-                now_ms,
-            )
-            .await;
+            if is_retryable_send_error(&err) {
+                retry_or_dlq(
+                    state,
+                    &provider_key,
+                    entry,
+                    platform.as_deref(),
+                    msg,
+                    None,
+                    now_ms,
+                )
+                .await;
+            } else {
+                record_status_and_ack(
+                    state,
+                    db_id,
+                    tenant_id,
+                    entry_id,
+                    &delivery_update(&entry, platform.as_deref(), "failed", None, Some(&msg)),
+                )
+                .await;
+            }
             return;
         }
     };
@@ -392,16 +292,20 @@ pub(super) async fn process_due_retry_entry(
                 state
                     .push_providers
                     .record_error(&provider_key, msg.clone());
-                retry_or_dlq(
-                    state,
-                    &provider_key,
-                    entry,
-                    platform.as_deref(),
-                    msg,
-                    None,
-                    now_ms,
-                )
-                .await;
+                if is_retryable_send_error(&err) {
+                    retry_or_dlq(
+                        state,
+                        &provider_key,
+                        entry,
+                        platform.as_deref(),
+                        msg,
+                        None,
+                        now_ms,
+                    )
+                    .await;
+                } else {
+                    fail_and_dlq(state, &provider_key, entry, platform.as_deref(), msg).await;
+                }
                 return;
             }
         };
@@ -412,16 +316,27 @@ pub(super) async fn process_due_retry_entry(
                 state
                     .push_providers
                     .record_error(&provider_key, msg.clone());
-                retry_or_dlq(
-                    state,
-                    &provider_key,
-                    entry,
-                    platform.as_deref(),
-                    msg,
-                    None,
-                    now_ms,
-                )
-                .await;
+                if is_retryable_send_error(&err) {
+                    retry_or_dlq(
+                        state,
+                        &provider_key,
+                        entry,
+                        platform.as_deref(),
+                        msg,
+                        None,
+                        now_ms,
+                    )
+                    .await;
+                } else {
+                    record_status_and_ack(
+                        state,
+                        db_id,
+                        tenant_id,
+                        entry_id,
+                        &delivery_update(&entry, platform.as_deref(), "failed", None, Some(&msg)),
+                    )
+                    .await;
+                }
                 return;
             }
         };
@@ -430,19 +345,18 @@ pub(super) async fn process_due_retry_entry(
     match outcome {
         DeliveryOutcome::Sent { message_id } => {
             state.push_providers.record_ok(&provider_key, now_ms as i64);
-            let _ = upsert_delivery_status(
+            record_status_and_ack(
                 state,
                 db_id,
                 tenant_id,
+                entry_id,
                 &delivery_update(&entry, platform.as_deref(), "sent", Some(&message_id), None),
             )
             .await;
-            ack_remove_retry(state, entry_id).await;
         }
         DeliveryOutcome::InvalidToken { .. } => {
             if let (Some(user_id), Some(dev_id)) = (entry.user_id.as_deref(), device_id.as_deref())
-            {
-                let _ = mark_device_invalidated(
+                && let Err(e) = mark_device_invalidated(
                     state,
                     db_id,
                     tenant_id,
@@ -451,12 +365,20 @@ pub(super) async fn process_due_retry_entry(
                     rejected_token.as_deref(),
                     now_ms,
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    entry_id,
+                    error = %e,
+                    "failed to mark push device invalidated during retry; leaving entry leased"
+                );
+                return;
             }
-            let _ = upsert_delivery_status(
+            record_status_and_ack(
                 state,
                 db_id,
                 tenant_id,
+                entry_id,
                 &delivery_update(
                     &entry,
                     platform.as_deref(),
@@ -466,13 +388,13 @@ pub(super) async fn process_due_retry_entry(
                 ),
             )
             .await;
-            ack_remove_retry(state, entry_id).await;
         }
         DeliveryOutcome::PermanentPayloadError { error_code, .. } => {
-            let _ = upsert_delivery_status(
+            record_status_and_ack(
                 state,
                 db_id,
                 tenant_id,
+                entry_id,
                 &delivery_update(
                     &entry,
                     platform.as_deref(),
@@ -482,16 +404,16 @@ pub(super) async fn process_due_retry_entry(
                 ),
             )
             .await;
-            ack_remove_retry(state, entry_id).await;
         }
         DeliveryOutcome::PermanentConfigError { error_code } => {
             state
                 .push_providers
                 .record_error(&provider_key, error_code.clone());
-            let _ = upsert_delivery_status(
+            record_status_and_ack(
                 state,
                 db_id,
                 tenant_id,
+                entry_id,
                 &delivery_update(
                     &entry,
                     platform.as_deref(),
@@ -501,7 +423,6 @@ pub(super) async fn process_due_retry_entry(
                 ),
             )
             .await;
-            ack_remove_retry(state, entry_id).await;
         }
         DeliveryOutcome::AuthExpired => {
             let msg = "AUTH_EXPIRED".to_string();

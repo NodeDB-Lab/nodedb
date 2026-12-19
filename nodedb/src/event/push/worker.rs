@@ -4,13 +4,15 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+pub use super::concurrency::{
+    GLOBAL_CONCURRENCY_LIMIT, PushConcurrency, PushConcurrencyGuard, TENANT_CONCURRENCY_LIMIT,
+};
 use super::dlq::PushQueueEntry;
 use super::error::PushError;
 use super::fcm_validate::{
@@ -22,10 +24,6 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 use tokio::sync::watch;
 
-/// Global concurrent outbound FCM requests across all tenants.
-pub const GLOBAL_CONCURRENCY_LIMIT: usize = 256;
-/// Concurrent outbound FCM requests per `(database_id, tenant_id)`.
-pub const TENANT_CONCURRENCY_LIMIT: usize = 32;
 /// Maximum retry attempts before promoting an entry to `PushDlq`.
 pub const MAX_RETRIES: u32 = 5;
 /// Base exponential backoff in milliseconds.
@@ -142,47 +140,6 @@ pub fn compute_retry_delay_ms(attempts: u32, retry_after: Option<Duration>) -> u
         .map(|d| d.as_millis().min(u128::from(MAX_RETRY_AFTER_MS)) as u64)
         .unwrap_or(0);
     exp_ms.max(header_ms)
-}
-
-/// Per-scope concurrency limiter enforcing global (256) and per-tenant (32) bounds.
-pub struct PushConcurrency {
-    global: Arc<Semaphore>,
-    tenants: Mutex<HashMap<(u64, u64), Arc<Semaphore>>>,
-}
-
-impl Default for PushConcurrency {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PushConcurrency {
-    pub fn new() -> Self {
-        Self {
-            global: Arc::new(Semaphore::new(GLOBAL_CONCURRENCY_LIMIT)),
-            tenants: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub async fn acquire(
-        &self,
-        database_id: u64,
-        tenant_id: u64,
-    ) -> Option<(
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedSemaphorePermit,
-    )> {
-        let tenant_sem = {
-            let mut map = self.tenants.lock().ok()?;
-            Arc::clone(
-                map.entry((database_id, tenant_id))
-                    .or_insert_with(|| Arc::new(Semaphore::new(TENANT_CONCURRENCY_LIMIT))),
-            )
-        };
-        let global_permit = Arc::clone(&self.global).acquire_owned().await.ok()?;
-        let tenant_permit = tenant_sem.acquire_owned().await.ok()?;
-        Some((global_permit, tenant_permit))
-    }
 }
 
 /// Abstraction over FCM transport, OAuth cache, device invalidation, and queues.
