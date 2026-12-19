@@ -14,6 +14,7 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
+use super::super::create_propose::{Created, propose_if_free};
 use super::engine_support::check_trigger_target;
 
 /// Parsed `CREATE TRIGGER` request — fields extracted by the nodedb-sql parser.
@@ -62,14 +63,18 @@ pub async fn create_trigger(
 
     let catalog = state.credentials.catalog();
 
-    // Check for existing trigger.
-    if !or_replace
-        && let Ok(Some(_)) = catalog.get_trigger_in_database(database_id, tenant_id, name)
-    {
-        return Err(DdlError::new(
-            "42710",
-            format!("trigger '{name}' already exists"),
-        ));
+    // The check runs again under the DDL preparation lock, so two concurrent
+    // creates of one trigger cannot both commit. A catalog-read fault stops
+    // the create: it must not pass as "no trigger".
+    let duplicate = || DdlError::new("42710", format!("trigger '{name}' already exists"));
+    let trigger_exists = || -> Result<bool, DdlError> {
+        Ok(catalog
+            .get_trigger_in_database(database_id, tenant_id, name)
+            .map_err(|e| DdlError::from_error(&e))?
+            .is_some())
+    };
+    if !or_replace && trigger_exists()? {
+        return Err(duplicate());
     }
 
     // Validate the trigger body parses as procedural SQL, including inner DML.
@@ -99,7 +104,7 @@ pub async fn create_trigger(
     }
     let security_enum = parse_security(security)?;
     check_trigger_target(
-        catalog,
+        state.credentials.catalog(),
         database_id,
         identity.tenant_id,
         name,
@@ -158,7 +163,11 @@ pub async fn create_trigger(
     };
 
     let entry = crate::control::catalog_entry::CatalogEntry::PutTrigger(Box::new(stored.clone()));
-    super::super::super::catalog::propose_and_apply_async(state, &entry).await?;
+    if or_replace {
+        super::super::super::catalog::propose_and_apply_async(state, &entry).await?;
+    } else if propose_if_free(state, entry, trigger_exists).await? == Created::Taken {
+        return Err(duplicate());
+    }
 
     // Broadcast to connected Lite sessions after the catalog commit is durable.
     emit_trigger_put(state, &stored);

@@ -36,18 +36,18 @@ pub(crate) enum Created {
 enum Plan {
     Taken,
     Refused(DdlError),
-    Build(Box<CatalogEntry>),
+    Build(Vec<CatalogEntry>),
 }
 
-/// Decide the plan for `entry`. `taken` reports whether an object of the
-/// entry's name is already visible, and runs once.
-fn plan_create<F>(entry: CatalogEntry, taken: F) -> Plan
+/// Decide the plan for `entries`. `taken` reports whether an object of the
+/// create's name is already visible, and runs once.
+fn plan_create<F>(entries: Vec<CatalogEntry>, taken: F) -> Plan
 where
     F: FnOnce() -> Result<bool, DdlError>,
 {
     match taken() {
         Ok(true) => Plan::Taken,
-        Ok(false) => Plan::Build(Box::new(entry)),
+        Ok(false) => Plan::Build(entries),
         Err(err) => Plan::Refused(err),
     }
 }
@@ -67,9 +67,22 @@ pub(crate) async fn propose_if_free<F>(
 where
     F: FnOnce() -> Result<bool, DdlError>,
 {
+    propose_batch_if_free(state, vec![entry], taken).await
+}
+
+/// [`propose_if_free`] for a create that commits several entries together,
+/// such as a collection and the sequences its defaults read.
+pub(crate) async fn propose_batch_if_free<F>(
+    state: &SharedState,
+    entries: Vec<CatalogEntry>,
+    taken: F,
+) -> Result<Created, DdlError>
+where
+    F: FnOnce() -> Result<bool, DdlError>,
+{
     let mut decided: Option<Plan> = None;
-    let batch = propose_catalog_batch_async(state, |_catalog| match plan_create(entry, taken) {
-        Plan::Build(entry) => Ok(vec![*entry]),
+    let batch = propose_catalog_batch_async(state, |_catalog| match plan_create(entries, taken) {
+        Plan::Build(entries) => Ok(entries),
         other => {
             decided = Some(other);
             Ok(Vec::new())
@@ -108,17 +121,25 @@ mod tests {
 
     #[test]
     fn a_visible_name_plans_no_entry() {
-        assert!(matches!(plan_create(entry(), || Ok(true)), Plan::Taken));
+        assert!(matches!(
+            plan_create(vec![entry()], || Ok(true)),
+            Plan::Taken
+        ));
     }
 
     #[test]
     fn a_free_name_plans_the_entry() {
-        assert!(matches!(plan_create(entry(), || Ok(false)), Plan::Build(_)));
+        assert!(matches!(
+            plan_create(vec![entry()], || Ok(false)),
+            Plan::Build(_)
+        ));
     }
 
     #[test]
     fn a_failed_check_plans_no_entry_and_keeps_its_error() {
-        let plan = plan_create(entry(), || Err(DdlError::new("XX000", "registry read")));
+        let plan = plan_create(vec![entry()], || {
+            Err(DdlError::new("XX000", "registry read"))
+        });
         match plan {
             Plan::Refused(err) => assert_eq!(err.sqlstate, "XX000"),
             other => panic!("expected a refusal, got {other:?}"),

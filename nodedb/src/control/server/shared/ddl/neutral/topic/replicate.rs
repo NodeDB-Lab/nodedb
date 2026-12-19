@@ -8,18 +8,10 @@
 
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::state::SharedState;
-use crate::event::topic::TopicDef;
 use crate::types::DatabaseId;
 
 use super::super::super::result::DdlError;
 use super::super::replicate::propose_and_apply_async;
-
-/// Propose the topic definition. The leader checks the name and the duplicate
-/// before proposing, so apply is a create-only write that never rejects.
-pub(super) async fn propose_create(state: &SharedState, def: &TopicDef) -> Result<(), DdlError> {
-    let entry = CatalogEntry::CreateTopicIfAbsent(Box::new(def.clone()));
-    propose_and_apply_async(state, &entry).await
-}
 
 /// Propose removal of the topic row, its retained messages, and every attached
 /// consumer group on every node.

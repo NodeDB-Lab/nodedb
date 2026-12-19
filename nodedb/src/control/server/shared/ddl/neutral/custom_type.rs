@@ -38,6 +38,7 @@ use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
+use super::create_propose::{Created, propose_if_free};
 
 /// Build a `DdlError` from a SQLSTATE code and message.
 fn err(code: &str, msg: &str) -> DdlError {
@@ -97,7 +98,7 @@ pub async fn create_enum_type(
         created_at,
     };
 
-    persist_and_register(state, stored).await?;
+    persist_new(state, stored).await?;
 
     Ok(status("CREATE TYPE"))
 }
@@ -140,7 +141,7 @@ pub async fn create_composite_type(
         created_at,
     };
 
-    persist_and_register(state, stored).await?;
+    persist_new(state, stored).await?;
 
     Ok(status("CREATE TYPE"))
 }
@@ -288,6 +289,24 @@ async fn persist_and_register(
     crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    Ok(())
+}
+
+/// Propose a new custom type, refused with 42710 when a type of that name is
+/// visible under the DDL preparation lock.
+async fn persist_new(state: &SharedState, stored: StoredCustomType) -> Result<(), DdlError> {
+    let (database_id, tenant_id, name) =
+        (stored.database_id, stored.tenant_id, stored.name.clone());
+    let entry = crate::control::catalog_entry::CatalogEntry::PutCustomType(Box::new(stored));
+    let created = propose_if_free(state, entry, || {
+        Ok(state
+            .custom_type_registry
+            .exists(database_id, tenant_id, &name))
+    })
+    .await?;
+    if created == Created::Taken {
+        return Err(err("42710", &format!("type '{name}' already exists")));
+    }
     Ok(())
 }
 

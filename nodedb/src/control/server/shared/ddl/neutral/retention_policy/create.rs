@@ -29,8 +29,51 @@ use crate::engine::timeseries::retention_policy::RetentionPolicyDef;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::require_tenant_admin;
+use super::super::create_propose::{Created, propose_if_free};
 use super::parse::parse_create_retention_policy;
-use super::replicate::{apply_created_effects, propose_delete, propose_put};
+use super::replicate::{apply_created_effects, propose_delete};
+
+/// The refusal for a policy whose name, or whose collection, another policy
+/// already holds, or `None` when both are free. Buffered uncommitted DDL
+/// counts as held.
+fn policy_conflict(
+    state: &SharedState,
+    database_id: u64,
+    tenant_id: u64,
+    name: &str,
+    collection: &str,
+) -> Option<DdlError> {
+    let committed_named = state
+        .retention_policy_registry
+        .get(database_id, tenant_id, name);
+    if crate::control::catalog_overlay::resolve_retention_policy(
+        database_id,
+        tenant_id,
+        name,
+        committed_named,
+    )
+    .is_some()
+    {
+        return Some(err(
+            "42710",
+            format!("retention policy '{name}' already exists"),
+        ));
+    }
+    if crate::control::catalog_overlay::resolve_retention_policy_for_collection(
+        database_id,
+        tenant_id,
+        collection,
+        &state.retention_policy_registry,
+    )
+    .is_some()
+    {
+        return Some(err(
+            "42710",
+            format!("collection '{collection}' already has a retention policy"),
+        ));
+    }
+    None
+}
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -107,41 +150,14 @@ pub async fn create_retention_policy(
         }
     }
 
-    // Check for duplicate policy name, including buffered uncommitted DDL.
-    let committed_named =
-        state
-            .retention_policy_registry
-            .get(database_id.as_u64(), tenant_id, &parsed.name);
-    if crate::control::catalog_overlay::resolve_retention_policy(
+    if let Some(conflict) = policy_conflict(
+        state,
         database_id.as_u64(),
         tenant_id,
         &parsed.name,
-        committed_named,
-    )
-    .is_some()
-    {
-        return Err(err(
-            "42710",
-            format!("retention policy '{}' already exists", parsed.name),
-        ));
-    }
-
-    // Check no other policy already targets this collection.
-    if crate::control::catalog_overlay::resolve_retention_policy_for_collection(
-        database_id.as_u64(),
-        tenant_id,
         &parsed.collection,
-        &state.retention_policy_registry,
-    )
-    .is_some()
-    {
-        return Err(err(
-            "42710",
-            format!(
-                "collection '{}' already has a retention policy",
-                parsed.collection
-            ),
-        ));
+    ) {
+        return Err(conflict);
     }
 
     let now = std::time::SystemTime::now()
@@ -168,7 +184,31 @@ pub async fn create_retention_policy(
 
     // Inside an explicit transaction, the entry buffers and the sync notice +
     // tier auto-wiring run at COMMIT so ROLLBACK leaves nothing registered.
-    propose_put(state, &def).await?;
+    // The conflict checks run again under the DDL preparation lock, so two
+    // concurrent creates cannot both commit a policy of one name or on one
+    // collection.
+    let mut conflict: Option<DdlError> = None;
+    let entry =
+        crate::control::catalog_entry::CatalogEntry::PutRetentionPolicy(Box::new(def.clone()));
+    let created = propose_if_free(state, entry, || {
+        conflict = policy_conflict(
+            state,
+            database_id.as_u64(),
+            tenant_id,
+            &def.name,
+            &def.collection,
+        );
+        Ok(conflict.is_some())
+    })
+    .await?;
+    if created == Created::Taken {
+        return Err(conflict.unwrap_or_else(|| {
+            err(
+                "42710",
+                format!("retention policy '{}' already exists", def.name),
+            )
+        }));
+    }
 
     if !ddl_buffer::defer_effect(DeferredDdlEffect::RetentionPolicyCreated(def.clone()))
         && let Err(e) = apply_created_effects(state, &def).await

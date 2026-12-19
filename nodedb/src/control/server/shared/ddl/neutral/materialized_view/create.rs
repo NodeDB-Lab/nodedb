@@ -15,8 +15,56 @@ use crate::control::security::catalog::{StoredCollection, StoredMaterializedView
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
-use super::super::super::catalog::propose_batch_and_apply_async;
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
+use crate::control::propose_outcome::ProposeOutcome;
+
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::create_propose::{Created, propose_if_free};
+
+/// The refusal for a view name that a view or a collection already holds, or
+/// `None` when the name is free. A catalog-read fault is an error: a create
+/// must not go on when an existence check failed.
+fn name_taken(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<Option<DdlError>, DdlError> {
+    let catalog = state.credentials.catalog();
+    if view_exists(state, database_id, tenant_id, name)? {
+        return Ok(Some(err(
+            "42P07",
+            format!("materialized view '{name}' already exists"),
+        )));
+    }
+    if catalog
+        .get_collection(database_id, tenant_id, name)
+        .map_err(|error| DdlError::from_error(&error))?
+        .is_some()
+    {
+        return Ok(Some(err(
+            "42P07",
+            format!("collection '{name}' already exists"),
+        )));
+    }
+    Ok(None)
+}
+
+/// Whether a materialized view of this name exists, which `IF NOT EXISTS`
+/// skips. A collection of the name is never skipped.
+fn view_exists(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<bool, DdlError> {
+    Ok(state
+        .credentials
+        .catalog()
+        .get_materialized_view(database_id.as_u64(), tenant_id, name)
+        .map_err(|error| DdlError::from_error(&error))?
+        .is_some())
+}
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -84,28 +132,14 @@ pub async fn create_materialized_view(
         // A catalog-read fault must abort the CREATE: proceeding can adopt a
         // same-name target over an object whose existence check transiently
         // failed.
-        if catalog
-            .get_materialized_view(database_id.as_u64(), tenant_id.as_u64(), &name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some()
-        {
-            if if_not_exists {
+        if let Some(taken) = name_taken(state, database_id, tenant_id.as_u64(), &name)? {
+            if if_not_exists && view_exists(state, database_id, tenant_id.as_u64(), &name)? {
                 return Ok(vec![DdlResult::Status {
                     command: "CREATE MATERIALIZED VIEW".to_string(),
                     rows_affected: None,
                 }]);
             }
-            return Err(err(
-                "42P07",
-                format!("materialized view '{name}' already exists"),
-            ));
-        }
-        if catalog
-            .get_collection(database_id, tenant_id.as_u64(), &name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some()
-        {
-            return Err(err("42P07", format!("collection '{name}' already exists")));
+            return Err(taken);
         }
         // The view's target is a collection, which shares no name with an array.
         if catalog
@@ -148,10 +182,10 @@ pub async fn create_materialized_view(
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
 
-    // Create the implementation-owned target collection so REFRESH can insert
-    // into it and clients can SELECT from it. The pre-check rejects every
-    // same-name collection; DROP can therefore purge this target without ever
-    // deleting a user-owned collection.
+    // The target collection is implementation-owned: REFRESH inserts into it
+    // and clients SELECT from it. The name check rejects every same-name
+    // collection, so DROP can purge this target without ever deleting a
+    // user-owned collection.
     let target = StoredCollection {
         tenant_id: tenant_id.as_u64(),
         name: name.clone(),
@@ -199,14 +233,46 @@ pub async fn create_materialized_view(
         has_implicit_edges: false,
         declared_primary_key: Vec::new(),
     };
-    // The definition and its target commit together. A view with no target
-    // blocks a re-CREATE and cannot refresh. Every node's applier writes both,
-    // and the refresh loop picks the view up on its next tick.
+    // The view and its target commit as one batch. Every node's applier
+    // writes the definition to local `SystemCatalog` redb so the view is
+    // visible cluster-wide, and the refresh loop picks it up on its next
+    // tick. The plan checks the name again under the DDL preparation lock, so
+    // a concurrent create of the same name cannot be overwritten, and no
+    // view commits without its target.
     let entries = vec![
         crate::control::catalog_entry::CatalogEntry::PutMaterializedView(Box::new(view)),
         crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(target.clone())),
     ];
-    let outcome = propose_batch_and_apply_async(state, entries).await?;
+    let mut refused: Option<DdlError> = None;
+    let batch = propose_catalog_batch_async(state, |_catalog| {
+        match name_taken(state, database_id, tenant_id.as_u64(), &name) {
+            Ok(None) => Ok(entries),
+            Ok(Some(err)) | Err(err) => {
+                refused = Some(err);
+                Ok(Vec::new())
+            }
+        }
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    if let Some(err) = refused {
+        if if_not_exists && view_exists(state, database_id, tenant_id.as_u64(), &name)? {
+            return Ok(vec![DdlResult::Status {
+                command: "CREATE MATERIALIZED VIEW".to_string(),
+                rows_affected: None,
+            }]);
+        }
+        return Err(err);
+    }
+    let outcome = match batch.outcome {
+        BatchOutcome::Replicated { log_index } => ProposeOutcome::Replicated { log_index },
+        BatchOutcome::Buffered => ProposeOutcome::Buffered,
+        BatchOutcome::Empty => {
+            return Err(DdlError::internal(
+                "the materialized view create planned no catalog entry without a refusal",
+            ));
+        }
+    };
     super::super::collection::register_proposed_collection(state, outcome, &target)
         .await
         .map_err(|e| DdlError::from_error(&e))?;
@@ -340,22 +406,23 @@ async fn create_streaming_mv(
     )
     .map_err(|error| err("42501", error.to_string()))?;
 
-    // Reject a duplicate streaming MV.
-    if state
-        .mv_registry
-        .get_def(database_id, tenant_id, name)
-        .is_some()
-    {
+    // Reject a duplicate streaming MV. The check runs again under the DDL
+    // preparation lock, so two concurrent creates cannot both commit.
+    let duplicate = || err("42710", format!("streaming MV '{name}' already exists"));
+    let mv_exists = || {
+        state
+            .mv_registry
+            .get_def(database_id, tenant_id, name)
+            .is_some()
+    };
+    if mv_exists() {
         if if_not_exists {
             return Ok(vec![DdlResult::Status {
                 command: "CREATE MATERIALIZED VIEW".to_string(),
                 rows_affected: None,
             }]);
         }
-        return Err(err(
-            "42710",
-            format!("streaming MV '{name}' already exists"),
-        ));
+        return Err(duplicate());
     }
 
     let now = std::time::SystemTime::now()
@@ -378,9 +445,15 @@ async fn create_streaming_mv(
 
     let entry =
         crate::control::catalog_entry::CatalogEntry::PutStreamingMaterializedView(Box::new(def));
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|error| DdlError::from_error_in_context("metadata propose", &error))?;
+    if propose_if_free(state, entry, || Ok(mv_exists())).await? == Created::Taken {
+        if if_not_exists {
+            return Ok(vec![DdlResult::Status {
+                command: "CREATE MATERIALIZED VIEW".to_string(),
+                rows_affected: None,
+            }]);
+        }
+        return Err(duplicate());
+    }
 
     // Backfill: replay events already in the source stream's buffer so the MV
     // bootstraps with historical data instead of only future events.

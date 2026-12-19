@@ -21,6 +21,7 @@ use nodedb_sql::parser::preprocess::lex::{find_ascii_case_insensitive, find_asci
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
+use super::super::create_propose::{Created, propose_if_free};
 
 pub async fn create_topic(
     state: &SharedState,
@@ -87,20 +88,26 @@ pub async fn create_topic(
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
 
-    if exists_in_block(
-        &RowKey::Topic(database_id.as_u64(), tenant_id, &name),
-        state
-            .ep_topic_registry
-            .get(database_id, tenant_id, &name)
-            .is_some(),
-    ) {
-        return Err(DdlError::new(
-            "42710",
-            format!("topic '{name}' already exists"),
-        ));
+    // The duplicate check runs again under the DDL preparation lock, so the
+    // caller that loses a race gets the refusal, not a silent no-op.
+    let duplicate = || DdlError::new("42710", format!("topic '{name}' already exists"));
+    let topic_exists = || {
+        exists_in_block(
+            &RowKey::Topic(database_id.as_u64(), tenant_id, &name),
+            state
+                .ep_topic_registry
+                .get(database_id, tenant_id, &name)
+                .is_some(),
+        )
+    };
+    if topic_exists() {
+        return Err(duplicate());
     }
 
-    super::replicate::propose_create(state, &def).await?;
+    let entry = crate::control::catalog_entry::CatalogEntry::CreateTopicIfAbsent(Box::new(def));
+    if propose_if_free(state, entry, || Ok(topic_exists())).await? == Created::Taken {
+        return Err(duplicate());
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
