@@ -45,11 +45,10 @@ pub fn check_batch<'a>(
                 detail: format!("database '{}' already exists", descriptor.name),
             });
         }
-        if let Some(current) = catalog.get_database(descriptor.id)?
-            && current.name != descriptor.name
-        {
-            names.insert(current.name, None);
-        }
+        // The database moves to its new name. It leaves every name it holds at
+        // this point of the batch, a committed one and one an earlier entry
+        // gave it, as a drop does.
+        release_names(&mut names, descriptor.id, catalog)?;
         names.insert(descriptor.name.clone(), Some(descriptor.id));
     }
     Ok(())
