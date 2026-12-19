@@ -117,7 +117,7 @@ pub(super) fn empty_topology() -> Arc<std::sync::RwLock<ClusterTopology>> {
     Arc::new(std::sync::RwLock::new(ClusterTopology::new()))
 }
 
-fn topology_with_node(node_id: u64) -> Arc<std::sync::RwLock<ClusterTopology>> {
+pub(super) fn topology_with_node(node_id: u64) -> Arc<std::sync::RwLock<ClusterTopology>> {
     let mut topo = ClusterTopology::new();
     topo.add_node(NodeInfo::new(
         node_id,
