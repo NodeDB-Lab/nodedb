@@ -48,7 +48,7 @@ use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
 
 use crate::control::cluster::warm_peers::register_peers_from_topology;
 use crate::control::server::exchange::gather::outcome_to_response;
-use crate::control::server::payload_merge::{encode_msgpack_array, extract_msgpack_elements};
+use crate::control::server::payload_merge::merge_msgpack_arrays_limited;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, Lsn, TenantId};
 
@@ -331,17 +331,11 @@ pub async fn resolve_shuffle_aggregate(
     //    finalize; eligibility forbids a global ORDER BY so the cap is order-free
     //    (the same arbitrary-but-bounded semantics the Gather path has without an
     //    ORDER BY). Reuse the shared extract/encode helpers — no hand-rolled framing.
-    let mut elements: Vec<Vec<u8>> = Vec::new();
-    for rows in &per_part_rows {
-        elements.extend(extract_msgpack_elements(rows)?);
-    }
-    if elements.len() > limit {
-        elements.truncate(limit);
-    }
+    let merged_array = merge_msgpack_arrays_limited(&per_part_rows, limit)?;
     // Each part finalizes its groups under the keys' row names. The aliases
     // apply to the merged rows, as they do on a single-node aggregate.
     let merged = crate::util::row_rename::rename_row_keys(
-        &encode_msgpack_array(&elements),
+        &merged_array,
         &crate::util::row_rename::group_key_renames(&group_by, &group_key_aliases, &aggregates),
     )?;
 

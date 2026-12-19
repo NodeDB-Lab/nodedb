@@ -41,8 +41,9 @@ use super::super::convert::ConvertContext;
 ///   Gather is trivially cheap.
 /// - `group_card > ctx.shuffle_agg_threshold` otherwise.
 ///
-/// `collection` is the db-qualified collection name; `group_by` are the raw
-/// GROUP BY column names, matching how `ANALYZE` keys its persisted stats.
+/// `collection` is the RAW (non-db-qualified) collection name; `group_by`
+/// are the raw GROUP BY column names, matching how `ANALYZE` keys its
+/// persisted stats.
 pub(super) fn cost_model_picks_aggregate_shuffle(
     ctx: &ConvertContext,
     collection: &str,

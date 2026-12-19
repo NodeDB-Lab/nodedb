@@ -59,7 +59,7 @@ pub(super) async fn execute_job(
     // One budget for the whole job — retries consume the same wall-clock
     // and fuel pool as the first attempt so a runaway job can't double
     // its timeout by failing once.
-    let mut budget = ExecutionBudget::new(100_000, job_timeout_secs);
+    let mut budget = ExecutionBudget::new(100_000, job_timeout_secs)?;
 
     // A job runs with no cross-shard origin, so it holds no cross-node
     // write, and its `PUBLISH TO` messages commit in its redo record.

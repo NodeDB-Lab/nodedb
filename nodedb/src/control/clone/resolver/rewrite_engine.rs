@@ -57,12 +57,12 @@ pub(super) async fn rewrite_document(
             system_time,
             valid_at_ms,
         } if ctx.is_target(collection) => {
-            // The target surrogate is invalid in the source database — each
-            // maintains its own pk→surrogate mapping. The source collection's
+            // The target surrogate is invalid in the source database; each
+            // maintains its own pk->surrogate mapping. The source collection's
             // home answers the binding through the async routed exchange. No
-            // binding means the row never existed there; skip rather than use
-            // a sentinel. Lookup errors are also treated as "skip" (visible in
-            // the exchange's own logs instead).
+            // binding means the row never existed there, so skip rather than
+            // use a sentinel. Lookup errors propagate so leadership or RPC
+            // faults are not reported as missing rows.
             let system_time = ctx.system_time(*system_time)?;
             let Some(source_surrogate) =
                 crate::control::server::surrogate_exchange::lookup_surrogate_routed(
@@ -72,9 +72,7 @@ pub(super) async fn rewrite_document(
                     pk_bytes,
                     crate::types::TraceId::ZERO,
                 )
-                .await
-                .ok()
-                .flatten()
+                .await?
             else {
                 return Ok(SourceRewrite::NoSourceTask);
             };
@@ -288,168 +286,5 @@ pub(super) fn rewrite_timeseries(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::rewrite_kv;
-    use crate::bridge::dispatch::Dispatcher;
-    use crate::control::clone::resolver::refusal::SourceRewrite;
-    use crate::control::clone::resolver::rewrite::RewriteCtx;
-    use crate::control::state::SharedState;
-    use crate::wal::WalManager;
-    use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
-    use nodedb_types::{DatabaseId, QualifiedCollection, SystemTimeScope, TenantId};
-
-    #[test]
-    fn kv_clone_rewrite_clamps_system_time_and_rejects_all_versions() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wal = std::sync::Arc::new(
-            WalManager::open_for_testing(&dir.path().join("kv-rewrite.wal")).expect("wal"),
-        );
-        let (dispatcher, _sides) = Dispatcher::new(1, 4);
-        let state = SharedState::new(dispatcher, wal).expect("state");
-
-        let src_db = DatabaseId::new(1);
-        let tgt_db = DatabaseId::new(2);
-        let ctx = RewriteCtx {
-            source_db_id: src_db,
-            tenant_id: TenantId::new(1),
-            target_coll: "kv_items",
-            source_coll: "kv_items",
-            target_qualified: QualifiedCollection::new(tgt_db, "kv_items"),
-            source_qualified: QualifiedCollection::new(src_db, "kv_items"),
-            effective_source_ms: Some(1_000),
-            kv_surrogate_ceiling: Some(7),
-            state: &state,
-        };
-
-        let scan_current = PhysicalPlan::Kv(KvOp::Scan {
-            collection: QualifiedCollection::new(tgt_db, "kv_items"),
-            cursor: Vec::new(),
-            count: 10,
-            filters: Vec::new(),
-            rls_filters: Vec::new(),
-            projection: Vec::new(),
-            computed_columns: Vec::new(),
-            match_pattern: None,
-            sort_keys: Vec::new(),
-            surrogate_ceiling: None,
-            system_time: SystemTimeScope::Current,
-            sync_envelopes: false,
-        });
-        let PhysicalPlan::Kv(KvOp::Scan { system_time, .. }) = (match rewrite_kv(
-            &scan_current,
-            match &scan_current {
-                PhysicalPlan::Kv(op) => op,
-                _ => unreachable!(),
-            },
-            &ctx,
-        )
-        .expect("clamp Current")
-        {
-            SourceRewrite::Task(plan) => *plan,
-            SourceRewrite::NoSourceTask => panic!("expected rewritten Scan task"),
-        }) else {
-            panic!("expected Kv Scan");
-        };
-        assert_eq!(system_time, SystemTimeScope::AsOf(1_000));
-
-        let scan_earlier = PhysicalPlan::Kv(KvOp::Scan {
-            collection: QualifiedCollection::new(tgt_db, "kv_items"),
-            cursor: Vec::new(),
-            count: 10,
-            filters: Vec::new(),
-            rls_filters: Vec::new(),
-            projection: Vec::new(),
-            computed_columns: Vec::new(),
-            match_pattern: None,
-            sort_keys: Vec::new(),
-            surrogate_ceiling: None,
-            system_time: SystemTimeScope::AsOf(500),
-            sync_envelopes: false,
-        });
-        let PhysicalPlan::Kv(KvOp::Scan { system_time, .. }) = (match rewrite_kv(
-            &scan_earlier,
-            match &scan_earlier {
-                PhysicalPlan::Kv(op) => op,
-                _ => unreachable!(),
-            },
-            &ctx,
-        )
-        .expect("keep stricter AsOf")
-        {
-            SourceRewrite::Task(plan) => *plan,
-            SourceRewrite::NoSourceTask => panic!("expected rewritten Scan task"),
-        }) else {
-            panic!("expected Kv Scan");
-        };
-        assert_eq!(system_time, SystemTimeScope::AsOf(500));
-
-        let scan_all = PhysicalPlan::Kv(KvOp::Scan {
-            collection: QualifiedCollection::new(tgt_db, "kv_items"),
-            cursor: Vec::new(),
-            count: 10,
-            filters: Vec::new(),
-            rls_filters: Vec::new(),
-            projection: Vec::new(),
-            computed_columns: Vec::new(),
-            match_pattern: None,
-            sort_keys: Vec::new(),
-            surrogate_ceiling: None,
-            system_time: SystemTimeScope::AllVersions,
-            sync_envelopes: false,
-        });
-        assert!(matches!(
-            rewrite_kv(
-                &scan_all,
-                match &scan_all {
-                    PhysicalPlan::Kv(op) => op,
-                    _ => unreachable!(),
-                },
-                &ctx
-            ),
-            Err(crate::Error::PlanError { .. })
-        ));
-
-        let get_current = PhysicalPlan::Kv(KvOp::Get {
-            collection: QualifiedCollection::new(tgt_db, "kv_items"),
-            key: b"k1".to_vec(),
-            rls_filters: Vec::new(),
-            surrogate_ceiling: None,
-            system_time: SystemTimeScope::Current,
-        });
-        let PhysicalPlan::Kv(KvOp::Get { system_time, .. }) = (match rewrite_kv(
-            &get_current,
-            match &get_current {
-                PhysicalPlan::Kv(op) => op,
-                _ => unreachable!(),
-            },
-            &ctx,
-        )
-        .expect("clamp Get Current")
-        {
-            SourceRewrite::Task(plan) => *plan,
-            SourceRewrite::NoSourceTask => panic!("expected rewritten Get task"),
-        }) else {
-            panic!("expected Kv Get");
-        };
-        assert_eq!(system_time, SystemTimeScope::AsOf(1_000));
-
-        let get_all = PhysicalPlan::Kv(KvOp::Get {
-            collection: QualifiedCollection::new(tgt_db, "kv_items"),
-            key: b"k1".to_vec(),
-            rls_filters: Vec::new(),
-            surrogate_ceiling: None,
-            system_time: SystemTimeScope::AllVersions,
-        });
-        assert!(matches!(
-            rewrite_kv(
-                &get_all,
-                match &get_all {
-                    PhysicalPlan::Kv(op) => op,
-                    _ => unreachable!(),
-                },
-                &ctx
-            ),
-            Err(crate::Error::PlanError { .. })
-        ));
-    }
-}
+#[path = "rewrite_engine_tests.rs"]
+mod tests;

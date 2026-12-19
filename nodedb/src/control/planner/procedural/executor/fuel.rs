@@ -25,19 +25,24 @@ pub struct ExecutionBudget {
 
 impl ExecutionBudget {
     /// Create a new budget with the given limits.
-    pub fn new(max_iterations: u64, timeout_secs: u64) -> Self {
-        Self {
+    pub fn new(max_iterations: u64, timeout_secs: u64) -> crate::Result<Self> {
+        let deadline = Instant::now()
+            .checked_add(std::time::Duration::from_secs(timeout_secs))
+            .ok_or_else(|| crate::Error::ExecutionLimitExceeded {
+                detail: format!("procedure timeout {timeout_secs}s exceeds clock range"),
+            })?;
+        Ok(Self {
             fuel_remaining: max_iterations,
-            deadline: Instant::now() + std::time::Duration::from_secs(timeout_secs),
+            deadline,
             max_iterations,
             timeout_secs,
-        }
+        })
     }
 
     /// Default budget for trigger bodies. Caps iterations and wall-clock
     /// time to prevent runaway loops from pinning Control Plane workers.
     pub fn trigger_default() -> Self {
-        Self::new(100_000, 10)
+        Self::new(100_000, 10).expect("trigger default timeout must fit monotonic clock")
     }
 
     /// Consume one iteration of fuel. Returns error if exhausted.
@@ -76,7 +81,7 @@ mod tests {
 
     #[test]
     fn fuel_exhaustion() {
-        let mut budget = ExecutionBudget::new(3, 60);
+        let mut budget = ExecutionBudget::new(3, 60).expect("valid budget");
         assert!(budget.consume_iteration().is_ok());
         assert!(budget.consume_iteration().is_ok());
         assert!(budget.consume_iteration().is_ok());
@@ -85,7 +90,7 @@ mod tests {
 
     #[test]
     fn timeout_not_expired() {
-        let budget = ExecutionBudget::new(1000, 60);
+        let budget = ExecutionBudget::new(1000, 60).expect("valid budget");
         assert!(budget.check_timeout().is_ok());
     }
 
@@ -106,5 +111,13 @@ mod tests {
         for _ in 0..10_000 {
             budget.consume_iteration().unwrap();
         }
+    }
+
+    #[test]
+    fn overflowing_timeout_returns_error_instead_of_panicking() {
+        assert!(matches!(
+            ExecutionBudget::new(10, u64::MAX),
+            Err(crate::Error::ExecutionLimitExceeded { .. })
+        ));
     }
 }

@@ -18,6 +18,7 @@ use super::super::parens::find_matching_paren;
 
 /// Output of [`parse_create_procedure`] — every field needed to
 /// assemble a `StoredProcedure`.
+#[derive(Debug)]
 pub struct ParsedCreateProcedure {
     pub or_replace: bool,
     pub name: String,
@@ -188,6 +189,12 @@ fn parse_with_clause(s: &str) -> Result<(u64, u64, &str), DdlError> {
                 timeout = kv[1]
                     .parse()
                     .map_err(|_| DdlError::new("42601", "invalid TIMEOUT value"))?;
+                if std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_secs(timeout))
+                    .is_none()
+                {
+                    return Err(DdlError::new("22003", "TIMEOUT value out of range"));
+                }
             }
             _ => {}
         }
@@ -242,5 +249,12 @@ mod tests {
         let sql = "CREATE PROCEDURE cleanup() AS BEGIN DELETE FROM temp; END";
         let parsed = parse_create_procedure(sql).unwrap();
         assert!(parsed.parameters.is_empty());
+    }
+
+    #[test]
+    fn reject_overflowing_timeout_in_with_clause() {
+        let sql = "CREATE PROCEDURE p() WITH (TIMEOUT = 18446744073709551615) AS BEGIN RETURN; END";
+        let err = parse_create_procedure(sql).unwrap_err();
+        assert_eq!(err.sqlstate, "22003");
     }
 }

@@ -127,10 +127,23 @@ pub(crate) fn encode_msgpack_array(rows: &[Vec<u8>]) -> Vec<u8> {
 ///
 /// Fails with the first payload [`extract_msgpack_elements`] refuses.
 pub(crate) fn merge_msgpack_arrays(payloads: &[Vec<u8>]) -> crate::Result<Vec<u8>> {
+    merge_msgpack_arrays_limited(payloads, usize::MAX)
+}
+
+/// Merge several standalone msgpack-array payloads into one msgpack array,
+/// truncating the combined elements to at most `limit`.
+///
+/// Parses every input payload with [`extract_msgpack_elements`] so a corrupt
+/// trailing payload still fails with `Codec` even when `limit` is reached.
+pub(crate) fn merge_msgpack_arrays_limited(
+    payloads: &[Vec<u8>],
+    limit: usize,
+) -> crate::Result<Vec<u8>> {
     let mut elements: Vec<Vec<u8>> = Vec::new();
     for payload in payloads {
         elements.extend(extract_msgpack_elements(payload)?);
     }
+    elements.truncate(limit);
     Ok(encode_msgpack_array(&elements))
 }
 
@@ -294,6 +307,42 @@ mod tests {
         let payloads = vec![encode_msgpack_array(&[map_row(1)]), vec![0x2a]];
         assert!(matches!(
             merge_payload_rows(&payloads),
+            Err(crate::Error::Codec { .. })
+        ));
+    }
+
+    #[test]
+    fn merge_limited_truncates_across_arrays() {
+        let chunks = vec![int_array(0, 2), int_array(2, 2), int_array(4, 2)];
+        let merged = merge_msgpack_arrays_limited(&chunks, 3).expect("merge");
+        let elements = extract_msgpack_elements(&merged).expect("extract");
+        assert_eq!(elements, vec![vec![0], vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn merge_limited_zero_returns_empty_array() {
+        let chunks = vec![int_array(0, 2), int_array(2, 2)];
+        let merged = merge_msgpack_arrays_limited(&chunks, 0).expect("merge");
+        assert!(
+            extract_msgpack_elements(&merged)
+                .expect("extract")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn merge_limited_usize_max_keeps_all_elements() {
+        let chunks = vec![int_array(0, 2), int_array(2, 2)];
+        let merged = merge_msgpack_arrays_limited(&chunks, usize::MAX).expect("merge");
+        let elements = extract_msgpack_elements(&merged).expect("extract");
+        assert_eq!(elements, vec![vec![0], vec![1], vec![2], vec![3]]);
+    }
+
+    #[test]
+    fn merge_limited_still_rejects_corrupt_trailing_payload() {
+        let chunks = vec![int_array(0, 3), vec![0x81, 0xa1, b'k', 1]];
+        assert!(matches!(
+            merge_msgpack_arrays_limited(&chunks, 2),
             Err(crate::Error::Codec { .. })
         ));
     }

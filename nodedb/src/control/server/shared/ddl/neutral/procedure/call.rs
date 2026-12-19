@@ -109,7 +109,8 @@ pub async fn call_procedure(
 
     // Execute with fuel metering and timeout. Every statement stages into a
     // transaction that COMMIT, ROLLBACK and the block's end resolve.
-    let mut budget = ExecutionBudget::new(proc.max_iterations, proc.timeout_secs);
+    let mut budget = ExecutionBudget::new(proc.max_iterations, proc.timeout_secs)
+        .map_err(|e| DdlError::from_error(&e))?;
     let executor = StatementExecutor::with_source_in_database(
         state,
         identity.clone(),

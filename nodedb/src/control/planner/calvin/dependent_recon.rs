@@ -223,8 +223,9 @@ async fn dispatch_dependent_edge_recon_inner(
         .count()
         > 1
     {
-        return Err(Error::Internal {
-            detail: "dependent-edge recon dispatch invoked with several predicate writes"
+        return Err(Error::FeatureNotSupported {
+            detail: "several predicate writes in one request cannot clean up edges together: \
+                     run each predicate write as its own statement"
                 .to_owned(),
         });
     }

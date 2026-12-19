@@ -19,6 +19,7 @@ use crate::control::server::shared::plan_util::{extract_collection, plan_engine}
 /// The two "no plan produced" cases never share a value: a plan not reading
 /// the cloned collection is [`SourceRewrite::NoSourceTask`]; one that reads
 /// it with no rewrite is a typed error, so a new query shape refuses loudly.
+#[derive(Debug)]
 pub enum SourceRewrite {
     /// Dispatch this plan against the source database.
     Task(Box<PhysicalPlan>),

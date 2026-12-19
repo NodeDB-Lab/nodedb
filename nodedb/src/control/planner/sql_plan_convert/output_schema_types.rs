@@ -21,28 +21,81 @@ use nodedb_sql::types_expr::{BinaryOp, SqlExpr, SqlValue, UnaryOp};
 
 use crate::control::server::response_shape::types::DdlColType;
 
+/// Column type map with qualifier fallback policy.
+///
+/// A single-collection map holds bare column names only, so a qualified
+/// reference (`t.col`) falls back to the bare name. A join (or join-backed
+/// tail) map holds qualified keys alongside unambiguous bare names, so a
+/// missing qualified key means an undeclared column on that side and must
+/// not borrow another side's bare-name type.
+#[derive(Clone, Copy)]
+pub struct ColumnTypes<'a> {
+    map: &'a HashMap<String, DdlColType>,
+    strict_qualified: bool,
+}
+
+impl<'a> ColumnTypes<'a> {
+    /// Wrap a single-collection type map where qualified references fall back
+    /// to bare column names.
+    pub fn single(map: &'a HashMap<String, DdlColType>) -> Self {
+        Self {
+            map,
+            strict_qualified: false,
+        }
+    }
+
+    /// Wrap a multi-side join type map where a missing qualified key never
+    /// falls back to a bare column name.
+    pub fn join(map: &'a HashMap<String, DdlColType>) -> Self {
+        Self {
+            map,
+            strict_qualified: true,
+        }
+    }
+
+    /// Wrap `map` with explicit qualified-lookup strictness.
+    pub fn new(map: &'a HashMap<String, DdlColType>, strict_qualified: bool) -> Self {
+        Self {
+            map,
+            strict_qualified,
+        }
+    }
+
+    /// Resolve a table-qualified column reference (`table.name`).
+    pub fn resolve_qualified(self, table: &str, name: &str) -> Option<DdlColType> {
+        self.map
+            .get(&format!("{table}.{name}"))
+            .or_else(|| {
+                (!self.strict_qualified)
+                    .then(|| self.map.get(name))
+                    .flatten()
+            })
+            .copied()
+    }
+
+    /// Resolve a potentially qualified column name (`t.col` or `col`).
+    pub fn resolve_name(self, qname: &str) -> Option<DdlColType> {
+        match qname.rsplit_once('.') {
+            Some((table, name)) => self.resolve_qualified(table, name),
+            None => self.map.get(qname).copied(),
+        }
+    }
+}
+
 /// Resolves a column reference to its catalog type from `types`. Returns
 /// `None` for any non-column expression, or for a column absent from the map.
-///
-/// A join's map is keyed on the qualified name, because two sides can carry
-/// the same bare column with different types, so a table-qualified reference
-/// tries `<table>.<name>` first. A single-collection map holds bare names
-/// only, where that lookup misses and the bare name answers.
-fn bare_column_type(expr: &SqlExpr, types: &HashMap<String, DdlColType>) -> Option<DdlColType> {
+fn bare_column_type(expr: &SqlExpr, types: ColumnTypes<'_>) -> Option<DdlColType> {
     match expr {
         SqlExpr::Column {
             table: Some(table),
             name,
-        } => types
-            .get(&format!("{table}.{name}"))
-            .or_else(|| types.get(name))
-            .copied(),
-        SqlExpr::Column { table: None, name } => types.get(name).copied(),
+        } => types.resolve_qualified(table, name),
+        SqlExpr::Column { table: None, name } => types.resolve_name(name),
         _ => None,
     }
 }
 
-/// Infers the result type of a computed SELECT expression.
+/// Infers the result type of a computed SELECT expression under `types`.
 ///
 /// - A bare column reference resolves to its catalog type (default `Text`).
 /// - Comparison / logical / null / membership predicates are `Bool`.
@@ -56,6 +109,12 @@ fn bare_column_type(expr: &SqlExpr, types: &HashMap<String, DdlColType>) -> Opti
 /// - Everything else — string functions, arbitrary functions — defaults to
 ///   `Text`, the safe fallback.
 pub fn infer_computed_expr_type(expr: &SqlExpr, types: &HashMap<String, DdlColType>) -> DdlColType {
+    infer_computed_expr_type_scoped(expr, ColumnTypes::single(types))
+}
+
+/// Like [`infer_computed_expr_type`], honoring [`ColumnTypes`] qualifier
+/// fallback policy for join vs single-collection maps.
+pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -> DdlColType {
     match expr {
         SqlExpr::Column { .. } => bare_column_type(expr, types).unwrap_or(DdlColType::Text),
         SqlExpr::Literal(v) => match v {
@@ -83,8 +142,8 @@ pub fn infer_computed_expr_type(expr: &SqlExpr, types: &HashMap<String, DdlColTy
             | BinaryOp::IsNotDistinctFrom => DdlColType::Bool,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 arithmetic_type(
-                    infer_computed_expr_type(left, types),
-                    infer_computed_expr_type(right, types),
+                    infer_computed_expr_type_scoped(left, types),
+                    infer_computed_expr_type_scoped(right, types),
                 )
             }
             // `||` is string concatenation.
@@ -93,7 +152,7 @@ pub fn infer_computed_expr_type(expr: &SqlExpr, types: &HashMap<String, DdlColTy
         SqlExpr::UnaryOp { op, expr } => match op {
             UnaryOp::Not => DdlColType::Bool,
             // `-x` keeps an integer, float or numeric operand's class.
-            UnaryOp::Neg => match numeric_class(infer_computed_expr_type(expr, types)) {
+            UnaryOp::Neg => match numeric_class(infer_computed_expr_type_scoped(expr, types)) {
                 Some(NumericClass::Integer) => DdlColType::Int8,
                 Some(NumericClass::Float) => DdlColType::Float8,
                 Some(NumericClass::Numeric) => DdlColType::Numeric,
@@ -125,7 +184,7 @@ pub fn infer_computed_expr_type(expr: &SqlExpr, types: &HashMap<String, DdlColTy
                 .map(|(_, then)| then)
                 .chain(else_expr.as_deref())
                 .filter(|branch| !matches!(branch, SqlExpr::Literal(SqlValue::Null)))
-                .map(|branch| infer_computed_expr_type(branch, types));
+                .map(|branch| infer_computed_expr_type_scoped(branch, types));
             match branch_types.next() {
                 Some(first) if branch_types.all(|ty| ty == first) => first,
                 Some(_) | None => DdlColType::Text,
@@ -200,14 +259,11 @@ fn arithmetic_type(left: DdlColType, right: DdlColType) -> DdlColType {
 /// - `power`, `sqrt`, `exp` and the logarithms are `Numeric` when an
 ///   argument is numeric and none is a float, else `Float8`. `log(b, x)` is
 ///   `Numeric` over integers too. An untyped argument is `Text`.
-fn math_function_type(
-    name: &str,
-    args: &[SqlExpr],
-    types: &HashMap<String, DdlColType>,
-) -> Option<DdlColType> {
+fn math_function_type(name: &str, args: &[SqlExpr], types: ColumnTypes<'_>) -> Option<DdlColType> {
     let arg = |i: usize| {
-        args.get(i)
-            .map_or(DdlColType::Text, |a| infer_computed_expr_type(a, types))
+        args.get(i).map_or(DdlColType::Text, |a| {
+            infer_computed_expr_type_scoped(a, types)
+        })
     };
     let first = || numeric_class(arg(0));
     let exact_or_float = || match first() {
@@ -777,6 +833,39 @@ mod tests {
         assert_eq!(
             infer_aggregate_type(&agg("string_agg", Some(column("label"))), &t),
             DdlColType::Text
+        );
+    }
+
+    #[test]
+    fn qualified_column_in_join_map_never_falls_back_to_bare_type() {
+        let mut map = HashMap::new();
+        map.insert("e.score".to_string(), DdlColType::Int8);
+        map.insert("score".to_string(), DdlColType::Int8);
+
+        let h_score = SqlExpr::Column {
+            table: Some("h".to_string()),
+            name: "score".to_string(),
+        };
+        let e_score = SqlExpr::Column {
+            table: Some("e".to_string()),
+            name: "score".to_string(),
+        };
+        let x_score = SqlExpr::Column {
+            table: Some("x".to_string()),
+            name: "score".to_string(),
+        };
+
+        assert_eq!(
+            infer_computed_expr_type_scoped(&h_score, ColumnTypes::join(&map)),
+            DdlColType::Text
+        );
+        assert_eq!(
+            infer_computed_expr_type_scoped(&e_score, ColumnTypes::join(&map)),
+            DdlColType::Int8
+        );
+        assert_eq!(
+            infer_computed_expr_type_scoped(&x_score, ColumnTypes::single(&map)),
+            DdlColType::Int8
         );
     }
 }
