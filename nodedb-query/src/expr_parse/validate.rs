@@ -29,6 +29,7 @@ const NON_DETERMINISTIC: &[&str] = &[
     "session_user",
     "current_catalog",
     "current_database",
+    "pg_client_encoding",
 ];
 
 pub(super) fn validate_deterministic(expr: &SqlExpr) -> Result<(), ExprParseError> {
@@ -177,6 +178,7 @@ mod tests {
             "session_user()",
             "current_database()",
             "lower(current_user())",
+            "pg_client_encoding()",
         ] {
             let err = parse_generated_expr(expr)
                 .expect_err(&format!("{expr} must be rejected as non-deterministic"));
