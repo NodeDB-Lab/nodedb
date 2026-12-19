@@ -374,3 +374,26 @@ fn replace_schema_preserves_doc_when_generator_fails() {
     assert_eq!(doc.to_schema().unwrap(), baseline);
     assert_eq!(doc.schema_hlc(), before_hlc);
 }
+
+#[test]
+fn import_with_ops_missing_history_is_refused_and_leaves_the_doc() {
+    let generator = generator(1);
+    let baseline = simple_schema("baseline");
+    let mut doc = SchemaDoc::from_schema(replica(1), &baseline, &generator).unwrap();
+    let before_hlc = doc.schema_hlc();
+
+    let source = loro::LoroDoc::new();
+    source.get_map("m").insert("first", 1).unwrap();
+    source.commit();
+    let seen = source.oplog_vv();
+    source.get_map("m").insert("second", 2).unwrap();
+    source.commit();
+    let later_ops = source.export(loro::ExportMode::updates(&seen)).unwrap();
+    let mut envelope = vec![LORO_FORMAT_VERSION];
+    envelope.extend_from_slice(&later_ops);
+
+    let result = doc.import_snapshot(&envelope, Hlc::ZERO, &generator);
+    assert!(matches!(result, Err(ArrayError::LoroError { .. })));
+    assert_eq!(doc.to_schema().unwrap(), baseline);
+    assert_eq!(doc.schema_hlc(), before_hlc);
+}
