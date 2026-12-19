@@ -59,12 +59,15 @@ impl From<crate::event::push::PushError> for Error {
             PushError::Seal(_) => Self::Encryption {
                 detail: e.to_string(),
             },
-            PushError::ProviderNotFound { .. } => Self::BadRequest {
+            PushError::ProviderNotFound { .. }
+            | PushError::InvalidPayload { .. }
+            | PushError::Egress(_) => Self::BadRequest {
                 detail: e.to_string(),
             },
             PushError::JwtSign { .. }
             | PushError::TokenExchange { .. }
-            | PushError::InvalidTokenResponse { .. } => Self::Internal {
+            | PushError::InvalidTokenResponse { .. }
+            | PushError::ClientInit { .. } => Self::Internal {
                 detail: e.to_string(),
             },
         }
