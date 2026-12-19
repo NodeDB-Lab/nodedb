@@ -7,23 +7,26 @@ use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::protocol::{NativeResponse, OpCode, TextFields};
 
-use super::core::{NativeClient, with_pooled_conn};
+use super::core::{NativeClient, with_pooled_conn_request_auth};
 use crate::document_identity::is_identity_cell;
 use crate::native::connection::check_error;
 
 impl NativeClient {
-    pub(super) async fn document_get_impl(
+    /// Get a document by id with an optional per-request actor JWT (`FID_REQUEST_AUTH = 99`).
+    pub async fn document_get_with_request_auth(
         &self,
         collection: &str,
         id: &str,
+        request_auth: Option<&str>,
     ) -> NodeDbResult<Option<Document>> {
-        with_pooled_conn!(self, |conn| {
+        with_pooled_conn_request_auth!(self, request_auth.is_some(), |conn| {
             match conn
                 .send(
                     OpCode::PointGet,
                     TextFields {
                         collection: Some(collection.to_string()),
                         document_id: Some(id.to_string()),
+                        request_auth: request_auth.map(str::to_string),
                         ..Default::default()
                     },
                 )
@@ -35,18 +38,30 @@ impl NativeClient {
         })
     }
 
-    pub(super) async fn document_get_with_version_impl(
+    pub(super) async fn document_get_impl(
         &self,
         collection: &str,
         id: &str,
+    ) -> NodeDbResult<Option<Document>> {
+        self.document_get_with_request_auth(collection, id, None)
+            .await
+    }
+
+    /// Get a document and its version by id with an optional per-request actor JWT (`FID_REQUEST_AUTH = 99`).
+    pub async fn document_get_with_version_and_request_auth(
+        &self,
+        collection: &str,
+        id: &str,
+        request_auth: Option<&str>,
     ) -> NodeDbResult<Option<(Document, u64)>> {
-        with_pooled_conn!(self, |conn| {
+        with_pooled_conn_request_auth!(self, request_auth.is_some(), |conn| {
             match conn
                 .send(
                     OpCode::PointGetVersioned,
                     TextFields {
                         collection: Some(collection.to_string()),
                         document_id: Some(id.to_string()),
+                        request_auth: request_auth.map(str::to_string),
                         ..Default::default()
                     },
                 )
@@ -58,14 +73,25 @@ impl NativeClient {
         })
     }
 
-    pub(super) async fn document_put_if_version_impl(
+    pub(super) async fn document_get_with_version_impl(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> NodeDbResult<Option<(Document, u64)>> {
+        self.document_get_with_version_and_request_auth(collection, id, None)
+            .await
+    }
+
+    /// Conditionally replace a document if its version matches, with an optional per-request actor JWT.
+    pub async fn document_put_if_version_with_request_auth(
         &self,
         collection: &str,
         doc: Document,
         expected_version: u64,
+        request_auth: Option<&str>,
     ) -> NodeDbResult<bool> {
         let data = native_document_body(&doc)?;
-        with_pooled_conn!(self, |conn| {
+        with_pooled_conn_request_auth!(self, request_auth.is_some(), |conn| {
             match conn
                 .send(
                     OpCode::PointPutIfVersion,
@@ -74,6 +100,7 @@ impl NativeClient {
                         document_id: Some(doc.id.clone()),
                         data: Some(data.clone()),
                         expected_version: Some(expected_version),
+                        request_auth: request_auth.map(str::to_string),
                         ..Default::default()
                     },
                 )
@@ -83,6 +110,27 @@ impl NativeClient {
                 Err(e) => Err(e),
             }
         })
+    }
+
+    pub(super) async fn document_put_if_version_impl(
+        &self,
+        collection: &str,
+        doc: Document,
+        expected_version: u64,
+    ) -> NodeDbResult<bool> {
+        self.document_put_if_version_with_request_auth(collection, doc, expected_version, None)
+            .await
+    }
+
+    /// Replace a document's whole field set with an optional per-request actor JWT (`FID_REQUEST_AUTH = 99`).
+    pub async fn document_put_with_request_auth(
+        &self,
+        collection: &str,
+        doc: Document,
+        request_auth: Option<&str>,
+    ) -> NodeDbResult<()> {
+        self.send_point_put(collection, &doc, None, None, request_auth)
+            .await
     }
 
     /// Replace the document's whole field set, creating it when absent.
@@ -95,7 +143,42 @@ impl NativeClient {
         collection: &str,
         doc: Document,
     ) -> NodeDbResult<()> {
-        self.send_point_put(collection, &doc, None, None).await
+        self.document_put_with_request_auth(collection, doc, None)
+            .await
+    }
+
+    /// Replace a document with valid-time bounds and an optional per-request actor JWT (`FID_REQUEST_AUTH = 99`).
+    pub async fn document_put_with_valid_time_and_request_auth(
+        &self,
+        collection: &str,
+        doc: Document,
+        valid_from_ms: Option<i64>,
+        valid_until_ms: Option<i64>,
+        request_auth: Option<&str>,
+    ) -> NodeDbResult<()> {
+        if valid_from_ms.is_none() && valid_until_ms.is_none() {
+            return self
+                .document_put_with_request_auth(collection, doc, request_auth)
+                .await;
+        }
+        if let Some(column) = [TS_VALID_FROM, TS_VALID_UNTIL]
+            .into_iter()
+            .find(|column| doc.fields.contains_key(*column))
+        {
+            return Err(NodeDbError::bad_request(format!(
+                "document_put_with_valid_time '{collection}'/'{}': field '{column}' \
+                 is a valid-time column. Pass the bound as an argument and remove the field.",
+                doc.id
+            )));
+        }
+        self.send_point_put(
+            collection,
+            &doc,
+            valid_from_ms,
+            valid_until_ms,
+            request_auth,
+        )
+        .await
     }
 
     /// Replace the document's whole field set, valid over
@@ -112,21 +195,14 @@ impl NativeClient {
         valid_from_ms: Option<i64>,
         valid_until_ms: Option<i64>,
     ) -> NodeDbResult<()> {
-        if valid_from_ms.is_none() && valid_until_ms.is_none() {
-            return self.document_put_impl(collection, doc).await;
-        }
-        if let Some(column) = [TS_VALID_FROM, TS_VALID_UNTIL]
-            .into_iter()
-            .find(|column| doc.fields.contains_key(*column))
-        {
-            return Err(NodeDbError::bad_request(format!(
-                "document_put_with_valid_time '{collection}'/'{}': field '{column}' \
-                 is a valid-time column. Pass the bound as an argument and remove the field.",
-                doc.id
-            )));
-        }
-        self.send_point_put(collection, &doc, valid_from_ms, valid_until_ms)
-            .await
+        self.document_put_with_valid_time_and_request_auth(
+            collection,
+            doc,
+            valid_from_ms,
+            valid_until_ms,
+            None,
+        )
+        .await
     }
 
     /// Send one `PointPut` of `doc` with the given valid bounds.
@@ -136,9 +212,10 @@ impl NativeClient {
         doc: &Document,
         valid_from_ms: Option<i64>,
         valid_until_ms: Option<i64>,
+        request_auth: Option<&str>,
     ) -> NodeDbResult<()> {
         let data = native_document_body(doc)?;
-        with_pooled_conn!(self, |conn| {
+        with_pooled_conn_request_auth!(self, request_auth.is_some(), |conn| {
             match conn
                 .send(
                     OpCode::PointPut,
@@ -148,6 +225,33 @@ impl NativeClient {
                         data: Some(data.clone()),
                         valid_from_ms,
                         valid_until_ms,
+                        request_auth: request_auth.map(str::to_string),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(resp) => check_error(&resp),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
+    /// Delete a document by id with an optional per-request actor JWT (`FID_REQUEST_AUTH = 99`).
+    pub async fn document_delete_with_request_auth(
+        &self,
+        collection: &str,
+        id: &str,
+        request_auth: Option<&str>,
+    ) -> NodeDbResult<()> {
+        with_pooled_conn_request_auth!(self, request_auth.is_some(), |conn| {
+            match conn
+                .send(
+                    OpCode::PointDelete,
+                    TextFields {
+                        collection: Some(collection.to_string()),
+                        document_id: Some(id.to_string()),
+                        request_auth: request_auth.map(str::to_string),
                         ..Default::default()
                     },
                 )
@@ -164,22 +268,8 @@ impl NativeClient {
         collection: &str,
         id: &str,
     ) -> NodeDbResult<()> {
-        with_pooled_conn!(self, |conn| {
-            match conn
-                .send(
-                    OpCode::PointDelete,
-                    TextFields {
-                        collection: Some(collection.to_string()),
-                        document_id: Some(id.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                Ok(resp) => check_error(&resp),
-                Err(e) => Err(e),
-            }
-        })
+        self.document_delete_with_request_auth(collection, id, None)
+            .await
     }
 }
 

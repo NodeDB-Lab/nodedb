@@ -729,3 +729,129 @@ async fn active_transaction_forbids_mid_tx_identity_switch_and_unauthenticated_c
     );
     assert!(session.active_txn_owner.is_none());
 }
+
+#[tokio::test]
+async fn request_auth_rejects_expired_and_cross_tenant_on_text_graph_and_delete_opcodes() {
+    let (state, signing_key, _dir) = test_state_with_es256(3600).await;
+    let addr: std::net::SocketAddr = "127.0.0.1:41009".parse().unwrap();
+    let pool_identity = AuthenticatedIdentity {
+        subject: "pool-svc".into(),
+        tenant_id: TenantId::from_raw(1),
+        roles: vec![Role::User],
+        allowed_databases: DatabaseSet::All,
+        ..Default::default()
+    };
+    let mut session = make_authenticated_session(Arc::clone(&state), addr, pool_identity);
+    let now = now_secs();
+
+    let expired_jwt = sign_es256(
+        &signing_key,
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "aud": "nodedb",
+            "sub": "alice",
+            "emp_tenant_id": "t1",
+            "iat": now - 7200,
+            "exp": now - 60,
+        }),
+    );
+
+    let cross_tenant_jwt = sign_es256(
+        &signing_key,
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "aud": "nodedb",
+            "sub": "mallory",
+            "emp_tenant_id": "t2",
+            "iat": now,
+            "exp": now + 300,
+        }),
+    );
+
+    let ops: Vec<(u64, OpCode, TextFields)> = vec![
+        (
+            1,
+            OpCode::TextSearch,
+            TextFields {
+                collection: Some("docs".into()),
+                query_text: Some("hello".into()),
+                allowed_ids: Some(vec!["d1".into()]),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            OpCode::GraphHop,
+            TextFields {
+                collection: Some("g".into()),
+                from_node: Some("n1".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            3,
+            OpCode::EdgePut,
+            TextFields {
+                collection: Some("g".into()),
+                from_node: Some("n1".into()),
+                to_node: Some("n2".into()),
+                edge_type: Some("KNOWS".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            4,
+            OpCode::EdgeDelete,
+            TextFields {
+                collection: Some("g".into()),
+                from_node: Some("n1".into()),
+                to_node: Some("n2".into()),
+                edge_type: Some("KNOWS".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            5,
+            OpCode::PointDelete,
+            TextFields {
+                collection: Some("docs".into()),
+                document_id: Some("d1".into()),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (seq, op, base_fields) in ops {
+        let mut expired_fields = base_fields.clone();
+        expired_fields.request_auth = Some(expired_jwt.clone());
+        let resp = session
+            .handle_request(NativeRequest {
+                seq,
+                op,
+                fields: RequestFields::Text(expired_fields),
+            })
+            .await
+            .into_response();
+        assert_eq!(resp.status, ResponseStatus::Error, "{op:?} expired");
+        assert_eq!(resp.error_code.as_deref(), Some("28000"), "{op:?} expired");
+
+        let mut xt_fields = base_fields;
+        xt_fields.request_auth = Some(cross_tenant_jwt.clone());
+        let resp = session
+            .handle_request(NativeRequest {
+                seq: seq + 100,
+                op,
+                fields: RequestFields::Text(xt_fields),
+            })
+            .await
+            .into_response();
+        assert_eq!(resp.status, ResponseStatus::Error, "{op:?} cross-tenant");
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("28000"),
+            "{op:?} cross-tenant"
+        );
+    }
+
+    assert_eq!(session.identity.as_ref().unwrap().subject, "pool-svc");
+}
