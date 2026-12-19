@@ -314,6 +314,46 @@ fn import_snapshot_preserves_generator_when_loro_import_fails() {
 }
 
 #[test]
+fn import_snapshot_replicated_preserves_doc_and_hlc_when_loro_import_fails() {
+    let g = generator(2);
+    let baseline = simple_schema("baseline");
+    let mut doc = SchemaDoc::from_schema(replica(2), &baseline, &g).unwrap();
+    let before_hlc = doc.schema_hlc();
+
+    let mut bad = vec![LORO_FORMAT_VERSION];
+    bad.extend_from_slice(b"not valid loro data");
+    let committed = Hlc {
+        physical_ms: before_hlc.physical_ms + 1_000,
+        logical: 0,
+        replica_id: replica(1),
+    };
+    let err = doc.import_snapshot_replicated(&bad, committed).unwrap_err();
+    assert!(matches!(
+        err,
+        ArrayError::LoroSnapshotMalformed { .. } | ArrayError::LoroError { .. }
+    ));
+    assert_eq!(doc.to_schema().unwrap(), baseline);
+    assert_eq!(doc.schema_hlc(), before_hlc);
+}
+
+#[test]
+fn import_snapshot_commits_the_remote_schema_and_the_next_hlc_once() {
+    let g_a = generator(1);
+    let g_b = generator(2);
+    let remote = simple_schema("remote");
+    let doc_a = SchemaDoc::from_schema(replica(1), &remote, &g_a).unwrap();
+    let snapshot = doc_a.export_snapshot().unwrap();
+
+    let mut doc_b = SchemaDoc::from_schema(replica(2), &simple_schema("local"), &g_b).unwrap();
+    doc_b
+        .import_snapshot(&snapshot, doc_a.schema_hlc(), &g_b)
+        .unwrap();
+    assert_eq!(doc_b.schema_hlc().replica_id, replica(2));
+    assert!(doc_b.schema_hlc() > doc_a.schema_hlc());
+    assert!(doc_b.schema_hlc() < g_b.next().unwrap());
+}
+
+#[test]
 fn replace_schema_preserves_doc_when_generator_fails() {
     let g = generator(1);
     let baseline = simple_schema("baseline");
