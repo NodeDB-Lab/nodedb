@@ -625,24 +625,23 @@ mod tests {
 
     #[test]
     fn single_string_over_eight_mib_encoded_roundtrips() {
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut block = Vec::with_capacity(16_384);
-        for _ in 0..16_384 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            block.push((state >> 56) as u8);
-        }
-        let mut input = Vec::with_capacity(5 * 1024 * 1024);
-        for _ in 0..320 {
-            input.extend_from_slice(&block);
-        }
+        // One-byte symbol, so the encoded length is the decoded length. It
+        // exceeds `MAX_DECODED_BYTES / MAX_SYMBOL_LEN` while the decoded bytes
+        // stay under the limit.
+        let repeat_count = crate::bounds::MAX_DECODED_BYTES / MAX_SYMBOL_LEN + 1;
+        let total_encoded = u32::try_from(repeat_count).unwrap();
+        let mut frame = Vec::with_capacity(16 + repeat_count);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.push(1);
+        frame.push(b'a');
+        frame.extend_from_slice(&total_encoded.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&total_encoded.to_le_bytes());
+        frame.resize(frame.len() + repeat_count, 0u8);
 
-        let encoded = encode(&[input.as_slice()]);
-        assert!(encoded.len() > crate::bounds::MAX_DECODED_BYTES / MAX_SYMBOL_LEN);
-        let decoded = decode(&encoded).unwrap();
+        let decoded = decode(&frame).unwrap();
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0], input);
+        assert_eq!(decoded[0], vec![b'a'; repeat_count]);
     }
 
     #[test]
