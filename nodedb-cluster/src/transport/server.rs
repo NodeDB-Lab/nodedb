@@ -100,6 +100,10 @@ fn peer_leaf_cert_der(conn: &quinn::Connection) -> Option<Vec<u8>> {
     certs.first().map(|c| c.as_ref().to_vec())
 }
 
+/// How long a peer that finished the QUIC handshake may take to open the
+/// wire-version stream and finish the version exchange.
+const VERSION_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Handle all bidi streams on a single connection.
 ///
 /// Exits cleanly (Ok) on shutdown, on normal connection close,
@@ -129,6 +133,11 @@ pub(crate) async fn handle_connection<H: RaftRpcHandler, S: PeerIdentityStore + 
                 // Spurious change — retry the accept.
                 conn.accept_bi().await
             }
+            () = tokio::time::sleep(VERSION_HANDSHAKE_TIMEOUT) => {
+                debug!(peer_addr = %peer_addr, "peer opened no wire-version stream; closing");
+                conn.close(0u32.into(), b"wire version handshake timed out");
+                return Ok(());
+            }
             result = conn.accept_bi() => result,
         };
 
@@ -144,7 +153,18 @@ pub(crate) async fn handle_connection<H: RaftRpcHandler, S: PeerIdentityStore + 
         };
 
         let local = local_version_range();
-        match perform_version_handshake_server(&conn, &mut hs_send, &mut hs_recv).await {
+        let outcome = tokio::time::timeout(
+            VERSION_HANDSHAKE_TIMEOUT,
+            perform_version_handshake_server(&conn, &mut hs_send, &mut hs_recv),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            conn.close(0u32.into(), b"wire version handshake timed out");
+            Err(ClusterError::Transport {
+                detail: format!("wire version handshake with {peer_addr} timed out"),
+            })
+        });
+        match outcome {
             Ok(v) => v,
             Err(e) => {
                 warn!(
