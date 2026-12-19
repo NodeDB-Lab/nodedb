@@ -17,7 +17,7 @@ impl ClusterCatalog {
     /// Called after each sweep or after ghost table mutations to ensure
     /// refcounts survive crash/restart.
     pub fn save_ghosts(&self, vshard_id: u32, ghost_table: &GhostTable) -> Result<()> {
-        let bytes = ghost_table.to_bytes();
+        let bytes = ghost_table.to_bytes()?;
         let key = format!("ghosts:{vshard_id}");
 
         let txn = self.db.begin_write().map_err(catalog_err)?;
@@ -39,7 +39,7 @@ impl ClusterCatalog {
         let table = txn.open_table(GHOST_TABLE).map_err(catalog_err)?;
 
         match table.get(key.as_str()).map_err(catalog_err)? {
-            Some(guard) => Ok(GhostTable::from_bytes(guard.value())),
+            Some(guard) => GhostTable::from_bytes(guard.value()).map(Some),
             None => Ok(None),
         }
     }
@@ -58,8 +58,8 @@ impl ClusterCatalog {
             let key_str = key.value();
             if let Some(id_str) = key_str.strip_prefix("ghosts:")
                 && let Ok(vshard_id) = id_str.parse::<u32>()
-                && let Some(ghost_table) = GhostTable::from_bytes(value.value())
             {
+                let ghost_table = GhostTable::from_bytes(value.value())?;
                 results.push((vshard_id, ghost_table));
             }
         }
@@ -135,5 +135,28 @@ mod tests {
 
         catalog.delete_ghosts(99).unwrap();
         assert!(catalog.load_ghosts(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn corrupt_ghost_row_errors_instead_of_returning_none() {
+        let (_dir, catalog) = temp_catalog();
+
+        for payload in [b"\xff\x00bad".as_slice(), [].as_slice()] {
+            let txn = catalog.database().begin_write().unwrap();
+            {
+                let mut table = txn.open_table(GHOST_TABLE).unwrap();
+                table.insert("ghosts:7", payload).unwrap();
+            }
+            txn.commit().unwrap();
+
+            assert!(matches!(
+                catalog.load_ghosts(7),
+                Err(crate::error::ClusterError::Codec { .. })
+            ));
+            assert!(matches!(
+                catalog.load_all_ghosts(),
+                Err(crate::error::ClusterError::Codec { .. })
+            ));
+        }
     }
 }

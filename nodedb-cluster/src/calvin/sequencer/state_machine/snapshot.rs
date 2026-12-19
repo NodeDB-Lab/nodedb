@@ -106,6 +106,7 @@ impl SequencerStateMachine {
         self.last_applied_epoch = snapshot.last_applied_epoch.unwrap_or(NOT_YET_APPLIED);
         self.last_epoch_system_ms = snapshot.last_epoch_system_ms;
         self.last_committed_index = snapshot.applied_index;
+        self.halted_at_index = None;
         self.open_parts = super::parts::OpenParts::from_images(snapshot.open_txns);
         self.last_reservation = snapshot
             .last_reservation_epoch

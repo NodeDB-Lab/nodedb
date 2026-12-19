@@ -309,3 +309,51 @@ fn group_membership_includes_non_routing_learner_group() {
         })
     );
 }
+
+#[test]
+fn ceiling_registered_during_open_binds_mounted_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = RoutingTable::uniform(1, &[1], 1);
+    let mut mr =
+        MultiRaft::new(1, rt, dir.path().to_path_buf()).with_log_compaction_threshold(Some(1));
+    let archive = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+    mr.set_compaction_ceiling(0, "archive", archive);
+
+    let spec = mr.mount_spec(0, vec![], vec![], false);
+    let opened = spec.open().unwrap();
+
+    // Register a tighter ceiling while the group was opening off-lock.
+    let pin = std::sync::Arc::new(AtomicU64::new(0));
+    mr.set_compaction_ceiling(0, "pin", std::sync::Arc::clone(&pin));
+    assert!(mr.insert_opened(opened).is_none());
+
+    for node in mr.groups.values_mut() {
+        node.election_deadline_override(Instant::now() - Duration::from_millis(1));
+    }
+    let apply = |mr: &mut MultiRaft| {
+        mr.wait_all_durable_blocking().unwrap();
+        for (gid, ready) in mr.tick().unwrap().groups {
+            if let Some(last) = ready.committed_entries.last() {
+                mr.advance_applied(gid, last.index).unwrap();
+                mr.save_applied_index(gid, last.index).unwrap();
+            }
+        }
+    };
+    mr.tick().unwrap();
+    apply(&mut mr);
+    for i in 0..5u8 {
+        mr.propose_to_group(0, vec![i]).unwrap();
+    }
+    for _ in 0..3 {
+        apply(&mut mr);
+    }
+    let applied = mr.groups[&0].last_applied();
+    assert!(applied >= 5, "applied {applied}");
+
+    assert!(!mr.maybe_compact_group(0, applied).unwrap());
+    assert_eq!(mr.first_available_index(0), Some(1));
+
+    pin.store(3, Ordering::Release);
+    assert!(mr.maybe_compact_group(0, applied).unwrap());
+    assert_eq!(mr.first_available_index(0), Some(4));
+}

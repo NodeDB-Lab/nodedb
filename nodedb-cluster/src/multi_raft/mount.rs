@@ -129,6 +129,9 @@ impl MultiRaft {
         {
             node.set_replica_state(requirement(group_id, self.sequencer_first_available()));
         }
+        if let Some(ceilings) = self.compaction_ceilings.get(&group_id) {
+            node.set_compaction_ceilings(ceilings.clone());
+        }
         self.leader_board.mount(group_id, node.leader_mark());
         self.groups.insert(group_id, node);
         self.apply_gates.mount(group_id);

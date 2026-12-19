@@ -85,6 +85,7 @@ pub enum MigrationCheckpointPayload {
     /// Written just after `AddLearner` conf-change commits.
     CatchUp {
         vshard_id: u32,
+        target_node: u64,
         /// Log index at which `AddLearner` committed.  The resuming
         /// coordinator uses this to skip re-proposing `AddLearner` if
         /// the learner is already present in the group.
@@ -129,6 +130,34 @@ impl MigrationCheckpointPayload {
             Self::LeadershipTransfer { .. } => MigrationPhaseTag::LeadershipTransfer,
             Self::Cutover { .. } => MigrationPhaseTag::Cutover,
             Self::Complete { .. } => MigrationPhaseTag::Complete,
+        }
+    }
+
+    /// Returns the vShard ID referenced by this checkpoint payload.
+    pub fn vshard_id(&self) -> u32 {
+        match self {
+            Self::AddLearner { vshard_id, .. }
+            | Self::CatchUp { vshard_id, .. }
+            | Self::PromoteLearner { vshard_id, .. }
+            | Self::LeadershipTransfer { vshard_id, .. }
+            | Self::Cutover { vshard_id, .. }
+            | Self::Complete { vshard_id, .. } => *vshard_id,
+        }
+    }
+
+    /// Returns the target node ID recorded by this checkpoint, if present.
+    pub fn target_node(&self) -> Option<u64> {
+        match self {
+            Self::AddLearner { target_node, .. }
+            | Self::CatchUp { target_node, .. }
+            | Self::PromoteLearner { target_node, .. } => Some(*target_node),
+            Self::LeadershipTransfer {
+                new_leader_node_id, ..
+            }
+            | Self::Cutover {
+                new_leader_node_id, ..
+            } => Some(*new_leader_node_id),
+            Self::Complete { .. } => None,
         }
     }
 
@@ -282,7 +311,6 @@ impl MigrationStateTable {
     /// Remove a checkpoint row (in-memory + redb).  No-op if not present.
     pub fn remove(&mut self, migration_id: &MigrationId) -> Result<()> {
         let key = migration_id.hyphenated().to_string();
-        self.mem.remove(&key);
         let txn = self.db.begin_write().map_err(|e| ClusterError::Storage {
             detail: format!("migration_state begin_write: {e}"),
         })?;
@@ -301,6 +329,7 @@ impl MigrationStateTable {
         txn.commit().map_err(|e| ClusterError::Storage {
             detail: format!("migration_state commit: {e}"),
         })?;
+        self.mem.remove(&key);
         Ok(())
     }
 
@@ -393,6 +422,7 @@ mod tests {
         let id = Uuid::new_v4();
         let payload = MigrationCheckpointPayload::CatchUp {
             vshard_id: 3,
+            target_node: 2,
             learner_log_index_at_add: 10,
         };
         let row = make_row(id, payload, 0);
@@ -424,6 +454,7 @@ mod tests {
     fn payload_crc32c_detects_corruption() {
         let payload = MigrationCheckpointPayload::CatchUp {
             vshard_id: 9,
+            target_node: 2,
             learner_log_index_at_add: 42,
         };
         let mut bytes = payload.to_bytes().unwrap();
@@ -446,5 +477,37 @@ mod tests {
         let bytes = zerompk::to_msgpack_vec(&payload).unwrap();
         let decoded: MigrationCheckpointPayload = zerompk::from_msgpack(&bytes).unwrap();
         assert_eq!(payload, decoded);
+    }
+
+    #[test]
+    fn remove_failure_preserves_in_memory_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mismatched.redb");
+        let db = Arc::new(redb::Database::create(&path).unwrap());
+
+        let mismatched: redb::TableDefinition<'static, u64, u64> =
+            redb::TableDefinition::new("_cluster.migration_state");
+        let txn = db.begin_write().unwrap();
+        {
+            let _ = txn.open_table(mismatched).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let mut table = MigrationStateTable::new(Arc::clone(&db));
+        let id = Uuid::new_v4();
+        let row = make_row(
+            id,
+            MigrationCheckpointPayload::Complete {
+                vshard_id: 7,
+                actual_pause_us: 100,
+                ghost_stub_installed: true,
+            },
+            1,
+        );
+        table.mem.insert(id.hyphenated().to_string(), row);
+
+        assert!(table.remove(&id).is_err());
+        assert!(table.get(&id).is_some());
+        assert_eq!(table.all_checkpoints().len(), 1);
     }
 }

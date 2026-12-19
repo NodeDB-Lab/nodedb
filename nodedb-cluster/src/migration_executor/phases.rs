@@ -55,9 +55,17 @@ pub(super) async fn phase1_base_copy(
         change_type: ConfChangeType::AddLearner,
         node_id: req.target_node,
     };
+    let already_in_group = {
+        let routing = ex.routing.read().unwrap_or_else(|p| p.into_inner());
+        routing.group_info(group_id).is_some_and(|info| {
+            info.learners.contains(&req.target_node) || info.members.contains(&req.target_node)
+        })
+    };
     let learner_log_index = {
         let mut mr = ex.multi_raft.lock().unwrap_or_else(|p| p.into_inner());
-        mr.propose_conf_change(group_id, &change)?;
+        if !already_in_group {
+            mr.propose_conf_change(group_id, &change)?;
+        }
         mr.group_statuses()
             .iter()
             .find(|s| s.group_id == group_id)
@@ -79,6 +87,7 @@ pub(super) async fn phase1_base_copy(
         1,
         MigrationCheckpointPayload::CatchUp {
             vshard_id: req.vshard_id,
+            target_node: req.target_node,
             learner_log_index_at_add: learner_log_index,
         },
     )
@@ -226,6 +235,11 @@ pub(super) async fn phase3_cutover(
 ) -> Result<()> {
     let estimated_pause_us = 10_000;
 
+    if let Err(e) = super::promote::ensure_target_voter(ex, group_id, req.target_node).await {
+        state.fail(format!("target is not a voter: {e}"));
+        return Err(e);
+    }
+
     state.start_cutover(estimated_pause_us).map_err(|e| {
         state.fail(format!("cutover rejected: {e}"));
         e
@@ -274,6 +288,16 @@ pub(super) async fn phase3_cutover(
     )
     .await?;
 
+    finish_cutover(ex, state, req, migration_id, cutover_start).await
+}
+
+pub(super) async fn finish_cutover(
+    ex: &MigrationExecutor,
+    state: &mut MigrationState,
+    req: &MigrationRequest,
+    migration_id: MigrationId,
+    cutover_start: std::time::Instant,
+) -> Result<()> {
     let ghost_stub = GhostStub {
         node_id: format!("vshard-{}", req.vshard_id),
         target_shard: req.vshard_id,
@@ -308,7 +332,7 @@ pub(super) async fn phase3_cutover(
 
     if let Some(state_table) = &ex.migration_state {
         let mut guard = state_table.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = guard.remove(&migration_id);
+        guard.remove(&migration_id)?;
     }
 
     debug!(

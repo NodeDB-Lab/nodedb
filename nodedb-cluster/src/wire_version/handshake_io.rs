@@ -108,6 +108,25 @@ async fn read_framed<T: serde::de::DeserializeOwned + for<'a> zerompk::FromMessa
     })
 }
 
+fn close_with_version_error(
+    conn: &quinn::Connection,
+    e: &WireVersionError,
+    detail: String,
+) -> ClusterError {
+    let reason = e.to_string();
+    let reason_bytes = reason.as_bytes();
+    conn.close(
+        quinn::VarInt::from_u32(0x01),
+        &reason_bytes[..reason_bytes.len().min(100)],
+    );
+    ClusterError::Transport { detail }
+}
+
+fn close_server_handshake(conn: &quinn::Connection, e: WireVersionError) -> ClusterError {
+    let detail = format!("wire version handshake failed (server): {e}");
+    close_with_version_error(conn, &e, detail)
+}
+
 /// Server-side handshake: read a [`VersionHandshake`] from the peer, negotiate
 /// the agreed version, and send back a [`VersionHandshakeAck`].
 ///
@@ -122,32 +141,15 @@ pub async fn perform_version_handshake_server(
     recv: &mut quinn::RecvStream,
 ) -> Result<WireVersion> {
     let client_hs: VersionHandshake = read_framed(recv).await?;
-    let remote_range = client_hs.to_range();
+    let remote_range = client_hs
+        .to_range()
+        .map_err(|e| close_server_handshake(conn, e))?;
     let local = local_version_range();
 
-    let agreed = negotiate(local, remote_range).map_err(|e| {
-        let reason = e.to_string();
-        let reason_bytes = reason.as_bytes();
-        conn.close(
-            quinn::VarInt::from_u32(0x01),
-            &reason_bytes[..reason_bytes.len().min(100)],
-        );
-        ClusterError::Transport {
-            detail: format!("wire version handshake failed (server): {e}"),
-        }
-    })?;
+    let agreed = negotiate(local, remote_range).map_err(|e| close_server_handshake(conn, e))?;
 
-    if let Err(e) = check_build_id(local_build_id(), &client_hs.build_id) {
-        let reason = e.to_string();
-        let reason_bytes = reason.as_bytes();
-        conn.close(
-            quinn::VarInt::from_u32(0x01),
-            &reason_bytes[..reason_bytes.len().min(100)],
-        );
-        return Err(ClusterError::Transport {
-            detail: format!("wire version handshake failed (server): {e}"),
-        });
-    }
+    check_build_id(local_build_id(), &client_hs.build_id)
+        .map_err(|e| close_server_handshake(conn, e))?;
 
     let ack = VersionHandshakeAck::new(agreed, local_build_id().to_owned());
     write_framed(send, &ack).await?;
@@ -197,15 +199,8 @@ pub async fn perform_version_handshake_client(
 /// connection closed. Helper shared by callers that have already negotiated
 /// but encounter a per-frame version mismatch.
 pub fn close_on_version_error(conn: &quinn::Connection, e: WireVersionError) -> ClusterError {
-    let reason = e.to_string();
-    let reason_bytes = reason.as_bytes();
-    conn.close(
-        quinn::VarInt::from_u32(0x01),
-        &reason_bytes[..reason_bytes.len().min(100)],
-    );
-    ClusterError::Transport {
-        detail: format!("wire version mismatch: {e}"),
-    }
+    let detail = format!("wire version mismatch: {e}");
+    close_with_version_error(conn, &e, detail)
 }
 
 #[cfg(test)]

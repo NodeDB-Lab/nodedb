@@ -9,8 +9,8 @@
 //! 3. `MigrationAbort` compensations are applied consistently.
 //! 4. Idempotent re-apply of the same checkpoint is safe.
 //! 5. CRC32C corruption is caught before state is mutated.
-//! 6. Fixed-seed state-machine fuzz: random (crash, recover) sequences
-//!    converge to either "completed" or "aborted with compensations applied".
+//! 6. The fixed-seed state-machine fuzz lives in
+//!    `migration_crash_recovery_fuzz.rs`.
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,11 +20,12 @@ use uuid::Uuid;
 
 use nodedb_cluster::decommission::MetadataProposer;
 use nodedb_cluster::error::Result;
-use nodedb_cluster::topology::ClusterTopology;
+use nodedb_cluster::topology::{ClusterTopology, NodeState};
 use nodedb_cluster::{
     ClusterError, Compensation, MetadataEntry, MigrationCheckpointError,
-    MigrationCheckpointPayload, MigrationId, MigrationPhaseTag, PersistedMigrationCheckpoint,
-    SharedMigrationStateTable, apply_migration_abort, apply_migration_checkpoint,
+    MigrationCheckpointPayload, MigrationId, MigrationPhaseTag, NodeInfo,
+    PersistedMigrationCheckpoint, SharedMigrationStateTable, apply_migration_abort,
+    apply_migration_checkpoint,
     metadata_group::migration_recovery::{
         DEFAULT_ABORT_TIMEOUT, RecoveryDecision, recover_in_flight_migrations,
     },
@@ -35,7 +36,7 @@ use nodedb_cluster::{
 
 /// Returns the database plus the backing `TempDir` guard — the caller must
 /// keep the guard alive for as long as `db` is in use.
-fn temp_db() -> (Arc<redb::Database>, tempfile::TempDir) {
+pub(super) fn temp_db() -> (Arc<redb::Database>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("migration_test.redb");
     let db = redb::Database::create(&path).unwrap();
@@ -51,7 +52,7 @@ fn temp_db() -> (Arc<redb::Database>, tempfile::TempDir) {
     (Arc::new(db), dir)
 }
 
-fn shared_table(db: Arc<redb::Database>) -> SharedMigrationStateTable {
+pub(super) fn shared_table(db: Arc<redb::Database>) -> SharedMigrationStateTable {
     new_shared(db)
 }
 
@@ -71,7 +72,7 @@ fn make_row(
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -79,20 +80,20 @@ fn now_ms() -> u64 {
 }
 
 #[derive(Clone)]
-struct RecordingProposer {
+pub(super) struct RecordingProposer {
     entries: Arc<Mutex<Vec<MetadataEntry>>>,
     counter: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl RecordingProposer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             entries: Arc::new(Mutex::new(Vec::new())),
             counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
-    fn take(&self) -> Vec<MetadataEntry> {
+    pub(super) fn take(&self) -> Vec<MetadataEntry> {
         let mut g = self.entries.lock().unwrap();
         let out = g.clone();
         g.clear();
@@ -112,8 +113,18 @@ impl MetadataProposer for RecordingProposer {
     }
 }
 
-fn empty_topology() -> Arc<std::sync::RwLock<ClusterTopology>> {
+pub(super) fn empty_topology() -> Arc<std::sync::RwLock<ClusterTopology>> {
     Arc::new(std::sync::RwLock::new(ClusterTopology::new()))
+}
+
+pub(super) fn topology_with_node(node_id: u64) -> Arc<std::sync::RwLock<ClusterTopology>> {
+    let mut topo = ClusterTopology::new();
+    topo.add_node(NodeInfo::new(
+        node_id,
+        "127.0.0.1:9400".parse().unwrap(),
+        NodeState::Active,
+    ));
+    Arc::new(std::sync::RwLock::new(topo))
 }
 
 // ── Test: crash after AddLearner, stale → abort ────────────────────────────
@@ -142,7 +153,7 @@ async fn crash_after_add_learner_stale_aborts() {
     let proposer = RecordingProposer::new();
     let decisions = recover_in_flight_migrations(
         Arc::clone(&table),
-        empty_topology(),
+        topology_with_node(2),
         Arc::new(proposer.clone()),
         DEFAULT_ABORT_TIMEOUT,
     )
@@ -182,7 +193,7 @@ async fn completed_migration_is_cleaned_up() {
     let proposer = RecordingProposer::new();
     let decisions = recover_in_flight_migrations(
         Arc::clone(&table),
-        empty_topology(),
+        topology_with_node(2),
         Arc::new(proposer.clone()),
         DEFAULT_ABORT_TIMEOUT,
     )
@@ -208,6 +219,7 @@ async fn recent_migration_is_resumed() {
         id,
         MigrationCheckpointPayload::CatchUp {
             vshard_id: 5,
+            target_node: 2,
             learner_log_index_at_add: 10,
         },
         1,
@@ -218,7 +230,7 @@ async fn recent_migration_is_resumed() {
     let proposer = RecordingProposer::new();
     let decisions = recover_in_flight_migrations(
         Arc::clone(&table),
-        empty_topology(),
+        topology_with_node(2),
         Arc::new(proposer.clone()),
         DEFAULT_ABORT_TIMEOUT,
     )
@@ -239,6 +251,7 @@ fn idempotent_checkpoint_upsert() {
     let id = Uuid::new_v4();
     let payload = MigrationCheckpointPayload::CatchUp {
         vshard_id: 5,
+        target_node: 2,
         learner_log_index_at_add: 42,
     };
     let crc = payload.crc32c().unwrap();
@@ -268,6 +281,7 @@ fn crc32c_mismatch_is_rejected() {
     let id = Uuid::new_v4();
     let payload = MigrationCheckpointPayload::CatchUp {
         vshard_id: 7,
+        target_node: 2,
         learner_log_index_at_add: 1,
     };
 
@@ -365,130 +379,4 @@ fn abort_applies_all_compensations_in_order() {
     ];
     apply_migration_abort(&table, None, id, "multi-comp abort", &comps).unwrap();
     assert_eq!(table.lock().unwrap().all_checkpoints().len(), 0);
-}
-
-// ── Fixed-seed state-machine fuzz ────────────────────────────────────────────
-
-fn xorshift32(state: &mut u32) -> u32 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    x
-}
-
-#[tokio::test]
-async fn state_machine_fuzz_fixed_seed() {
-    const SEED: u32 = 0xDEAD_BEEF;
-    let mut rng;
-
-    let phases = [
-        MigrationPhaseTag::AddLearner,
-        MigrationPhaseTag::CatchUp,
-        MigrationPhaseTag::PromoteLearner,
-        MigrationPhaseTag::LeadershipTransfer,
-        MigrationPhaseTag::Cutover,
-        MigrationPhaseTag::Complete,
-    ];
-
-    for seed_offset in 0..32_u32 {
-        rng = SEED.wrapping_add(seed_offset).max(1); // xorshift32 requires non-zero seed
-        let (db, _dir) = temp_db();
-        let table = shared_table(Arc::clone(&db));
-        let id = Uuid::new_v4();
-
-        let crash_phase_idx = (xorshift32(&mut rng) as usize) % phases.len();
-        let crash_phase = phases[crash_phase_idx];
-        let is_stale = xorshift32(&mut rng).is_multiple_of(3);
-        let ts_ms = if is_stale { 0 } else { now_ms() };
-
-        let payload = match crash_phase {
-            MigrationPhaseTag::AddLearner => MigrationCheckpointPayload::AddLearner {
-                vshard_id: 1,
-                source_node: 1,
-                target_node: 2,
-                source_group: 0,
-                write_pause_budget_us: 500_000,
-                started_at_hlc: nodedb_types::Hlc::default(),
-            },
-            MigrationPhaseTag::CatchUp => MigrationCheckpointPayload::CatchUp {
-                vshard_id: 1,
-                learner_log_index_at_add: 5,
-            },
-            MigrationPhaseTag::PromoteLearner => MigrationCheckpointPayload::PromoteLearner {
-                vshard_id: 1,
-                target_node: 2,
-                source_group: 0,
-            },
-            MigrationPhaseTag::LeadershipTransfer => {
-                MigrationCheckpointPayload::LeadershipTransfer {
-                    vshard_id: 1,
-                    target_is_voter: true,
-                    new_leader_node_id: 2,
-                    source_group: 0,
-                }
-            }
-            MigrationPhaseTag::Cutover => MigrationCheckpointPayload::Cutover {
-                vshard_id: 1,
-                new_leader_node_id: 2,
-                source_group: 0,
-            },
-            MigrationPhaseTag::Complete => MigrationCheckpointPayload::Complete {
-                vshard_id: 1,
-                actual_pause_us: 1000,
-                ghost_stub_installed: true,
-            },
-        };
-        let crc = payload.crc32c().unwrap();
-        {
-            let mut g = table.lock().unwrap();
-            g.upsert(PersistedMigrationCheckpoint {
-                migration_id: id.hyphenated().to_string(),
-                attempt: 0,
-                payload,
-                crc32c: crc,
-                ts_ms,
-            })
-            .unwrap();
-        }
-
-        let proposer = RecordingProposer::new();
-        let decisions = recover_in_flight_migrations(
-            Arc::clone(&table),
-            empty_topology(),
-            Arc::new(proposer.clone()),
-            DEFAULT_ABORT_TIMEOUT,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            decisions.len(),
-            1,
-            "seed_offset={seed_offset} crash_phase={crash_phase:?}"
-        );
-
-        match &decisions[0] {
-            RecoveryDecision::CleanedUp { migration_id } => {
-                assert_eq!(crash_phase, MigrationPhaseTag::Complete);
-                assert_eq!(*migration_id, id);
-                assert!(table.lock().unwrap().get(&id).is_none());
-            }
-            RecoveryDecision::Aborted { migration_id, .. } => {
-                assert_eq!(*migration_id, id);
-                let entries = proposer.take();
-                assert!(
-                    entries
-                        .iter()
-                        .any(|e| matches!(e, MetadataEntry::MigrationAbort { .. })),
-                    "seed_offset={seed_offset}: expected MigrationAbort in proposals"
-                );
-            }
-            RecoveryDecision::Resumed { migration_id } => {
-                assert_eq!(*migration_id, id);
-                assert!(proposer.take().is_empty());
-            }
-        }
-    }
 }

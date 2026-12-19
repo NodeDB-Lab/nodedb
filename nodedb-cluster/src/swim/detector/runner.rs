@@ -33,6 +33,8 @@ use super::scheduler::ProbeScheduler;
 use super::suspicion::SuspicionTimer;
 use super::transport::Transport;
 
+mod suspicion_sync;
+
 /// Minimum interval between self-alive advertisements on the ping-ack
 /// path. A heavily-pinged node would otherwise flood its dissemination
 /// queue with copies of its own record, starving real gossip.
@@ -137,6 +139,58 @@ impl FailureDetector {
         &self.dissemination
     }
 
+    async fn record_self_refutation(&self, new_incarnation: Incarnation) {
+        let mut guard = self.local_incarnation.lock().await;
+        if new_incarnation > *guard {
+            *guard = new_incarnation;
+            // Persist the bump so a fast restart resumes above
+            // the rumoured incarnation. Off the probe path: the
+            // write must not stall detection, and the store is a
+            // synchronous catalog commit, so it goes to a
+            // blocking thread rather than a reactor worker.
+            //
+            // The write is allowed to land out of order with
+            // respect to another bump — `save` is monotonic and
+            // discards anything at or below what is already
+            // stored, so the higher incarnation always survives.
+            if let Some(store) = &self.incarnation_store {
+                let store = Arc::clone(store);
+                let v = new_incarnation.get();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = store.save(v) {
+                        tracing::warn!(
+                            incarnation = v,
+                            error = %e,
+                            "failed to persist swim incarnation"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    async fn apply_and_handle_outcome(
+        &self,
+        update: &MemberUpdate,
+        refutations: &mut Vec<MemberUpdate>,
+    ) {
+        match self.apply_and_sync_suspicion(update).await {
+            MergeOutcome::SelfRefute { new_incarnation } => {
+                self.record_self_refutation(new_incarnation).await;
+            }
+            MergeOutcome::Refute => {
+                // Echo our stored (newer) view back to the sender.
+                if let Some(stored) = self.membership.get(&update.node_id) {
+                    refutations.push(MemberUpdate::from(&stored));
+                }
+            }
+            MergeOutcome::Insert
+            | MergeOutcome::Apply
+            | MergeOutcome::Ignore
+            | MergeOutcome::TerminalLeft => {}
+        }
+    }
+
     /// Ingest every piggyback entry attached to an inbound datagram.
     /// Applies each update to the membership list via
     /// [`apply_and_disseminate`] and, on a self-refutation, bumps the
@@ -150,53 +204,8 @@ impl FailureDetector {
     async fn ingest_piggyback(&self, piggyback: &[MemberUpdate]) -> Vec<MemberUpdate> {
         let mut refutations = Vec::new();
         for update in piggyback {
-            let outcome = self.apply_and_notify(update);
-            match outcome {
-                MergeOutcome::SelfRefute { new_incarnation } => {
-                    let mut guard = self.local_incarnation.lock().await;
-                    if new_incarnation > *guard {
-                        *guard = new_incarnation;
-                        // Persist the bump so a fast restart resumes above
-                        // the rumoured incarnation. Off the probe path: the
-                        // write must not stall detection, and the store is a
-                        // synchronous catalog commit, so it goes to a
-                        // blocking thread rather than a reactor worker.
-                        //
-                        // The write is allowed to land out of order with
-                        // respect to another bump — `save` is monotonic and
-                        // discards anything at or below what is already
-                        // stored, so the higher incarnation always survives.
-                        if let Some(store) = &self.incarnation_store {
-                            let store = Arc::clone(store);
-                            let v = new_incarnation.get();
-                            tokio::task::spawn_blocking(move || {
-                                if let Err(e) = store.save(v) {
-                                    tracing::warn!(
-                                        incarnation = v,
-                                        error = %e,
-                                        "failed to persist swim incarnation"
-                                    );
-                                }
-                            });
-                        }
-                    }
-                }
-                MergeOutcome::Refute => {
-                    // Echo our stored (newer) view back to the sender.
-                    if let Some(stored) = self.membership.get(&update.node_id) {
-                        refutations.push(MemberUpdate::from(&stored));
-                    }
-                }
-                MergeOutcome::Insert | MergeOutcome::Apply => {
-                    // A fresh Alive clears any pending suspicion timer for
-                    // that node — the timer would otherwise promote it to
-                    // Dead at expiry even though we just saw it live.
-                    if update.state == MemberState::Alive {
-                        self.suspicion.lock().await.cancel(&update.node_id);
-                    }
-                }
-                MergeOutcome::Ignore | MergeOutcome::TerminalLeft => {}
-            }
+            self.apply_and_handle_outcome(update, &mut refutations)
+                .await;
         }
         refutations
     }
@@ -251,19 +260,7 @@ impl FailureDetector {
 
     async fn on_tick(&self) {
         // Expire suspect members that have waited out their timeout.
-        let now = Instant::now();
-        let expired = self.suspicion.lock().await.drain_expired(now);
-        for node_id in expired {
-            if let Some(member) = self.membership.get(&node_id) {
-                let dead_update = MemberUpdate {
-                    node_id: node_id.clone(),
-                    addr: member.addr.to_string(),
-                    state: MemberState::Dead,
-                    incarnation: member.incarnation,
-                };
-                self.apply_and_notify(&dead_update);
-            }
-        }
+        self.expire_suspicions().await;
 
         // Execute one probe round against the next target.
         let local_inc = *self.local_incarnation.lock().await;
@@ -295,14 +292,7 @@ impl FailureDetector {
                         state: MemberState::Suspect,
                         incarnation: member.incarnation,
                     };
-                    self.apply_and_notify(&suspect_update);
-                    let cluster_size = self.membership.len();
-                    self.suspicion.lock().await.arm(
-                        target,
-                        Instant::now(),
-                        &self.cfg,
-                        cluster_size,
-                    );
+                    self.apply_and_sync_suspicion(&suspect_update).await;
                 }
             }
             Err(e) => {
@@ -348,15 +338,8 @@ impl FailureDetector {
             state: MemberState::Alive,
             incarnation: ping.incarnation,
         };
-        let outcome = self.apply_and_notify(&sender_claim);
-        if matches!(outcome, MergeOutcome::Insert | MergeOutcome::Apply) {
-            self.suspicion.lock().await.cancel(&ping.from);
-        }
-        if matches!(outcome, MergeOutcome::Refute)
-            && let Some(stored) = self.membership.get(&ping.from)
-        {
-            refutations.push(MemberUpdate::from(&stored));
-        }
+        self.apply_and_handle_outcome(&sender_claim, &mut refutations)
+            .await;
 
         // Rate-limited self-advertisement: a heavily-pinged node should
         // not flood the queue with copies of its own record.
@@ -1029,6 +1012,46 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_millis(100), h_a).await;
     }
 
+    /// A timer that outlived its suspicion must not promote a live member to
+    /// Dead: `Suspect` -> `Alive` -> timer expiry leaves the node alive.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_timer_leaves_a_member_that_is_alive_again() {
+        // No run loop: probe rounds would suspect `c`, which answers nothing.
+        let fab = TransportFabric::new();
+        let transport: Arc<dyn Transport> = Arc::new(fab.bind(addr(7135)).await);
+        let list = Arc::new(MembershipList::new_local(
+            NodeId::try_new("a").expect("test fixture"),
+            addr(7135),
+            Incarnation::ZERO,
+        ));
+        let det = FailureDetector::new(cfg(), list, transport, ProbeScheduler::with_seed(7135));
+        let c = NodeId::try_new("c").expect("test fixture");
+
+        // `c` is Suspect@1, then Alive@2 refutes it.
+        for (state, incarnation) in [(MemberState::Suspect, 1), (MemberState::Alive, 2)] {
+            det.apply_and_sync_suspicion(&MemberUpdate {
+                node_id: c.clone(),
+                addr: addr(7137).to_string(),
+                state,
+                incarnation: Incarnation::new(incarnation),
+            })
+            .await;
+        }
+        assert_eq!(det.suspicion.lock().await.len(), 0);
+
+        // The lost race: a timer is armed for the member after it went Alive.
+        det.suspicion
+            .lock()
+            .await
+            .arm(c.clone(), Instant::now(), &cfg(), 3);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        det.expire_suspicions().await;
+
+        let member = det.membership.get(&c).expect("c is a member");
+        assert_eq!(member.state, MemberState::Alive, "expiry must not kill c");
+        assert_eq!(member.incarnation, Incarnation::new(2));
+    }
+
     /// F4 (bump side): a self-refutation bump is persisted through the
     /// store so the next restart resumes above the rumoured incarnation.
     #[tokio::test]
@@ -1148,5 +1171,130 @@ mod tests {
         let _ = sd_b.send(true);
         let _ = tokio::time::timeout(Duration::from_millis(200), h_a).await;
         let _ = tokio::time::timeout(Duration::from_millis(200), h_b).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gossiped_suspect_arms_suspicion_and_promotes_to_dead() {
+        let fab = TransportFabric::new();
+        let (det_a, sd_a, h_a) = spawn_node(&fab, "a", 7160, &[("b".to_string(), 7161)]).await;
+        let b = NodeId::try_new("b").expect("test fixture");
+
+        det_a
+            .ingest_piggyback(&[MemberUpdate {
+                node_id: b.clone(),
+                addr: addr(7161).to_string(),
+                state: MemberState::Suspect,
+                incarnation: Incarnation::new(1),
+            }])
+            .await;
+
+        assert_eq!(
+            det_a.membership.get(&b).unwrap().state,
+            MemberState::Suspect
+        );
+        assert_eq!(det_a.suspicion.lock().await.len(), 1);
+
+        let wait = SuspicionTimer::compute_timeout(&cfg(), 2) + cfg().probe_interval * 2;
+        tokio::time::sleep(wait).await;
+
+        assert_eq!(det_a.membership.get(&b).unwrap().state, MemberState::Dead);
+        assert_eq!(det_a.suspicion.lock().await.len(), 0);
+
+        let _ = sd_a.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(100), h_a).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gossiped_dead_cancels_pending_suspicion_timer() {
+        let fab = TransportFabric::new();
+        let (det_a, sd_a, h_a) = spawn_node(&fab, "a", 7162, &[("b".to_string(), 7163)]).await;
+        let b = NodeId::try_new("b").expect("test fixture");
+
+        det_a
+            .ingest_piggyback(&[MemberUpdate {
+                node_id: b.clone(),
+                addr: addr(7163).to_string(),
+                state: MemberState::Suspect,
+                incarnation: Incarnation::new(1),
+            }])
+            .await;
+        assert_eq!(det_a.suspicion.lock().await.len(), 1);
+
+        det_a
+            .ingest_piggyback(&[MemberUpdate {
+                node_id: b.clone(),
+                addr: addr(7163).to_string(),
+                state: MemberState::Dead,
+                incarnation: Incarnation::new(1),
+            }])
+            .await;
+        assert_eq!(det_a.membership.get(&b).unwrap().state, MemberState::Dead);
+        assert_eq!(det_a.suspicion.lock().await.len(), 0);
+
+        let _ = sd_a.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(100), h_a).await;
+    }
+
+    #[tokio::test]
+    async fn stale_higher_incarnation_alive_for_local_preserves_addr_and_syncs_incarnation() {
+        let fab = TransportFabric::new();
+        let store = Arc::new(MemIncarnationStore::new());
+        let transport: Arc<dyn Transport> = Arc::new(fab.bind(addr(7170)).await);
+        let local_id = NodeId::try_new("a").expect("test fixture");
+        let list = Arc::new(MembershipList::new_local(
+            local_id.clone(),
+            addr(7170),
+            Incarnation::ZERO,
+        ));
+        let mut detector =
+            FailureDetector::new(cfg(), list, transport, ProbeScheduler::with_seed(1));
+        detector.set_incarnation_store(Arc::clone(&store) as Arc<dyn IncarnationStore>);
+        let det = Arc::new(detector);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn({
+            let d = Arc::clone(&det);
+            async move { d.run(rx).await }
+        });
+
+        det.ingest_piggyback(&[MemberUpdate {
+            node_id: local_id.clone(),
+            addr: "127.0.0.1:9999".to_string(),
+            state: MemberState::Alive,
+            incarnation: Incarnation::new(10),
+        }])
+        .await;
+
+        let local_record = det.membership.get(&local_id).expect("local record");
+        assert_eq!(local_record.addr, addr(7170));
+        assert!(local_record.incarnation > Incarnation::new(10));
+        let local_inc = *det.local_incarnation.lock().await;
+        assert!(local_inc > Incarnation::new(10));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(store.load().unwrap().is_some_and(|v| v > 10));
+
+        let queued = det.dissemination().take_for_message(10, 4);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].node_id, local_id);
+        assert_eq!(queued[0].addr, addr(7170).to_string());
+        assert_eq!(queued[0].state, MemberState::Alive);
+        assert!(queued[0].incarnation > Incarnation::new(10));
+
+        // Sibling Ping claiming local_id with a higher incarnation also self-refutes.
+        det.on_incoming(
+            addr(7171),
+            SwimMessage::Ping(Ping {
+                probe_id: ProbeId::new(99),
+                from: local_id.clone(),
+                incarnation: Incarnation::new(20),
+                piggyback: vec![],
+            }),
+        )
+        .await;
+        assert_eq!(det.membership.get(&local_id).unwrap().addr, addr(7170));
+        assert!(*det.local_incarnation.lock().await > Incarnation::new(20));
+
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
     }
 }

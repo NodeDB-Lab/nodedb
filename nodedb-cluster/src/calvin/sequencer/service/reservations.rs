@@ -146,30 +146,69 @@ mod tests {
         let mut applied_entries = Vec::new();
         for _ in 0..2 {
             let mut mr = harness.multi_raft.lock().unwrap_or_else(|p| p.into_inner());
-            mr.tick().expect("tick");
+            // A commit lands in whichever tick runs after the disk made the
+            // entry durable. Under load that is the first tick, so both
+            // ticks' output is applied.
+            let first = mr.tick().expect("tick");
             mr.wait_all_durable_blocking().expect("durable");
-            let ready = mr.tick().expect("tick after durable");
-            for (gid, group_ready) in ready.groups {
-                if gid != SEQUENCER_GROUP_ID {
-                    continue;
-                }
-                let mut sm = harness
-                    .state_machine
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                for entry in &group_ready.committed_entries {
-                    if !entry.data.is_empty() {
-                        sm.apply(entry.index, &entry.data);
-                        applied_entries.push((entry.index, entry.data.clone()));
+            let second = mr.tick().expect("tick after durable");
+            for ready in [first, second] {
+                for (gid, group_ready) in ready.groups {
+                    if gid != SEQUENCER_GROUP_ID {
+                        continue;
                     }
-                }
-                if let Some(last) = group_ready.committed_entries.last() {
-                    mr.advance_applied(gid, last.index)
-                        .expect("advance applied");
+                    let mut sm = harness
+                        .state_machine
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for entry in &group_ready.committed_entries {
+                        if !entry.data.is_empty() {
+                            sm.apply(entry.index, &entry.data);
+                            applied_entries.push((entry.index, entry.data.clone()));
+                        }
+                    }
+                    if let Some(last) = group_ready.committed_entries.last() {
+                        mr.advance_applied(gid, last.index)
+                            .expect("advance applied");
+                    }
                 }
             }
         }
         applied_entries
+    }
+
+    /// Flush until `count` entries have committed and applied. The commit of a
+    /// proposal reaches the ready batch a tick or more after its write is
+    /// durable, so a fixed number of flushes can return before it lands.
+    fn flush_until_applied(harness: &Harness, count: usize) -> Vec<(u64, Vec<u8>)> {
+        let mut applied = Vec::new();
+        for _ in 0..200 {
+            applied.extend(flush_raft_and_apply(harness));
+            if applied.len() >= count {
+                return applied;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{count} entries did not commit; only {} did", applied.len());
+    }
+
+    /// Mint a reservation id for `key`, retrying while the sequencer group has
+    /// not replayed. A mint with no epoch seed drops its reply, so the request
+    /// is submitted again after the group has flushed.
+    fn mint_reservation(harness: &mut Harness, key: &[u8]) -> TxnIdWire {
+        for _ in 0..200 {
+            let rx = harness
+                .reservations
+                .submit_reserve(sample_key(key), 1, None)
+                .expect("enqueue reservation");
+            flush_raft_and_apply(harness);
+            harness.service.tick();
+            if let Ok(id) = rx.blocking_recv() {
+                return id;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the sequencer never seeded an epoch to mint a reservation id");
     }
 
     /// Two sessions must never receive the same reservation ID across a
@@ -181,15 +220,10 @@ mod tests {
         elect(&leader1.multi_raft);
         flush_raft_and_apply(&leader1);
 
-        let rx1 = leader1
-            .reservations
-            .submit_reserve(sample_key(b"k1"), 1, None)
-            .expect("enqueue r1");
-        leader1.service.tick();
-        let r1 = rx1.blocking_recv().expect("r1 minted");
+        let r1 = mint_reservation(&mut leader1, b"k1");
         assert_eq!(r1.epoch, 0);
         assert_eq!(r1.position, RESERVATION_POSITION_BAND);
-        let committed = flush_raft_and_apply(&leader1);
+        let committed = flush_until_applied(&leader1, 1);
 
         // No EpochBatch committed, so `last_applied_epoch` is still None.
         assert_eq!(
@@ -217,12 +251,7 @@ mod tests {
             }
         }
 
-        let rx2 = leader2
-            .reservations
-            .submit_reserve(sample_key(b"k2"), 1, None)
-            .expect("enqueue r2");
-        leader2.service.tick();
-        let r2 = rx2.blocking_recv().expect("r2 minted");
+        let r2 = mint_reservation(&mut leader2, b"k2");
         assert_eq!(r2.epoch, r1.epoch);
         assert_ne!(r1, r2);
         assert!(r2.position > r1.position);
@@ -257,12 +286,7 @@ mod tests {
                     .expect("decode");
             sm.restore_snapshot(decoded);
         }
-        let rx3 = leader3
-            .reservations
-            .submit_reserve(sample_key(b"k3"), 1, None)
-            .expect("enqueue r3");
-        leader3.service.tick();
-        let r3 = rx3.blocking_recv().expect("r3 minted");
+        let r3 = mint_reservation(&mut leader3, b"k3");
         assert_eq!(r3.epoch, r2.epoch);
         assert!(r3.position > r2.position);
     }

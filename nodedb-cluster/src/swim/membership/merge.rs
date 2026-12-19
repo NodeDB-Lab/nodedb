@@ -20,10 +20,11 @@
 //! ## Self-refutation
 //!
 //! When the `local_node_id` matches the update's node_id **and** the update
-//! reports a non-`Alive` state, the local node must refute by bumping its
-//! own incarnation past the rumour and re-broadcasting `Alive`. This is
-//! reported as [`MergeOutcome::SelfRefute`] — the caller applies the bumped
-//! incarnation and re-disseminates.
+//! reports a non-`Alive` state or a strictly higher incarnation than stored,
+//! the local node must refute by bumping its own incarnation past the rumour
+//! and re-broadcasting `Alive`. This is reported as
+//! [`MergeOutcome::SelfRefute`] — the caller applies the bumped incarnation
+//! and re-disseminates.
 //!
 //! ## Terminal state
 //!
@@ -51,9 +52,9 @@ pub enum MergeOutcome {
     /// the sender can learn the newer value. `merge_update` does not send
     /// anything itself.
     Refute,
-    /// The update targets the local node with a non-`Alive` state. The
-    /// caller must bump its own incarnation to `new_incarnation` and
-    /// broadcast an `Alive` refutation.
+    /// The update targets the local node with a non-`Alive` state or a
+    /// strictly higher incarnation than stored. The caller must bump its own
+    /// incarnation to `new_incarnation` and broadcast an `Alive` refutation.
     SelfRefute { new_incarnation: Incarnation },
     /// Stored state is [`MemberState::Left`]; update rejected.
     TerminalLeft,
@@ -68,14 +69,24 @@ pub fn merge_update(
     stored: Option<&Member>,
     update: &MemberUpdate,
 ) -> MergeOutcome {
-    // Self-refutation: a non-Alive rumour about us is always wrong (we're
-    // clearly still running). Bump past whatever the rumour claimed and
-    // broadcast Alive at the new incarnation.
-    if &update.node_id == local_node_id && update.state != MemberState::Alive {
+    // Self-refutation: a non-Alive rumour about us, or an Alive rumour
+    // claiming a strictly higher incarnation than ours, is stale/foreign.
+    // Bump past whatever the rumour claimed and broadcast Alive at the new
+    // incarnation so our authoritative record wins.
+    if &update.node_id == local_node_id {
+        // A rumour at the largest incarnation cannot be refuted: the bump
+        // saturates, so accepting it pins the local incarnation for good.
+        if update.incarnation.get() == u64::MAX {
+            return MergeOutcome::Ignore;
+        }
         let local_inc = stored.map(|m| m.incarnation).unwrap_or(Incarnation::ZERO);
-        return MergeOutcome::SelfRefute {
-            new_incarnation: local_inc.refute(update.incarnation),
-        };
+        if update.state != MemberState::Alive
+            || stored.is_some_and(|m| update.incarnation > m.incarnation)
+        {
+            return MergeOutcome::SelfRefute {
+                new_incarnation: local_inc.refute(update.incarnation),
+            };
+        }
     }
 
     let Some(cur) = stored else {
@@ -210,5 +221,27 @@ mod tests {
         let cur = member("local", MemberState::Alive, 2);
         let upd = update("local", MemberState::Alive, 2);
         assert_eq!(merge_update(&me(), Some(&cur), &upd), MergeOutcome::Ignore);
+    }
+
+    #[test]
+    fn self_rumour_at_max_incarnation_is_ignored() {
+        let me = me();
+        let stored = member("local", MemberState::Alive, 3);
+        for state in [MemberState::Alive, MemberState::Suspect, MemberState::Dead] {
+            let upd = update("local", state, u64::MAX);
+            assert_eq!(merge_update(&me, Some(&stored), &upd), MergeOutcome::Ignore);
+        }
+    }
+
+    #[test]
+    fn higher_incarnation_alive_self_update_triggers_self_refute() {
+        let cur = member("local", MemberState::Alive, 2);
+        let upd = update("local", MemberState::Alive, 5);
+        match merge_update(&me(), Some(&cur), &upd) {
+            MergeOutcome::SelfRefute { new_incarnation } => {
+                assert!(new_incarnation > Incarnation::new(5));
+            }
+            other => panic!("expected SelfRefute, got {other:?}"),
+        }
     }
 }
