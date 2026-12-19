@@ -19,6 +19,32 @@ fn install(store: &ScopeGrantStore, p: ScopeGrantParams<'_>) {
 }
 
 #[test]
+fn renew_refuses_an_extension_past_the_clock_range() {
+    let store = ScopeGrantStore::new();
+    let mut p = params("profile:read", "user", "u1");
+    p.expires_at = now_secs() + 3_600;
+    install(&store, p);
+    let err = store
+        .prepare_renew("profile:read", "user", "u1", u64::MAX)
+        .err()
+        .expect("an overflowing extension is refused");
+    assert!(matches!(err, crate::Error::NumericValueOutOfRange { .. }));
+    assert!(matches!(
+        store.prepare_renew("profile:read", "user", "u1", 60),
+        Ok(RenewOutcome::Extend(_))
+    ));
+}
+
+#[test]
+fn expiring_within_a_window_past_the_clock_range_lists_the_grant() {
+    let store = ScopeGrantStore::new();
+    let mut p = params("profile:read", "user", "u1");
+    p.expires_at = now_secs() + 3_600;
+    install(&store, p);
+    assert_eq!(store.expiring_within(u64::MAX).len(), 1);
+}
+
+#[test]
 fn grant_and_check() {
     let store = ScopeGrantStore::new();
     install(&store, params("profile:read", "user", "u1"));

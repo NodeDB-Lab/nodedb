@@ -17,7 +17,7 @@
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::catalog::StoredScopeGrant;
-use crate::control::security::time::now_secs;
+use crate::control::security::time::{expiry_after, now_secs};
 use crate::control::state::SharedState;
 
 use super::store::ScopeGrantStore;
@@ -116,7 +116,7 @@ impl ScopeGrantStore {
             return Ok(RenewOutcome::AlreadyPermanent);
         }
         let mut renewed = existing.clone();
-        renewed.expires_at = existing.expires_at.max(now_secs()) + extend_secs;
+        renewed.expires_at = expiry_after(existing.expires_at.max(now_secs()), extend_secs)?;
         Ok(RenewOutcome::Extend(Box::new(renewed.to_stored()?)))
     }
 
