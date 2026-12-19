@@ -67,10 +67,7 @@ pub async fn emergency_lockdown(
     let gate = two_party_gate(state, identity, "EMERGENCY LOCKDOWN", &approval)?;
     let two_party = gate.applied;
     // Both approvers set the lockdown, so neither can use the key alone.
-    let set_by = match gate.first_approver {
-        Some(first) => format!("{},{first}", identity.username),
-        None => identity.username.clone(),
-    };
+    let set_by = gate.approvers(identity);
 
     if persist {
         let set_at_ms = std::time::SystemTime::now()
@@ -132,6 +129,17 @@ pub(super) struct TwoPartyGate {
     applied: bool,
     /// The approver who started the approval, when one applied.
     first_approver: Option<String>,
+}
+
+impl TwoPartyGate {
+    /// The approvers to record for an action this gate cleared: the identity
+    /// that ran the statement, then the first approver when two approved.
+    pub(super) fn approvers(&self, identity: &AuthenticatedIdentity) -> String {
+        match &self.first_approver {
+            Some(first) => format!("{},{first}", identity.username),
+            None => identity.username.clone(),
+        }
+    }
 }
 
 /// Two-party approval for `operation`, keyed by `approval`: the operation with
