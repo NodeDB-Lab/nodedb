@@ -165,6 +165,19 @@ impl SchemaDoc {
     ) -> ArrayResult<()> {
         remote_hlc.validate()?;
         let loro_bytes = admit_snapshot(bytes, limits)?;
+        let staged = self.staged_with(loro_bytes)?;
+        let next_hlc = generator.observe_and_next(remote_hlc)?;
+        // The commit is two plain stores. Nothing after `observe_and_next`
+        // can fail, and `loro_bytes` imported once, into the staged doc.
+        self.doc = staged;
+        self.schema_hlc = next_hlc;
+        Ok(())
+    }
+
+    /// The doc a snapshot produces when `loro_bytes` imports onto a copy of
+    /// the current doc. `self` is not touched, so a failed import leaves it
+    /// as it was.
+    fn staged_with(&self, loro_bytes: &[u8]) -> ArrayResult<LoroDoc> {
         let baseline = self.doc.export(loro::ExportMode::Snapshot).map_err(|e| {
             ArrayError::SegmentCorruption {
                 detail: format!("loro snapshot export failed: {e}"),
@@ -181,14 +194,7 @@ impl SchemaDoc {
             .map_err(|e| ArrayError::LoroError {
                 detail: format!("loro import failed: {e}"),
             })?;
-        let next_hlc = generator.observe_and_next(remote_hlc)?;
-        self.doc
-            .import(loro_bytes)
-            .map_err(|e| ArrayError::LoroError {
-                detail: format!("loro import failed: {e}"),
-            })?;
-        self.schema_hlc = next_hlc;
-        Ok(())
+        Ok(staged)
     }
 
     /// Import a Loro snapshot from a Raft-committed entry.
@@ -221,11 +227,10 @@ impl SchemaDoc {
     ) -> ArrayResult<()> {
         committed_hlc.validate()?;
         let loro_bytes = admit_snapshot(bytes, limits)?;
-        self.doc
-            .import(loro_bytes)
-            .map_err(|e| ArrayError::LoroError {
-                detail: format!("loro import (replicated) failed: {e}"),
-            })?;
+        // `LoroDoc::import` can apply part of a snapshot before it fails, so
+        // the replicated import stages too and commits by swapping the doc.
+        let staged = self.staged_with(loro_bytes)?;
+        self.doc = staged;
         self.schema_hlc = committed_hlc;
         Ok(())
     }
