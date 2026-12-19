@@ -180,6 +180,13 @@ async fn prune_collection(
     Ok(deleted)
 }
 
+/// Outcome of a single retention GC pass for one `(database_id, tenant_id)` scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionResult {
+    pub deleted: usize,
+    pub hit_cap: bool,
+}
+
 /// Delete expired rows from `_push_outbox` (> 7d, only when `allow_outbox_gc` is true)
 /// and `_push_deliveries` (> 14d) using `EventSource::InternalSink`.
 pub async fn prune_expired_push_rows(
@@ -188,7 +195,7 @@ pub async fn prune_expired_push_rows(
     tenant_id: u64,
     now_ms: u64,
     allow_outbox_gc: bool,
-) -> crate::Result<usize> {
+) -> crate::Result<RetentionResult> {
     let tid = TenantId::new(tenant_id);
     let outbox_deleted = if allow_outbox_gc {
         prune_collection(
@@ -216,5 +223,8 @@ pub async fn prune_expired_push_rows(
         "push_deliveries_gc",
     )
     .await?;
-    Ok(outbox_deleted.saturating_add(deliveries_deleted))
+    Ok(RetentionResult {
+        deleted: outbox_deleted.saturating_add(deliveries_deleted),
+        hit_cap: outbox_deleted >= MAX_GC_BATCH || deliveries_deleted >= MAX_GC_BATCH,
+    })
 }

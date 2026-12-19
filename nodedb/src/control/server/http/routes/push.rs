@@ -22,12 +22,14 @@ use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::push::replay_dlq_entries;
-use crate::event::push::store_ops::{internal_point_delete, internal_point_put};
+use crate::event::push::store_ops::{
+    internal_point_delete, internal_point_put, mark_device_invalidated_unlocked,
+};
 use crate::event::push::{
     DeliveryOutcome, FCM_PROVIDER_NAME, FcmSendRequest, FcmTarget, PUSH_DEVICES_COLLECTION,
     PushError, PushPriority, PushProviderKey, device_doc_key, ensure_push_collections,
-    fetch_active_devices_for_users, mark_device_invalidated, now_unix_ms, open_fcm_private_key,
-    parse_service_account_json, seal_fcm_provider,
+    fetch_active_devices_for_users, now_unix_ms, open_fcm_private_key, parse_service_account_json,
+    seal_fcm_provider,
 };
 
 use super::super::admission::identity_database;
@@ -76,6 +78,13 @@ pub async fn register_device(
         .await
         .map_err(|e| ApiError::Internal(format!("ensure push collections: {e}")))?;
 
+    let user_lock = state.shared.push_providers.user_registration_lock(
+        database_id,
+        tenant_id.as_u64(),
+        &user_id,
+    );
+    let _guard = user_lock.lock().await;
+
     // Invalidate any older device_id of the SAME user_id sharing this fcm_token.
     // Never cross-user.
     let existing = fetch_active_devices_for_users(
@@ -104,12 +113,13 @@ pub async fn register_device(
 
     let now_ms = now_unix_ms();
     for stale_id in stale_ids {
-        mark_device_invalidated(
+        mark_device_invalidated_unlocked(
             &state.shared,
             database_id,
             tenant_id,
             &user_id,
             &stale_id,
+            Some(&fcm_token),
             now_ms,
         )
         .await

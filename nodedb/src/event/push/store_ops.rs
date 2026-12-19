@@ -41,6 +41,7 @@ mod store_ops_point;
 #[path = "store_ops_provision.rs"]
 mod store_ops_provision;
 pub(crate) use store_ops_point::{internal_point_delete, internal_point_get, internal_point_put};
+pub use store_ops_point::{mark_device_invalidated, mark_device_invalidated_unlocked};
 pub use store_ops_provision::{ensure_push_collections, ensure_push_outbox_stream};
 
 /// Active device record read from `_push_devices`.
@@ -382,46 +383,6 @@ pub async fn fetch_active_devices_for_users(
         offset = offset.saturating_add(page_len);
     }
     Ok(out)
-}
-
-/// Mark a device row as invalidated (`invalidated_at_ms = now_ms`).
-pub async fn mark_device_invalidated(
-    state: &SharedState,
-    database_id: DatabaseId,
-    tenant_id: TenantId,
-    user_id: &str,
-    device_id: &str,
-    now_ms: u64,
-) -> crate::Result<()> {
-    let doc_id = device_doc_key(user_id, device_id);
-    let Some(mut doc) = internal_point_get(
-        state,
-        database_id,
-        tenant_id,
-        PUSH_DEVICES_COLLECTION,
-        &doc_id,
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    if let Value::Object(map) = &mut doc {
-        map.insert(
-            "invalidated_at_ms".to_string(),
-            Value::Integer(now_ms as i64),
-        );
-    }
-    let encoded = encode_value(&doc, "mark_device_invalidated")?;
-    internal_point_put(
-        state,
-        database_id,
-        tenant_id,
-        PUSH_DEVICES_COLLECTION,
-        doc_id,
-        encoded,
-        "mark_device_invalidated",
-    )
-    .await
 }
 
 /// Upsert a delivery status record keyed by `(outbox_id, target_key)`.
