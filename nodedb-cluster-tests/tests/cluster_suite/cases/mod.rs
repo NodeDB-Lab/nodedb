@@ -21,3 +21,4 @@ mod elastic_scaling;
 mod elastic_scaling_churn;
 mod metadata_replication;
 mod migration_crash_recovery;
+mod migration_crash_recovery_fuzz;
