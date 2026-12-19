@@ -231,6 +231,22 @@ pub fn apply_post_apply_side_effects_sync(entry: &CatalogEntry, shared: &Arc<Sha
         CatalogEntry::PutCredential(_) | CatalogEntry::DropCredential { .. } => {
             security(S::Credential, shared);
         }
+        CatalogEntry::PutPushProvider(row) => {
+            let db_id = row.database_id;
+            let tenant_id = row.tenant_id;
+            shared.push_providers.upsert((**row).clone());
+            shared.fcm_oauth_cache.invalidate(db_id, tenant_id);
+        }
+        CatalogEntry::DeletePushProvider {
+            database_id,
+            tenant_id,
+            provider,
+        } => {
+            shared
+                .push_providers
+                .remove(*database_id, *tenant_id, provider);
+            shared.fcm_oauth_cache.invalidate(*database_id, *tenant_id);
+        }
         CatalogEntry::PutMaterializedView(stored) => {
             materialized_view::put((**stored).clone(), Arc::clone(shared));
         }

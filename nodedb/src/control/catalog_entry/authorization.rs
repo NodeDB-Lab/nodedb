@@ -136,6 +136,8 @@ impl CatalogEntry {
             | Self::DropSpatialRefSys { .. }
             | Self::PutCredential(_)
             | Self::DropCredential { .. }
+            | Self::PutPushProvider(_)
+            | Self::DeletePushProvider { .. }
             | Self::AdoptDeactivationTime { .. } => false,
         }
     }

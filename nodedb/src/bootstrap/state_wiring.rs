@@ -85,6 +85,11 @@ pub async fn wire_state(
     // The JWKS registry verifies static and catalog OIDC providers alike.
     super::jwks_registry::wire_jwks_registry(shared, config).await?;
 
+    // Hydrate the in-memory push provider registry from the system catalog.
+    shared
+        .push_providers
+        .replace_all(shared.credentials.catalog().list_all_push_providers()?);
+
     // Initialise cold storage (L2 tiering and the WAL archive).
     if let Some(ref cold_settings) = config.cold_storage {
         let cold_config = cold_settings.to_cold_storage_config();

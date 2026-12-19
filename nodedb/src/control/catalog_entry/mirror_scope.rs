@@ -71,6 +71,8 @@ impl CatalogEntry {
             }
             Self::PutCloneSourceDrain(row) => one(row.clone_database_id()),
             Self::PutArray(stored) => one(stored.array_id.database_id),
+            Self::PutPushProvider(row) => one(row.database_id),
+            Self::DeletePushProvider { database_id, .. } => one(*database_id),
 
             Self::DeactivateCollection { database_id, .. }
             | Self::PurgeCollection { database_id, .. }

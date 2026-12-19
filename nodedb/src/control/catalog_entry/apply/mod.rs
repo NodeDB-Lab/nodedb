@@ -32,6 +32,7 @@ pub mod outcome;
 pub mod owner;
 pub mod permission;
 pub mod procedure;
+pub mod push_provider;
 pub mod quota;
 pub mod redaction;
 pub mod retention_policy;

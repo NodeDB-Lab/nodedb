@@ -403,6 +403,8 @@ impl SharedState {
             shuffle_registry: Arc::new(
                 crate::control::server::shuffle::ShuffleReceiverRegistry::new(shuffle_dir),
             ),
+            push_providers: Arc::new(crate::event::push::PushProviderRegistry::new()),
+            fcm_oauth_cache: Arc::new(crate::event::push::FcmOAuthCache::new()),
             shutdown,
             loop_registry,
             data_plane_drain: crate::control::shutdown::DataPlaneDrain::new(),

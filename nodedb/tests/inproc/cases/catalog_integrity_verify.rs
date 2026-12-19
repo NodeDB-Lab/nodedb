@@ -343,6 +343,8 @@ fn classify(entry: &CatalogEntry) -> VariantClass {
         | CatalogEntry::PutRecoveryKey { .. }
         | CatalogEntry::ClearRecoveryKey
         | CatalogEntry::PutBlacklistEntry { .. }
-        | CatalogEntry::DeleteBlacklistEntry { .. } => VariantClass::Exempt,
+        | CatalogEntry::DeleteBlacklistEntry { .. }
+        | CatalogEntry::PutPushProvider(_)
+        | CatalogEntry::DeletePushProvider { .. } => VariantClass::Exempt,
     }
 }

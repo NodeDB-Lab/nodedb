@@ -270,6 +270,8 @@ pub async fn run_post_apply_async_side_effects(
         }
         // No core holds a credential: a COPY reads the catalog row.
         CatalogEntry::PutCredential(_) | CatalogEntry::DropCredential { .. } => {}
+        // Push providers live in the Control/Event Plane registry, not on Data Plane cores.
+        CatalogEntry::PutPushProvider(_) | CatalogEntry::DeletePushProvider { .. } => {}
         // AWAITED: the moved rows must leave the source key before the
         // applied-index watcher bumps. Otherwise a same-name CREATE in the
         // source database observes them.
