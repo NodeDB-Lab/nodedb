@@ -230,4 +230,24 @@ mod tests {
         assert_eq!(popcount(&(rt.lt_i64)(&values, 50)), 50);
         assert_eq!(popcount(&(rt.lte_i64)(&values, 50)), 51);
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn u32_runtime_matches_scalar_across_tail_lengths() {
+        let rt = filter_runtime();
+        let target = 7_u32;
+        for len in [0_usize, 1, 15, 31, 32, 33, 79, 130] {
+            let values: Vec<u32> = (0..len).map(|i| (i as u32 % 11) + 1).collect();
+            assert_eq!(
+                (rt.eq_u32)(&values, target),
+                scalar_eq_u32(&values, target),
+                "eq_u32 mismatch at len {len}"
+            );
+            assert_eq!(
+                (rt.ne_u32)(&values, target),
+                scalar_ne_u32(&values, target),
+                "ne_u32 mismatch at len {len}"
+            );
+        }
+    }
 }

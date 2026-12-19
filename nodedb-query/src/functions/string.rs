@@ -23,12 +23,9 @@ fn eval_inner(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
             .map(|opt| opt.map_or(Value::Null, |s| Value::String(s.trim_start().to_string()))),
         "rtrim" => req_text_arg(args, 0, "rtrim")
             .map(|opt| opt.map_or(Value::Null, |s| Value::String(s.trim_end().to_string()))),
-        "length" => req_text_arg(args, 0, "length")
-            .map(|opt| opt.map_or(Value::Null, |s| Value::Integer(s.len() as i64))),
-        "char_length" => req_text_arg(args, 0, "char_length")
-            .map(|opt| opt.map_or(Value::Null, |s| Value::Integer(s.len() as i64))),
-        "character_length" => req_text_arg(args, 0, "character_length")
-            .map(|opt| opt.map_or(Value::Null, |s| Value::Integer(s.len() as i64))),
+        "length" => eval_char_length("length", args),
+        "char_length" => eval_char_length("char_length", args),
+        "character_length" => eval_char_length("character_length", args),
         "substr" => eval_substr("substr", args),
         "substring" => eval_substr("substring", args),
         "concat" => eval_concat(args),
@@ -40,6 +37,11 @@ fn eval_inner(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
         _ => return None,
     };
     Some(r)
+}
+
+fn eval_char_length(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
+    req_text_arg(args, 0, function)
+        .map(|opt| opt.map_or(Value::Null, |s| Value::Integer(s.chars().count() as i64)))
 }
 
 fn eval_substr(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
@@ -142,4 +144,38 @@ fn like(args: &[Value], case_insensitive: bool) -> Result<Value, EvalError> {
         case_insensitive,
         escape,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_counts_unicode_scalar_values() {
+        for func in ["length", "char_length", "character_length"] {
+            for (input, expected) in [("", 0), ("abc", 3), ("é", 1), ("你好", 2), ("🦀", 1)] {
+                let res = try_eval(func, &[Value::String(input.into())])
+                    .expect("known function")
+                    .expect("valid text");
+                assert_eq!(res, Value::Integer(expected), "{func}({input:?})");
+            }
+
+            assert_eq!(
+                try_eval(func, &[Value::Null])
+                    .expect("known function")
+                    .expect("null propagates"),
+                Value::Null
+            );
+
+            assert_eq!(
+                try_eval(func, &[Value::Integer(1)]).expect("known function"),
+                Err(EvalError::ArgumentType {
+                    function: func,
+                    position: 1,
+                    expected: "text",
+                    got: "int",
+                })
+            );
+        }
+    }
 }

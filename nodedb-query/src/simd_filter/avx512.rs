@@ -24,7 +24,7 @@ pub(super) fn avx512_eq_u32(values: &[u32], target: u32) -> Vec<u64> {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
+#[target_feature(enable = "avx512f")]
 unsafe fn avx512_eq_u32_inner(values: &[u32], target: u32) -> Vec<u64> {
     use std::arch::x86_64::*;
     unsafe {
@@ -67,7 +67,7 @@ pub(super) fn avx512_ne_u32(values: &[u32], target: u32) -> Vec<u64> {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
+#[target_feature(enable = "avx512f")]
 unsafe fn avx512_ne_u32_inner(values: &[u32], target: u32) -> Vec<u64> {
     use std::arch::x86_64::*;
     unsafe {

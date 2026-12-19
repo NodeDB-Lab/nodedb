@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Aggregate window functions (sum, count, avg, min, max, first_value, last_value)
+//! Aggregate window functions (sum, count, avg, min, max, first_value, last_value, nth_value)
 //! and frame-bound resolution for the Value-native evaluator.
 
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
+use super::arg::parse_nth_position;
 use super::extremum::{extremum_direction, value_replaces};
 use super::spec::{FrameBound, WindowFrame, WindowFuncSpec};
 use super::value_eval::{WindowError, cmp_values, eval_arg_for_row, order_keys_equal_v, set_cell};
@@ -57,6 +58,12 @@ fn apply_v_running_aggregate(
         return Ok(());
     }
 
+    let nth = if spec.func_name == "nth_value" {
+        parse_nth_position(spec)?
+    } else {
+        None
+    };
+
     // SUM / AVG total exactly per `ExactSum`.
     let mut running_sum = ExactSum::new();
     let mut running_count = 0u64;
@@ -78,7 +85,7 @@ fn apply_v_running_aggregate(
         {
             running_extreme = Some(val.clone());
         }
-        if is_window_number(&val) {
+        if matches!(spec.func_name.as_str(), "sum" | "avg") && is_window_number(&val) {
             running_sum.add_value(&val);
             running_count += 1;
         } else if spec.func_name == "count" && (spec.args.is_empty() || !val.is_null()) {
@@ -103,6 +110,13 @@ fn apply_v_running_aggregate(
                 "last_value" => match rows.get(indices[pos]) {
                     Some(row) => eval_arg(spec, row, column_index, crs)?,
                     None => Value::Null,
+                },
+                "nth_value" => match nth {
+                    Some(n) if pos + 1 >= n => match rows.get(indices[n - 1]) {
+                        Some(row) => eval_arg(spec, row, column_index, crs)?,
+                        None => Value::Null,
+                    },
+                    _ => Value::Null,
                 },
                 _ => Value::Null,
             };
@@ -152,6 +166,11 @@ fn apply_v_per_row_aggregate(
         })
         .collect::<Result<Vec<_>, WindowError>>()?;
     let ascending = spec.order_by.first().is_none_or(|k| k.ascending);
+    let nth = if spec.func_name == "nth_value" {
+        parse_nth_position(spec)?
+    } else {
+        None
+    };
     let results: Vec<Value> = (0..len)
         .map(|pos| {
             let bounds = evaluate_v_frame_bounds(
@@ -162,7 +181,7 @@ fn apply_v_per_row_aggregate(
                 &peer_groups,
                 ascending,
             );
-            aggregate_v_slice(&arg_vals, spec, bounds)
+            aggregate_v_slice(&arg_vals, spec, bounds, nth)
         })
         .collect::<Result<_, _>>()?;
 
@@ -183,6 +202,7 @@ fn aggregate_v_slice(
     arg_vals: &[Value],
     spec: &WindowFuncSpec,
     bounds: Option<(usize, usize)>,
+    nth: Option<usize>,
 ) -> Result<Value, WindowError> {
     let empty_value = || {
         if spec.func_name == "count" {
@@ -231,6 +251,9 @@ fn aggregate_v_slice(
         }
         "first_value" => frame_values.first().cloned().unwrap_or(Value::Null),
         "last_value" => frame_values.last().cloned().unwrap_or(Value::Null),
+        "nth_value" => nth
+            .and_then(|n| frame_values.get(n - 1).cloned())
+            .unwrap_or(Value::Null),
         _ => Value::Null,
     })
 }

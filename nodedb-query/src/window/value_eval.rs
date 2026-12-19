@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
+use super::arg::parse_nth_position;
 use super::ranking::ntile_bucket;
 use super::spec::WindowFuncSpec;
 use super::value_agg::apply_v_aggregate;
@@ -52,6 +53,9 @@ pub fn evaluate_window_functions_value(
     let mut new_cols: Vec<String> = Vec::with_capacity(specs.len());
 
     for spec in specs {
+        if spec.func_name == "nth_value" {
+            parse_nth_position(spec)?;
+        }
         let partitions = build_value_partitions(rows, column_index, crs, spec)?;
         let write_col = rows.first().map(|r| r.len()).unwrap_or(0);
 
@@ -84,10 +88,8 @@ pub fn evaluate_window_functions_value(
                 "lead" => {
                     apply_v_lead(rows, partition_indices, column_index, crs, spec, write_col)?
                 }
-                "nth_value" => {
-                    apply_v_nth_value(rows, partition_indices, column_index, crs, spec, write_col)?
-                }
-                "sum" | "count" | "avg" | "min" | "max" | "first_value" | "last_value" => {
+                "sum" | "count" | "avg" | "min" | "max" | "first_value" | "last_value"
+                | "nth_value" => {
                     apply_v_aggregate(rows, partition_indices, column_index, crs, spec, write_col)?
                 }
                 other => {
@@ -446,32 +448,11 @@ fn apply_v_lead(
     Ok(())
 }
 
-fn apply_v_nth_value(
-    rows: &mut [Vec<Value>],
-    indices: &[usize],
-    column_index: &HashMap<String, usize>,
-    crs: &CrsContext<'_>,
-    spec: &WindowFuncSpec,
-    write_col: usize,
-) -> Result<(), WindowError> {
-    let n = usize_arg(spec, 1, 1).max(1);
-    let values = collect_arg_values(rows, indices, column_index, crs, spec)?;
-    for (pos, &i) in indices.iter().enumerate() {
-        let val = if pos + 1 >= n {
-            values[n - 1].clone()
-        } else {
-            Value::Null
-        };
-        set_cell(rows, i, write_col, val);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::expr::types::SqlExpr;
-    use crate::window::spec::WindowFrame;
+    use crate::window::spec::{FrameBound, WindowFrame};
 
     fn ci(names: &[&str]) -> HashMap<String, usize> {
         names
@@ -745,5 +726,169 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_int(&rows, 1), vec![1, 2]);
+    }
+
+    #[test]
+    fn nth_value_respects_rows_unbounded_frame() {
+        let mut rows = rows_v(&[10, 20, 30]);
+        let cols = ci(&["v"]);
+        let mut s = spec(
+            "nth_value",
+            vec![col("v"), SqlExpr::Literal(Value::Integer(2))],
+            vec![],
+            vec![(col("v"), true)],
+        );
+        s.frame = WindowFrame {
+            mode: "rows".into(),
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::UnboundedFollowing,
+        };
+        evaluate_window_functions_value(
+            &mut rows,
+            &cols,
+            &nodedb_crs::CrsContext::builtin_only(),
+            &[s],
+        )
+        .unwrap();
+        assert_eq!(out_int(&rows, 1), vec![20, 20, 20]);
+    }
+
+    #[test]
+    fn nth_value_respects_sliding_rows_frame() {
+        let mut rows = rows_v(&[10, 20, 30, 40]);
+        let cols = ci(&["v"]);
+        let mut s = spec(
+            "nth_value",
+            vec![col("v"), SqlExpr::Literal(Value::Integer(2))],
+            vec![],
+            vec![(col("v"), true)],
+        );
+        s.frame = WindowFrame {
+            mode: "rows".into(),
+            start: FrameBound::Preceding(1),
+            end: FrameBound::Following(1),
+        };
+        evaluate_window_functions_value(
+            &mut rows,
+            &cols,
+            &nodedb_crs::CrsContext::builtin_only(),
+            &[s],
+        )
+        .unwrap();
+        assert_eq!(out_int(&rows, 1), vec![20, 20, 30, 40]);
+
+        let mut rows_n3 = rows_v(&[10, 20, 30, 40]);
+        let mut s_n3 = spec(
+            "nth_value",
+            vec![col("v"), SqlExpr::Literal(Value::Integer(3))],
+            vec![],
+            vec![(col("v"), true)],
+        );
+        s_n3.frame = WindowFrame {
+            mode: "rows".into(),
+            start: FrameBound::Preceding(1),
+            end: FrameBound::Following(1),
+        };
+        evaluate_window_functions_value(
+            &mut rows_n3,
+            &cols,
+            &nodedb_crs::CrsContext::builtin_only(),
+            &[s_n3],
+        )
+        .unwrap();
+        assert!(matches!(rows_n3[0][1], Value::Null));
+        assert_eq!(rows_n3[1][1], Value::Integer(30));
+        assert_eq!(rows_n3[2][1], Value::Integer(40));
+        assert!(matches!(rows_n3[3][1], Value::Null));
+    }
+
+    #[test]
+    fn nth_value_respects_range_peers() {
+        let cols = ci(&["k", "v"]);
+        let mut rows = vec![
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(1), Value::Integer(20)],
+            vec![Value::Integer(2), Value::Integer(30)],
+        ];
+        let s = spec(
+            "nth_value",
+            vec![col("v"), SqlExpr::Literal(Value::Integer(2))],
+            vec![],
+            vec![(col("k"), true)],
+        );
+        evaluate_window_functions_value(
+            &mut rows,
+            &cols,
+            &nodedb_crs::CrsContext::builtin_only(),
+            &[s],
+        )
+        .unwrap();
+        assert_eq!(out_int(&rows, 2), vec![20, 20, 20]);
+    }
+
+    #[test]
+    fn nth_value_rejects_zero_and_negative_position() {
+        let cols = ci(&["v"]);
+        for bad in [0_i64, -1] {
+            let mut rows = rows_v(&[1, 2]);
+            let s = spec(
+                "nth_value",
+                vec![col("v"), SqlExpr::Literal(Value::Integer(bad))],
+                vec![],
+                vec![(col("v"), true)],
+            );
+            let err = evaluate_window_functions_value(
+                &mut rows,
+                &cols,
+                &nodedb_crs::CrsContext::builtin_only(),
+                std::slice::from_ref(&s),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                WindowError::Eval(crate::expr::EvalError::ArgumentValue {
+                    function: "nth_value",
+                    position: 2,
+                    ..
+                })
+            ));
+
+            let mut empty: Vec<Vec<Value>> = Vec::new();
+            let empty_err = evaluate_window_functions_value(
+                &mut empty,
+                &cols,
+                &nodedb_crs::CrsContext::builtin_only(),
+                &[s],
+            )
+            .unwrap_err();
+            assert!(matches!(
+                empty_err,
+                WindowError::Eval(crate::expr::EvalError::ArgumentValue {
+                    function: "nth_value",
+                    position: 2,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn nth_value_null_position_returns_null() {
+        let mut rows = rows_v(&[10, 20, 30]);
+        let cols = ci(&["v"]);
+        let s = spec(
+            "nth_value",
+            vec![col("v"), SqlExpr::Literal(Value::Null)],
+            vec![],
+            vec![(col("v"), true)],
+        );
+        evaluate_window_functions_value(
+            &mut rows,
+            &cols,
+            &nodedb_crs::CrsContext::builtin_only(),
+            &[s],
+        )
+        .unwrap();
+        assert!(rows.iter().all(|r| matches!(r[1], Value::Null)));
     }
 }

@@ -169,7 +169,7 @@ pub fn is_field_null(buf: &[u8], range: (usize, usize)) -> bool {
 
 const RANK_NULL: u8 = 0;
 const RANK_BOOL: u8 = 1;
-const RANK_NUMBER: u8 = 2;
+pub(super) const RANK_NUMBER: u8 = 2;
 const RANK_INSTANT: u8 = 3;
 const RANK_STRING: u8 = 4;
 const RANK_BINARY: u8 = 5;
@@ -177,6 +177,11 @@ const RANK_ARRAY: u8 = 6;
 const RANK_MAP: u8 = 7;
 const RANK_EXT: u8 = 8;
 const RANK_UNKNOWN: u8 = 9;
+
+/// Type rank of the cell at `offset`, or `None` when `offset` is out of bounds.
+pub(super) fn cell_type_rank(buf: &[u8], offset: usize) -> Option<u8> {
+    buf.get(offset).map(|&tag| type_rank(buf, offset, tag))
+}
 
 /// Type rank for cross-type ordering. Lower rank = sorts first.
 /// Null < Bool < Number < Instant < String < Binary < Array < Map < Ext
