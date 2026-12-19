@@ -35,7 +35,9 @@ pub use abort_error::calvin_abort_error;
 pub use cross_shard_mode::CrossShardTxnMode;
 pub(crate) use dependent_recon::dispatch_dependent_edge_recon;
 pub use dependent_recon::{DependentReconOutcome, dispatch_authorized_dependent_edge_recon};
-pub use dependent_recon_gate::{is_edge_recon_plan, plan_needs_implicit_edge_recon};
+pub use dependent_recon_gate::{
+    edge_recon_database, is_edge_recon_plan, plan_needs_implicit_edge_recon, recon_database_of,
+};
 pub use dispatch::{
     classify_dispatch, classify_dispatch_with_staged, is_dependent_predicate, is_write_plan,
     predicate_class, read_vshards_of,

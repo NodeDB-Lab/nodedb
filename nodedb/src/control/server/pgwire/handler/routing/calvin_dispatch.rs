@@ -11,7 +11,7 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
 use crate::control::planner::calvin::{
     CrossShardTxnMode, TxnDispatchPosition, dispatch_authorized_dependent_edge_recon,
-    dispatch_authorized_tasks_to_calvin, is_edge_recon_plan,
+    dispatch_authorized_tasks_to_calvin, recon_database_of,
 };
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
@@ -365,17 +365,6 @@ struct CalvinBatchShaping<'a> {
     projection: Option<&'a crate::control::server::response_shape::schema::OutputSchema>,
     /// Whether the OLLP reconnaissance found no rows to write.
     no_op: bool,
-}
-
-/// The database the edge recon runs under: the one the recon gate approved,
-/// or the first recon task's when the caller ran no gate.
-fn recon_database_of(matched: Option<DatabaseId>, tasks: &[PhysicalTask]) -> Option<DatabaseId> {
-    matched.or_else(|| {
-        tasks
-            .iter()
-            .find(|t| is_edge_recon_plan(&t.plan))
-            .map(|t| t.database_id)
-    })
 }
 
 #[cfg(test)]
