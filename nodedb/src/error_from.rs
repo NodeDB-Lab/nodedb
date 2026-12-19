@@ -44,6 +44,33 @@ impl From<nodedb_types::NotScalar> for Error {
     }
 }
 
+impl From<crate::event::push::PushError> for Error {
+    fn from(e: crate::event::push::PushError) -> Self {
+        use crate::event::push::PushError;
+        match e {
+            PushError::EncryptionKeyMissing => Self::Encryption {
+                detail: e.to_string(),
+            },
+            PushError::InvalidServiceAccount { .. } | PushError::InvalidPrivateKey { .. } => {
+                Self::BadRequest {
+                    detail: e.to_string(),
+                }
+            }
+            PushError::Seal(_) => Self::Encryption {
+                detail: e.to_string(),
+            },
+            PushError::ProviderNotFound { .. } => Self::BadRequest {
+                detail: e.to_string(),
+            },
+            PushError::JwtSign { .. }
+            | PushError::TokenExchange { .. }
+            | PushError::InvalidTokenResponse { .. } => Self::Internal {
+                detail: e.to_string(),
+            },
+        }
+    }
+}
+
 /// A KV read-modify-write that cannot re-encode into the stored shape.
 /// Shape mismatches name the offending keys or kind for the caller; a body
 /// that fails to decode or encode is a serialization fault.

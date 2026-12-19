@@ -318,6 +318,8 @@ pub fn stamp(
         | CatalogEntry::DropSpatialRefSys { .. }
         | CatalogEntry::PutCredential(_)
         | CatalogEntry::DropCredential { .. }
+        | CatalogEntry::PutPushProvider(_)
+        | CatalogEntry::DeletePushProvider { .. }
         | CatalogEntry::AdoptDeactivationTime { .. }) => entry,
     })
 }

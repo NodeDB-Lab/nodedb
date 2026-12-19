@@ -59,6 +59,47 @@ fn cipher(kek: &CredentialKek) -> Result<Aes256Gcm, SealError> {
     Aes256Gcm::new_from_slice(&*key).map_err(|_| SealError::Derive)
 }
 
+/// Seal raw `plaintext` bytes bound to `aad` under a key derived from `kek`.
+///
+/// Output format is `nonce (12 bytes) || ciphertext || tag`.
+pub fn seal_bytes(kek: &CredentialKek, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|_| SealError::Random)?;
+    let ciphertext = cipher(kek)?
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| SealError::Encrypt)?;
+    let mut sealed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ciphertext);
+    Ok(sealed)
+}
+
+/// Open sealed bytes produced by [`seal_bytes`], verifying `aad`.
+pub fn open_bytes(
+    kek: &CredentialKek,
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, SealError> {
+    let (nonce, ciphertext) = sealed.split_at_checked(NONCE_LEN).ok_or(SealError::Open)?;
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| SealError::Open)?;
+    cipher(kek)?
+        .decrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| SealError::Open)
+}
+
 /// Seal `secret` for credential `name` of `tenant_id`.
 pub fn seal_secret(
     kek: &CredentialKek,
@@ -67,21 +108,7 @@ pub fn seal_secret(
     secret: &CredentialSecret,
 ) -> Result<Vec<u8>, SealError> {
     let plaintext = Zeroizing::new(zerompk::to_msgpack_vec(secret).map_err(|_| SealError::Encode)?);
-    let mut nonce = [0u8; NONCE_LEN];
-    getrandom::fill(&mut nonce).map_err(|_| SealError::Random)?;
-    let ciphertext = cipher(kek)?
-        .encrypt(
-            &Nonce::from(nonce),
-            Payload {
-                msg: &plaintext,
-                aad: &aad(tenant_id, name, secret.type_name()),
-            },
-        )
-        .map_err(|_| SealError::Encrypt)?;
-    let mut sealed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-    sealed.extend_from_slice(&nonce);
-    sealed.extend_from_slice(&ciphertext);
-    Ok(sealed)
+    seal_bytes(kek, &aad(tenant_id, name, secret.type_name()), &plaintext)
 }
 
 /// Open the sealed secret of credential `name` of `tenant_id`, whose type
@@ -93,19 +120,7 @@ pub fn open_secret(
     kind: &str,
     sealed: &[u8],
 ) -> Result<CredentialSecret, SealError> {
-    let (nonce, ciphertext) = sealed.split_at_checked(NONCE_LEN).ok_or(SealError::Open)?;
-    let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| SealError::Open)?;
-    let plaintext = Zeroizing::new(
-        cipher(kek)?
-            .decrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad: &aad(tenant_id, name, kind),
-                },
-            )
-            .map_err(|_| SealError::Open)?,
-    );
+    let plaintext = open_bytes(kek, &aad(tenant_id, name, kind), sealed)?;
     let secret: CredentialSecret =
         zerompk::from_msgpack(&plaintext).map_err(|_| SealError::Open)?;
     if secret.type_name() != kind {
@@ -158,5 +173,21 @@ mod tests {
     fn debug_never_prints_a_secret() {
         let text = format!("{:?} {:?}", bearer(), CredentialKek::from_bytes([7; 32]));
         assert!(!text.contains("eyJ"), "{text}");
+    }
+
+    #[test]
+    fn seal_bytes_round_trips_and_rejects_wrong_aad_or_key() {
+        let kek = CredentialKek::from_bytes([42; 32]);
+        let sealed = seal_bytes(&kek, b"ctx-a", b"private-pem-bytes").expect("seals");
+        assert!(!sealed.windows(17).any(|w| w == b"private-pem-bytes"));
+        let opened = open_bytes(&kek, b"ctx-a", &sealed).expect("opens");
+        assert_eq!(&opened[..], b"private-pem-bytes");
+        assert_eq!(open_bytes(&kek, b"ctx-b", &sealed), Err(SealError::Open));
+        let other = CredentialKek::from_bytes([43; 32]);
+        assert_eq!(open_bytes(&other, b"ctx-a", &sealed), Err(SealError::Open));
+        assert_eq!(
+            open_bytes(&kek, b"ctx-a", &sealed[..4]),
+            Err(SealError::Open)
+        );
     }
 }

@@ -66,6 +66,7 @@ pub mod pending_leave_cleanup;
 pub mod pending_reclaim;
 pub mod procedure_types;
 pub mod procedures;
+pub mod push_providers;
 pub mod read_only;
 pub mod redaction;
 pub mod redo_snapshot_owed;

@@ -120,6 +120,8 @@ impl CatalogEntry {
             Self::DropSpatialRefSys { .. } => "drop_spatial_ref_sys",
             Self::PutCredential(_) => "put_credential",
             Self::DropCredential { .. } => "drop_credential",
+            Self::PutPushProvider(_) => "put_push_provider",
+            Self::DeletePushProvider { .. } => "delete_push_provider",
             Self::RebootstrapMirror { .. } => "rebootstrap_mirror",
             Self::AdoptDeactivationTime { .. } => "adopt_deactivation_time",
         }

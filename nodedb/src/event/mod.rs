@@ -21,6 +21,7 @@ pub mod metrics;
 pub mod plane;
 pub mod plane_loops;
 pub mod progress;
+pub mod push;
 pub mod record_numbering;
 pub mod redb_store;
 pub mod scheduler;

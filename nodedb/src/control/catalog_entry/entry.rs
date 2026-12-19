@@ -738,6 +738,7 @@ pub enum CatalogEntry {
         tenant_id: u64,
         name: String,
     },
+
     /// Atomically tear down mirror objects and transition `Failed -> Bootstrapping`.
     /// Refuses at apply when the mirror has already left `MirrorStatus::Failed`.
     RebootstrapMirror {
@@ -796,4 +797,13 @@ pub enum CatalogEntry {
     /// Removes the recovery key on every node. A successful unlock with the
     /// key proposes it, so the key works once.
     ClearRecoveryKey,
+    // ── Push providers (appended to preserve MessagePack discriminants) ──
+    /// Store an encrypted push provider configuration (e.g. FCM).
+    PutPushProvider(Box<crate::event::push::EncryptedFcmProvider>),
+    /// Remove a push provider configuration.
+    DeletePushProvider {
+        database_id: nodedb_types::DatabaseId,
+        tenant_id: u64,
+        provider: String,
+    },
 }

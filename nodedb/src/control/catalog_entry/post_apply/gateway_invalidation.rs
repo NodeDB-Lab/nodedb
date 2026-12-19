@@ -51,6 +51,7 @@ use crate::control::state::SharedState;
 /// | PutSpatialRefSys                        | ❌ no       | a new code is one no cached plan resolved: planning it failed |
 /// | DropSpatialRefSys                       | ✅ yes, all | any cached plan can carry the dropped definition, and no version set names a CRS |
 /// | PutCredential / DropCredential          | ❌ no       | a COPY reads the credential row when it runs; no plan carries it |
+/// | PutPushProvider / DeletePushProvider    | ❌ no       | push providers never enter a PhysicalPlan |
 pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &Arc<SharedState>) {
     let Some(inv) = shared.gateway_invalidator.get() else {
         return;
@@ -398,6 +399,9 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         }
         CatalogEntry::PutCredential(_) | CatalogEntry::DropCredential { .. } => {
             // no-op: a COPY reads the credential row when it runs.
+        }
+        CatalogEntry::PutPushProvider(_) | CatalogEntry::DeletePushProvider { .. } => {
+            // no-op: push providers never enter a query plan.
         }
         CatalogEntry::DropSpatialRefSys { .. } => {
             // A plan resolves a CRS to its definition at planning time, so

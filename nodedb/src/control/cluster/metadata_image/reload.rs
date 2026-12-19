@@ -161,6 +161,13 @@ pub(super) async fn reload_registries(
         registry.sync_catalog_providers(&catalog.list_oidc_providers()?);
     }
 
+    // Push providers: replace in-memory mirror from the installed catalog image
+    // and drop all cached OAuth tokens so revoked or rotated keys never linger.
+    shared
+        .push_providers
+        .replace_all(catalog.list_all_push_providers()?);
+    shared.fcm_oauth_cache.clear_all();
+
     // Authorization state last: it reads everything above.
     crate::control::security::permission_tree::reload::reload_all(shared, None).await?;
     shared.authorization_fence.note_snapshot_installed();

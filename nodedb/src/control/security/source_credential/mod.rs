@@ -6,6 +6,6 @@ pub mod secret;
 pub mod stored;
 
 pub use kek::CredentialKek;
-pub use seal::{SealError, open_secret, seal_secret};
+pub use seal::{SealError, open_bytes, open_secret, seal_bytes, seal_secret};
 pub use secret::CredentialSecret;
 pub use stored::{CredentialKind, StoredCredential};

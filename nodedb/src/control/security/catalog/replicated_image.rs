@@ -201,6 +201,7 @@ pub(super) const REPLICATED_TABLES: &[ReplicatedTable] = replicated_tables![
     "custom_type_oid_hwm" => super::custom_type_oid_hwm::CUSTOM_TYPE_OID_HWM,
     "spatial_ref_sys" => SPATIAL_REF_SYS,
     "credentials" => super::credentials::CREDENTIALS,
+    "push_providers" => super::push_providers::PUSH_PROVIDERS,
     "wasm_modules" => WASM_MODULES,
     "rls_policies" => super::rls::RLS_POLICIES,
     "redaction_policies" => super::redaction::REDACTION_POLICIES,

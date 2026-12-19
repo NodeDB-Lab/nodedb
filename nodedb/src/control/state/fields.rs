@@ -481,20 +481,18 @@ pub struct SharedState {
     pub quarantine_registry: Arc<crate::storage::quarantine::QuarantineRegistry>,
     /// Per-database and per-tenant connection admission semaphores.
     pub admission_registry: Arc<crate::control::server::admission::AdmissionRegistry>,
-    /// Per-database DML audit mode cache.
-    /// Updated by `ALTER DATABASE SET AUDIT_DML`; consulted by the Event Plane consumer.
+    /// Per-database DML audit mode cache (Event Plane consumer).
     pub audit_dml_cache: Arc<super::audit_dml_cache::AuditDmlCache>,
     /// Config pins of committed catalog state, read by every redo commit.
     pub config_pins: Arc<super::config_pin_cache::ConfigPinCache>,
-    /// Per-database idle session timeout cache.
-    /// Updated by `ALTER DATABASE SET IDLE_TIMEOUT`; consulted by the idle-sweep loop.
+    /// Per-database idle session timeout cache (idle-sweep loop).
     pub idle_timeout_cache: Arc<super::idle_timeout_cache::IdleTimeoutCache>,
     /// Collection-to-database reverse mapping for DML audit routing.
-    /// Updated on `CREATE COLLECTION` / `DROP COLLECTION`.
     pub collection_to_database: Arc<super::collection_to_database::CollectionToDatabase>,
-    /// Cross-node streaming-shuffle receiver registry. One bounded inbox per
-    /// `(shuffle_id, part, side)` with a per-part build barrier. The cluster
-    /// `ShufflePush` read-loop feeds it via `RegistryShuffleReceiver`. The Data
-    /// Plane drains it. The inbox uses std primitives only, no Tokio.
+    /// Cross-node streaming-shuffle receiver registry (std primitives only, no Tokio).
     pub shuffle_registry: Arc<crate::control::server::shuffle::ShuffleReceiverRegistry>,
+    /// In-memory mirror of `_system.push_providers` plus volatile health state.
+    pub push_providers: Arc<crate::event::push::PushProviderRegistry>,
+    /// Per-`(DatabaseId, tenant_id)` Google OAuth2 access token cache for FCM.
+    pub fcm_oauth_cache: Arc<crate::event::push::FcmOAuthCache>,
 }
