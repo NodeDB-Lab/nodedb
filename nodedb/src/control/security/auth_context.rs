@@ -476,7 +476,7 @@ impl AuthContext {
     /// Returns `None` if the field doesn't exist or is empty (deny by default).
     pub fn resolve_variable(&self, field: &str) -> Option<serde_json::Value> {
         match field {
-            "id" => Some(serde_json::Value::String(self.id.clone())),
+            "id" | "sub" => Some(serde_json::Value::String(self.id.clone())),
             "username" => Some(serde_json::Value::String(self.username.clone())),
             "email" => self
                 .email
@@ -1307,5 +1307,16 @@ mod tests {
         assert_eq!(bad_ctx.act, None);
         assert_eq!(bad_ctx.resolve_variable("impersonated_by"), None);
         assert_eq!(bad_ctx.resolve_variable("act"), None);
+    }
+
+    #[test]
+    fn resolve_variable_sub_aliases_id() {
+        let identity = test_identity();
+        let ctx = AuthContext::from_identity(&identity, "s_sub".into());
+        assert_eq!(ctx.resolve_variable("sub"), ctx.resolve_variable("id"));
+        assert_eq!(
+            ctx.resolve_variable("sub"),
+            Some(serde_json::json!(identity.user_id.to_string()))
+        );
     }
 }
