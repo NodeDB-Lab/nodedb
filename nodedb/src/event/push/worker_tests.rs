@@ -57,11 +57,11 @@ impl PushDispatchSink for MockSink {
                 message_id: "projects/p/messages/1".to_string(),
             }))
     }
-    fn record_status(&self, outbox_id: &str, target_key: &str, status: &str, _error: Option<&str>) {
+    fn record_status(&self, update: &DeliveryStatusUpdate<'_>) {
         self.statuses.lock().expect("lock").push((
-            outbox_id.to_string(),
-            target_key.to_string(),
-            status.to_string(),
+            update.outbox_id.to_string(),
+            update.target_key.to_string(),
+            update.status.to_string(),
         ));
     }
     fn record_provider_ok(&self, _database_id: DatabaseId, _tenant_id: u64, _at_ms: i64) {}
@@ -87,6 +87,7 @@ fn sample_item() -> (PushOutboxItem, ResolvedPushTarget) {
         target_key: "dev-1".to_string(),
         user_id: Some("u1".to_string()),
         device_id: Some("dev-1".to_string()),
+        platform: Some("android".to_string()),
         target: FcmTarget::Token("fcm-token-abc".to_string()),
     };
     let item = PushOutboxItem {
@@ -166,4 +167,50 @@ async fn unregistered_invalidates_device_while_payload_error_leaves_it_active() 
             .expect("lock")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn dispatch_outbox_item_records_bad_target_and_continues_batch() {
+    let (mut item, good) = sample_item();
+    let bad = ResolvedPushTarget {
+        target_key: "bad-dev".to_string(),
+        user_id: Some("u2".to_string()),
+        device_id: Some("bad-dev".to_string()),
+        platform: Some("ios".to_string()),
+        target: FcmTarget::Token("   ".to_string()),
+    };
+    item.targets = vec![bad, good];
+    let sink = MockSink::new(vec![DeliveryOutcome::Sent {
+        message_id: "projects/p/messages/ok".to_string(),
+    }]);
+    let results = dispatch_outbox_item(&item, &sink, &PushConcurrency::new())
+        .await
+        .expect("batch continues past invalid target");
+    assert_eq!(
+        results,
+        vec![
+            TargetDispatchResult::FailedPermanent,
+            TargetDispatchResult::Sent,
+        ]
+    );
+    assert_eq!(
+        *sink.statuses.lock().expect("lock"),
+        vec![
+            (
+                "out-1".to_string(),
+                "bad-dev".to_string(),
+                "failed".to_string()
+            ),
+            ("out-1".to_string(), "dev-1".to_string(), "sent".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn parse_priority_is_case_insensitive() {
+    assert_eq!(parse_priority("NORMAL"), PushPriority::Normal);
+    assert_eq!(parse_priority("Normal"), PushPriority::Normal);
+    assert_eq!(parse_priority("normal"), PushPriority::Normal);
+    assert_eq!(parse_priority("HIGH"), PushPriority::High);
+    assert_eq!(parse_priority("unknown"), PushPriority::High);
 }

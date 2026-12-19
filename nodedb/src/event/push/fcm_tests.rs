@@ -407,3 +407,37 @@ async fn strict_egress_policy_rejects_loopback_and_private_dns_before_connect() 
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     srv.abort();
 }
+
+#[test]
+fn rejects_protocol_relative_click_action_and_trims_token() {
+    let mut req = sample_req(FcmTarget::Token("  tok-trimmed  ".to_string()));
+    let bytes = build_fcm_v1_payload_bytes(&req).expect("trimmed token accepted");
+    let val: sonic_rs::Value = sonic_rs::from_slice(&bytes).expect("json");
+    assert_eq!(val["message"]["token"].as_str(), Some("tok-trimmed"));
+
+    req.click_action = Some("//evil.example.com/phish".to_string());
+    let err = build_fcm_v1_payload_bytes(&req).expect_err("protocol-relative rejected");
+    assert!(matches!(err, PushError::InvalidPayload { .. }));
+}
+
+#[test]
+fn parse_retry_after_supports_seconds_and_imf_fixdate() {
+    assert_eq!(
+        parse_retry_after_value("42", 1_000),
+        Some(Duration::from_secs(42))
+    );
+    // Sun, 06 Nov 1994 08:49:37 GMT == Unix 784_111_777.
+    assert_eq!(
+        parse_retry_after_value("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_700),
+        Some(Duration::from_secs(77))
+    );
+    assert_eq!(
+        parse_retry_after_value("Sun, 06 Nov 1994 08:49:37 GMT", 784_112_000),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        parse_retry_after_value("Sun, 32 Nov 1994 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(parse_retry_after_value("not-a-date", 0), None);
+}

@@ -253,15 +253,16 @@ struct WebpushFcmOptions<'a> {
 pub fn build_fcm_v1_payload_bytes(req: &FcmSendRequest) -> Result<Vec<u8>, PushError> {
     let (token, topic) = match &req.target {
         FcmTarget::Token(tok) => {
-            if tok.trim().is_empty() || tok.len() > MAX_TOKEN_LEN {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_TOKEN_LEN {
                 return Err(PushError::InvalidPayload {
                     detail: format!(
                         "token length {} must be non-empty and at most {MAX_TOKEN_LEN} bytes",
-                        tok.len()
+                        trimmed.len()
                     ),
                 });
             }
-            (Some(tok.as_str()), None)
+            (Some(trimmed), None)
         }
         FcmTarget::Topic(name) => {
             if !is_valid_topic(name) {
@@ -301,6 +302,11 @@ pub fn build_fcm_v1_payload_bytes(req: &FcmSendRequest) -> Result<Vec<u8>, PushE
         if action.is_empty() {
             return Err(PushError::InvalidPayload {
                 detail: "click_action must not be empty".to_string(),
+            });
+        }
+        if action.starts_with("//") {
+            return Err(PushError::InvalidPayload {
+                detail: "click_action must not be a protocol-relative URL".to_string(),
             });
         }
         if action.contains(':') {

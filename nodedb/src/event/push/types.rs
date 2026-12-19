@@ -2,7 +2,7 @@
 
 //! Push notification provider domain types and in-memory registry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_types::DatabaseId;
 use parking_lot::RwLock;
@@ -104,6 +104,7 @@ pub struct FcmProviderView {
 struct RegistryInner {
     providers: HashMap<PushProviderKey, EncryptedFcmProvider>,
     health: HashMap<PushProviderKey, ProviderHealth>,
+    provisioned_scopes: HashSet<(u64, u64)>,
 }
 
 /// In-memory mirror of `_system.push_providers` plus volatile health state.
@@ -168,7 +169,9 @@ impl PushProviderRegistry {
         }
         let mut inner = self.inner.write();
         inner.providers = map;
-        let RegistryInner { providers, health } = &mut *inner;
+        let RegistryInner {
+            providers, health, ..
+        } = &mut *inner;
         health.retain(|k, _| providers.contains_key(k));
     }
 
@@ -201,5 +204,19 @@ impl PushProviderRegistry {
         }
         let entry = inner.health.entry(key.clone()).or_default();
         entry.last_error = Some(error);
+    }
+
+    pub fn is_scope_provisioned(&self, database_id: DatabaseId, tenant_id: u64) -> bool {
+        self.inner
+            .read()
+            .provisioned_scopes
+            .contains(&(database_id.as_u64(), tenant_id))
+    }
+
+    pub fn mark_scope_provisioned(&self, database_id: DatabaseId, tenant_id: u64) {
+        self.inner
+            .write()
+            .provisioned_scopes
+            .insert((database_id.as_u64(), tenant_id));
     }
 }

@@ -59,41 +59,45 @@ pub(super) fn engine_ops_prefix_write(upper: &str) -> Option<&'static str> {
 }
 
 /// Match string-dispatched write prefixes in `string_introspection`.
-pub(super) fn introspection_prefix_write(upper: &str) -> Option<&'static str> {
-    const PREFIXES: &[(&str, &str)] = &[
-        ("REQUEUE TRIGGER DLQ", "REQUEUE TRIGGER DLQ"),
-        ("CREATE PUSH PROVIDER", "CREATE PUSH PROVIDER"),
+pub(super) fn introspection_prefix_write(sql: &str) -> Option<&'static str> {
+    let tokens = super::route_tokens::RouteTokens::new(sql);
+    const SEQUENCES: &[(&[&str], &str)] = &[
+        (&["REQUEUE", "TRIGGER", "DLQ"], "REQUEUE TRIGGER DLQ"),
         (
-            "CREATE OR REPLACE PUSH PROVIDER",
+            &["CREATE", "OR", "REPLACE", "PUSH", "PROVIDER"],
             "CREATE OR REPLACE PUSH PROVIDER",
         ),
-        ("DROP PUSH PROVIDER", "DROP PUSH PROVIDER"),
-        ("TEST PUSH", "TEST PUSH"),
-        ("REQUEUE PUSH DLQ", "REQUEUE PUSH DLQ"),
-        ("IMPERSONATE AUTH USER ", "IMPERSONATE AUTH USER"),
-        ("STOP IMPERSONATION", "STOP IMPERSONATION"),
-        ("DELEGATE AUTH USER ", "DELEGATE AUTH USER"),
-        ("REVOKE DELEGATION ", "REVOKE DELEGATION"),
-        ("KILL SESSION ", "KILL SESSION"),
-        ("KILL USER SESSIONS ", "KILL USER SESSIONS"),
-        ("DEFINE METERING DIMENSION ", "DEFINE METERING DIMENSION"),
-        ("DEFINE QUOTA ", "DEFINE QUOTA"),
-        ("DROP QUOTA ", "DROP QUOTA"),
-        ("CREATE ORG ", "CREATE ORG"),
-        ("ALTER ORG ", "ALTER ORG"),
-        ("DROP ORG ", "DROP ORG"),
-        ("DEFINE SCOPE ", "DEFINE SCOPE"),
-        ("DROP SCOPE ", "DROP SCOPE"),
-        ("GRANT SCOPE ", "GRANT SCOPE"),
-        ("REVOKE SCOPE ", "REVOKE SCOPE"),
-        ("ALTER SCOPE ", "ALTER SCOPE"),
-        ("RENEW SCOPE ", "RENEW SCOPE"),
-        ("UNDROP COLLECTION ", "UNDROP COLLECTION"),
-        ("UNDROP TABLE ", "UNDROP TABLE"),
+        (&["CREATE", "PUSH", "PROVIDER"], "CREATE PUSH PROVIDER"),
+        (&["DROP", "PUSH", "PROVIDER"], "DROP PUSH PROVIDER"),
+        (&["TEST", "PUSH"], "TEST PUSH"),
+        (&["REQUEUE", "PUSH", "DLQ"], "REQUEUE PUSH DLQ"),
+        (&["IMPERSONATE", "AUTH", "USER"], "IMPERSONATE AUTH USER"),
+        (&["STOP", "IMPERSONATION"], "STOP IMPERSONATION"),
+        (&["DELEGATE", "AUTH", "USER"], "DELEGATE AUTH USER"),
+        (&["REVOKE", "DELEGATION"], "REVOKE DELEGATION"),
+        (&["KILL", "SESSION"], "KILL SESSION"),
+        (&["KILL", "USER", "SESSIONS"], "KILL USER SESSIONS"),
+        (
+            &["DEFINE", "METERING", "DIMENSION"],
+            "DEFINE METERING DIMENSION",
+        ),
+        (&["DEFINE", "QUOTA"], "DEFINE QUOTA"),
+        (&["DROP", "QUOTA"], "DROP QUOTA"),
+        (&["CREATE", "ORG"], "CREATE ORG"),
+        (&["ALTER", "ORG"], "ALTER ORG"),
+        (&["DROP", "ORG"], "DROP ORG"),
+        (&["DEFINE", "SCOPE"], "DEFINE SCOPE"),
+        (&["DROP", "SCOPE"], "DROP SCOPE"),
+        (&["GRANT", "SCOPE"], "GRANT SCOPE"),
+        (&["REVOKE", "SCOPE"], "REVOKE SCOPE"),
+        (&["ALTER", "SCOPE"], "ALTER SCOPE"),
+        (&["RENEW", "SCOPE"], "RENEW SCOPE"),
+        (&["UNDROP", "COLLECTION"], "UNDROP COLLECTION"),
+        (&["UNDROP", "TABLE"], "UNDROP TABLE"),
     ];
-    PREFIXES
+    SEQUENCES
         .iter()
-        .find_map(|(prefix, cmd)| upper.starts_with(prefix).then_some(*cmd))
+        .find_map(|(seq, cmd)| tokens.leads_with(seq).then_some(*cmd))
 }
 
 /// Return the SQL/command verb if `stmt` mutates database, schema, security,
@@ -262,5 +266,28 @@ pub(super) fn stmt_write_command(stmt: &NodedbStatement) -> Option<&'static str>
             MiscStmt::DropCredential { .. } => Some("DROP CREDENTIAL"),
             MiscStmt::CopyFromFile { .. } | MiscStmt::CopyFromStdin { .. } => Some("COPY"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::string_introspection::recognizes;
+    use super::introspection_prefix_write;
+
+    #[test]
+    fn push_routing_and_read_only_skip_comments_and_extra_whitespace() {
+        let create =
+            "/* c */ CREATE  OR\nREPLACE PUSH PROVIDER fcm WITH (service_account_json='x')";
+        assert!(recognizes(create, &create.to_uppercase()));
+        assert_eq!(
+            introspection_prefix_write(create),
+            Some("CREATE OR REPLACE PUSH PROVIDER")
+        );
+        let test = "-- c\nTEST  PUSH\tTO  TOKEN 'tok'";
+        assert!(recognizes(test, &test.to_uppercase()));
+        assert_eq!(introspection_prefix_write(test), Some("TEST PUSH"));
+        let show = "/* c */ SHOW\nPUSH\tDEVICES";
+        assert!(recognizes(show, &show.to_uppercase()));
+        assert_eq!(introspection_prefix_write(show), None);
     }
 }

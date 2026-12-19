@@ -3,7 +3,7 @@
 //! HTTP endpoints for FCM device registration and push provider administration.
 //!
 //! Device endpoints authenticate the caller via JWT/bearer token and bind all
-//! operations to the canonical `$auth.id` principal (`identity.username`).
+//! operations to the canonical `$auth.id` principal (`auth_ctx.id`).
 //! Admin endpoints require `is_superuser()`.
 //!
 //! Raw `fcm_token` values and service account private keys are never logged or
@@ -11,29 +11,23 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan, ValidTimeChange};
-use nodedb_types::{CollectionKey, QualifiedCollection, RlsWriteCheck, Surrogate, Value};
+use nodedb_types::Value;
 
-use crate::bridge::envelope::Status;
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::push::replay_dlq_entries;
-use crate::control::server::shared::ddl::sync_dispatch::{SystemReason, SystemTask};
-use crate::control::server::shared::session::deadline::StatementDeadline;
-use crate::event::push::store_ops::dispatch_internal_sink;
+use crate::event::push::store_ops::{internal_point_delete, internal_point_put};
 use crate::event::push::{
-    DeliveryOutcome, FCM_PROVIDER_NAME, FcmClient, FcmSendRequest, FcmTarget,
-    PUSH_DEVICES_COLLECTION, PushPriority, PushProviderKey, device_doc_key,
-    ensure_push_collections, fetch_active_devices_for_users, mark_device_invalidated, now_unix_ms,
-    open_fcm_private_key, parse_service_account_json, seal_fcm_provider,
+    DeliveryOutcome, FCM_PROVIDER_NAME, FcmSendRequest, FcmTarget, PUSH_DEVICES_COLLECTION,
+    PushError, PushPriority, PushProviderKey, device_doc_key, ensure_push_collections,
+    fetch_active_devices_for_users, mark_device_invalidated, now_unix_ms, open_fcm_private_key,
+    parse_service_account_json, seal_fcm_provider,
 };
 
 use super::super::admission::identity_database;
@@ -45,7 +39,6 @@ pub use push_types::*;
 
 const DEFAULT_REPLAY_LIMIT: usize = 100;
 const MAX_REPLAY_LIMIT: usize = 1000;
-const INTERNAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn require_superuser(identity: &AuthenticatedIdentity) -> Result<(), ApiError> {
     if identity.is_superuser() {
@@ -63,14 +56,20 @@ pub async fn register_device(
     State(state): State<AppState>,
     Json(req): Json<RegisterDeviceRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (identity, _auth_ctx) =
+    let (identity, auth_ctx) =
         resolve_auth(&headers, &state, &peer.to_string(), transport.security()).await?;
     validate_register_device(&req)?;
 
+    let user_id = auth_ctx.id.trim().to_string();
+    if user_id.is_empty() {
+        return Err(ApiError::Unauthorized(
+            "missing authenticated principal id".into(),
+        ));
+    }
     let database_id = identity_database(&identity);
     let tenant_id = identity.tenant_id;
-    let user_id = identity.username.clone();
     let device_id = req.device_id.trim().to_string();
+    let fcm_token = req.fcm_token.trim().to_string();
 
     ensure_push_collections(&state.shared, database_id, tenant_id)
         .await
@@ -89,7 +88,7 @@ pub async fn register_device(
 
     let now_ms = now_unix_ms();
     for dev in existing {
-        if dev.user_id == user_id && dev.device_id != device_id && dev.fcm_token == req.fcm_token {
+        if dev.user_id == user_id && dev.device_id != device_id && dev.fcm_token == fcm_token {
             mark_device_invalidated(
                 &state.shared,
                 database_id,
@@ -108,7 +107,7 @@ pub async fn register_device(
     map.insert("id".to_string(), Value::String(doc_key.clone()));
     map.insert("user_id".to_string(), Value::String(user_id));
     map.insert("device_id".to_string(), Value::String(device_id.clone()));
-    map.insert("fcm_token".to_string(), Value::String(req.fcm_token));
+    map.insert("fcm_token".to_string(), Value::String(fcm_token));
     map.insert("platform".to_string(), Value::String(req.platform));
     map.insert(
         "topics".to_string(),
@@ -120,40 +119,19 @@ pub async fn register_device(
     map.insert("updated_at_ms".to_string(), Value::Integer(now_ms as i64));
     map.insert("invalidated_at_ms".to_string(), Value::Null);
 
-    let encoded = zerompk::to_msgpack_vec(&Value::Object(map))
+    let encoded = nodedb_types::json_msgpack::value_to_document_body(&Value::Object(map))
         .map_err(|e| ApiError::Internal(format!("encode device doc: {e}")))?;
-    let key = CollectionKey::from_qualified_str(database_id, PUSH_DEVICES_COLLECTION)
-        .map_err(|e| ApiError::Internal(format!("push collection key: {e}")))?;
-    let collection =
-        QualifiedCollection::from_stored(database_id, PUSH_DEVICES_COLLECTION.to_string())
-            .map_err(|e| ApiError::Internal(format!("push qualified collection: {e}")))?;
-    let plan = PhysicalPlan::Document(DocumentOp::PointPut {
-        collection,
-        document_id: doc_key.clone(),
-        value: encoded,
-        surrogate: Surrogate::ZERO,
-        pk_bytes: doc_key.into_bytes(),
-        returning: None,
-        rls_filters: Vec::new(),
-        rls_write_check: RlsWriteCheck::NoPolicyApplies,
-        resolved_sum_targets: Vec::new(),
-        valid_time: ValidTimeChange::default(),
-        expected_version: None,
-    });
-    let task = SystemTask::new(SystemReason::AdmittedContinuation, tenant_id, key, plan);
-    let resp = dispatch_internal_sink(
+    internal_point_put(
         &state.shared,
-        task,
-        StatementDeadline::after(INTERNAL_TIMEOUT),
+        database_id,
+        tenant_id,
+        PUSH_DEVICES_COLLECTION,
+        doc_key,
+        encoded,
+        "upsert push device",
     )
     .await
     .map_err(|e| ApiError::Internal(format!("upsert push device: {e}")))?;
-    if resp.status != Status::Ok {
-        return Err(ApiError::Internal(format!(
-            "upsert push device failed with status {:?}",
-            resp.status
-        )));
-    }
 
     Ok(Json(RegisterDeviceResponse {
         device_id,
@@ -169,49 +147,38 @@ pub async fn delete_device(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (identity, _auth_ctx) =
+    let (identity, auth_ctx) =
         resolve_auth(&headers, &state, &peer.to_string(), transport.security()).await?;
+    let user_id = auth_ctx.id.trim();
+    if user_id.is_empty() {
+        return Err(ApiError::Unauthorized(
+            "missing authenticated principal id".into(),
+        ));
+    }
     let trimmed = device_id.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_DEVICE_ID_LEN {
         return Err(ApiError::BadRequest(format!(
             "device_id length must be 1..={MAX_DEVICE_ID_LEN}"
         )));
     }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(
+            "device_id must not contain control characters".into(),
+        ));
+    }
     let database_id = identity_database(&identity);
     let tenant_id = identity.tenant_id;
-    let doc_key = device_doc_key(&identity.username, trimmed);
-    let key = CollectionKey::from_qualified_str(database_id, PUSH_DEVICES_COLLECTION)
-        .map_err(|e| ApiError::Internal(format!("push collection key: {e}")))?;
-    let collection =
-        QualifiedCollection::from_stored(database_id, PUSH_DEVICES_COLLECTION.to_string())
-            .map_err(|e| ApiError::Internal(format!("push qualified collection: {e}")))?;
-    let plan = PhysicalPlan::Document(DocumentOp::PointDelete {
-        collection,
-        document_id: doc_key.clone(),
-        surrogate: None,
-        pk_bytes: doc_key.into_bytes(),
-        returning: None,
-        rls_filters: Vec::new(),
-        rls_write_check: RlsWriteCheck::NoPolicyApplies,
-        resolved_sum_targets: Vec::new(),
-    });
-    let task = SystemTask::new(SystemReason::AdmittedContinuation, tenant_id, key, plan);
-    let resp = dispatch_internal_sink(
+    let doc_key = device_doc_key(user_id, trimmed);
+    let deleted = internal_point_delete(
         &state.shared,
-        task,
-        StatementDeadline::after(INTERNAL_TIMEOUT),
+        database_id,
+        tenant_id,
+        PUSH_DEVICES_COLLECTION,
+        &doc_key,
+        "delete push device",
     )
     .await
     .map_err(|e| ApiError::Internal(format!("delete push device: {e}")))?;
-    let deleted = match resp.status {
-        Status::Ok => true,
-        Status::NotFound => false,
-        other => {
-            return Err(ApiError::Internal(format!(
-                "delete push device failed with status {other:?}"
-            )));
-        }
-    };
     Ok(Json(DeleteDeviceResponse { deleted }))
 }
 
@@ -307,7 +274,7 @@ pub async fn test_push(
     let tenant_id = identity.tenant_id;
 
     let token = if let Some(tok) = req.token.as_deref().filter(|s| !s.trim().is_empty()) {
-        tok.to_string()
+        tok.trim().to_string()
     } else if let Some(uid) = req.user_id.as_deref().filter(|s| !s.trim().is_empty()) {
         let devs = fetch_active_devices_for_users(
             &state.shared,
@@ -353,7 +320,14 @@ pub async fn test_push(
         )
         .await
         .map_err(|e| ApiError::Internal(format!("oauth2 token refresh failed: {e}")))?;
-    let client = FcmClient::new(Arc::clone(state.shared.remote_sources.egress()))
+    let map_send_err = |e: PushError| match e {
+        PushError::InvalidPayload { .. } => ApiError::BadRequest(e.to_string()),
+        other => ApiError::Internal(format!("fcm send failed: {other}")),
+    };
+    let client = state
+        .shared
+        .fcm_oauth_cache
+        .fcm_client()
         .map_err(|e| ApiError::Internal(format!("fcm client init failed: {e}")))?;
     let send_req = FcmSendRequest {
         target: FcmTarget::Token(token),
@@ -366,10 +340,32 @@ pub async fn test_push(
         collapse_key: None,
         ttl_secs: None,
     };
-    let outcome = client
+    let mut outcome = client
         .send(&provider.project_id, &access_token, &send_req)
         .await
-        .map_err(|e| ApiError::Internal(format!("fcm send failed: {e}")))?;
+        .map_err(map_send_err)?;
+    if matches!(outcome, DeliveryOutcome::AuthExpired) {
+        state
+            .shared
+            .fcm_oauth_cache
+            .invalidate(database_id, tenant_id.as_u64());
+        let fresh = state
+            .shared
+            .fcm_oauth_cache
+            .get_token(
+                database_id,
+                tenant_id.as_u64(),
+                &pem,
+                &provider.private_key_id,
+                &provider.client_email,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("oauth2 token refresh failed: {e}")))?;
+        outcome = client
+            .send(&provider.project_id, &fresh, &send_req)
+            .await
+            .map_err(map_send_err)?;
+    }
     let key = PushProviderKey::fcm(database_id, tenant_id.as_u64());
     let (status, fcm_message_id, error_code) = match outcome {
         DeliveryOutcome::Sent { message_id } => {

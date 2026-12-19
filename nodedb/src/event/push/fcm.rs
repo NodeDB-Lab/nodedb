@@ -152,14 +152,92 @@ fn validate_project_id(project_id: &str) -> Result<(), PushError> {
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
+        .as_secs();
+    parse_retry_after_value(raw, now_secs)
+}
+
+fn parse_retry_after_value(raw: &str, now_unix_secs: u64) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target_secs = parse_imf_fixdate_unix_secs(trimmed)?;
+    Some(Duration::from_secs(
+        target_secs.saturating_sub(now_unix_secs),
+    ))
+}
+
+/// Parse an RFC 9110 IMF-fixdate (e.g. `Sun, 06 Nov 1994 08:49:37 GMT`).
+fn parse_imf_fixdate_unix_secs(s: &str) -> Option<u64> {
+    let mut parts = s.split_ascii_whitespace();
+    let _dow = parts.next()?.strip_suffix(',')?;
+    let day_str = parts.next()?;
+    let mon_str = parts.next()?;
+    let year_str = parts.next()?;
+    let hms_str = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    if !(1..=2).contains(&day_str.len()) || year_str.len() != 4 || hms_str.len() != 8 {
+        return None;
+    }
+    let day: u32 = day_str.parse().ok()?;
+    let year: i64 = year_str.parse().ok()?;
+    let month: u32 = match mon_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if year < 1970 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let hms = hms_str.as_bytes();
+    if hms[2] != b':' || hms[5] != b':' {
+        return None;
+    }
+    let hour: u64 = hms_str[0..2].parse().ok()?;
+    let min: u64 = hms_str[3..5].parse().ok()?;
+    let sec: u64 = hms_str[6..8].parse().ok()?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
 #[derive(Deserialize)]

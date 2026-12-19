@@ -3,7 +3,7 @@
 //! Google OAuth2 RS256 JWT assertion builder and single-flight access token cache.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -21,7 +21,11 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use super::error::PushError;
+use super::fcm::{FCM_CLIENT_OPTIONS, FcmClient};
 use super::secret::GOOGLE_OAUTH_TOKEN_URI;
+use crate::control::security::egress::{
+    EgressFault, EgressPolicy, SystemLookup, classify as egress_classify, egress_client,
+};
 
 const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 const JWT_LIFETIME_SECS: i64 = 3600;
@@ -93,27 +97,35 @@ struct CacheState {
     refresh_locks: HashMap<ScopeKey, Arc<AsyncMutex<()>>>,
 }
 
-/// Per-`(DatabaseId, tenant_id)` OAuth2 token cache with single-flight refresh.
+/// Per-`(DatabaseId, tenant_id)` OAuth2 token cache with single-flight refresh
+/// and a lazily initialized shared [`FcmClient`] pool.
 pub struct FcmOAuthCache {
     state: RwLock<CacheState>,
     token_endpoint: String,
     http: reqwest::Client,
-}
-
-impl Default for FcmOAuthCache {
-    fn default() -> Self {
-        Self::new()
-    }
+    egress_policy: Option<Arc<EgressPolicy>>,
+    fcm_client: OnceLock<Arc<FcmClient>>,
 }
 
 impl FcmOAuthCache {
-    /// Production cache targeting the hardcoded [`GOOGLE_OAUTH_TOKEN_URI`].
-    pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self::with_token_endpoint(GOOGLE_OAUTH_TOKEN_URI.to_string(), http)
+    /// Production cache targeting the hardcoded [`GOOGLE_OAUTH_TOKEN_URI`] with
+    /// egress policy enforcement, zero redirects, and bounded timeouts.
+    pub fn new(egress_policy: Arc<EgressPolicy>) -> Result<Self, PushError> {
+        let http = egress_client(
+            Arc::clone(&egress_policy),
+            Arc::new(SystemLookup),
+            FCM_CLIENT_OPTIONS,
+        )
+        .map_err(|e| PushError::ClientInit {
+            detail: format!("oauth2 http client init failed: {e}"),
+        })?;
+        Ok(Self {
+            state: RwLock::new(CacheState::default()),
+            token_endpoint: GOOGLE_OAUTH_TOKEN_URI.to_string(),
+            http,
+            egress_policy: Some(egress_policy),
+            fcm_client: OnceLock::new(),
+        })
     }
 
     /// Construct with an explicit token endpoint (for unit tests).
@@ -122,7 +134,25 @@ impl FcmOAuthCache {
             state: RwLock::new(CacheState::default()),
             token_endpoint,
             http,
+            egress_policy: None,
+            fcm_client: OnceLock::new(),
         }
+    }
+
+    /// Return the shared pooled [`FcmClient`] bound to this cache's egress policy.
+    pub fn fcm_client(&self) -> Result<Arc<FcmClient>, PushError> {
+        if let Some(client) = self.fcm_client.get() {
+            return Ok(Arc::clone(client));
+        }
+        let policy = self
+            .egress_policy
+            .as_ref()
+            .ok_or_else(|| PushError::ClientInit {
+                detail: "egress policy is not configured for FcmOAuthCache".to_string(),
+            })?;
+        let client = Arc::new(FcmClient::new(Arc::clone(policy))?);
+        let _ = self.fcm_client.set(Arc::clone(&client));
+        Ok(self.fcm_client.get().map(Arc::clone).unwrap_or(client))
     }
 
     /// Invalidate the cached token for `(database_id, tenant_id)` and bump its
@@ -177,31 +207,56 @@ impl FcmOAuthCache {
         };
         let _guard = lock.lock().await;
 
-        // Re-check and snapshot epochs after acquiring the single-flight lock.
+        let result = self
+            .refresh_locked(&key, private_key_pem, private_key_id, client_email)
+            .await;
+        drop(_guard);
+        drop(lock);
+        self.prune_refresh_lock(&key);
+        result
+    }
+
+    async fn refresh_locked(
+        &self,
+        key: &ScopeKey,
+        private_key_pem: &str,
+        private_key_id: &str,
+        client_email: &str,
+    ) -> Result<Zeroizing<String>, PushError> {
         let (global_epoch, scope_epoch) = {
             let state = self.state.read();
-            if let Some(tok) = Self::fresh_from_state(&state, &key) {
+            if let Some(tok) = Self::fresh_from_state(&state, key) {
                 return Ok(tok);
             }
             (
                 state.global_epoch,
-                state.scope_epochs.get(&key).copied().unwrap_or(0),
+                state.scope_epochs.get(key).copied().unwrap_or(0),
             )
         };
 
+        if let Some(policy) = &self.egress_policy {
+            policy.check_url(&self.token_endpoint)?;
+        }
+
         let now = chrono::Utc::now().timestamp();
-        let jwt = Zeroizing::new(build_rs256_jwt(
-            private_key_pem,
-            private_key_id,
-            client_email,
-            &self.token_endpoint,
-            now,
-        )?);
+        let pem_owned = Zeroizing::new(private_key_pem.to_owned());
+        let kid_owned = private_key_id.to_owned();
+        let email_owned = client_email.to_owned();
+        let aud_owned = self.token_endpoint.clone();
+        let jwt = tokio::task::spawn_blocking(move || {
+            build_rs256_jwt(&pem_owned, &kid_owned, &email_owned, &aud_owned, now)
+        })
+        .await
+        .map_err(|e| PushError::JwtSign {
+            detail: format!("jwt signing task failed: {e}"),
+        })??;
+        let jwt = Zeroizing::new(jwt);
+
         let form_body = Zeroizing::new(format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={}",
             jwt.as_str()
         ));
-        let resp = self
+        let resp = match self
             .http
             .post(&self.token_endpoint)
             .header(
@@ -211,9 +266,17 @@ impl FcmOAuthCache {
             .body(form_body.as_str().to_owned())
             .send()
             .await
-            .map_err(|e| PushError::TokenExchange {
-                detail: e.to_string(),
-            })?;
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                return Err(match egress_classify(&err) {
+                    EgressFault::Refused(egress_err) => PushError::Egress(egress_err),
+                    _ => PushError::TokenExchange {
+                        detail: err.to_string(),
+                    },
+                });
+            }
+        };
         let status = resp.status();
         let raw_bytes = Zeroizing::new(
             resp.bytes()
@@ -242,10 +305,10 @@ impl FcmOAuthCache {
         let refresh_after = ttl.saturating_sub(REFRESH_SKEW);
         let token = Zeroizing::new(parsed.access_token);
         let mut state = self.state.write();
-        let cur_scope_epoch = state.scope_epochs.get(&key).copied().unwrap_or(0);
+        let cur_scope_epoch = state.scope_epochs.get(key).copied().unwrap_or(0);
         if state.global_epoch == global_epoch && cur_scope_epoch == scope_epoch {
             state.tokens.insert(
-                key,
+                *key,
                 CachedToken {
                     access_token: token.clone(),
                     refresh_at: Instant::now() + refresh_after,
@@ -253,6 +316,17 @@ impl FcmOAuthCache {
             );
         }
         Ok(token)
+    }
+
+    fn prune_refresh_lock(&self, key: &ScopeKey) {
+        let mut state = self.state.write();
+        if state
+            .refresh_locks
+            .get(key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            state.refresh_locks.remove(key);
+        }
     }
 
     fn cached_if_fresh(&self, key: &ScopeKey) -> Option<Zeroizing<String>> {
@@ -270,171 +344,5 @@ impl FcmOAuthCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rsa::PublicKey;
-    use rsa::pkcs1v15::{Signature, VerifyingKey};
-    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-    use rsa::signature::Verifier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    fn test_keypair() -> (String, PublicKey) {
-        let mut rng = getrandom::SysRng;
-        let priv_key = PrivateKey::new(&mut rng, 1024).expect("keygen");
-        let pub_key = PublicKey::from(&priv_key);
-        let pem = priv_key
-            .to_pkcs8_pem(LineEnding::LF)
-            .expect("encode")
-            .to_string();
-        (pem, pub_key)
-    }
-
-    #[test]
-    fn rs256_jwt_verifies_with_public_key() {
-        let (pem, pub_key) = test_keypair();
-        let jwt = build_rs256_jwt(
-            &pem,
-            "kid-1",
-            "fcm@demo.iam.gserviceaccount.com",
-            GOOGLE_OAUTH_TOKEN_URI,
-            1_700_000_000,
-        )
-        .expect("jwt");
-        let parts: Vec<&str> = jwt.split('.').collect();
-        assert_eq!(parts.len(), 3);
-        let signing_input = format!("{}.{}", parts[0], parts[1]);
-        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).expect("sig b64");
-        let sig = Signature::try_from(sig_bytes.as_slice()).expect("sig parse");
-        let verifying_key = VerifyingKey::<Sha256>::new(pub_key);
-        verifying_key
-            .verify(signing_input.as_bytes(), &sig)
-            .expect("signature verifies");
-    }
-
-    async fn spawn_mock_oauth_server(
-        hits: Arc<AtomicUsize>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let body = format!(r#"{{"access_token":"tok-{n}","expires_in":3600}}"#);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
-        (format!("http://{addr}/token"), handle)
-    }
-
-    #[tokio::test]
-    async fn single_flight_caches_and_invalidate_refreshes() {
-        let (pem, _) = test_keypair();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (url, server) = spawn_mock_oauth_server(Arc::clone(&hits)).await;
-        let cache = Arc::new(FcmOAuthCache::with_token_endpoint(
-            url,
-            reqwest::Client::new(),
-        ));
-        let db = DatabaseId::new(1);
-
-        let mut tasks = Vec::new();
-        for _ in 0..8 {
-            let c = Arc::clone(&cache);
-            let p = pem.clone();
-            tasks.push(tokio::spawn(async move {
-                c.get_token(db, 42, &p, "kid-1", "fcm@demo.iam.gserviceaccount.com")
-                    .await
-                    .expect("token")
-            }));
-        }
-        for t in tasks {
-            let tok = t.await.expect("join");
-            assert_eq!(tok.as_str(), "tok-1");
-        }
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        cache.invalidate(db, 42);
-        let tok2 = cache
-            .get_token(db, 42, &pem, "kid-1", "fcm@demo.iam.gserviceaccount.com")
-            .await
-            .expect("refresh");
-        assert_eq!(tok2.as_str(), "tok-2");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn invalidate_during_inflight_refresh_skips_caching_stale_token() {
-        let (pem, _) = test_keypair();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let hits_srv = Arc::clone(&hits);
-        let started_srv = Arc::clone(&started);
-        let release_srv = Arc::clone(&release);
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                if n == 1 {
-                    started_srv.notify_one();
-                    release_srv.notified().await;
-                }
-                let body = format!(r#"{{"access_token":"tok-{n}","expires_in":3600}}"#);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let cache = Arc::new(FcmOAuthCache::with_token_endpoint(
-            format!("http://{addr}/token"),
-            reqwest::Client::new(),
-        ));
-        let db = DatabaseId::new(1);
-        let c = Arc::clone(&cache);
-        let p = pem.clone();
-        let inflight = tokio::spawn(async move {
-            c.get_token(db, 42, &p, "kid-1", "fcm@demo.iam.gserviceaccount.com")
-                .await
-                .expect("inflight token")
-        });
-
-        started.notified().await;
-        cache.invalidate(db, 42);
-        release.notify_one();
-
-        let tok1 = inflight.await.expect("join");
-        assert_eq!(tok1.as_str(), "tok-1");
-
-        // The invalidated in-flight response must not have repopulated the cache.
-        let tok2 = cache
-            .get_token(db, 42, &pem, "kid-1", "fcm@demo.iam.gserviceaccount.com")
-            .await
-            .expect("fresh token");
-        assert_eq!(tok2.as_str(), "tok-2");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        server.abort();
-    }
-}
+#[path = "oauth_tests.rs"]
+mod tests;

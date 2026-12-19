@@ -98,7 +98,13 @@ pub(crate) fn validate_register_device(req: &RegisterDeviceRequest) -> Result<()
             "device_id length must be 1..={MAX_DEVICE_ID_LEN}"
         )));
     }
-    if req.fcm_token.trim().is_empty() || req.fcm_token.len() > MAX_TOKEN_LEN {
+    if device_id.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(
+            "device_id must not contain control characters".into(),
+        ));
+    }
+    let fcm_token = req.fcm_token.trim();
+    if fcm_token.is_empty() || fcm_token.len() > MAX_TOKEN_LEN {
         return Err(ApiError::BadRequest(format!(
             "fcm_token length must be 1..={MAX_TOKEN_LEN}"
         )));
