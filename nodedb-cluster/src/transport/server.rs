@@ -102,7 +102,10 @@ fn peer_leaf_cert_der(conn: &quinn::Connection) -> Option<Vec<u8>> {
 
 /// How long a peer that finished the QUIC handshake may take to open the
 /// wire-version stream and finish the version exchange.
+#[cfg(not(test))]
 const VERSION_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const VERSION_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Handle all bidi streams on a single connection.
 ///
@@ -707,6 +710,76 @@ mod tests {
         let resp = victim.append_entries(1, append).await.unwrap();
         assert!(resp.success);
         assert_eq!(resp.term, 7);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), serve_task).await;
+    }
+
+    /// A peer that finishes the QUIC handshake and opens no stream, or opens
+    /// the version stream and sends nothing, is closed.
+    #[tokio::test]
+    async fn a_connection_that_never_finishes_the_version_handshake_is_closed() {
+        use std::sync::RwLock as StdRwLock;
+        use std::time::Duration;
+
+        use crate::topology::{ClusterTopology, NodeInfo, NodeState};
+        use crate::transport::client::NexarTransport;
+        use crate::transport::config::{generate_node_credentials, issue_leaf_for_sans};
+        use crate::transport::credentials::TransportCredentials;
+
+        let (ca, server_creds) = generate_node_credentials("nodedb").unwrap();
+        let mut client_creds = issue_leaf_for_sans(&ca, &["nodedb"]).unwrap();
+        client_creds.cluster_secret = server_creds.cluster_secret;
+        let server_pin = server_creds.spki_pin;
+        let client_pin = client_creds.spki_pin;
+
+        let server = Arc::new(
+            NexarTransport::new(
+                1,
+                "127.0.0.1:0".parse().unwrap(),
+                TransportCredentials::Mtls(server_creds),
+            )
+            .unwrap(),
+        );
+        let client = Arc::new(
+            NexarTransport::new(
+                2,
+                "127.0.0.1:0".parse().unwrap(),
+                TransportCredentials::Mtls(client_creds),
+            )
+            .unwrap(),
+        );
+        let mut topo = ClusterTopology::new();
+        for (id, pin) in [(1, server_pin), (2, client_pin)] {
+            topo.add_node(
+                NodeInfo::new(id, "127.0.0.1:0".parse().unwrap(), NodeState::Active)
+                    .with_spki_pin(Some(pin)),
+            );
+        }
+        let shared_topo = Arc::new(StdRwLock::new(topo));
+        server.install_identity_topology(shared_topo.clone());
+        client.install_identity_topology(shared_topo);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv = Arc::clone(&server);
+        let serve_task = tokio::spawn(async move {
+            let _ = srv.serve(Arc::new(StubRpcHandler), shutdown_rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // No stream at all.
+        let silent = client.connect_raw(server.local_addr()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), silent.closed())
+            .await
+            .expect("the server must close a connection that opens no stream");
+
+        // A version stream that stays empty. The stream is opened and held.
+        let stalled = client.connect_raw(server.local_addr()).await.unwrap();
+        let (mut stalled_send, _stalled_recv) = stalled.open_bi().await.unwrap();
+        stalled_send.write_all(&[0]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), stalled.closed())
+            .await
+            .expect("the server must close a connection that stalls the version exchange");
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(1), serve_task).await;
