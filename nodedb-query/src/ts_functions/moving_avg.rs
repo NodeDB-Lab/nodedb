@@ -49,12 +49,14 @@ pub fn ts_moving_avg(values: &[f64], window: usize) -> Vec<Option<f64>> {
         let avg = match non_finite.window_value() {
             Some(v) => v,
             None => {
-                let total = if sum.is_finite() && comp.is_finite() {
-                    sum + comp
+                if sum.is_finite() && comp.is_finite() {
+                    (sum + comp) / window as f64
                 } else {
-                    sum
-                };
-                total / window as f64
+                    // The sum overflowed but the mean may not. Scale each
+                    // sample before it is added.
+                    let scale = window as f64;
+                    values[i + 1 - window..=i].iter().map(|v| v / scale).sum()
+                }
             }
         };
         result.push(Some(avg));
@@ -204,7 +206,7 @@ mod tests {
     fn recovers_after_finite_overflow() {
         let r = ts_moving_avg(&[f64::MAX, f64::MAX, 2.0, 4.0], 2);
         assert!(r[0].is_none());
-        assert_eq!(r[1], Some(f64::INFINITY));
+        assert_eq!(r[1], Some(f64::MAX));
         assert_eq!(r[2], Some(f64::MAX / 2.0));
         assert!((r[3].unwrap() - 3.0).abs() < 1e-12);
     }
