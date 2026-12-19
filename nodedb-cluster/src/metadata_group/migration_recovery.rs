@@ -264,12 +264,7 @@ fn is_target_reachable(
 ) -> bool {
     let target_node = match payload {
         MigrationCheckpointPayload::AddLearner { target_node, .. } => *target_node,
-        MigrationCheckpointPayload::CatchUp { target_node, .. } => {
-            if *target_node == 0 {
-                return true;
-            }
-            *target_node
-        }
+        MigrationCheckpointPayload::CatchUp { target_node, .. } => *target_node,
         MigrationCheckpointPayload::PromoteLearner { target_node, .. } => *target_node,
         MigrationCheckpointPayload::LeadershipTransfer {
             new_leader_node_id, ..
@@ -277,9 +272,10 @@ fn is_target_reachable(
         MigrationCheckpointPayload::Cutover {
             new_leader_node_id, ..
         } => *new_leader_node_id,
-        // CatchUp and Complete don't carry the target node directly in
-        // the payload — treat as reachable (recovery decision will be Resumed
-        // or CleanedUp respectively).
+        // `Complete` names no target node — treat as reachable (the recovery
+        // decision is `CleanedUp`). `CatchUp` carries its target node like
+        // the other phases: a row written without one does not load, and a
+        // target of 0 names no node, so it is unreachable.
         _ => return true,
     };
     let topo = topology.read().unwrap_or_else(|p| p.into_inner());
@@ -435,6 +431,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_catch_up_row_that_names_no_target_node_is_aborted() {
+        let (db, _dir) = temp_db();
+        let table = shared_table(Arc::clone(&db));
+        let id = Uuid::new_v4();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // A target of 0 names no node: it is unreachable, not a legacy marker
+        // that resumes.
+        let row = make_row(
+            id,
+            MigrationCheckpointPayload::CatchUp {
+                vshard_id: 3,
+                target_node: 0,
+                learner_log_index_at_add: 5,
+            },
+            0,
+            now_ms,
+        );
+        table.lock().unwrap().upsert(row).unwrap();
+        let proposer = RecordingProposer::new();
+        let decisions = recover_in_flight_migrations(
+            Arc::clone(&table),
+            empty_topology(),
+            proposer.clone(),
+            DEFAULT_ABORT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(decisions.len(), 1);
+        assert!(matches!(&decisions[0], RecoveryDecision::Aborted { .. }));
+    }
+
+    #[tokio::test]
     async fn reachable_migration_is_resumed() {
         let (db, _dir) = temp_db();
         let table = shared_table(Arc::clone(&db));
@@ -443,11 +475,20 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
+        let topology = empty_topology();
+        topology
+            .write()
+            .unwrap()
+            .add_node(crate::topology::NodeInfo::new(
+                7,
+                "127.0.0.1:7007".parse().unwrap(),
+                crate::topology::NodeState::Active,
+            ));
         let row = make_row(
             id,
             MigrationCheckpointPayload::CatchUp {
                 vshard_id: 3,
-                target_node: 0,
+                target_node: 7,
                 learner_log_index_at_add: 5,
             },
             0,
@@ -460,7 +501,7 @@ mod tests {
         let proposer = RecordingProposer::new();
         let decisions = recover_in_flight_migrations(
             Arc::clone(&table),
-            empty_topology(),
+            topology,
             proposer.clone(),
             DEFAULT_ABORT_TIMEOUT,
         )
