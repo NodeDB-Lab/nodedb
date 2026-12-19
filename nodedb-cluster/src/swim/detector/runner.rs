@@ -131,20 +131,24 @@ impl FailureDetector {
         outcome
     }
 
+    /// Apply `update`, then arm or cancel the member's suspicion timer.
+    ///
+    /// The suspicion table locks before the membership changes and stays
+    /// locked until the timer follows it. `on_tick` and `on_incoming` run
+    /// concurrently, so without this a `Suspect` could apply, an `Alive` for
+    /// the same member could apply and cancel nothing, and the first would
+    /// then arm a timer for a member that is already alive again.
     async fn apply_and_sync_suspicion(&self, update: &MemberUpdate) -> MergeOutcome {
+        let mut suspicion = self.suspicion.lock().await;
         let outcome = self.apply_and_notify(update);
         if matches!(outcome, MergeOutcome::Insert | MergeOutcome::Apply) {
             match update.state {
                 MemberState::Suspect => {
                     let size = self.membership.len();
-                    let now = Instant::now();
-                    self.suspicion
-                        .lock()
-                        .await
-                        .arm(update.node_id.clone(), now, &self.cfg, size);
+                    suspicion.arm(update.node_id.clone(), Instant::now(), &self.cfg, size);
                 }
                 MemberState::Alive | MemberState::Dead | MemberState::Left => {
-                    self.suspicion.lock().await.cancel(&update.node_id);
+                    suspicion.cancel(&update.node_id);
                 }
             }
         }
@@ -279,9 +283,19 @@ impl FailureDetector {
     async fn on_tick(&self) {
         // Expire suspect members that have waited out their timeout.
         let now = Instant::now();
-        let expired = self.suspicion.lock().await.drain_expired(now);
-        for node_id in expired {
-            if let Some(member) = self.membership.get(&node_id) {
+        // The lock stays held while the expiries apply, so an `Alive` cannot
+        // slip in between the drain and the promotion.
+        {
+            let mut suspicion = self.suspicion.lock().await;
+            for node_id in suspicion.drain_expired(now) {
+                // Only a member still `Suspect` is promoted. A timer that
+                // outlived its suspicion must not kill a live node.
+                let Some(member) = self.membership.get(&node_id) else {
+                    continue;
+                };
+                if member.state != MemberState::Suspect {
+                    continue;
+                }
                 let dead_update = MemberUpdate {
                     node_id: node_id.clone(),
                     addr: member.addr.to_string(),
@@ -1037,6 +1051,44 @@ mod tests {
             0,
             "Alive apply must cancel the suspicion timer"
         );
+
+        let _ = sd_a.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(100), h_a).await;
+    }
+
+    /// A timer that outlived its suspicion must not promote a live member to
+    /// Dead: `Suspect` -> `Alive` -> timer expiry leaves the node alive.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_timer_leaves_a_member_that_is_alive_again() {
+        let fab = TransportFabric::new();
+        let (det_a, sd_a, h_a) = spawn_node(&fab, "a", 7135, &[]).await;
+        let c = NodeId::try_new("c").expect("test fixture");
+
+        // `c` is Suspect@1, then Alive@2 refutes it.
+        for (state, incarnation) in [(MemberState::Suspect, 1), (MemberState::Alive, 2)] {
+            det_a
+                .apply_and_sync_suspicion(&MemberUpdate {
+                    node_id: c.clone(),
+                    addr: addr(7137).to_string(),
+                    state,
+                    incarnation: Incarnation::new(incarnation),
+                })
+                .await;
+        }
+        assert_eq!(det_a.suspicion.lock().await.len(), 0);
+
+        // The lost race: a timer is armed for the member after it went Alive.
+        det_a
+            .suspicion
+            .lock()
+            .await
+            .arm(c.clone(), Instant::now(), &cfg(), 3);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        det_a.on_tick().await;
+
+        let member = det_a.membership.get(&c).expect("c is a member");
+        assert_eq!(member.state, MemberState::Alive, "expiry must not kill c");
+        assert_eq!(member.incarnation, Incarnation::new(2));
 
         let _ = sd_a.send(true);
         let _ = tokio::time::timeout(Duration::from_millis(100), h_a).await;
