@@ -5,6 +5,8 @@
 use std::future::IntoFuture;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::{debug, info, warn};
@@ -20,6 +22,34 @@ use super::transport::NexarTransport;
 
 const MAX_PENDING_HANDSHAKES: usize = 128;
 
+/// How long one inbound handshake may hold a pending-handshake slot. A peer
+/// that sends one QUIC Initial packet and goes quiet frees its slot after
+/// this, not after Quinn's idle timeout.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The refusal `warn!` prints at most once per this many seconds.
+const REFUSAL_WARN_INTERVAL_SECS: u64 = 10;
+
+/// When the refusal warning last printed, in seconds since the epoch.
+static LAST_REFUSAL_WARN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a refusal warning is due: the first one, and then one per
+/// interval. A stream of refusals under a handshake flood prints one line per
+/// interval, not one per packet.
+fn refusal_warning_due(last: &AtomicU64, now_secs: u64) -> bool {
+    let previous = last.load(Ordering::Relaxed);
+    now_secs.saturating_sub(previous) >= REFUSAL_WARN_INTERVAL_SECS
+        && last
+            .compare_exchange(previous, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 async fn drive_incoming<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
     incoming: quinn::Incoming,
     permit: OwnedSemaphorePermit,
@@ -34,6 +64,7 @@ async fn drive_incoming<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
         return;
     }
     let mut handshake = pin!(incoming.into_future());
+    let mut deadline = pin!(tokio::time::sleep(HANDSHAKE_TIMEOUT));
     let conn = loop {
         tokio::select! {
             biased;
@@ -41,6 +72,10 @@ async fn drive_incoming<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
                 if changed.is_err() || *shutdown.borrow() {
                     return;
                 }
+            }
+            () = &mut deadline => {
+                debug!(%peer, "raft handshake timed out");
+                return;
             }
             res = &mut handshake => match res {
                 Ok(conn) => break conn,
@@ -99,10 +134,12 @@ impl NexarTransport {
                     match result {
                         Ok(incoming) => {
                             let Ok(permit) = Arc::clone(&handshake_slots).try_acquire_owned() else {
-                                warn!(
-                                    peer = %incoming.remote_address(),
-                                    "raft accept: pending handshake limit reached; refusing connection"
-                                );
+                                if refusal_warning_due(&LAST_REFUSAL_WARN, now_secs()) {
+                                    warn!(
+                                        peer = %incoming.remote_address(),
+                                        "raft accept: pending handshake limit reached; refusing connection"
+                                    );
+                                }
                                 incoming.refuse();
                                 continue;
                             };
@@ -131,5 +168,25 @@ impl NexarTransport {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_warning_prints_once_per_interval() {
+        let last = AtomicU64::new(0);
+        assert!(refusal_warning_due(&last, 1_000));
+        assert!(!refusal_warning_due(&last, 1_000));
+        assert!(!refusal_warning_due(
+            &last,
+            1_000 + REFUSAL_WARN_INTERVAL_SECS - 1
+        ));
+        assert!(refusal_warning_due(
+            &last,
+            1_000 + REFUSAL_WARN_INTERVAL_SECS
+        ));
     }
 }
