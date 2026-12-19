@@ -22,6 +22,7 @@ use crate::event::scheduler::types::{MissedPolicy, ScheduleDef, ScheduleScope};
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
+use super::super::create_propose::{Created, propose_if_free};
 
 /// Parsed `CREATE SCHEDULE` request.
 ///
@@ -66,18 +67,20 @@ pub async fn create_schedule(
         std::borrow::Cow::Borrowed(s)
     })?;
 
-    // Check for duplicate. This block's own CREATE and DROP count.
-    if exists_in_block(
-        &RowKey::Schedule(database_id.as_u64(), tenant_id, name),
-        state
-            .schedule_registry
-            .get(database_id, tenant_id, name)
-            .is_some(),
-    ) {
-        return Err(DdlError::new(
-            "42710",
-            format!("schedule '{name}' already exists"),
-        ));
+    // The duplicate check runs again under the DDL preparation lock, so two
+    // concurrent creates of one schedule cannot both commit.
+    let duplicate = || DdlError::new("42710", format!("schedule '{name}' already exists"));
+    let schedule_exists = || {
+        exists_in_block(
+            &RowKey::Schedule(database_id.as_u64(), tenant_id, name),
+            state
+                .schedule_registry
+                .get(database_id, tenant_id, name)
+                .is_some(),
+        )
+    };
+    if schedule_exists() {
+        return Err(duplicate());
     }
 
     let now = std::time::SystemTime::now()
@@ -112,7 +115,9 @@ pub async fn create_schedule(
     };
 
     let entry = crate::control::catalog_entry::CatalogEntry::PutSchedule(Box::new(def.clone()));
-    super::super::super::catalog::propose_and_apply_async(state, &entry).await?;
+    if propose_if_free(state, entry, || Ok(schedule_exists())).await? == Created::Taken {
+        return Err(duplicate());
+    }
 
     // Definition notice for the tenant admins' Lite sessions.
     super::super::system_notice::SystemNotice {

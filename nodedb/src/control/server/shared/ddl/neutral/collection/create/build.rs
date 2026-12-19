@@ -18,7 +18,6 @@
 //! the dropped-row purge in `purge_dropped`, and post-create side effects in
 //! [`build_post_create`].
 
-use crate::control::server::shared::ddl::catalog::propose_batch_and_apply_async;
 use nodedb_types::DatabaseId;
 
 use crate::control::propose_outcome::ProposeOutcome;
@@ -36,6 +35,7 @@ use super::super::enforcement::{
 use super::engine_option::validate_engine_name;
 use super::request::CreateCollectionRequest;
 
+use super::super::super::create_propose::{Created, propose_batch_if_free};
 use super::build_flags::{
     authorize_dropped_collection_replace, declare_hash_chain_columns, err, resolve_crdt_flag,
     validate_balanced_storage, validate_crdt_signing_storage, validate_name,
@@ -379,6 +379,8 @@ pub async fn build_and_persist(
 
     // The apply of a new incarnation clears the name's storage before the
     // engine registers, on every node, this one included.
+    // A plain create checks the name again under the DDL preparation lock, so
+    // a create that committed after the check above is refused, not replaced.
     // The collection and the sequences its defaults read commit together.
     // `CREATE ... IF NOT EXISTS` emits `PutCollectionIfAbsent` so a concurrent
     // create before COMMIT is absorbed without overwriting its schema. A plain
@@ -391,7 +393,22 @@ pub async fn build_and_persist(
     };
     let mut entries = vec![collection_entry];
     entries.extend(sequences);
-    let outcome = propose_batch_and_apply_async(state, entries).await?;
+    let outcome = if if_not_exists && !replacing_dropped {
+        propose_batch_and_apply_async(state, entries).await?
+    } else {
+        let created = propose_batch_if_free(state, entries, || {
+            Ok(catalog
+                .get_collection(database_id, tenant_id.as_u64(), name)
+                .map_err(|error| DdlError::from_error(&error))?
+                .is_some_and(|existing| existing.is_active))
+        })
+        .await?;
+        let Created::Proposed(outcome) = created else {
+            let label = variant.label;
+            return Err(err("42P07", format!("{label} '{name}' already exists")));
+        };
+        outcome
+    };
     if matches!(outcome, ProposeOutcome::Buffered) && !if_not_exists && !replacing_dropped {
         crate::control::server::shared::session::ddl_buffer::mark_collection_create_must_be_absent(
             database_id,

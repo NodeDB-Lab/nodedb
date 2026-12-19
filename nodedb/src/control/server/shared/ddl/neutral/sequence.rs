@@ -19,6 +19,7 @@ use crate::types::DatabaseId;
 
 use super::super::catalog::propose_and_apply_async;
 use super::super::result::{DdlError, DdlResult};
+use super::create_propose::{Created, propose_if_free};
 
 /// A `CREATE SEQUENCE` request. Fields mirror the typed
 /// `CollectionStmt::CreateSequence` AST variant.
@@ -136,15 +137,25 @@ pub async fn create_sequence(
     def.validate()
         .map_err(|e| DdlError::new("42P17", e.to_string()))?;
 
+    let already_exists =
+        |name: &str| DdlError::new("42P07", format!("sequence \"{name}\" already exists"));
     if state.sequence_registry.exists(db, tenant_id, &def.name) {
-        return Err(DdlError::new(
-            "42P07",
-            format!("sequence \"{}\" already exists", def.name),
-        ));
+        return Err(already_exists(&def.name));
     }
 
+    let name = def.name.clone();
     let entry = crate::control::catalog_entry::CatalogEntry::PutSequence(Box::new(def));
-    propose_and_apply_async(state, &entry).await?;
+    let created = propose_if_free(state, entry, || {
+        Ok(state.sequence_registry.exists(db, tenant_id, &name))
+    })
+    .await?;
+    if created == Created::Taken {
+        return if req.if_not_exists {
+            Ok(status("CREATE SEQUENCE"))
+        } else {
+            Err(already_exists(&name))
+        };
+    }
 
     state.schema_version.bump();
 
