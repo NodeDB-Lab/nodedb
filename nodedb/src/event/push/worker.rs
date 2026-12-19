@@ -36,6 +36,8 @@ pub const MAX_BACKOFF_MS: u64 = 60_000;
 pub const RETRY_POLL_INTERVAL_MS: u64 = 500;
 /// Maximum due entries drained per retry loop tick.
 pub const RETRY_BATCH_SIZE: usize = 64;
+/// Lease duration while a retry entry is being dispatched.
+pub const RETRY_LEASE_MS: u64 = 30_000;
 
 /// Resolved target for an outbox dispatch.
 #[derive(Debug, Clone)]
@@ -399,24 +401,42 @@ pub fn spawn_push_retry_loop(
                     }
                 }
                 _ = interval.tick() => {
-                    let Some(queues) = state.push_queues.get() else {
+                    if crate::event::cdc::sink_owner::sink_lease(
+                        &state,
+                        DatabaseId::new(1),
+                        super::store_ops::PUSH_OUTBOX_STREAM,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    let Some(queues) = state.push_queues.get().cloned() else {
                         continue;
                     };
                     let now_ms = now_unix_ms();
-                    let due = match queues.retry_queue.lock() {
-                        Ok(mut q) => match q.take_due(now_ms, RETRY_BATCH_SIZE) {
-                            Ok(entries) => entries,
-                            Err(e) => {
-                                warn!(error = %e, "failed to drain push retry queue");
-                                continue;
-                            }
-                        },
-                        Err(_) => continue,
+                    let due = match tokio::task::spawn_blocking(move || {
+                        let Ok(mut q) = queues.retry_queue.lock() else {
+                            return Ok(Vec::new());
+                        };
+                        q.peek_due_and_lease(now_ms, RETRY_LEASE_MS, RETRY_BATCH_SIZE)
+                    })
+                    .await
+                    {
+                        Ok(Ok(entries)) => entries,
+                        Ok(Err(e)) => {
+                            warn!(error = %e, "failed to lease due push retry entries");
+                            continue;
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "push retry peek_due_and_lease task failed");
+                            continue;
+                        }
                     };
                     for entry in due {
                         super::worker_retry::process_due_retry_entry(&state, entry, now_ms).await;
                     }
                 }
+
             }
         }
     })

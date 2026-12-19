@@ -165,6 +165,62 @@ impl PushRetryQueue {
         Ok(out)
     }
 
+    /// Return up to `max_batch` due entries while extending their
+    /// `next_attempt_at_ms` by `lease_ms` in redb without deleting them.
+    ///
+    /// If the process crashes before [`Self::ack_remove`] runs, the entries
+    /// become due again once the lease expires.
+    pub fn peek_due_and_lease(
+        &mut self,
+        now_ms: u64,
+        lease_ms: u64,
+        max_batch: usize,
+    ) -> crate::Result<Vec<PushQueueEntry>> {
+        if max_batch == 0 {
+            return Ok(Vec::new());
+        }
+        let due_keys: Vec<(u64, u64)> = self
+            .due_index
+            .iter()
+            .take_while(|(due_ms, _)| *due_ms <= now_ms)
+            .take(max_batch)
+            .copied()
+            .collect();
+        if due_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let new_due = now_ms.saturating_add(lease_ms);
+        let mut out = Vec::with_capacity(due_keys.len());
+        for (old_due, id) in due_keys {
+            let Some(mut updated) = self.entries.get(&id).cloned() else {
+                self.due_index.remove(&(old_due, id));
+                continue;
+            };
+            updated.next_attempt_at_ms = new_due;
+            if let Some(store) = &self.store {
+                store.put(id, &updated)?;
+            }
+            self.due_index.remove(&(old_due, id));
+            self.due_index.insert((new_due, id));
+            self.entries.insert(id, updated.clone());
+            out.push(updated);
+        }
+        Ok(out)
+    }
+
+    /// Delete a retry entry from redb and memory after a terminal outcome or
+    /// after a replacement attempt has been durably enqueued.
+    pub fn ack_remove(&mut self, entry_id: u64) -> crate::Result<()> {
+        if let Some(store) = &self.store {
+            store.remove_keys(&[entry_id])?;
+        }
+        if let Some(removed) = self.entries.remove(&entry_id) {
+            self.due_index
+                .remove(&(removed.next_attempt_at_ms, entry_id));
+        }
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -389,5 +445,45 @@ mod tests {
         let bytes = zerompk::to_msgpack_vec(&entry).expect("encode");
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("fcm_token"));
+    }
+
+    #[test]
+    fn retry_queue_lease_retains_across_reopen_and_ack_removes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = {
+            let mut q = PushRetryQueue::open(dir.path()).expect("open");
+            let id = q.enqueue(sample_entry("o1", "t1", 1000)).expect("enq");
+            let leased = q.peek_due_and_lease(1000, 5000, 10).expect("lease");
+            assert_eq!(leased.len(), 1);
+            assert_eq!(leased[0].entry_id, id);
+            assert_eq!(leased[0].next_attempt_at_ms, 6000);
+            // Still present while leased, not immediately due again.
+            assert_eq!(q.len(), 1);
+            assert!(
+                q.peek_due_and_lease(5999, 5000, 10)
+                    .expect("not due")
+                    .is_empty()
+            );
+            id
+        };
+        // Simulate crash before ack_remove: reopen sees the entry again.
+        let mut q = PushRetryQueue::open(dir.path()).expect("reopen");
+        assert_eq!(q.len(), 1);
+        assert!(
+            q.peek_due_and_lease(5999, 5000, 10)
+                .expect("not due")
+                .is_empty()
+        );
+        let re_leased = q
+            .peek_due_and_lease(6000, 5000, 10)
+            .expect("due after lease");
+        assert_eq!(re_leased.len(), 1);
+        assert_eq!(re_leased[0].entry_id, id);
+        // Acknowledge deletes cleanly from redb + memory.
+        q.ack_remove(id).expect("ack_remove");
+        assert!(q.is_empty());
+        drop(q);
+        let q = PushRetryQueue::open(dir.path()).expect("reopen after ack");
+        assert!(q.is_empty());
     }
 }
