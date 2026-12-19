@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
@@ -213,4 +214,34 @@ fn parse_priority_is_case_insensitive() {
     assert_eq!(parse_priority("normal"), PushPriority::Normal);
     assert_eq!(parse_priority("HIGH"), PushPriority::High);
     assert_eq!(parse_priority("unknown"), PushPriority::High);
+}
+
+#[tokio::test]
+async fn saturated_tenant_does_not_starve_other_tenant() {
+    let concurrency = PushConcurrency::new();
+    let mut held = Vec::new();
+    for _ in 0..TENANT_CONCURRENCY_LIMIT {
+        held.push(
+            concurrency
+                .acquire(1, 100)
+                .await
+                .expect("tenant 100 permit"),
+        );
+    }
+
+    // Tenant 100 is saturated; an extra waiter must block on its tenant semaphore
+    // rather than holding a global permit.
+    let waiter = tokio::time::timeout(Duration::from_millis(50), concurrency.acquire(1, 100)).await;
+    assert!(
+        waiter.is_err(),
+        "saturated tenant must block on tenant permit"
+    );
+
+    // Tenant 200 can still acquire a permit immediately.
+    let other = tokio::time::timeout(Duration::from_millis(50), concurrency.acquire(1, 200))
+        .await
+        .expect("tenant 200 should not starve")
+        .expect("tenant 200 permit");
+    drop(other);
+    drop(held);
 }

@@ -12,8 +12,8 @@ use crate::control::server::http::auth::ApiError;
 
 /// Maximum request body size for `POST /v1/push/devices`.
 pub const REGISTER_DEVICE_MAX_BYTES: usize = 8 * 1024;
-/// Maximum request body size for `PUT /v1/admin/push/fcm`.
-pub const PUT_PROVIDER_MAX_BYTES: usize = 64 * 1024;
+/// Maximum request body size for `PUT /v1/admin/push/fcm` (outer JSON envelope + escaping).
+pub const PUT_PROVIDER_MAX_BYTES: usize = 128 * 1024;
 /// Maximum request body size for `POST /v1/admin/push/test`.
 pub const TEST_PUSH_MAX_BYTES: usize = 16 * 1024;
 

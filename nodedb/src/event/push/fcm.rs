@@ -300,14 +300,13 @@ fn parse_error_info(body: &[u8]) -> ParsedErrorInfo {
                     fcm_error_code = detail.error_code;
                 }
             }
-            Some(BAD_REQUEST_TYPE) => {
+            Some(BAD_REQUEST_TYPE)
                 if detail
                     .field_violations
                     .iter()
-                    .any(|v| v.field.as_deref() == Some("message.token"))
-                {
-                    has_token_violation = true;
-                }
+                    .any(|v| v.field.as_deref() == Some("message.token")) =>
+            {
+                has_token_violation = true;
             }
             _ => {}
         }

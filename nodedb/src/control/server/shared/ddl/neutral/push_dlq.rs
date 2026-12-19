@@ -46,28 +46,59 @@ pub(crate) async fn replay_dlq_entries(
                 entry
             })
             .collect();
-        let enqueue_res = match queues.retry_queue.lock() {
-            Ok(mut rq) => rq.enqueue_batch(to_enqueue),
+        let inserted_ids = match queues.retry_queue.lock() {
+            Ok(mut rq) => match rq.enqueue_batch(to_enqueue) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    release_all(&claimed_ids);
+                    return Err(DdlError::internal(format!("re-enqueue push retry: {e}")));
+                }
+            },
             Err(_) => {
                 release_all(&claimed_ids);
                 return Err(DdlError::internal("push retry queue lock poisoned"));
             }
         };
-        if let Err(e) = enqueue_res {
-            release_all(&claimed_ids);
-            return Err(DdlError::internal(format!("re-enqueue push retry: {e}")));
-        }
+        let rollback_retry = || -> Result<(), DdlError> {
+            let mut rq = queues
+                .retry_queue
+                .lock()
+                .map_err(|_| DdlError::internal("push retry queue lock poisoned"))?;
+            rq.remove_batch(&inserted_ids)
+                .map_err(|e| DdlError::internal(e.to_string()))
+        };
         let resolve_res = match queues.dlq.lock() {
             Ok(mut dlq) => dlq.resolve_batch(&claimed_ids),
             Err(_) => {
-                release_all(&claimed_ids);
+                match rollback_retry() {
+                    Ok(()) => release_all(&claimed_ids),
+                    Err(rb_err) => {
+                        tracing::error!(
+                            error = %rb_err.message,
+                            ?claimed_ids,
+                            ?inserted_ids,
+                            "failed to roll back re-enqueued push retries after dlq lock poison; keeping claims held"
+                        );
+                    }
+                }
                 return Err(DdlError::internal("push dlq lock poisoned"));
             }
         };
         match resolve_res {
             Ok(count) => Ok(count as u64),
             Err(e) => {
-                release_all(&claimed_ids);
+                match rollback_retry() {
+                    Ok(()) => release_all(&claimed_ids),
+                    Err(rb_err) => {
+                        tracing::error!(
+                            error = %rb_err.message,
+                            resolve_error = %e,
+                            ?claimed_ids,
+                            ?inserted_ids,
+                            "failed to roll back re-enqueued push retries after dlq resolve failure; keeping claims held"
+                        );
+                    }
+                }
                 Err(DdlError::internal(format!("resolve push dlq entry: {e}")))
             }
         }

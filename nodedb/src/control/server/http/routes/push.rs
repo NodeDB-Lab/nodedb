@@ -43,10 +43,21 @@ const DEFAULT_REPLAY_LIMIT: usize = 100;
 const MAX_REPLAY_LIMIT: usize = 1000;
 const MAX_DEVICES_PER_USER: usize = 64;
 
-fn require_superuser(identity: &AuthenticatedIdentity) -> Result<(), ApiError> {
+fn require_superuser(
+    state: &AppState,
+    identity: &AuthenticatedIdentity,
+    action: &str,
+) -> Result<(), ApiError> {
     if identity.is_superuser() {
         Ok(())
     } else {
+        state.shared.audit_record_with_db(
+            crate::control::security::audit::AuditEvent::PermissionDenied,
+            Some(identity.tenant_id),
+            None,
+            &identity.username,
+            action,
+        );
         Err(ApiError::Forbidden("superuser role required".into()))
     }
 }
@@ -78,6 +89,27 @@ pub async fn register_device(
         .await
         .map_err(|e| ApiError::Internal(format!("ensure push collections: {e}")))?;
 
+    struct PruneRegLock<'a> {
+        registry: &'a crate::event::push::PushProviderRegistry,
+        database_id: nodedb_types::DatabaseId,
+        tenant_id: u64,
+        user_id: String,
+    }
+    impl Drop for PruneRegLock<'_> {
+        fn drop(&mut self) {
+            self.registry.prune_user_registration_lock(
+                self.database_id,
+                self.tenant_id,
+                &self.user_id,
+            );
+        }
+    }
+    let _prune_lock = PruneRegLock {
+        registry: &state.shared.push_providers,
+        database_id,
+        tenant_id: tenant_id.as_u64(),
+        user_id: user_id.clone(),
+    };
     let user_lock = state.shared.push_providers.user_registration_lock(
         database_id,
         tenant_id.as_u64(),
@@ -215,7 +247,7 @@ pub async fn get_fcm_provider(
 ) -> Result<impl IntoResponse, ApiError> {
     let (identity, _auth_ctx) =
         resolve_auth(&headers, &state, &peer.to_string(), transport.security()).await?;
-    require_superuser(&identity)?;
+    require_superuser(&state, &identity, "GET /v1/admin/push/fcm")?;
     let database_id = identity_database(&identity);
     let view = state
         .shared
@@ -239,7 +271,7 @@ pub async fn put_fcm_provider(
 ) -> Result<impl IntoResponse, ApiError> {
     let (identity, _auth_ctx) =
         resolve_auth(&headers, &state, &peer.to_string(), transport.security()).await?;
-    require_superuser(&identity)?;
+    require_superuser(&state, &identity, "PUT /v1/admin/push/fcm")?;
     let database_id = identity_database(&identity);
     let parsed = parse_service_account_json(req.service_account_json.as_bytes())
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -285,7 +317,7 @@ pub async fn delete_fcm_provider(
 ) -> Result<impl IntoResponse, ApiError> {
     let (identity, _auth_ctx) =
         resolve_auth(&headers, &state, &peer.to_string(), transport.security()).await?;
-    require_superuser(&identity)?;
+    require_superuser(&state, &identity, "DELETE /v1/admin/push/fcm")?;
     let database_id = identity_database(&identity);
     let entry = CatalogEntry::DeletePushProvider {
         database_id,
@@ -308,7 +340,7 @@ pub async fn test_push(
 ) -> Result<impl IntoResponse, ApiError> {
     let (identity, _auth_ctx) =
         resolve_auth(&headers, &state, &peer.to_string(), transport.security()).await?;
-    require_superuser(&identity)?;
+    require_superuser(&state, &identity, "POST /v1/admin/push/test")?;
     let database_id = identity_database(&identity);
     let tenant_id = identity.tenant_id;
 
@@ -447,7 +479,7 @@ pub async fn replay_dlq(
 ) -> Result<impl IntoResponse, ApiError> {
     let (identity, _auth_ctx) =
         resolve_auth(&headers, &state, &peer.to_string(), transport.security()).await?;
-    require_superuser(&identity)?;
+    require_superuser(&state, &identity, "POST /v1/admin/push/dlq/replay")?;
     let limit = body
         .and_then(|Json(r)| r.limit)
         .unwrap_or(DEFAULT_REPLAY_LIMIT)

@@ -135,13 +135,11 @@ pub fn parse_outbox_doc(val: &Value) -> Option<ParsedOutboxDoc> {
                     });
                 }
             }
-            "token" => {
-                if token.is_none() {
-                    token = values.iter().find_map(|item| match item {
-                        Value::String(s) if !s.is_empty() => Some(s.clone()),
-                        _ => None,
-                    });
-                }
+            "token" if token.is_none() => {
+                token = values.iter().find_map(|item| match item {
+                    Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                });
             }
             _ => {}
         }
@@ -188,6 +186,9 @@ async fn process_scope_batch(
     tenant_id: u64,
     shutdown: &watch::Receiver<bool>,
 ) -> bool {
+    if state.push_queues.get().is_none() {
+        return false;
+    }
     let tid = TenantId::new(tenant_id);
     let Some(lease) = sink_lease(state, database_id, PUSH_OUTBOX_STREAM) else {
         return false;
@@ -337,12 +338,22 @@ async fn process_scope_batch(
             already_sent,
             effects: Mutex::new(DeferredEffects::default()),
         };
-        let _ = dispatch_outbox_item(&item, &sink, concurrency).await;
-        let effects = sink
-            .effects
-            .lock()
-            .map(|mut e| std::mem::take(&mut *e))
-            .unwrap_or_default();
+        if let Err(e) = dispatch_outbox_item(&item, &sink, concurrency).await {
+            warn!(error = %e, tenant_id, "push outbox dispatch failed; stopping batch before offset commit");
+            aborted = true;
+            break;
+        }
+        let effects = match sink.effects.lock() {
+            Ok(mut e) => std::mem::take(&mut *e),
+            Err(_) => {
+                warn!(
+                    tenant_id,
+                    "push dispatch effects lock poisoned; stopping batch before offset commit"
+                );
+                aborted = true;
+                break;
+            }
+        };
         if let Err(e) = flush_effects(state, database_id, tenant_id, &device_owners, effects).await
         {
             warn!(error = %e, tenant_id, "failed to flush push dispatch effects; stopping batch before offset commit");
@@ -386,7 +397,6 @@ pub fn spawn_push_sink_loop(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let fallback_concurrency = Arc::new(PushConcurrency::new());
         let mut interval = tokio::time::interval(SINK_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let first_gc_delay = Duration::from_secs(60);
@@ -403,11 +413,13 @@ pub fn spawn_push_sink_loop(
                     let scopes = state.push_providers.list_scopes();
                     let active_scopes: HashSet<(DatabaseId, u64)> = scopes.iter().copied().collect();
                     next_gc_at.retain(|scope, _| active_scopes.contains(scope));
-                    let concurrency = state
+                    let Some(concurrency) = state
                         .push_queues
                         .get()
                         .map(|q| Arc::clone(&q.concurrency))
-                        .unwrap_or_else(|| Arc::clone(&fallback_concurrency));
+                    else {
+                        continue;
+                    };
                     for (database_id, tenant_id) in scopes {
                         if *shutdown.borrow() {
                             break;

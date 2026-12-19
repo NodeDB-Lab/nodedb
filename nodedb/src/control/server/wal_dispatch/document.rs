@@ -92,25 +92,28 @@ pub(super) fn opening_forward_sub_record(
             )?,
         }));
     }
-    let put_forward = match op {
-        DocumentOp::PointPut {
-            collection,
-            document_id,
-            value,
-            surrogate,
-            resolved_sum_targets,
-            expected_version: None,
-            ..
-        }
-        | DocumentOp::PointInsert {
-            collection,
-            document_id,
-            value,
-            surrogate,
-            resolved_sum_targets,
-            ..
-        } if !resolved_sum_targets.is_empty() => Some((collection, document_id, value, surrogate)),
-        _ => None,
+    let put_forward = if let DocumentOp::PointPut {
+        collection,
+        document_id,
+        value,
+        surrogate,
+        resolved_sum_targets,
+        expected_version: None,
+        ..
+    }
+    | DocumentOp::PointInsert {
+        collection,
+        document_id,
+        value,
+        surrogate,
+        resolved_sum_targets,
+        ..
+    } = op
+        && !resolved_sum_targets.is_empty()
+    {
+        Some((collection, document_id, value, surrogate))
+    } else {
+        None
     };
     if let Some((collection, document_id, value, surrogate)) = put_forward {
         return Ok(Some(crate::wal::RedoSubRecord {

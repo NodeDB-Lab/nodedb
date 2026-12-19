@@ -119,15 +119,19 @@ fn row_timestamp_ms(val: &Value, int_field: &str, str_field: &str) -> Option<u64
     None
 }
 
+struct PruneTarget<'a> {
+    collection: &'a str,
+    int_ts_field: &'a str,
+    str_ts_field: &'a str,
+    cutoff_ms: u64,
+    op_name: &'a str,
+}
+
 async fn prune_collection(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: TenantId,
-    collection: &str,
-    int_ts_field: &str,
-    str_ts_field: &str,
-    cutoff_ms: u64,
-    op_name: &str,
+    target: &PruneTarget<'_>,
 ) -> crate::Result<usize> {
     let mut to_delete = Vec::new();
     let mut offset = 0usize;
@@ -139,7 +143,7 @@ async fn prune_collection(
             state,
             database_id,
             tenant_id,
-            collection,
+            target.collection,
             &[],
             offset,
             GC_SCAN_PAGE_SIZE,
@@ -153,10 +157,10 @@ async fn prune_collection(
         }
         let fetched = rows.len();
         for row in rows {
-            let Some(ts) = row_timestamp_ms(&row, int_ts_field, str_ts_field) else {
+            let Some(ts) = row_timestamp_ms(&row, target.int_ts_field, target.str_ts_field) else {
                 continue;
             };
-            if ts >= cutoff_ms {
+            if ts >= target.cutoff_ms {
                 continue;
             }
             if let Some(id) = row_id(&row) {
@@ -173,7 +177,16 @@ async fn prune_collection(
     }
     let mut deleted = 0usize;
     for id in to_delete {
-        if internal_point_delete(state, database_id, tenant_id, collection, &id, op_name).await? {
+        if internal_point_delete(
+            state,
+            database_id,
+            tenant_id,
+            target.collection,
+            &id,
+            target.op_name,
+        )
+        .await?
+        {
             deleted = deleted.saturating_add(1);
         }
     }
@@ -198,31 +211,25 @@ pub async fn prune_expired_push_rows(
 ) -> crate::Result<RetentionResult> {
     let tid = TenantId::new(tenant_id);
     let outbox_deleted = if allow_outbox_gc {
-        prune_collection(
-            state,
-            database_id,
-            tid,
-            PUSH_OUTBOX_COLLECTION,
-            "created_at_ms",
-            "created_at",
-            retention_cutoff_ms(now_ms, OUTBOX_RETENTION_MS),
-            "push_outbox_gc",
-        )
-        .await?
+        let target = PruneTarget {
+            collection: PUSH_OUTBOX_COLLECTION,
+            int_ts_field: "created_at_ms",
+            str_ts_field: "created_at",
+            cutoff_ms: retention_cutoff_ms(now_ms, OUTBOX_RETENTION_MS),
+            op_name: "push_outbox_gc",
+        };
+        prune_collection(state, database_id, tid, &target).await?
     } else {
         0
     };
-    let deliveries_deleted = prune_collection(
-        state,
-        database_id,
-        tid,
-        PUSH_DELIVERIES_COLLECTION,
-        "updated_at_ms",
-        "updated_at",
-        retention_cutoff_ms(now_ms, DELIVERIES_RETENTION_MS),
-        "push_deliveries_gc",
-    )
-    .await?;
+    let deliveries_target = PruneTarget {
+        collection: PUSH_DELIVERIES_COLLECTION,
+        int_ts_field: "updated_at_ms",
+        str_ts_field: "updated_at",
+        cutoff_ms: retention_cutoff_ms(now_ms, DELIVERIES_RETENTION_MS),
+        op_name: "push_deliveries_gc",
+    };
+    let deliveries_deleted = prune_collection(state, database_id, tid, &deliveries_target).await?;
     Ok(RetentionResult {
         deleted: outbox_deleted.saturating_add(deliveries_deleted),
         hit_cap: outbox_deleted >= MAX_GC_BATCH || deliveries_deleted >= MAX_GC_BATCH,

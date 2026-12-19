@@ -107,6 +107,9 @@ struct RegistryInner {
     provisioned_scopes: HashSet<(u64, u64)>,
 }
 
+type UserRegistrationLocks =
+    HashMap<(DatabaseId, u64, String), std::sync::Arc<tokio::sync::Mutex<()>>>;
+
 /// In-memory mirror of `_system.push_providers` plus volatile health state.
 ///
 /// Both maps share one lock so mutations and view snapshots stay atomic and
@@ -114,9 +117,7 @@ struct RegistryInner {
 #[derive(Debug, Default)]
 pub struct PushProviderRegistry {
     inner: RwLock<RegistryInner>,
-    registration_locks: parking_lot::Mutex<
-        HashMap<(DatabaseId, u64, String), std::sync::Arc<tokio::sync::Mutex<()>>>,
-    >,
+    registration_locks: parking_lot::Mutex<UserRegistrationLocks>,
 }
 
 impl PushProviderRegistry {
@@ -136,6 +137,22 @@ impl PushProviderRegistry {
                 .entry((database_id, tenant_id, user_id.to_string()))
                 .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub fn prune_user_registration_lock(
+        &self,
+        database_id: DatabaseId,
+        tenant_id: u64,
+        user_id: &str,
+    ) {
+        let mut locks = self.registration_locks.lock();
+        let key = (database_id, tenant_id, user_id.to_string());
+        if locks
+            .get(&key)
+            .is_some_and(|lock| std::sync::Arc::strong_count(lock) == 1)
+        {
+            locks.remove(&key);
+        }
     }
 
     pub fn upsert(&self, provider: EncryptedFcmProvider) {
