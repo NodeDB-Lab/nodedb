@@ -128,12 +128,53 @@ impl HyperLogLog {
         raw_estimate
     }
 
+    /// Merge `other` into `self`. Sketches of different precision merge at
+    /// the lower one: the finer sketch folds down first.
     pub fn merge(&mut self, other: &HyperLogLog) {
-        for (i, &r) in other.registers.iter().enumerate() {
-            if i < self.registers.len() && r > self.registers[i] {
-                self.registers[i] = r;
+        let target = self.precision.min(other.precision);
+        if self.precision > target {
+            self.registers = self.folded_to(target);
+            self.precision = target;
+        }
+        let other_registers = other.folded_to(target);
+        for (mine, &theirs) in self.registers.iter_mut().zip(&other_registers) {
+            if theirs > *mine {
+                *mine = theirs;
             }
         }
+    }
+
+    /// The registers this sketch would hold at `target` precision, for a
+    /// `target` at or below its own. The register index is the low bits of the
+    /// hash, so the bits `target..precision` of the index move into the
+    /// remainder.
+    fn folded_to(&self, target: u8) -> Vec<u8> {
+        if target >= self.precision
+            || !is_valid_precision_and_len(self.precision, self.registers.len())
+        {
+            return self.registers.clone();
+        }
+        let extra_bits = u32::from(self.precision - target);
+        let mut folded = vec![0u8; 1usize << target];
+        let full_rank = (64 - self.precision) + 1;
+        for (index, &rank) in self.registers.iter().enumerate() {
+            if rank == 0 {
+                continue;
+            }
+            let extra = (index >> target) as u64;
+            let folded_rank = if rank < full_rank {
+                rank
+            } else if extra != 0 {
+                (64 - self.precision) + (extra_bits - (u64::BITS - extra.leading_zeros())) as u8 + 1
+            } else {
+                (64 - target) + 1
+            };
+            let slot = index & ((1usize << target) - 1);
+            if folded_rank > folded[slot] {
+                folded[slot] = folded_rank;
+            }
+        }
+        folded
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -225,6 +266,28 @@ mod tests {
         let est = a.estimate();
         let error = (est - 8000.0).abs() / 8000.0;
         assert!(error < 0.05, "expected ~8000, got {est:.0}");
+    }
+
+    #[test]
+    fn merge_of_different_precisions_equals_the_lower_precision_sketch() {
+        let mut fine = HyperLogLog::with_precision(14);
+        let mut coarse = HyperLogLog::with_precision(12);
+        for i in 0..20_000u64 {
+            fine.add(i);
+            coarse.add(i);
+        }
+
+        let mut folded = HyperLogLog::with_precision(14);
+        for i in 0..20_000u64 {
+            folded.add(i);
+        }
+        folded.merge(&HyperLogLog::with_precision(12));
+        assert_eq!(folded.precision, 12);
+        assert_eq!(folded.registers, coarse.registers);
+
+        let mut other_way = HyperLogLog::with_precision(12);
+        other_way.merge(&fine);
+        assert_eq!(other_way.registers, coarse.registers);
     }
 
     #[test]
