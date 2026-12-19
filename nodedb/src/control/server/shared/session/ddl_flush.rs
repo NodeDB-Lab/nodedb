@@ -225,6 +225,10 @@ async fn reserve_buffered(
         buffered.iter().map(|item| &item.entry),
         state.credentials.catalog(),
     )?;
+    crate::control::catalog_entry::database_names::check_batch(
+        buffered.iter().map(|item| &item.entry),
+        state.credentials.catalog(),
+    )?;
     // The same lease holds back every other full-text record of the batch's
     // collections, so the records never land in disagreement.
     crate::control::server::shared::ddl::neutral::collection::text_analysis::check_entries(

@@ -9,56 +9,92 @@
 //! protocol-neutral [`DdlResult`] / [`DdlError`].
 //!
 //! Reuses the existing `CatalogEntry::PutUser` variant. The mutated role list
-//! is built locally from the user's current record, then
-//! `CredentialStore::prepare_user_update` clones the `StoredUser` with the new
-//! roles and the proposer ships the whole record through raft. Followers'
-//! appliers reinstall the updated user via `install_replicated_user` — no
-//! separate `Add/RemoveRole` variant needed.
+//! is built from the user's record read under the DDL preparation lock, then
+//! `CredentialStore::prepare_user_update_from` clones the `StoredUser` with
+//! the new roles and the proposer ships the whole record through raft. The
+//! role checks run on that same record, so a concurrent GRANT or REVOKE is
+//! never overwritten. Followers' appliers reinstall the updated user via
+//! `install_replicated_user` — no separate `Add/RemoveRole` variant needed.
 
-use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::audit::AuditEvent;
+use crate::control::security::catalog::StoredUser;
 use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity, Role};
 use crate::control::state::SharedState;
+use crate::types::TenantId;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{
     is_own_account, is_stored_superuser, is_superuser_role, require_superuser_for_role,
     require_superuser_for_target,
 };
-use super::super::role_checks::ensure_another_active_superuser;
+use super::super::role_checks::{check_user_roles, ensure_another_active_superuser};
+use super::super::user_propose::{confirm_role_delta, propose_user_mutation};
 use super::support::{parse_role, require_tenant_admin, status};
 
-/// The roles and tenant of user `username` as this statement sees it: a user
-/// created earlier in the transaction is visible, one dropped in it is not.
-fn current_roles(
-    state: &SharedState,
-    username: &str,
-) -> Result<(Vec<Role>, crate::types::TenantId), DdlError> {
-    let user = super::super::role_checks::visible_user_or_missing(state, username)?;
-    let roles = user.roles.iter().map(|name| parse_role(name)).collect();
-    Ok((roles, crate::types::TenantId::new(user.tenant_id)))
+/// The roles `user` holds.
+fn held_roles(user: &StoredUser) -> Vec<Role> {
+    user.roles.iter().map(|name| parse_role(name)).collect()
 }
 
-async fn propose_user_with_roles(
+/// `base` with every role in `granted` added, and its new role list.
+///
+/// Runs on the record read under the DDL preparation lock: every check here
+/// sees the state the entry commits against.
+fn grant_plan(
     state: &SharedState,
-    username: &str,
-    tenant_id: crate::types::TenantId,
-    new_roles: Vec<Role>,
-) -> Result<(), DdlError> {
-    let base = super::super::role_checks::visible_user_or_missing(state, username)?;
+    identity: &AuthenticatedIdentity,
+    base: &StoredUser,
+    granted: &[Role],
+) -> Result<(StoredUser, Vec<Role>), DdlError> {
+    require_superuser_for_target(identity, base, "grant roles to")?;
+    // A role that is neither built in nor defined in the user's tenant will
+    // grant nothing: refuse it by name.
+    check_user_roles(state, granted, TenantId::new(base.tenant_id))?;
+    let mut roles = held_roles(base);
+    for role in granted {
+        require_superuser_for_role(identity, role)?;
+        if !roles.contains(role) {
+            roles.push(role.clone());
+        }
+    }
     let stored = state
         .credentials
-        .prepare_user_update_from(base, None, Some(new_roles.clone()))
+        .prepare_user_update_from(base.clone(), None, Some(roles.clone()))
         .map_err(|e| DdlError::new("42704", e.to_string()))?;
-    let entry = CatalogEntry::PutUser(Box::new(stored));
-    let outcome = propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    if outcome.is_durable() {
-        super::super::role_checks::confirm_user_roles(state, username, &new_roles, tenant_id)?;
+    Ok((stored, roles))
+}
+
+/// `base` with every role in `revoked` removed, and its new role list.
+///
+/// Runs on the record read under the DDL preparation lock: every check here
+/// sees the state the entry commits against.
+fn revoke_plan(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    base: &StoredUser,
+    revoked: &[Role],
+) -> Result<(StoredUser, Vec<Role>), DdlError> {
+    require_superuser_for_target(identity, base, "revoke roles from")?;
+    let username = base.username.as_str();
+    let mut roles = held_roles(base);
+    for role in revoked {
+        require_superuser_for_role(identity, role)?;
+        if !roles.contains(role) {
+            return Err(DdlError::new(
+                "42704",
+                format!("user '{username}' does not have role '{role}'"),
+            ));
+        }
     }
-    Ok(())
+    roles.retain(|r| !revoked.contains(r));
+    if is_stored_superuser(base) && !roles.iter().any(is_superuser_role) {
+        ensure_another_active_superuser(state, username, "revoke superuser from")?;
+    }
+    let stored = state
+        .credentials
+        .prepare_user_update_from(base.clone(), None, Some(roles.clone()))
+        .map_err(|e| DdlError::new("42704", e.to_string()))?;
+    Ok((stored, roles))
 }
 
 /// `GRANT <role>[, ...] TO <grantee>`.
@@ -85,7 +121,7 @@ pub async fn grant_role(
     if let Some(target_user) = super::super::role_checks::visible_user_in(state, identity, grantee)
     {
         require_superuser_for_target(identity, &target_user, "grant roles to")?;
-        grant_roles_to_user(state, identity, roles, grantee).await
+        grant_roles_to_user(state, identity, roles, &target_user).await
     } else if super::super::role_checks::role_in_caller_tenant(state, identity, grantee) {
         grant_role_to_role(state, identity, roles, grantee).await
     } else {
@@ -100,20 +136,16 @@ async fn grant_roles_to_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     role_names: &[String],
-    username: &str,
+    target_user: &StoredUser,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let (mut roles, tenant_id) = current_roles(state, username)?;
+    let username = target_user.username.as_str();
     let granted: Vec<Role> = role_names.iter().map(|name| parse_role(name)).collect();
-    // A role that is neither built in nor defined in the user's tenant will
-    // grant nothing: refuse it by name.
-    super::super::role_checks::check_user_roles(state, &granted, tenant_id)?;
-    for role in granted {
-        super::super::auth_support::require_superuser_for_role(identity, &role)?;
-        if !roles.contains(&role) {
-            roles.push(role);
-        }
-    }
-    propose_user_with_roles(state, username, tenant_id, roles).await?;
+    let proposed = propose_user_mutation(state, target_user, |base| {
+        let (stored, _) = grant_plan(state, identity, base, &granted)?;
+        Ok(stored)
+    })
+    .await?;
+    confirm_role_delta(state, &proposed, &granted, &[])?;
 
     state.audit_record(
         AuditEvent::PrivilegeChange,
@@ -208,25 +240,16 @@ async fn revoke_roles_from_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     role_names: &[String],
-    target_user: &crate::control::security::catalog::StoredUser,
+    target_user: &StoredUser,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let username = target_user.username.as_str();
-    let (mut roles, tenant_id) = current_roles(state, username)?;
     let revoked: Vec<Role> = role_names.iter().map(|n| parse_role(n)).collect();
-    for role in &revoked {
-        require_superuser_for_role(identity, role)?;
-        if !roles.contains(role) {
-            return Err(DdlError::new(
-                "42704",
-                format!("user '{username}' does not have role '{role}'"),
-            ));
-        }
-    }
-    roles.retain(|r| !revoked.contains(r));
-    if is_stored_superuser(target_user) && !roles.iter().any(is_superuser_role) {
-        ensure_another_active_superuser(state, username, "revoke superuser from")?;
-    }
-    propose_user_with_roles(state, username, tenant_id, roles).await?;
+    let proposed = propose_user_mutation(state, target_user, |base| {
+        let (stored, _) = revoke_plan(state, identity, base, &revoked)?;
+        Ok(stored)
+    })
+    .await?;
+    confirm_role_delta(state, &proposed, &[], &revoked)?;
 
     state.audit_record(
         AuditEvent::PrivilegeChange,
@@ -365,6 +388,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A tenant-1 state with custom roles `r1` and `r2`, and user `u`
+    /// holding `roles`. Returns `u`'s committed record.
+    fn user_holding(state: &SharedState, roles: Vec<Role>) -> StoredUser {
+        for name in ["r1", "r2"] {
+            state
+                .roles
+                .create_role(name, TenantId::new(1), None, None)
+                .expect("create role");
+        }
+        let secret = uuid::Uuid::new_v4().to_string();
+        state
+            .credentials
+            .create_user("u", &secret, TenantId::new(1), roles)
+            .expect("create u");
+        state.credentials.stored_user("u").expect("u exists")
+    }
+
+    fn custom(name: &str) -> Role {
+        Role::Custom(name.to_string())
+    }
+
+    #[test]
+    fn revoke_on_a_base_holding_a_concurrent_grant_keeps_it() {
+        let (_dir, state) = test_state();
+        let base = user_holding(&state, vec![custom("r1"), custom("r2")]);
+        let ta = tenant_admin(10, "ta", vec![Role::TenantAdmin]);
+        let (stored, roles) = revoke_plan(&state, &ta, &base, &[custom("r2")]).expect("revoke r2");
+        assert_eq!(roles, vec![custom("r1")]);
+        assert_eq!(stored.roles, vec!["r1".to_string()]);
+    }
+
+    #[test]
+    fn grant_on_a_base_without_a_concurrently_revoked_role_keeps_it_out() {
+        let (_dir, state) = test_state();
+        let base = user_holding(&state, vec![Role::ReadOnly]);
+        let ta = tenant_admin(10, "ta", vec![Role::TenantAdmin]);
+        let (stored, roles) = grant_plan(&state, &ta, &base, &[custom("r1")]).expect("grant r1");
+        assert_eq!(roles, vec![Role::ReadOnly, custom("r1")]);
+        assert_eq!(stored.roles, vec!["readonly".to_string(), "r1".to_string()]);
+    }
+
+    #[test]
+    fn revoke_of_a_role_the_base_lacks_is_42704() {
+        let (_dir, state) = test_state();
+        let base = user_holding(&state, vec![custom("r1")]);
+        let ta = tenant_admin(10, "ta", vec![Role::TenantAdmin]);
+        let err = revoke_plan(&state, &ta, &base, &[custom("r2")]).expect_err("u lacks r2");
+        assert_eq!(err.sqlstate, "42704");
+        assert_eq!(err.message, "user 'u' does not have role 'r2'");
     }
 
     #[tokio::test(flavor = "multi_thread")]

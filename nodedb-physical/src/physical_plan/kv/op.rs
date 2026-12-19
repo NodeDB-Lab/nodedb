@@ -10,6 +10,7 @@ use super::declared_columns::KvDeclaredColumns;
 use super::resolved_mutation::KvResolvedMutation;
 use super::sorted_read::{SortedIndexRead, SortedIndexSpec};
 use super::transfer_amount::TransferAmount;
+use super::ttl_mode::KvTtlMode;
 use crate::physical_plan::document::{ReturningSpec, UpdateValue};
 
 /// KV engine physical operations.
@@ -381,14 +382,14 @@ pub enum KvOp {
     /// Atomic increment: init 0 if absent. A raw body is decimal text in and
     /// out, and a body that is not a decimal i64 is a counter fault. A typed
     /// row moves its first integer column. Overflow is a counter fault, never
-    /// a wrap. `ttl_ms > 0` sets/resets TTL; `0` preserves it.
+    /// a wrap. `ttl_mode` decides what `ttl_ms` does to the key's expiry.
     Incr {
         collection: QualifiedCollection,
         /// The declared columns the computed image re-types under.
         declared_columns: KvDeclaredColumns,
         key: Vec<u8>,
         delta: i64,
-        /// TTL in milliseconds. 0 = preserve existing TTL.
+        /// TTL in milliseconds, applied as `ttl_mode` names.
         ttl_ms: u64,
         /// See `FieldSet::surrogate`.
         surrogate: Surrogate,
@@ -397,6 +398,10 @@ pub enum KvOp {
         rls_write_check: RlsWriteCheck,
         /// The row an absent key becomes.
         shape: KvCounterShape,
+        /// When `ttl_ms` arms the key's expiry. The engine decides it on the
+        /// owning core, in the pass that writes the value.
+        #[serde(default)]
+        ttl_mode: KvTtlMode,
     },
 
     /// Atomic float increment on a numeric value. Returns new value.
@@ -726,29 +731,4 @@ pub enum KvOp {
         #[serde(default)]
         system_time: SystemTimeScope,
     },
-}
-
-impl KvOp {
-    /// Return the TTL (in milliseconds) for `entry_index` of a `BatchPut`,
-    /// defaulting to `0` when `entry_ttls_ms` is empty or shorter than `entries`.
-    pub fn batch_entry_ttl_ms(entry_ttls_ms: &[u64], entry_index: usize) -> u64 {
-        entry_ttls_ms.get(entry_index).copied().unwrap_or(0)
-    }
-
-    /// Return a `count`-length slice of per-entry TTLs, padding with `0` when
-    /// `entry_ttls_ms` is empty or shorter than `count`.
-    pub fn normalize_batch_ttls(
-        entry_ttls_ms: &[u64],
-        count: usize,
-    ) -> std::borrow::Cow<'_, [u64]> {
-        if entry_ttls_ms.len() == count {
-            std::borrow::Cow::Borrowed(entry_ttls_ms)
-        } else {
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                out.push(Self::batch_entry_ttl_ms(entry_ttls_ms, i));
-            }
-            std::borrow::Cow::Owned(out)
-        }
-    }
 }

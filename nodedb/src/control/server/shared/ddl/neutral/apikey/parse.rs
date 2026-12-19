@@ -12,6 +12,7 @@ use crate::control::security::identity::DatabaseSet;
 use crate::control::state::SharedState;
 
 use super::super::super::result::DdlError;
+use super::super::auth_support::scope_names_in;
 
 /// Construct a [`DdlError`] with the given SQLSTATE and message.
 pub(super) fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
@@ -34,13 +35,13 @@ pub(super) fn parse_key_scopes(
         return Ok(vec![]);
     }
 
-    let scope_names: Vec<&str> = parts[idx + 1..]
+    let scope_names: Vec<String> = parts[idx + 1..]
         .iter()
         .take_while(|p| {
             let up = p.to_uppercase();
             !up.starts_with("EXPIRES") && !up.starts_with("DATABASES") && up != "WITH"
         })
-        .map(|s| s.trim_matches('\'').trim_end_matches(','))
+        .flat_map(|s| scope_names_in(s))
         .collect();
 
     let mut key_scopes = Vec::new();

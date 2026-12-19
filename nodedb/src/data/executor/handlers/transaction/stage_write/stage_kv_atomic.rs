@@ -13,7 +13,8 @@
 //!
 //! `ttl_ms` on `Incr` / `BatchPut` lives outside the value body
 //! (`KvEntry.expire_at_ms`), so it is staged separately from the value: when
-//! non-zero, it is ALSO recorded in the overlay's KV TTL delta map
+//! the TTL it arms is non-zero (for `Incr`, as `ttl_mode` decides against
+//! the value the statement read), it is ALSO recorded in the overlay's KV TTL delta map
 //! (`StagedTtl::ExpireAt`, sibling to `Staged`, populated the same way
 //! `stage_kv_ttl.rs` stages `EXPIRE`) so a same-transaction `GetTtl` observes
 //! it. COMMIT still replays the buffered plan through the real
@@ -28,17 +29,16 @@
 //! planned identity into the WAL).
 
 use nodedb_physical::kv_atomic::compute as atomic_compute;
-use nodedb_physical::physical_plan::{DeclaredColumn, KvCounterShape, KvOp};
+use nodedb_physical::physical_plan::{DeclaredColumn, KvOp};
 
 use super::context::StageCtx;
 use super::stage_kv_batch::StageKvBatch;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::kv::atomic::incr_float_reply;
 use crate::data::executor::handlers::kv::declared_body::fit_kv_image;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::fitted_counter_f64;
+use crate::engine::kv::IncrStep;
 use crate::types::TxnId;
 
 /// The rules a staged atomic image meets: the write policy, and the declared
@@ -48,7 +48,10 @@ pub(super) type ImageRules<'a> = (&'a nodedb_types::RlsWriteCheck, &'a [Declared
 /// The image a staged KV write stores for the image it computed: fitted to
 /// the declared columns the plan carries, the rule the durable apply runs. A
 /// value past a declared column is refused here, at statement time.
-fn stage_fit_kv_image(image: Vec<u8>, declared: &[DeclaredColumn]) -> crate::Result<Vec<u8>> {
+pub(super) fn stage_fit_kv_image(
+    image: Vec<u8>,
+    declared: &[DeclaredColumn],
+) -> crate::Result<Vec<u8>> {
     Ok(fit_kv_image(&image, declared)?.unwrap_or(image))
 }
 
@@ -72,6 +75,7 @@ impl CoreLoop {
                 surrogate,
                 rls_write_check,
                 shape,
+                ttl_mode,
             } => {
                 let declared = match self.kv_op_columns(task, declared_columns, collection.as_str())
                 {
@@ -89,14 +93,13 @@ impl CoreLoop {
                     Ok(ctx) => ctx,
                     Err(e) => return self.response_error(task, e),
                 };
-                self.stage_kv_incr(
-                    &ctx,
-                    key,
-                    *delta,
-                    *ttl_ms,
+                let step = IncrStep {
+                    delta: *delta,
+                    ttl_ms: *ttl_ms,
+                    ttl_mode: *ttl_mode,
                     shape,
-                    (rls_write_check, declared),
-                )
+                };
+                self.stage_kv_incr(&ctx, key, step, (rls_write_check, declared))
             }
             KvOp::IncrFloat {
                 collection,
@@ -233,141 +236,7 @@ impl CoreLoop {
         }
     }
 
-    // ── Incr / IncrFloat: read-modify-write, computed via the shared engine
-    //    value-computation module so staged == commit-replay ─────────────
-
-    fn stage_kv_incr(
-        &mut self,
-        ctx: &StageCtx<'_>,
-        key: &[u8],
-        delta: i64,
-        ttl_ms: u64,
-        shape: &KvCounterShape,
-        (rls_write_check, declared): ImageRules<'_>,
-    ) -> Response {
-        let current = match self.resolve_kv_current(ctx, key) {
-            Ok(current) => current,
-            Err(e) => return self.response_error(ctx.task, e),
-        };
-        let pk_column = self
-            .kv_row_shape_of(ctx.database_id, ctx.tid, ctx.collection)
-            .declared_pk;
-        match atomic_compute::incr_with_pk(current.as_deref(), delta, shape, pk_column.as_deref()) {
-            Ok((new_i64, computed)) => {
-                let new_bytes = match stage_fit_kv_image(computed, declared) {
-                    Ok(bytes) => bytes,
-                    Err(e) => return self.response_error(ctx.task, e),
-                };
-                if let Err(e) =
-                    self.stage_admit_and_check_kv_image(ctx, key, &new_bytes, rls_write_check)
-                {
-                    return self.response_error(ctx.task, e);
-                }
-                if let Err(e) =
-                    crate::engine::kv::KvRowTooLarge::check(ctx.collection, key, &new_bytes)
-                {
-                    return self.response_error(ctx.task, e);
-                }
-                if let Err(e) = self.stage_kv_incr_ttl(ctx, key, ttl_ms) {
-                    return self.response_error(ctx.task, e);
-                }
-                if let Err(e) = self.stage_put(ctx, new_bytes) {
-                    return self.response_error(ctx.task, e);
-                }
-                self.kv_atomic_json_response(ctx.task, &serde_json::json!({ "value": new_i64 }))
-            }
-            Err(e) => self.response_atomic_error(ctx.task, ctx.collection, e.into()),
-        }
-    }
-
-    fn stage_kv_incr_float(
-        &mut self,
-        ctx: &StageCtx<'_>,
-        key: &[u8],
-        delta: &str,
-        shape: &KvCounterShape,
-        (rls_write_check, declared): ImageRules<'_>,
-    ) -> Response {
-        let current = match self.resolve_kv_current(ctx, key) {
-            Ok(current) => current,
-            Err(e) => return self.response_error(ctx.task, e),
-        };
-        let pk_column = self
-            .kv_row_shape_of(ctx.database_id, ctx.tid, ctx.collection)
-            .declared_pk;
-        match atomic_compute::incr_float_with_pk(
-            current.as_deref(),
-            delta,
-            shape,
-            pk_column.as_deref(),
-        ) {
-            Ok((computed_f64, computed)) => {
-                let (new_f64, new_bytes) = match fit_kv_image(&computed, declared) {
-                    Ok(None) => (computed_f64, computed),
-                    Ok(Some(fitted)) => {
-                        (fitted_counter_f64(computed_f64, &computed, &fitted), fitted)
-                    }
-                    Err(e) => return self.response_error(ctx.task, e),
-                };
-                if let Err(e) =
-                    self.stage_admit_and_check_kv_image(ctx, key, &new_bytes, rls_write_check)
-                {
-                    return self.response_error(ctx.task, e);
-                }
-                if let Err(e) =
-                    crate::engine::kv::KvRowTooLarge::check(ctx.collection, key, &new_bytes)
-                {
-                    return self.response_error(ctx.task, e);
-                }
-                let reply = incr_float_reply(new_f64, &new_bytes);
-                if let Err(e) = self.preserve_kv_base_ttl(ctx, key) {
-                    return self.response_error(ctx.task, e);
-                }
-                if let Err(e) = self.stage_put(ctx, new_bytes) {
-                    return self.response_error(ctx.task, e);
-                }
-                self.kv_atomic_json_response(ctx.task, &reply)
-            }
-            Err(e) => self.response_atomic_error(ctx.task, ctx.collection, e.into()),
-        }
-    }
-
-    /// Decide one staged KV image against the compiled write policy, naming
-    /// the row by the overlay's own doc-id so a rejection reports the same
-    /// identity the overlay filed it under.
-    ///
-    /// `pub(super)` so every KV staging handler in this directory decides its
-    /// image the same way rather than re-deriving the call.
-    pub(super) fn stage_admit_kv_image(
-        &self,
-        ctx: &StageCtx<'_>,
-        image: &[u8],
-        rls_write_check: &nodedb_types::RlsWriteCheck,
-    ) -> crate::Result<()> {
-        self.stage_admit_kv_write(
-            rls_write_check,
-            image,
-            &ctx.document_id,
-            ctx.database_id,
-            ctx.tid,
-            ctx.collection,
-        )
-    }
-
-    /// Admit and `CHECK`-validate a staged KV post-image.
-    pub(super) fn stage_admit_and_check_kv_image(
-        &self,
-        ctx: &StageCtx<'_>,
-        key: &[u8],
-        image: &[u8],
-        rls_write_check: &nodedb_types::RlsWriteCheck,
-    ) -> crate::Result<()> {
-        self.stage_admit_kv_image(ctx, image, rls_write_check)?;
-        self.check_kv_constraints(ctx.database_id, ctx.tid, ctx.collection, image, key)
-            .map_err(crate::Error::DataPlane)
-    }
-
-    // ── Cas: compare BASE ∪ OVERLAY current, stage on match ─────────────
+    // ── Cas: compare BASE ∪ OVERLAY current, stage on match ────
 
     fn stage_kv_cas(
         &mut self,
@@ -490,7 +359,11 @@ impl CoreLoop {
 
     // ── Shared response helpers ──────────────────────────────────────────
 
-    fn kv_atomic_json_response(&self, task: &ExecutionTask, value: &serde_json::Value) -> Response {
+    pub(super) fn kv_atomic_json_response(
+        &self,
+        task: &ExecutionTask,
+        value: &serde_json::Value,
+    ) -> Response {
         match response_codec::encode_json_as_msgpack(value) {
             Ok(payload) => self.response_with_payload(task, payload),
             Err(e) => self.response_error(task, e),
@@ -500,7 +373,7 @@ impl CoreLoop {
 
 #[cfg(test)]
 mod tests {
-    use nodedb_physical::physical_plan::{KvDeclaredColumns, PhysicalPlan};
+    use nodedb_physical::physical_plan::{KvCounterShape, KvDeclaredColumns, PhysicalPlan};
     use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate};
 
     use super::*;
@@ -566,6 +439,7 @@ mod tests {
                 key: b"k_incr".to_vec(),
                 delta: 5,
                 ttl_ms: 0,
+                ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Reset,
                 surrogate: Surrogate::new(20),
                 rls_write_check: RlsWriteCheck::NoPolicyApplies,
                 shape: KvCounterShape::Raw,
@@ -742,6 +616,7 @@ mod tests {
                 key: b"k_del_incr".to_vec(),
                 delta: 1,
                 ttl_ms: 0,
+                ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Reset,
                 surrogate: Surrogate::new(4),
                 rls_write_check: RlsWriteCheck::NoPolicyApplies,
                 shape: KvCounterShape::Raw,

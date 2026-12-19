@@ -15,7 +15,7 @@
 //! A crash between two groups' entries leaves each group's replicas in step.
 //! The purge is idempotent, so running the statement again finishes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -128,36 +128,57 @@ pub(crate) fn data_groups(state: &SharedState) -> crate::Result<BTreeMap<u64, Ve
         .collect())
 }
 
-/// Propose the purge to every data group and await each one's apply here.
+/// The databases a purge covers: every catalog database, the default one, and
+/// the session's.
+fn purge_databases(
+    state: &SharedState,
+    session: DatabaseId,
+) -> crate::Result<BTreeSet<DatabaseId>> {
+    let mut databases: BTreeSet<DatabaseId> = state
+        .credentials
+        .catalog()
+        .list_databases()?
+        .into_iter()
+        .map(|database| database.id)
+        .collect();
+    databases.insert(DatabaseId::DEFAULT);
+    databases.insert(session);
+    Ok(databases)
+}
+
+/// Propose the purge of each database to every data group and await each one's
+/// apply here.
 async fn propose_to_every_group(
     state: &SharedState,
     tenant_id: TenantId,
-    database_id: DatabaseId,
+    session: DatabaseId,
 ) -> crate::Result<()> {
-    let collections: Vec<String> = state
-        .credentials
-        .catalog()
-        .load_collections_for_tenant(database_id, tenant_id.as_u64())?
-        .into_iter()
-        .map(|collection| collection.name)
-        .collect();
     let proposer = state.async_raft_proposer()?;
     let deadline = tokio::time::Instant::now() + PURGE_TIMEOUT;
-    let proposals = data_groups(state)?.into_values().filter_map(|vshards| {
-        let vshard_id = vshards.first().copied()?;
-        let entry = ReplicatedEntry::new(
-            tenant_id.as_u64(),
-            database_id.as_u64(),
-            vshard_id,
-            ReplicatedWrite::TenantPurge {
-                collections: collections.clone(),
-                vshards,
-            },
-        );
-        Some(propose_replicated_entry(state, proposer, entry, deadline))
-    });
-    for applied in futures::future::join_all(proposals).await {
-        applied?;
+    for database_id in purge_databases(state, session)? {
+        let collections: Vec<String> = state
+            .credentials
+            .catalog()
+            .load_collections_for_tenant(database_id, tenant_id.as_u64())?
+            .into_iter()
+            .map(|collection| collection.name)
+            .collect();
+        let proposals = data_groups(state)?.into_values().filter_map(|vshards| {
+            let vshard_id = vshards.first().copied()?;
+            let entry = ReplicatedEntry::new(
+                tenant_id.as_u64(),
+                database_id.as_u64(),
+                vshard_id,
+                ReplicatedWrite::TenantPurge {
+                    collections: collections.clone(),
+                    vshards,
+                },
+            );
+            Some(propose_replicated_entry(state, proposer, entry, deadline))
+        });
+        for applied in futures::future::join_all(proposals).await {
+            applied?;
+        }
     }
     Ok(())
 }

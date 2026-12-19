@@ -37,6 +37,18 @@ pub async fn weighted_pick(
     database_id: DatabaseId,
     sql: &str,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    weighted_pick_with_mode(state, identity, database_id, sql, false).await
+}
+
+/// Handle `SELECT * FROM WEIGHTED_PICK(...)` enforcing read-only transaction rules
+/// when `AUDIT => TRUE` would write `_system_random_audit`.
+pub(super) async fn weighted_pick_with_mode(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    sql: &str,
+    read_only: bool,
+) -> Result<Vec<DdlResult>, DdlError> {
     let args = super::kv_atomic::parse_function_args(sql, "WEIGHTED_PICK")?;
     if args.len() < 3 {
         return Err(ddl_err(
@@ -79,6 +91,12 @@ pub async fn weighted_pick(
         } else if upper.contains("WITH REPLACEMENT") || upper.contains("REPLACEMENT") {
             with_replacement = true;
         }
+    }
+
+    if read_only && audit {
+        return Err(DdlError::from_error(&crate::Error::ReadOnlyTransaction {
+            statement: "weighted_pick()".to_owned(),
+        }));
     }
 
     if weight_col.is_empty() {

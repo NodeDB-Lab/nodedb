@@ -38,6 +38,7 @@ mod stage_kv;
 mod stage_kv_atomic;
 mod stage_kv_batch;
 mod stage_kv_conflict;
+mod stage_kv_counter;
 mod stage_kv_ctx;
 mod stage_kv_delete;
 mod stage_kv_predicate;

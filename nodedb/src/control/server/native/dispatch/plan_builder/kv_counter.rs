@@ -2,7 +2,7 @@
 
 //! Native `KvIncr` / `KvIncrFloat` plan builders.
 
-use nodedb_physical::physical_plan::KvOp;
+use nodedb_physical::physical_plan::{KvOp, KvTtlMode};
 use nodedb_sql::planner::dml_helpers::KvCounterKind;
 use nodedb_types::QualifiedCollection;
 use nodedb_types::protocol::TextFields;
@@ -49,6 +49,7 @@ pub(crate) async fn build_incr(
         surrogate,
         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         shape,
+        ttl_mode: KvTtlMode::from_ttl_ms(ttl_ms),
     }))
 }
 

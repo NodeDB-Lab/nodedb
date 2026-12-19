@@ -112,6 +112,7 @@ async fn a_proposal_committed_twice_moves_the_counter_once() {
                     key: b"ctr".to_vec(),
                     delta: 3,
                     ttl_ms: 0,
+                    ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
                     surrogate,
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     // The key is seeded before this proposal, so the shape an

@@ -84,6 +84,7 @@ pub async fn kv_incr(
         // pass the planner-driven path runs.
         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         shape,
+        ttl_mode: nodedb_physical::physical_plan::KvTtlMode::from_ttl_ms(ttl_ms),
     });
 
     dispatch_and_respond(

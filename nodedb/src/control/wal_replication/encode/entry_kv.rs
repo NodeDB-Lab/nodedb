@@ -188,11 +188,12 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
             surrogate,
             rls_write_check: _,
             shape,
+            ttl_mode,
         } => kv::incr(
             target(collection, declared_columns)?,
             key,
             *delta,
-            *ttl_ms,
+            (*ttl_ms, *ttl_mode),
             surrogate.as_u32(),
             shape,
         ),

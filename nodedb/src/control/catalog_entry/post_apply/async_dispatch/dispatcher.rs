@@ -302,6 +302,13 @@ pub async fn run_post_apply_async_side_effects(
             for entry in params {
                 super::vector::put_async(entry, Arc::clone(&shared)).await?;
             }
+            let groups = shared
+                .credentials
+                .catalog()
+                .load_synonym_groups_in_database(target_descriptor.id.as_u64())?;
+            for group in groups {
+                super::synonym_group::put_async(group, &shared).await;
+            }
         }
         // AWAITED: every core opens the array before the applied-index
         // watcher advances, purging the tombstone of a prior incarnation, so

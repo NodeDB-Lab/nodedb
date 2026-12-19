@@ -366,6 +366,7 @@ mod tests {
                 key: b"k1".to_vec(),
                 delta: 1,
                 ttl_ms: 0,
+                ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
                 surrogate: Surrogate::new(1),
                 rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
                 shape: nodedb_physical::physical_plan::KvCounterShape::Raw,

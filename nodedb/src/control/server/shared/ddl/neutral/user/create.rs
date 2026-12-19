@@ -17,6 +17,7 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{
     parse_role, require_superuser_for_role, require_tenant_admin, status,
 };
+use super::super::user_propose::{NewUser, propose_new_user};
 
 /// Resolve a [`TenantSelector`] to a numeric [`TenantId`]. Numeric ids pass
 /// through; names are resolved against the redb catalog.
@@ -79,14 +80,9 @@ pub async fn create_user(
     // in its transaction counts, dropped earlier in it frees the name.
     // `IF NOT EXISTS`: re-creating an existing user in the target tenant is
     // a no-op success; a collision with another tenant is refused with 42710.
-    if let Some(existing) = super::super::role_checks::visible_user(state, username) {
-        if if_not_exists && existing.tenant_id == tenant_id.as_u64() {
-            return Ok(status("CREATE USER"));
-        }
-        return Err(DdlError::new(
-            "42710",
-            format!("user '{username}' already exists"),
-        ));
+    // The proposal checks the name again under the DDL preparation lock.
+    if super::super::role_checks::visible_user(state, username).is_some() {
+        return name_taken(state, username, tenant_id, if_not_exists);
     }
 
     // A role that is neither built in nor defined in the tenant will leave
@@ -102,12 +98,12 @@ pub async fn create_user(
         .prepare_new_user(username, password, tenant_id, vec![role.clone()])
         .map_err(|e| DdlError::new("42710", e.to_string()))?;
 
-    let entry = crate::control::catalog_entry::CatalogEntry::PutUser(Box::new(stored));
-    let outcome = crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    if outcome.is_durable() {
-        // `propose_catalog_entry_async` returns once the entry applied on THIS
+    let proposed = match propose_new_user(state, stored).await? {
+        NewUser::Taken => return name_taken(state, username, tenant_id, if_not_exists),
+        NewUser::Proposed(proposed) => proposed,
+    };
+    if proposed.applied {
+        // `propose_new_user` returns once the entry applied on THIS
         // node, and the synchronous post_apply
         // (`install_replicated_user`) runs before the applied-index watermark
         // bumps. So a committed entry is visible now. A missing user means
@@ -135,6 +131,25 @@ pub async fn create_user(
     );
 
     Ok(status("CREATE USER"))
+}
+
+/// The result of a CREATE USER whose name is taken: a no-op success under
+/// `IF NOT EXISTS` when the holder is in the target tenant, else 42710.
+fn name_taken(
+    state: &SharedState,
+    username: &str,
+    tenant_id: TenantId,
+    if_not_exists: bool,
+) -> Result<Vec<DdlResult>, DdlError> {
+    let same_tenant = super::super::role_checks::visible_user(state, username)
+        .is_some_and(|existing| existing.tenant_id == tenant_id.as_u64());
+    if if_not_exists && same_tenant {
+        return Ok(status("CREATE USER"));
+    }
+    Err(DdlError::new(
+        "42710",
+        format!("user '{username}' already exists"),
+    ))
 }
 
 #[cfg(test)]
@@ -264,6 +279,26 @@ mod tests {
         )
         .await
         .expect_err("a user of another tenant holds the name");
+        assert_eq!(err.sqlstate, "42710");
+    }
+
+    #[test]
+    fn taken_name_is_a_no_op_only_under_if_not_exists_in_the_same_tenant() {
+        let (state, _dir) = test_state();
+        state
+            .credentials
+            .create_user(
+                "u",
+                &test_password(1),
+                TenantId::new(1),
+                vec![Role::ReadOnly],
+            )
+            .expect("seed u");
+        assert!(name_taken(&state, "u", TenantId::new(1), true).is_ok());
+        let err = name_taken(&state, "u", TenantId::new(1), false).expect_err("name taken");
+        assert_eq!(err.sqlstate, "42710");
+        assert_eq!(err.message, "user 'u' already exists");
+        let err = name_taken(&state, "u", TenantId::new(2), true).expect_err("other tenant");
         assert_eq!(err.sqlstate, "42710");
     }
 }

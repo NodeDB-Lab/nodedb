@@ -82,10 +82,10 @@ fn not_found() -> Response {
     refusal(Some(ErrorCode::NotFound))
 }
 
-/// The existence check propagates a dispatch error and a coded refusal
-/// with their own class, instead of reading them as "no key".
+/// The TTL read propagates a dispatch error and a coded refusal with their
+/// own class, instead of reading them as "no key".
 #[test]
-fn the_existence_check_propagates_errors() {
+fn the_ttl_parse_propagates_errors() {
     let err = ttl_from("RATE_CHECK", Err(deadline())).expect_err("a failed read fails");
     assert_eq!(err.sqlstate, sqlstate::QUERY_CANCELED.0, "{err:?}");
     assert!(err.message.starts_with("RATE_CHECK: "), "{}", err.message);
@@ -100,7 +100,7 @@ fn the_existence_check_propagates_errors() {
 /// An absent key reads as absent, whether the read answers `-2` or a
 /// `NotFound` verdict. A live key reads as present.
 #[test]
-fn the_existence_check_reads_absence_as_a_result() {
+fn the_ttl_parse_reads_absence_as_a_result() {
     assert_eq!(
         ttl_from("RATE_CHECK", Ok(answer(ttl_payload(-2)))).expect("read succeeds"),
         None
@@ -195,4 +195,51 @@ fn the_ttl_read_reads_absence_as_zero() {
             .expect("read succeeds");
         assert_eq!(remaining, expected, "ttl_ms {ttl}");
     }
+}
+
+#[test]
+fn window_secs_to_ttl_ms_rejects_zero_and_millisecond_overflow() {
+    let zero_err = window_secs_to_ttl_ms(0).expect_err("zero window_secs must fail");
+    assert_eq!(zero_err.sqlstate, "42601", "{zero_err:?}");
+
+    let max_ok = u64::MAX / 1000;
+    assert_eq!(
+        window_secs_to_ttl_ms(max_ok).expect("max valid window_secs"),
+        max_ok * 1000
+    );
+
+    let overflow = max_ok + 1; // 18_446_744_073_709_552
+    let overflow_err =
+        window_secs_to_ttl_ms(overflow).expect_err("overflowing window_secs must fail");
+    assert_eq!(overflow_err.sqlstate, "22003", "{overflow_err:?}");
+    assert!(
+        overflow_err.message.contains("overflows millisecond range"),
+        "{}",
+        overflow_err.message
+    );
+}
+
+/// `RATE_CHECK` arms its window inside the increment: the mode is
+/// `OnCreate` with the full window, never a TTL the caller picked from an
+/// earlier read.
+#[test]
+fn rate_check_arms_its_window_only_on_a_new_key() {
+    let plan = rate_incr_plan("_rate:g:k", 1_000, nodedb_types::Surrogate::new(1));
+    let (key, delta, ttl_ms, ttl_mode) = match plan {
+        PhysicalPlan::Kv(KvOp::Incr {
+            key,
+            delta,
+            ttl_ms,
+            ttl_mode,
+            ..
+        }) => (key, delta, ttl_ms, ttl_mode),
+        other => panic!("RATE_CHECK increments its counter: {other:?}"),
+    };
+    assert_eq!(key, b"_rate:g:k".to_vec());
+    assert_eq!(delta, 1);
+    assert_eq!(ttl_ms, 1_000);
+    assert_eq!(
+        ttl_mode,
+        nodedb_physical::physical_plan::KvTtlMode::OnCreate
+    );
 }

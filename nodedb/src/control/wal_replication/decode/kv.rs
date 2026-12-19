@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::{
-    DeclaredColumn, KvBatchIntent, KvCounterShape, KvDeclaredColumns, KvOp, ReturningSpec,
+    DeclaredColumn, KvBatchIntent, KvCounterShape, KvDeclaredColumns, KvOp, KvTtlMode,
+    ReturningSpec,
 };
 use nodedb_types::sync::wire::SyncProvenance;
 use nodedb_types::{QualifiedCollection, RlsWriteCheck};
@@ -237,7 +238,7 @@ pub(super) fn incr(
     target: Target<'_>,
     key: &[u8],
     delta: i64,
-    ttl_ms: u64,
+    (ttl_ms, ttl_mode): (u64, KvTtlMode),
     surrogate: u32,
     shape: &KvCounterShape,
 ) -> crate::Result<PhysicalPlan> {
@@ -251,6 +252,7 @@ pub(super) fn incr(
         surrogate,
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         shape: shape.clone(),
+        ttl_mode,
     }))
 }
 

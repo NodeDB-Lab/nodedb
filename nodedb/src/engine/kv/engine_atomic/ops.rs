@@ -7,7 +7,7 @@
 //! to exactly one core.
 
 use nodedb_physical::kv_atomic::compute;
-use nodedb_physical::physical_plan::KvCounterShape;
+use nodedb_physical::physical_plan::{KvCounterShape, KvTtlMode};
 
 use super::super::counter_refit::fitted_counter_f64;
 use super::super::engine::KvEngine;
@@ -46,17 +46,32 @@ impl KvEngine {
         admit: AtomicImageGate<'_>,
         pk_column: Option<&str>,
     ) -> Result<Incremented<i64>, AtomicError> {
-        self.incr_resolved(
+        self.incr_step(
             ctx,
             IncrStep {
                 delta,
                 ttl_ms,
+                ttl_mode: KvTtlMode::from_ttl_ms(ttl_ms),
                 shape,
             },
-            None,
             admit,
             pk_column,
         )
+    }
+
+    /// [`incr`] with an explicit TTL mode: `step.ttl_mode` decides, against
+    /// the entry stored at `ctx.now_ms`, whether `step.ttl_ms` arms the
+    /// key's expiry.
+    ///
+    /// [`incr`]: KvEngine::incr
+    pub fn incr_step(
+        &mut self,
+        ctx: AtomicKeyCtx<'_>,
+        step: IncrStep<'_>,
+        admit: AtomicImageGate<'_>,
+        pk_column: Option<&str>,
+    ) -> Result<Incremented<i64>, AtomicError> {
+        self.incr_resolved(ctx, step, None, admit, pk_column)
     }
 
     /// Atomically increment an i64 value by `delta`, installing an
@@ -67,8 +82,9 @@ impl KvEngine {
     /// TTL'd `INCR`'s expiry recovers with the exact instant the original
     /// write computed, rather than recomputing `now_ms + ttl_ms` at recovery
     /// time (which would push expiry forward by the crash-to-restart delay).
-    /// When `ttl_ms == 0`, `expire_at_ms` is ignored and the existing TTL is
-    /// preserved, exactly as [`incr`] preserves it.
+    /// When `step.ttl_mode` arms no TTL for this key, `expire_at_ms` is
+    /// ignored and the existing TTL is preserved, exactly as [`incr`]
+    /// preserves it.
     ///
     /// [`incr`]: KvEngine::incr
     pub fn incr_with_absolute_expiry(
@@ -83,8 +99,11 @@ impl KvEngine {
     }
 
     /// Shared INCR body: computes the new value, then installs it via
-    /// `atomic_put` with an optional resolved-expiry override. `expire_override`
-    /// is only consulted when `ttl_ms > 0` — see `atomic_put`'s doc comment.
+    /// `atomic_put` with an optional resolved-expiry override. `ttl_mode`
+    /// picks the TTL from the same read the value is computed from, so no
+    /// other write lands between the existence test and the expiry it
+    /// selects. `expire_override` is only consulted when that TTL is
+    /// `> 0` — see `atomic_put`'s doc comment.
     fn incr_resolved(
         &mut self,
         ctx: AtomicKeyCtx<'_>,
@@ -96,6 +115,7 @@ impl KvEngine {
         let IncrStep {
             delta,
             ttl_ms,
+            ttl_mode,
             shape,
         } = step;
         require_bound(ctx.collection, ctx.surrogate)?;
@@ -108,12 +128,13 @@ impl KvEngine {
         // never reaches the expiry wheel or the secondary indexes. A declared
         // rule never changes an integer it accepts, so `value` stands.
         let written = gated(admit, computed)?;
+        let is_new_key = current.is_none();
         self.atomic_put(
             ctx,
             tkey,
             &written,
-            ttl_ms,
-            current.is_none(),
+            ttl_mode.effective_ttl_ms(ttl_ms, is_new_key),
+            is_new_key,
             expire_override,
         )?;
 

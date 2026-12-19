@@ -11,6 +11,26 @@ pub fn put(stored: StoredCustomType, shared: Arc<SharedState>) {
     register_written(stored.database_id, stored.tenant_id, &stored.name, &shared);
 }
 
+/// Register every stored type of a database, for a clone that wrote the rows.
+pub fn register_database(database_id: u64, shared: &SharedState) {
+    match shared
+        .credentials
+        .catalog()
+        .load_custom_types_in_database(database_id)
+    {
+        Ok(types) => {
+            for stored in types {
+                shared.custom_type_registry.register(stored);
+            }
+        }
+        Err(error) => tracing::error!(
+            database_id,
+            %error,
+            "reading cloned custom types failed; they stay unresolvable"
+        ),
+    }
+}
+
 pub fn delete(database_id: u64, tenant_id: u64, name: String, shared: Arc<SharedState>) {
     shared
         .custom_type_registry

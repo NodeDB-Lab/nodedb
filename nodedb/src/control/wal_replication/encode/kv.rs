@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::super::types::ReplicatedWrite;
 use super::entry::{encode_provenance, encode_returning};
 use nodedb_physical::physical_plan::{
-    DeclaredColumn, KvBatchIntent, KvCounterShape, ReturningSpec, UpdateValue,
+    DeclaredColumn, KvBatchIntent, KvCounterShape, KvTtlMode, ReturningSpec, UpdateValue,
 };
 use nodedb_types::Surrogate;
 use nodedb_types::sync::wire::SyncProvenance;
@@ -199,7 +199,7 @@ pub(super) fn incr(
     target: WireTarget<'_>,
     key: &[u8],
     delta: i64,
-    ttl_ms: u64,
+    (ttl_ms, ttl_mode): (u64, KvTtlMode),
     surrogate: u32,
     shape: &KvCounterShape,
 ) -> ReplicatedWrite {
@@ -212,6 +212,7 @@ pub(super) fn incr(
         surrogate,
         resolved_now_ms: resolve_now_ms(ttl_ms),
         shape: shape.clone(),
+        ttl_mode,
     }
 }
 

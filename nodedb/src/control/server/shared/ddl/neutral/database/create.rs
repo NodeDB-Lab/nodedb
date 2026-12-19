@@ -7,12 +7,13 @@
 //! Raft.
 
 use crate::control::catalog_entry::entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::security::catalog::database_types::{DatabaseDescriptor, DatabaseStatus};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::descriptor_propose::{Landed, already_exists, landed, name_held_by_other};
 use super::gate::require_cluster_admin;
 use super::support::{ddl_err, status};
 
@@ -103,14 +104,36 @@ pub async fn create_database(
         idle_session_timeout_secs: 0,
     };
 
-    // Propose through the metadata proposer so every replica applies the
-    // descriptor atomically.
-    propose_catalog_entry_async(
-        state,
-        &CatalogEntry::PutDatabase(Box::new(descriptor.clone())),
-    )
+    // The name is checked again under the DDL preparation lock, so two
+    // concurrent creates of one name cannot both commit. A loser wastes the
+    // id it allocated.
+    let mut deferred_err: Option<DdlError> = None;
+    let mut if_not_exists_noop = false;
+    let batch = propose_catalog_batch_async(state, |catalog| {
+        if name_held_by_other(catalog, name, None)? {
+            if if_not_exists {
+                if_not_exists_noop = true;
+            } else {
+                deferred_err = Some(already_exists(name));
+            }
+            return Ok(Vec::new());
+        }
+        Ok(vec![CatalogEntry::PutDatabase(Box::new(descriptor))])
+    })
     .await
     .map_err(|e| DdlError::from_error_in_context("catalog propose failed", &e))?;
+    if if_not_exists_noop {
+        return Ok(status("CREATE DATABASE"));
+    }
+    if let Some(err) = deferred_err {
+        return Err(err);
+    }
+    if landed(catalog, batch.outcome, db_id, name)? == Landed::NameTaken {
+        if if_not_exists {
+            return Ok(status("CREATE DATABASE"));
+        }
+        return Err(already_exists(name));
+    }
 
     state.audit_record_with_db(
         crate::control::security::audit::AuditEvent::DatabaseCreated,
@@ -165,6 +188,39 @@ mod tests {
             .await
             .expect("IF NOT EXISTS on an existing name succeeds");
         assert_eq!(existing.len(), 1);
+        cluster.shutdown().await;
+    }
+
+    /// Concurrent creates of one name commit one database: every other
+    /// create is refused with 42P04, and the catalog lists the name once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_creates_of_one_name_commit_one_database() {
+        let cluster = test_one_node::boot().await;
+        let mut creates = Vec::new();
+        for _ in 0..8 {
+            let state = std::sync::Arc::clone(&cluster.state);
+            creates.push(tokio::spawn(async move {
+                create_database(&state, &admin(), "dup", false, &[]).await
+            }));
+        }
+        let mut created = 0;
+        for create in creates {
+            match create.await.expect("create task") {
+                Ok(_) => created += 1,
+                Err(err) => assert_eq!(err.sqlstate, "42P04", "{err:?}"),
+            }
+        }
+        assert_eq!(created, 1);
+        let named = cluster
+            .state
+            .credentials
+            .catalog()
+            .list_databases()
+            .expect("list databases")
+            .into_iter()
+            .filter(|descriptor| descriptor.name == "dup")
+            .count();
+        assert_eq!(named, 1);
         cluster.shutdown().await;
     }
 

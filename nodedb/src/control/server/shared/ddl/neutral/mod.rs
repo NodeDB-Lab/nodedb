@@ -101,6 +101,7 @@ pub mod tree_ops;
 pub mod trigger;
 pub mod typeguard;
 pub mod user;
+mod user_propose;
 pub mod vector_replicate;
 pub mod version_history;
 pub mod weighted_pick;

@@ -133,11 +133,12 @@ impl ImpersonationStore {
         reason: &str,
     ) -> crate::Result<()> {
         let now = now_secs();
+        let expires_at = super::time::expiry_after(now, expires_secs)?;
         let deleg = Delegation {
             delegator_user_id: delegator_user_id.into(),
             delegate_user_id: delegate_user_id.into(),
             scopes,
-            expires_at: now + expires_secs,
+            expires_at,
             reason: reason.into(),
             created_at: now,
         };
@@ -222,6 +223,17 @@ mod tests {
 
         store.stop_impersonation("admin_1");
         assert!(store.get_impersonation("admin_1").is_none());
+    }
+
+    #[test]
+    fn delegation_refuses_an_expiry_past_the_clock_range() {
+        let store = ImpersonationStore::new(3600);
+        assert!(
+            store
+                .delegate("a", "b", vec!["s".into()], u64::MAX, "r")
+                .is_err()
+        );
+        assert!(store.delegated_scopes("b").is_empty());
     }
 
     #[test]

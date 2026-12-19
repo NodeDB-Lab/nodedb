@@ -19,7 +19,9 @@ use nodedb_types::backup_envelope::{DatabaseBlob, Envelope, SECTION_ORIGIN_DATAB
 
 use crate::Error;
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::{
+    BatchOutcome, propose_catalog_batch_async, propose_catalog_entry_async,
+};
 use crate::control::security::catalog::{DatabaseDescriptor, DatabaseStatus};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
@@ -160,7 +162,7 @@ async fn create_database(state: &SharedState, blob: &DatabaseBlob) -> Result<Dat
         mirror_origin: None,
         ..source
     };
-    propose_catalog_entry_async(state, &CatalogEntry::PutDatabase(Box::new(descriptor))).await?;
+    propose_new_database(state, descriptor).await?;
 
     if let Some(record) = &blob.database_quota {
         restore_database_quota(state, id, record).await?;
@@ -176,6 +178,45 @@ async fn create_database(state: &SharedState, blob: &DatabaseBlob) -> Result<Dat
         ),
     );
     Ok(id)
+}
+
+/// Propose new database `descriptor` under the DDL preparation lock.
+///
+/// The plan checks the name under the lock, so a concurrent create of the
+/// name cannot also commit. A replicated entry is read back: the applier
+/// refuses a name another database holds.
+async fn propose_new_database(
+    state: &SharedState,
+    descriptor: DatabaseDescriptor,
+) -> Result<(), Error> {
+    let (id, name) = (descriptor.id, descriptor.name.clone());
+    let mut taken = false;
+    let batch = propose_catalog_batch_async(state, |catalog| {
+        if catalog.get_database_id_by_name(&name)?.is_some() {
+            taken = true;
+            return Ok(Vec::new());
+        }
+        Ok(vec![CatalogEntry::PutDatabase(Box::new(descriptor))])
+    })
+    .await?;
+    let landed = match batch.outcome {
+        BatchOutcome::Buffered => true,
+        BatchOutcome::Empty => false,
+        BatchOutcome::Replicated { .. } => state
+            .credentials
+            .catalog()
+            .get_database(id)?
+            .is_some_and(|row| row.name == name),
+    };
+    if taken || !landed {
+        return Err(Error::BadRequest {
+            detail: format!(
+                "restore refused: another statement created database '{name}' while the \
+                 restore created it. Retry the restore: it restores into that database"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Install the backed-up quota of a database the restore created.

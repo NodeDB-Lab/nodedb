@@ -63,6 +63,12 @@ pub fn apply_to(
         CatalogEntry::PutTenantWithAdmin { tenant, admin } => {
             tenant::put_with_admin(tenant, admin, catalog)?
         }
+        CatalogEntry::PutDatabase(descriptor) => database::put(descriptor, catalog)?,
+        CatalogEntry::CloneDatabase {
+            target_descriptor,
+            source_db_id,
+            incarnation,
+        } => database::clone_apply(target_descriptor, *source_db_id, *incarnation, catalog)?,
         CatalogEntry::PutUser(stored) => user::put(stored, catalog)?,
         CatalogEntry::PutRole(stored) => role::put(stored, catalog)?,
         CatalogEntry::DeleteRole { name } => role::delete(name, catalog)?,
@@ -75,27 +81,7 @@ pub fn apply_to(
         return Ok(outcome);
     }
     #[cfg(debug_assertions)]
-    {
-        // Narrow to OrphanRow (primary row without owner row, or vice versa).
-        // DanglingReference is test-fixture hygiene / legitimate startup
-        // state — leave those to the full startup-time verifier.
-        use crate::control::cluster::recovery_check::divergence::DivergenceKind;
-        let orphans: Vec<_> =
-            crate::control::cluster::recovery_check::integrity::verify_redb_integrity(catalog)
-                .into_iter()
-                .filter(|d| matches!(d.kind, DivergenceKind::OrphanRow { .. }))
-                .collect();
-        if let Some(DivergenceKind::OrphanRow { kind, .. }) = orphans.first().map(|d| &d.kind) {
-            crate::diag::catalog_apply_orphan_row(entry.kind(), kind, orphans.len());
-            return Err(crate::Error::CatalogIntegrityViolation {
-                entry_kind: entry.kind().to_string(),
-                detail: format!(
-                    "every parent-replicated Put* variant must write both the primary row \
-                     and the StoredOwner row; orphan violations: {orphans:?}"
-                ),
-            });
-        }
-    }
+    super::orphan_check::check(entry, catalog)?;
     Ok(outcome)
 }
 
@@ -271,7 +257,8 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             tenant_id,
             name,
         } => custom_type::delete(*database_id, *tenant_id, name, catalog),
-        CatalogEntry::PutDatabase(descriptor) => database::put(descriptor, catalog),
+        // Applied by `apply_to`, which reports a refused entry.
+        CatalogEntry::PutDatabase(_) | CatalogEntry::CloneDatabase { .. } => Ok(()),
         CatalogEntry::DeleteDatabase { db_id } => database::delete(*db_id, catalog),
         CatalogEntry::PutDatabaseGrant {
             db_id,
@@ -283,11 +270,6 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             user_id,
             privilege,
         } => database::delete_grant(*db_id, *user_id, privilege, catalog),
-        CatalogEntry::CloneDatabase {
-            target_descriptor,
-            source_db_id,
-            incarnation,
-        } => database::clone_apply(target_descriptor, *source_db_id, *incarnation, catalog),
         CatalogEntry::PutOidcProvider(provider) => oidc_provider::put(provider, catalog),
         CatalogEntry::DeleteOidcProvider { name } => oidc_provider::delete(name, catalog),
         CatalogEntry::RecordWalTombstone {

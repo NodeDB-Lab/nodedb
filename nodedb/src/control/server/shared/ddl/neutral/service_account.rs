@@ -15,6 +15,7 @@ use super::super::result::{DdlError, DdlResult};
 use super::auth_support::{
     parse_role, require_tenant_admin, status, strip_if_exists, strip_if_not_exists,
 };
+use super::user_propose::{NewUser, propose_new_user, propose_user_mutation};
 
 /// Superuser gate: on denial it emits `AuditEvent::PermissionDenied`
 /// (database-less scope, a `None` `db_id`) and returns SQLSTATE 42501.
@@ -150,14 +151,9 @@ pub async fn create_service_account(
     // earlier in its transaction counts, dropped earlier in it frees it.
     // `IF NOT EXISTS`: re-creating an existing service account in the target
     // tenant is a no-op; a collision with another tenant is refused with 42710.
+    // The proposal checks the name again under the DDL preparation lock.
     if let Some(existing) = super::role_checks::visible_user(state, name) {
-        if if_not_exists && existing.tenant_id == tenant_id.as_u64() {
-            return Ok(status("CREATE SERVICE ACCOUNT"));
-        }
-        return Err(DdlError::new(
-            "42710",
-            format!("user or service account '{name}' already exists"),
-        ));
+        return account_name_taken(Some(existing.tenant_id), name, tenant_id, if_not_exists);
     }
 
     let mut accessible_databases: Vec<nodedb_types::id::DatabaseId> =
@@ -185,11 +181,14 @@ pub async fn create_service_account(
         .credentials
         .prepare_new_service_account(name, tenant_id, vec![role.clone()], accessible_databases)
         .map_err(|e| DdlError::new("42710", e.to_string()))?;
-    let entry = crate::control::catalog_entry::CatalogEntry::PutUser(Box::new(stored));
-    let outcome = crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    if outcome.is_durable() {
+    let proposed = match propose_new_user(state, stored).await? {
+        NewUser::Taken => {
+            let holder = super::role_checks::visible_user(state, name).map(|u| u.tenant_id);
+            return account_name_taken(holder, name, tenant_id, if_not_exists);
+        }
+        NewUser::Proposed(proposed) => proposed,
+    };
+    if proposed.applied {
         super::role_checks::confirm_user_roles(
             state,
             name,
@@ -332,14 +331,15 @@ pub async fn alter_service_account_set_databases(
         }
     }
 
-    let stored = state
-        .credentials
-        .prepare_service_account_databases_from(user, db_ids)
-        .map_err(|e| DdlError::from_error(&e))?;
-    let entry = crate::control::catalog_entry::CatalogEntry::PutUser(Box::new(stored));
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    // The record is built under the DDL preparation lock from the account
+    // read there, so a concurrent change to the account is kept.
+    propose_user_mutation(state, &user, |base| {
+        state
+            .credentials
+            .prepare_service_account_databases_from(base.clone(), db_ids)
+            .map_err(|e| DdlError::from_error(&e))
+    })
+    .await?;
 
     state.audit_record(
         AuditEvent::PrivilegeChange,
@@ -349,6 +349,24 @@ pub async fn alter_service_account_set_databases(
     );
 
     Ok(status("ALTER SERVICE ACCOUNT"))
+}
+
+/// The result of a CREATE SERVICE ACCOUNT whose name is taken: a no-op
+/// success under `IF NOT EXISTS` when the holder is in the target tenant, else
+/// 42710.
+fn account_name_taken(
+    holder_tenant: Option<u64>,
+    name: &str,
+    tenant_id: crate::types::TenantId,
+    if_not_exists: bool,
+) -> Result<Vec<DdlResult>, DdlError> {
+    if if_not_exists && holder_tenant == Some(tenant_id.as_u64()) {
+        return Ok(status("CREATE SERVICE ACCOUNT"));
+    }
+    Err(DdlError::new(
+        "42710",
+        format!("user or service account '{name}' already exists"),
+    ))
 }
 
 /// Resolve a database name to its `DatabaseId`, returning a [`DdlError`] if not found.
@@ -361,4 +379,22 @@ fn resolve_database(
         .get_database_id_by_name(name)
         .map_err(|e| DdlError::from_error(&e))?;
     resolved.ok_or_else(|| DdlError::new("42704", format!("database '{name}' not found")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taken_account_name_is_a_no_op_only_under_if_not_exists_in_the_same_tenant() {
+        let tenant = crate::types::TenantId::new(1);
+        assert!(account_name_taken(Some(1), "svc", tenant, true).is_ok());
+        let err = account_name_taken(Some(1), "svc", tenant, false).expect_err("name taken");
+        assert_eq!(err.sqlstate, "42710");
+        assert_eq!(err.message, "user or service account 'svc' already exists");
+        let err = account_name_taken(Some(2), "svc", tenant, true).expect_err("other tenant");
+        assert_eq!(err.sqlstate, "42710");
+        let err = account_name_taken(None, "svc", tenant, true).expect_err("holder gone");
+        assert_eq!(err.sqlstate, "42710");
+    }
 }

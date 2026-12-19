@@ -6,7 +6,7 @@
 //! let resolve and apply disagree.
 
 use nodedb_physical::kv_atomic::compute;
-use nodedb_physical::physical_plan::{KvCounterShape, KvResolveOutcome};
+use nodedb_physical::physical_plan::{KvCounterShape, KvResolveOutcome, KvTtlMode};
 use nodedb_types::DatabaseId;
 
 use super::context::{ResolveResult, ResolvedPut, expiry_from_ttl, one, put_mutation};
@@ -27,13 +27,15 @@ fn base64_body(body: Option<&[u8]>) -> Option<String> {
 }
 
 impl CoreLoop {
-    /// Resolve `INCR`. `ttl_ms > 0` installs a fresh expiry; `ttl_ms == 0`
-    /// preserves the existing one, matching `atomic_put` (not `KvEngine::put`).
+    /// Resolve `INCR`. The TTL `ttl_mode` arms for this key installs a fresh
+    /// expiry; no TTL preserves the existing one, matching `atomic_put` (not
+    /// `KvEngine::put`).
     pub(super) fn resolve_kv_incr(
         &self,
         ctx: KvAtomicCtx<'_>,
         delta: i64,
         ttl_ms: u64,
+        ttl_mode: KvTtlMode,
         shape: &KvCounterShape,
     ) -> ResolveResult {
         let KvAtomicCtx {
@@ -51,6 +53,7 @@ impl CoreLoop {
         }
         let now_ms = self.kv_ttl_now_ms(task);
         let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
+        let ttl_ms = ttl_mode.effective_ttl_ms(ttl_ms, current.is_none());
         let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
         let (new_value, computed) =
             compute::incr_with_pk(current.as_deref(), delta, shape, pk_column.as_deref())
@@ -436,6 +439,7 @@ mod tests {
             key: key.to_vec(),
             delta,
             ttl_ms: 0,
+            ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
             surrogate: Surrogate::new(1),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             shape: nodedb_physical::physical_plan::KvCounterShape::Raw,

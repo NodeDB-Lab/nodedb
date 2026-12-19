@@ -6,7 +6,7 @@
 //! optional), parallel to the `CREATE TENANT <name>` and
 //! `SHOW TENANT <name|id>` paths.
 //!
-//! The `reconcile_tenant_users` cleanup calls `neutral::user::drop_user`
+//! The `drop_lifecycle_admin` cleanup calls `neutral::user::drop_user`
 //! directly, because that function is protocol-neutral.
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -87,6 +87,14 @@ pub async fn drop_tenant(
         ));
     }
 
+    // A drop the reconcile refuses must keep its approval, so the refusal runs
+    // before the gate consumes one.
+    let lifecycle_admin = tenant_blockers(state, tenant_id)?;
+
+    let op_key = format!("DROP TENANT {tid}");
+    let gate =
+        super::super::emergency_ddl::two_party_gate(state, identity, "DROP TENANT", &op_key)?;
+
     // Reconcile the tenant's users before removing the tenant row.
     //
     // `SHOW TENANTS` derives its row set from the union of catalog
@@ -100,7 +108,9 @@ pub async fn drop_tenant(
     //     `CREATE TENANT` is dropped as part of the tenant lifecycle;
     //   * any other user is real and operator-owned — refuse the drop
     //     (`42501`) and name them, so nobody is silently hard-deleted.
-    reconcile_tenant_users(state, identity, tenant_id).await?;
+    if let Some(admin) = lifecycle_admin {
+        drop_lifecycle_admin(state, identity, &admin).await?;
+    }
 
     let entry = CatalogEntry::DeleteTenant { tenant_id: tid };
     propose_catalog_entry_async(state, &entry)
@@ -111,38 +121,35 @@ pub async fn drop_tenant(
         AuditEvent::TenantDeleted,
         Some(tenant_id),
         &identity.username,
-        &format!("dropped tenant {tenant_id}"),
+        &format!(
+            "dropped tenant {tenant_id} (approved by {})",
+            gate.approvers(identity)
+        ),
     );
 
     Ok(status("DROP TENANT"))
 }
 
-/// Reconcile the users that belong to `tenant_id` before its catalog
-/// row is removed, so the tenant cannot survive as a ghost in
-/// `SHOW TENANTS` (which unions catalog tenants with every user's
-/// `tenant_id`).
+/// Check the users that belong to `tenant_id` before its catalog row is
+/// removed, so the tenant cannot survive as a ghost in `SHOW TENANTS` (which
+/// unions catalog tenants with every user's `tenant_id`).
 ///
-/// The lifecycle-owned administrator persisted by `CREATE TENANT` is
-/// hard-dropped through the canonical `DROP USER`
-/// path. Any other user is operator-owned: the drop is refused with
-/// `42501` and the remaining users are named, so no real account is
-/// ever silently hard-deleted by a tenant drop.
-async fn reconcile_tenant_users(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    tenant_id: TenantId,
-) -> Result<(), DdlError> {
+/// Any user other than the lifecycle-owned administrator persisted by
+/// `CREATE TENANT` is operator-owned. The drop is refused with `42501` and
+/// those users are named, so no real account is silently hard-deleted.
+/// Returns the lifecycle administrator, which the drop removes.
+fn tenant_blockers(state: &SharedState, tenant_id: TenantId) -> Result<Option<String>, DdlError> {
     let Some(admin_username) = state
         .credentials
         .catalog()
         .authoritative_tenant_admin(tenant_id.as_u64())
         .map_err(|error| DdlError::from_error_in_context("load tenant administrator", &error))?
     else {
-        return Ok(());
+        return Ok(None);
     };
 
-    // The same active-user set `SHOW TENANTS` unions over — reconciling
-    // exactly this set is what clears the ghost.
+    // The same active-user set `SHOW TENANTS` unions over: checking exactly
+    // this set is what clears the ghost.
     let members: Vec<String> = state
         .credentials
         .list_user_details()
@@ -173,15 +180,19 @@ async fn reconcile_tenant_users(
             ),
         ));
     }
+    Ok(lifecycle_admin)
+}
 
-    // Only the lifecycle-owned admin remains (if any): hard-delete it
-    // through the canonical `DROP USER` handler so ownership
-    // reassignment, session invalidation, and catalog + redb removal
-    // all run — the same guarantees `DROP USER` gives directly.
-    if let Some(admin) = lifecycle_admin {
-        let parts = ["DROP", "USER", admin.as_str()];
-        super::super::user::drop_tenant_admin(state, identity, &parts).await?;
-    }
-
-    Ok(())
+/// Hard-delete the lifecycle-owned administrator through the canonical
+/// `DROP USER` handler, so ownership reassignment, session invalidation, and
+/// catalog and redb removal all run.
+async fn drop_lifecycle_admin(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    admin: &str,
+) -> Result<(), DdlError> {
+    let parts = ["DROP", "USER", admin];
+    super::super::user::drop_tenant_admin(state, identity, &parts)
+        .await
+        .map(|_| ())
 }
