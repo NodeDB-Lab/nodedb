@@ -7,6 +7,7 @@ mod dispatch;
 mod dispatch_graph;
 mod document;
 mod graph;
+mod kv;
 mod session_statement;
 mod sql_lifecycle;
 mod text_search;

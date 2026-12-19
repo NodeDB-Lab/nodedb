@@ -170,13 +170,9 @@ impl RlsCtx<'_> {
                 .map(|(field, value)| (field.to_ascii_lowercase(), value))
                 .collect(),
         );
-        let bytes =
-            nodedb_types::value_to_msgpack(&image).map_err(|error| crate::Error::PlanError {
-                detail: format!("RLS write admission could not re-encode the row image: {error}"),
-            })?;
-        crate::control::security::rls::admit_compiled_write_image(
+        crate::control::security::rls::admit_compiled_write_value(
             &check,
-            &bytes,
+            &image,
             self.tenant_id,
             collection.as_str(),
             &self.crs(),

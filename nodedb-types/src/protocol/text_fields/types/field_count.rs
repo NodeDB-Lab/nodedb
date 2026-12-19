@@ -309,6 +309,12 @@ impl TextFields {
         if self.expected_version.is_some() {
             n += 1;
         }
+        if self.as_of_ms.is_some() {
+            n += 1;
+        }
+        if self.valid_at_ms.is_some() {
+            n += 1;
+        }
         n
     }
 }

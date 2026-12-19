@@ -174,6 +174,16 @@ pub enum OpCode {
     PointGetVersioned = 0x9F,
     /// Conditional point put that succeeds only when current `sys_from == expected_version`.
     PointPutIfVersion = 0xA0,
+
+    // ── Bitemporal point read & KV point RPCs ────────────────────
+    /// Point get at an optional system-time (`as_of_ms`) and/or valid-time (`valid_at_ms`).
+    PointGetAsOf = 0xA1,
+    /// Single-key KV get (returns raw MessagePack value bytes or null).
+    KvGet = 0xA2,
+    /// Single-key KV put with optional `ttl_ms`.
+    KvPut = 0xA3,
+    /// Single-key KV delete (idempotent no-op on missing key).
+    KvDel = 0xA4,
 }
 
 impl OpCode {
@@ -222,6 +232,8 @@ impl OpCode {
                 | OpCode::EdgePutBatch
                 | OpCode::EdgeDeleteBatch
                 | OpCode::PointPutIfVersion
+                | OpCode::KvPut
+                | OpCode::KvDel
         )
     }
 }
@@ -326,6 +338,10 @@ impl TryFrom<u8> for OpCode {
             0x9E => Ok(OpCode::EdgeDeleteBatch),
             0x9F => Ok(OpCode::PointGetVersioned),
             0xA0 => Ok(OpCode::PointPutIfVersion),
+            0xA1 => Ok(OpCode::PointGetAsOf),
+            0xA2 => Ok(OpCode::KvGet),
+            0xA3 => Ok(OpCode::KvPut),
+            0xA4 => Ok(OpCode::KvDel),
             other => Err(UnknownOpCode(other)),
         }
     }
@@ -436,5 +452,21 @@ mod tests {
         assert_eq!(u8::from(OpCode::PointPutIfVersion), 0xA0);
         assert!(!OpCode::PointGetVersioned.is_write());
         assert!(OpCode::PointPutIfVersion.is_write());
+    }
+
+    #[test]
+    fn point_get_as_of_and_kv_point_opcodes_roundtrip_and_write_classification() {
+        assert_eq!(OpCode::try_from(0xA1), Ok(OpCode::PointGetAsOf));
+        assert_eq!(OpCode::try_from(0xA2), Ok(OpCode::KvGet));
+        assert_eq!(OpCode::try_from(0xA3), Ok(OpCode::KvPut));
+        assert_eq!(OpCode::try_from(0xA4), Ok(OpCode::KvDel));
+        assert_eq!(u8::from(OpCode::PointGetAsOf), 0xA1);
+        assert_eq!(u8::from(OpCode::KvGet), 0xA2);
+        assert_eq!(u8::from(OpCode::KvPut), 0xA3);
+        assert_eq!(u8::from(OpCode::KvDel), 0xA4);
+        assert!(!OpCode::PointGetAsOf.is_write());
+        assert!(!OpCode::KvGet.is_write());
+        assert!(OpCode::KvPut.is_write());
+        assert!(OpCode::KvDel.is_write());
     }
 }

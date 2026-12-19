@@ -387,4 +387,12 @@ pub struct TextFields {
     /// Expected `sys_from` version for `OpCode::PointPutIfVersion`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<u64>,
+
+    // ── Bitemporal point reads ───────────────────────────────
+    /// Optional system-time cut (epoch ms) for `OpCode::PointGetAsOf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<i64>,
+    /// Optional valid-time timestamp (epoch ms) for `OpCode::PointGetAsOf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_at_ms: Option<i64>,
 }

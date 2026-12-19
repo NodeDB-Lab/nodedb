@@ -19,7 +19,9 @@ pub(crate) fn admission_operation(op: OpCode) -> &'static str {
         // Point reads.
         OpCode::PointGet
         | OpCode::PointGetVersioned
+        | OpCode::PointGetAsOf
         | OpCode::CrdtRead
+        | OpCode::KvGet
         | OpCode::KvGetTtl
         | OpCode::KvBatchGet
         | OpCode::KvFieldGet
@@ -29,6 +31,8 @@ pub(crate) fn admission_operation(op: OpCode) -> &'static str {
         OpCode::PointPut
         | OpCode::PointPutIfVersion
         | OpCode::PointDelete
+        | OpCode::KvPut
+        | OpCode::KvDel
         | OpCode::CrdtApply
         | OpCode::CrdtListInsert
         | OpCode::CrdtListDelete

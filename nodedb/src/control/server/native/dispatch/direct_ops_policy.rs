@@ -108,7 +108,18 @@ pub(super) async fn enforce_direct_op_policy(
             plan,
             snapshot.statement_cap(),
         ),
-        Ok(None) => {}
+        Ok(None) => {
+            if crate::control::planner::system_cut::plan_holds_unpinned_cut(plan)
+                && let Err(e) = crate::control::planner::system_cut::pin_single_plan_cuts(
+                    ctx.state,
+                    ctx.database_id(),
+                    plan,
+                )
+                .await
+            {
+                return Some(error_to_native(seq, &e));
+            }
+        }
         Err(e) => return Some(error_to_native(seq, &e)),
     }
 
