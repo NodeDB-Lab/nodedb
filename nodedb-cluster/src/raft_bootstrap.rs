@@ -107,13 +107,19 @@ fn install_staged_log(
     // `hard_link` fails when the target exists, where `rename` replaces it, so
     // a log another writer created after the caller's check is never
     // overwritten. Dropping the guard removes the staging link.
-    std::fs::hard_link(staging, target).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            refuse(target, "a log already exists there".into())
-        } else {
-            refuse(target, format!("publish staged log: {e}"))
+    match std::fs::hard_link(staging, target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(refuse(target, "a log already exists there".into()));
         }
-    })?;
+        // A file system without hard links cannot publish by link. The
+        // target is checked once more, and the rename publishes it.
+        Err(_) if !target.exists() => {
+            std::fs::rename(staging, target)
+                .map_err(|e| refuse(target, format!("publish staged log: {e}")))?;
+        }
+        Err(e) => return Err(refuse(target, format!("publish staged log: {e}"))),
+    }
     drop(cleanup);
     sync_parent(target)
 }
