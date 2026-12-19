@@ -23,6 +23,12 @@ const NON_DETERMINISTIC: &[&str] = &[
     "ulid",
     "cuid2",
     "nanoid",
+    "current_user",
+    "current_role",
+    "user",
+    "session_user",
+    "current_catalog",
+    "current_database",
 ];
 
 pub(super) fn validate_deterministic(expr: &SqlExpr) -> Result<(), ExprParseError> {
@@ -167,6 +173,10 @@ mod tests {
             "CURRVAL('s')",
             "setval('s', 1)",
             "SETVAL('s', 1)",
+            "current_user()",
+            "session_user()",
+            "current_database()",
+            "lower(current_user())",
         ] {
             let err = parse_generated_expr(expr)
                 .expect_err(&format!("{expr} must be rejected as non-deterministic"));
