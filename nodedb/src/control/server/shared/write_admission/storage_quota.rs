@@ -75,7 +75,7 @@ fn source_is_gated(source: EventSource) -> bool {
         | EventSource::CrdtSync
         | EventSource::Deferred
         | EventSource::ImplicitClient => true,
-        EventSource::RaftFollower | EventSource::Restore => false,
+        EventSource::RaftFollower | EventSource::Restore | EventSource::InternalSink => false,
     }
 }
 

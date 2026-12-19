@@ -380,6 +380,10 @@ pub enum EventSource {
     /// source: its rows carry `User` and fire ASYNC triggers, as an
     /// autocommit write's do. No event carries this source.
     ImplicitClient,
+    /// Internal Event-Plane sink write (e.g. push delivery ledger updates).
+    /// Suppressed from AFTER triggers, DEFINE EVENT actions, DML auditing,
+    /// CRDT sync packaging, CDC, and materialized views.
+    InternalSink,
 }
 
 impl EventSource {
@@ -393,6 +397,7 @@ impl EventSource {
             Self::Deferred => "deferred",
             Self::Restore => "restore",
             Self::ImplicitClient => "implicit_client",
+            Self::InternalSink => "internal_sink",
         }
     }
 
@@ -414,6 +419,7 @@ impl EventSource {
             Self::CrdtSync => Self::CrdtSync,
             Self::Deferred => Self::Deferred,
             Self::Restore => Self::Restore,
+            Self::InternalSink => Self::InternalSink,
         }
     }
 
@@ -434,7 +440,7 @@ impl EventSource {
     pub const fn committed_row_override(self, row_source: Self) -> Self {
         match self {
             Self::User | Self::Deferred | Self::ImplicitClient | Self::Trigger => row_source,
-            Self::RaftFollower | Self::CrdtSync | Self::Restore => self,
+            Self::RaftFollower | Self::CrdtSync | Self::Restore | Self::InternalSink => self,
         }
     }
 
@@ -450,6 +456,7 @@ impl EventSource {
             Self::Deferred => 5,
             Self::Restore => 6,
             Self::ImplicitClient => 7,
+            Self::InternalSink => 8,
         }
     }
 
@@ -464,6 +471,7 @@ impl EventSource {
             5 => Some(Self::Deferred),
             6 => Some(Self::Restore),
             7 => Some(Self::ImplicitClient),
+            8 => Some(Self::InternalSink),
             _ => None,
         }
     }
@@ -478,6 +486,7 @@ impl EventSource {
             "deferred" => Some(Self::Deferred),
             "restore" => Some(Self::Restore),
             "implicit_client" => Some(Self::ImplicitClient),
+            "internal_sink" => Some(Self::InternalSink),
             _ => None,
         }
     }
@@ -586,6 +595,7 @@ mod tests {
             EventSource::Deferred,
             EventSource::Restore,
             EventSource::ImplicitClient,
+            EventSource::InternalSink,
         ] {
             assert_eq!(EventSource::from_name(source.as_str()), Some(source));
             let json = sonic_rs::to_string(&source).expect("encode source");
@@ -606,6 +616,7 @@ mod tests {
             EventSource::Deferred,
             EventSource::Restore,
             EventSource::ImplicitClient,
+            EventSource::InternalSink,
         ] {
             assert_ne!(source.wal_code(), nodedb_wal::NO_EVENT_SOURCE);
             assert_eq!(EventSource::from_wal_code(source.wal_code()), Some(source));

@@ -80,7 +80,8 @@ fn decide_proposal(
             | EventSource::CrdtSync
             | EventSource::Deferred
             | EventSource::ImplicitClient
-            | EventSource::Restore,
+            | EventSource::Restore
+            | EventSource::InternalSink,
             _,
         ) => decide_write(fence, database_id, source, is_write),
     }
@@ -127,7 +128,7 @@ fn source_is_gated(source: EventSource) -> bool {
         | EventSource::Deferred
         | EventSource::ImplicitClient
         | EventSource::Restore => true,
-        EventSource::RaftFollower => false,
+        EventSource::RaftFollower | EventSource::InternalSink => false,
     }
 }
 

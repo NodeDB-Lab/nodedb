@@ -82,6 +82,7 @@ pub enum ReplicatedEventSource {
     Deferred,
     Restore,
     ImplicitClient,
+    InternalSink,
 }
 
 impl From<EventSource> for ReplicatedEventSource {
@@ -94,6 +95,7 @@ impl From<EventSource> for ReplicatedEventSource {
             EventSource::Deferred => Self::Deferred,
             EventSource::Restore => Self::Restore,
             EventSource::ImplicitClient => Self::ImplicitClient,
+            EventSource::InternalSink => Self::InternalSink,
         }
     }
 }
@@ -108,6 +110,7 @@ impl From<ReplicatedEventSource> for EventSource {
             ReplicatedEventSource::Deferred => Self::Deferred,
             ReplicatedEventSource::Restore => Self::Restore,
             ReplicatedEventSource::ImplicitClient => Self::ImplicitClient,
+            ReplicatedEventSource::InternalSink => Self::InternalSink,
         }
     }
 }

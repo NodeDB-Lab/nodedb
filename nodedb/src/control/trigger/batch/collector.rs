@@ -340,7 +340,8 @@ pub fn push_write_event(
         | EventSource::RaftFollower
         | EventSource::CrdtSync
         | EventSource::Deferred
-        | EventSource::Restore => return None,
+        | EventSource::Restore
+        | EventSource::InternalSink => return None,
     }
 
     let op_str = match event.op {

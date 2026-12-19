@@ -50,7 +50,8 @@ pub fn audit_dml_event(
         | EventSource::RaftFollower
         | EventSource::CrdtSync
         | EventSource::Deferred
-        | EventSource::Restore => return None,
+        | EventSource::Restore
+        | EventSource::InternalSink => return None,
     }
 
     // Only data-modifying ops (not Heartbeat or Publish).
@@ -158,7 +159,8 @@ mod tests {
             | EventSource::RaftFollower
             | EventSource::CrdtSync
             | EventSource::Deferred
-            | EventSource::Restore => {}
+            | EventSource::Restore
+            | EventSource::InternalSink => {}
         }
     }
 

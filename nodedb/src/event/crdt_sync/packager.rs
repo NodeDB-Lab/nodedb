@@ -101,7 +101,8 @@ impl DeltaPackager {
             EventSource::Trigger
             | EventSource::RaftFollower
             | EventSource::CrdtSync
-            | EventSource::Deferred => return false,
+            | EventSource::Deferred
+            | EventSource::InternalSink => return false,
         }
 
         // A write event names its collection as storage keys it: qualified

@@ -296,3 +296,17 @@ pub(super) fn spawn_crdt_sync_delivery(shared_state: &SharedState, shutdown: &Sh
         handle,
     );
 }
+
+/// FCM push retry queue drain loop.
+pub(super) fn spawn_push_retry(shared_state: &Arc<SharedState>, shutdown: &ShutdownWatch) {
+    let handle = super::push::worker::spawn_push_retry_loop(
+        Arc::clone(shared_state),
+        shutdown.raw_receiver(),
+    );
+    register_event_loop(
+        shared_state,
+        "event_plane::push_retry",
+        ShutdownPhase::DrainingEventPlane,
+        handle,
+    );
+}

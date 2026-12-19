@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::control::state::SharedState;
 use crate::event::cdc::CdcRouter;
 use crate::event::sink_ledger::SinkEventKey;
-use crate::event::types::WriteEvent;
+use crate::event::types::{EventSource, WriteEvent};
 
 use super::delivery::DeliveryGuard;
 
@@ -108,7 +108,9 @@ async fn deliver_event(
     {
         held.push(row);
     }
-    accumulate_data_event(event, key.as_ref(), shared_state, cdc_router);
+    if event.source != EventSource::InternalSink {
+        accumulate_data_event(event, key.as_ref(), shared_state, cdc_router);
+    }
 }
 
 /// Dead-letter an event whose row image the Data Plane could not render.

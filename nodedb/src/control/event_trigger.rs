@@ -45,7 +45,8 @@ pub async fn process_write_event(
         EventSource::Trigger
         | EventSource::RaftFollower
         | EventSource::CrdtSync
-        | EventSource::Restore => false,
+        | EventSource::Restore
+        | EventSource::InternalSink => false,
     };
     if !fires {
         trace!(
