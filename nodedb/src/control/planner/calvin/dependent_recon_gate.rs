@@ -55,6 +55,32 @@ pub fn plan_needs_implicit_edge_recon(
     Ok(None)
 }
 
+/// The database an edge recon runs under: the one the recon gate approved,
+/// or the first recon task's when the caller ran no gate.
+pub fn recon_database_of(
+    matched: Option<DatabaseId>,
+    tasks: &[PhysicalTask],
+) -> Option<DatabaseId> {
+    matched.or_else(|| {
+        tasks
+            .iter()
+            .find(|t| is_edge_recon_plan(&t.plan))
+            .map(|t| t.database_id)
+    })
+}
+
+/// [`recon_database_of`] for a route that fires on any recon plan, not only an
+/// edge-bearing one. An edge-bearing task's database wins over an earlier
+/// plain task's, as at the gate.
+pub fn edge_recon_database(
+    state: &SharedState,
+    tasks: &[PhysicalTask],
+    tenant_id: TenantId,
+) -> crate::Result<Option<DatabaseId>> {
+    let matched = plan_needs_implicit_edge_recon(state, tasks, tenant_id)?.map(|(_, db)| db);
+    Ok(recon_database_of(matched, tasks))
+}
+
 /// Whether `plan` takes the edge recon path when its collection is
 /// edge-bearing: a dependent predicate write, a CRDT document delete, or a
 /// TRUNCATE.
