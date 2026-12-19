@@ -495,9 +495,13 @@ async fn route_opcode(
         // Direct Data Plane operations.
         OpCode::PointGet
         | OpCode::PointGetVersioned
+        | OpCode::PointGetAsOf
         | OpCode::PointPut
         | OpCode::PointPutIfVersion
         | OpCode::PointDelete
+        | OpCode::KvGet
+        | OpCode::KvPut
+        | OpCode::KvDel
         | OpCode::VectorSearch
         | OpCode::RangeScan
         | OpCode::CrdtRead

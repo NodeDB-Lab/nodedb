@@ -9,6 +9,78 @@ use crate::bridge::envelope::PhysicalPlan;
 use crate::control::server::native::dispatch::DispatchCtx;
 use nodedb_physical::physical_plan::KvOp;
 
+fn require_kv_collection(ctx: &DispatchCtx<'_>, collection: &str) -> crate::Result<()> {
+    match super::collection_type(ctx, collection)? {
+        Some(nodedb_types::CollectionType::KeyValue(_)) => Ok(()),
+        Some(other) => Err(crate::Error::BadRequest {
+            detail: format!(
+                "KV point RPC requires a key-value collection, but '{collection}' is {other:?}"
+            ),
+        }),
+        None => Err(crate::Error::CollectionNotFound {
+            tenant_id: ctx.identity.tenant_id,
+            collection: collection.to_string(),
+        }),
+    }
+}
+
+pub(crate) async fn build_get(
+    ctx: &DispatchCtx<'_>,
+    fields: &TextFields,
+    collection: &str,
+) -> crate::Result<PhysicalPlan> {
+    require_kv_collection(ctx, collection)?;
+    let key = require_key_bytes(fields)?;
+    Ok(PhysicalPlan::Kv(KvOp::Get {
+        collection: QualifiedCollection::new(ctx.database_id(), collection),
+        key,
+        rls_filters: Vec::new(),
+        surrogate_ceiling: None,
+        system_time: SystemTimeScope::Current,
+    }))
+}
+
+pub(crate) async fn build_put(
+    ctx: &DispatchCtx<'_>,
+    fields: &TextFields,
+    collection: &str,
+) -> crate::Result<PhysicalPlan> {
+    require_kv_collection(ctx, collection)?;
+    let key = require_key_bytes(fields)?;
+    let value = fields.data.clone().unwrap_or_default();
+    let ttl_ms = fields.ttl_ms.unwrap_or(0);
+    let surrogate = super::helpers::assign_surrogate(ctx, collection, &key).await?;
+    Ok(PhysicalPlan::Kv(KvOp::Put {
+        collection: QualifiedCollection::new(ctx.database_id(), collection),
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
+        key,
+        value,
+        ttl_ms,
+        surrogate,
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        returning: None,
+        rls_filters: Vec::new(),
+        provenance: None,
+    }))
+}
+
+pub(crate) async fn build_del(
+    ctx: &DispatchCtx<'_>,
+    fields: &TextFields,
+    collection: &str,
+) -> crate::Result<PhysicalPlan> {
+    require_kv_collection(ctx, collection)?;
+    let key = require_key_bytes(fields)?;
+    Ok(PhysicalPlan::Kv(KvOp::Delete {
+        collection: QualifiedCollection::new(ctx.database_id(), collection),
+        keys: vec![key],
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        returning: None,
+        rls_filters: Vec::new(),
+        provenance: None,
+    }))
+}
+
 pub(crate) async fn build_scan(
     ctx: &DispatchCtx<'_>,
     fields: &TextFields,

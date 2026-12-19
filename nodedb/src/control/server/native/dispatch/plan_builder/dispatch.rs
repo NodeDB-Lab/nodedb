@@ -26,6 +26,7 @@ pub(crate) async fn build_plan(
         OpCode::PointGetVersioned => {
             document::build_point_get_versioned(ctx, fields, collection).await
         }
+        OpCode::PointGetAsOf => document::build_point_get_as_of(ctx, fields, collection).await,
         OpCode::PointPut => document::build_point_put(ctx, fields, collection).await,
         OpCode::PointPutIfVersion => {
             document::build_point_put_if_version(ctx, fields, collection).await
@@ -58,6 +59,9 @@ pub(crate) async fn build_plan(
         OpCode::EdgePut => graph::build_edge_put(ctx, fields, collection).await,
         OpCode::EdgeDelete => graph::build_edge_delete(ctx, fields, collection).await,
         // KV.
+        OpCode::KvGet => kv::build_get(ctx, fields, collection).await,
+        OpCode::KvPut => kv::build_put(ctx, fields, collection).await,
+        OpCode::KvDel => kv::build_del(ctx, fields, collection).await,
         OpCode::KvScan => kv::build_scan(ctx, fields, collection).await,
         OpCode::KvExpire => kv::build_expire(ctx, fields, collection).await,
         OpCode::KvPersist => kv::build_persist(ctx, fields, collection).await,
