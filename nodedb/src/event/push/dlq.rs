@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use redb::TableDefinition;
 use tracing::warn;
@@ -58,16 +58,16 @@ pub struct PushQueueEntry {
 pub struct PushQueues {
     pub retry_queue: Mutex<PushRetryQueue>,
     pub dlq: Mutex<PushDlq>,
+    pub concurrency: Arc<super::worker::PushConcurrency>,
 }
 
 impl PushQueues {
     /// Open both `push_retry.redb` and `push_dlq.redb` under `{data_dir}/event_plane/`.
     pub fn open(data_dir: &Path) -> crate::Result<Self> {
-        let retry_queue = PushRetryQueue::open(data_dir)?;
-        let dlq = PushDlq::open(data_dir)?;
         Ok(Self {
-            retry_queue: Mutex::new(retry_queue),
-            dlq: Mutex::new(dlq),
+            retry_queue: Mutex::new(PushRetryQueue::open(data_dir)?),
+            dlq: Mutex::new(PushDlq::open(data_dir)?),
+            concurrency: Arc::new(super::worker::PushConcurrency::new()),
         })
     }
 
@@ -76,6 +76,7 @@ impl PushQueues {
         Self {
             retry_queue: Mutex::new(PushRetryQueue::in_memory()),
             dlq: Mutex::new(PushDlq::in_memory(DEFAULT_MAX_ENTRIES)),
+            concurrency: Arc::new(super::worker::PushConcurrency::new()),
         }
     }
 }
@@ -145,8 +146,7 @@ impl PushRetryQueue {
             next_id = next_id.saturating_add(1);
         }
         if let Some(store) = &self.store {
-            let batch: Vec<(u64, &PushQueueEntry)> =
-                assigned.iter().map(|(id, e)| (*id, e)).collect();
+            let batch: Vec<_> = assigned.iter().map(|(id, e)| (*id, e)).collect();
             store.put_batch(&batch)?;
         }
         let mut ids = Vec::with_capacity(assigned.len());
@@ -217,6 +217,16 @@ impl PushRetryQueue {
         lease_ms: u64,
         max_batch: usize,
     ) -> crate::Result<Vec<PushQueueEntry>> {
+        self.peek_due_and_lease_filtered(now_ms, lease_ms, max_batch, |_| true)
+    }
+    /// Like [`Self::peek_due_and_lease`], leasing only entries whose `database_id` passes `allow_db`.
+    pub fn peek_due_and_lease_filtered(
+        &mut self,
+        now_ms: u64,
+        lease_ms: u64,
+        max_batch: usize,
+        allow_db: impl Fn(u64) -> bool,
+    ) -> crate::Result<Vec<PushQueueEntry>> {
         if max_batch == 0 {
             return Ok(Vec::new());
         }
@@ -224,6 +234,11 @@ impl PushRetryQueue {
             .due_index
             .iter()
             .take_while(|(due_ms, _)| *due_ms <= now_ms)
+            .filter(|(_, id)| {
+                self.entries
+                    .get(id)
+                    .is_some_and(|e| allow_db(e.database_id))
+            })
             .take(max_batch)
             .copied()
             .collect();
@@ -248,10 +263,7 @@ impl PushRetryQueue {
             return Ok(Vec::new());
         }
         if let Some(store) = &self.store {
-            let batch: Vec<(u64, &PushQueueEntry)> = updated_rows
-                .iter()
-                .map(|(_, id, entry)| (*id, entry))
-                .collect();
+            let batch: Vec<_> = updated_rows.iter().map(|(_, id, e)| (*id, e)).collect();
             store.put_batch(&batch)?;
         }
         let mut out = Vec::with_capacity(updated_rows.len());
@@ -391,10 +403,7 @@ impl PushDlq {
         if let Some(store) = &self.store {
             let batch: Vec<(u64, &PushQueueEntry)> =
                 assigned.iter().map(|(id, e)| (*id, e)).collect();
-            store.put_batch(&batch)?;
-            if !evicted_ids.is_empty() {
-                store.remove_keys(&evicted_ids)?;
-            }
+            store.put_batch_evicting(&batch, &evicted_ids)?;
         }
         for pos in evicted_positions.into_iter().rev() {
             if let Some(evicted) = self.entries.remove(pos) {
@@ -450,17 +459,32 @@ impl PushDlq {
 
     /// Mark a previously claimed or unresolved entry as resolved in redb and memory.
     pub fn resolve(&mut self, entry_id: u64) -> crate::Result<bool> {
-        let Some(pos) = self.entries.iter().position(|e| e.entry_id == entry_id) else {
-            return Ok(false);
-        };
-        let mut updated = self.entries[pos].clone();
-        updated.resolved = true;
-        if let Some(store) = &self.store {
-            store.put(entry_id, &updated)?;
+        Ok(self.resolve_batch(&[entry_id])? > 0)
+    }
+
+    /// Mark multiple entries as resolved in a single redb write transaction.
+    pub fn resolve_batch(&mut self, entry_ids: &[u64]) -> crate::Result<usize> {
+        let mut updates = Vec::with_capacity(entry_ids.len());
+        for &id in entry_ids {
+            if let Some(pos) = self.entries.iter().position(|e| e.entry_id == id) {
+                let mut updated = self.entries[pos].clone();
+                updated.resolved = true;
+                updates.push((pos, id, updated));
+            }
         }
-        self.entries[pos] = updated;
-        self.claimed.remove(&entry_id);
-        Ok(true)
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        if let Some(store) = &self.store {
+            let batch: Vec<_> = updates.iter().map(|(_, id, e)| (*id, e)).collect();
+            store.put_batch(&batch)?;
+        }
+        let count = updates.len();
+        for (pos, id, updated) in updates {
+            self.entries[pos] = updated;
+            self.claimed.remove(&id);
+        }
+        Ok(count)
     }
 
     /// Release an in-memory claim so the entry can be claimed or evicted again.

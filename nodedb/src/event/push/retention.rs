@@ -22,7 +22,7 @@ pub const DELIVERIES_RETENTION_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
 pub const RETENTION_GC_INTERVAL: Duration = Duration::from_secs(3_600);
 
 const GC_SCAN_PAGE_SIZE: usize = 500;
-const MAX_GC_BATCH: usize = 2_048;
+pub(super) const MAX_GC_BATCH: usize = 2_048;
 
 /// Compute the inclusive expiration cutoff timestamp in Unix epoch ms.
 pub fn retention_cutoff_ms(now_ms: u64, retention_ms: u64) -> u64 {

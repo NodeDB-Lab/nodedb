@@ -371,7 +371,7 @@ fn classify_response(
             }
         }
         408 => DeliveryOutcome::Retryable {
-            retry_after: None,
+            retry_after,
             error_code: effective_code.unwrap_or("REQUEST_TIMEOUT").to_string(),
         },
         429 => DeliveryOutcome::Retryable {

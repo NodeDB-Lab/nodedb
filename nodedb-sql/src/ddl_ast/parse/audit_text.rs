@@ -150,22 +150,48 @@ fn push_audit_text(trimmed: &str) -> Option<String> {
     if eq(0, "TEST") && eq(1, "PUSH") && eq(2, "TO") && eq(3, "TOKEN") {
         return Some("TEST PUSH TO TOKEN /* redacted */".to_string());
     }
-    let push_table_at = |idx: usize| -> Option<String> {
-        let (w, clean) = words.get(idx)?;
-        let combined = if !clean && w.ends_with('.') {
-            let (next, _) = words.get(idx + 1)?;
-            format!("{w}{next}")
-        } else {
-            (*w).to_string()
-        };
-        let table = combined.rsplit('.').next().unwrap_or(&combined);
+    let push_table_at = |start: usize| -> Option<String> {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        let mut expect_dot = false;
+        for (w, _) in words.iter().skip(start) {
+            if w.is_empty() {
+                break;
+            }
+            if w.eq_ignore_ascii_case("VALUES")
+                || w.eq_ignore_ascii_case("SET")
+                || w.eq_ignore_ascii_case("SELECT")
+            {
+                break;
+            }
+            let head = w.split('(').next().unwrap_or("");
+            let has_paren = head.len() < w.len();
+            if head == "." {
+                expect_dot = false;
+                continue;
+            }
+            if expect_dot && !head.starts_with('.') {
+                break;
+            }
+            if !head.is_empty() {
+                for seg in head.split('.') {
+                    if !seg.is_empty() {
+                        parts.push(seg.to_string());
+                    }
+                }
+            }
+            expect_dot = !head.ends_with('.');
+            if has_paren {
+                break;
+            }
+        }
+        let table = parts.last()?;
         let unquoted = table
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(table);
         (unquoted.eq_ignore_ascii_case("_push_outbox")
             || unquoted.eq_ignore_ascii_case("_push_devices"))
-        .then_some(combined)
+        .then(|| parts.join("."))
     };
     if eq(0, "INSERT")
         && eq(1, "INTO")
@@ -248,6 +274,27 @@ mod tests {
         assert_eq!(
             audit_text_for("UPDATE _push_devices SET fcm_token = 'secret'").as_deref(),
             Some("UPDATE _push_devices /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("INSERT INTO _push_outbox(token) VALUES ('secret')").as_deref(),
+            Some("INSERT INTO _push_outbox /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("INSERT INTO \"db\".\"_push_outbox\" (token) VALUES ('secret')")
+                .as_deref(),
+            Some("INSERT INTO \"db\".\"_push_outbox\" /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("INSERT INTO db . _push_outbox (token) VALUES ('secret')").as_deref(),
+            Some("INSERT INTO db._push_outbox /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("INSERT INTO db._push_outbox(token) VALUES ('secret')").as_deref(),
+            Some("INSERT INTO db._push_outbox /* redacted */")
+        );
+        assert_eq!(
+            audit_text_for("UPDATE \"db\".\"_push_devices\" SET fcm_token = 'secret'").as_deref(),
+            Some("UPDATE \"db\".\"_push_devices\" /* redacted */")
         );
         assert_eq!(
             audit_text_for("/* c */ CREATE  OR\nREPLACE PUSH PROVIDER fcm WITH (service_account_json = 'secret')")

@@ -32,6 +32,8 @@ pub const MAX_RETRIES: u32 = 5;
 pub const BASE_BACKOFF_MS: u64 = 1_000;
 /// Cap on exponential backoff in milliseconds.
 pub const MAX_BACKOFF_MS: u64 = 60_000;
+/// Cap on server `Retry-After` delay in milliseconds (5 minutes).
+pub const MAX_RETRY_AFTER_MS: u64 = 300_000;
 /// Poll interval for the background retry loop.
 pub const RETRY_POLL_INTERVAL_MS: u64 = 500;
 /// Maximum due entries drained per retry loop tick.
@@ -137,7 +139,7 @@ pub fn compute_retry_delay_ms(attempts: u32, retry_after: Option<Duration>) -> u
         .saturating_mul(1u64 << shift)
         .min(MAX_BACKOFF_MS);
     let header_ms = retry_after
-        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .map(|d| d.as_millis().min(u128::from(MAX_RETRY_AFTER_MS)) as u64)
         .unwrap_or(0);
     exp_ms.max(header_ms)
 }
@@ -423,7 +425,6 @@ pub fn spawn_push_retry_loop(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         use futures::stream::{FuturesUnordered, StreamExt};
-        let concurrency = PushConcurrency::new();
         let mut interval = tokio::time::interval(Duration::from_millis(RETRY_POLL_INTERVAL_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -438,58 +439,47 @@ pub fn spawn_push_retry_loop(
                     let Some(queues) = state.push_queues.get().cloned() else {
                         continue;
                     };
+                    let concurrency = Arc::clone(&queues.concurrency);
+                    let mut owned_leases = HashMap::new();
+                    for (db_id, _) in state.push_providers.list_scopes() {
+                        let key = db_id.as_u64();
+                        if owned_leases.contains_key(&key) { continue; }
+                        if let Some(lease) = crate::event::cdc::sink_owner::sink_lease(
+                            &state, db_id, super::store_ops::PUSH_OUTBOX_STREAM,
+                        ) { owned_leases.insert(key, lease); }
+                    }
+                    let owned_dbs: std::collections::HashSet<u64> = owned_leases.keys().copied().collect();
                     let now_ms = now_unix_ms();
                     let due = match tokio::task::spawn_blocking(move || {
-                        let Ok(mut q) = queues.retry_queue.lock() else {
-                            return Ok(Vec::new());
-                        };
-                        q.peek_due_and_lease(now_ms, RETRY_LEASE_MS, RETRY_BATCH_SIZE)
-                    })
-                    .await
-                    {
+                        let Ok(mut q) = queues.retry_queue.lock() else { return Ok(Vec::new()); };
+                        q.peek_due_and_lease_filtered(now_ms, RETRY_LEASE_MS, RETRY_BATCH_SIZE, |db| owned_dbs.contains(&db))
+                    }).await {
                         Ok(Ok(entries)) => entries,
-                        Ok(Err(e)) => {
-                            warn!(error = %e, "failed to lease due push retry entries");
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "push retry peek_due_and_lease task failed");
-                            continue;
-                        }
+                        Ok(Err(e)) => { warn!(error = %e, "failed to lease due push retry entries"); continue; }
+                        Err(e) => { warn!(error = %e, "push retry peek_due_and_lease task failed"); continue; }
                     };
-                    let mut leases = HashMap::new();
                     let mut futs = FuturesUnordered::new();
                     for entry in due {
+                        let Some(&lease) = owned_leases.get(&entry.database_id) else { continue; };
                         let db_id = DatabaseId::new(entry.database_id);
-                        let lease_opt = *leases.entry(entry.database_id).or_insert_with(|| {
-                            crate::event::cdc::sink_owner::sink_lease(
-                                &state,
-                                db_id,
-                                super::store_ops::PUSH_OUTBOX_STREAM,
-                            )
-                        });
-                        let Some(lease) = lease_opt else {
-                            continue;
-                        };
-                        let (state, concurrency, shutdown) = (Arc::clone(&state), &concurrency, &shutdown);
+                        let (state, concurrency, shutdown) = (Arc::clone(&state), &concurrency, shutdown.clone());
                         futs.push(async move {
-                            if *shutdown.borrow() {
-                                return;
-                            }
+                            if *shutdown.borrow() { return; }
                             let fence = crate::event::cdc::sink_owner::SinkFence {
                                 state: &state, database_id: db_id,
                                 stream_name: super::store_ops::PUSH_OUTBOX_STREAM, lease,
                             };
-                            if !fence.holds() {
-                                return;
-                            }
-                            let Some(_p) = concurrency.acquire(entry.database_id, entry.tenant_id).await else {
-                                return;
-                            };
+                            if !fence.holds() { return; }
+                            let Some(_p) = concurrency.acquire(entry.database_id, entry.tenant_id).await else { return; };
                             super::worker_retry::process_due_retry_entry(&state, entry, now_unix_ms()).await;
                         });
                     }
-                    while futs.next().await.is_some() {}
+                    loop {
+                        tokio::select! {
+                            _ = shutdown.changed() => if *shutdown.borrow() { break; },
+                            item = futs.next() => if item.is_none() { break; },
+                        }
+                    }
                 }
 
             }
