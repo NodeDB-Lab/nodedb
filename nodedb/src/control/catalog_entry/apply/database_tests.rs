@@ -423,6 +423,37 @@ fn a_batch_rename_frees_the_old_name_for_a_later_entry() {
     assert!(check_batch(batch.iter(), catalog).is_ok());
 }
 
+/// A name an earlier entry of the batch gave a database is free again once a
+/// later entry renames that database.
+#[test]
+fn a_batch_rename_frees_a_name_that_an_earlier_entry_gave() {
+    use crate::control::catalog_entry::database_names::check_batch;
+
+    let (credentials, _tmp) = open_catalog();
+    let catalog = credentials.catalog();
+
+    // Created as `a`, renamed to `b`, and `a` is taken again.
+    let created_then_renamed = [put_entry(20, "a"), put_entry(20, "b"), put_entry(21, "a")];
+    assert!(check_batch(created_then_renamed.iter(), catalog).is_ok());
+
+    // A committed database renamed twice frees `b` for a later create.
+    assert_eq!(
+        put(plain_descriptor(10, "a"), catalog),
+        ApplyOutcome::Applied
+    );
+    let renamed_twice = [put_entry(10, "b"), put_entry(10, "c"), put_entry(22, "b")];
+    assert!(check_batch(renamed_twice.iter(), catalog).is_ok());
+
+    // A name another database took after the rename stays taken.
+    let reused_then_claimed = [
+        put_entry(10, "b"),
+        put_entry(23, "a"),
+        put_entry(10, "c"),
+        put_entry(24, "a"),
+    ];
+    assert!(check_batch(reused_then_claimed.iter(), catalog).is_err());
+}
+
 /// A drop earlier in the batch frees its name for a later create.
 #[test]
 fn a_batch_drop_frees_the_name_for_a_later_create() {
