@@ -68,6 +68,9 @@ pub fn parse_service_account_json(raw_json: &[u8]) -> Result<ParsedServiceAccoun
         });
     }
     let project_id = require_non_empty(raw.project_id, "project_id")?;
+    super::fcm::validate_project_id(&project_id).map_err(|e| PushError::InvalidServiceAccount {
+        detail: e.to_string(),
+    })?;
     let client_email = require_non_empty(raw.client_email, "client_email")?;
     let private_key_id = require_non_empty(raw.private_key_id, "private_key_id")?;
     let private_key_pem = Zeroizing::new(require_non_empty(raw.private_key, "private_key")?);
@@ -250,5 +253,27 @@ mod tests {
             parse_service_account_json(&bad),
             Err(PushError::InvalidPrivateKey { .. })
         ));
+    }
+
+    #[test]
+    fn invalid_project_id_refused_at_parse_time() {
+        let pem = test_rsa_pem();
+        for bad_id in ["../evil", "bad/id", "..", "."] {
+            let obj = sonic_rs::json!({
+                "type": "service_account",
+                "project_id": bad_id,
+                "private_key_id": "key-123",
+                "private_key": pem,
+                "client_email": "fcm@demo-project.iam.gserviceaccount.com"
+            });
+            let raw = sonic_rs::to_vec(&obj).expect("serialize sa json");
+            assert!(
+                matches!(
+                    parse_service_account_json(&raw),
+                    Err(PushError::InvalidServiceAccount { .. })
+                ),
+                "expected InvalidServiceAccount for project_id={bad_id}"
+            );
+        }
     }
 }

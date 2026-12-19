@@ -16,8 +16,8 @@ use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TraceId};
 
 use super::{
-    decode_value, dispatch_internal_sink, internal_deadline, push_collection_key,
-    push_qualified_collection, response_ok_or_err,
+    PUSH_DEVICES_COLLECTION, decode_value, device_doc_key, dispatch_internal_sink, encode_value,
+    internal_deadline, push_collection_key, push_qualified_collection, response_ok_or_err,
 };
 
 /// Resolve the existing surrogate for `(collection_name, doc_id)` and fetch
@@ -142,4 +142,89 @@ pub(crate) async fn internal_point_delete(
             detail: format!("{op} failed with status {other:?}"),
         }),
     }
+}
+
+/// Mark a device row as invalidated (`invalidated_at_ms = now_ms`).
+///
+/// Acquires `user_registration_lock` for `(database_id, tenant_id, user_id)`
+/// before delegating to [`mark_device_invalidated_unlocked`].
+pub async fn mark_device_invalidated(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    user_id: &str,
+    device_id: &str,
+    expected_token: Option<&str>,
+    now_ms: u64,
+) -> crate::Result<bool> {
+    let reg_lock =
+        state
+            .push_providers
+            .user_registration_lock(database_id, tenant_id.as_u64(), user_id);
+    let _guard = reg_lock.lock().await;
+    mark_device_invalidated_unlocked(
+        state,
+        database_id,
+        tenant_id,
+        user_id,
+        device_id,
+        expected_token,
+        now_ms,
+    )
+    .await
+}
+
+/// Mark a device row as invalidated (`invalidated_at_ms = now_ms`) while the
+/// caller already holds `user_registration_lock` for `(database_id, tenant_id, user_id)`.
+///
+/// When `expected_token` is `Some`, skips invalidation and returns `Ok(false)`
+/// if the stored `fcm_token` no longer matches (e.g. after a concurrent rotation).
+pub async fn mark_device_invalidated_unlocked(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    user_id: &str,
+    device_id: &str,
+    expected_token: Option<&str>,
+    now_ms: u64,
+) -> crate::Result<bool> {
+    let doc_id = device_doc_key(user_id, device_id);
+    let Some(mut doc) = internal_point_get(
+        state,
+        database_id,
+        tenant_id,
+        PUSH_DEVICES_COLLECTION,
+        &doc_id,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    if let Value::Object(map) = &mut doc {
+        if let Some(expected) = expected_token {
+            let matches = matches!(
+                map.get("fcm_token"),
+                Some(Value::String(current)) if current == expected
+            );
+            if !matches {
+                return Ok(false);
+            }
+        }
+        map.insert(
+            "invalidated_at_ms".to_string(),
+            Value::Integer(now_ms as i64),
+        );
+    }
+    let encoded = encode_value(&doc, "mark_device_invalidated")?;
+    internal_point_put(
+        state,
+        database_id,
+        tenant_id,
+        PUSH_DEVICES_COLLECTION,
+        doc_id,
+        encoded,
+        "mark_device_invalidated",
+    )
+    .await?;
+    Ok(true)
 }

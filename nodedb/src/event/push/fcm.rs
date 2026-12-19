@@ -137,7 +137,7 @@ impl FcmClient {
     }
 }
 
-fn validate_project_id(project_id: &str) -> Result<(), PushError> {
+pub(super) fn validate_project_id(project_id: &str) -> Result<(), PushError> {
     let valid = !project_id.is_empty()
         && !matches!(project_id, "." | "..")
         && project_id

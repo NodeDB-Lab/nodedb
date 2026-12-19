@@ -390,9 +390,7 @@ pub fn spawn_push_sink_loop(
         let mut interval = tokio::time::interval(SINK_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let first_gc_delay = Duration::from_secs(60);
-        let mut last_gc = Instant::now()
-            .checked_sub(RETENTION_GC_INTERVAL.saturating_sub(first_gc_delay))
-            .unwrap_or_else(Instant::now);
+        let mut next_gc_at: HashMap<(DatabaseId, u64), Instant> = HashMap::new();
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -403,13 +401,13 @@ pub fn spawn_push_sink_loop(
                 }
                 _ = interval.tick() => {
                     let scopes = state.push_providers.list_scopes();
+                    let active_scopes: HashSet<(DatabaseId, u64)> = scopes.iter().copied().collect();
+                    next_gc_at.retain(|scope, _| active_scopes.contains(scope));
                     let concurrency = state
                         .push_queues
                         .get()
                         .map(|q| Arc::clone(&q.concurrency))
                         .unwrap_or_else(|| Arc::clone(&fallback_concurrency));
-                    let run_gc = last_gc.elapsed() >= RETENTION_GC_INTERVAL;
-                    let mut gc_backlogged = false;
                     for (database_id, tenant_id) in scopes {
                         if *shutdown.borrow() {
                             break;
@@ -422,7 +420,13 @@ pub fn spawn_push_sink_loop(
                             &shutdown,
                         )
                         .await;
-                        if run_gc
+                        let now = Instant::now();
+                        let scope = (database_id, tenant_id);
+                        let due_at = *next_gc_at
+                            .entry(scope)
+                            .or_insert_with(|| now + first_gc_delay);
+                        if now >= due_at
+                            && caught_up
                             && sink_lease(&state, database_id, PUSH_OUTBOX_STREAM).is_some()
                         {
                             let now_ms = now_unix_ms();
@@ -435,18 +439,21 @@ pub fn spawn_push_sink_loop(
                             )
                             .await
                             {
-                                Ok(deleted) if deleted >= super::retention::MAX_GC_BATCH => {
-                                    gc_backlogged = true;
+                                Ok(res) => {
+                                    let delay = if res.hit_cap {
+                                        Duration::from_secs(30)
+                                    } else {
+                                        RETENTION_GC_INTERVAL
+                                    };
+                                    next_gc_at.insert(scope, Instant::now() + delay);
                                 }
-                                Ok(_) => {}
                                 Err(e) => {
                                     warn!(error = %e, tenant_id, "push retention GC failed");
+                                    next_gc_at
+                                        .insert(scope, Instant::now() + Duration::from_secs(30));
                                 }
                             }
                         }
-                    }
-                    if run_gc && !gc_backlogged {
-                        last_gc = Instant::now();
                     }
                 }
             }

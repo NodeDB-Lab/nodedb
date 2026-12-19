@@ -189,37 +189,63 @@ pub(super) async fn process_due_retry_entry(
     };
     let provider_key = PushProviderKey::fcm(db_id, entry.tenant_id);
 
-    let (target, device_id, platform) = if let Some(topic) = entry.target_key.strip_prefix("topic:")
-    {
-        (FcmTarget::Topic(topic.to_string()), None, None)
-    } else if let Some(user_id) = &entry.user_id {
-        let devices = match fetch_active_devices_for_users(
-            state,
-            db_id,
-            tenant_id,
-            std::slice::from_ref(user_id),
-        )
-        .await
-        {
-            Ok(devs) => devs,
-            Err(_) => {
-                retry_or_dlq(
+    let (target, device_id, rejected_token, platform) =
+        if let Some(topic) = entry.target_key.strip_prefix("topic:") {
+            (FcmTarget::Topic(topic.to_string()), None, None, None)
+        } else if let Some(user_id) = &entry.user_id {
+            let devices = match fetch_active_devices_for_users(
+                state,
+                db_id,
+                tenant_id,
+                std::slice::from_ref(user_id),
+            )
+            .await
+            {
+                Ok(devs) => devs,
+                Err(_) => {
+                    retry_or_dlq(
+                        state,
+                        &provider_key,
+                        entry,
+                        None,
+                        "DEVICE_LOOKUP_FAILED".to_string(),
+                        None,
+                        now_ms,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let Some(dev) = devices.into_iter().find(|d| {
+                super::store_ops::device_doc_key(&d.user_id, &d.device_id) == entry.target_key
+                    || d.device_id == entry.target_key
+            }) else {
+                let _ = upsert_delivery_status(
                     state,
-                    &provider_key,
-                    entry,
-                    None,
-                    "DEVICE_LOOKUP_FAILED".to_string(),
-                    None,
-                    now_ms,
+                    db_id,
+                    tenant_id,
+                    &DeliveryStatusUpdate {
+                        outbox_id: &entry.outbox_id,
+                        target_key: &entry.target_key,
+                        user_id: entry.user_id.as_deref(),
+                        platform: None,
+                        status: "unregistered",
+                        fcm_message_id: None,
+                        error_code: Some("DEVICE_INACTIVE"),
+                        attempts: entry.attempts,
+                    },
                 )
                 .await;
+                ack_remove_retry(state, entry_id).await;
                 return;
-            }
-        };
-        let Some(dev) = devices.into_iter().find(|d| {
-            super::store_ops::device_doc_key(&d.user_id, &d.device_id) == entry.target_key
-                || d.device_id == entry.target_key
-        }) else {
+            };
+            (
+                FcmTarget::Token(dev.fcm_token.clone()),
+                Some(dev.device_id),
+                Some(dev.fcm_token),
+                dev.platform,
+            )
+        } else {
             let _ = upsert_delivery_status(
                 state,
                 db_id,
@@ -227,11 +253,11 @@ pub(super) async fn process_due_retry_entry(
                 &DeliveryStatusUpdate {
                     outbox_id: &entry.outbox_id,
                     target_key: &entry.target_key,
-                    user_id: entry.user_id.as_deref(),
+                    user_id: None,
                     platform: None,
                     status: "unregistered",
                     fcm_message_id: None,
-                    error_code: Some("DEVICE_INACTIVE"),
+                    error_code: Some("NO_USER_ID"),
                     attempts: entry.attempts,
                 },
             )
@@ -239,31 +265,6 @@ pub(super) async fn process_due_retry_entry(
             ack_remove_retry(state, entry_id).await;
             return;
         };
-        (
-            FcmTarget::Token(dev.fcm_token),
-            Some(dev.device_id),
-            dev.platform,
-        )
-    } else {
-        let _ = upsert_delivery_status(
-            state,
-            db_id,
-            tenant_id,
-            &DeliveryStatusUpdate {
-                outbox_id: &entry.outbox_id,
-                target_key: &entry.target_key,
-                user_id: None,
-                platform: None,
-                status: "unregistered",
-                fcm_message_id: None,
-                error_code: Some("NO_USER_ID"),
-                attempts: entry.attempts,
-            },
-        )
-        .await;
-        ack_remove_retry(state, entry_id).await;
-        return;
-    };
 
     let req = FcmSendRequest {
         target,
@@ -441,8 +442,16 @@ pub(super) async fn process_due_retry_entry(
         DeliveryOutcome::InvalidToken { .. } => {
             if let (Some(user_id), Some(dev_id)) = (entry.user_id.as_deref(), device_id.as_deref())
             {
-                let _ =
-                    mark_device_invalidated(state, db_id, tenant_id, user_id, dev_id, now_ms).await;
+                let _ = mark_device_invalidated(
+                    state,
+                    db_id,
+                    tenant_id,
+                    user_id,
+                    dev_id,
+                    rejected_token.as_deref(),
+                    now_ms,
+                )
+                .await;
             }
             let _ = upsert_delivery_status(
                 state,

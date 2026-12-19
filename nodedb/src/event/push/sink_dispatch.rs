@@ -146,18 +146,26 @@ pub(super) async fn flush_effects(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: u64,
-    device_owners: &HashMap<String, (String, String)>,
+    device_owners: &HashMap<String, (String, String, String)>,
     effects: DeferredEffects,
 ) -> Result<(), PushError> {
     let tid = TenantId::new(tenant_id);
     let now_ms = now_unix_ms();
     for dev_key in effects.invalidated_devices {
-        if let Some((uid, dev_id)) = device_owners.get(&dev_key) {
-            mark_device_invalidated(state, database_id, tid, uid, dev_id, now_ms)
-                .await
-                .map_err(|e| PushError::Storage {
-                    detail: format!("mark_device_invalidated failed: {e}"),
-                })?;
+        if let Some((uid, dev_id, rejected_token)) = device_owners.get(&dev_key) {
+            mark_device_invalidated(
+                state,
+                database_id,
+                tid,
+                uid,
+                dev_id,
+                Some(rejected_token.as_str()),
+                now_ms,
+            )
+            .await
+            .map_err(|e| PushError::Storage {
+                detail: format!("mark_device_invalidated failed: {e}"),
+            })?;
         }
     }
     for s in effects.statuses {
@@ -221,7 +229,13 @@ pub(super) async fn resolve_targets(
     database_id: DatabaseId,
     tenant_id: TenantId,
     doc: &ParsedOutboxDoc,
-) -> Result<(Vec<ResolvedPushTarget>, HashMap<String, (String, String)>), PushError> {
+) -> Result<
+    (
+        Vec<ResolvedPushTarget>,
+        HashMap<String, (String, String, String)>,
+    ),
+    PushError,
+> {
     let mut targets = Vec::new();
     let mut device_owners = HashMap::new();
     if let Some(topic) = &doc.topic {
@@ -250,7 +264,14 @@ pub(super) async fn resolve_targets(
             })?;
         for dev in devices {
             let key = device_doc_key(&dev.user_id, &dev.device_id);
-            device_owners.insert(key.clone(), (dev.user_id.clone(), dev.device_id.clone()));
+            device_owners.insert(
+                key.clone(),
+                (
+                    dev.user_id.clone(),
+                    dev.device_id.clone(),
+                    dev.fcm_token.clone(),
+                ),
+            );
             targets.push(ResolvedPushTarget {
                 target_key: key.clone(),
                 user_id: Some(dev.user_id),

@@ -114,11 +114,28 @@ struct RegistryInner {
 #[derive(Debug, Default)]
 pub struct PushProviderRegistry {
     inner: RwLock<RegistryInner>,
+    registration_locks: parking_lot::Mutex<
+        HashMap<(DatabaseId, u64, String), std::sync::Arc<tokio::sync::Mutex<()>>>,
+    >,
 }
 
 impl PushProviderRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn user_registration_lock(
+        &self,
+        database_id: DatabaseId,
+        tenant_id: u64,
+        user_id: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.registration_locks.lock();
+        std::sync::Arc::clone(
+            locks
+                .entry((database_id, tenant_id, user_id.to_string()))
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub fn upsert(&self, provider: EncryptedFcmProvider) {
