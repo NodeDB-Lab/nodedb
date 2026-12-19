@@ -1,4 +1,4 @@
-use nodedb_physical::physical_plan::{KvDeclaredColumns, PhysicalPlan};
+use nodedb_physical::physical_plan::{KvCounterShape, KvDeclaredColumns, PhysicalPlan};
 use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate};
 
 use super::*;
