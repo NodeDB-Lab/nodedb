@@ -131,3 +131,16 @@ fn create_auth_key_refuses_an_unreadable_expiry() {
     );
     assert!(state.auth_api_keys.list_all().is_empty());
 }
+
+#[test]
+fn create_auth_key_splits_a_scope_list_written_without_a_space() {
+    let (state, _dir) = test_state();
+    let su = superuser();
+    let parts = [
+        "CREATE", "AUTH", "KEY", "FOR", "AUTH", "USER", "'u1'", "WITH", "SCOPES", "'a','b'",
+    ];
+    create_auth_key(&state, &su, &parts).expect("create key");
+    let keys = state.auth_api_keys.list_all();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].scopes, vec!["a".to_string(), "b".to_string()]);
+}
