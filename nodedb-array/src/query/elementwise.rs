@@ -158,7 +158,7 @@ fn encode_key(c: &[CoordValue]) -> Vec<CoordKey> {
         .map(|v| match v {
             CoordValue::Int64(x) => CoordKey::I(*x),
             CoordValue::TimestampMs(x) => CoordKey::Ts(*x),
-            CoordValue::Float64(x) => CoordKey::F(x.to_bits()),
+            CoordValue::Float64(x) => CoordKey::F(CoordValue::canonical_f64_bits(*x)),
             CoordValue::String(s) => CoordKey::S(s.clone()),
         })
         .collect()
@@ -442,5 +442,28 @@ mod tests {
         let s = two_attr_schema();
         let t = two_attr_tile(&s, 0, 1, 2);
         assert!(elementwise(&s, &t, &t, BinaryOp::Add, 2).is_err());
+    }
+
+    #[test]
+    fn elementwise_aligns_signed_zero_float_coords() {
+        let s = ArraySchemaBuilder::new("fg")
+            .dim(DimSpec::new(
+                "k",
+                DimType::Float64,
+                Domain::new(DomainBound::Float64(-10.0), DomainBound::Float64(10.0)),
+            ))
+            .attr(AttrSpec::new("v", AttrType::Int64, true))
+            .tile_extents(vec![10])
+            .build()
+            .unwrap();
+        let mut ba = SparseTileBuilder::new(&s);
+        ba.push(&[CoordValue::Float64(-0.0)], &[CellValue::Int64(4)])
+            .unwrap();
+        let mut bb = SparseTileBuilder::new(&s);
+        bb.push(&[CoordValue::Float64(0.0)], &[CellValue::Int64(6)])
+            .unwrap();
+        let out = elementwise(&s, &ba.build(), &bb.build(), BinaryOp::Add, 0).unwrap();
+        assert_eq!(out.nnz(), 1);
+        assert_eq!(out.attr_cols[0][0], CellValue::Int64(10));
     }
 }

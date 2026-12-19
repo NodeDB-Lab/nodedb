@@ -10,6 +10,7 @@ mod types;
 
 pub(crate) use absent::backfill_of;
 pub use absent::check_backfill;
+pub(crate) use absent::check_backfill_for_column;
 
 pub use block_select::BlockSelection;
 pub use cell::decoded_cell_value;

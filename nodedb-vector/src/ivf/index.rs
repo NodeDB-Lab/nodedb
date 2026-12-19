@@ -78,10 +78,11 @@ impl IvfPqIndex {
     /// PQ codebook allocations against `memory`.
     ///
     /// Fails with [`VectorError::InvalidInput`] when the set is empty, the
-    /// dimension is zero or not divisible by `pq_m`, the set is smaller than
-    /// `pq_k`, or the index already holds vectors (their codes would not
-    /// match new codebooks). A vector without the index dimension fails with
-    /// [`VectorError::DimensionMismatch`]. A failed training changes nothing.
+    /// dimension is zero or not divisible by `pq_m`, `n_cells` is zero, the
+    /// set is smaller than `pq_k`, or the index already holds vectors (their
+    /// codes would not match new codebooks). A vector without the index
+    /// dimension fails with [`VectorError::DimensionMismatch`]. A failed
+    /// training changes nothing.
     pub fn train(&mut self, vectors: &[&[f32]], memory: ScopedMemory) -> Result<(), VectorError> {
         if vectors.is_empty() {
             return Err(VectorError::InvalidInput {
@@ -102,6 +103,11 @@ impl IvfPqIndex {
                     "IVF-PQ dimension {} must be non-zero and divisible by pq_m {}",
                     self.dim, self.params.pq_m
                 ),
+            });
+        }
+        if self.params.n_cells == 0 {
+            return Err(VectorError::InvalidInput {
+                detail: "IVF-PQ training needs at least one Voronoi cell (n_cells > 0)".into(),
             });
         }
         for v in vectors {

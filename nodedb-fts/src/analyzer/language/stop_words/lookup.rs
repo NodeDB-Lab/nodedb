@@ -46,8 +46,24 @@ pub fn stop_words(lang: &str) -> &'static [&'static str] {
 /// Check if a word is a stop word for the given language.
 ///
 /// Uses binary search on the sorted static list for O(log n) lookup.
+/// Non-CJK/Hangul/Thai languages normalize `word` (NFD combining-mark strip +
+/// lowercase) to match the normalized static tables.
 pub fn is_stop_word(lang: &str, word: &str) -> bool {
-    stop_words(lang).binary_search(&word).is_ok()
+    let list = stop_words(lang);
+    if list.is_empty() {
+        return false;
+    }
+    if matches!(
+        lang,
+        "zh" | "chinese" | "ja" | "japanese" | "ko" | "korean" | "th" | "thai"
+    ) || word
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return list.binary_search(&word).is_ok();
+    }
+    let normalized = crate::analyzer::pipeline::normalize_non_cjk_lower(word);
+    list.binary_search(&normalized.as_str()).is_ok()
 }
 
 /// Check if a word is an English stop word (convenience function).
@@ -116,5 +132,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn all_non_cjk_lists_are_nfd_stripped_and_strictly_sorted() {
+        let langs = [
+            "en", "de", "fr", "es", "it", "pt", "nl", "sv", "no", "da", "fi", "ro", "ru", "tr",
+            "hu", "cs", "pl", "el", "ar", "he", "hi", "vi", "id",
+        ];
+        for lang in langs {
+            let list = stop_words(lang);
+            for word in list {
+                let normalized = crate::analyzer::pipeline::normalize_non_cjk_lower(word);
+                assert_eq!(
+                    *word, normalized,
+                    "lang={lang}: stop word '{word}' is not NFD-stripped lowercase"
+                );
+            }
+            for window in list.windows(2) {
+                assert!(
+                    window[0] < window[1],
+                    "lang={lang}: '{}' >= '{}' (unsorted or duplicate)",
+                    window[0],
+                    window[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_stop_word_matches_accented_and_stripped_forms() {
+        assert!(is_stop_word("pt", "não"));
+        assert!(is_stop_word("pt", "nao"));
+        assert!(is_stop_word("ar", "أن"));
+        assert!(is_stop_word("ar", "ان"));
+        assert!(is_stop_word("hi", "है"));
+        assert!(is_stop_word("ru", "мой"));
     }
 }

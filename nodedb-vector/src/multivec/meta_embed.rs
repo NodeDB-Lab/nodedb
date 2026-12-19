@@ -15,7 +15,7 @@
 use nodedb_types::vector_distance::DistanceMetric;
 
 use super::plaid::PlaidPruner;
-use super::scoring::budgeted_maxsim;
+use super::scoring::{budgeted_maxsim, maxsim};
 use super::storage::MultiVectorStore;
 use crate::error::{VectorError, check_dim};
 
@@ -49,13 +49,6 @@ pub fn meta_embed_search(
         return Ok(Vec::new());
     }
 
-    // Effective budget: 0 means use all query vectors.
-    let effective_budget = if budget == 0 {
-        query.len() as u8
-    } else {
-        budget
-    };
-
     // Determine candidate set.
     let candidate_ids: Vec<u32> = match plaid {
         Some(pruner) => pruner.candidates(query)?,
@@ -67,7 +60,11 @@ pub fn meta_embed_search(
         .into_iter()
         .filter_map(|doc_id| {
             store.get(doc_id).map(|doc| {
-                let score = budgeted_maxsim(query, &doc.vectors, effective_budget, metric);
+                let score = if budget == 0 {
+                    maxsim(query, &doc.vectors, metric)
+                } else {
+                    budgeted_maxsim(query, &doc.vectors, budget, metric)
+                };
                 (doc_id, score)
             })
         })
@@ -200,5 +197,61 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    #[test]
+    fn budget_zero_uses_all_query_tokens_above_255() {
+        let mut store = MultiVectorStore::new(4, MultiVecMode::PerToken);
+        store
+            .insert(MultiVectorDoc {
+                doc_id: 0,
+                vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
+            })
+            .unwrap();
+        store
+            .insert(MultiVectorDoc {
+                doc_id: 1,
+                vectors: vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+            })
+            .unwrap();
+
+        let query_256 = vec![vec![1.0f32, 0.0, 0.0, 0.0]; 256];
+        let res_256 =
+            meta_embed_search(&store, None, &query_256, 0, 2, DistanceMetric::Cosine).unwrap();
+        assert_eq!(res_256.len(), 2);
+        let expected_256 = maxsim(
+            &query_256,
+            &store.get(0).unwrap().vectors,
+            DistanceMetric::Cosine,
+        );
+        assert!(expected_256 > 0.0);
+        assert!(
+            (res_256[0].1 - expected_256).abs() < 1e-4,
+            "expected score matching maxsim ({expected_256}), got {}",
+            res_256[0].1
+        );
+
+        let mut query_260 = vec![vec![1.0f32, 0.0, 0.0, 0.0]; 256];
+        query_260.extend(vec![vec![0.0f32, 1.0, 0.0, 0.0]; 4]);
+        let res_260 =
+            meta_embed_search(&store, None, &query_260, 0, 2, DistanceMetric::Cosine).unwrap();
+        assert_eq!(res_260.len(), 2);
+        assert_eq!(
+            res_260[0].0, 1,
+            "tail tokens 256..260 must rank doc 1 first"
+        );
+        let expected_doc1 = maxsim(
+            &query_260,
+            &store.get(1).unwrap().vectors,
+            DistanceMetric::Cosine,
+        );
+        let expected_doc0 = maxsim(
+            &query_260,
+            &store.get(0).unwrap().vectors,
+            DistanceMetric::Cosine,
+        );
+        assert!(expected_doc1 > expected_doc0);
+        assert!((res_260[0].1 - expected_doc1).abs() < 1e-4);
+        assert!((res_260[1].1 - expected_doc0).abs() < 1e-4);
     }
 }

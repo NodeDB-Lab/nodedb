@@ -88,8 +88,9 @@ impl<'a> LirePatcher<'a> {
         let mut stats = PatchStats::default();
 
         // --- Step 1: Forward tombstones to the main HNSW ---
-        let tombstone_ids = self.delta.drain_tombstones();
-        for id in tombstone_ids {
+        let tombstone_ids: std::collections::HashSet<u32> =
+            self.delta.drain_tombstones().into_iter().collect();
+        for &id in &tombstone_ids {
             if self.main.delete(id) {
                 stats.tombstoned_marked += 1;
             }
@@ -106,13 +107,7 @@ impl<'a> LirePatcher<'a> {
         let mut patched_ids: std::collections::HashSet<u32> =
             std::collections::HashSet::with_capacity(fresh.len());
 
-        for (user_id, vector) in fresh {
-            // Skip tombstoned fresh inserts — they were deleted before we
-            // could patch them.
-            if self.delta.is_tombstoned(user_id) {
-                continue;
-            }
-
+        for (_, vector) in fresh {
             // The HNSW uses its own internal monotonic IDs (insertion order).
             // We record what the next id will be before the insert.
             let new_internal_id = self.main.len() as u32;
@@ -176,6 +171,7 @@ mod tests {
     use super::*;
     use crate::hnsw::HnswIndex;
     use nodedb_types::hnsw::HnswParams;
+    use nodedb_types::vector_distance::DistanceMetric;
 
     fn small_params() -> HnswParams {
         HnswParams {
@@ -246,5 +242,57 @@ mod tests {
         assert_eq!(stats.patched, 0);
         assert_eq!(stats.tombstoned_marked, 0);
         assert_eq!(main.len(), initial_len);
+    }
+
+    #[test]
+    fn insert_after_tombstone_of_the_same_id_is_patched_into_main() {
+        let mut main = HnswIndex::with_seed(3, small_params(), 5);
+        for i in 0u32..5 {
+            main.insert(vec![(i + 1) as f32, 0.0, 0.0])
+                .expect("insert failed");
+        }
+
+        let mut delta = DeltaIndex::new(3, 16);
+        delta.insert(10, vec![0.0, 10.0, 0.0]).unwrap();
+        delta.tombstone(10);
+        delta.insert(10, vec![0.0, 0.0, 12.0]).unwrap();
+        let found = delta
+            .search(&[0.0, 0.0, 12.0], 1, DistanceMetric::L2)
+            .unwrap();
+        assert_eq!(found.first().map(|hit| hit.0), Some(10));
+
+        let mut patcher = LirePatcher::new(&mut main, &mut delta);
+        let stats = patcher.patch(4, 20).expect("patch failed");
+
+        assert_eq!(stats.patched, 1);
+        assert_eq!(main.len(), 6);
+    }
+
+    #[test]
+    fn tombstoned_fresh_insert_is_not_patched_into_main() {
+        let mut main = HnswIndex::with_seed(3, small_params(), 4);
+        for i in 0u32..5 {
+            main.insert(vec![(i + 1) as f32, 0.0, 0.0])
+                .expect("insert failed");
+        }
+
+        let mut delta = DeltaIndex::new(3, 16);
+        let tombstoned_vec = vec![0.0, 10.0, 0.0];
+        let live_vec = vec![0.0, 0.0, 11.0];
+        delta.insert(10, tombstoned_vec.clone()).unwrap();
+        delta.insert(11, live_vec).unwrap();
+        delta.tombstone(10);
+
+        let mut patcher = LirePatcher::new(&mut main, &mut delta);
+        let stats = patcher.patch(4, 20).expect("patch failed");
+
+        assert_eq!(stats.patched, 1);
+        assert_eq!(stats.tombstoned_marked, 0);
+        assert_eq!(main.len(), 6);
+        assert_eq!(delta.fresh_len(), 0);
+        assert!(!delta.is_tombstoned(10));
+
+        let hits = main.search(&tombstoned_vec, 6, 20).expect("search failed");
+        assert!(hits.iter().all(|hit| hit.distance > 0.5));
     }
 }

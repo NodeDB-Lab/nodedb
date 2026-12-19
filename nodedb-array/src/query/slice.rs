@@ -78,8 +78,11 @@ pub fn tile_overlaps_slice(
         let Some(tile_max) = dim_maxs.get(i) else {
             return false;
         };
-        // Disjoint when tile_max < range.lo OR tile_min > range.hi.
-        if bound_lt(tile_max, &r.lo) || bound_lt(&r.hi, tile_min) {
+        // Disjoint when bound variants mismatch or tile_max < range.lo OR tile_min > range.hi.
+        if !same_bound_variant(&r.lo, &[tile_min, tile_max, &r.hi])
+            || bound_lt(tile_max, &r.lo)
+            || bound_lt(&r.hi, tile_min)
+        {
             return false;
         }
     }
@@ -99,10 +102,10 @@ pub fn tile_within_slice(
         let (Some(tile_min), Some(tile_max)) = (dim_mins.get(i), dim_maxs.get(i)) else {
             return false;
         };
-        let same_type = [tile_min, tile_max, &r.hi]
-            .iter()
-            .all(|b| std::mem::discriminant(*b) == std::mem::discriminant(&r.lo));
-        if !same_type || bound_lt(tile_min, &r.lo) || bound_lt(&r.hi, tile_max) {
+        if !same_bound_variant(&r.lo, &[tile_min, tile_max, &r.hi])
+            || bound_lt(tile_min, &r.lo)
+            || bound_lt(&r.hi, tile_max)
+        {
             return false;
         }
     }
@@ -189,18 +192,24 @@ pub fn filter_sparse(
 }
 
 /// True if `coord` passes every constrained dim range of `slice`.
-pub(crate) fn cell_in_slice(coord: &[CoordValue], slice: &Slice) -> bool {
+pub fn cell_in_slice(coord: &[CoordValue], slice: &Slice) -> bool {
     for (i, range) in slice.dim_ranges.iter().enumerate() {
         let Some(r) = range else { continue };
         let Some(c) = coord.get(i) else {
             return false;
         };
         let cb = coord_to_bound(c);
-        if bound_lt(&cb, &r.lo) || bound_lt(&r.hi, &cb) {
+        if !same_bound_variant(&r.lo, &[&cb, &r.hi]) || bound_lt(&cb, &r.lo) || bound_lt(&r.hi, &cb)
+        {
             return false;
         }
     }
     true
+}
+
+fn same_bound_variant(first: &DomainBound, rest: &[&DomainBound]) -> bool {
+    let tag = std::mem::discriminant(first);
+    rest.iter().all(|b| std::mem::discriminant(*b) == tag)
 }
 
 fn bound_lt(a: &DomainBound, b: &DomainBound) -> bool {
@@ -352,5 +361,70 @@ mod tests {
             None,
         ]);
         assert!(!tile_within_slice(&mins, &maxs, &other_type));
+    }
+
+    #[test]
+    fn mbr_overlap_rejects_type_mismatched_range() {
+        let mins = vec![DomainBound::Int64(0), DomainBound::Int64(0)];
+        let maxs = vec![DomainBound::Int64(9), DomainBound::Int64(9)];
+        let full_mismatch = Slice::new(vec![
+            Some(DimRange::new(
+                DomainBound::Float64(0.0),
+                DomainBound::Float64(10.0),
+            )),
+            None,
+        ]);
+        assert!(!tile_overlaps_slice(&mins, &maxs, &full_mismatch));
+
+        let mixed_bounds = Slice::new(vec![
+            Some(DimRange::new(
+                DomainBound::Int64(0),
+                DomainBound::Float64(10.0),
+            )),
+            None,
+        ]);
+        assert!(!tile_overlaps_slice(&mins, &maxs, &mixed_bounds));
+    }
+
+    #[test]
+    fn slice_drops_cells_on_type_mismatched_range() {
+        let s = schema();
+        let t = tile(&[(0, 0, 1), (5, 5, 2), (9, 9, 3)]);
+        let coord = [CoordValue::Int64(5), CoordValue::Int64(5)];
+
+        let full_mismatch = Slice::new(vec![
+            Some(DimRange::new(
+                DomainBound::Float64(0.0),
+                DomainBound::Float64(10.0),
+            )),
+            None,
+        ]);
+        assert!(!cell_in_slice(&coord, &full_mismatch));
+        assert_eq!(slice_sparse(&s, &t, &full_mismatch).unwrap().nnz(), 0);
+
+        let mixed_bounds = Slice::new(vec![
+            Some(DimRange::new(
+                DomainBound::Int64(0),
+                DomainBound::Float64(10.0),
+            )),
+            None,
+        ]);
+        assert!(!cell_in_slice(&coord, &mixed_bounds));
+        assert_eq!(slice_sparse(&s, &t, &mixed_bounds).unwrap().nnz(), 0);
+    }
+
+    #[test]
+    fn slice_sparse_owned_drops_cells_on_type_mismatched_range() {
+        let s = schema();
+        let t = tile(&[(0, 0, 1), (5, 5, 2), (9, 9, 3)]);
+        let mismatch = Slice::new(vec![
+            Some(DimRange::new(
+                DomainBound::Float64(0.0),
+                DomainBound::Float64(10.0),
+            )),
+            None,
+        ]);
+        let out = slice_sparse_owned(&s, t, &mismatch).unwrap();
+        assert_eq!(out.nnz(), 0);
     }
 }

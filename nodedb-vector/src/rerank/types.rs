@@ -22,5 +22,7 @@ pub enum RerankError {
     NotTrained(String),
     #[error("codec training failed: {0}")]
     Train(String),
+    #[error("memory budget exhausted: {0}")]
+    BudgetExhausted(#[from] nodedb_mem::MemError),
     // Additional variants added in later sub-tasks (CodecMissing, CodecMismatch, ...).
 }

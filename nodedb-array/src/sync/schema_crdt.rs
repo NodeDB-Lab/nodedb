@@ -85,9 +85,11 @@ impl SchemaDoc {
         schema: &ArraySchema,
         generator: &HlcGenerator,
     ) -> ArrayResult<Self> {
+        let schema_bytes = encode_schema_bytes(schema)?;
         let mut doc_self = Self::new(replica_id);
-        doc_self.write_schema_to_doc(schema)?;
-        doc_self.schema_hlc = generator.next()?;
+        let next_hlc = generator.next()?;
+        doc_self.write_encoded_schema_to_doc(schema_bytes)?;
+        doc_self.schema_hlc = next_hlc;
         Ok(doc_self)
     }
 
@@ -163,14 +165,43 @@ impl SchemaDoc {
     ) -> ArrayResult<()> {
         remote_hlc.validate()?;
         let loro_bytes = admit_snapshot(bytes, limits)?;
-        self.doc
+        let staged = self.staged_with(loro_bytes)?;
+        let next_hlc = generator.observe_and_next(remote_hlc)?;
+        // The commit is two plain stores. Nothing after `observe_and_next`
+        // can fail, and `loro_bytes` imported once, into the staged doc.
+        self.doc = staged;
+        self.schema_hlc = next_hlc;
+        Ok(())
+    }
+
+    /// The doc a snapshot produces when `loro_bytes` imports onto a copy of
+    /// the current doc. `self` is not touched, so a failed import leaves it
+    /// as it was.
+    fn staged_with(&self, loro_bytes: &[u8]) -> ArrayResult<LoroDoc> {
+        let baseline = self.doc.export(loro::ExportMode::Snapshot).map_err(|e| {
+            ArrayError::SegmentCorruption {
+                detail: format!("loro snapshot export failed: {e}"),
+            }
+        })?;
+        let staged = LoroDoc::new();
+        staged
+            .import(&baseline)
+            .map_err(|e| ArrayError::LoroError {
+                detail: format!("loro staged baseline import failed: {e}"),
+            })?;
+        let status = staged
             .import(loro_bytes)
             .map_err(|e| ArrayError::LoroError {
                 detail: format!("loro import failed: {e}"),
             })?;
-        generator.observe(remote_hlc)?;
-        self.schema_hlc = generator.next()?;
-        Ok(())
+        // Ops that wait on history this doc lacks are not applied. Taking
+        // the import as done would drop them without a trace.
+        if status.pending.is_some() {
+            return Err(ArrayError::LoroError {
+                detail: "loro import holds ops that depend on missing history".into(),
+            });
+        }
+        Ok(staged)
     }
 
     /// Import a Loro snapshot from a Raft-committed entry.
@@ -203,11 +234,10 @@ impl SchemaDoc {
     ) -> ArrayResult<()> {
         committed_hlc.validate()?;
         let loro_bytes = admit_snapshot(bytes, limits)?;
-        self.doc
-            .import(loro_bytes)
-            .map_err(|e| ArrayError::LoroError {
-                detail: format!("loro import (replicated) failed: {e}"),
-            })?;
+        // `LoroDoc::import` can apply part of a snapshot before it fails, so
+        // the replicated import stages too and commits by swapping the doc.
+        let staged = self.staged_with(loro_bytes)?;
+        self.doc = staged;
         self.schema_hlc = committed_hlc;
         Ok(())
     }
@@ -224,18 +254,16 @@ impl SchemaDoc {
         schema: &ArraySchema,
         generator: &HlcGenerator,
     ) -> ArrayResult<()> {
-        self.write_schema_to_doc(schema)?;
-        self.schema_hlc = generator.next()?;
+        let schema_bytes = encode_schema_bytes(schema)?;
+        let next_hlc = generator.next()?;
+        self.write_encoded_schema_to_doc(schema_bytes)?;
+        self.schema_hlc = next_hlc;
         Ok(())
     }
 
     // ─── Internal helpers ────────────────────────────────────────────────────
 
-    fn write_schema_to_doc(&self, schema: &ArraySchema) -> ArrayResult<()> {
-        let schema_bytes =
-            zerompk::to_msgpack_vec(schema).map_err(|e| ArrayError::SegmentCorruption {
-                detail: format!("schema encode failed: {e}"),
-            })?;
+    fn write_encoded_schema_to_doc(&self, schema_bytes: Vec<u8>) -> ArrayResult<()> {
         let root: LoroMap = self.doc.get_map("root");
         root.insert("content", LoroValue::Binary(schema_bytes.into()))
             .map_err(|e| ArrayError::LoroError {
@@ -255,6 +283,12 @@ impl SchemaDoc {
             }),
         }
     }
+}
+
+fn encode_schema_bytes(schema: &ArraySchema) -> ArrayResult<Vec<u8>> {
+    zerompk::to_msgpack_vec(schema).map_err(|e| ArrayError::SegmentCorruption {
+        detail: format!("schema encode failed: {e}"),
+    })
 }
 
 // ─── Envelope helpers ─────────────────────────────────────────────────────────
@@ -334,250 +368,5 @@ fn strip_envelope(bytes: &[u8]) -> ArrayResult<&[u8]> {
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::schema::array_schema::ArraySchema;
-    use crate::schema::attr_spec::{AttrSpec, AttrType};
-    use crate::schema::cell_order::{CellOrder, TileOrder};
-    use crate::schema::dim_spec::{DimSpec, DimType};
-    use crate::sync::hlc::HlcGenerator;
-    use crate::sync::replica_id::ReplicaId;
-    use crate::types::domain::{Domain, DomainBound};
-
-    fn replica(id: u64) -> ReplicaId {
-        ReplicaId::new(id)
-    }
-
-    fn generator(id: u64) -> HlcGenerator {
-        HlcGenerator::new(replica(id))
-    }
-
-    fn simple_schema(name: &str) -> ArraySchema {
-        ArraySchema {
-            name: name.into(),
-            dims: vec![DimSpec::new(
-                "x",
-                DimType::Int64,
-                Domain::new(DomainBound::Int64(0), DomainBound::Int64(99)),
-            )],
-            attrs: vec![AttrSpec::new("v", AttrType::Float64, true)],
-            tile_extents: vec![10],
-            cell_order: CellOrder::RowMajor,
-            tile_order: TileOrder::RowMajor,
-            georef: None,
-        }
-    }
-
-    #[test]
-    fn from_schema_then_to_schema_roundtrips() {
-        let g = generator(1);
-        let schema = simple_schema("arr");
-        let doc = SchemaDoc::from_schema(replica(1), &schema, &g).unwrap();
-        let back = doc.to_schema().unwrap();
-        assert_eq!(schema, back);
-        assert!(doc.schema_hlc() > Hlc::ZERO);
-    }
-
-    #[test]
-    fn replace_schema_bumps_hlc() {
-        let g = generator(1);
-        let schema = simple_schema("arr");
-        let mut doc = SchemaDoc::from_schema(replica(1), &schema, &g).unwrap();
-        let hlc_before = doc.schema_hlc();
-
-        let schema2 = simple_schema("arr2");
-        doc.replace_schema(&schema2, &g).unwrap();
-        assert!(doc.schema_hlc() > hlc_before);
-        assert_eq!(doc.to_schema().unwrap(), schema2);
-    }
-
-    #[test]
-    fn export_then_import_converges() {
-        let g_a = generator(1);
-        let schema = simple_schema("shared");
-        let doc_a = SchemaDoc::from_schema(replica(1), &schema, &g_a).unwrap();
-        let snapshot = doc_a.export_snapshot().unwrap();
-
-        let g_b = generator(2);
-        let mut doc_b = SchemaDoc::new(replica(2));
-        doc_b
-            .import_snapshot(&snapshot, doc_a.schema_hlc(), &g_b)
-            .unwrap();
-
-        assert_eq!(doc_a.to_schema().unwrap(), doc_b.to_schema().unwrap());
-    }
-
-    #[test]
-    fn import_observes_remote_hlc() {
-        let g_a = generator(1);
-        let schema = simple_schema("x");
-        let doc_a = SchemaDoc::from_schema(replica(1), &schema, &g_a).unwrap();
-        let remote_hlc = doc_a.schema_hlc();
-        let snapshot = doc_a.export_snapshot().unwrap();
-
-        let g_b = generator(2);
-        let mut doc_b = SchemaDoc::new(replica(2));
-        doc_b.import_snapshot(&snapshot, remote_hlc, &g_b).unwrap();
-
-        // After import, any new local write must produce hlc > remote_hlc.
-        doc_b.replace_schema(&simple_schema("x2"), &g_b).unwrap();
-        assert!(doc_b.schema_hlc() > remote_hlc);
-    }
-
-    #[test]
-    fn import_garbage_errors() {
-        let g = generator(1);
-        let mut doc = SchemaDoc::new(replica(1));
-        // Prefix with a valid version byte so we get past the envelope check
-        // and into Loro's own parser — which should reject the payload.
-        let mut bad = vec![LORO_FORMAT_VERSION];
-        bad.extend_from_slice(b"not valid loro data");
-        let result = doc.import_snapshot(&bad, Hlc::ZERO, &g);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn export_snapshot_has_version_prefix() {
-        let g = generator(1);
-        let schema = simple_schema("arr");
-        let doc = SchemaDoc::from_schema(replica(1), &schema, &g).unwrap();
-        let snapshot = doc.export_snapshot().unwrap();
-        assert!(!snapshot.is_empty());
-        assert_eq!(snapshot[0], LORO_FORMAT_VERSION);
-    }
-
-    #[test]
-    fn pre_import_admission_rejections_preserve_schema_and_hlc() {
-        let generator = generator(1);
-        let baseline = simple_schema("baseline");
-        let mut doc = SchemaDoc::from_schema(replica(1), &baseline, &generator).unwrap();
-        let before_hlc = doc.schema_hlc();
-        let limits = SchemaSnapshotLimits {
-            max_bytes: 1,
-            max_operations: 1,
-        };
-        let result = doc.import_snapshot_with_limits(
-            &[LORO_FORMAT_VERSION, 0],
-            Hlc::ZERO,
-            &generator,
-            limits,
-        );
-        assert!(matches!(
-            result,
-            Err(ArrayError::LoroSnapshotTooLarge { .. })
-        ));
-        assert_eq!(doc.to_schema().unwrap(), baseline);
-        assert_eq!(doc.schema_hlc(), before_hlc);
-
-        let result = doc.import_snapshot_with_limits(
-            &[LORO_FORMAT_VERSION, 0xff],
-            Hlc::ZERO,
-            &generator,
-            SchemaSnapshotLimits::default(),
-        );
-        assert!(matches!(
-            result,
-            Err(ArrayError::LoroSnapshotMalformed { .. })
-        ));
-        assert_eq!(doc.to_schema().unwrap(), baseline);
-        assert_eq!(doc.schema_hlc(), before_hlc);
-    }
-
-    #[test]
-    fn operation_admission_rejects_before_mutating_replicated_schema() {
-        let source_generator = generator(2);
-        let source =
-            SchemaDoc::from_schema(replica(2), &simple_schema("source"), &source_generator)
-                .unwrap();
-        let snapshot = source.export_snapshot().unwrap();
-
-        let target_generator = generator(1);
-        let baseline = simple_schema("baseline");
-        let mut target = SchemaDoc::from_schema(replica(1), &baseline, &target_generator).unwrap();
-        let before_hlc = target.schema_hlc();
-        let result = target.import_snapshot_replicated_with_limits(
-            &snapshot,
-            source.schema_hlc(),
-            SchemaSnapshotLimits {
-                max_bytes: snapshot.len(),
-                max_operations: 0,
-            },
-        );
-        assert!(matches!(
-            result,
-            Err(ArrayError::LoroSnapshotOperationLimitExceeded { .. })
-        ));
-        assert_eq!(target.to_schema().unwrap(), baseline);
-        assert_eq!(target.schema_hlc(), before_hlc);
-    }
-
-    #[test]
-    fn import_snapshot_rejects_wrong_version() {
-        let g_a = generator(1);
-        let schema = simple_schema("v");
-        let doc_a = SchemaDoc::from_schema(replica(1), &schema, &g_a).unwrap();
-        let mut snapshot = doc_a.export_snapshot().unwrap();
-
-        // Corrupt the version byte.
-        snapshot[0] = LORO_FORMAT_VERSION.wrapping_add(1);
-
-        let g_b = generator(2);
-        let mut doc_b = SchemaDoc::new(replica(2));
-        let err = doc_b
-            .import_snapshot(&snapshot, doc_a.schema_hlc(), &g_b)
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ArrayError::LoroSnapshotVersionMismatch { expected, got }
-                    if expected == LORO_FORMAT_VERSION && got == LORO_FORMAT_VERSION.wrapping_add(1)
-            ),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn import_snapshot_replicated_rejects_wrong_version() {
-        let g_a = generator(1);
-        let schema = simple_schema("v2");
-        let doc_a = SchemaDoc::from_schema(replica(1), &schema, &g_a).unwrap();
-        let mut snapshot = doc_a.export_snapshot().unwrap();
-
-        snapshot[0] = 0; // version 0 has never existed
-
-        let mut doc_b = SchemaDoc::new(replica(2));
-        let err = doc_b
-            .import_snapshot_replicated(&snapshot, doc_a.schema_hlc())
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ArrayError::LoroSnapshotVersionMismatch { expected, got }
-                    if expected == LORO_FORMAT_VERSION && got == 0
-            ),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn import_snapshot_rejects_remote_hlc_over_max_without_mutating_doc_or_generator() {
-        let g_a = generator(1);
-        let doc_a = SchemaDoc::from_schema(replica(1), &simple_schema("remote"), &g_a).unwrap();
-        let snapshot = doc_a.export_snapshot().unwrap();
-
-        let g_b = generator(2);
-        let baseline = simple_schema("baseline");
-        let mut doc_b = SchemaDoc::from_schema(replica(2), &baseline, &g_b).unwrap();
-        let before_hlc = doc_b.schema_hlc();
-        let bad_hlc = Hlc {
-            physical_ms: crate::sync::hlc::MAX_PHYSICAL_MS + 1,
-            logical: 0,
-            replica_id: replica(1),
-        };
-        let err = doc_b.import_snapshot(&snapshot, bad_hlc, &g_b).unwrap_err();
-        assert!(matches!(err, ArrayError::InvalidHlc { .. }));
-        assert_eq!(doc_b.to_schema().unwrap(), baseline);
-        assert_eq!(doc_b.schema_hlc(), before_hlc);
-        assert!(g_b.next().is_ok());
-    }
-}
+#[path = "schema_crdt_tests.rs"]
+mod tests;

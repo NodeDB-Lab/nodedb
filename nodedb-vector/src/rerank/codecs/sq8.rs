@@ -53,6 +53,17 @@ impl Sq8Rerank {
         let dim = codec.dim;
         Self { codec, dim }
     }
+
+    fn check_len(&self, context: &str, len: usize) -> Result<(), RerankError> {
+        if len == self.dim {
+            Ok(())
+        } else {
+            Err(RerankError::BadInput(format!(
+                "{context}: len {len} != codec dim {}",
+                self.dim
+            )))
+        }
+    }
 }
 
 impl RerankCodec for Sq8Rerank {
@@ -62,13 +73,7 @@ impl RerankCodec for Sq8Rerank {
     /// (`as_bytes()`), which embeds a 32-byte `QuantHeader` followed by
     /// `dim` packed INT8 codes.
     fn encode(&self, v: &[f32]) -> Result<Vec<u8>, RerankError> {
-        if v.len() != self.dim {
-            return Err(RerankError::BadInput(format!(
-                "sq8 encode: vector len {} != codec dim {}",
-                v.len(),
-                self.dim
-            )));
-        }
+        self.check_len("sq8 encode: vector", v.len())?;
         use nodedb_codec::vector_quant::codec::VectorCodec as _;
         let quantized = self.codec.encode(v);
         Ok(quantized.as_ref().as_bytes().to_vec())
@@ -79,13 +84,7 @@ impl RerankCodec for Sq8Rerank {
     /// SQ8 is asymmetric: the query is kept in full FP32 precision while
     /// candidates are INT8. The prepared form is therefore `PreparedQuery::Raw`.
     fn prepare_query(&self, q: &[f32]) -> Result<PreparedQuery, RerankError> {
-        if q.len() != self.dim {
-            return Err(RerankError::BadInput(format!(
-                "sq8 prepare_query: query len {} != codec dim {}",
-                q.len(),
-                self.dim
-            )));
-        }
+        self.check_len("sq8 prepare_query: query", q.len())?;
         Ok(PreparedQuery::Raw(q.to_vec()))
     }
 
@@ -104,6 +103,7 @@ impl RerankCodec for Sq8Rerank {
                 ));
             }
         };
+        self.check_len("sq8 distance: prepared query", q.len())?;
 
         let packed_len = sq8_packed_bits_len(self.dim);
         let uqv_ref = UnifiedQuantizedVectorRef::from_bytes(encoded, packed_len).map_err(|e| {
@@ -235,5 +235,27 @@ mod tests {
         let codec = Sq8Rerank::new(DIM);
         let bad = vec![0.0f32; DIM + 1];
         assert!(codec.encode(&bad).is_err());
+    }
+
+    #[test]
+    fn distance_prepared_short_raw_returns_bad_input() {
+        let codec = trained_codec();
+        let enc = codec.encode(&make_vec(0.5)).expect("encode");
+        let short = PreparedQuery::Raw(vec![0.0f32; DIM - 1]);
+        let err = codec
+            .distance_prepared(&short, &enc)
+            .expect_err("short prepared query must fail");
+        assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn distance_prepared_long_raw_returns_bad_input() {
+        let codec = trained_codec();
+        let enc = codec.encode(&make_vec(0.5)).expect("encode");
+        let long = PreparedQuery::Raw(vec![0.0f32; DIM + 1]);
+        let err = codec
+            .distance_prepared(&long, &enc)
+            .expect_err("long prepared query must fail");
+        assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
     }
 }

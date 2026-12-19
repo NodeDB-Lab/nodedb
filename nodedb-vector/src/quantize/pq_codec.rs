@@ -81,13 +81,13 @@ impl VectorCodec for PqCodec {
 
     /// Prepare the query by precomputing the M×K asymmetric distance table.
     ///
-    /// The `VectorCodec` trait does not propagate errors.  A `PqCodec` used
-    /// via this trait path is created by `PqCodec::train` which sets no
-    /// governor; `build_distance_table` therefore always returns `Ok` here.
-    /// If a governor is attached and its budget is exhausted the caller that
-    /// constructed the codec is responsible for handling the error — this impl
-    /// panics with a descriptive message so the budget violation is never
-    /// silently ignored.
+    /// # Panics
+    ///
+    /// Both `PqCodec::train` and `PqCodec::from_bytes` bind a `ScopedMemory`
+    /// governor, and the `VectorCodec` trait cannot return a `Result`. This
+    /// impl panics if `build_distance_table` fails (for example when
+    /// `q.len() != self.dim` or the memory budget is exhausted). Fallible
+    /// callers must invoke [`PqCodec::build_distance_table`] directly.
     fn prepare_query(&self, q: &[f32]) -> Self::Query {
         let distance_table = self.build_distance_table(q).expect(
             "PqCodec::prepare_query: build_distance_table failed; \

@@ -151,8 +151,42 @@ mod tests {
     fn no_stem_hindi() {
         let analyzer = NoStemAnalyzer::new("hindi").unwrap();
         let tokens = analyzer.analyze("यह एक परीक्षा है");
-        // "यह" and "है" are Hindi stop words.
-        assert!(!tokens.iter().any(|t| t == "यह" || t == "है"));
+        // "यह", "एक", and "है" (normalized to "ह") are Hindi stop words.
+        assert_eq!(tokens, vec!["परकष"]);
+    }
+
+    #[test]
+    fn diacritic_stop_words_are_removed_across_languages() {
+        for (lang, text) in [
+            ("pt", "não nós são você"),
+            ("sv", "från för här på så är"),
+            ("tr", "değil göre için şey şu"),
+            ("ru", "мой свой такой"),
+        ] {
+            let analyzer = LanguageAnalyzer::new(lang).unwrap();
+            assert!(
+                analyzer.analyze(text).is_empty(),
+                "expected all {lang} stop words removed"
+            );
+        }
+
+        let it = LanguageAnalyzer::new("it").unwrap();
+        let it_tokens = it.analyze("più veloce");
+        assert!(!it_tokens.iter().any(|t| t == "piu"));
+        assert!(!it_tokens.is_empty());
+
+        for (lang, text) in [
+            ("el", "είναι αυτό ότι"),
+            ("cs", "když který že"),
+            ("pl", "już się są że"),
+            ("vi", "không là của được"),
+        ] {
+            let analyzer = NoStemAnalyzer::new(lang).unwrap();
+            assert!(
+                analyzer.analyze(text).is_empty(),
+                "expected all {lang} stop words removed"
+            );
+        }
     }
 
     #[test]

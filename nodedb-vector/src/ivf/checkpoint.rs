@@ -55,8 +55,10 @@ impl IvfPqIndex {
     /// to `memory`.
     ///
     /// Fails with [`VectorError::CheckpointDeserializationError`] when the
-    /// bytes do not decode or the decoded cells disagree with the dimension,
-    /// the PQ code width, or the centroid count.
+    /// bytes do not decode, the PQ codec disagrees with the index dimension or
+    /// centroid presence, any centroid disagrees with the index dimension, cell
+    /// counts overflow or disagree with `ids.len()`, or ids duplicate or orphan
+    /// tombstones.
     pub fn from_bytes(bytes: &[u8], memory: ScopedMemory) -> Result<Self, VectorError> {
         let snap: IvfSnapshot = zerompk::from_msgpack(bytes)
             .map_err(|e| corrupt(format!("IVF-PQ index decode: {e}")))?;
@@ -66,6 +68,17 @@ impl IvfPqIndex {
             .map(|b| PqCodec::from_bytes(b, memory))
             .transpose()
             .map_err(|e| corrupt(format!("IVF-PQ codec decode: {e}")))?;
+        if let Some(codec) = pq.as_ref() {
+            if codec.dim != snap.dim {
+                return Err(corrupt(format!(
+                    "IVF-PQ codec dimension {} disagrees with index dimension {}",
+                    codec.dim, snap.dim
+                )));
+            }
+            if snap.centroids.is_empty() {
+                return Err(corrupt("trained IVF-PQ index has no centroids".to_string()));
+            }
+        }
         let m = pq.as_ref().map_or(0, |pq| pq.m);
         if snap.cells.len() != snap.centroids.len() {
             return Err(corrupt(format!(
@@ -74,21 +87,51 @@ impl IvfPqIndex {
                 snap.centroids.len()
             )));
         }
+        for (idx, centroid) in snap.centroids.iter().enumerate() {
+            if centroid.len() != snap.dim {
+                return Err(corrupt(format!(
+                    "IVF-PQ centroid {idx} has dimension {}, expected {}",
+                    centroid.len(),
+                    snap.dim
+                )));
+            }
+        }
         let mut slots = HashMap::new();
         for (cell_idx, cell) in snap.cells.iter().enumerate() {
+            let cell_u32 = u32::try_from(cell_idx)
+                .map_err(|_| corrupt(format!("IVF-PQ cell index {cell_idx} exceeds u32::MAX")))?;
             let n = cell.ids.len();
-            if cell.codes.len() != n * m || cell.vectors.len() != n * snap.dim {
+            if snap.dim == 0 && n > 0 {
+                return Err(corrupt(format!(
+                    "IVF-PQ cell {cell_idx} holds {n} ids with dimension 0"
+                )));
+            }
+            let expected_codes = n.checked_mul(m).ok_or_else(|| {
+                corrupt(format!(
+                    "IVF-PQ cell {cell_idx} code byte count overflows ({n} * {m})"
+                ))
+            })?;
+            let expected_vectors = n.checked_mul(snap.dim).ok_or_else(|| {
+                corrupt(format!(
+                    "IVF-PQ cell {cell_idx} vector component count overflows ({n} * {})",
+                    snap.dim
+                ))
+            })?;
+            if cell.codes.len() != expected_codes || cell.vectors.len() != expected_vectors {
                 return Err(corrupt(format!(
                     "IVF-PQ cell {cell_idx} holds {n} ids, {} code bytes and {} vector \
-                     components; expected {} and {}",
+                     components; expected {expected_codes} and {expected_vectors}",
                     cell.codes.len(),
                     cell.vectors.len(),
-                    n * m,
-                    n * snap.dim
                 )));
             }
             for (pos, &id) in cell.ids.iter().enumerate() {
-                if slots.insert(id, (cell_idx as u32, pos as u32)).is_some() {
+                let pos_u32 = u32::try_from(pos).map_err(|_| {
+                    corrupt(format!(
+                        "IVF-PQ cell {cell_idx} entry position {pos} exceeds u32::MAX"
+                    ))
+                })?;
+                if slots.insert(id, (cell_u32, pos_u32)).is_some() {
                     return Err(corrupt(format!("IVF-PQ index holds vector id {id} twice")));
                 }
             }
@@ -159,6 +202,96 @@ mod tests {
     fn garbage_is_a_typed_error() {
         assert!(matches!(
             IvfPqIndex::from_bytes(b"not an index", test_memory()),
+            Err(VectorError::CheckpointDeserializationError { .. })
+        ));
+    }
+
+    fn dummy_snapshot(dim: usize) -> IvfSnapshot {
+        IvfSnapshot {
+            dim,
+            params: IvfPqParams::default(),
+            centroids: vec![vec![0.0; dim]],
+            pq_bytes: None,
+            cells: vec![IvfCell::default()],
+            deleted: Vec::new(),
+            next_id: 0,
+            trained_on: 0,
+            trained_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn rejects_centroid_with_wrong_dimension() {
+        let mut snap = dummy_snapshot(8);
+        snap.centroids = vec![vec![0.0; 4]];
+        let bytes = zerompk::to_msgpack_vec(&snap).unwrap();
+        assert!(matches!(
+            IvfPqIndex::from_bytes(&bytes, test_memory()),
+            Err(VectorError::CheckpointDeserializationError { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_overflowing_dim_and_zero_dim_with_entries() {
+        let mut overflow_snap = dummy_snapshot(0);
+        overflow_snap.dim = (usize::MAX / 2) + 1;
+        overflow_snap.cells = vec![IvfCell {
+            ids: vec![0, 1],
+            codes: Vec::new(),
+            vectors: Vec::new(),
+        }];
+        let overflow_bytes = zerompk::to_msgpack_vec(&overflow_snap).unwrap();
+        assert!(matches!(
+            IvfPqIndex::from_bytes(&overflow_bytes, test_memory()),
+            Err(VectorError::CheckpointDeserializationError { .. })
+        ));
+
+        let mut zero_dim_snap = dummy_snapshot(0);
+        zero_dim_snap.cells = vec![IvfCell {
+            ids: vec![0],
+            codes: Vec::new(),
+            vectors: Vec::new(),
+        }];
+        let zero_dim_bytes = zerompk::to_msgpack_vec(&zero_dim_snap).unwrap();
+        assert!(matches!(
+            IvfPqIndex::from_bytes(&zero_dim_bytes, test_memory()),
+            Err(VectorError::CheckpointDeserializationError { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_pq_dim_mismatch_and_empty_trained_centroids() {
+        let train_vecs: Vec<Vec<f32>> = (0..4)
+            .map(|i| (0..4).map(|d| (i * 4 + d) as f32).collect())
+            .collect();
+        let train_refs: Vec<&[f32]> = train_vecs.iter().map(|v| v.as_slice()).collect();
+        let pq_bytes = PqCodec::train(&train_refs, 4, 2, 4, 5, test_memory())
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+
+        let mut mismatch_snap = dummy_snapshot(8);
+        mismatch_snap.pq_bytes = Some(pq_bytes.clone());
+        let mismatch_bytes = zerompk::to_msgpack_vec(&mismatch_snap).unwrap();
+        assert!(matches!(
+            IvfPqIndex::from_bytes(&mismatch_bytes, test_memory()),
+            Err(VectorError::CheckpointDeserializationError { .. })
+        ));
+
+        let empty_trained_snap = IvfSnapshot {
+            dim: 4,
+            params: IvfPqParams::default(),
+            centroids: Vec::new(),
+            pq_bytes: Some(pq_bytes),
+            cells: Vec::new(),
+            deleted: Vec::new(),
+            next_id: 0,
+            trained_on: 4,
+            trained_at_ms: 0,
+        };
+        let empty_trained_bytes = zerompk::to_msgpack_vec(&empty_trained_snap).unwrap();
+        assert!(matches!(
+            IvfPqIndex::from_bytes(&empty_trained_bytes, test_memory()),
             Err(VectorError::CheckpointDeserializationError { .. })
         ));
     }

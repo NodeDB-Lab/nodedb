@@ -79,6 +79,7 @@ fn decode_raw(body: &[u8]) -> ArrayResult<SparseTile> {
             detail: format!("raw tile decode: {e}"),
         })?;
     tile.check_stored_identities()?;
+    validate_dim_dicts(&tile.dim_dicts, tile.row_count())?;
     Ok(tile)
 }
 
@@ -104,6 +105,7 @@ fn decode_structural(body: &[u8], stored_mbr: Option<TileMBR>) -> ArrayResult<Sp
         let dict = decode_coord_axis_rle(axis_bytes, &mut inner_pos)?;
         dim_dicts.push(dict);
     }
+    validate_dim_dicts(&dim_dicts, cell_count)?;
 
     // Surrogates: live rows only, in row order.
     let surr_bytes = read_framed(body, &mut pos)?;
@@ -147,14 +149,9 @@ fn decode_structural(body: &[u8], stored_mbr: Option<TileMBR>) -> ArrayResult<Sp
     }
 
     // Validate sizes match cell_count.
-    if row_kinds.len() != cell_count {
-        return Err(ArrayError::SegmentCorruption {
-            detail: format!(
-                "structural tile: row kind count {kinds} != cell_count {cell_count}",
-                kinds = row_kinds.len()
-            ),
-        });
-    }
+    check_col_len(row_kinds.len(), cell_count, "row kind")?;
+    check_col_len(valid_from_ms.len(), cell_count, "valid_from_ms")?;
+    check_col_len(valid_until_ms.len(), cell_count, "valid_until_ms")?;
     let surrogates = spread_live_surrogates(&row_kinds, live_surrogates)?;
     // The structural payload stores no MBR. Readers count and bound a tile by
     // its MBR: the segment footer's copy when the caller has it, else one
@@ -175,6 +172,39 @@ fn decode_structural(body: &[u8], stored_mbr: Option<TileMBR>) -> ArrayResult<Sp
     };
     tile.check_stored_identities()?;
     Ok(tile)
+}
+
+fn validate_dim_dicts(dim_dicts: &[DimDict], cell_count: usize) -> ArrayResult<()> {
+    for (axis, dict) in dim_dicts.iter().enumerate() {
+        if dict.indices.len() != cell_count {
+            return Err(ArrayError::SegmentCorruption {
+                detail: format!(
+                    "tile axis {axis} has {} indices, expected {cell_count}",
+                    dict.indices.len()
+                ),
+            });
+        }
+        let cardinality = dict.values.len();
+        for (row, &idx) in dict.indices.iter().enumerate() {
+            if (idx as usize) >= cardinality {
+                return Err(ArrayError::SegmentCorruption {
+                    detail: format!(
+                        "tile axis {axis} row {row} index {idx} out of bounds for dictionary cardinality {cardinality}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_col_len(actual: usize, expected: usize, col_name: &str) -> ArrayResult<()> {
+    if actual != expected {
+        return Err(ArrayError::SegmentCorruption {
+            detail: format!("structural tile: {col_name} count {actual} != cell_count {expected}"),
+        });
+    }
+    Ok(())
 }
 
 /// The MBR the tile builder folds for these rows: every live row's coords
@@ -247,250 +277,5 @@ fn spread_live_surrogates(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::codec::tile_encode::encode_sparse_tile;
-    use crate::schema::ArraySchemaBuilder;
-    use crate::schema::attr_spec::{AttrSpec, AttrType};
-    use crate::schema::dim_spec::{DimSpec, DimType};
-    use crate::tile::sparse_tile::{RowKind, SparseRow, SparseTileBuilder};
-    use crate::types::cell_value::value::CellValue;
-    use crate::types::coord::value::CoordValue;
-    use crate::types::domain::{Domain, DomainBound};
-    use nodedb_types::{OPEN_UPPER, Surrogate};
-
-    fn schema() -> crate::schema::ArraySchema {
-        ArraySchemaBuilder::new("t")
-            .dim(DimSpec::new(
-                "x",
-                DimType::Int64,
-                Domain::new(DomainBound::Int64(0), DomainBound::Int64(1_000_000)),
-            ))
-            .attr(AttrSpec::new("v", AttrType::Int64, true))
-            .tile_extents(vec![1000])
-            .build()
-            .unwrap()
-    }
-
-    fn make_tile(s: &crate::schema::ArraySchema, n: usize) -> SparseTile {
-        let mut b = SparseTileBuilder::new(s);
-        for i in 0..n {
-            b.push_row(SparseRow {
-                coord: &[CoordValue::Int64(i as i64)],
-                attrs: &[CellValue::Int64(i as i64 * 2)],
-                surrogate: Some(Surrogate::new(i as u32 + 1)),
-                valid_from_ms: i as i64,
-                valid_until_ms: OPEN_UPPER,
-                kind: RowKind::Live,
-            })
-            .unwrap();
-        }
-        b.build()
-    }
-
-    fn roundtrip(tile: &SparseTile) -> SparseTile {
-        let mut buf = Vec::new();
-        encode_sparse_tile(tile, &mut buf).unwrap();
-        decode_sparse_tile(&buf).unwrap()
-    }
-
-    #[test]
-    fn empty_tile_roundtrip() {
-        let s = schema();
-        let tile = SparseTile::empty(&s);
-        let out = roundtrip(&tile);
-        assert_eq!(out.surrogates, tile.surrogates);
-        assert_eq!(out.row_kinds, tile.row_kinds);
-    }
-
-    #[test]
-    fn small_tile_roundtrip() {
-        let s = schema();
-        let tile = make_tile(&s, 4);
-        let out = roundtrip(&tile);
-        assert_eq!(out.valid_from_ms, tile.valid_from_ms);
-        assert_eq!(out.attr_cols, tile.attr_cols);
-    }
-
-    #[test]
-    fn structural_tile_roundtrip() {
-        let s = schema();
-        let tile = make_tile(&s, 50);
-        let out = roundtrip(&tile);
-        assert_eq!(out.surrogates.len(), tile.surrogates.len());
-        assert_eq!(out.valid_from_ms, tile.valid_from_ms);
-        assert_eq!(out.valid_until_ms, tile.valid_until_ms);
-        assert_eq!(out.attr_cols, tile.attr_cols);
-        assert_eq!(out.row_kinds, tile.row_kinds);
-    }
-
-    #[test]
-    fn one_thousand_cells_roundtrip() {
-        let s = schema();
-        let tile = make_tile(&s, 1000);
-        let out = roundtrip(&tile);
-        assert_eq!(out.surrogates.len(), 1000);
-        assert_eq!(out.dim_dicts[0].indices, tile.dim_dicts[0].indices);
-    }
-
-    #[test]
-    fn tombstone_rows_roundtrip() {
-        let s = schema();
-        let mut b = SparseTileBuilder::new(&s);
-        for i in 0..20 {
-            b.push_row(SparseRow {
-                coord: &[CoordValue::Int64(i)],
-                attrs: &[CellValue::Int64(i)],
-                surrogate: Some(Surrogate::new(i as u32 + 1)),
-                valid_from_ms: 0,
-                valid_until_ms: OPEN_UPPER,
-                kind: RowKind::Live,
-            })
-            .unwrap();
-        }
-        b.push_row(SparseRow {
-            coord: &[CoordValue::Int64(99)],
-            attrs: &[],
-            surrogate: None,
-            valid_from_ms: 0,
-            valid_until_ms: OPEN_UPPER,
-            kind: RowKind::Tombstone,
-        })
-        .unwrap();
-        let tile = b.build();
-        let out = roundtrip(&tile);
-        assert_eq!(out.row_kinds, tile.row_kinds);
-        assert_eq!(out.surrogates, tile.surrogates);
-        assert_eq!(out.surrogates[20], None);
-    }
-
-    /// A structural payload whose live-row surrogate column is one short is
-    /// refused: a live row never decodes without its identity.
-    #[test]
-    fn a_live_row_without_a_stored_surrogate_is_refused() {
-        let kinds = [
-            RowKind::Live.as_u8(),
-            RowKind::Tombstone.as_u8(),
-            RowKind::Live.as_u8(),
-        ];
-        assert!(spread_live_surrogates(&kinds, vec![Surrogate::new(1)]).is_err());
-        assert!(
-            spread_live_surrogates(
-                &kinds,
-                vec![Surrogate::new(1), Surrogate::new(2), Surrogate::new(3)]
-            )
-            .is_err(),
-            "a surrogate left over after the last live row is refused"
-        );
-        assert_eq!(
-            spread_live_surrogates(&kinds, vec![Surrogate::new(1), Surrogate::new(2)]).unwrap(),
-            vec![Some(Surrogate::new(1)), None, Some(Surrogate::new(2))]
-        );
-    }
-
-    #[test]
-    fn a_hostile_frame_length_is_corruption() {
-        let data = u32::MAX.to_le_bytes();
-        let mut pos = 0;
-        let error = read_framed(&data, &mut pos).unwrap_err();
-        assert!(matches!(error, ArrayError::SegmentCorruption { .. }));
-    }
-
-    #[test]
-    fn a_position_near_the_top_of_the_address_space_is_corruption() {
-        let mut pos = usize::MAX - 2;
-        assert!(read_framed(&[0u8; 16], &mut pos).is_err());
-    }
-
-    #[test]
-    fn a_structural_body_of_every_short_length_is_corruption() {
-        for len in 0..8 {
-            let error = decode_structural(&vec![0u8; len], None).unwrap_err();
-            assert!(matches!(error, ArrayError::SegmentCorruption { .. }));
-        }
-    }
-
-    /// A body holds no axes, so the next frame is the surrogates. Its length
-    /// field is all ones.
-    #[test]
-    fn a_hostile_length_inside_a_tile_is_corruption() {
-        let mut payload = vec![CodecTag::Structural as u8, SUPPORTED_PAYLOAD_VERSION];
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&u32::MAX.to_le_bytes());
-        let error = decode_sparse_tile(&payload).unwrap_err();
-        assert!(matches!(error, ArrayError::SegmentCorruption { .. }));
-    }
-
-    #[test]
-    fn every_truncation_of_a_real_tile_is_refused_without_a_panic() {
-        let s = schema();
-        let mut buf = Vec::new();
-        encode_sparse_tile(&make_tile(&s, 50), &mut buf).unwrap();
-        for len in 0..buf.len() {
-            assert!(decode_sparse_tile(&buf[..len]).is_err(), "length {len}");
-        }
-    }
-
-    #[test]
-    fn huge_axis_count_in_tiny_structural_payload_is_rejected_before_allocation() {
-        let mut body = Vec::new();
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(&(MAX_AXES_PER_TILE as u32).to_le_bytes());
-        let error = decode_structural(&body, None).unwrap_err();
-        assert!(matches!(error, ArrayError::SegmentCorruption { .. }));
-    }
-
-    #[test]
-    fn invalid_version_returns_error() {
-        let s = schema();
-        let tile = make_tile(&s, 20);
-        let mut buf = Vec::new();
-        encode_sparse_tile(&tile, &mut buf).unwrap();
-        // Corrupt the version byte.
-        buf[1] = 99;
-        let err = decode_sparse_tile(&buf).unwrap_err();
-        assert!(matches!(err, ArrayError::SegmentCorruption { .. }));
-    }
-
-    #[test]
-    fn valid_time_variants_roundtrip() {
-        let s = schema();
-        let mut b = SparseTileBuilder::new(&s);
-        b.push_row(SparseRow {
-            coord: &[CoordValue::Int64(1)],
-            attrs: &[CellValue::Int64(10)],
-            surrogate: Some(Surrogate::new(1)),
-            valid_from_ms: 100,
-            valid_until_ms: 500,
-            kind: RowKind::Live,
-        })
-        .unwrap();
-        b.push_row(SparseRow {
-            coord: &[CoordValue::Int64(2)],
-            attrs: &[CellValue::Int64(20)],
-            surrogate: Some(Surrogate::new(2)),
-            valid_from_ms: 200,
-            valid_until_ms: OPEN_UPPER,
-            kind: RowKind::Live,
-        })
-        .unwrap();
-        // need >=8 to get Structural
-        for i in 3..20 {
-            b.push_row(SparseRow {
-                coord: &[CoordValue::Int64(i)],
-                attrs: &[CellValue::Int64(i)],
-                surrogate: Some(Surrogate::new(i as u32)),
-                valid_from_ms: i * 10,
-                valid_until_ms: OPEN_UPPER,
-                kind: RowKind::Live,
-            })
-            .unwrap();
-        }
-        let tile = b.build();
-        let out = roundtrip(&tile);
-        assert_eq!(out.valid_from_ms[0], 100);
-        assert_eq!(out.valid_until_ms[0], 500);
-        assert_eq!(out.valid_until_ms[1], OPEN_UPPER);
-    }
-}
+#[path = "tile_decode_tests.rs"]
+mod tests;

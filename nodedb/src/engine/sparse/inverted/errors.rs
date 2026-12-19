@@ -20,6 +20,15 @@ pub(super) fn fts_index_err(e: nodedb_fts::FtsIndexError<crate::Error>) -> crate
             value: len as u64,
             max: max as u64,
         },
+        FtsIndexError::PositionsTooLarge {
+            count,
+            packed_bytes,
+            max,
+        } => crate::Error::LimitExceeded {
+            limit_name: "fts_positions",
+            value: count.max(packed_bytes) as u64,
+            max: max as u64,
+        },
         // The engine's memory budget, the same class a vector budget refusal has.
         FtsIndexError::BudgetExhausted(_) => crate::Error::MemoryExhausted {
             engine: "fts".into(),

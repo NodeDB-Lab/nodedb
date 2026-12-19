@@ -51,6 +51,16 @@ pub fn map_bands(
         let Some(attr) = view.attrs.get(index) else {
             continue;
         };
+        let Some(slot) = attrs.get_mut(index) else {
+            continue;
+        };
+        if let AttrSource::Band { band: first, .. } = slot {
+            return Err(RasterLoadError::DuplicateBandTarget {
+                attr: attr.name.clone(),
+                first_band: *first + 1,
+                second_band: band + 1,
+            });
+        }
         if !widens(*sample, attr.dtype) {
             return Err(RasterLoadError::BandType {
                 band: band + 1,
@@ -59,14 +69,12 @@ pub fn map_bands(
                 attr_type: attr.dtype.sql_name(),
             });
         }
-        if let Some(slot) = attrs.get_mut(index) {
-            *slot = AttrSource::Band {
-                band,
-                float: attr.dtype.is_float(),
-                nullable: attr.nullable,
-                name: attr.name.clone(),
-            };
-        }
+        *slot = AttrSource::Band {
+            band,
+            float: attr.dtype.is_float(),
+            nullable: attr.nullable,
+            name: attr.name.clone(),
+        };
         loaded.push(band);
     }
     if loaded.is_empty() {
@@ -272,5 +280,30 @@ mod tests {
         let unknown = [BandTarget::Attr("b9".into())];
         let err = map_bands(&single, &one, Some(&unknown)).expect_err("no attr b9");
         assert_eq!(err.sqlstate(), "42703");
+    }
+
+    #[test]
+    fn duplicate_band_target_is_refused_case_insensitively() {
+        let v = view(&[
+            ("red", AttrType::UInt16, true),
+            ("nir", AttrType::UInt16, true),
+        ]);
+        for second in ["RED", "red"] {
+            let list = [
+                BandTarget::Attr("red".into()),
+                BandTarget::Attr(second.into()),
+            ];
+            let err = map_bands(&v, &U16X2, Some(&list)).expect_err("duplicate target");
+            assert_eq!(
+                err,
+                RasterLoadError::DuplicateBandTarget {
+                    attr: "red".into(),
+                    first_band: 1,
+                    second_band: 2,
+                }
+            );
+            assert_eq!(err.sqlstate(), "22023");
+            assert_eq!(err.row(), 0);
+        }
     }
 }

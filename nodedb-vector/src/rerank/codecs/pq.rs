@@ -17,10 +17,18 @@ use nodedb_codec::vector_quant::layout::UnifiedQuantizedVectorRef;
 use nodedb_mem::ScopedMemory;
 
 use crate::{
+    error::VectorError,
     quantize::pq::PqCodec,
     rerank::codec::{CodecName, PreparedQuery, RerankCodec},
     rerank::types::RerankError,
 };
+
+fn map_pq_error(op: &str, err: VectorError) -> RerankError {
+    match err {
+        VectorError::BudgetExhausted(mem) => RerankError::BudgetExhausted(mem),
+        other => RerankError::BadInput(format!("{op}: {other}")),
+    }
+}
 
 // ── packed_bits_len helper ────────────────────────────────────────────────────
 
@@ -128,9 +136,10 @@ impl RerankCodec for PqRerank {
                     .to_string(),
             )
         })?;
-        use nodedb_codec::vector_quant::codec::VectorCodec;
-        let pq_query = <PqCodec as VectorCodec>::prepare_query(codec, q);
-        Ok(PreparedQuery::Lut(pq_query.distance_table))
+        let table = codec
+            .build_distance_table(q)
+            .map_err(|e| map_pq_error("pq prepare_query", e))?;
+        Ok(PreparedQuery::Lut(table))
     }
 
     /// Compute asymmetric ADC distance from a prepared query to a PQ-encoded
@@ -150,6 +159,13 @@ impl RerankCodec for PqRerank {
                 ));
             }
         };
+        if lut.len() != self.m {
+            return Err(RerankError::BadInput(format!(
+                "pq distance: lut has {} rows, expected {}",
+                lut.len(),
+                self.m
+            )));
+        }
 
         let packed_len = pq_packed_bits_len(self.m);
         let uqv_ref = UnifiedQuantizedVectorRef::from_bytes(encoded, packed_len).map_err(|e| {
@@ -158,15 +174,23 @@ impl RerankCodec for PqRerank {
 
         let packed = uqv_ref.packed_bits();
         // ADC: sum lut[sub][code[sub]] for each subspace.
-        let dist = packed
-            .iter()
-            .enumerate()
-            .map(|(sub, &code)| {
-                lut.get(sub)
-                    .and_then(|row| row.get(code as usize).copied())
-                    .unwrap_or(0.0)
-            })
-            .sum();
+        let mut dist = 0.0f32;
+        for (sub, (row, &code)) in lut.iter().zip(packed).enumerate() {
+            if row.len() != self.k {
+                return Err(RerankError::BadInput(format!(
+                    "pq distance: lut row {sub} has {} entries, expected {}",
+                    row.len(),
+                    self.k
+                )));
+            }
+            let entry = row.get(usize::from(code)).copied().ok_or_else(|| {
+                RerankError::BadInput(format!(
+                    "pq distance: subspace {sub} code {code} outside {} centroids",
+                    row.len()
+                ))
+            })?;
+            dist += entry;
+        }
         Ok(dist)
     }
 
@@ -178,9 +202,7 @@ impl RerankCodec for PqRerank {
         let codec = self.codec.as_ref().ok_or_else(|| {
             RerankError::NotTrained("pq sidecar serialize: codec not trained".to_string())
         })?;
-        codec
-            .to_bytes()
-            .map_err(|e| RerankError::BadInput(format!("pq to_bytes: {e}")))
+        codec.to_bytes().map_err(|e| map_pq_error("pq to_bytes", e))
     }
 
     /// Train PQ codebooks via k-means on a sample of vectors.
@@ -228,7 +250,7 @@ impl RerankCodec for PqRerank {
             self.max_iter,
             self.memory.clone(),
         )
-        .map_err(|e| RerankError::BadInput(format!("pq train: {e}")))?;
+        .map_err(|e| map_pq_error("pq train", e))?;
         self.codec = Some(codec);
         Ok(())
     }
@@ -332,5 +354,108 @@ mod tests {
     fn name_is_pq() {
         let codec = PqRerank::new(DIM, M, K, test_memory());
         assert_eq!(codec.name(), CodecName::Pq);
+    }
+
+    fn tight_memory(bytes: usize) -> ScopedMemory {
+        use nodedb_mem::{EngineId, EngineLimits, GovernorConfig, MemoryGovernor};
+        let governor = std::sync::Arc::new(
+            MemoryGovernor::new(GovernorConfig {
+                global_ceiling: bytes * EngineId::ALL.len(),
+                engine_limits: EngineLimits::uniform(bytes),
+            })
+            .expect("tight governor"),
+        );
+        ScopedMemory::new(
+            governor,
+            nodedb_types::DatabaseId::DEFAULT,
+            nodedb_types::TenantId::new(0),
+            EngineId::Vector,
+        )
+    }
+
+    #[test]
+    fn prepare_query_budget_exhausted_returns_error() {
+        let vecs: Vec<Vec<f32>> = (0..N).map(|i| det_vec(i, DIM)).collect();
+        let refs: Vec<&[f32]> = vecs.iter().map(|v| v.as_slice()).collect();
+        let mut codec = PqRerank::new(DIM, M, K, tight_memory(64));
+        codec.train(&refs).expect("train must succeed");
+
+        let v = det_vec(0, DIM);
+        let err = codec
+            .prepare_query(&v)
+            .err()
+            .expect("must fail on tight budget");
+        assert!(
+            matches!(err, RerankError::BudgetExhausted(_)),
+            "expected BudgetExhausted, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn prepare_query_on_restored_codec_budget_exhausted_returns_error() {
+        let codec = trained();
+        let bytes = codec.to_bytes().expect("to_bytes");
+        let restored =
+            crate::rerank::codec::rerank_codec_from_bytes(CodecName::Pq, &bytes, tight_memory(64))
+                .expect("restore");
+
+        let v = det_vec(0, DIM);
+        let err = restored
+            .prepare_query(&v)
+            .err()
+            .expect("must fail on tight budget");
+        assert!(
+            matches!(err, RerankError::BudgetExhausted(_)),
+            "expected BudgetExhausted, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn distance_prepared_short_lut_returns_bad_input() {
+        let codec = trained();
+        let v = det_vec(0, DIM);
+        let enc = codec.encode(&v).expect("encode");
+
+        let short_lut = PreparedQuery::Lut(vec![vec![0.0; K]; M - 1]);
+        let err = codec
+            .distance_prepared(&short_lut, &enc)
+            .expect_err("short LUT must fail");
+        assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
+
+        let long_lut = PreparedQuery::Lut(vec![vec![0.0; K]; M + 1]);
+        let err = codec
+            .distance_prepared(&long_lut, &enc)
+            .expect_err("long LUT must fail");
+        assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn distance_prepared_mismatched_row_len_returns_bad_input() {
+        let codec = trained();
+        let v = det_vec(0, DIM);
+        let enc = codec.encode(&v).expect("encode");
+
+        let mut rows = vec![vec![0.0; K]; M];
+        rows[0] = vec![0.0; K - 1];
+        let bad_lut = PreparedQuery::Lut(rows);
+        let err = codec
+            .distance_prepared(&bad_lut, &enc)
+            .expect_err("mismatched LUT row length must fail");
+        assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn distance_prepared_out_of_range_code_returns_bad_input() {
+        let codec = trained();
+        let v = det_vec(0, DIM);
+        let mut enc = codec.encode(&v).expect("encode");
+        let prep = codec.prepare_query(&v).expect("prepare_query");
+
+        // Byte 32 is the first centroid code immediately following the 32-byte QuantHeader.
+        enc[32] = K as u8;
+        let err = codec
+            .distance_prepared(&prep, &enc)
+            .expect_err("out-of-range centroid code must fail");
+        assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
     }
 }

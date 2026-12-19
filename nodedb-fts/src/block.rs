@@ -23,6 +23,7 @@ use nodedb_types::Surrogate;
 use nodedb_types::decode_bounds::checked_decode_capacity;
 
 use crate::codec::{bitpack, delta, smallfloat};
+use crate::lsm::segment::error::SegmentError;
 
 /// Maximum number of documents per posting block.
 pub const BLOCK_SIZE: usize = 128;
@@ -113,42 +114,77 @@ impl PostingBlock {
     /// [packed_doc_id_deltas: len u32 LE + bytes]
     /// [packed_term_freqs: len u32 LE + bytes]
     /// [fieldnorms: doc_count bytes]
-    /// [position_data: for each doc, count u16 LE + packed positions]
+    /// [position_data: for each doc, count u16 LE + packed_len u16 LE + packed positions]
     /// ```
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SegmentError> {
+        let count = self.doc_ids.len();
+        if count > BLOCK_SIZE {
+            return Err(SegmentError::InvalidBlock {
+                reason: format!("block doc count {count} exceeds BLOCK_SIZE ({BLOCK_SIZE})"),
+            });
+        }
+        if self.term_freqs.len() != count
+            || self.fieldnorms.len() != count
+            || self.positions.len() != count
+        {
+            return Err(SegmentError::InvalidBlock {
+                reason: format!(
+                    "mismatched parallel block lengths: doc_ids={count}, term_freqs={}, fieldnorms={}, positions={}",
+                    self.term_freqs.len(),
+                    self.fieldnorms.len(),
+                    self.positions.len()
+                ),
+            });
+        }
+
         let mut buf = Vec::new();
 
         // Doc count.
-        buf.extend_from_slice(&(self.doc_ids.len() as u16).to_le_bytes());
+        let doc_count = u16::try_from(count).map_err(|_| SegmentError::InvalidBlock {
+            reason: format!("block doc count {count} exceeds u16"),
+        })?;
+        buf.extend_from_slice(&doc_count.to_le_bytes());
 
         // Delta-encoded, bitpacked surrogate IDs (raw u32 on disk).
         let raw_ids: Vec<u32> = self.doc_ids.iter().map(|s| s.0).collect();
         let deltas = delta::encode(&raw_ids);
-        let packed_ids = bitpack::pack(&deltas);
-        buf.extend_from_slice(&(packed_ids.len() as u32).to_le_bytes());
+        let packed_ids = bitpack::try_pack(&deltas).ok_or_else(|| SegmentError::InvalidBlock {
+            reason: format!("delta list length {} exceeds bitpack limit", deltas.len()),
+        })?;
+        let packed_ids_len =
+            u32::try_from(packed_ids.len()).map_err(|_| SegmentError::InvalidBlock {
+                reason: format!("packed doc IDs length {} exceeds u32", packed_ids.len()),
+            })?;
+        buf.extend_from_slice(&packed_ids_len.to_le_bytes());
         buf.extend_from_slice(&packed_ids);
 
         // Bitpacked term frequencies.
-        let packed_freqs = bitpack::pack(&self.term_freqs);
-        buf.extend_from_slice(&(packed_freqs.len() as u32).to_le_bytes());
+        let packed_freqs =
+            bitpack::try_pack(&self.term_freqs).ok_or_else(|| SegmentError::InvalidBlock {
+                reason: format!(
+                    "term_freqs length {} exceeds bitpack limit",
+                    self.term_freqs.len()
+                ),
+            })?;
+        let packed_freqs_len =
+            u32::try_from(packed_freqs.len()).map_err(|_| SegmentError::InvalidBlock {
+                reason: format!(
+                    "packed term_freqs length {} exceeds u32",
+                    packed_freqs.len()
+                ),
+            })?;
+        buf.extend_from_slice(&packed_freqs_len.to_le_bytes());
         buf.extend_from_slice(&packed_freqs);
 
         // Fieldnorms (raw bytes, 1 per doc).
         buf.extend_from_slice(&self.fieldnorms);
 
-        // Position data: for each doc, [count: u16 LE][packed positions].
+        // Position data: for each doc, [count: u16 LE][packed_len: u16 LE][packed positions].
         for positions in &self.positions {
-            buf.extend_from_slice(&(positions.len() as u16).to_le_bytes());
-            if !positions.is_empty() {
-                let packed_pos = bitpack::pack(positions);
-                buf.extend_from_slice(&(packed_pos.len() as u16).to_le_bytes());
-                buf.extend_from_slice(&packed_pos);
-            } else {
-                buf.extend_from_slice(&0u16.to_le_bytes());
-            }
+            encode_doc_positions(positions, &mut buf)?;
         }
 
-        buf
+        Ok(buf)
     }
 
     /// Deserialize a block from bytes. Returns `None` if malformed.
@@ -232,7 +268,11 @@ impl PostingBlock {
                 if pos + 2 > buf.len() {
                     return None;
                 }
-                pos += 2; // Skip packed_len (0).
+                let packed_pos_len = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+                if packed_pos_len != 0 {
+                    return None;
+                }
+                pos += 2;
                 positions.push(Vec::new());
             } else {
                 if pos + 2 > buf.len() {
@@ -244,6 +284,9 @@ impl PostingBlock {
                     return None;
                 }
                 let doc_positions = bitpack::unpack(&buf[pos..pos + packed_pos_len]);
+                if doc_positions.len() != num_positions {
+                    return None;
+                }
                 pos += packed_pos_len;
                 positions.push(doc_positions);
             }
@@ -260,6 +303,60 @@ impl PostingBlock {
             positions,
         })
     }
+}
+
+/// Check that `positions` fits within the posting-block `u16` count and
+/// packed-byte limits.
+pub(crate) fn check_positions_encodable(positions: &[u32]) -> Result<(), SegmentError> {
+    if positions.len() > bitpack::MAX_PACK_VALUES {
+        return Err(SegmentError::PositionsTooLarge {
+            count: positions.len(),
+            packed_bytes: bitpack::packed_byte_len(positions),
+            max: bitpack::MAX_PACK_VALUES,
+        });
+    }
+    if !positions.is_empty() {
+        let packed_bytes = bitpack::packed_byte_len(positions);
+        if packed_bytes > bitpack::MAX_PACK_VALUES {
+            return Err(SegmentError::PositionsTooLarge {
+                count: positions.len(),
+                packed_bytes,
+                max: bitpack::MAX_PACK_VALUES,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn encode_doc_positions(positions: &[u32], buf: &mut Vec<u8>) -> Result<(), SegmentError> {
+    check_positions_encodable(positions)?;
+    let pos_count =
+        u16::try_from(positions.len()).map_err(|_| SegmentError::PositionsTooLarge {
+            count: positions.len(),
+            packed_bytes: bitpack::packed_byte_len(positions),
+            max: bitpack::MAX_PACK_VALUES,
+        })?;
+    if positions.is_empty() {
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        return Ok(());
+    }
+    let packed_pos =
+        bitpack::try_pack(positions).ok_or_else(|| SegmentError::PositionsTooLarge {
+            count: positions.len(),
+            packed_bytes: bitpack::packed_byte_len(positions),
+            max: bitpack::MAX_PACK_VALUES,
+        })?;
+    let packed_len =
+        u16::try_from(packed_pos.len()).map_err(|_| SegmentError::PositionsTooLarge {
+            count: positions.len(),
+            packed_bytes: packed_pos.len(),
+            max: bitpack::MAX_PACK_VALUES,
+        })?;
+    buf.extend_from_slice(&pos_count.to_le_bytes());
+    buf.extend_from_slice(&packed_len.to_le_bytes());
+    buf.extend_from_slice(&packed_pos);
+    Ok(())
 }
 
 /// Split a list of compact postings into 128-doc blocks.
@@ -302,7 +399,7 @@ mod tests {
         let block = PostingBlock::from_postings(&postings);
         assert_eq!(block.len(), 50);
 
-        let bytes = block.to_bytes();
+        let bytes = block.to_bytes().unwrap();
         let restored = PostingBlock::from_bytes(&bytes).unwrap();
 
         assert_eq!(restored.doc_ids, block.doc_ids);
@@ -317,7 +414,7 @@ mod tests {
         let block = PostingBlock::from_postings(&postings);
         assert_eq!(block.len(), 128);
 
-        let bytes = block.to_bytes();
+        let bytes = block.to_bytes().unwrap();
         let restored = PostingBlock::from_bytes(&bytes).unwrap();
         assert_eq!(restored.doc_ids, block.doc_ids);
     }
@@ -352,7 +449,7 @@ mod tests {
     fn empty_block() {
         let block = PostingBlock::from_postings(&[]);
         assert!(block.is_empty());
-        let bytes = block.to_bytes();
+        let bytes = block.to_bytes().unwrap();
         let restored = PostingBlock::from_bytes(&bytes).unwrap();
         assert!(restored.is_empty());
     }
@@ -387,7 +484,7 @@ mod tests {
             })
             .collect();
         let block = PostingBlock::from_postings(&postings);
-        let bytes = block.to_bytes();
+        let bytes = block.to_bytes().unwrap();
 
         // Uncompressed: 128 * (4 + 4 + 1 + ~8) = ~2176 bytes.
         // Compressed should be significantly smaller.
@@ -399,5 +496,51 @@ mod tests {
             "compressed block should be < 1500 bytes, got {}",
             bytes.len()
         );
+    }
+
+    #[test]
+    fn to_bytes_rejects_positions_exceeding_u16_packed_len() {
+        let block = PostingBlock {
+            doc_ids: vec![Surrogate(1), Surrogate(2)],
+            term_freqs: vec![32_769, 2],
+            fieldnorms: vec![smallfloat::encode(32_769), smallfloat::encode(2)],
+            positions: vec![(0..32_769).collect(), vec![1, 2]],
+        };
+        assert!(matches!(
+            block.to_bytes(),
+            Err(SegmentError::PositionsTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn to_bytes_rejects_positions_exceeding_u16_count() {
+        let block = PostingBlock {
+            doc_ids: vec![Surrogate(1)],
+            term_freqs: vec![65_536],
+            fieldnorms: vec![smallfloat::encode(65_536)],
+            positions: vec![vec![0; 65_536]],
+        };
+        assert!(matches!(
+            block.to_bytes(),
+            Err(SegmentError::PositionsTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn boundary_max_packed_positions_roundtrips() {
+        let max_count_positions = vec![1u32; u16::MAX as usize];
+        let max_bytes_positions = vec![32_768u32; 32_766];
+        let block = PostingBlock {
+            doc_ids: vec![Surrogate(1), Surrogate(2)],
+            term_freqs: vec![
+                max_count_positions.len() as u32,
+                max_bytes_positions.len() as u32,
+            ],
+            fieldnorms: vec![1, 2],
+            positions: vec![max_count_positions, max_bytes_positions],
+        };
+        let bytes = block.to_bytes().unwrap();
+        let restored = PostingBlock::from_bytes(&bytes).unwrap();
+        assert_eq!(restored.positions, block.positions);
     }
 }
