@@ -311,6 +311,7 @@ impl NodeDbPgHandler {
                             projection: effective_schema,
                         },
                         &sum_target_reads,
+                        None,
                     )
                     .await;
             }
@@ -378,6 +379,7 @@ impl NodeDbPgHandler {
                                     projection: effective_schema,
                                 },
                                 &sum_target_reads,
+                                None,
                             )
                             .await;
                     }
@@ -409,6 +411,7 @@ impl NodeDbPgHandler {
                                         projection: effective_schema,
                                     },
                                     &sum_target_reads,
+                                    None,
                                 )
                                 .await;
                         }

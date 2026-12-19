@@ -84,9 +84,9 @@ impl NodeDbPgHandler {
 
         let needs_recon = plan_needs_implicit_edge_recon(&self.state, tasks, tenant_id)
             .map_err(|error| crate::control::server::pgwire::types::error_to_pg(&error))?;
-        if needs_recon.is_none() {
+        let Some((_, matched_database)) = needs_recon else {
             return Ok(None);
-        }
+        };
 
         self.dispatch_calvin_multishard(
             tasks.to_vec(),
@@ -94,6 +94,8 @@ impl NodeDbPgHandler {
             session,
             // The tasks are settled. These reads guard their balance deltas.
             sum_target_reads,
+            // The recon runs under the database the gate approved.
+            Some(matched_database),
         )
         .await
         .map(Some)

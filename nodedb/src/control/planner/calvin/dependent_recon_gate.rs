@@ -171,6 +171,42 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_batch_across_databases_names_the_edge_bearing_tasks_database() {
+        let (state, _dir) = test_state();
+        let first = DatabaseId::new(1);
+        let second = DatabaseId::new(2);
+        let tenant = TenantId::new(1);
+
+        let mut plain = StoredCollection::stamped_for_test(tenant.as_u64(), "plain", "alice");
+        plain.database_id = first;
+        plain.has_implicit_edges = false;
+        state
+            .credentials
+            .catalog()
+            .put_collection(first, &plain)
+            .expect("put plain");
+
+        let mut edges = StoredCollection::stamped_for_test(tenant.as_u64(), "edges", "alice");
+        edges.database_id = second;
+        edges.has_implicit_edges = true;
+        state
+            .credentials
+            .catalog()
+            .put_collection(second, &edges)
+            .expect("put edges");
+
+        let tasks = vec![
+            bulk_delete_task(first, tenant, "plain"),
+            bulk_delete_task(second, tenant, "edges"),
+        ];
+        assert_eq!(
+            plan_needs_implicit_edge_recon(&state, &tasks, tenant).expect("gate check"),
+            Some(("2/edges".to_string(), second)),
+            "the gate names the second database; dispatch must run under it, not under the first task's"
+        );
+    }
+
+    #[test]
     fn returns_none_when_no_recon_task_has_implicit_edges() {
         let (state, _dir) = test_state();
         let db = DatabaseId::new(1);

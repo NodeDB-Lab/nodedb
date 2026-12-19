@@ -113,6 +113,7 @@ impl NodeDbPgHandler {
         tenant_id: TenantId,
         session: CalvinDispatchSession<'_>,
         reads: &[crate::control::server::shared::session::read_set::ReadSetEntry],
+        matched_recon: Option<DatabaseId>,
     ) -> PgWireResult<Vec<Response>> {
         let CalvinDispatchSession {
             identity,
@@ -131,8 +132,10 @@ impl NodeDbPgHandler {
             .get_current_database(session_id)
             .unwrap_or(crate::types::DatabaseId::DEFAULT);
 
-        // A dependent predicate, or a TRUNCATE, takes the edge recon path.
-        let dependent_task = tasks.iter().find(|t| is_edge_recon_plan(&t.plan));
+        // A dependent predicate, or a TRUNCATE, takes the edge recon path. The
+        // recon gate names the database of the task it approved, and the
+        // dispatch runs under that one.
+        let recon_database = recon_database_of(matched_recon, &tasks);
 
         // Static (non-OLLP) Calvin path: build the TxClass and route the
         // submit-and-await to the SEQUENCER-GROUP leader via
@@ -156,7 +159,7 @@ impl NodeDbPgHandler {
         // non-leader coordinator, unifying single-node and cross-node into one
         // path, while still passing through this node's circuit-breaker / budget
         // gate.
-        if dependent_task.is_none() {
+        if recon_database.is_none() {
             // Static (non-OLLP) path: delegate to the protocol-neutral
             // `dispatch_authorized_tasks_to_calvin` helper, supplying the session-derived
             // inputs (cross-shard mode, in-block state) it needs as parameters.
@@ -215,23 +218,21 @@ impl NodeDbPgHandler {
 
         // OLLP path: delegate the full reconnaissance + atomic-submit + drift-
         // retry orchestration to the protocol-neutral
-        // `dispatch_dependent_edge_recon`. The dependent task is guaranteed
-        // present (the static path returned early above); its `database_id` is
-        // the recon scan's database. On `Ok` the batch shapes the SAME way as
+        // `dispatch_dependent_edge_recon`. The recon database is guaranteed
+        // present (the static path returned early above); it is the recon
+        // scan's database. On `Ok` the batch shapes the SAME way as
         // the static path; on `Err` the typed `crate::Error` maps through the
         // pgwire error→SQLSTATE path.
-        let database_id = dependent_task
-            .ok_or_else(|| {
-                // Unreachable: the static (non-dependent) path returns early
-                // above. Surface a typed error rather than panicking if the
-                // invariant is ever broken by a future refactor.
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    nodedb_types::error::sqlstate::INTERNAL_ERROR.to_owned(),
-                    "internal: static Calvin path reached the OLLP dispatch branch".to_owned(),
-                )))
-            })?
-            .database_id;
+        let database_id = recon_database.ok_or_else(|| {
+            // Unreachable: the static (non-dependent) path returns early
+            // above. Surface a typed error rather than panicking if the
+            // invariant is ever broken by a future refactor.
+            PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                nodedb_types::error::sqlstate::INTERNAL_ERROR.to_owned(),
+                "internal: static Calvin path reached the OLLP dispatch branch".to_owned(),
+            )))
+        })?;
 
         // Run the recon/OLLP dispatch, which drains this coordinator's sidecar
         // and returns the applied Data-Plane Response for the RETURNING doc
@@ -364,4 +365,56 @@ struct CalvinBatchShaping<'a> {
     projection: Option<&'a crate::control::server::response_shape::schema::OutputSchema>,
     /// Whether the OLLP reconnaissance found no rows to write.
     no_op: bool,
+}
+
+/// The database the edge recon runs under: the one the recon gate approved,
+/// or the first recon task's when the caller ran no gate.
+fn recon_database_of(matched: Option<DatabaseId>, tasks: &[PhysicalTask]) -> Option<DatabaseId> {
+    matched.or_else(|| {
+        tasks
+            .iter()
+            .find(|t| is_edge_recon_plan(&t.plan))
+            .map(|t| t.database_id)
+    })
+}
+
+#[cfg(test)]
+mod recon_database_tests {
+    use super::*;
+    use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan};
+    use nodedb_physical::physical_task::PostSetOp;
+    use nodedb_types::id::VShardId;
+    use nodedb_types::{QualifiedCollection, RlsWriteCheck, SystemTimeScope};
+
+    fn bulk_delete(db: DatabaseId, name: &str) -> PhysicalTask {
+        PhysicalTask {
+            tenant_id: TenantId::new(1),
+            vshard_id: VShardId::new(0),
+            database_id: db,
+            plan: PhysicalPlan::Document(DocumentOp::BulkDelete {
+                collection: QualifiedCollection::new(db, name),
+                filters: Vec::new(),
+                returning: None,
+                ollp_predicted_surrogates: None,
+                ollp_predicted_edges: None,
+                rls_filters: Vec::new(),
+                rls_write_check: RlsWriteCheck::NoPolicyApplies,
+                resolved_sum_targets: Vec::new(),
+                declared_primary_key: None,
+                system_time: SystemTimeScope::Current,
+            }),
+            post_set_op: PostSetOp::None,
+            txn_id: None,
+        }
+    }
+
+    #[test]
+    fn the_gate_database_wins_over_the_first_recon_task_of_a_mixed_batch() {
+        let first = DatabaseId::new(1);
+        let matched = DatabaseId::new(2);
+        let tasks = vec![bulk_delete(first, "plain"), bulk_delete(matched, "edges")];
+        assert_eq!(recon_database_of(Some(matched), &tasks), Some(matched));
+        assert_eq!(recon_database_of(None, &tasks), Some(first));
+        assert_eq!(recon_database_of(None, &[]), None);
+    }
 }
