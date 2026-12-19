@@ -250,19 +250,18 @@ fn publish_operator_surfaces(
     {
         warn!("trigger DLQ already published; the Event Plane started twice");
     }
-    let push_queues = match super::push::PushQueues::open(&shared_state.data_dir) {
-        Ok(queues) => queues,
+    match super::push::PushQueues::open(&shared_state.data_dir) {
+        Ok(queues) => {
+            if shared_state.push_queues.set(Arc::new(queues)).is_err() {
+                warn!("push queues already published; the Event Plane started twice");
+            }
+        }
         Err(error) => {
             error!(
                 %error,
-                "failed to open durable push queues; falling back to in-memory queues (retries and DLQ will not survive restart)"
+                "failed to open durable push queues; push sink and retry loop will refuse to commit offsets until queues are available"
             );
-            super::push::PushQueues::in_memory()
         }
-    };
-
-    if shared_state.push_queues.set(Arc::new(push_queues)).is_err() {
-        warn!("push queues already published; the Event Plane started twice");
     }
     // Coverage waits for the permission step up to these counters.
     if !shared_state

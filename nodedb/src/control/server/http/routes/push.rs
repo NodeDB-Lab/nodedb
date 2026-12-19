@@ -39,6 +39,7 @@ pub use push_types::*;
 
 const DEFAULT_REPLAY_LIMIT: usize = 100;
 const MAX_REPLAY_LIMIT: usize = 1000;
+const MAX_DEVICES_PER_USER: usize = 64;
 
 fn require_superuser(identity: &AuthenticatedIdentity) -> Result<(), ApiError> {
     if identity.is_superuser() {
@@ -85,6 +86,15 @@ pub async fn register_device(
     )
     .await
     .map_err(|e| ApiError::Internal(format!("fetch push devices: {e}")))?;
+
+    let is_existing_device = existing
+        .iter()
+        .any(|d| d.user_id == user_id && d.device_id == device_id);
+    if !is_existing_device && existing.len() >= MAX_DEVICES_PER_USER {
+        return Err(ApiError::BadRequest(format!(
+            "maximum active devices per user ({MAX_DEVICES_PER_USER}) reached"
+        )));
+    }
 
     let now_ms = now_unix_ms();
     for dev in existing {
@@ -294,7 +304,7 @@ pub async fn test_push(
         )
         .await
         .map_err(|e| ApiError::Internal(format!("fetch push devices: {e}")))?;
-        let Some(dev) = devs.into_iter().next() else {
+        let Some(dev) = devs.into_iter().max_by_key(|d| d.updated_at_ms) else {
             return Ok(Json(AdminTestPushResponse {
                 status: "no_devices".to_string(),
                 fcm_message_id: None,
@@ -430,6 +440,7 @@ pub async fn replay_dlq(
         identity.tenant_id.as_u64(),
         limit,
     )
+    .await
     .map_err(|e| ApiError::Internal(e.message))?;
     Ok(Json(ReplayDlqResponse { replayed }))
 }

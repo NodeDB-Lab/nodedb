@@ -48,7 +48,7 @@ async fn ack_remove_retry(state: &SharedState, entry_id: u64) {
     .await;
 }
 
-async fn enqueue_retry_blocking(state: &SharedState, entry: PushQueueEntry) -> bool {
+async fn update_retry_in_place(state: &SharedState, entry: PushQueueEntry) -> bool {
     let Some(queues) = state.push_queues.get().cloned() else {
         return false;
     };
@@ -57,7 +57,7 @@ async fn enqueue_retry_blocking(state: &SharedState, entry: PushQueueEntry) -> b
             .retry_queue
             .lock()
             .ok()
-            .and_then(|mut q| q.enqueue(entry).ok())
+            .and_then(|mut q| q.update_attempt(entry).ok())
             .is_some()
     })
     .await
@@ -120,10 +120,9 @@ async fn retry_or_dlq(
     retry_after: Option<std::time::Duration>,
     now_ms: u64,
 ) {
-    let old_entry_id = entry.entry_id;
     entry.attempts = entry.attempts.saturating_add(1);
     entry.error_code = error_code.clone();
-    if entry.attempts >= MAX_RETRIES {
+    if entry.attempts > MAX_RETRIES {
         fail_and_dlq(state, provider_key, entry, platform, error_code).await;
         return;
     }
@@ -138,9 +137,7 @@ async fn retry_or_dlq(
         &delivery_update(&entry, platform, "retrying", None, Some(&error_code)),
     )
     .await;
-    if enqueue_retry_blocking(state, entry).await {
-        ack_remove_retry(state, old_entry_id).await;
-    }
+    let _ = update_retry_in_place(state, entry).await;
 }
 
 /// Process a single due retry entry popped from `PushRetryQueue`.
@@ -195,10 +192,10 @@ pub(super) async fn process_due_retry_entry(
             fetch_active_devices_for_users(state, db_id, tenant_id, std::slice::from_ref(user_id))
                 .await
                 .unwrap_or_default();
-        let Some(dev) = devices
-            .into_iter()
-            .find(|d| d.device_id == entry.target_key)
-        else {
+        let Some(dev) = devices.into_iter().find(|d| {
+            super::store_ops::device_doc_key(&d.user_id, &d.device_id) == entry.target_key
+                || d.device_id == entry.target_key
+        }) else {
             let _ = upsert_delivery_status(
                 state,
                 db_id,
@@ -313,14 +310,28 @@ pub(super) async fn process_due_retry_entry(
     {
         Ok(tok) => tok,
         Err(err) => {
-            fail_and_dlq(
-                state,
-                &provider_key,
-                entry,
-                platform.as_deref(),
-                err.to_string(),
-            )
-            .await;
+            let msg = err.to_string();
+            state
+                .push_providers
+                .record_error(&provider_key, msg.clone());
+            if matches!(
+                err,
+                super::error::PushError::TokenExchange { .. }
+                    | super::error::PushError::Storage { .. }
+            ) {
+                retry_or_dlq(
+                    state,
+                    &provider_key,
+                    entry,
+                    platform.as_deref(),
+                    msg,
+                    None,
+                    now_ms,
+                )
+                .await;
+            } else {
+                fail_and_dlq(state, &provider_key, entry, platform.as_deref(), msg).await;
+            }
             return;
         }
     };

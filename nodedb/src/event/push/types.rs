@@ -233,4 +233,11 @@ impl PushProviderRegistry {
             .provisioned_scopes
             .insert((database_id.as_u64(), tenant_id));
     }
+
+    pub fn evict_provisioned_scope(&self, database_id: DatabaseId, tenant_id: u64) {
+        self.inner
+            .write()
+            .provisioned_scopes
+            .remove(&(database_id.as_u64(), tenant_id));
+    }
 }

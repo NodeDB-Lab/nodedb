@@ -90,6 +90,11 @@ pub(crate) async fn internal_point_put(
     });
     let task = SystemTask::new(SystemReason::AdmittedContinuation, tenant_id, key, plan);
     let resp = dispatch_internal_sink(state, task, internal_deadline()).await?;
+    if resp.status == Status::NotFound {
+        state
+            .push_providers
+            .evict_provisioned_scope(database_id, tenant_id.as_u64());
+    }
     let _ = response_ok_or_err(resp, op)?;
     Ok(())
 }

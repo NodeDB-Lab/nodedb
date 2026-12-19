@@ -122,12 +122,14 @@ fn map_fcm_send_err(err: PushError) -> DdlError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn scan_matching_rows<F>(
     state: &SharedState,
     database_id: DatabaseId,
     identity: &AuthenticatedIdentity,
     collection: &str,
     filters: &[nodedb_query::scan_filter::ScanFilter],
+    skip: usize,
     limit: usize,
     mut map_row: F,
 ) -> Result<Vec<Vec<JsonValue>>, DdlError>
@@ -135,6 +137,7 @@ where
     F: FnMut(Value) -> Option<Vec<JsonValue>>,
 {
     let mut rows = Vec::new();
+    let mut skipped = 0usize;
     let mut offset = 0usize;
     while rows.len() < limit {
         let Some(page) = scan_push_collection_page(
@@ -157,7 +160,11 @@ where
                 break;
             }
             if let Some(row) = map_row(obj) {
-                rows.push(row);
+                if skipped < skip {
+                    skipped += 1;
+                } else {
+                    rows.push(row);
+                }
             }
         }
         if page_len < SCAN_PAGE_SIZE {
@@ -288,6 +295,7 @@ pub(crate) async fn show_devices(
         identity,
         PUSH_DEVICES_COLLECTION,
         &filters,
+        cmd.offset,
         cmd.limit,
         |obj| {
             let dev = parse_device_row(&obj)?;
@@ -330,15 +338,15 @@ pub(crate) async fn test_push_send(
             .map_err(|e| DdlError::new("22023", format!("invalid DATA JSON: {e}")))?,
         _ => BTreeMap::new(),
     };
-    let tokens = match cmd.target {
-        TestPushTargetCmd::Token(tok) => vec![tok],
+    let first_token = match cmd.target {
+        TestPushTargetCmd::Token(tok) => Some(tok),
         TestPushTargetCmd::User(uid) => {
             fetch_active_devices_for_users(state, database_id, identity.tenant_id, &[uid])
                 .await
                 .map_err(|e| DdlError::internal(format!("fetch push devices: {e}")))?
                 .into_iter()
+                .max_by_key(|d| d.updated_at_ms)
                 .map(|d| d.fcm_token)
-                .collect()
         }
     };
     const COLS: &[(&str, DdlColType)] = &[
@@ -346,7 +354,7 @@ pub(crate) async fn test_push_send(
         ("fcm_message_id", DdlColType::Text),
         ("error_code", DdlColType::Text),
     ];
-    let Some(first_token) = tokens.into_iter().next() else {
+    let Some(first_token) = first_token else {
         return Ok(vec![shaped_rows(
             COLS,
             vec![vec![
@@ -440,7 +448,7 @@ pub(crate) async fn test_push_send(
     )])
 }
 
-pub(crate) fn requeue_dlq(
+pub(crate) async fn requeue_dlq(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     sql: &str,
@@ -448,7 +456,8 @@ pub(crate) fn requeue_dlq(
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_superuser(state, identity, "REQUEUE PUSH DLQ")?;
     let limit = parse_requeue_push_dlq(sql)?;
-    let requeued = replay_dlq_entries(state, database_id, identity.tenant_id.as_u64(), limit)?;
+    let requeued =
+        replay_dlq_entries(state, database_id, identity.tenant_id.as_u64(), limit).await?;
     const COLS: &[(&str, DdlColType)] = &[("requeued", DdlColType::Int8)];
     Ok(vec![shaped_rows(
         COLS,

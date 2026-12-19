@@ -67,7 +67,8 @@ impl From<crate::event::push::PushError> for Error {
             PushError::JwtSign { .. }
             | PushError::TokenExchange { .. }
             | PushError::InvalidTokenResponse { .. }
-            | PushError::ClientInit { .. } => Self::Internal {
+            | PushError::ClientInit { .. }
+            | PushError::Storage { .. } => Self::Internal {
                 detail: e.to_string(),
             },
         }

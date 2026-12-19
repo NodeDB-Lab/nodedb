@@ -51,8 +51,8 @@ struct RawServiceAccount {
 /// Parse and validate a Firebase Service Account JSON payload.
 pub fn parse_service_account_json(raw_json: &[u8]) -> Result<ParsedServiceAccount, PushError> {
     let raw: RawServiceAccount =
-        sonic_rs::from_slice(raw_json).map_err(|e| PushError::InvalidServiceAccount {
-            detail: e.to_string(),
+        sonic_rs::from_slice(raw_json).map_err(|_| PushError::InvalidServiceAccount {
+            detail: "invalid service account JSON".to_string(),
         })?;
     if let Some(kind) = raw.account_type.as_deref()
         && kind != "service_account"

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use nodedb_types::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{debug, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 use super::fcm_validate::DEFAULT_TTL_SECS;
 use super::retention::{RETENTION_GC_INTERVAL, prune_expired_push_rows};
@@ -111,7 +111,44 @@ pub fn parse_outbox_doc(val: &Value) -> Option<ParsedOutboxDoc> {
     let collapse_key = opt_string(map, "collapse_key");
 
     let mut user_ids = Vec::new();
-    if let Some(uid) = opt_string(map, "user_id") {
+    let mut topic = opt_string(map, "topic");
+    let mut token = opt_string(map, "token");
+    if let Some(kind) = opt_string(map, "target_kind")
+        && let Some(Value::Array(values)) = map.get("target_values")
+    {
+        match kind.to_ascii_lowercase().as_str() {
+            "user" | "users" => {
+                for item in values {
+                    if let Value::String(s) = item
+                        && !s.is_empty()
+                        && !user_ids.contains(s)
+                    {
+                        user_ids.push(s.clone());
+                    }
+                }
+            }
+            "topic" => {
+                if topic.is_none() {
+                    topic = values.iter().find_map(|item| match item {
+                        Value::String(s) if !s.is_empty() => Some(s.clone()),
+                        _ => None,
+                    });
+                }
+            }
+            "token" => {
+                if token.is_none() {
+                    token = values.iter().find_map(|item| match item {
+                        Value::String(s) if !s.is_empty() => Some(s.clone()),
+                        _ => None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(uid) = opt_string(map, "user_id")
+        && !user_ids.contains(&uid)
+    {
         user_ids.push(uid);
     }
     if let Some(Value::Array(items)) = map.get("user_ids") {
@@ -124,8 +161,6 @@ pub fn parse_outbox_doc(val: &Value) -> Option<ParsedOutboxDoc> {
             }
         }
     }
-    let topic = opt_string(map, "topic");
-    let token = opt_string(map, "token");
 
     if user_ids.is_empty() && topic.is_none() && token.is_none() {
         return None;
@@ -151,10 +186,11 @@ async fn process_scope_batch(
     concurrency: &PushConcurrency,
     database_id: DatabaseId,
     tenant_id: u64,
-) {
+    shutdown: &watch::Receiver<bool>,
+) -> bool {
     let tid = TenantId::new(tenant_id);
     let Some(lease) = sink_lease(state, database_id, PUSH_OUTBOX_STREAM) else {
-        return;
+        return false;
     };
     let fence = SinkFence {
         state,
@@ -169,7 +205,7 @@ async fn process_scope_batch(
         && let Err(e) = ensure_push_outbox_stream(state, database_id, tid).await
     {
         warn!(error = %e, tenant_id, "failed to ensure _push_outbox_stream");
-        return;
+        return false;
     }
     let group_name = push_consumer_group(tenant_id);
     let consume_params = crate::event::cdc::consume::ConsumeParams {
@@ -180,30 +216,49 @@ async fn process_scope_batch(
         partition: None,
         limit: SINK_BATCH_SIZE,
     };
-    let Ok(consume_result) =
-        crate::event::cdc::consume::consume_for_sink(state, &consume_params).await
-    else {
-        return;
-    };
+    let consume_result =
+        match crate::event::cdc::consume::consume_for_sink(state, &consume_params).await {
+            Ok(res) => res,
+            Err(e) => {
+                warn!(error = %e, tenant_id, "consume_for_sink failed for push outbox");
+                return false;
+            }
+        };
     if consume_result.events.is_empty() {
-        return;
+        return true;
     }
     let Some(provider) = state.push_providers.get_fcm(database_id, tenant_id) else {
-        return;
+        return false;
     };
+    let provider_key = super::types::PushProviderKey::fcm(database_id, tenant_id);
     let Some(kek) = state.remote_sources.credential_kek.as_deref() else {
-        return;
+        let msg = "push credential KEK is missing".to_string();
+        error!(tenant_id, "{msg}");
+        state.push_providers.record_error(&provider_key, msg);
+        return false;
     };
-    let Ok(private_key_pem) = open_fcm_private_key(Some(kek), &provider) else {
-        return;
+    let private_key_pem = match open_fcm_private_key(Some(kek), &provider) {
+        Ok(pem) => pem,
+        Err(e) => {
+            let msg = format!("failed to decrypt FCM private key: {e}");
+            error!(tenant_id, error = %e, "failed to decrypt FCM private key");
+            state.push_providers.record_error(&provider_key, msg);
+            return false;
+        }
     };
-    let Ok(client) = state.fcm_oauth_cache.fcm_client() else {
-        return;
+    let client = match state.fcm_oauth_cache.fcm_client() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("failed to initialize FCM client: {e}");
+            error!(tenant_id, error = %e, "failed to initialize FCM client");
+            state.push_providers.record_error(&provider_key, msg);
+            return false;
+        }
     };
 
     let mut processed = 0usize;
     for event in &consume_result.events {
-        if !fence.holds() {
+        if *shutdown.borrow() || !fence.holds() {
             break;
         }
         if !event.op.eq_ignore_ascii_case("INSERT") {
@@ -264,7 +319,11 @@ async fn process_scope_batch(
             .lock()
             .map(|mut e| std::mem::take(&mut *e))
             .unwrap_or_default();
-        flush_effects(state, database_id, tenant_id, &device_owners, effects).await;
+        if let Err(e) = flush_effects(state, database_id, tenant_id, &device_owners, effects).await
+        {
+            warn!(error = %e, tenant_id, "failed to flush push dispatch effects; stopping batch before offset commit");
+            break;
+        }
         processed += 1;
     }
 
@@ -291,6 +350,7 @@ async fn process_scope_batch(
             trace!(tenant_id, processed, "committed push sink batch");
         }
     }
+    false
 }
 
 /// Spawn the Event Plane sink loop for `_push_outbox_stream` and periodic retention GC.
@@ -302,7 +362,10 @@ pub fn spawn_push_sink_loop(
         let concurrency = PushConcurrency::new();
         let mut interval = tokio::time::interval(SINK_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_gc = Instant::now();
+        let first_gc_delay = Duration::from_secs(60);
+        let mut last_gc = Instant::now()
+            .checked_sub(RETENTION_GC_INTERVAL.saturating_sub(first_gc_delay))
+            .unwrap_or_else(Instant::now);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -318,14 +381,29 @@ pub fn spawn_push_sink_loop(
                         last_gc = Instant::now();
                     }
                     for (database_id, tenant_id) in scopes {
-                        process_scope_batch(&state, &concurrency, database_id, tenant_id).await;
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        let caught_up = process_scope_batch(
+                            &state,
+                            &concurrency,
+                            database_id,
+                            tenant_id,
+                            &shutdown,
+                        )
+                        .await;
                         if run_gc
                             && sink_lease(&state, database_id, PUSH_OUTBOX_STREAM).is_some()
                         {
                             let now_ms = now_unix_ms();
-                            if let Err(e) =
-                                prune_expired_push_rows(&state, database_id, tenant_id, now_ms)
-                                    .await
+                            if let Err(e) = prune_expired_push_rows(
+                                &state,
+                                database_id,
+                                tenant_id,
+                                now_ms,
+                                caught_up,
+                            )
+                            .await
                             {
                                 warn!(error = %e, tenant_id, "push retention GC failed");
                             }

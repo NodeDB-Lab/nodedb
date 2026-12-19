@@ -12,8 +12,8 @@ use super::fcm::FcmClient;
 use super::fcm_validate::{DeliveryOutcome, FcmSendRequest, FcmTarget};
 use super::sink::ParsedOutboxDoc;
 use super::store_ops::{
-    DeliveryStatusUpdate, fetch_active_devices_for_users, mark_device_invalidated, now_unix_ms,
-    upsert_delivery_status,
+    DeliveryStatusUpdate, device_doc_key, fetch_active_devices_for_users, mark_device_invalidated,
+    now_unix_ms, upsert_delivery_status,
 };
 use super::types::PushProviderKey;
 use super::worker::{PushDispatchSink, ResolvedPushTarget};
@@ -134,22 +134,34 @@ impl PushDispatchSink for LivePushDispatchSink {
     }
 }
 
+fn raw_token_target_key(token: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&digest[..8]);
+    format!("raw:{:016x}", u64::from_be_bytes(arr))
+}
+
 pub(super) async fn flush_effects(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: u64,
-    device_owners: &HashMap<String, String>,
+    device_owners: &HashMap<String, (String, String)>,
     effects: DeferredEffects,
-) {
+) -> Result<(), PushError> {
     let tid = TenantId::new(tenant_id);
     let now_ms = now_unix_ms();
-    for dev_id in effects.invalidated_devices {
-        if let Some(uid) = device_owners.get(&dev_id) {
-            let _ = mark_device_invalidated(state, database_id, tid, uid, &dev_id, now_ms).await;
+    for dev_key in effects.invalidated_devices {
+        if let Some((uid, dev_id)) = device_owners.get(&dev_key) {
+            mark_device_invalidated(state, database_id, tid, uid, dev_id, now_ms)
+                .await
+                .map_err(|e| PushError::Storage {
+                    detail: format!("mark_device_invalidated failed: {e}"),
+                })?;
         }
     }
     for s in effects.statuses {
-        let _ = upsert_delivery_status(
+        upsert_delivery_status(
             state,
             database_id,
             tid,
@@ -164,27 +176,44 @@ pub(super) async fn flush_effects(
                 attempts: s.attempts,
             },
         )
-        .await;
+        .await
+        .map_err(|e| PushError::Storage {
+            detail: format!("upsert_delivery_status failed: {e}"),
+        })?;
     }
-    if let Some(queues) = state.push_queues.get().cloned()
-        && (!effects.retries.is_empty() || !effects.dlqs.is_empty())
-    {
+    if !effects.retries.is_empty() || !effects.dlqs.is_empty() {
+        let Some(queues) = state.push_queues.get().cloned() else {
+            return Err(PushError::Storage {
+                detail: "durable push queues unavailable".to_string(),
+            });
+        };
         let retries = effects.retries;
         let dlqs = effects.dlqs;
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut q) = queues.retry_queue.lock() {
-                for entry in retries {
-                    let _ = q.enqueue(entry);
-                }
+        tokio::task::spawn_blocking(move || -> Result<(), PushError> {
+            if !retries.is_empty() {
+                let mut q = queues.retry_queue.lock().map_err(|_| PushError::Storage {
+                    detail: "push retry queue lock poisoned".to_string(),
+                })?;
+                q.enqueue_batch(retries).map_err(|e| PushError::Storage {
+                    detail: format!("push retry enqueue_batch failed: {e}"),
+                })?;
             }
-            if let Ok(mut dlq) = queues.dlq.lock() {
-                for entry in dlqs {
-                    let _ = dlq.enqueue(entry);
-                }
+            if !dlqs.is_empty() {
+                let mut dlq = queues.dlq.lock().map_err(|_| PushError::Storage {
+                    detail: "push dlq lock poisoned".to_string(),
+                })?;
+                dlq.enqueue_batch(dlqs).map_err(|e| PushError::Storage {
+                    detail: format!("push dlq enqueue_batch failed: {e}"),
+                })?;
             }
+            Ok(())
         })
-        .await;
+        .await
+        .map_err(|e| PushError::Storage {
+            detail: format!("push queue flush task failed: {e}"),
+        })??;
     }
+    Ok(())
 }
 
 pub(super) async fn resolve_targets(
@@ -192,7 +221,7 @@ pub(super) async fn resolve_targets(
     database_id: DatabaseId,
     tenant_id: TenantId,
     doc: &ParsedOutboxDoc,
-) -> (Vec<ResolvedPushTarget>, HashMap<String, String>) {
+) -> (Vec<ResolvedPushTarget>, HashMap<String, (String, String)>) {
     let mut targets = Vec::new();
     let mut device_owners = HashMap::new();
     if let Some(topic) = &doc.topic {
@@ -206,7 +235,7 @@ pub(super) async fn resolve_targets(
     }
     if let Some(token) = &doc.token {
         targets.push(ResolvedPushTarget {
-            target_key: "token:direct".to_string(),
+            target_key: raw_token_target_key(token),
             user_id: doc.user_ids.first().cloned(),
             device_id: None,
             platform: None,
@@ -218,11 +247,12 @@ pub(super) async fn resolve_targets(
             .await
             .unwrap_or_default();
         for dev in devices {
-            device_owners.insert(dev.device_id.clone(), dev.user_id.clone());
+            let key = device_doc_key(&dev.user_id, &dev.device_id);
+            device_owners.insert(key.clone(), (dev.user_id.clone(), dev.device_id.clone()));
             targets.push(ResolvedPushTarget {
-                target_key: dev.device_id.clone(),
+                target_key: key.clone(),
                 user_id: Some(dev.user_id),
-                device_id: Some(dev.device_id),
+                device_id: Some(key),
                 platform: dev.platform,
                 target: FcmTarget::Token(dev.fcm_token),
             });

@@ -144,6 +144,9 @@ fn push_audit_text(trimmed: &str) -> Option<String> {
     if eq(0, "TEST") && eq(1, "PUSH") && eq(2, "TO") && eq(3, "TOKEN") {
         return Some("TEST PUSH TO TOKEN /* redacted */".to_string());
     }
+    if eq(0, "INSERT") && eq(1, "INTO") && eq(2, "_push_outbox") {
+        return Some("INSERT INTO _push_outbox /* redacted */".to_string());
+    }
     None
 }
 
