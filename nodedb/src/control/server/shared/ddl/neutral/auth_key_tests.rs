@@ -114,7 +114,7 @@ fn list_auth_keys_scopes_rows_to_caller_tenant_for_non_superusers() {
 fn create_auth_key_refuses_an_unreadable_expiry() {
     let (state, _dir) = test_state();
     let su = superuser();
-    for value in ["abc", "-3d", "1.5d", "''"] {
+    for value in ["abc", "-3d", "1.5d", "0", "0d", "''"] {
         let parts = [
             "CREATE", "AUTH", "KEY", "FOR", "AUTH", "USER", "'u1'", "WITH", "SCOPES", "'read'",
             "EXPIRES", value,

@@ -16,6 +16,16 @@ use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
 
+/// The scope names one whitespace-split token of a scope list holds.
+/// `'a','b'` is one token, so it splits on the comma before the quotes go.
+pub(super) fn scope_names_in(token: &str) -> impl Iterator<Item = String> + '_ {
+    token
+        .split(',')
+        .map(|name| name.trim().trim_matches('\''))
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
 /// Build a single-tag status result.
 pub(super) fn status(command: &str) -> Vec<DdlResult> {
     vec![DdlResult::Status {
@@ -207,3 +217,17 @@ pub(super) fn strip_if_exists<'a>(parts: &[&'a str], keyword_count: usize) -> (b
 #[cfg(test)]
 #[path = "auth_support_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod scope_list_tests {
+    use super::scope_names_in;
+
+    #[test]
+    fn a_token_without_a_space_after_the_comma_holds_every_name() {
+        let names: Vec<String> = scope_names_in("'a','b'").collect();
+        assert_eq!(names, ["a", "b"]);
+        let names: Vec<String> = scope_names_in("'a',").collect();
+        assert_eq!(names, ["a"]);
+        assert_eq!(scope_names_in("''").count(), 0);
+    }
+}
