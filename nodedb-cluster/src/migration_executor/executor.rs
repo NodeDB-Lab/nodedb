@@ -342,7 +342,7 @@ impl MigrationExecutor {
             MigrationPhaseTag::Complete => {
                 if let Some(state_table) = &self.migration_state {
                     let mut guard = state_table.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = guard.remove(&migration_id);
+                    guard.remove(&migration_id)?;
                 }
                 state.complete(0);
                 Ok(())

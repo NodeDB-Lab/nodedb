@@ -327,7 +327,7 @@ pub(super) async fn finish_cutover(
 
     if let Some(state_table) = &ex.migration_state {
         let mut guard = state_table.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = guard.remove(&migration_id);
+        guard.remove(&migration_id)?;
     }
 
     debug!(
