@@ -221,7 +221,7 @@ pub(super) async fn resolve_targets(
     database_id: DatabaseId,
     tenant_id: TenantId,
     doc: &ParsedOutboxDoc,
-) -> (Vec<ResolvedPushTarget>, HashMap<String, (String, String)>) {
+) -> Result<(Vec<ResolvedPushTarget>, HashMap<String, (String, String)>), PushError> {
     let mut targets = Vec::new();
     let mut device_owners = HashMap::new();
     if let Some(topic) = &doc.topic {
@@ -245,7 +245,9 @@ pub(super) async fn resolve_targets(
     if !doc.user_ids.is_empty() {
         let devices = fetch_active_devices_for_users(state, database_id, tenant_id, &doc.user_ids)
             .await
-            .unwrap_or_default();
+            .map_err(|e| PushError::Storage {
+                detail: e.to_string(),
+            })?;
         for dev in devices {
             let key = device_doc_key(&dev.user_id, &dev.device_id);
             device_owners.insert(key.clone(), (dev.user_id.clone(), dev.device_id.clone()));
@@ -258,5 +260,5 @@ pub(super) async fn resolve_targets(
             });
         }
     }
-    (targets, device_owners)
+    Ok((targets, device_owners))
 }

@@ -50,6 +50,12 @@ struct RawServiceAccount {
 
 /// Parse and validate a Firebase Service Account JSON payload.
 pub fn parse_service_account_json(raw_json: &[u8]) -> Result<ParsedServiceAccount, PushError> {
+    const MAX_SERVICE_ACCOUNT_JSON_BYTES: usize = 64 * 1024;
+    if raw_json.len() > MAX_SERVICE_ACCOUNT_JSON_BYTES {
+        return Err(PushError::InvalidServiceAccount {
+            detail: "service account JSON exceeds 64 KiB limit".to_string(),
+        });
+    }
     let raw: RawServiceAccount =
         sonic_rs::from_slice(raw_json).map_err(|_| PushError::InvalidServiceAccount {
             detail: "invalid service account JSON".to_string(),

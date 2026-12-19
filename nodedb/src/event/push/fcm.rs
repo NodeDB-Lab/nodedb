@@ -379,7 +379,7 @@ fn classify_response(
             error_code: effective_code.unwrap_or("QUOTA_EXCEEDED").to_string(),
         },
         500..=599 => DeliveryOutcome::Retryable {
-            retry_after: None,
+            retry_after,
             error_code: effective_code
                 .unwrap_or(match status.as_u16() {
                     500 => "INTERNAL",

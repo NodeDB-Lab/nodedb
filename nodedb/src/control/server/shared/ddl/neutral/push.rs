@@ -194,6 +194,12 @@ pub(crate) async fn create_or_replace_provider(
     }
     let parsed = parse_service_account_json(cmd.service_account_json.as_bytes())
         .map_err(|e| DdlError::new("22023", e.to_string()))?;
+    if state.remote_sources.credential_kek.is_none() {
+        return Err(DdlError::new(
+            "55000",
+            "push credential KEK is missing; cannot seal FCM credentials",
+        ));
+    }
     state
         .fcm_oauth_cache
         .verify_credentials(

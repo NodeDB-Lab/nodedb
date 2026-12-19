@@ -229,6 +229,11 @@ pub async fn put_fcm_provider(
     let database_id = identity_database(&identity);
     let parsed = parse_service_account_json(req.service_account_json.as_bytes())
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    if state.shared.remote_sources.credential_kek.is_none() {
+        return Err(ApiError::Internal(
+            "push credential KEK is missing; cannot seal FCM credentials".to_string(),
+        ));
+    }
     state
         .shared
         .fcm_oauth_cache
