@@ -77,6 +77,40 @@ impl Drop for StagingCleanup {
     }
 }
 
+/// Publish `staging` at `target` through `link`, which must fail when `target`
+/// exists. A file system without hard links cannot link, so the target name is
+/// reserved with an exclusive create and the rename replaces only that
+/// reservation. A writer that created the target first, or after the
+/// reservation, finds it present and refuses.
+fn publish_staged(
+    staging: &Path,
+    target: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> crate::Result<()> {
+    match link(staging, target) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(refuse(target, "a log already exists there".into()));
+        }
+        Err(_) => {}
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(refuse(target, "a log already exists there".into()));
+        }
+        Err(e) => return Err(refuse(target, format!("publish staged log: {e}"))),
+    }
+    std::fs::rename(staging, target).map_err(|e| {
+        let _ = std::fs::remove_file(target);
+        refuse(target, format!("publish staged log: {e}"))
+    })
+}
+
 fn install_staged_log(
     staging: &Path,
     target: &Path,
@@ -107,19 +141,7 @@ fn install_staged_log(
     // `hard_link` fails when the target exists, where `rename` replaces it, so
     // a log another writer created after the caller's check is never
     // overwritten. Dropping the guard removes the staging link.
-    match std::fs::hard_link(staging, target) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(refuse(target, "a log already exists there".into()));
-        }
-        // A file system without hard links cannot publish by link. The
-        // target is checked once more, and the rename publishes it.
-        Err(_) if !target.exists() => {
-            std::fs::rename(staging, target)
-                .map_err(|e| refuse(target, format!("publish staged log: {e}")))?;
-        }
-        Err(e) => return Err(refuse(target, format!("publish staged log: {e}"))),
-    }
+    publish_staged(staging, target, |from, to| std::fs::hard_link(from, to))?;
     drop(cleanup);
     sync_parent(target)
 }
@@ -305,5 +327,39 @@ mod tests {
         let retry_target = group_log_path(dir.path(), 1);
         start_group_log(&retry_target, &start(&[], 4)).unwrap();
         assert!(retry_target.exists());
+    }
+
+    #[test]
+    fn a_file_system_without_hard_links_publishes_by_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let target = dir.path().join("target");
+        std::fs::write(&staging, b"staged").unwrap();
+
+        publish_staged(&staging, &target, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"staged");
+        assert!(!staging.exists(), "the rename moves the staged file");
+    }
+
+    #[test]
+    fn a_rename_publish_never_overwrites_an_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let target = dir.path().join("target");
+        std::fs::write(&staging, b"staged").unwrap();
+        std::fs::write(&target, b"other writer").unwrap();
+
+        let err = publish_staged(&staging, &target, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .unwrap_err();
+
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"other writer");
+        assert!(staging.exists());
     }
 }
