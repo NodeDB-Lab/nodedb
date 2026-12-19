@@ -65,6 +65,7 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             system_time,
             returning,
             rls_filters,
+            limit: _,
         } => {
             refuse_governed_predicate_dml(collection.as_str(), rls_write_check)?;
             refuse_snapshot_predicate_dml(collection.as_str(), system_time)?;

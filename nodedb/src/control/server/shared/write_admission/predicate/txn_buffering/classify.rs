@@ -771,6 +771,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
             PhysicalPlan::Document(DocumentOp::MaterializeScan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -840,6 +841,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
             PhysicalPlan::Document(DocumentOp::BulkUpdate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -876,6 +878,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
         ];
         for p in &plans {
@@ -1443,6 +1446,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
             PhysicalPlan::Kv(KvOp::Scan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1666,6 +1670,7 @@ mod tests {
                 system_time: nodedb_types::SystemTimeScope::Current,
                 returning: None,
                 rls_filters: Vec::new(),
+                limit: None,
             }),
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

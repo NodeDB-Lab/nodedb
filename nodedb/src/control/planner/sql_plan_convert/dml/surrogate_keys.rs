@@ -429,6 +429,7 @@ mod tests {
                 filters: Vec::new(),
                 target_keys: vec![SqlValue::String("x".to_string())],
                 selection_query: None,
+                limit: None,
             },
             SqlPlan::Update {
                 collection: "cache".to_string(),
@@ -448,6 +449,7 @@ mod tests {
                 filters: Vec::new(),
                 target_keys: vec![SqlValue::String("k".to_string())],
                 selection_query: None,
+                limit: None,
             },
         ];
         let batches = plan_key_batches(&plans, &ctx);

@@ -544,6 +544,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         });
         let meta = extract_write_metadata(&plan, TenantId::new(1));
         assert_eq!(

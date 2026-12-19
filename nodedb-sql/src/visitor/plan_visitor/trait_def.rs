@@ -108,6 +108,7 @@ pub trait PlanVisitor {
         filters: &[Filter],
         target_keys: &[SqlValue],
         returning: Option<&crate::types::ResolvedReturning>,
+        limit: Option<usize>,
     ) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::Truncate`].

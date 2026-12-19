@@ -573,6 +573,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         });
         assert!(is_stageable_write(&bulk_delete));
         assert_eq!(
@@ -605,6 +606,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: ret(),
             rls_filters: Vec::new(),
+            limit: None,
         });
         assert!(is_stageable_write(&col_delete));
         assert!(stages_returning(&col_delete));
@@ -1028,6 +1030,7 @@ mod tests {
             returning: None,
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         };
         assert_eq!(kv_write_shape(&update), Some(StagedWriteShape::Update));
         assert_eq!(kv_write_shape(&delete), Some(StagedWriteShape::Delete));
@@ -1291,6 +1294,7 @@ mod tests {
                 system_time: nodedb_types::SystemTimeScope::Current,
                 returning: None,
                 rls_filters: Vec::new(),
+                limit: None,
             }),
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: coll.clone(),
@@ -1335,6 +1339,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
             PhysicalPlan::Spatial(SpatialOp::Delete {
                 collection: coll.clone(),

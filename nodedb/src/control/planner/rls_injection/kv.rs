@@ -593,6 +593,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             },
         ];
         for op in ops {

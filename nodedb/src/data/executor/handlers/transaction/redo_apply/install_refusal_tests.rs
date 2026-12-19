@@ -144,6 +144,7 @@ pub(super) fn kv_predicate_delete() -> PhysicalPlan {
         returning: None,
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
+        limit: None,
     })
 }
 

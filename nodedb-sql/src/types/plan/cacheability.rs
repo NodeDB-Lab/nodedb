@@ -478,6 +478,7 @@ mod tests {
             filters: Vec::new(),
             target_keys,
             selection_query: None,
+            limit: None,
         }
     }
 

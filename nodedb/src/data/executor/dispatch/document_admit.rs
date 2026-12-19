@@ -355,6 +355,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: Default::default(),
+            limit: None,
         };
         let resolved_delete_only = DocumentOp::ResolvedWrite {
             mutations: vec![DocumentResolvedMutation::Delete {

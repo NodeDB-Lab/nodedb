@@ -136,6 +136,7 @@ async fn matched_rows(
             declared_primary_key: declared_primary_key.clone(),
             // The write's own match scope: the block's snapshot.
             system_time: *system_time,
+            limit: None,
         })));
     let txn_id = ctx.txn.sessions.tx_id(ctx.txn.session_id);
     let response = dispatch_local(

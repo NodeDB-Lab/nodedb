@@ -251,6 +251,9 @@ pub async fn create_oidc_provider(
         audience: audience.map(str::to_string),
         tenant_id,
         claim_mapping: stored_mappings,
+        revocation_url: None,
+        revocation_poll_secs: 0,
+        revocation_fail_closed: false,
         created_at_lsn: 0,
     };
 

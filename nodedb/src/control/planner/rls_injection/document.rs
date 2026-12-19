@@ -475,6 +475,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         });
         assert!(inject(&mut plan, &store).is_ok());
         assert!(write_check(&plan).has_predicate());

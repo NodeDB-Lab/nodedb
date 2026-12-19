@@ -213,6 +213,7 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // Every replica re-derives the matches over its current state, so
             // only a current-state match replicates as a predicate.
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         } => document::bulk_delete(
             collection.as_str(),
             filters,

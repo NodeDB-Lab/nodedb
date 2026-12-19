@@ -27,9 +27,9 @@ pub(crate) struct NativeAuthOutcome {
 
 /// Authenticate a native protocol client.
 ///
-/// `OidcBearer` tokens are validated directly against the OIDC provider catalog
-/// (not the `JwksRegistry` provider list), enabling runtime `CREATE OIDC PROVIDER`
-/// without a server restart.
+/// `OidcBearer` tokens route through the unified `JwksRegistry` provider
+/// selection covering both static `[[auth.jwt.providers]]` and runtime
+/// catalog `CREATE OIDC PROVIDER` entries.
 pub(crate) async fn handle_auth(
     state: &SharedState,
     auth_mode: &crate::config::auth::AuthMode,

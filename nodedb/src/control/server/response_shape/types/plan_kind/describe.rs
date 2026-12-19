@@ -168,7 +168,6 @@ mod tests {
                 valid_time: Default::default(),
                 expected_version: None,
             }),
-
             PhysicalPlan::Document(DocumentOp::BatchInsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 documents: Vec::new(),

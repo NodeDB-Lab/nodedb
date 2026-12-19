@@ -447,6 +447,7 @@ pub(super) fn bulk_dml(
             // Read off the record — see `point_update`.
             declared_primary_key,
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         }))
     }
 }
@@ -529,7 +530,6 @@ mod tests {
                 valid_time: Default::default(),
                 expected_version: None,
             }),
-
             PhysicalPlan::Document(DocumentOp::PointInsert {
                 collection: collection.clone(),
                 document_id: "a".into(),
@@ -662,6 +662,7 @@ mod tests {
             )],
             declared_primary_key: Some("sku".to_string()),
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         });
         let bytes = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &bulk)
             .expect("encode must not error")

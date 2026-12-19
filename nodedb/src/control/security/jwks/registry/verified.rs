@@ -5,25 +5,40 @@
 
 use crate::control::security::jwt::JwtClaims;
 
+/// Identifies which provider registry namespace verified a token.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ProviderKey {
+    Static(String),
+    Catalog(String),
+}
+
+impl ProviderKey {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Static(name) | Self::Catalog(name) => name.as_str(),
+        }
+    }
+}
+
 /// Opaque proof that claims passed JWKS signature, route, and time validation.
 #[derive(Clone)]
 pub struct VerifiedJwtClaims {
     pub(super) claims: JwtClaims,
-    pub(super) static_provider: Option<String>,
+    pub(super) provider: Option<ProviderKey>,
 }
 
 impl VerifiedJwtClaims {
     pub(super) fn for_static_provider(claims: JwtClaims, provider_name: String) -> Self {
         Self {
             claims,
-            static_provider: Some(provider_name),
+            provider: Some(ProviderKey::Static(provider_name)),
         }
     }
 
-    pub(super) fn for_catalog_provider(claims: JwtClaims) -> Self {
+    pub(super) fn for_catalog_provider(claims: JwtClaims, provider_name: String) -> Self {
         Self {
             claims,
-            static_provider: None,
+            provider: Some(ProviderKey::Catalog(provider_name)),
         }
     }
 
@@ -31,8 +46,12 @@ impl VerifiedJwtClaims {
         &self.claims
     }
 
-    pub(crate) fn static_provider(&self) -> Option<&str> {
-        self.static_provider.as_deref()
+    pub(crate) fn provider_key(&self) -> Option<&ProviderKey> {
+        self.provider.as_ref()
+    }
+
+    pub(crate) fn provider_name(&self) -> Option<&str> {
+        self.provider.as_ref().map(ProviderKey::name)
     }
 
     /// Test-only constructor: wraps already-"verified" claims without going
@@ -44,7 +63,7 @@ impl VerifiedJwtClaims {
     pub(crate) fn new_for_test(claims: JwtClaims) -> Self {
         Self {
             claims,
-            static_provider: None,
+            provider: None,
         }
     }
 
@@ -55,7 +74,18 @@ impl VerifiedJwtClaims {
     ) -> Self {
         Self {
             claims,
-            static_provider: Some(provider_name.into()),
+            provider: Some(ProviderKey::Static(provider_name.into())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_catalog_provider(
+        claims: JwtClaims,
+        provider_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            claims,
+            provider: Some(ProviderKey::Catalog(provider_name.into())),
         }
     }
 }

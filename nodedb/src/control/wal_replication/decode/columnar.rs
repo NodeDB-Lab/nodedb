@@ -127,6 +127,7 @@ pub(super) fn bulk_dml(
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: wire.returning,
             rls_filters: wire.rls_filters.to_vec(),
+            limit: None,
         }))
     }
 }
@@ -387,6 +388,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: Some(spec.clone()),
             rls_filters: rls_filters.clone(),
+            limit: None,
         });
         let PhysicalPlan::Columnar(ColumnarOp::Delete {
             returning,

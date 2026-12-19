@@ -137,6 +137,7 @@ mod tests {
             system_time: SystemTimeScope::Current,
             returning,
             rls_filters: Vec::new(),
+            limit: None,
         };
         let op = make_delete(ret());
         assert!(matches!(describe_columnar(&op), PlanKind::ReturningRows));

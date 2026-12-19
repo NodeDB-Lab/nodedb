@@ -670,6 +670,7 @@ mod tests {
                 rls_filters: &[],
             },
             None,
+            None,
         );
         assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
         assert_eq!(live_rows(&core, COMPOSITE), 1);

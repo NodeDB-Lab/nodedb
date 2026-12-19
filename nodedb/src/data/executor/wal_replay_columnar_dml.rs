@@ -166,6 +166,7 @@ impl CoreLoop {
                 system_time: nodedb_types::SystemTimeScope::Current,
                 returning: None,
                 rls_filters: Vec::new(),
+                limit: None,
             })
         };
         let task = Self::replay_task(
@@ -218,6 +219,7 @@ impl CoreLoop {
                     rls_filters: &[],
                 },
                 recording.then_some(&mut undo),
+                None,
             )
         };
         self.record_redo_undo(undo);
@@ -634,6 +636,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         });
         let outcome = wal_append_if_write(
             &wal,
@@ -699,6 +702,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         });
 
         let records = append_via_autocommit(&[insert, delete]);

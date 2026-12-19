@@ -536,6 +536,7 @@ mod tests {
             system_time: SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         })
     }
 

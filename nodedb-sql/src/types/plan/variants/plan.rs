@@ -171,6 +171,7 @@ pub enum SqlPlan {
         filters: Vec<Filter>,
         target_keys: Vec<SqlValue>,
         selection_query: Option<DmlSelectionQuery>,
+        limit: Option<usize>,
     },
     Truncate {
         collection: String,

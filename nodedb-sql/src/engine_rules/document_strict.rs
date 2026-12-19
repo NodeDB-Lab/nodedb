@@ -127,6 +127,7 @@ impl EngineRules for StrictRules {
             filters: p.filters,
             target_keys: p.target_keys,
             selection_query: p.selection_query,
+            limit: p.limit,
         }])
     }
 

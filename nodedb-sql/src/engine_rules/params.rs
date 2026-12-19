@@ -112,6 +112,7 @@ pub struct DeleteParams {
     pub filters: Vec<Filter>,
     pub target_keys: Vec<SqlValue>,
     pub selection_query: Option<crate::types::DmlSelectionQuery>,
+    pub limit: Option<usize>,
 }
 
 /// Parameters for planning a TRUNCATE operation.

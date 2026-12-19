@@ -11,6 +11,7 @@
 //! Data Plane receives only concrete, substituted `ScanFilter` values.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nodedb_types::conversion::json_to_value;
 use nodedb_types::{DatabaseId, Value};
@@ -158,6 +159,15 @@ pub struct AuthContext {
     pub groups: Vec<String>,
     /// Granted permissions/scopes (from JWT `permissions` or `scope` claim).
     pub permissions: Vec<String>,
+    /// Impersonator identity (from verified JWT `impersonated_by` claim).
+    /// Informational only — never elevates roles, tenant, or superuser status.
+    pub impersonated_by: Option<String>,
+    /// RFC 8693 actor subject (from verified JWT `act.sub` claim).
+    /// Informational only — never elevates roles, tenant, or superuser status.
+    pub act: Option<String>,
+    /// Verified JWT claims snapshot (for SQL `jwt_claim(path)` evaluation).
+    /// `None` for non-JWT authentication methods.
+    pub jwt_claims: Option<Arc<HashMap<String, serde_json::Value>>>,
     /// Account status.
     pub status: AuthStatus,
     /// Arbitrary key-value metadata from JWT or DB (plan tier, region, etc.).
@@ -230,6 +240,51 @@ impl AuthContext {
             permissions = scope_str.split_whitespace().map(String::from).collect();
         }
 
+        let impersonated_by = match claims.extra.get("impersonated_by") {
+            None => None,
+            Some(val) => match val.as_str() {
+                Some(s) if !s.is_empty() => Some(s.to_owned()),
+                _ => {
+                    tracing::warn!("malformed JWT impersonated_by claim; failing closed to None");
+                    None
+                }
+            },
+        };
+        let act = match claims.extra.get("act") {
+            None => None,
+            Some(val) => match val
+                .as_object()
+                .and_then(|o| o.get("sub"))
+                .and_then(|v| v.as_str())
+            {
+                Some(s) if !s.is_empty() => Some(s.to_owned()),
+                _ => {
+                    tracing::warn!("malformed JWT act claim; failing closed to None");
+                    None
+                }
+            },
+        };
+        let mut jwt_claims_map = claims.extra.clone();
+        jwt_claims_map.insert(
+            "sub".to_owned(),
+            serde_json::Value::String(claims.sub.clone()),
+        );
+        jwt_claims_map.insert(
+            "iss".to_owned(),
+            serde_json::Value::String(claims.iss.clone()),
+        );
+        jwt_claims_map.insert("tenant_id".to_owned(), serde_json::json!(claims.tenant_id));
+        jwt_claims_map.insert("user_id".to_owned(), serde_json::json!(claims.user_id));
+        if let Some(jti) = &claims.jti {
+            jwt_claims_map.insert("jti".to_owned(), serde_json::Value::String(jti.clone()));
+        }
+        if let Some(sid) = &claims.sid {
+            jwt_claims_map.insert("sid".to_owned(), serde_json::Value::String(sid.clone()));
+        }
+        jwt_claims_map.insert("roles".to_owned(), serde_json::json!(claims.roles));
+        jwt_claims_map.insert("aud".to_owned(), serde_json::json!(claims.aud));
+        let jwt_claims = Some(Arc::new(jwt_claims_map));
+
         let status = match claims.extra.get("status") {
             None => AuthStatus::Active,
             Some(val) => match val.as_str() {
@@ -289,6 +344,9 @@ impl AuthContext {
             roles: identity.roles.iter().map(ToString::to_string).collect(),
             groups,
             permissions,
+            impersonated_by,
+            act,
+            jwt_claims,
             status,
             metadata,
             auth_method: identity.auth_method.clone(),
@@ -337,6 +395,9 @@ impl AuthContext {
             roles: identity.roles.iter().map(|r| r.to_string()).collect(),
             groups: Vec::new(),
             permissions: Vec::new(),
+            impersonated_by: None,
+            act: None,
+            jwt_claims: None,
             status: AuthStatus::Active,
             metadata: HashMap::new(),
             auth_method: identity.auth_method.clone(),
@@ -449,12 +510,22 @@ impl AuthContext {
                     .map(|s| serde_json::Value::String(s.clone()))
                     .collect(),
             )),
-            "permissions" => Some(serde_json::Value::Array(
+            "permissions" | "scopes" => Some(serde_json::Value::Array(
                 self.permissions
                     .iter()
                     .map(|s| serde_json::Value::String(s.clone()))
                     .collect(),
             )),
+            "impersonated_by" => self
+                .impersonated_by
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| serde_json::Value::String(s.clone())),
+            "act" => self
+                .act
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| serde_json::Value::String(s.clone())),
             "status" => Some(serde_json::Value::String(self.status.to_string())),
             "auth_method" => Some(serde_json::Value::String(format!("{:?}", self.auth_method))),
             "auth_time" => self.auth_time.map(|t| serde_json::json!(t)),
@@ -1176,5 +1247,65 @@ mod tests {
             AuthContext::from_verified_claims(&claims, &test_identity(), "s_tk_empty".into());
         assert!(empty_ctx.tenant_key.is_none());
         assert_eq!(empty_ctx.resolve_variable("tenant_key"), None);
+    }
+
+    #[test]
+    fn act_impersonated_by_and_scopes_extract_fail_closed_without_elevation() {
+        let mut extra = HashMap::new();
+        extra.insert("impersonated_by".into(), serde_json::json!("admin_1"));
+        extra.insert("act".into(), serde_json::json!({ "sub": "svc_proxy" }));
+        extra.insert(
+            "scopes".into(),
+            serde_json::json!(["docs:read", "docs:write"]),
+        );
+        let claims = JwtClaims {
+            sub: "alice".into(),
+            tenant_id: 1,
+            roles: vec!["admin".into()],
+            exp: 9_999_999_999,
+            nbf: 0,
+            iat: 1_700_000_000,
+            iss: "nodedb-auth".into(),
+            aud: vec!["nodedb".into()],
+            user_id: 42,
+            jti: None,
+            sid: None,
+            token_use: None,
+            is_superuser: true,
+            extra,
+        };
+        let identity = test_identity(); // non-superuser, readwrite
+        let ctx = AuthContext::from_verified_claims(&claims, &identity, "s_act".into());
+        assert_eq!(ctx.impersonated_by.as_deref(), Some("admin_1"));
+        assert_eq!(ctx.act.as_deref(), Some("svc_proxy"));
+        assert_eq!(
+            ctx.resolve_variable("impersonated_by"),
+            Some(serde_json::json!("admin_1"))
+        );
+        assert_eq!(
+            ctx.resolve_variable("act"),
+            Some(serde_json::json!("svc_proxy"))
+        );
+        assert_eq!(
+            ctx.resolve_variable("scopes"),
+            Some(serde_json::json!(["docs:read", "docs:write"]))
+        );
+        assert!(!ctx.is_superuser());
+        assert_eq!(ctx.roles, vec!["readwrite"]);
+        assert!(ctx.jwt_claims.is_some());
+
+        // Malformed non-string impersonated_by and non-object/empty act fail closed.
+        let mut bad_extra = HashMap::new();
+        bad_extra.insert("impersonated_by".into(), serde_json::json!(123));
+        bad_extra.insert("act".into(), serde_json::json!("not-an-object"));
+        let bad_claims = JwtClaims {
+            extra: bad_extra,
+            ..claims
+        };
+        let bad_ctx = AuthContext::from_verified_claims(&bad_claims, &identity, "s_bad".into());
+        assert_eq!(bad_ctx.impersonated_by, None);
+        assert_eq!(bad_ctx.act, None);
+        assert_eq!(bad_ctx.resolve_variable("impersonated_by"), None);
+        assert_eq!(bad_ctx.resolve_variable("act"), None);
     }
 }

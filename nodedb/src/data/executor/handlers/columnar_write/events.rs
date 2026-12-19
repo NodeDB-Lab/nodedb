@@ -364,6 +364,7 @@ mod tests {
                 rls_filters: &[],
             },
             None,
+            None,
         );
         assert_eq!(del_resp.status, Status::Ok, "{:?}", del_resp.error_code);
         let emitted = drain(&mut events);

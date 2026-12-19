@@ -513,6 +513,7 @@ mod tests {
                 "current_database",
                 "current_schema",
                 "pg_client_encoding",
+                "jwt_claim",
                 "pg_encoding_to_char",
                 "format_type",
                 "pg_get_expr",

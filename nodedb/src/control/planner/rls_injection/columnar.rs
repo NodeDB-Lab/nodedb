@@ -482,6 +482,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         });
         assert!(inject(&mut delete, &store).is_ok());
         assert!(write_check(&delete).has_predicate());
@@ -581,6 +582,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         });
         assert!(inject(&mut delete, &store).is_ok());
         assert!(!write_check(&delete).has_predicate());

@@ -466,6 +466,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: current,
+                limit: None,
             }),
             PhysicalPlan::Kv(KvOp::PredicateUpdate {
                 declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
@@ -485,6 +486,7 @@ mod tests {
                 system_time: current,
                 returning: None,
                 rls_filters: Vec::new(),
+                limit: None,
             }),
             PhysicalPlan::Query(QueryOp::FacetCounts {
                 collection: collection(),

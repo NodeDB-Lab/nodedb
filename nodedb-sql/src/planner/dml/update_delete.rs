@@ -339,11 +339,33 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
             detail: "DELETE ... OUTPUT is not supported; use DELETE ... RETURNING".into(),
         });
     }
-    if delete.limit.is_some() {
-        return Err(SqlError::Unsupported {
-            detail: "DELETE ... LIMIT is not supported".into(),
-        });
-    }
+    let limit = match &delete.limit {
+        None => None,
+        Some(expr) => {
+            if matches!(
+                expr,
+                ast::Expr::Subquery(_)
+                    | ast::Expr::Value(ast::ValueWithSpan {
+                        value: ast::Value::Null,
+                        ..
+                    })
+            ) {
+                return Err(SqlError::InvalidLimitValue {
+                    clause: "LIMIT",
+                    value: expr.to_string(),
+                });
+            }
+            match crate::coerce::checked_row_bound("LIMIT", expr)?.limit() {
+                Some(n) => Some(n),
+                None => {
+                    return Err(SqlError::InvalidLimitValue {
+                        clause: "LIMIT",
+                        value: expr.to_string(),
+                    });
+                }
+            }
+        }
+    };
     if !delete.order_by.is_empty() {
         return Err(SqlError::Unsupported {
             detail: "DELETE ... ORDER BY is not supported".into(),
@@ -427,6 +449,7 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         filters,
         target_keys,
         selection_query,
+        limit,
     })
 }
 

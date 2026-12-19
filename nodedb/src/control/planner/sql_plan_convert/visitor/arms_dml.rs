@@ -225,12 +225,14 @@ macro_rules! impl_dml_arms_for_convert_visitor {
             filters: &[nodedb_sql::types::filter::Filter],
             target_keys: &[nodedb_sql::types_expr::SqlValue],
             _returning: Option<&nodedb_sql::types::ResolvedReturning>,
+            limit: Option<usize>,
         ) -> crate::Result<Vec<nodedb_physical::physical_task::PhysicalTask>> {
             super::super::dml::convert_delete(
                 collection,
                 &engine,
                 filters,
                 target_keys,
+                limit,
                 self.tenant_id,
                 self.ctx,
             )

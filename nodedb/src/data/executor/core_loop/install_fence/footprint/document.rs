@@ -115,6 +115,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: SystemTimeScope::Current,
+            limit: None,
         };
         assert_eq!(class(delete), write(vec![key("b")]));
     }

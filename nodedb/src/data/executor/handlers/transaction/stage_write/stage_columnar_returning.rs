@@ -227,6 +227,7 @@ mod tests {
             system_time: SystemTimeScope::Current,
             returning: Some(named),
             rls_filters: rls_two,
+            limit: None,
         });
         let del_resp = core.execute_stage_write(&task, TID, &del_plan);
         assert_eq!(del_resp.status, Status::Ok, "{:?}", del_resp.error_code);
@@ -252,6 +253,7 @@ mod tests {
             system_time: SystemTimeScope::Current,
             returning: Some(star),
             rls_filters: Vec::new(),
+            limit: None,
         });
         let empty_resp = core.execute_stage_write(&task, TID, &empty_del);
         assert_eq!(empty_resp.status, Status::Ok, "{:?}", empty_resp.error_code);

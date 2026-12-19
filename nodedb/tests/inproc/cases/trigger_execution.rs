@@ -219,6 +219,7 @@ fn classify_bulk_delete() {
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        limit: None,
     });
     let info = classify_dml_write(&plan).unwrap();
     assert_eq!(info.collection, "logs");

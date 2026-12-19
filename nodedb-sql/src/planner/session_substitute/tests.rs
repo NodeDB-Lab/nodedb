@@ -353,3 +353,36 @@ fn plan_sql_with_eligibility_substitutes_session_and_disables_caching() {
     };
     assert_eq!(values, &[SqlValue::String("d2".into())]);
 }
+
+#[test]
+fn jwt_claim_substitutes_and_marks_plan_data_dependent() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let mut claims = HashMap::new();
+    claims.insert("org_id".into(), serde_json::json!("org_9"));
+    claims.insert(
+        "custom".into(),
+        serde_json::json!({ "region": "eu-west-1" }),
+    );
+    let session = SessionEvalContext::default().with_jwt_claims(Some(Arc::new(claims)));
+    let cat = SessionCatalog::new(session);
+
+    let batch = plan_sql_with_eligibility(
+        "SELECT jwt_claim('custom.region'), jwt_claim('org_id'), jwt_claim('absent')",
+        &cat,
+    )
+    .expect("plans");
+    assert_eq!(batch.cache_eligibility, PlanCacheEligibility::DataDependent);
+    let SqlPlan::ConstantResult { values, .. } = &batch.plans[0] else {
+        panic!("expected ConstantResult");
+    };
+    assert_eq!(
+        values,
+        &[
+            SqlValue::String("eu-west-1".into()),
+            SqlValue::String("org_9".into()),
+            SqlValue::Null,
+        ]
+    );
+}

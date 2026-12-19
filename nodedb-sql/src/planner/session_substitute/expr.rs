@@ -7,7 +7,9 @@ use nodedb_query::functions::SessionEvalContext;
 
 use super::plan::resolve_session_in_plan_mut;
 use crate::planner::fold_value::ndb_to_sql_value;
-use crate::types::{AggregateExpr, Filter, FilterExpr, Projection, SortKey, SqlExpr, WindowSpec};
+use crate::types::{
+    AggregateExpr, Filter, FilterExpr, Projection, SortKey, SqlExpr, SqlValue, WindowSpec,
+};
 
 /// Whether `name` names a zero-argument SQL scalar function whose value comes
 /// from the caller's session state rather than a row or clock.
@@ -53,6 +55,20 @@ pub fn resolve_session_expr(
             {
                 *expr = SqlExpr::Literal(ndb_to_sql_value(value));
                 return true;
+            }
+            if name.eq_ignore_ascii_case("jwt_claim") && args.len() == 1 {
+                match &args[0] {
+                    SqlExpr::Literal(SqlValue::String(path)) => {
+                        let value = session.resolve_jwt_claim(path);
+                        *expr = SqlExpr::Literal(ndb_to_sql_value(value));
+                        return true;
+                    }
+                    SqlExpr::Literal(SqlValue::Null) => {
+                        *expr = SqlExpr::Literal(SqlValue::Null);
+                        return true;
+                    }
+                    _ => return true,
+                }
             }
             changed
         }

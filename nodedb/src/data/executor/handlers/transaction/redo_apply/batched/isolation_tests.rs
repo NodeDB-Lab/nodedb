@@ -159,6 +159,7 @@ fn a_document_bulk_delete_of_another_collection_runs() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: SystemTimeScope::Current,
+            limit: None,
         })
     });
 }

@@ -81,23 +81,30 @@ impl CoreLoop {
                 resolved_sum_targets: _,
                 declared_primary_key,
                 system_time,
+                limit,
             } => {
                 let system_as_of = match write_match_cut(system_time, "a predicate DELETE") {
                     Ok(cut) => cut,
                     Err(e) => return self.response_error(task, e),
                 };
-                self.stage_bulk_delete(StageBulkDeleteParams {
-                    task,
-                    tid,
-                    txn_id,
-                    collection: collection.as_str(),
-                    filter_bytes: filters,
-                    rls_write_check,
-                    declared_primary_key: declared_primary_key.as_deref(),
-                    returning: StageReturning::of(returning, rls_filters),
-                    prediction: TxnPrediction::of(ollp_predicted_surrogates, ollp_predicted_edges),
-                    system_as_of,
-                })
+                self.stage_bulk_delete(
+                    StageBulkDeleteParams {
+                        task,
+                        tid,
+                        txn_id,
+                        collection: collection.as_str(),
+                        filter_bytes: filters,
+                        rls_write_check,
+                        declared_primary_key: declared_primary_key.as_deref(),
+                        returning: StageReturning::of(returning, rls_filters),
+                        prediction: TxnPrediction::of(
+                            ollp_predicted_surrogates,
+                            ollp_predicted_edges,
+                        ),
+                        system_as_of,
+                    },
+                    *limit,
+                )
             }
             DocumentOp::PointGet { .. }
             | DocumentOp::PointPut { .. }

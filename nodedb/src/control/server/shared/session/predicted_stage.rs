@@ -225,6 +225,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
+                limit: None,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
