@@ -327,7 +327,12 @@ impl FcmOAuthCache {
             .await?;
 
         let ttl = Duration::from_secs(expires_in);
-        let refresh_after = ttl.saturating_sub(REFRESH_SKEW);
+        let skew = if ttl <= Duration::from_secs(600) {
+            ttl / 2
+        } else {
+            REFRESH_SKEW
+        };
+        let refresh_after = ttl.saturating_sub(skew);
 
         let mut state = self.state.write();
         let cur_scope_epoch = state.scope_epochs.get(key).copied().unwrap_or(0);

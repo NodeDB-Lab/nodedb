@@ -353,7 +353,7 @@ pub(super) async fn try_string(
         Arm::ShowPushDevices => push::show_devices(state, identity, sql, database_id).await,
         Arm::ShowPushDeliveries => push::show_deliveries(state, identity, sql, database_id).await,
         Arm::TestPush => push::test_push_send(state, identity, sql, database_id).await,
-        Arm::RequeuePushDlq => push::requeue_dlq(state, identity, sql, database_id),
+        Arm::RequeuePushDlq => push::requeue_dlq(state, identity, sql, database_id).await,
         Arm::ShowGrants => inspect::show_grants(state, identity, &parts),
         Arm::Impersonate => impersonation::impersonate(state, identity, &parts),
         Arm::StopImpersonation => impersonation::stop_impersonation(state, identity, &parts),

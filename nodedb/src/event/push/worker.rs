@@ -216,41 +216,44 @@ pub enum TargetDispatchResult {
     DeadLettered,
 }
 
-/// Dispatch all targets in `item` with payload validation and concurrency limits.
+/// Dispatch all targets in `item` concurrently with payload validation and
+/// global/per-tenant semaphore limits.
 pub async fn dispatch_outbox_item<S: PushDispatchSink>(
     item: &PushOutboxItem,
     sink: &S,
     concurrency: &PushConcurrency,
 ) -> Result<Vec<TargetDispatchResult>, PushError> {
-    let mut results = Vec::with_capacity(item.targets.len());
-    for target in &item.targets {
-        // Validate payload per target before acquiring permits or hitting OAuth/network.
-        let req = item.to_send_request(target.target.clone());
-        if let Err(err) = build_fcm_v1_payload_bytes(&req) {
-            let msg = err.to_string();
-            sink.record_status(&DeliveryStatusUpdate {
-                outbox_id: &item.outbox_id,
-                target_key: &target.target_key,
-                user_id: target.user_id.as_deref(),
-                platform: target.platform.as_deref(),
-                status: "failed",
-                fcm_message_id: None,
-                error_code: Some(&msg),
-                attempts: 0,
-            });
-            results.push(TargetDispatchResult::FailedPermanent);
-            continue;
-        }
+    use futures::stream::{FuturesUnordered, StreamExt};
 
-        if sink.is_already_sent(&item.outbox_id, &target.target_key) {
-            results.push(TargetDispatchResult::SkippedAlreadySent);
-            continue;
-        }
-        let Some(_permits) = concurrency.acquire(item.database_id, item.tenant_id).await else {
-            results.push(TargetDispatchResult::DeadLettered);
-            continue;
-        };
-        let res = handle_single_target(item, target, &req, sink, 1, now_unix_ms()).await;
+    let mut futs = FuturesUnordered::new();
+    for target in &item.targets {
+        futs.push(async move {
+            let req = item.to_send_request(target.target.clone());
+            if let Err(err) = build_fcm_v1_payload_bytes(&req) {
+                let msg = err.to_string();
+                sink.record_status(&DeliveryStatusUpdate {
+                    outbox_id: &item.outbox_id,
+                    target_key: &target.target_key,
+                    user_id: target.user_id.as_deref(),
+                    platform: target.platform.as_deref(),
+                    status: "failed",
+                    fcm_message_id: None,
+                    error_code: Some(&msg),
+                    attempts: 0,
+                });
+                return TargetDispatchResult::FailedPermanent;
+            }
+            if sink.is_already_sent(&item.outbox_id, &target.target_key) {
+                return TargetDispatchResult::SkippedAlreadySent;
+            }
+            let Some(_permits) = concurrency.acquire(item.database_id, item.tenant_id).await else {
+                return TargetDispatchResult::DeadLettered;
+            };
+            handle_single_target(item, target, &req, sink, 1, now_unix_ms()).await
+        });
+    }
+    let mut results = Vec::with_capacity(item.targets.len());
+    while let Some(res) = futs.next().await {
         results.push(res);
     }
     Ok(results)
@@ -317,6 +320,7 @@ pub async fn handle_single_target<S: PushDispatchSink>(
             Err(err) => {
                 let msg = err.to_string();
                 sink.record_provider_error(db_id, item.tenant_id, msg.clone());
+                record("failed", None, Some(&msg));
                 sink.enqueue_dlq(item.to_queue_entry(target, msg, attempts, now_ms, now_ms));
                 return TargetDispatchResult::DeadLettered;
             }
@@ -362,7 +366,11 @@ pub async fn handle_single_target<S: PushDispatchSink>(
             retry_after,
             error_code,
         } => {
-            if attempts >= MAX_RETRIES {
+            if target.target_key.starts_with("raw:") {
+                // Raw FCM tokens must never enter durable retry queues.
+                record("failed", None, Some("TOKEN_RETRY_UNSUPPORTED"));
+                TargetDispatchResult::FailedPermanent
+            } else if attempts >= MAX_RETRIES {
                 record("failed", None, Some(&error_code));
                 sink.enqueue_dlq(item.to_queue_entry(target, error_code, attempts, now_ms, now_ms));
                 TargetDispatchResult::DeadLettered
@@ -401,15 +409,6 @@ pub fn spawn_push_retry_loop(
                     }
                 }
                 _ = interval.tick() => {
-                    if crate::event::cdc::sink_owner::sink_lease(
-                        &state,
-                        DatabaseId::new(1),
-                        super::store_ops::PUSH_OUTBOX_STREAM,
-                    )
-                    .is_none()
-                    {
-                        continue;
-                    }
                     let Some(queues) = state.push_queues.get().cloned() else {
                         continue;
                     };
@@ -432,7 +431,31 @@ pub fn spawn_push_retry_loop(
                             continue;
                         }
                     };
+                    let mut leases = HashMap::new();
                     for entry in due {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        let db_id = DatabaseId::new(entry.database_id);
+                        let lease_opt = *leases.entry(entry.database_id).or_insert_with(|| {
+                            crate::event::cdc::sink_owner::sink_lease(
+                                &state,
+                                db_id,
+                                super::store_ops::PUSH_OUTBOX_STREAM,
+                            )
+                        });
+                        let Some(lease) = lease_opt else {
+                            continue;
+                        };
+                        let fence = crate::event::cdc::sink_owner::SinkFence {
+                            state: &state,
+                            database_id: db_id,
+                            stream_name: super::store_ops::PUSH_OUTBOX_STREAM,
+                            lease,
+                        };
+                        if !fence.holds() {
+                            continue;
+                        }
                         super::worker_retry::process_due_retry_entry(&state, entry, now_ms).await;
                     }
                 }

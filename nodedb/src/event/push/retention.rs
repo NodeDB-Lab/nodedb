@@ -38,14 +38,84 @@ fn row_id(val: &Value) -> Option<String> {
     }
 }
 
-fn row_timestamp_ms(val: &Value, field: &str) -> Option<u64> {
+/// Parse a minimal RFC3339/ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]Z`)
+/// into Unix epoch milliseconds without extra dependencies.
+fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+    let b = s.trim().as_bytes();
+    if b.len() < 20 || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') {
+        return None;
+    }
+    let parse_u64 = |range: std::ops::Range<usize>| -> Option<u64> {
+        std::str::from_utf8(b.get(range)?).ok()?.parse().ok()
+    };
+    let year = parse_u64(0..4)?;
+    let month = parse_u64(5..7)?;
+    let day = parse_u64(8..10)?;
+    let hour = parse_u64(11..13)?;
+    let minute = parse_u64(14..16)?;
+    let second = parse_u64(17..19)?;
+    if b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+        || year < 1970
+    {
+        return None;
+    }
+    // Convert civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let m = month as i64;
+    let d = day as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    let mut ms = secs.checked_mul(1_000)?;
+    let mut idx = 19;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac = std::str::from_utf8(&b[start..idx]).ok()?;
+        let mut frac_ms = 0u64;
+        for (i, ch) in frac.bytes().take(3).enumerate() {
+            frac_ms += ((ch - b'0') as u64) * 10u64.pow(2 - i as u32);
+        }
+        ms = ms.checked_add(frac_ms)?;
+    }
+    if !matches!(b.get(idx), Some(b'Z' | b'z')) {
+        return None;
+    }
+    Some(ms)
+}
+
+fn row_timestamp_ms(val: &Value, int_field: &str, str_field: &str) -> Option<u64> {
     let Value::Object(map) = val else {
         return None;
     };
-    match map.get(field) {
-        Some(Value::Integer(ts)) if *ts >= 0 => Some(*ts as u64),
-        _ => None,
+    if let Some(Value::Integer(ts)) = map.get(int_field)
+        && *ts >= 0
+    {
+        return Some(*ts as u64);
     }
+    if let Some(Value::String(s)) = map.get(str_field) {
+        return parse_rfc3339_ms(s);
+    }
+    None
 }
 
 async fn prune_collection(
@@ -53,11 +123,12 @@ async fn prune_collection(
     database_id: DatabaseId,
     tenant_id: TenantId,
     collection: &str,
-    ts_field: &str,
+    int_ts_field: &str,
+    str_ts_field: &str,
     cutoff_ms: u64,
     op_name: &str,
 ) -> crate::Result<usize> {
-    let mut deleted = 0usize;
+    let mut to_delete = Vec::new();
     let mut offset = 0usize;
     loop {
         let Some(rows) = scan_push_collection_page(
@@ -77,57 +148,63 @@ async fn prune_collection(
             break;
         }
         let fetched = rows.len();
-        let mut page_deleted = 0usize;
         for row in rows {
-            let Some(ts) = row_timestamp_ms(&row, ts_field) else {
+            let Some(ts) = row_timestamp_ms(&row, int_ts_field, str_ts_field) else {
                 continue;
             };
             if ts >= cutoff_ms {
                 continue;
             }
-            let Some(id) = row_id(&row) else {
-                continue;
-            };
-            if internal_point_delete(state, database_id, tenant_id, collection, &id, op_name)
-                .await?
-            {
-                deleted = deleted.saturating_add(1);
-                page_deleted = page_deleted.saturating_add(1);
+            if let Some(id) = row_id(&row) {
+                to_delete.push(id);
             }
         }
         if fetched < GC_SCAN_PAGE_SIZE {
             break;
         }
-        offset = offset.saturating_add(fetched.saturating_sub(page_deleted));
+        offset = offset.saturating_add(fetched);
+    }
+    let mut deleted = 0usize;
+    for id in to_delete {
+        if internal_point_delete(state, database_id, tenant_id, collection, &id, op_name).await? {
+            deleted = deleted.saturating_add(1);
+        }
     }
     Ok(deleted)
 }
 
-/// Delete expired rows from `_push_outbox` (> 7d) and `_push_deliveries` (> 14d)
-/// using `EventSource::InternalSink`. Returns the total number of deleted rows.
+/// Delete expired rows from `_push_outbox` (> 7d, only when `allow_outbox_gc` is true)
+/// and `_push_deliveries` (> 14d) using `EventSource::InternalSink`.
 pub async fn prune_expired_push_rows(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: u64,
     now_ms: u64,
+    allow_outbox_gc: bool,
 ) -> crate::Result<usize> {
     let tid = TenantId::new(tenant_id);
-    let outbox_deleted = prune_collection(
-        state,
-        database_id,
-        tid,
-        PUSH_OUTBOX_COLLECTION,
-        "created_at_ms",
-        retention_cutoff_ms(now_ms, OUTBOX_RETENTION_MS),
-        "push_outbox_gc",
-    )
-    .await?;
+    let outbox_deleted = if allow_outbox_gc {
+        prune_collection(
+            state,
+            database_id,
+            tid,
+            PUSH_OUTBOX_COLLECTION,
+            "created_at_ms",
+            "created_at",
+            retention_cutoff_ms(now_ms, OUTBOX_RETENTION_MS),
+            "push_outbox_gc",
+        )
+        .await?
+    } else {
+        0
+    };
     let deliveries_deleted = prune_collection(
         state,
         database_id,
         tid,
         PUSH_DELIVERIES_COLLECTION,
         "updated_at_ms",
+        "updated_at",
         retention_cutoff_ms(now_ms, DELIVERIES_RETENTION_MS),
         "push_deliveries_gc",
     )

@@ -104,6 +104,37 @@ where
         self.put_evicting(key, record, &[])
     }
 
+    /// Write multiple records in a single write transaction.
+    pub fn put_batch(&self, items: &[(u64, &T)]) -> crate::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut encoded = Vec::with_capacity(items.len());
+        for &(key, record) in items {
+            let bytes =
+                zerompk::to_msgpack_vec(record).map_err(|e| crate::Error::Serialization {
+                    format: "msgpack".into(),
+                    detail: format!("{}: key {key}: {e}", self.name),
+                })?;
+            encoded.push((key, bytes));
+        }
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| self.err("begin_write", e))?;
+        {
+            let mut table = txn
+                .open_table(self.table)
+                .map_err(|e| self.err("open_table", e))?;
+            for (key, bytes) in &encoded {
+                table
+                    .insert(*key, bytes.as_slice())
+                    .map_err(|e| self.err("insert", e))?;
+            }
+        }
+        txn.commit().map_err(|e| self.err("commit", e))
+    }
+
     /// Write one record and remove the `evicted` keys in one transaction.
     /// Either every change commits or none does.
     pub fn put_evicting(&self, key: u64, record: &T, evicted: &[u64]) -> crate::Result<()> {

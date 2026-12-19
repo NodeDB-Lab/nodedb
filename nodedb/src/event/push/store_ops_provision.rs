@@ -141,7 +141,8 @@ pub async fn ensure_push_collections(
 }
 
 /// Ensure the internal `_push_outbox_stream` change stream watching
-/// `_push_outbox` (`INSERT` events) exists in the catalog / stream registry.
+/// `_push_outbox` (`INSERT` events) and its `_push:<tenant_id>` consumer group
+/// exist in the catalog / stream registry.
 pub async fn ensure_push_outbox_stream(
     state: &SharedState,
     database_id: DatabaseId,
@@ -151,33 +152,49 @@ pub async fn ensure_push_outbox_stream(
     if state
         .stream_registry
         .get(database_id, tid, PUSH_OUTBOX_STREAM)
-        .is_some()
+        .is_none()
     {
-        return Ok(());
+        let def = crate::event::cdc::stream_def::ChangeStreamDef {
+            database_id,
+            tenant_id: tid,
+            name: PUSH_OUTBOX_STREAM.to_string(),
+            collection: PUSH_OUTBOX_COLLECTION.to_string(),
+            op_filter: crate::event::cdc::stream_def::OpFilter {
+                insert: true,
+                update: false,
+                delete: false,
+            },
+            format: crate::event::cdc::stream_def::StreamFormat::Json,
+            retention: crate::event::cdc::stream_def::RetentionConfig::default(),
+            compaction: crate::event::cdc::stream_def::CompactionConfig::default(),
+            webhook: Default::default(),
+            late_data: crate::event::cdc::stream_def::LateDataPolicy::default(),
+            kafka: Default::default(),
+            owner: "system".to_string(),
+            created_at: now_unix_ms() / 1_000,
+            subscriber_roles: Vec::new(),
+            modification_hlc: nodedb_types::Hlc::ZERO,
+        };
+        let entry = CatalogEntry::PutChangeStream(Box::new(def));
+        propose_catalog_entry_async(state, &entry).await?;
     }
-    let def = crate::event::cdc::stream_def::ChangeStreamDef {
-        database_id,
-        tenant_id: tid,
-        name: PUSH_OUTBOX_STREAM.to_string(),
-        collection: PUSH_OUTBOX_COLLECTION.to_string(),
-        op_filter: crate::event::cdc::stream_def::OpFilter {
-            insert: true,
-            update: false,
-            delete: false,
-        },
-        format: crate::event::cdc::stream_def::StreamFormat::Json,
-
-        retention: crate::event::cdc::stream_def::RetentionConfig::default(),
-        compaction: crate::event::cdc::stream_def::CompactionConfig::default(),
-        webhook: Default::default(),
-        late_data: crate::event::cdc::stream_def::LateDataPolicy::default(),
-        kafka: Default::default(),
-        owner: "system".to_string(),
-        created_at: now_unix_ms() / 1_000,
-        subscriber_roles: Vec::new(),
-        modification_hlc: nodedb_types::Hlc::ZERO,
-    };
-    let entry = CatalogEntry::PutChangeStream(Box::new(def));
-    propose_catalog_entry_async(state, &entry).await?;
+    let group_name = format!("_push:{tid}");
+    if state
+        .group_registry
+        .get(database_id, tid, PUSH_OUTBOX_STREAM, &group_name)
+        .is_none()
+    {
+        let group = crate::event::cdc::consumer_group::ConsumerGroupDef {
+            database_id,
+            tenant_id: tid,
+            name: group_name,
+            stream_name: PUSH_OUTBOX_STREAM.to_string(),
+            owner: "_system_push".to_string(),
+            created_at: now_unix_ms() / 1_000,
+            modification_hlc: nodedb_types::Hlc::ZERO,
+        };
+        let entry = CatalogEntry::PutConsumerGroupIfAbsent(Box::new(group));
+        propose_catalog_entry_async(state, &entry).await?;
+    }
     Ok(())
 }

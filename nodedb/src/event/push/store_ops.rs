@@ -50,6 +50,7 @@ pub struct PushDeviceRow {
     pub user_id: String,
     pub fcm_token: String,
     pub platform: Option<String>,
+    pub updated_at_ms: i64,
     pub invalidated_at_ms: Option<i64>,
 }
 
@@ -139,6 +140,10 @@ pub fn parse_device_row(val: &Value) -> Option<PushDeviceRow> {
         Some(Value::String(s)) => Some(s.clone()),
         _ => None,
     };
+    let updated_at_ms = match map.get("updated_at_ms") {
+        Some(Value::Integer(ts)) => *ts,
+        _ => 0,
+    };
     let invalidated_at_ms = match map
         .get("invalidated_at_ms")
         .or_else(|| map.get("invalidated_at"))
@@ -152,6 +157,7 @@ pub fn parse_device_row(val: &Value) -> Option<PushDeviceRow> {
         user_id,
         fcm_token,
         platform,
+        updated_at_ms,
         invalidated_at_ms,
     })
 }

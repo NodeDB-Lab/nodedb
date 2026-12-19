@@ -31,4 +31,6 @@ pub enum PushError {
     ClientInit { detail: String },
     #[error("FCM outbound request refused by egress policy: {0}")]
     Egress(#[from] EgressError),
+    #[error("push storage operation failed: {detail}")]
+    Storage { detail: String },
 }

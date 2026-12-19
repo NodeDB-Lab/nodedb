@@ -129,12 +129,17 @@ pub(crate) fn validate_register_device(req: &RegisterDeviceRequest) -> Result<()
             ));
         }
     }
-    if let Some(ver) = req.app_version.as_deref()
-        && ver.len() > MAX_APP_VERSION_LEN
-    {
-        return Err(ApiError::BadRequest(format!(
-            "app_version length must be at most {MAX_APP_VERSION_LEN}"
-        )));
+    if let Some(ver) = req.app_version.as_deref() {
+        if ver.len() > MAX_APP_VERSION_LEN {
+            return Err(ApiError::BadRequest(format!(
+                "app_version length must be at most {MAX_APP_VERSION_LEN}"
+            )));
+        }
+        if ver.chars().any(char::is_control) {
+            return Err(ApiError::BadRequest(
+                "app_version must not contain control characters".into(),
+            ));
+        }
     }
     Ok(())
 }

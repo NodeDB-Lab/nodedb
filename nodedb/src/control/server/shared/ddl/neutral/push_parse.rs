@@ -19,12 +19,14 @@ pub(crate) struct CreatePushProviderCmd {
 pub(crate) struct ShowPushDevicesCmd {
     pub user_id: Option<String>,
     pub limit: usize,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShowPushDeliveriesCmd {
     pub status: Option<String>,
     pub limit: usize,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,16 +243,38 @@ fn parse_limit(rest: &str) -> Result<(usize, &str), DdlError> {
     Ok((val.min(MAX_PUSH_LIST_LIMIT), &s[end..]))
 }
 
-/// Parse `SHOW PUSH DEVICES [WHERE user_id = '...'] [LIMIT N]`.
+fn parse_limit_offset(mut rest: &str) -> Result<(usize, usize, &str), DdlError> {
+    let mut limit = DEFAULT_PUSH_LIST_LIMIT;
+    let mut offset = 0usize;
+    if let Some(after_limit) = strip_keyword(rest, "LIMIT") {
+        let (n, next) = parse_limit(after_limit)?;
+        limit = n;
+        rest = next;
+    }
+    if let Some(after_offset) = strip_keyword(rest, "OFFSET") {
+        let s = skip_leading_comments_and_ws(after_offset);
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        if end == 0 {
+            return Err(syntax_err("expected non-negative integer after OFFSET"));
+        }
+        offset = s[..end]
+            .parse()
+            .map_err(|_| syntax_err("invalid OFFSET value"))?;
+        rest = &s[end..];
+    }
+    Ok((limit, offset, rest))
+}
+
+/// Parse `SHOW PUSH DEVICES [WHERE user_id = '...'] [LIMIT N] [OFFSET M]`.
 pub(crate) fn parse_show_push_devices(sql: &str) -> Result<ShowPushDevicesCmd, DdlError> {
     let s = strip_stmt(sql);
     let mut rest = strip_keyword(s, "SHOW")
         .and_then(|r| strip_keyword(r, "PUSH"))
         .and_then(|r| strip_keyword(r, "DEVICES"))
-        .ok_or_else(|| syntax_err("syntax: SHOW PUSH DEVICES [WHERE user_id = '...'] [LIMIT N]"))?;
+        .ok_or_else(|| {
+            syntax_err("syntax: SHOW PUSH DEVICES [WHERE user_id = '...'] [LIMIT N] [OFFSET M]")
+        })?;
     let mut user_id = None;
-    let mut limit = DEFAULT_PUSH_LIST_LIMIT;
-
     if let Some(after_where) = strip_keyword(rest, "WHERE") {
         let after_col = strip_keyword(after_where, "USER_ID")
             .ok_or_else(|| syntax_err("SHOW PUSH DEVICES supports WHERE user_id = '...'"))?;
@@ -262,33 +286,29 @@ pub(crate) fn parse_show_push_devices(sql: &str) -> Result<ShowPushDevicesCmd, D
         user_id = Some(val);
         rest = next;
     }
-
-    if let Some(after_limit) = strip_keyword(rest, "LIMIT") {
-        let (n, next) = parse_limit(after_limit)?;
-        limit = n;
-        rest = next;
-    }
-
+    let (limit, offset, rest) = parse_limit_offset(rest)?;
     if !skip_leading_comments_and_ws(rest).is_empty() {
         return Err(syntax_err(
             "unexpected trailing tokens in SHOW PUSH DEVICES",
         ));
     }
-    Ok(ShowPushDevicesCmd { user_id, limit })
+    Ok(ShowPushDevicesCmd {
+        user_id,
+        limit,
+        offset,
+    })
 }
 
-/// Parse `SHOW PUSH DELIVERIES [WHERE status = '...'] [LIMIT N]`.
+/// Parse `SHOW PUSH DELIVERIES [WHERE status = '...'] [LIMIT N] [OFFSET M]`.
 pub(crate) fn parse_show_push_deliveries(sql: &str) -> Result<ShowPushDeliveriesCmd, DdlError> {
     let s = strip_stmt(sql);
     let mut rest = strip_keyword(s, "SHOW")
         .and_then(|r| strip_keyword(r, "PUSH"))
         .and_then(|r| strip_keyword(r, "DELIVERIES"))
         .ok_or_else(|| {
-            syntax_err("syntax: SHOW PUSH DELIVERIES [WHERE status = '...'] [LIMIT N]")
+            syntax_err("syntax: SHOW PUSH DELIVERIES [WHERE status = '...'] [LIMIT N] [OFFSET M]")
         })?;
     let mut status = None;
-    let mut limit = DEFAULT_PUSH_LIST_LIMIT;
-
     if let Some(after_where) = strip_keyword(rest, "WHERE") {
         let after_col = strip_keyword(after_where, "STATUS")
             .ok_or_else(|| syntax_err("SHOW PUSH DELIVERIES supports WHERE status = '...'"))?;
@@ -300,19 +320,17 @@ pub(crate) fn parse_show_push_deliveries(sql: &str) -> Result<ShowPushDeliveries
         status = Some(val);
         rest = next;
     }
-
-    if let Some(after_limit) = strip_keyword(rest, "LIMIT") {
-        let (n, next) = parse_limit(after_limit)?;
-        limit = n;
-        rest = next;
-    }
-
+    let (limit, offset, rest) = parse_limit_offset(rest)?;
     if !skip_leading_comments_and_ws(rest).is_empty() {
         return Err(syntax_err(
             "unexpected trailing tokens in SHOW PUSH DELIVERIES",
         ));
     }
-    Ok(ShowPushDeliveriesCmd { status, limit })
+    Ok(ShowPushDeliveriesCmd {
+        status,
+        limit,
+        offset,
+    })
 }
 
 /// Parse `TEST PUSH TO (USER|TOKEN) '...' TITLE '...' BODY '...' [DATA '...']`.
