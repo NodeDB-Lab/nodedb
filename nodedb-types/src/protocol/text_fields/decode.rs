@@ -332,6 +332,12 @@ impl<'a> zerompk::FromMessagePack<'a> for TextFields {
                 FID_EXPECTED_VERSION => {
                     out.expected_version = Some(reader.read_u64()?);
                 }
+                FID_AS_OF_MS => {
+                    out.as_of_ms = Some(reader.read_i64()?);
+                }
+                FID_VALID_AT_MS => {
+                    out.valid_at_ms = Some(reader.read_i64()?);
+                }
                 // A field ID the encoder never writes is a malformed frame.
                 unknown => {
                     return Err(zerompk::Error::UnknownKey(format!(
@@ -686,5 +692,17 @@ mod tests {
         };
         let decoded = roundtrip(&tf);
         assert_eq!(decoded.expected_version, Some(42));
+    }
+
+    #[test]
+    fn as_of_and_valid_at_ms_roundtrip() {
+        let tf = TextFields {
+            as_of_ms: Some(1_700_000_000_000),
+            valid_at_ms: Some(1_700_000_123_456),
+            ..Default::default()
+        };
+        let decoded = roundtrip(&tf);
+        assert_eq!(decoded.as_of_ms, Some(1_700_000_000_000));
+        assert_eq!(decoded.valid_at_ms, Some(1_700_000_123_456));
     }
 }

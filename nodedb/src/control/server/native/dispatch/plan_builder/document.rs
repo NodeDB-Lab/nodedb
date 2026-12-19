@@ -52,6 +52,58 @@ pub(crate) async fn build_point_get_versioned(
     build_point_get_inner(ctx, fields, collection, true).await
 }
 
+pub(crate) async fn build_point_get_as_of(
+    ctx: &DispatchCtx<'_>,
+    fields: &TextFields,
+    collection: &str,
+) -> crate::Result<PhysicalPlan> {
+    let doc_id = require_doc_id(fields)?;
+    let as_of_ms = fields.as_of_ms;
+    let valid_at_ms = fields.valid_at_ms;
+    let system_time = match as_of_ms {
+        Some(ms) => nodedb_types::SystemTimeScope::AsOf(ms),
+        None => nodedb_types::SystemTimeScope::Current,
+    };
+    let catalog = ctx.state.credentials.catalog();
+    let stored = catalog.get_collection(
+        ctx.database_id(),
+        ctx.identity.tenant_id.as_u64(),
+        collection,
+    )?;
+    if (as_of_ms.is_some() || valid_at_ms.is_some())
+        && !stored.as_ref().is_some_and(|c| c.bitemporal)
+    {
+        return Err(bad_req(format!(
+            "collection '{collection}' is not bitemporal; AS OF / valid-time reads require WITH (bitemporal=true)"
+        )));
+    }
+    match stored.as_ref().map(|c| &c.collection_type) {
+        Some(CollectionType::KeyValue(_)) => Err(bad_req(
+            "PointGetAsOf is not supported on key-value collections",
+        )),
+        Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => Err(bad_req(
+            "PointGetAsOf not supported on timeseries collections (use SQL SELECT with time range)",
+        )),
+        Some(CollectionType::Columnar(_)) => Err(bad_req(
+            "PointGetAsOf not supported on columnar collections (use SQL SELECT with filters)",
+        )),
+        Some(CollectionType::Document(_)) | None => {
+            let pk_bytes = doc_id.as_bytes().to_vec();
+            let surrogate = super::helpers::existing_surrogate(ctx, collection, &pk_bytes).await?;
+            Ok(PhysicalPlan::Document(DocumentOp::PointGet {
+                collection: QualifiedCollection::new(ctx.database_id(), collection),
+                document_id: doc_id,
+                surrogate,
+                pk_bytes,
+                rls_filters: Vec::new(),
+                system_time,
+                valid_at_ms,
+                include_version: false,
+            }))
+        }
+    }
+}
+
 async fn build_point_get_inner(
     ctx: &DispatchCtx<'_>,
     fields: &TextFields,

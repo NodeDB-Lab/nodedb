@@ -200,6 +200,33 @@ pub fn admit_compiled_write_image(
     }
 }
 
+/// Evaluate compiled write RLS filters directly against a decoded
+/// [`nodedb_types::Value`] image without re-encoding to MessagePack.
+/// Fails closed on `False`, `Unknown`, or evaluation errors.
+pub fn admit_compiled_write_value(
+    compiled: &[u8],
+    image: &nodedb_types::Value,
+    tenant_id: u64,
+    collection: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<()> {
+    if compiled.is_empty() {
+        return Ok(());
+    }
+    let filters: Vec<crate::bridge::scan_filter::ScanFilter> = zerompk::from_msgpack(compiled)
+        .map_err(|error| crate::Error::PlanError {
+            detail: format!("RLS write filter deserialization failed: {error}"),
+        })?;
+    if crate::bridge::scan_filter::ScanFilter::rls_admits_value(&filters, image, crs) {
+        Ok(())
+    } else {
+        Err(crate::Error::RejectedAuthz {
+            tenant_id: crate::types::TenantId::new(tenant_id),
+            resource: format!("RLS write policy on '{collection}' rejected the row"),
+        })
+    }
+}
+
 /// One compiled write policy judged against one document.
 struct CompiledWriteCheck<'a> {
     policy: &'a RlsPolicy,

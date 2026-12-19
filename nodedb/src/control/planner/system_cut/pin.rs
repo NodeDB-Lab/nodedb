@@ -18,7 +18,7 @@
 
 use nodedb_physical::physical_plan::{GraphReadScope, GraphSystemCut};
 use nodedb_physical::physical_task::PhysicalTask;
-use nodedb_types::SystemTimeScope;
+use nodedb_types::{DatabaseId, SystemTimeScope};
 
 use crate::control::read_cut::{StatementCap, mirror_cap, statement_cap};
 use crate::control::state::SharedState;
@@ -71,11 +71,37 @@ pub async fn pin_statement_cuts(
     Ok(pinning)
 }
 
+/// Pin every unpinned `AS OF SYSTEM TIME` cut in a single direct `plan` under
+/// one read cut of `state`. Takes no read cut when `plan` holds no unpinned cut.
+pub async fn pin_single_plan_cuts(
+    state: &SharedState,
+    database_id: DatabaseId,
+    plan: &mut nodedb_physical::physical_plan::PhysicalPlan,
+) -> crate::Result<CutPinning> {
+    let Some(latest_as_of_ms) = latest_unpinned_ms(plan) else {
+        return Ok(CutPinning::default());
+    };
+    let cap = match mirror_cap(state, database_id)? {
+        Some(cap) => cap,
+        None => statement_cap(state, latest_as_of_ms).await?,
+    };
+    let mut pinning = CutPinning::default();
+    for_each_cut_site(plan, &mut |site| {
+        pinning.capped |= pin_site(site, cap);
+    });
+    Ok(pinning)
+}
+
 /// Whether `tasks` hold an `AS OF SYSTEM TIME` cut no statement pinned yet.
 pub fn holds_unpinned_cut(tasks: &[PhysicalTask]) -> bool {
     tasks
         .iter()
         .any(|task| latest_unpinned_ms(&task.plan).is_some())
+}
+
+/// Whether a single direct `plan` holds an `AS OF SYSTEM TIME` cut not pinned yet.
+pub fn plan_holds_unpinned_cut(plan: &nodedb_physical::physical_plan::PhysicalPlan) -> bool {
+    latest_unpinned_ms(plan).is_some()
 }
 
 /// The latest millisecond of a cut in `plan` no statement pinned yet, or

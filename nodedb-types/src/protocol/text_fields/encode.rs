@@ -146,6 +146,8 @@ impl zerompk::ToMessagePack for TextFields {
         write_opt_field!(writer, FID_EDGE_ID, self.edge_id);
         write_opt_field!(writer, FID_REQUEST_AUTH, self.request_auth);
         write_opt_field!(writer, FID_EXPECTED_VERSION, self.expected_version);
+        write_opt_field!(writer, FID_AS_OF_MS, self.as_of_ms);
+        write_opt_field!(writer, FID_VALID_AT_MS, self.valid_at_ms);
 
         Ok(())
     }

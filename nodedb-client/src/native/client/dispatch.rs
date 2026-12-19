@@ -163,6 +163,17 @@ impl NodeDb for NativeClient {
             .await
     }
 
+    async fn document_get_as_of(
+        &self,
+        collection: &str,
+        id: &str,
+        as_of_ms: Option<i64>,
+        valid_time_ms: Option<i64>,
+    ) -> NodeDbResult<Option<Document>> {
+        self.document_get_as_of_impl(collection, id, as_of_ms, valid_time_ms)
+            .await
+    }
+
     async fn document_delete(&self, collection: &str, id: &str) -> NodeDbResult<()> {
         self.document_delete_impl(collection, id).await
     }

@@ -26,6 +26,9 @@ struct RecordedFrame {
     op: Option<OpCode>,
     request_auth: Option<String>,
     allowed_ids: Option<Vec<String>>,
+    as_of_ms: Option<i64>,
+    valid_at_ms: Option<i64>,
+    ttl_ms: Option<u64>,
 }
 
 struct MockState {
@@ -93,6 +96,9 @@ async fn spawn_recording_server() -> (String, Arc<MockState>) {
                             op: Some(req.op),
                             request_auth: fields.request_auth.clone(),
                             allowed_ids: fields.allowed_ids.clone(),
+                            as_of_ms: fields.as_of_ms,
+                            valid_at_ms: fields.valid_at_ms,
+                            ttl_ms: fields.ttl_ms,
                         });
 
                         if st.drop_next.swap(false, Ordering::SeqCst) {
@@ -283,4 +289,72 @@ async fn request_auth_error_preserves_socket_while_drop_discards_and_retries() {
         .await
         .expect("reconnect after drop");
     assert_eq!(state.accepts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn point_get_as_of_and_kv_point_rpcs_frame_request_auth_and_fields() {
+    let (addr, state) = spawn_recording_server().await;
+    let client = NativeClient::new(PoolConfig::new(
+        &addr,
+        AuthMethod::Password {
+            username: "pool".into(),
+            password: "secret".into(),
+        },
+    ));
+    let jwt = "actor.jwt.641";
+
+    let _ = client
+        .document_get_as_of_with_request_auth(
+            "bi_docs",
+            "d1",
+            Some(1_700_000_000_000),
+            Some(1_700_000_050_000),
+            Some(jwt),
+        )
+        .await
+        .expect("document_get_as_of");
+
+    let _ = client
+        .kv_get_with_request_auth("kv_coll", "k1", Some(jwt))
+        .await
+        .expect("kv_get");
+
+    let mut map = HashMap::new();
+    map.insert(
+        "owner".to_string(),
+        nodedb_types::Value::String("alice".into()),
+    );
+    client
+        .kv_put_with_request_auth(
+            "kv_coll",
+            "k1",
+            nodedb_types::Value::Object(map),
+            Some(5_000),
+            Some(jwt),
+        )
+        .await
+        .expect("kv_put");
+
+    client
+        .kv_del_with_request_auth("kv_coll", "k1", Some(jwt))
+        .await
+        .expect("kv_del");
+
+    let frames = state.frames.lock().await;
+    assert_eq!(frames.len(), 4);
+
+    assert_eq!(frames[0].op, Some(OpCode::PointGetAsOf));
+    assert_eq!(frames[0].request_auth.as_deref(), Some(jwt));
+    assert_eq!(frames[0].as_of_ms, Some(1_700_000_000_000));
+    assert_eq!(frames[0].valid_at_ms, Some(1_700_000_050_000));
+
+    assert_eq!(frames[1].op, Some(OpCode::KvGet));
+    assert_eq!(frames[1].request_auth.as_deref(), Some(jwt));
+
+    assert_eq!(frames[2].op, Some(OpCode::KvPut));
+    assert_eq!(frames[2].request_auth.as_deref(), Some(jwt));
+    assert_eq!(frames[2].ttl_ms, Some(5_000));
+
+    assert_eq!(frames[3].op, Some(OpCode::KvDel));
+    assert_eq!(frames[3].request_auth.as_deref(), Some(jwt));
 }

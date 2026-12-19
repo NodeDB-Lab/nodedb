@@ -47,6 +47,48 @@ impl NativeClient {
             .await
     }
 
+    /// Get a document at an optional system-time (`as_of_ms`) and/or valid-time (`valid_time_ms`)
+    /// with an optional per-request actor JWT (`FID_REQUEST_AUTH = 99`).
+    pub async fn document_get_as_of_with_request_auth(
+        &self,
+        collection: &str,
+        id: &str,
+        as_of_ms: Option<i64>,
+        valid_time_ms: Option<i64>,
+        request_auth: Option<&str>,
+    ) -> NodeDbResult<Option<Document>> {
+        with_pooled_conn_request_auth!(self, request_auth.is_some(), |conn| {
+            match conn
+                .send(
+                    OpCode::PointGetAsOf,
+                    TextFields {
+                        collection: Some(collection.to_string()),
+                        document_id: Some(id.to_string()),
+                        as_of_ms,
+                        valid_at_ms: valid_time_ms,
+                        request_auth: request_auth.map(str::to_string),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(resp) => point_get_response_to_document(collection, id, resp),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
+    pub(super) async fn document_get_as_of_impl(
+        &self,
+        collection: &str,
+        id: &str,
+        as_of_ms: Option<i64>,
+        valid_time_ms: Option<i64>,
+    ) -> NodeDbResult<Option<Document>> {
+        self.document_get_as_of_with_request_auth(collection, id, as_of_ms, valid_time_ms, None)
+            .await
+    }
+
     /// Get a document and its version by id with an optional per-request actor JWT (`FID_REQUEST_AUTH = 99`).
     pub async fn document_get_with_version_and_request_auth(
         &self,
