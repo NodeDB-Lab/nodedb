@@ -11,14 +11,19 @@
 //! runs that default for an omitted option. A phrase query (`"..."`) takes no
 //! option on the server, so a default-params phrase search renders none.
 
+#[cfg(any(feature = "remote", test))]
 use std::collections::HashSet;
 
+#[cfg(any(feature = "remote", test))]
 use nodedb_types::text_search::TextSearchParams;
 
 use crate::row_decode::HitSource;
+#[cfg(any(feature = "remote", test))]
 use crate::row_decode::search_hit::ID_COLUMN;
+#[cfg(any(feature = "remote", test))]
 use crate::sql_escape::{quote_identifier, quote_string_literal};
 
+#[cfg(any(feature = "remote", test))]
 use super::key_filter::key_in_list;
 
 /// Output column holding the BM25 score.
@@ -34,6 +39,7 @@ pub(crate) fn text_hit_source(collection: &str) -> HitSource<'_> {
 }
 
 /// One text search request.
+#[cfg(any(feature = "remote", test))]
 pub(crate) struct TextSearchRequest<'a> {
     pub collection: &'a str,
     /// The indexed field. Empty searches the whole-document index.
@@ -46,6 +52,7 @@ pub(crate) struct TextSearchRequest<'a> {
 }
 
 /// The search statement. Every user string is a quoted literal or identifier.
+#[cfg(any(feature = "remote", test))]
 pub(crate) fn text_search_sql(request: &TextSearchRequest<'_>) -> String {
     let target = text_search_target(request.field);
     let q = quote_string_literal(request.query);
@@ -65,6 +72,7 @@ pub(crate) fn text_search_sql(request: &TextSearchRequest<'_>) -> String {
 
 /// The named options of `params` that differ from the default, each led by
 /// `, `. Empty when `params` is the default.
+#[cfg(any(feature = "remote", test))]
 fn text_search_options(params: &TextSearchParams) -> String {
     let defaults = TextSearchParams::default();
     let mut options = String::new();
@@ -79,6 +87,7 @@ fn text_search_options(params: &TextSearchParams) -> String {
 
 /// The first argument of `text_match` / `bm25_score`: the quoted column, or
 /// `*` (the whole-document index) when `field` is empty.
+#[cfg(any(feature = "remote", test))]
 fn text_search_target(field: &str) -> String {
     if field.is_empty() {
         "*".to_string()

@@ -39,15 +39,27 @@ impl NativeTestServer {
     /// Spawn a single-core NodeDB server with the native listener bound to
     /// an ephemeral `127.0.0.1` port (trust-mode auth).
     pub async fn start() -> Self {
-        Self::start_with_auth_mode(AuthMode::Trust).await
+        Self::start_with_auth_mode_and_jwks(AuthMode::Trust, None).await
     }
 
     /// Spawn a single-core server that requires an explicit native Auth frame.
     pub async fn start_authenticated() -> Self {
-        Self::start_with_auth_mode(AuthMode::Password).await
+        Self::start_with_auth_mode_and_jwks(AuthMode::Password, None).await
     }
 
-    async fn start_with_auth_mode(auth_mode: AuthMode) -> Self {
+    /// Spawn a single-core server that requires an explicit native Auth frame
+    /// and installs `registry` on `SharedState::jwks_registry` before the
+    /// native TCP listener starts.
+    pub async fn start_with_jwks(
+        registry: Arc<nodedb::control::security::jwks::registry::JwksRegistry>,
+    ) -> Self {
+        Self::start_with_auth_mode_and_jwks(AuthMode::Password, Some(registry)).await
+    }
+
+    async fn start_with_auth_mode_and_jwks(
+        auth_mode: AuthMode,
+        jwks_registry: Option<Arc<nodedb::control::security::jwks::registry::JwksRegistry>>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let wal_path = dir.path().join("test.wal");
         let wal = Arc::new(WalManager::open_for_testing(&wal_path).expect("open wal"));
@@ -99,6 +111,7 @@ impl NativeTestServer {
                 local_root: Some(backup_root),
                 ..Default::default()
             }));
+            state.jwks_registry = jwks_registry;
         }
         // The same gateway install production boot runs.
         nodedb::bootstrap::state_wiring::install_gateway(&shared).expect("install gateway");
