@@ -13,10 +13,9 @@ use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
-use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
-use super::create::emit_function_put;
+use super::create::{emit_function_put, function_exists, function_taken, propose_function};
 use super::parse::{find_matching_paren, parse_parameters, validate_identifier};
 
 /// Handle `CREATE [OR REPLACE] AGGREGATE FUNCTION <name>(<input_type>)
@@ -32,15 +31,8 @@ pub async fn create_wasm_aggregate(
     let parsed = parse_aggregate_create(sql)?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    let catalog = state.credentials.catalog();
-
-    if !parsed.or_replace
-        && let Ok(Some(_)) = catalog.get_function_in_database(database_id, tenant_id, &parsed.name)
-    {
-        return Err(DdlError::new(
-            "42723",
-            format!("function '{}' already exists", parsed.name),
-        ));
+    if !parsed.or_replace && function_exists(state, database_id, tenant_id, &parsed.name)? {
+        return Err(function_taken(&parsed.name));
     }
 
     // Decode base64 binary.
@@ -92,8 +84,7 @@ pub async fn create_wasm_aggregate(
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
 
-    let entry = crate::control::catalog_entry::CatalogEntry::PutFunction(Box::new(stored.clone()));
-    propose_and_apply_async(state, &entry).await?;
+    propose_function(state, database_id, &stored, parsed.or_replace).await?;
     emit_function_put(state, &stored);
 
     state.audit_record(

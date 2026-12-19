@@ -11,7 +11,6 @@ use nodedb_sql::ddl_ast::statement::RedactionRuleSpec;
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::catalog_entry::incarnation::RowKey;
 use crate::control::catalog_overlay::exists_in_block;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::planner::sql_plan_convert::convert::db_qualified;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredRedactionPolicy;
@@ -23,6 +22,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::create_propose::{Created, propose_if_free};
 use super::scope::{authorize_redaction_scope, reject_array_collection, status};
 
 /// Parsed `CREATE REDACTION POLICY` request. Fields mirror the typed
@@ -118,27 +118,33 @@ pub async fn create_redaction_policy(
     let rules = compile_rules(rules)?;
     let rule_count = rules.len();
 
-    // Pre-check the duplicate so the proposing node fails fast with a clean
-    // SQLSTATE instead of going through raft only to be a silent overwrite.
-    if exists_in_block(
-        &RowKey::RedactionPolicy(tenant_id, &qualified_collection, for_role),
-        state
-            .redaction
-            .policy_exists(tenant_id, &qualified_collection, for_role),
-    ) {
+    // The same check runs again under the DDL preparation lock, so two
+    // concurrent creates of one policy cannot both commit.
+    let duplicate = || {
         if if_not_exists {
             return Ok(status("CREATE REDACTION POLICY"));
         }
-        return Err(DdlError::new(
+        Err(DdlError::new(
             "42710",
             format!("a redaction policy already exists on '{collection}' for role '{for_role}'"),
-        ));
+        ))
+    };
+    let policy_exists = |state: &SharedState| {
+        exists_in_block(
+            &RowKey::RedactionPolicy(tenant_id, &qualified_collection, for_role),
+            state
+                .redaction
+                .policy_exists(tenant_id, &qualified_collection, for_role),
+        )
+    };
+    if policy_exists(state) {
+        return duplicate();
     }
 
     let policy = RedactionPolicy {
         name: name.to_string(),
         tenant_id,
-        collection: qualified_collection,
+        collection: qualified_collection.clone(),
         display_collection: collection.to_string(),
         for_role: for_role.to_string(),
         rules,
@@ -148,9 +154,9 @@ pub async fn create_redaction_policy(
         .map_err(|e| DdlError::from_error_in_context("redaction serialize", &e))?;
 
     let entry = CatalogEntry::PutRedactionPolicy(Box::new(stored.clone()));
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    if propose_if_free(state, entry, || Ok(policy_exists(state))).await? == Created::Taken {
+        return duplicate();
+    }
 
     state.audit_record(
         AuditEvent::AdminAction,

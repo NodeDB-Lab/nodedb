@@ -8,6 +8,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::create_propose::{Created, propose_if_free};
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -70,9 +71,18 @@ pub async fn create_synonym_group(
     // The apply registers the group and installs it in every core's FTS
     // backend in post-apply. A buffered group registers nothing until COMMIT.
     let entry = crate::control::catalog_entry::CatalogEntry::PutSynonymGroup(Box::new(stored));
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    let created = propose_if_free(state, entry, || {
+        Ok(state
+            .synonym_registry
+            .exists(database_id_u64, tenant_id_u64, name))
+    })
+    .await?;
+    if created == Created::Taken {
+        return Err(err(
+            "42710",
+            format!("synonym group '{name}' already exists"),
+        ));
+    }
 
     Ok(vec![DdlResult::Status {
         command: "CREATE SYNONYM GROUP".to_string(),

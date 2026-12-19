@@ -23,9 +23,9 @@ use crate::event::cdc::stream_def::{
 use crate::event::webhook::WebhookConfig;
 use crate::types::DatabaseId;
 
-use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
+use super::super::create_propose::{Created, propose_if_free};
 
 /// Handle `CREATE CHANGE STREAM <name> ON <collection> [WITH (...)]`
 ///
@@ -44,22 +44,25 @@ pub async fn create_change_stream(
     let tenant_id = identity.tenant_id.as_u64();
     let catalog = state.credentials.catalog();
 
-    // This block's own CREATE and DROP count.
-    let committed = catalog
-        .get_change_stream(database_id, tenant_id, name)
-        .map_err(|e| DdlError::from_error_in_context("read change stream", &e))?
-        .is_some();
-    if exists_in_block(
-        &RowKey::ChangeStream(database_id.as_u64(), tenant_id, name),
-        committed,
-    ) {
+    // The check runs again under the DDL preparation lock, so two concurrent
+    // creates of one stream cannot both commit. A catalog-read fault stops the
+    // create: it must not pass as "no stream".
+    let duplicate = || DdlError::new("42710", format!("change stream '{name}' already exists"));
+    let stream_exists = || -> Result<bool, DdlError> {
+        let committed = catalog
+            .get_change_stream(database_id, tenant_id, name)
+            .map_err(|e| DdlError::from_error(&e))?
+            .is_some();
+        Ok(exists_in_block(
+            &RowKey::ChangeStream(database_id.as_u64(), tenant_id, name),
+            committed,
+        ))
+    };
+    if stream_exists()? {
         if if_not_exists {
             return Ok(status("CREATE CHANGE STREAM"));
         }
-        return Err(DdlError::new(
-            "42710",
-            format!("change stream '{name}' already exists"),
-        ));
+        return Err(duplicate());
     }
 
     if state.event_plane_budget.should_reject_new_streams() {
@@ -181,7 +184,12 @@ pub async fn create_change_stream(
     }
 
     let entry = crate::control::catalog_entry::CatalogEntry::PutChangeStream(Box::new(def));
-    let outcome = propose_and_apply_async(state, &entry).await?;
+    let Created::Proposed(outcome) = propose_if_free(state, entry, stream_exists).await? else {
+        if if_not_exists {
+            return Ok(status("CREATE CHANGE STREAM"));
+        }
+        return Err(duplicate());
+    };
 
     // Inside a block no stream exists yet, and one of the same name can still
     // be live. The managers' reconcilers start the tasks once COMMIT registers

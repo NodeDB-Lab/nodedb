@@ -18,6 +18,7 @@ use crate::event::alert::types::{AlertCondition, AlertDef, CompareOp, NotifyTarg
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::super::sql_parse::resolve_name_token;
 use super::super::auth_support::{require_tenant_admin, status};
+use super::super::create_propose::{Created, propose_if_free};
 
 /// CRDT collection name for alert rule sync between Origin and Lite.
 const ALERT_RULES_CRDT_COLLECTION: &str =
@@ -86,15 +87,20 @@ pub async fn create_alert(
         ));
     }
 
-    // Check for duplicate alert name. This block's own CREATE and DROP count.
-    if exists_in_block(
-        &RowKey::AlertRule(database_id.as_u64(), tenant_id, name),
-        state
-            .alert_registry
-            .get(database_id.as_u64(), tenant_id, name)
-            .is_some(),
-    ) {
-        return Err(err("42710", format!("alert '{name}' already exists")));
+    // The duplicate check runs again under the DDL preparation lock, so two
+    // concurrent creates of one alert cannot both commit.
+    let duplicate = || err("42710", format!("alert '{name}' already exists"));
+    let alert_exists = || {
+        exists_in_block(
+            &RowKey::AlertRule(database_id.as_u64(), tenant_id, name),
+            state
+                .alert_registry
+                .get(database_id.as_u64(), tenant_id, name)
+                .is_some(),
+        )
+    };
+    if alert_exists() {
+        return Err(duplicate());
     }
 
     // Parse condition from raw string.
@@ -144,7 +150,10 @@ pub async fn create_alert(
     };
 
     // Replicate the row and the registry install to every node.
-    super::replicate::propose_put(state, &def).await?;
+    let entry = crate::control::catalog_entry::CatalogEntry::PutAlertRule(Box::new(def.clone()));
+    if propose_if_free(state, entry, || Ok(alert_exists())).await? == Created::Taken {
+        return Err(duplicate());
+    }
 
     // Definition notice for the tenant admins' Lite sessions. Handler-scoped:
     // the apply path runs on every node, so emitting there duplicates it.
