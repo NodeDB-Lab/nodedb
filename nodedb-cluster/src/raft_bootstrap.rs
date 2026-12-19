@@ -69,12 +69,6 @@ fn sync_parent(path: &Path) -> crate::Result<()> {
 
 struct StagingCleanup(Option<PathBuf>);
 
-impl StagingCleanup {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
@@ -88,7 +82,7 @@ fn install_staged_log(
     target: &Path,
     start: &GroupLogStart<'_>,
 ) -> crate::Result<()> {
-    let mut cleanup = StagingCleanup(Some(staging.to_path_buf()));
+    let cleanup = StagingCleanup(Some(staging.to_path_buf()));
     let hard_state = HardState {
         current_term: start.current_term,
         voted_for: 0,
@@ -110,9 +104,17 @@ fn install_staged_log(
         let mut storage = RedbLogStorage::open(staging)?;
         storage.commit_ops(&ops)?;
     }
-    std::fs::rename(staging, target)
-        .map_err(|e| refuse(target, format!("rename staged log: {e}")))?;
-    cleanup.disarm();
+    // `hard_link` fails when the target exists, where `rename` replaces it, so
+    // a log another writer created after the caller's check is never
+    // overwritten. Dropping the guard removes the staging link.
+    std::fs::hard_link(staging, target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            refuse(target, "a log already exists there".into())
+        } else {
+            refuse(target, format!("publish staged log: {e}"))
+        }
+    })?;
+    drop(cleanup);
     sync_parent(target)
 }
 
@@ -255,6 +257,23 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["group-0.redb"]);
+    }
+
+    #[test]
+    fn a_log_created_after_the_existence_check_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft_dir = dir.path().join("raft");
+        std::fs::create_dir_all(&raft_dir).unwrap();
+
+        // Another writer creates the target between `start_group_log`'s check
+        // and the publish. `rename` replaced it; the publish refuses instead.
+        let target = raft_dir.join("group-2.redb");
+        std::fs::write(&target, b"another writer's log").unwrap();
+        let staging = staging_log_path(&target).unwrap();
+        let err = install_staged_log(&staging, &target, &start(&[], 3)).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"another writer's log");
+        assert!(!staging.exists(), "staging file must be removed on refusal");
     }
 
     #[test]
