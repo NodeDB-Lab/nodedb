@@ -346,6 +346,13 @@ mod delegation_tests {
     }
 
     #[test]
+    fn reads_scopes_written_without_a_space_after_the_comma() {
+        let tokens = parts("DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 'x','y' EXPIRES 1h");
+        let parsed = parse_delegation(&tokens).unwrap();
+        assert_eq!(parsed.scopes, vec!["x", "y"]);
+    }
+
+    #[test]
     fn refuses_malformed_statements() {
         for statement in [
             "DELEGATE AUTH USER 'b' AS 'x' 'y' 'a' SCOPES 's'",
