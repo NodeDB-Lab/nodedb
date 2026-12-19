@@ -261,6 +261,7 @@ mod transaction_batch_cross_shard;
 mod trigger_batching;
 mod trigger_dlq_describe;
 mod trigger_execution;
+mod two_party_gate_record;
 mod vector_index_post_apply_dispatch;
 mod vector_index_prefilter;
 mod vector_metadata_replication_apply;
