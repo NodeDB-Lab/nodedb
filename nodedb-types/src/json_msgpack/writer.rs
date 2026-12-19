@@ -415,16 +415,19 @@ mod tests {
                 id: "u1".into(),
             },
         ];
-        for v in &lossy {
-            assert!(!plain_msgpack_keeps_type(v), "expected false for {v:?}");
+        for (index, v) in lossy.iter().enumerate() {
+            assert!(
+                !plain_msgpack_keeps_type(v),
+                "lossy variant #{index} must not keep its type"
+            );
             assert!(
                 !plain_msgpack_keeps_type(&crate::Value::Array(vec![v.clone()])),
-                "expected false for Array wrapping {v:?}"
+                "lossy variant #{index} must not keep its type inside an Array"
             );
             let obj = crate::Value::Object([("k".to_string(), v.clone())].into());
             assert!(
                 !plain_msgpack_keeps_type(&obj),
-                "expected false for Object wrapping {v:?}"
+                "lossy variant #{index} must not keep its type inside an Object"
             );
         }
     }
@@ -448,7 +451,10 @@ mod tests {
             crate::Value::Geometry(geom),
         ];
         for v in &lossless {
-            assert!(plain_msgpack_keeps_type(v), "expected true for {v:?}");
+            assert!(
+                plain_msgpack_keeps_type(v),
+                "lossless variant must keep its type"
+            );
         }
         let nested = crate::Value::Object(
             [("arr".to_string(), crate::Value::Array(lossless.to_vec()))].into(),
