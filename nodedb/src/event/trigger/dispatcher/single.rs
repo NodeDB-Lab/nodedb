@@ -51,7 +51,8 @@ fn trigger_target(event: &WriteEvent) -> Option<(TriggerExecutionMode, &str)> {
         EventSource::Trigger
         | EventSource::RaftFollower
         | EventSource::CrdtSync
-        | EventSource::Restore => return None,
+        | EventSource::Restore
+        | EventSource::InternalSink => return None,
     };
     let collection =
         event.routed_collection(crate::event::unrouted::UnroutedConsumer::TriggerDispatcher)?;
@@ -99,7 +100,8 @@ fn dispatch_modes(source: EventSource) -> &'static [TriggerExecutionMode] {
         EventSource::Trigger
         | EventSource::RaftFollower
         | EventSource::CrdtSync
-        | EventSource::Restore => &[],
+        | EventSource::Restore
+        | EventSource::InternalSink => &[],
     }
 }
 

@@ -4,7 +4,7 @@
 //! constructor build their differing inputs and call [`SharedState::assemble`].
 
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::control::security::tenant::{TenantIsolation, TenantQuota};
 use crate::control::server::sync::dlq::{DlqConfig, SyncDlq};
@@ -405,6 +405,7 @@ impl SharedState {
             ),
             push_providers: Arc::new(crate::event::push::PushProviderRegistry::new()),
             fcm_oauth_cache: Arc::new(crate::event::push::FcmOAuthCache::new()),
+            push_queues: OnceLock::new(),
             shutdown,
             loop_registry,
             data_plane_drain: crate::control::shutdown::DataPlaneDrain::new(),

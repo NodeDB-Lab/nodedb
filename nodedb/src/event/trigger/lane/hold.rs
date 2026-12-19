@@ -46,7 +46,8 @@ fn fires_actions(event: &WriteEvent) -> bool {
         EventSource::Trigger
         | EventSource::RaftFollower
         | EventSource::CrdtSync
-        | EventSource::Restore => false,
+        | EventSource::Restore
+        | EventSource::InternalSink => false,
     }
 }
 

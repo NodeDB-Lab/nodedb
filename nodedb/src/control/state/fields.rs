@@ -495,4 +495,6 @@ pub struct SharedState {
     pub push_providers: Arc<crate::event::push::PushProviderRegistry>,
     /// Per-`(DatabaseId, tenant_id)` Google OAuth2 access token cache for FCM.
     pub fcm_oauth_cache: Arc<crate::event::push::FcmOAuthCache>,
+    /// Redb-backed push retry queue and dead-letter queue (opened at Event Plane boot).
+    pub push_queues: OnceLock<Arc<crate::event::push::PushQueues>>,
 }

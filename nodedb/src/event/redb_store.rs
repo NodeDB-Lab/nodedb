@@ -129,6 +129,26 @@ where
         txn.commit().map_err(|e| self.err("commit", e))
     }
 
+    /// Remove all `keys` in one transaction.
+    pub fn remove_keys(&self, keys: &[u64]) -> crate::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| self.err("begin_write", e))?;
+        {
+            let mut table = txn
+                .open_table(self.table)
+                .map_err(|e| self.err("open_table", e))?;
+            for key in keys {
+                table.remove(*key).map_err(|e| self.err("remove", e))?;
+            }
+        }
+        txn.commit().map_err(|e| self.err("commit", e))
+    }
+
     fn err(&self, step: &str, e: impl std::fmt::Display) -> crate::Error {
         crate::Error::Storage {
             engine: EVENT_PLANE_DIR.into(),
