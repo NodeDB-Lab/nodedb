@@ -26,10 +26,8 @@ impl GovernorConfig {
                 ceiling: self.global_ceiling,
                 requested: 0,
             }),
-            None => Err(MemError::GlobalCeilingExceeded {
-                allocated: usize::MAX,
+            None => Err(MemError::EngineLimitsOverflow {
                 ceiling: self.global_ceiling,
-                requested: 0,
             }),
         }
     }
@@ -57,7 +55,7 @@ mod tests {
         };
         assert!(matches!(
             MemoryGovernor::new(uniform_cfg),
-            Err(MemError::GlobalCeilingExceeded { .. })
+            Err(MemError::EngineLimitsOverflow { ceiling: 100 })
         ));
 
         let max_ceiling_cfg = GovernorConfig {
@@ -68,7 +66,9 @@ mod tests {
         };
         assert!(matches!(
             MemoryGovernor::new(max_ceiling_cfg),
-            Err(MemError::GlobalCeilingExceeded { .. })
+            Err(MemError::EngineLimitsOverflow {
+                ceiling: usize::MAX
+            })
         ));
     }
 }

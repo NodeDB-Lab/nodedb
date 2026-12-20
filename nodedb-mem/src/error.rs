@@ -55,6 +55,11 @@ pub enum MemError {
         limit: usize,
     },
 
+    /// The engine limits add up to more than `usize::MAX`, so no total
+    /// exists to compare with the ceiling.
+    #[error("engine memory limits overflow usize when added: global ceiling is {ceiling} bytes")]
+    EngineLimitsOverflow { ceiling: usize },
+
     /// jemalloc introspection error.
     #[error("jemalloc error: {0}")]
     Jemalloc(String),
