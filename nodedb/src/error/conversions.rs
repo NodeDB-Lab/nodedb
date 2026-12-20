@@ -83,12 +83,21 @@ impl From<crate::engine::kv::KvIdentityConflict> for Error {
     }
 }
 
+impl From<crate::engine::kv::KvMemoryQuotaExceeded> for Error {
+    fn from(_e: crate::engine::kv::KvMemoryQuotaExceeded) -> Self {
+        Error::Backpressure {
+            engine: nodedb_mem::EngineId::Kv,
+        }
+    }
+}
+
 impl From<crate::engine::kv::KvWriteRefusal> for Error {
     fn from(e: crate::engine::kv::KvWriteRefusal) -> Self {
         match e {
             crate::engine::kv::KvWriteRefusal::Unbound(e) => e.into(),
             crate::engine::kv::KvWriteRefusal::RowTooLarge(e) => e.into(),
             crate::engine::kv::KvWriteRefusal::IdentityConflict(e) => e.into(),
+            crate::engine::kv::KvWriteRefusal::MemoryQuotaExceeded(e) => e.into(),
         }
     }
 }

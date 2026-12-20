@@ -55,6 +55,7 @@ pub(in crate::data::executor) fn atomic_error_code(
         AtomicError::Unbound(error) => error.into(),
         AtomicError::RowTooLarge(error) => error.into(),
         AtomicError::Identity(error) => error.into(),
+        AtomicError::MemoryQuotaExceeded(error) => error.into(),
     }
 }
 

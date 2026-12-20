@@ -40,4 +40,4 @@ pub use engine_sorted::SortedIndexRangeParams;
 pub use engine_stats::{ExpiredKey, KvStats};
 pub use engine_write::{KvPutParams, KvRewriteParams, UnboundKvWrite};
 pub use scan::KvScanParams;
-pub use write_refusal::{KvRowTooLarge, KvWriteRefusal};
+pub use write_refusal::{KvMemoryQuotaExceeded, KvRowTooLarge, KvWriteRefusal};

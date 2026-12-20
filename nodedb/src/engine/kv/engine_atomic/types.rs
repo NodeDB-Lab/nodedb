@@ -7,7 +7,7 @@ use nodedb_physical::kv_atomic::AtomicComputeError;
 use nodedb_physical::physical_plan::KvCounterShape;
 
 use super::super::engine_write::UnboundKvWrite;
-use super::super::write_refusal::KvRowTooLarge;
+use super::super::write_refusal::{KvMemoryQuotaExceeded, KvRowTooLarge};
 
 /// Result of a compare-and-swap operation.
 pub struct CasResult {
@@ -85,6 +85,15 @@ pub enum AtomicError {
     /// The table key already names another tenant's, database's, or
     /// collection's table, so nothing was written.
     Identity(super::super::engine::KvIdentityConflict),
+    /// The memory governor denied the new table's pre-allocation reservation,
+    /// so nothing was written.
+    MemoryQuotaExceeded(KvMemoryQuotaExceeded),
+}
+
+impl From<KvMemoryQuotaExceeded> for AtomicError {
+    fn from(error: KvMemoryQuotaExceeded) -> Self {
+        Self::MemoryQuotaExceeded(error)
+    }
 }
 
 impl From<super::super::engine::KvIdentityConflict> for AtomicError {

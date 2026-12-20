@@ -111,20 +111,22 @@ impl CoreLoop {
         let pk_column = self
             .kv_row_shape_of(database_id, tenant_id, &collection)
             .declared_pk;
-        let result = self.kv_engine.cas(
-            AtomicKeyCtx {
-                database_id,
-                tenant_id,
-                collection: &collection,
-                key: &key,
-                now_ms,
-                surrogate: nodedb_types::Surrogate::new(surrogate),
-            },
-            &expected,
-            &new_value,
-            &gate,
-            pk_column.as_deref(),
-        );
+        let result = self.kv_engine.without_table_quota(|kv| {
+            kv.cas(
+                AtomicKeyCtx {
+                    database_id,
+                    tenant_id,
+                    collection: &collection,
+                    key: &key,
+                    now_ms,
+                    surrogate: nodedb_types::Surrogate::new(surrogate),
+                },
+                &expected,
+                &new_value,
+                &gate,
+                pk_column.as_deref(),
+            )
+        });
         let swapped = match result {
             Ok(result) => result.success(),
             Err(error) => {
@@ -190,20 +192,22 @@ impl CoreLoop {
         let pk_column = self
             .kv_row_shape_of(database_id, tenant_id, &collection)
             .declared_pk;
-        match self.kv_engine.incr_float(
-            AtomicKeyCtx {
-                database_id,
-                tenant_id,
-                collection: &collection,
-                key: &key,
-                now_ms,
-                surrogate: nodedb_types::Surrogate::new(surrogate),
-            },
-            &delta,
-            &shape,
-            &gate,
-            pk_column.as_deref(),
-        ) {
+        match self.kv_engine.without_table_quota(|kv| {
+            kv.incr_float(
+                AtomicKeyCtx {
+                    database_id,
+                    tenant_id,
+                    collection: &collection,
+                    key: &key,
+                    now_ms,
+                    surrogate: nodedb_types::Surrogate::new(surrogate),
+                },
+                &delta,
+                &shape,
+                &gate,
+                pk_column.as_deref(),
+            )
+        }) {
             Ok(_) => {
                 self.sync_kv_key_search_replay(
                     KvSearchTarget::new(database_id, tenant_id, &collection),
@@ -310,6 +314,15 @@ impl CoreLoop {
                 );
                 Some(0)
             }
+            Err(AtomicError::MemoryQuotaExceeded(error)) => {
+                self.replay_record_unapplied(
+                    "kv",
+                    "incr_float_quota",
+                    record_lsn,
+                    &error.to_string(),
+                );
+                Some(0)
+            }
         }
     }
 
@@ -346,19 +359,21 @@ impl CoreLoop {
         let pk_column = self
             .kv_row_shape_of(database_id, tenant_id, &collection)
             .declared_pk;
-        let result = self.kv_engine.getset(
-            AtomicKeyCtx {
-                database_id,
-                tenant_id,
-                collection: &collection,
-                key: &key,
-                now_ms,
-                surrogate: nodedb_types::Surrogate::new(surrogate),
-            },
-            &new_value,
-            &gate,
-            pk_column.as_deref(),
-        );
+        let result = self.kv_engine.without_table_quota(|kv| {
+            kv.getset(
+                AtomicKeyCtx {
+                    database_id,
+                    tenant_id,
+                    collection: &collection,
+                    key: &key,
+                    now_ms,
+                    surrogate: nodedb_types::Surrogate::new(surrogate),
+                },
+                &new_value,
+                &gate,
+                pk_column.as_deref(),
+            )
+        });
         if let Err(error) = result {
             self.replay_swap_error("getset", &collection, &key, record_lsn, error);
             return Some(0);
@@ -419,6 +434,10 @@ impl CoreLoop {
             }
             AtomicError::Identity(error) => {
                 self.replay_record_unapplied("kv", "swap_identity", record_lsn, &error.to_string());
+                return;
+            }
+            AtomicError::MemoryQuotaExceeded(error) => {
+                self.replay_record_unapplied("kv", "swap_quota", record_lsn, &error.to_string());
                 return;
             }
         };

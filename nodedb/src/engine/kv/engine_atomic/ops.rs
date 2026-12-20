@@ -15,7 +15,7 @@ use super::super::engine_helpers::{expiry_key, table_key};
 use super::super::engine_write::require_bound;
 use super::super::entry::NO_EXPIRY;
 use super::super::hash_table::KvHashTable;
-use super::super::write_refusal::KvRowTooLarge;
+use super::super::write_refusal::{KvRowTooLarge, KvWriteRefusal};
 use super::types::{
     AtomicError, AtomicImageGate, AtomicKeyCtx, CasResult, GetSetResult, IncrStep, Incremented,
     gated,
@@ -236,6 +236,10 @@ impl KvEngine {
         tkey: u64,
         ctx: &AtomicKeyCtx<'_>,
     ) -> Result<&mut KvHashTable, AtomicError> {
+        self.check_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
+        if !self.bypass_quota() {
+            self.reserve_new_table_memory(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
+        }
         self.register_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
         let default_capacity = self.default_capacity;
         let load_factor_threshold = self.load_factor_threshold;
@@ -337,7 +341,14 @@ impl KvEngine {
         // Write the value, bumping this table's write epoch — the single
         // chokepoint the aggregate result cache reads to detect this write.
         let ordinal = self.write_ordinal();
-        let table = self.table_for_write_or_create(tkey, database_id, tenant_id, collection)?;
+        let table = self
+            .table_for_live_write_or_create(tkey, database_id, tenant_id, collection)
+            .map_err(|e| match e {
+                KvWriteRefusal::Unbound(e) => AtomicError::Unbound(e),
+                KvWriteRefusal::RowTooLarge(e) => AtomicError::RowTooLarge(e),
+                KvWriteRefusal::IdentityConflict(e) => AtomicError::Identity(e),
+                KvWriteRefusal::MemoryQuotaExceeded(e) => AtomicError::MemoryQuotaExceeded(e),
+            })?;
         table.put(key, value, expire_at, surrogate, ordinal);
         self.recharge_table(tkey);
 

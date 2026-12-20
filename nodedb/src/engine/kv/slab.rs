@@ -19,6 +19,10 @@ const MAX_SLAB_SIZE: usize = 4096;
 /// Initial slots per tier (grows on demand).
 const INITIAL_SLOTS_PER_TIER: usize = 64;
 
+/// Initial backing memory allocated by [`SlabAllocator::new`] across all tiers.
+pub(in crate::engine::kv) const SLAB_INITIAL_BYTES: usize =
+    (64 + 128 + 256 + 512 + 1024 + 2048 + 4096) * INITIAL_SLOTS_PER_TIER;
+
 /// A single slab tier with fixed-size slots.
 #[derive(Debug)]
 struct SlabTier {

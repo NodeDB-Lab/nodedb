@@ -163,15 +163,17 @@ impl CoreLoop {
             }
         }
         for (key, value, surrogate) in writes {
-            if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
-                database_id: p.database_id,
-                tenant_id: p.tenant_id,
-                collection: p.collection,
-                key,
-                value,
-                ttl_ms: 0,
-                now_ms: p.now_ms,
-                surrogate: nodedb_types::Surrogate::new(surrogate),
+            if let Err(e) = self.kv_engine.without_table_quota(|kv| {
+                kv.put(crate::engine::kv::KvPutParams {
+                    database_id: p.database_id,
+                    tenant_id: p.tenant_id,
+                    collection: p.collection,
+                    key,
+                    value,
+                    ttl_ms: 0,
+                    now_ms: p.now_ms,
+                    surrogate: nodedb_types::Surrogate::new(surrogate),
+                })
             }) {
                 self.replay_kv_write_refused("transfer", p.record_lsn, e);
                 return 0;
@@ -278,15 +280,17 @@ impl CoreLoop {
             let sys_to = self.bitemporal_ordinal();
             self.remove_kv_row_search_replay(src_target, s, sys_to, p.record_lsn);
         }
-        if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
-            database_id: p.database_id,
-            tenant_id: p.tenant_id,
-            collection: p.dest_collection,
-            key: p.dest_key,
-            value: &dest_data,
-            ttl_ms: 0,
-            now_ms: p.now_ms,
-            surrogate,
+        if let Err(e) = self.kv_engine.without_table_quota(|kv| {
+            kv.put(crate::engine::kv::KvPutParams {
+                database_id: p.database_id,
+                tenant_id: p.tenant_id,
+                collection: p.dest_collection,
+                key: p.dest_key,
+                value: &dest_data,
+                ttl_ms: 0,
+                now_ms: p.now_ms,
+                surrogate,
+            })
         }) {
             self.replay_kv_write_refused("transfer_item", p.record_lsn, e);
             return (0, 0);

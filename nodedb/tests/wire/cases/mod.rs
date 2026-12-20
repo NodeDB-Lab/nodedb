@@ -269,6 +269,7 @@ mod kv_redaction_reads;
 mod kv_scan_budget_limit;
 mod kv_scan_order_limit;
 mod kv_sql_select;
+mod kv_tenant_memory_quota;
 mod kv_transfer_decimal;
 mod kv_transfer_engine;
 mod kv_transfer_same_key;
