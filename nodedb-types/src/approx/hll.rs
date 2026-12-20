@@ -27,7 +27,13 @@ impl<'a> zerompk::FromMessagePack<'a> for HyperLogLog {
     fn read<R: zerompk::Read<'a>>(reader: &mut R) -> zerompk::Result<Self> {
         let raw = RawHyperLogLog::read(reader)?;
         if !(MIN_PRECISION..=MAX_PRECISION).contains(&raw.precision) {
-            return Err(zerompk::Error::InvalidMarker(raw.precision));
+            return Err(zerompk::Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "hyperloglog precision {} is outside {MIN_PRECISION}..={MAX_PRECISION}",
+                    raw.precision
+                ),
+            )));
         }
         let expected = 1usize << raw.precision;
         if raw.registers.len() != expected {
@@ -382,6 +388,23 @@ mod tests {
         for raw in invalid_cases {
             let bytes = zerompk::to_msgpack_vec(&raw).unwrap();
             assert!(zerompk::from_msgpack::<HyperLogLog>(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn an_out_of_range_precision_is_invalid_data_not_a_marker_byte() {
+        for precision in [3u8, 19, 64] {
+            let raw = RawHyperLogLog {
+                registers: vec![0; 16],
+                precision,
+            };
+            let bytes = zerompk::to_msgpack_vec(&raw).unwrap();
+            match zerompk::from_msgpack::<HyperLogLog>(&bytes) {
+                Err(zerompk::Error::IoError(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+                }
+                other => panic!("precision {precision}: {other:?}"),
+            }
         }
     }
 }
