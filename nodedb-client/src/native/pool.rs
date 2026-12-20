@@ -127,6 +127,74 @@ impl Pool {
             &self.inner,
             permit,
         ))
+    async fn connect_and_auth(
+        &self,
+        allow_auth_refresh: bool,
+        auth_refreshed: &mut bool,
+    ) -> NodeDbResult<(NativeConnection, u64, Option<u64>)> {
+        let tls_client_config = if self.config.tls.enabled {
+            Some(
+                self.inner
+                    .tls_config
+                    .get_or_try_init(|| async {
+                        build_tls_client_config(&self.config.tls).map(Arc::new)
+                    })
+                    .await?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+
+        loop {
+            let (auth_method, conn_gen, token_exp) = self
+                .resolve_connect_auth(allow_auth_refresh, auth_refreshed)
+                .await?;
+            let addr = self.config.addr.clone();
+            let server_name = self.config.tls.server_name.clone();
+            let tls_cfg = tls_client_config.clone();
+            let timeout = self.config.connect_timeout;
+            let mut conn = tokio::time::timeout(timeout, async move {
+                if let Some(cfg) = tls_cfg {
+                    NativeConnection::connect_tls_with_config(&addr, cfg, server_name.as_deref())
+                        .await
+                } else {
+                    NativeConnection::connect(&addr).await
+                }
+            })
+            .await
+            .map_err(|_| NodeDbError::sync_connection_failed("connect timeout"))??;
+
+            // `NativeConnection::connect` already performed the handshake.
+            match conn
+                .authenticate(auth_method, self.config.database.as_deref())
+                .await
+            {
+                Ok(()) => return Ok((conn, conn_gen, token_exp)),
+                Err(e)
+                    if (e.code() == ErrorCode::AUTH_EXPIRED
+                        || e.code() == ErrorCode::AUTHENTICATION_FAILED)
+                        && allow_auth_refresh
+                        && !*auth_refreshed
+                        && self.config.token_provider.is_some() =>
+                {
+                    drop(conn);
+                    *auth_refreshed = true;
+                    self.refresh_token_if_stale(conn_gen).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Dial a dedicated, authenticated [`NativeConnection`] using this pool's
+    /// config/TLS/handshake/auth without acquiring the pool semaphore.
+    /// Used by long-lived push subscriptions so they never starve RPCs.
+    pub(crate) async fn dial_dedicated(&self) -> NodeDbResult<NativeConnection> {
+        let mut auth_refreshed = false;
+        let (conn, _conn_gen, _token_exp) =
+            self.connect_and_auth(true, &mut auth_refreshed).await?;
+        Ok(conn)
     }
 
     /// Acquire a connection without refreshing on `AUTH_EXPIRED` (for commit/rollback).
@@ -232,59 +300,9 @@ impl Pool {
             }
         }
 
-        let tls_client_config = if self.config.tls.enabled {
-            Some(
-                self.inner
-                    .tls_config
-                    .get_or_try_init(|| async {
-                        build_tls_client_config(&self.config.tls).map(Arc::new)
-                    })
-                    .await?
-                    .clone(),
-            )
-        } else {
-            None
-        };
-
-        let (conn, conn_gen, token_exp) = loop {
-            let (auth_method, conn_gen, token_exp) = self
-                .resolve_connect_auth(allow_auth_refresh, &mut auth_refreshed)
-                .await?;
-            let addr = self.config.addr.clone();
-            let server_name = self.config.tls.server_name.clone();
-            let tls_cfg = tls_client_config.clone();
-            let timeout = self.config.connect_timeout;
-            let mut conn = tokio::time::timeout(timeout, async move {
-                if let Some(cfg) = tls_cfg {
-                    NativeConnection::connect_tls_with_config(&addr, cfg, server_name.as_deref())
-                        .await
-                } else {
-                    NativeConnection::connect(&addr).await
-                }
-            })
-            .await
-            .map_err(|_| NodeDbError::sync_connection_failed("connect timeout"))??;
-
-            // `NativeConnection::connect` already performed the handshake.
-            match conn
-                .authenticate(auth_method, self.config.database.as_deref())
-                .await
-            {
-                Ok(()) => break (conn, conn_gen, token_exp),
-                Err(e)
-                    if (e.code() == ErrorCode::AUTH_EXPIRED
-                        || e.code() == ErrorCode::AUTHENTICATION_FAILED)
-                        && allow_auth_refresh
-                        && !auth_refreshed
-                        && self.config.token_provider.is_some() =>
-                {
-                    drop(conn);
-                    auth_refreshed = true;
-                    self.refresh_token_if_stale(conn_gen).await?;
-                }
-                Err(e) => return Err(e),
-            }
-        };
+        let (conn, conn_gen, token_exp) = self
+            .connect_and_auth(allow_auth_refresh, &mut auth_refreshed)
+            .await?;
 
         // Capture negotiated metadata from the first handshake.
         {

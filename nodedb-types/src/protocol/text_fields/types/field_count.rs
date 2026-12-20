@@ -315,6 +315,18 @@ impl TextFields {
         if self.valid_at_ms.is_some() {
             n += 1;
         }
+        if self.stream_name.is_some() {
+            n += 1;
+        }
+        if self.consumer_group.is_some() {
+            n += 1;
+        }
+        if self.partition.is_some() {
+            n += 1;
+        }
+        if self.credits.is_some() {
+            n += 1;
+        }
         n
     }
 }

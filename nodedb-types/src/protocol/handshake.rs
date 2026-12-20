@@ -44,6 +44,9 @@ pub const CAP_COLUMNAR: u64 = 1 << 6;
 /// Capability bit: connection uses MessagePack framing (always set for native protocol).
 pub const CAP_MSGPACK: u64 = 1 << 7;
 
+/// Capability bit: server supports push `SubscribeChangeStream` framing.
+pub const CAP_CHANGE_STREAM_PUSH: u64 = 1 << 8;
+
 // ─── Per-Operation Limits ───────────────────────────────────────────
 
 /// Per-operation capability limits negotiated during the connection handshake.
@@ -86,7 +89,8 @@ impl HelloFrame {
                 | CAP_SPATIAL
                 | CAP_TIMESERIES
                 | CAP_COLUMNAR
-                | CAP_MSGPACK,
+                | CAP_MSGPACK
+                | CAP_CHANGE_STREAM_PUSH,
         }
     }
 

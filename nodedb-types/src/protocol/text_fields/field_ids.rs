@@ -108,3 +108,7 @@ pub(super) const FID_REQUEST_AUTH: u16 = 99;
 pub(super) const FID_EXPECTED_VERSION: u16 = 100;
 pub(super) const FID_AS_OF_MS: u16 = 101;
 pub(super) const FID_VALID_AT_MS: u16 = 102;
+pub(super) const FID_STREAM_NAME: u16 = 103;
+pub(super) const FID_CONSUMER_GROUP: u16 = 104;
+pub(super) const FID_PARTITION: u16 = 105;
+pub(super) const FID_CREDITS: u16 = 106;
