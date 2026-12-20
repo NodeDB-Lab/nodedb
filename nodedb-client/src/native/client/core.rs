@@ -129,12 +129,8 @@ impl NativeClient {
         err: NodeDbError,
         auth_retries: &mut usize,
         conn_retried: &mut bool,
-        is_request_auth: bool,
     ) -> NodeDbResult<PooledConnection<'a>> {
         if err.code() == ErrorCode::AUTH_EXPIRED {
-            if is_request_auth {
-                return Err(err);
-            }
             if self.pool.has_token_provider() && *auth_retries < self.pool.max_auth_retries() {
                 *auth_retries += 1;
                 return self.pool.refresh_and_acquire(conn).await;
@@ -439,7 +435,7 @@ macro_rules! __with_pooled_conn_request_auth {
                 Ok(mut $conn) => {
                     let mut auth_retries = 0usize;
                     let mut conn_retried = false;
-                    let is_request_auth: bool = $is_request_auth;
+                    let _ = $is_request_auth;
                     loop {
                         match { $body } {
                             Ok(res) => break Ok(res),
@@ -450,7 +446,6 @@ macro_rules! __with_pooled_conn_request_auth {
                                         e,
                                         &mut auth_retries,
                                         &mut conn_retried,
-                                        is_request_auth,
                                     )
                                     .await
                                 {

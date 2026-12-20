@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use async_trait::async_trait;
 use nodedb_types::document::Document;
+use nodedb_types::error::{ErrorCode, ErrorDetails, NodeDbResult};
 use nodedb_types::id::{EdgeId, NodeId};
 use nodedb_types::protocol::{
     AuthMethod, CAP_MSGPACK, CAP_STREAMING, EdgeWrite, FRAME_HEADER_LEN, HelloAckFrame, HelloFrame,
@@ -19,7 +21,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex as TokioMutex;
 
 use super::core::NativeClient;
+use crate::native::builder::ConnectionBuilder;
 use crate::native::pool::PoolConfig;
+use crate::native::token_provider::TokenProvider;
 
 #[derive(Default)]
 struct RecordedFrame {
@@ -34,8 +38,28 @@ struct RecordedFrame {
 struct MockState {
     frames: TokioMutex<Vec<RecordedFrame>>,
     accepts: AtomicUsize,
-    fail_next_auth_expired: AtomicBool,
+    fail_next_actor_auth_failed: AtomicBool,
+    fail_next_session_auth_expired: AtomicBool,
     drop_next: AtomicBool,
+}
+
+struct MockTokenProvider {
+    current: TokioMutex<String>,
+    refreshes: AtomicUsize,
+}
+
+#[async_trait]
+impl TokenProvider for MockTokenProvider {
+    async fn token(&self) -> NodeDbResult<String> {
+        Ok(self.current.lock().await.clone())
+    }
+
+    async fn refresh_token(&self) -> NodeDbResult<String> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        let next = "session-tok-2".to_string();
+        *self.current.lock().await = next.clone();
+        Ok(next)
+    }
 }
 
 async fn spawn_recording_server() -> (String, Arc<MockState>) {
@@ -44,7 +68,8 @@ async fn spawn_recording_server() -> (String, Arc<MockState>) {
     let state = Arc::new(MockState {
         frames: TokioMutex::new(Vec::new()),
         accepts: AtomicUsize::new(0),
-        fail_next_auth_expired: AtomicBool::new(false),
+        fail_next_actor_auth_failed: AtomicBool::new(false),
+        fail_next_session_auth_expired: AtomicBool::new(false),
         drop_next: AtomicBool::new(false),
     });
     let srv = Arc::clone(&state);
@@ -106,16 +131,34 @@ async fn spawn_recording_server() -> (String, Arc<MockState>) {
                         }
                     }
 
-                    let resp = if is_rpc && st.fail_next_auth_expired.swap(false, Ordering::SeqCst)
-                    {
-                        NativeResponse::error(req.seq, "AUTH_EXPIRED", "actor token expired")
-                    } else if matches!(req.op, OpCode::EdgePutBatch | OpCode::EdgeDeleteBatch) {
-                        let mut r = NativeResponse::ok(req.seq);
-                        r.rows_affected = Some(1);
-                        r
-                    } else {
-                        NativeResponse::ok(req.seq)
-                    };
+                    let resp =
+                        if is_rpc && st.fail_next_actor_auth_failed.swap(false, Ordering::SeqCst) {
+                            NativeResponse::error_with_code(
+                                req.seq,
+                                "28000",
+                                "actor token expired",
+                                ErrorCode::AUTHENTICATION_FAILED.0,
+                            )
+                            .with_error_details(ErrorDetails::AuthenticationFailed)
+                        } else if is_rpc
+                            && st
+                                .fail_next_session_auth_expired
+                                .swap(false, Ordering::SeqCst)
+                        {
+                            NativeResponse::error_with_code(
+                                req.seq,
+                                "28000",
+                                "session token expired",
+                                ErrorCode::AUTH_EXPIRED.0,
+                            )
+                            .with_error_details(ErrorDetails::AuthExpired)
+                        } else if matches!(req.op, OpCode::EdgePutBatch | OpCode::EdgeDeleteBatch) {
+                            let mut r = NativeResponse::ok(req.seq);
+                            r.rows_affected = Some(1);
+                            r
+                        } else {
+                            NativeResponse::ok(req.seq)
+                        };
 
                     let bytes = zerompk::to_msgpack_vec(&resp).expect("encode resp");
                     let len_hdr = (bytes.len() as u32).to_be_bytes();
@@ -256,15 +299,17 @@ async fn document_and_graph_edge_ops_forward_request_auth() {
 }
 
 #[tokio::test]
-async fn request_auth_error_preserves_socket_while_drop_discards_and_retries() {
+async fn request_auth_actor_28000_preserves_socket_while_session_auth_expired_refreshes() {
     let (addr, state) = spawn_recording_server().await;
-    let client = NativeClient::new(PoolConfig::new(
-        &addr,
-        AuthMethod::Password {
-            username: "pool".into(),
-            password: "secret".into(),
-        },
-    ));
+    let provider = Arc::new(MockTokenProvider {
+        current: TokioMutex::new("session-tok-1".into()),
+        refreshes: AtomicUsize::new(0),
+    });
+    let client = ConnectionBuilder::new(addr)
+        .token_provider(Arc::clone(&provider) as Arc<dyn TokenProvider>)
+        .max_connections(1)
+        .build()
+        .expect("build");
 
     // Warm the pool with one connection.
     let _ = client
@@ -272,15 +317,32 @@ async fn request_auth_error_preserves_socket_while_drop_discards_and_retries() {
         .await
         .expect("warm");
     assert_eq!(state.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 0);
 
-    // Actor AUTH_EXPIRED on a request_auth call must NOT discard the socket.
-    state.fail_next_auth_expired.store(true, Ordering::SeqCst);
+    // (a) Actor 28000 (AUTHENTICATION_FAILED) on a request_auth call must
+    // preserve the healthy pooled socket without refreshing the pool token.
+    state
+        .fail_next_actor_auth_failed
+        .store(true, Ordering::SeqCst);
     let err = client
-        .document_get_with_request_auth("docs", "id1", Some("expired.jwt"))
+        .document_get_with_request_auth("docs", "id1", Some("expired.actor.jwt"))
         .await
-        .expect_err("actor expired should error");
-    let _ = err;
+        .expect_err("actor 28000 should error");
+    assert_eq!(err.code(), ErrorCode::AUTHENTICATION_FAILED);
     assert_eq!(state.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 0);
+
+    // (b) Session AUTH_EXPIRED on a request_auth call must discard the expired
+    // session socket, refresh the pool token, and retry cleanly.
+    state
+        .fail_next_session_auth_expired
+        .store(true, Ordering::SeqCst);
+    let _ = client
+        .document_get_with_request_auth("docs", "id1", Some("good.jwt"))
+        .await
+        .expect("session AUTH_EXPIRED should refresh and retry");
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(state.accepts.load(Ordering::SeqCst), 2);
 
     // A genuinely dropped socket must discard and reconnect once.
     state.drop_next.store(true, Ordering::SeqCst);
@@ -288,7 +350,7 @@ async fn request_auth_error_preserves_socket_while_drop_discards_and_retries() {
         .document_get_with_request_auth("docs", "id1", Some("good.jwt"))
         .await
         .expect("reconnect after drop");
-    assert_eq!(state.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(state.accepts.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

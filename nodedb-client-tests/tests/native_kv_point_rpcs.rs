@@ -87,30 +87,52 @@ async fn native_kv_point_rpcs_ttl_delete_rls_and_type_checks() {
             .unwrap_or_else(|e| panic!("setup SQL failed: {sql}: {e}"));
     }
 
-    // 1. TTL put -> get hits -> expiry -> get returns None
+    // 1. TTL put -> get hits (exact value, no phantom "key") -> expiry -> None
+    let ttl_val = kv_obj("admin", "ephemeral");
     admin
-        .kv_put(
-            "kv_plain",
-            "ttl_key",
-            kv_obj("admin", "ephemeral"),
-            Some(150),
-        )
+        .kv_put("kv_plain", "ttl_key", ttl_val.clone(), Some(150))
         .await
         .expect("kv_put with ttl");
-    assert!(
+    assert_eq!(
         admin
             .kv_get("kv_plain", "ttl_key")
             .await
-            .expect("kv_get hit")
-            .is_some()
+            .expect("kv_get hit"),
+        Some(ttl_val)
     );
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    assert!(
+    assert_eq!(
         admin
             .kv_get("kv_plain", "ttl_key")
             .await
-            .expect("kv_get after expiry")
-            .is_none()
+            .expect("kv_get after expiry"),
+        None
+    );
+
+    // 1b. Exact value round-trip for Object, String, Integer, Bytes, and Null
+    for (k, val) in [
+        ("rt_obj", kv_obj("alice", "exact")),
+        ("rt_str", Value::String("hello world".into())),
+        ("rt_int", Value::Integer(-42)),
+        ("rt_bytes", Value::Bytes(vec![0x00, 0xff, 0xfe, 0x80])),
+        ("rt_null", Value::Null),
+    ] {
+        admin
+            .kv_put("kv_plain", k, val.clone(), None)
+            .await
+            .unwrap_or_else(|e| panic!("kv_put {k} failed: {e}"));
+        let got = admin
+            .kv_get("kv_plain", k)
+            .await
+            .unwrap_or_else(|e| panic!("kv_get {k} failed: {e}"));
+        assert_eq!(got, Some(val), "exact round-trip mismatch for {k}");
+    }
+    assert_eq!(
+        admin
+            .kv_get("kv_plain", "rt_missing")
+            .await
+            .expect("kv_get missing"),
+        None
     );
 
     // 2. Delete existing key and clean no-op on missing key
