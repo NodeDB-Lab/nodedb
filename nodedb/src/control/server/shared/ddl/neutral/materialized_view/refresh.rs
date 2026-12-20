@@ -86,8 +86,18 @@ pub async fn refresh_materialized_view(
     )
     .map_err(|error| DdlError::from_error(&error))?;
 
-    // 1) Run the stored SELECT and collect every row.
-    let rows = execute_select(state, identity, database_id, &view.query_sql).await?;
+    let owner_identity = crate::control::security::session_identity::resolve_live_owner_identity(
+        state,
+        &view.owner,
+        tenant_id,
+        &format!("materialized view '{}'", view.name),
+        "materialized view refresh",
+    )
+    .map_err(|error| DdlError::from_error(&error))?;
+
+    // 1) Run the stored SELECT under the view owner's live identity so RLS
+    //    evaluates against the owner rather than the refreshing caller.
+    let rows = execute_select(state, &owner_identity, database_id, &view.query_sql).await?;
 
     // 2) Clear the target so rows no longer selected by the SELECT
     //    (narrowed WHERE, dropped JOIN match, deleted source row,
