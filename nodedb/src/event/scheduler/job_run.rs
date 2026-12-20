@@ -4,10 +4,8 @@
 
 use crate::control::planner::procedural::executor::bindings::RowBindings;
 use crate::control::planner::procedural::executor::core::{AtomicBody, StatementExecutor};
-use crate::control::security::identity::{
-    AuthMethod, AuthenticatedIdentity, CatalogPrincipal, Role,
-};
-use crate::control::security::session_identity::build_owner_database_set;
+use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::security::session_identity::resolve_live_owner_identity;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
@@ -108,63 +106,23 @@ fn resolve_owner_identity(
     sched: &ScheduleDef,
 ) -> crate::Result<AuthenticatedIdentity> {
     let sched_tenant = TenantId::new(sched.tenant_id);
-    let deny = |reason: String| crate::Error::RejectedAuthz {
-        tenant_id: sched_tenant,
-        resource: reason,
-    };
+    let subject = format!("schedule '{}'", sched.name);
+    let identity =
+        resolve_live_owner_identity(state, &sched.owner, sched_tenant, &subject, "scheduler")?;
 
-    let user = state
-        .credentials
-        .get_user_including_inactive(&sched.owner)
-        .ok_or_else(|| {
-            deny(format!(
-                "schedule '{}' owner '{}' does not exist",
-                sched.name, sched.owner
-            ))
-        })?;
-
-    if !user.is_active {
-        return Err(deny(format!(
-            "schedule '{}' owner '{}' is inactive",
-            sched.name, sched.owner
-        )));
-    }
-
-    if !user.is_superuser && user.tenant_id.as_u64() != sched.tenant_id {
-        return Err(deny(format!(
-            "schedule '{}' owner '{}' does not belong to tenant {}",
-            sched.name, sched.owner, sched.tenant_id
-        )));
-    }
-
-    let has_schedule_privilege = user.is_superuser
-        || user.roles.contains(&Role::Superuser)
-        || user.roles.contains(&Role::TenantAdmin);
+    let has_schedule_privilege = identity.is_superuser()
+        || identity.has_role(&Role::Superuser)
+        || identity.has_role(&Role::TenantAdmin);
     if !has_schedule_privilege {
-        return Err(deny(format!(
-            "schedule '{}' owner '{}' lacks superuser or tenant_admin role",
-            sched.name, sched.owner
-        )));
+        return Err(crate::Error::RejectedAuthz {
+            tenant_id: sched_tenant,
+            resource: format!(
+                "{subject} owner '{}' lacks superuser or tenant_admin role",
+                sched.owner
+            ),
+        });
     }
 
-    let default_database =
-        (user.default_database_id != 0).then(|| DatabaseId::new(user.default_database_id));
-    let accessible_databases = build_owner_database_set(state, &user);
-
-    let identity = AuthenticatedIdentity::from_catalog_principal(CatalogPrincipal {
-        user_id: user.user_id,
-        username: user.username,
-        tenant_id: sched_tenant,
-        auth_method: AuthMethod::Trust,
-        roles: user.roles,
-        is_superuser: user.is_superuser,
-        default_database,
-        accessible_databases,
-    });
-    // A job is a request from its owner. The lockdown and the ban list bind
-    // it as they bind the owner's own session.
-    crate::control::server::session_auth::check_lockdown(state, &identity, "scheduler")?;
-    crate::control::server::session_auth::check_blacklist(state, &identity, "scheduler")?;
     Ok(identity)
 }
 
