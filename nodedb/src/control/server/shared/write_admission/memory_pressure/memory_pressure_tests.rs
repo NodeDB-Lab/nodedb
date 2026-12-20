@@ -273,3 +273,67 @@ fn gate1_replicated_entry_check_respects_mode_delete_and_follower_exemptions() {
         .is_ok()
     );
 }
+
+#[test]
+fn gate1_rejects_over_budget_tenant_without_blocking_other_tenant_or_delete() {
+    let (mut state, _dir) = make_state_with_emergency(EngineId::Vector);
+    let gov = MemoryGovernor::new(GovernorConfig {
+        global_ceiling: 100_000,
+        engine_limits: EngineLimits::uniform(10_000),
+    })
+    .expect("gov");
+    let t1 = TenantId::new(1);
+    let t2 = TenantId::new(2);
+    gov.set_tenant_memory_limit(DatabaseId::DEFAULT, t1, 500);
+    let tok = gov
+        .try_reserve(DatabaseId::DEFAULT, t1, EngineId::Kv, 500)
+        .expect("fill t1 quota");
+    Arc::get_mut(&mut state).expect("unique").governor = Arc::new(gov);
+
+    let kv_put = PhysicalPlan::Kv(KvOp::Put {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        ttl_ms: 0,
+        declared_columns: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+        provenance: None,
+    });
+    assert!(matches!(
+        check_plan_memory_pressure(&state, DatabaseId::DEFAULT, t1, EventSource::User, &kv_put),
+        Err(crate::Error::Backpressure {
+            engine: EngineId::Kv
+        })
+    ));
+    // Another tenant is unaffected.
+    assert!(
+        check_plan_memory_pressure(&state, DatabaseId::DEFAULT, t2, EventSource::User, &kv_put)
+            .is_ok()
+    );
+    // Delete (non-growing) is still admitted for the over-budget tenant.
+    let kv_delete = PhysicalPlan::Kv(KvOp::Delete {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
+        keys: vec![b"k".to_vec()],
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+        provenance: None,
+    });
+    assert!(
+        check_plan_memory_pressure(
+            &state,
+            DatabaseId::DEFAULT,
+            t1,
+            EventSource::User,
+            &kv_delete
+        )
+        .is_ok()
+    );
+    drop(tok);
+    assert!(
+        check_plan_memory_pressure(&state, DatabaseId::DEFAULT, t1, EventSource::User, &kv_put)
+            .is_ok()
+    );
+}

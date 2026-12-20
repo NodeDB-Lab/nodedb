@@ -24,6 +24,27 @@ impl CoreLoop {
         task: &ExecutionTask,
         engine: EngineId,
     ) -> Option<Response> {
+        if self
+            .governor
+            .is_tenant_over_budget(task.request.database_id, task.request.tenant_id, 0)
+        {
+            if let Some(m) = &self.metrics {
+                m.record_backpressure_emergency(&engine.to_string());
+            }
+            warn!(
+                core = self.core_id,
+                engine = %engine,
+                database = ?task.request.database_id,
+                tenant = ?task.request.tenant_id,
+                "Tenant memory quota exceeded — rejecting write with backpressure"
+            );
+            return Some(self.response_error(
+                task,
+                ErrorCode::Backpressure {
+                    engine: engine.to_string(),
+                },
+            ));
+        }
         match self.governor.engine_pressure(engine) {
             PressureLevel::Normal | PressureLevel::Warning => None,
             PressureLevel::Critical => {
@@ -125,5 +146,44 @@ mod tests {
             .read()
             .unwrap_or_else(|p| p.into_inner());
         assert_eq!(m.get("vector").copied().unwrap_or(0), 1);
+    }
+
+    #[test]
+    fn tenant_over_budget_rejects_only_that_tenant() {
+        let (mut core, _tx, _rx, _dir) = make_core();
+        let gov = make_governor_at(EngineId::Kv, 0);
+        gov.set_tenant_memory_limit(
+            nodedb_types::DatabaseId::DEFAULT,
+            nodedb_types::TenantId::new(1),
+            100,
+        );
+        let _tok = gov
+            .try_reserve(
+                nodedb_types::DatabaseId::DEFAULT,
+                nodedb_types::TenantId::new(1),
+                EngineId::Kv,
+                100,
+            )
+            .expect("fill tenant 1 quota");
+        core.governor = gov;
+
+        let t1_task = make_task();
+        let result = core.check_engine_pressure(&t1_task, EngineId::Kv);
+        assert_eq!(
+            result
+                .expect("tenant 1 over budget must reject")
+                .error_code
+                .as_deref(),
+            Some(&ErrorCode::Backpressure {
+                engine: "kv".into(),
+            })
+        );
+
+        let mut t2_task = make_task();
+        t2_task.request.tenant_id = nodedb_types::TenantId::new(2);
+        assert!(
+            core.check_engine_pressure(&t2_task, EngineId::Kv).is_none(),
+            "tenant 2 must not be blocked by tenant 1's quota"
+        );
     }
 }

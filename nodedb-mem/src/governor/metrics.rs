@@ -5,7 +5,7 @@
 
 use std::sync::atomic::Ordering;
 
-use nodedb_types::DatabaseId;
+use nodedb_types::{DatabaseId, TenantId};
 
 use super::core::MemoryGovernor;
 use crate::engine::EngineId;
@@ -123,6 +123,41 @@ impl MemoryGovernor {
                 limit_bytes: budget.limit,
             })
             .collect()
+    }
+
+    /// Point-in-time memory usage and optional cap for one `(database, tenant)`
+    /// pair. Returns `None` when no budget entry exists for the tenant.
+    pub fn tenant_usage(&self, db: DatabaseId, tenant: TenantId) -> Option<(usize, Option<usize>)> {
+        let map = self
+            .tenant_budgets
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        map.get(&(db, tenant))
+            .map(|budget| (budget.allocated.load(Ordering::Relaxed), budget.limit))
+    }
+
+    /// Whether `(db, tenant)` is at or would exceed its configured memory cap
+    /// when adding `additional_bytes`.
+    ///
+    /// Returns `false` when no budget entry exists or the tenant is uncapped
+    /// (`limit == None`). When capped at `limit`:
+    /// - For `additional_bytes == 0`, returns `allocated >= limit`.
+    /// - For `additional_bytes > 0`, returns `additional_bytes > limit.saturating_sub(allocated)`
+    ///   (matching [`MemoryGovernor::try_reserve`]'s boundary).
+    pub fn is_tenant_over_budget(
+        &self,
+        db: DatabaseId,
+        tenant: TenantId,
+        additional_bytes: usize,
+    ) -> bool {
+        let Some((allocated, Some(limit))) = self.tenant_usage(db, tenant) else {
+            return false;
+        };
+        if additional_bytes == 0 {
+            allocated >= limit
+        } else {
+            additional_bytes > limit.saturating_sub(allocated)
+        }
     }
 }
 
@@ -248,5 +283,57 @@ mod tests {
         gov.clear_database_scope(uncapped);
 
         assert!(gov.database_usage_snapshot().is_empty());
+    }
+
+    #[test]
+    fn tenant_usage_and_over_budget_match_reserve_boundary() {
+        let gov = MemoryGovernor::new(test_config()).unwrap();
+        let d = db();
+        let t1 = TenantId::new(1);
+        let t2 = TenantId::new(2);
+
+        // Absent / uncapped tenant.
+        assert_eq!(gov.tenant_usage(d, t1), None);
+        assert!(!gov.is_tenant_over_budget(d, t1, 0));
+        assert!(!gov.is_tenant_over_budget(d, t1, 1024));
+
+        // Cap t1 at 100 bytes; t2 remains uncapped.
+        gov.set_tenant_budget(d, t1, 100);
+        assert_eq!(gov.tenant_usage(d, t1), Some((0, Some(100))));
+        assert!(!gov.is_tenant_over_budget(d, t1, 0));
+        assert!(!gov.is_tenant_over_budget(d, t1, 100));
+        assert!(gov.is_tenant_over_budget(d, t1, 101));
+
+        // Reserve 99 bytes: additional 1 fits (matching try_reserve), 2 exceeds.
+        let tok = gov.try_reserve(d, t1, EngineId::Vector, 99).unwrap();
+        assert_eq!(gov.tenant_usage(d, t1), Some((99, Some(100))));
+        assert!(!gov.is_tenant_over_budget(d, t1, 0));
+        assert!(!gov.is_tenant_over_budget(d, t1, 1));
+        assert!(gov.is_tenant_over_budget(d, t1, 2));
+
+        // Reserve final byte: at cap blocks additional_bytes == 0.
+        let tok2 = gov.try_reserve(d, t1, EngineId::Vector, 1).unwrap();
+        assert_eq!(gov.tenant_usage(d, t1), Some((100, Some(100))));
+        assert!(gov.is_tenant_over_budget(d, t1, 0));
+        assert!(gov.is_tenant_over_budget(d, t1, 1));
+
+        // Other tenant unaffected.
+        assert!(!gov.is_tenant_over_budget(d, t2, 0));
+
+        // Drop tokens: usage returns to 0 and tenant is no longer over budget.
+        drop(tok2);
+        drop(tok);
+        assert_eq!(gov.tenant_usage(d, t1), Some((0, Some(100))));
+        assert!(!gov.is_tenant_over_budget(d, t1, 0));
+    }
+
+    #[test]
+    fn tenant_over_budget_zero_cap_blocks_immediately() {
+        let gov = MemoryGovernor::new(test_config()).unwrap();
+        let d = db();
+        let t = tenant();
+        gov.set_tenant_budget(d, t, 0);
+        assert!(gov.is_tenant_over_budget(d, t, 0));
+        assert!(gov.is_tenant_over_budget(d, t, 1));
     }
 }

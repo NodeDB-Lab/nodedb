@@ -32,6 +32,7 @@ pub(crate) fn check_plan_memory_pressure(
     }
     let mut engines = Vec::with_capacity(4);
     plan_pressure_engines(state, database_id, tenant_id, plan, &mut engines)?;
+    check_tenant_budget(state, database_id, tenant_id, &engines)?;
     check_engines(state, &engines)
 }
 
@@ -47,7 +48,34 @@ pub(crate) fn check_entry_memory_pressure(
     }
     let mut engines = Vec::with_capacity(4);
     entry_pressure_engines(state, entry, &mut engines)?;
+    check_tenant_budget(
+        state,
+        DatabaseId::new(entry.database_id),
+        TenantId::new(entry.tenant_id),
+        &engines,
+    )?;
     check_engines(state, &engines)
+}
+
+fn check_tenant_budget(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    engines: &[EngineId],
+) -> crate::Result<()> {
+    let Some(&engine) = engines.first() else {
+        return Ok(());
+    };
+    if state
+        .governor
+        .is_tenant_over_budget(database_id, tenant_id, 0)
+    {
+        if let Some(m) = &state.system_metrics {
+            m.record_backpressure_emergency(&engine.to_string());
+        }
+        return Err(crate::Error::Backpressure { engine });
+    }
+    Ok(())
 }
 
 pub(super) fn source_is_gated(source: EventSource) -> bool {
