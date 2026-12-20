@@ -23,11 +23,19 @@ pub fn register_database(database_id: u64, shared: &Arc<SharedState>) {
                 put(group, Arc::clone(shared));
             }
         }
-        Err(error) => tracing::error!(
-            database_id,
-            %error,
-            "reading cloned synonym groups failed; they stay unregistered"
-        ),
+        Err(error) => {
+            tracing::error!(
+                database_id,
+                %error,
+                "reading cloned synonym groups failed; they stay unregistered"
+            );
+            crate::diag::registry_row_unread(
+                "synonym_group",
+                "read_failed",
+                database_id,
+                Some(&error),
+            );
+        }
     }
 }
 

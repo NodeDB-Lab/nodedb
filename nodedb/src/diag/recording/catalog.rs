@@ -193,3 +193,30 @@ pub fn permission_tree_source_reload_failed(
     .with_backtrace()
     .emit();
 }
+
+/// Report a committed registry row that did not follow into this node's
+/// in-memory registry: the post-apply read it back and found the row absent,
+/// or failed to read it. `err` is the read error, `None` for an absent row.
+pub fn registry_row_unread(
+    object: &'static str,
+    cause: &'static str,
+    database_id: u64,
+    err: Option<&crate::Error>,
+) {
+    let class = err.map_or_else(|| "none".to_string(), |e| error_class(e));
+    let ctx = context::RegistryRowUnread {
+        object,
+        cause,
+        database_id,
+        error_class: &class,
+    };
+    let capture = Capture::new(
+        EventKind::Error,
+        "post-apply: a committed registry row did not reach this node's registry",
+    );
+    let capture = match err {
+        Some(err) => capture.error_chain(error_chain_of(err)),
+        None => capture,
+    };
+    let _ = capture.domain(&ctx).with_backtrace().emit();
+}
