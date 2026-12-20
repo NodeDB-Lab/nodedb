@@ -253,6 +253,44 @@ impl DomainContext for PermissionTreeSourceReloadFailed<'_> {
     }
 }
 
+/// A registry row this node could not read back after a committed apply, so
+/// its in-memory registry stays behind the catalog.
+pub(in crate::diag) struct RegistryRowUnread<'a> {
+    /// Object kind whose row did not read (`custom_type`, `synonym_group`).
+    pub object: &'static str,
+    /// Why the registry did not follow (`missing_row`, `read_failed`).
+    pub cause: &'static str,
+    pub database_id: u64,
+    /// What failed, without the per-occurrence detail. `none` for a row that
+    /// the read found absent.
+    pub error_class: &'a str,
+}
+
+impl DomainContext for RegistryRowUnread<'_> {
+    fn domain_kind(&self) -> &'static str {
+        "nodedb.registry_row_unread"
+    }
+
+    fn grouping_key(&self) -> String {
+        // Object + cause name the bug; the database is the occurrence.
+        format!("object={};cause={}", self.object, self.cause)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "object": self.object,
+            "cause": self.cause,
+            "database_id": self.database_id,
+            "error_class": self.error_class,
+            "why_fatal": "the catalog holds the committed row and this node's registry does \
+                          not, so the object does not resolve here while every other node \
+                          resolves it",
+            "operator_action": "clear the catalog read error and restart this node. Boot \
+                                loads every row of the catalog into the registry again",
+        })
+    }
+}
+
 #[cfg(test)]
 #[path = "catalog_tests.rs"]
 mod tests;

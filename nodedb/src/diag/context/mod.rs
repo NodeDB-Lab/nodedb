@@ -52,7 +52,8 @@ pub(in crate::diag) use boot_judge::{RedoBoundaryMissing, RedoEventSourceUnknown
 pub(in crate::diag) use calvin_frozen::CalvinFrozenReplyStoreFailed;
 pub(in crate::diag) use catalog::{
     CatalogApplyOrphanRow, ConsumerGroupOffsetsRetained, MetadataApplyWedged,
-    PermissionTreeSourceReloadFailed, PurgeLogPruneNotProposed, SynonymGroupNotApplied,
+    PermissionTreeSourceReloadFailed, PurgeLogPruneNotProposed, RegistryRowUnread,
+    SynonymGroupNotApplied,
 };
 pub(in crate::diag) use change_feed::{
     ChangeJournalFailed, ChangeJournalHalted, ChangeRunRejected,
