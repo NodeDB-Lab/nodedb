@@ -12,11 +12,14 @@
 //! apply, so no other DDL commits between the check and the apply.
 //!
 //! Inside a transaction the plan runs against the registries as the open
-//! transaction sees them. COMMIT checks the whole batch again.
+//! transaction sees them. The buffered entry carries the create's
+//! [`CreateGuard`], and COMMIT runs it again under the preparation lease.
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::propose_outcome::ProposeOutcome;
+use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 
 use super::super::result::DdlError;
@@ -53,40 +56,52 @@ where
 }
 
 /// Propose create entry `entry` under the DDL preparation lock, unless
-/// `taken` reports an object of that name.
+/// `guard` reports an object of that name.
 ///
-/// `taken` runs inside the plan, so two concurrent creates of one name
-/// cannot both commit. The handler keeps its own early check for the fast
-/// refusal and for `IF NOT EXISTS`. An error from `taken` is returned and
-/// nothing is proposed.
-pub(crate) async fn propose_if_free<F>(
+/// The guard runs inside the plan, so two concurrent creates of one name
+/// cannot both commit. Inside a transaction the buffered entry keeps the
+/// guard, and COMMIT runs it again. The handler keeps its own early check for
+/// the fast refusal and for `IF NOT EXISTS`. An error from the guard is
+/// returned and nothing is proposed.
+pub(crate) async fn propose_if_free(
     state: &SharedState,
     entry: CatalogEntry,
-    taken: F,
-) -> Result<Created, DdlError>
-where
-    F: FnOnce() -> Result<bool, DdlError>,
-{
-    propose_all_if_free(state, vec![entry], taken).await
+    guard: CreateGuard,
+) -> Result<Created, DdlError> {
+    propose_all_if_free(state, vec![entry], guard, || Ok(false)).await
 }
 
 /// [`propose_if_free`] for a create that writes several entries as one
 /// batch, such as an index record with its owner. The entries commit
-/// together or not at all.
-pub(crate) async fn propose_all_if_free<F>(
+/// together or not at all. `blocked` is a further check that runs once in the
+/// plan, after the guard, and reports the create as taken.
+pub(crate) async fn propose_all_if_free<B>(
     state: &SharedState,
     entries: Vec<CatalogEntry>,
-    taken: F,
+    guard: CreateGuard,
+    blocked: B,
 ) -> Result<Created, DdlError>
 where
-    F: FnOnce() -> Result<bool, DdlError>,
+    B: FnOnce() -> Result<bool, DdlError>,
 {
     let mut decided: Option<Plan> = None;
-    let batch = propose_catalog_batch_async(state, |_catalog| match plan_create(entries, taken) {
-        Plan::Build(entries) => Ok(entries),
-        other => {
-            decided = Some(other);
-            Ok(Vec::new())
+    let mut observed: Option<CreateGuard> = None;
+    let batch = propose_catalog_batch_async(state, |_catalog| {
+        let check = || {
+            if ddl_buffer::is_active() {
+                observed = Some(guard.clone().observe_committed(state)?);
+            }
+            if guard.taken(state)? {
+                return Ok(true);
+            }
+            blocked()
+        };
+        match plan_create(entries, check) {
+            Plan::Build(entries) => Ok(entries),
+            other => {
+                decided = Some(other);
+                Ok(Vec::new())
+            }
         }
     })
     .await
@@ -98,7 +113,12 @@ where
             BatchOutcome::Replicated { log_index } => {
                 Ok(Created::Proposed(ProposeOutcome::Replicated { log_index }))
             }
-            BatchOutcome::Buffered => Ok(Created::Proposed(ProposeOutcome::Buffered)),
+            BatchOutcome::Buffered => {
+                if let Some(observed) = observed {
+                    ddl_buffer::attach_create_guard(batch.entries.len(), observed);
+                }
+                Ok(Created::Proposed(ProposeOutcome::Buffered))
+            }
             BatchOutcome::Empty => Err(DdlError::internal(
                 "the create planned no catalog entry without a refusal",
             )),
@@ -163,9 +183,13 @@ mod tests {
     async fn a_second_create_of_one_name_is_taken_under_the_lock() {
         let cluster = crate::control::cluster::test_one_node::boot().await;
         let state = &cluster.state;
-        let check = || Ok(state.sequence_registry.exists(0, 1, "taken_seq"));
+        let check = || {
+            CreateGuard::new("sequence", "taken_seq", |state| {
+                Ok(state.sequence_registry.exists(0, 1, "taken_seq"))
+            })
+        };
 
-        let first = propose_if_free(state, sequence_entry("taken_seq"), check)
+        let first = propose_if_free(state, sequence_entry("taken_seq"), check())
             .await
             .expect("first create");
         assert!(
@@ -174,7 +198,7 @@ mod tests {
         );
         assert!(state.sequence_registry.exists(0, 1, "taken_seq"));
 
-        let second = propose_if_free(state, sequence_entry("taken_seq"), check)
+        let second = propose_if_free(state, sequence_entry("taken_seq"), check())
             .await
             .expect("second create");
         assert_eq!(second, Created::Taken);
@@ -186,9 +210,13 @@ mod tests {
     async fn a_failed_check_proposes_nothing() {
         let cluster = crate::control::cluster::test_one_node::boot().await;
         let state = &cluster.state;
-        let refused = propose_if_free(state, sequence_entry("refused_seq"), || {
-            Err(DdlError::new("XX000", "registry read"))
-        })
+        let refused = propose_if_free(
+            state,
+            sequence_entry("refused_seq"),
+            CreateGuard::new("sequence", "refused_seq", |_| {
+                Err(DdlError::new("XX000", "registry read"))
+            }),
+        )
         .await
         .expect_err("the check error is returned");
         assert_eq!(refused.sqlstate, "XX000");

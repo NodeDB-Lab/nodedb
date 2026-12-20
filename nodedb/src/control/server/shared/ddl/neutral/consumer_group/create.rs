@@ -12,6 +12,7 @@
 use crate::control::catalog_entry::incarnation::RowKey;
 use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::event::cdc::consumer_group::ConsumerGroupDef;
 use crate::types::DatabaseId;
@@ -76,22 +77,25 @@ pub async fn create_consumer_group(
             .lifecycle_lock(database_id, tenant_id, &stream_name, &group_name);
     let _group_guard = lifecycle_lock.lock().await;
 
-    let group_exists = || {
-        exists_in_block(
-            &RowKey::ConsumerGroup(database_id.as_u64(), tenant_id, &stream_name, &group_name),
-            state
-                .group_registry
-                .get(database_id, tenant_id, &stream_name, &group_name)
-                .is_some(),
-        )
-    };
+    let guard = CreateGuard::new("consumer group", group_name.clone(), {
+        let (stream, group) = (stream_name.clone(), group_name.clone());
+        move |state| {
+            Ok(exists_in_block(
+                &RowKey::ConsumerGroup(database_id.as_u64(), tenant_id, &stream, &group),
+                state
+                    .group_registry
+                    .get(database_id, tenant_id, &stream, &group)
+                    .is_some(),
+            ))
+        }
+    });
     let duplicate = || {
         DdlError::new(
             "42710",
             format!("consumer group '{group_name}' already exists on stream '{stream_name}'"),
         )
     };
-    if group_exists() {
+    if guard.taken(state)? {
         if if_not_exists {
             return Ok(status("CREATE CONSUMER GROUP"));
         }
@@ -118,7 +122,7 @@ pub async fn create_consumer_group(
     // silent no-op.
     let entry =
         crate::control::catalog_entry::CatalogEntry::PutConsumerGroupIfAbsent(Box::new(def));
-    if propose_if_free(state, entry, || Ok(group_exists())).await? == Created::Taken {
+    if propose_if_free(state, entry, guard).await? == Created::Taken {
         if if_not_exists {
             return Ok(status("CREATE CONSUMER GROUP"));
         }

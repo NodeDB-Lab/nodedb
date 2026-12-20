@@ -16,6 +16,7 @@ use crate::control::catalog_entry::incarnation::RowKey;
 use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::event::cdc::stream_def::{
     ChangeStreamDef, CompactionConfig, LateDataPolicy, OpFilter, RetentionConfig, StreamFormat,
@@ -42,23 +43,27 @@ pub async fn create_change_stream(
     require_tenant_admin(identity, "create change streams")?;
 
     let tenant_id = identity.tenant_id.as_u64();
-    let catalog = state.credentials.catalog();
 
     // The check runs again under the DDL preparation lock, so two concurrent
     // creates of one stream cannot both commit. A catalog-read fault stops the
     // create: it must not pass as "no stream".
     let duplicate = || DdlError::new("42710", format!("change stream '{name}' already exists"));
-    let stream_exists = || -> Result<bool, DdlError> {
-        let committed = catalog
-            .get_change_stream(database_id, tenant_id, name)
-            .map_err(|e| DdlError::from_error(&e))?
-            .is_some();
-        Ok(exists_in_block(
-            &RowKey::ChangeStream(database_id.as_u64(), tenant_id, name),
-            committed,
-        ))
-    };
-    if stream_exists()? {
+    let guard = CreateGuard::new("change stream", name, {
+        let name = name.to_string();
+        move |state| {
+            let committed = state
+                .credentials
+                .catalog()
+                .get_change_stream(database_id, tenant_id, &name)
+                .map_err(|e| DdlError::from_error(&e))?
+                .is_some();
+            Ok(exists_in_block(
+                &RowKey::ChangeStream(database_id.as_u64(), tenant_id, &name),
+                committed,
+            ))
+        }
+    });
+    if guard.taken(state)? {
         if if_not_exists {
             return Ok(status("CREATE CHANGE STREAM"));
         }
@@ -184,7 +189,7 @@ pub async fn create_change_stream(
     }
 
     let entry = crate::control::catalog_entry::CatalogEntry::PutChangeStream(Box::new(def));
-    let Created::Proposed(outcome) = propose_if_free(state, entry, stream_exists).await? else {
+    let Created::Proposed(outcome) = propose_if_free(state, entry, guard).await? else {
         if if_not_exists {
             return Ok(status("CREATE CHANGE STREAM"));
         }

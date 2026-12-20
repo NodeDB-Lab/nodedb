@@ -7,10 +7,13 @@ pub(crate) mod check_values;
 pub mod commit;
 mod commit_calvin;
 mod commit_fence;
+#[cfg(test)]
+pub(crate) mod commit_test_support;
 pub mod conn_scope;
 pub mod connection;
 pub mod connection_alloc;
 pub mod connection_stream;
+pub mod create_guard;
 pub mod cross_shard_mode;
 mod cursor;
 pub mod cursor_spill;

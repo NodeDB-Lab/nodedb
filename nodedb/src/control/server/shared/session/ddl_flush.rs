@@ -221,6 +221,7 @@ async fn reserve_buffered(
     // Checked under the preparation lease, which every DDL takes: no other
     // role or user change commits between this check and the finalize, so
     // the finalize never applies part of the batch.
+    super::create_guard::check_batch(&buffered, state)?;
     crate::control::catalog_entry::role_rules::check_batch(
         buffered.iter().map(|item| &item.entry),
         state.credentials.catalog(),

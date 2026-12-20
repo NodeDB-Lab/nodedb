@@ -12,6 +12,7 @@ use nodedb_types::DatabaseId;
 use crate::control::catalog_entry::incarnation::RowKey;
 use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::event::alert::types::{AlertCondition, AlertDef, CompareOp, NotifyTarget};
 
@@ -90,16 +91,19 @@ pub async fn create_alert(
     // The duplicate check runs again under the DDL preparation lock, so two
     // concurrent creates of one alert cannot both commit.
     let duplicate = || err("42710", format!("alert '{name}' already exists"));
-    let alert_exists = || {
-        exists_in_block(
-            &RowKey::AlertRule(database_id.as_u64(), tenant_id, name),
-            state
-                .alert_registry
-                .get(database_id.as_u64(), tenant_id, name)
-                .is_some(),
-        )
-    };
-    if alert_exists() {
+    let guard = CreateGuard::new("alert", name, {
+        let name = name.to_string();
+        move |state| {
+            Ok(exists_in_block(
+                &RowKey::AlertRule(database_id.as_u64(), tenant_id, &name),
+                state
+                    .alert_registry
+                    .get(database_id.as_u64(), tenant_id, &name)
+                    .is_some(),
+            ))
+        }
+    });
+    if guard.taken(state)? {
         return Err(duplicate());
     }
 
@@ -151,7 +155,7 @@ pub async fn create_alert(
 
     // Replicate the row and the registry install to every node.
     let entry = crate::control::catalog_entry::CatalogEntry::PutAlertRule(Box::new(def.clone()));
-    if propose_if_free(state, entry, || Ok(alert_exists())).await? == Created::Taken {
+    if propose_if_free(state, entry, guard).await? == Created::Taken {
         return Err(duplicate());
     }
 

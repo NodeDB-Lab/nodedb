@@ -13,6 +13,7 @@ use crate::control::server::shared::ddl::catalog::propose_and_apply_async;
 use crate::control::server::shared::ddl::neutral::auth_support::{require_tenant_admin, status};
 use crate::control::server::shared::ddl::neutral::create_propose::{Created, propose_if_free};
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::parse::parse_create_procedure;
@@ -30,20 +31,23 @@ pub async fn create_procedure(
     let parsed = parse_create_procedure(sql)?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    let catalog = state.credentials.catalog();
-
     // The check runs again under the DDL preparation lock, so two concurrent
     // creates of one procedure cannot both commit. A catalog-read fault stops
     // the create: it must not pass as "no procedure".
     let name = parsed.name.as_str();
     let duplicate = || DdlError::new("42723", format!("procedure '{name}' already exists"));
-    let procedure_exists = || -> Result<bool, DdlError> {
-        Ok(catalog
-            .get_procedure_in_database(database_id, tenant_id, name)
-            .map_err(|e| DdlError::from_error(&e))?
-            .is_some())
-    };
-    if !parsed.or_replace && procedure_exists()? {
+    let guard = CreateGuard::new("procedure", name, {
+        let name = name.to_string();
+        move |state| {
+            Ok(state
+                .credentials
+                .catalog()
+                .get_procedure_in_database(database_id, tenant_id, &name)
+                .map_err(|e| DdlError::from_error(&e))?
+                .is_some())
+        }
+    });
+    if !parsed.or_replace && guard.taken(state)? {
         return Err(duplicate());
     }
 
@@ -79,7 +83,7 @@ pub async fn create_procedure(
     let entry = crate::control::catalog_entry::CatalogEntry::PutProcedure(Box::new(stored.clone()));
     if parsed.or_replace {
         propose_and_apply_async(state, &entry).await?;
-    } else if propose_if_free(state, entry, procedure_exists).await? == Created::Taken {
+    } else if propose_if_free(state, entry, guard).await? == Created::Taken {
         return Err(duplicate());
     }
 

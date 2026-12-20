@@ -18,6 +18,7 @@ use crate::control::server::shared::ddl::sync_dispatch::{
     SystemReason, SystemTask, dispatch_system_by,
 };
 use crate::control::server::shared::session::StatementDeadline;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::CrdtOp;
@@ -104,13 +105,21 @@ pub async fn create_checkpoint(
     // The name is checked again under the DDL preparation lock, so a create
     // that committed after the check above is refused, not replaced.
     let entry = CatalogEntry::PutCheckpoint(Box::new(record));
-    let created = propose_if_free(state, entry, || {
-        Ok(catalog
-            .get_checkpoint(doc, &checkpoint_name)
-            .map_err(|e| DdlError::from_error(&e))?
-            .is_some())
-    })
-    .await?;
+    let guard = CreateGuard::new("checkpoint", checkpoint_name.clone(), {
+        let (database, tenant) = (database_id.as_u64(), tenant_id.as_u64());
+        let (collection, doc_id) = (collection.clone(), doc_id.clone());
+        let name = checkpoint_name.clone();
+        move |state| {
+            let doc = CheckpointDoc::new(database, tenant, &collection, &doc_id);
+            Ok(state
+                .credentials
+                .catalog()
+                .get_checkpoint(doc, &name)
+                .map_err(|e| DdlError::from_error(&e))?
+                .is_some())
+        }
+    });
+    let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
         return Err(err(
             "42710",

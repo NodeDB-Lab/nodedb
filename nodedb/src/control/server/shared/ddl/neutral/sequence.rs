@@ -14,6 +14,7 @@ use crate::control::security::catalog::sequence_types::StoredSequence;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -145,10 +146,11 @@ pub async fn create_sequence(
 
     let name = def.name.clone();
     let entry = crate::control::catalog_entry::CatalogEntry::PutSequence(Box::new(def));
-    let created = propose_if_free(state, entry, || {
-        Ok(state.sequence_registry.exists(db, tenant_id, &name))
-    })
-    .await?;
+    let guard = CreateGuard::new("sequence", name.clone(), {
+        let name = name.clone();
+        move |state| Ok(state.sequence_registry.exists(db, tenant_id, &name))
+    });
+    let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
         return if req.if_not_exists {
             Ok(status("CREATE SEQUENCE"))

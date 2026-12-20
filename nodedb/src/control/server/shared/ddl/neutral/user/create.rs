@@ -13,6 +13,8 @@ use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_asyn
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 use crate::types::TenantId;
 
@@ -93,6 +95,7 @@ pub async fn create_user(
     let mut deferred_err: Option<DdlError> = None;
     let mut if_not_exists_noop = false;
     let mut planned: Option<(TenantId, u64)> = None;
+    let mut observed: Option<CreateGuard> = None;
 
     // Re-check tenant resolution, username uniqueness, and role validity, then
     // allocate/hash via `prepare_new_user` and propose `PutUser` under the
@@ -135,6 +138,16 @@ pub async fn create_user(
         )? {
             deferred_err = Some(err);
             return Ok(Vec::new());
+        }
+
+        if ddl_buffer::is_active() {
+            match user_guard(username).observe_committed(state) {
+                Ok(guard) => observed = Some(guard),
+                Err(err) => {
+                    deferred_err = Some(err);
+                    return Ok(Vec::new());
+                }
+            }
         }
 
         // Build the full `StoredUser` locally (hash + salt + user_id).
@@ -199,7 +212,11 @@ pub async fn create_user(
     }
     // A `Buffered` outcome falls through: the open transaction owns the entry
     // until COMMIT, so neither the cache install nor the truncation check
-    // applies — the user does not exist yet and must not.
+    // applies — the user does not exist yet and must not. COMMIT runs the
+    // guard again, so a user another session committed meanwhile refuses it.
+    if let (BatchOutcome::Buffered, Some(observed)) = (&batch.outcome, observed) {
+        ddl_buffer::attach_create_guard(1, observed);
+    }
 
     state.audit_record(
         AuditEvent::PrivilegeChange,
@@ -209,6 +226,14 @@ pub async fn create_user(
     );
 
     Ok(status("CREATE USER"))
+}
+
+/// The name check COMMIT repeats for a buffered `CREATE USER`.
+fn user_guard(username: &str) -> CreateGuard {
+    let username = username.to_string();
+    CreateGuard::new("user", username.clone(), move |state| {
+        Ok(super::super::role_checks::visible_user(state, &username).is_some())
+    })
 }
 
 /// The result of a CREATE USER whose name is taken: a no-op success under

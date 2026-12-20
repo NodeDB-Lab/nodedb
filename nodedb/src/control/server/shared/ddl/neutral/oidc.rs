@@ -21,6 +21,7 @@ use crate::control::security::catalog::StoredOidcProvider;
 use crate::control::security::catalog::oidc_providers::StoredClaimMappingRule;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use nodedb_sql::ddl_ast::statement::OidcClaimMappingClause;
 
@@ -274,16 +275,21 @@ pub async fn create_oidc_provider(
     // concurrent creates cannot both commit a provider of one name or one
     // issuer route.
     let entry = CatalogEntry::PutOidcProvider(Box::new(provider));
-    let mut conflict: Option<DdlError> = None;
-    let created = propose_if_free(state, entry, || {
-        conflict = oidc_conflict(state, name, issuer, audience)?;
-        Ok(conflict.is_some())
-    })
-    .await?;
+    let guard = CreateGuard::new("OIDC provider", name, {
+        let (name, issuer, audience) = (
+            name.to_string(),
+            issuer.to_string(),
+            audience.map(str::to_string),
+        );
+        move |state| Ok(oidc_conflict(state, &name, &issuer, audience.as_deref())?.is_some())
+    });
+    let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
-        return Err(conflict.unwrap_or_else(|| {
-            DdlError::new("42710", format!("OIDC provider '{name}' already exists"))
-        }));
+        return Err(
+            oidc_conflict(state, name, issuer, audience)?.unwrap_or_else(|| {
+                DdlError::new("42710", format!("OIDC provider '{name}' already exists"))
+            }),
+        );
     }
 
     state.audit_record(
