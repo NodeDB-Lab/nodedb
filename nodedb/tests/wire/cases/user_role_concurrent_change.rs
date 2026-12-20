@@ -2,8 +2,8 @@
 
 //! Concurrent role changes on one user keep each other. A `GRANT ROLE r1`
 //! and a `REVOKE ROLE r2` that overlap leave the user holding `r1` and not
-//! `r2`. Only the final state is asserted: a statement may fail with a
-//! retryable error.
+//! `r2`. A statement that fails with the retryable `40001` runs again. Any
+//! other error fails the test.
 
 use std::sync::Arc;
 
@@ -12,6 +12,20 @@ use tokio::sync::Barrier;
 use crate::harness::TestServer;
 
 const ROUNDS: usize = 20;
+const ATTEMPTS: usize = 5;
+
+/// Run `sql` until it succeeds. Only a retryable serialization error runs it
+/// again, and only `ATTEMPTS` times.
+async fn exec_retrying(client: &tokio_postgres::Client, sql: &str) {
+    for _ in 0..ATTEMPTS {
+        match client.simple_query(sql).await {
+            Ok(_) => return,
+            Err(e) if e.code().is_some_and(|code| code.code() == "40001") => {}
+            Err(e) => panic!("`{sql}` refused with a non-retryable error: {e}"),
+        }
+    }
+    panic!("`{sql}` stayed retryable for {ATTEMPTS} attempts");
+}
 
 async fn roles_of(server: &TestServer, username: &str) -> Vec<String> {
     let rows = server
@@ -65,7 +79,7 @@ async fn concurrent_grant_and_revoke_keep_both_changes() {
             let barrier = Arc::clone(&barrier);
             tokio::spawn(async move {
                 barrier.wait().await;
-                let _ = client.simple_query("GRANT ROLE r1 TO u").await;
+                exec_retrying(&client, "GRANT ROLE r1 TO u").await;
             })
         };
         let revoke = {
@@ -73,7 +87,7 @@ async fn concurrent_grant_and_revoke_keep_both_changes() {
             let barrier = Arc::clone(&barrier);
             tokio::spawn(async move {
                 barrier.wait().await;
-                let _ = client.simple_query("REVOKE ROLE r2 FROM u").await;
+                exec_retrying(&client, "REVOKE ROLE r2 FROM u").await;
             })
         };
         grant.await.expect("grant task panicked");
