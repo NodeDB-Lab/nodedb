@@ -122,6 +122,7 @@ fn make_ctx<'a>(
         lease_scope,
         fire_triggers,
         single_statement_implicit,
+        cascade_depth: 0,
     }
 }
 

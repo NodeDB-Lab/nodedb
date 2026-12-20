@@ -151,6 +151,7 @@ pub(super) async fn run_task_loop(
         lease_scope: plan_lease_scope,
         fire_triggers,
         single_statement_implicit,
+        cascade_depth: 0,
     });
     let mut statement_events = StatementEvents::default();
     let mut returned_rows: Option<ShapedRows> = None;

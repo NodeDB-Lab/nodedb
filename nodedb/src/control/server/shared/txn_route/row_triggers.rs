@@ -159,7 +159,7 @@ pub(super) async fn fire_before(
         tenant_id: task.tenant_id,
         info: &info,
         old_row: &old_row,
-        cascade_depth: 0,
+        cascade_depth: ctx.cascade_depth,
         txn: ctx.txn,
     })
     .await?;
@@ -264,7 +264,7 @@ pub(super) async fn fire_after(
         tenant_id: task_scope.tenant_id,
         info: &row.info,
         old_row: &row.old_row,
-        cascade_depth: 0,
+        cascade_depth: ctx.cascade_depth,
         txn: ctx.txn,
     })
     .await

@@ -151,7 +151,7 @@ impl<'s> OpenSystemTxn<'s> {
         }
     }
 
-    fn scope(&self) -> crate::Result<&TxnSession<'s>> {
+    pub(super) fn scope(&self) -> crate::Result<&TxnSession<'s>> {
         self.session.as_ref().ok_or_else(ended)
     }
 
@@ -247,25 +247,7 @@ impl<'s> OpenSystemTxn<'s> {
             Err(error) => return Err(staging_error(error)),
         }
 
-        // Retain the plan's leases on whatever this task buffered, so the
-        // COMMIT fence has versions to compare. A refusal means the session
-        // left the block underneath us; committing skips the fence.
-        if sessions.buffered_task_count(session_id) > buffered_before
-            && !sessions.attach_tx_lease_scope_since(
-                session_id,
-                buffered_before,
-                Arc::clone(lease_scope),
-            )
-        {
-            return Err(crate::Error::Internal {
-                detail: "retaining descriptor leases for a system transaction failed".into(),
-            });
-        }
-        // A joined body's tasks commit under `Trigger` on the Calvin path.
-        if matches!(scope, TxnSession::Joined { .. }) {
-            sessions.mark_body_tasks_since(session_id, buffered_before);
-        }
-        Ok(())
+        retain_buffered_leases(scope, buffered_before, lease_scope)
     }
 
     /// Hold `publishes` for the transaction's COMMIT, which writes them into
@@ -382,6 +364,32 @@ impl<'s> OpenSystemTxn<'s> {
         )
         .await;
     }
+}
+
+/// Retain `lease_scope` on tasks buffered since `buffered_before`, and mark
+/// joined-body tasks so they commit under `Trigger` on the Calvin path.
+fn retain_buffered_leases(
+    scope: &TxnSession<'_>,
+    buffered_before: usize,
+    lease_scope: &Arc<QueryLeaseScope>,
+) -> crate::Result<()> {
+    let sessions = scope.sessions();
+    let session_id = scope.session_id();
+    if sessions.buffered_task_count(session_id) > buffered_before
+        && !sessions.attach_tx_lease_scope_since(
+            session_id,
+            buffered_before,
+            Arc::clone(lease_scope),
+        )
+    {
+        return Err(crate::Error::Internal {
+            detail: "retaining descriptor leases for a system transaction failed".into(),
+        });
+    }
+    if matches!(scope, TxnSession::Joined { .. }) {
+        sessions.mark_body_tasks_since(session_id, buffered_before);
+    }
+    Ok(())
 }
 
 pub(super) fn commit_outcome_to_result(outcome: CommitOutcome) -> Result<(), SystemTxnError> {
