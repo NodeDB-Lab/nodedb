@@ -62,6 +62,8 @@ pub fn make_cdc_event(
         tenant_id: 1,
         new_value: Some(serde_json::json!({"id": seq})),
         old_value: None,
+        new_value_mp: Default::default(),
+        old_value_mp: Default::default(),
         schema_version: 0,
         field_diffs: None,
         system_time_ms: None,
