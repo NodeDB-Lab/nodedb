@@ -57,6 +57,7 @@ pub(crate) async fn build_search(
     // The allowed ids restrict the candidates before ranking: an id bound to
     // no row names no candidate.
     let prefilter = match &fields.allowed_ids {
+        Some(ids) if ids.is_empty() => Some(SurrogateBitmap::new()),
         Some(ids) => {
             let pks: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes()).collect();
             let surrogates = super::helpers::existing_surrogates(ctx, collection, &pks).await?;

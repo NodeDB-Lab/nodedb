@@ -65,29 +65,33 @@ pub(crate) async fn build_point_get_as_of(
         None => nodedb_types::SystemTimeScope::Current,
     };
     let catalog = ctx.state.credentials.catalog();
-    let stored = catalog.get_collection(
+    let Some(stored) = catalog.get_collection(
         ctx.database_id(),
         ctx.identity.tenant_id.as_u64(),
         collection,
-    )?;
-    if (as_of_ms.is_some() || valid_at_ms.is_some())
-        && !stored.as_ref().is_some_and(|c| c.bitemporal)
-    {
+    )?
+    else {
+        return Err(crate::Error::CollectionNotFound {
+            tenant_id: ctx.identity.tenant_id,
+            collection: collection.to_string(),
+        });
+    };
+    if (as_of_ms.is_some() || valid_at_ms.is_some()) && !stored.bitemporal {
         return Err(bad_req(format!(
             "collection '{collection}' is not bitemporal; AS OF / valid-time reads require WITH (bitemporal=true)"
         )));
     }
-    match stored.as_ref().map(|c| &c.collection_type) {
-        Some(CollectionType::KeyValue(_)) => Err(bad_req(
+    match &stored.collection_type {
+        CollectionType::KeyValue(_) => Err(bad_req(
             "PointGetAsOf is not supported on key-value collections",
         )),
-        Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => Err(bad_req(
+        CollectionType::Columnar(ColumnarProfile::Timeseries { .. }) => Err(bad_req(
             "PointGetAsOf not supported on timeseries collections (use SQL SELECT with time range)",
         )),
-        Some(CollectionType::Columnar(_)) => Err(bad_req(
+        CollectionType::Columnar(_) => Err(bad_req(
             "PointGetAsOf not supported on columnar collections (use SQL SELECT with filters)",
         )),
-        Some(CollectionType::Document(_)) | None => {
+        CollectionType::Document(_) => {
             let pk_bytes = doc_id.as_bytes().to_vec();
             let surrogate = super::helpers::existing_surrogate(ctx, collection, &pk_bytes).await?;
             Ok(PhysicalPlan::Document(DocumentOp::PointGet {
