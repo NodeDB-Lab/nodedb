@@ -91,6 +91,7 @@ mod core_loop;
 mod corruption_quarantine;
 mod crdt_sql_valid_time;
 mod crdt_sync_delete;
+mod crdt_sync_document_identity;
 mod crdt_sync_interval_only;
 mod crdt_sync_valid_time;
 mod crdt_truncate;

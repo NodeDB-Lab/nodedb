@@ -19,6 +19,7 @@ pub mod crdt_apply;
 pub mod crdt_constraints;
 pub mod crdt_doc;
 pub mod crdt_doc_delete_many;
+mod crdt_identity;
 pub mod crdt_list;
 pub mod crdt_materialize;
 mod crdt_materialize_delete;

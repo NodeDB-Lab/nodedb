@@ -278,7 +278,9 @@ impl CoreLoop {
     /// `FtsIndex` frame delivers text), `true` for user SQL DML on a
     /// `crdt='true'` collection (no separate frame — the merged row is the
     /// only source). `document_id` is the Loro row id the client addresses
-    /// the row by: the row's client identity.
+    /// the row by: the row's client identity. A schemaless row's stored body
+    /// names it under the collection's identity column, and the `WriteEvent`
+    /// carries that same body.
     pub(super) fn materialize_document_write(
         &mut self,
         task: &ExecutionTask,
@@ -295,6 +297,11 @@ impl CoreLoop {
         } = write;
         let database_id = task.request.database_id.as_u64();
         let storage_key = StorageKey::for_surrogate(surrogate);
+        let body = match self.crdt_identity_column(database_id, tid, collection) {
+            Some(column) => super::crdt_identity::carry_document_id(value, document_id, &column)?,
+            None => std::borrow::Cow::Borrowed(value),
+        };
+        let value: &[u8] = &body;
 
         // No chain guard: DDL refuses HASH_CHAIN on a CRDT collection, so this
         // write never reaches a chained row.
