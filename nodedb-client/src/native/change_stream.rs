@@ -17,7 +17,9 @@ use nodedb_types::protocol::{
 };
 
 use super::client::NativeClient;
-use super::connection::NativeConnection;
+use super::connection::{NativeConnection, check_error};
+
+const MAX_BUFFERED_BATCHES: usize = 64;
 
 /// Parameters for opening a push change stream subscription.
 #[derive(Debug, Clone)]
@@ -36,20 +38,20 @@ pub struct ChangeStreamRequest {
 }
 
 /// A single decoded change event delivered over a push subscription.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChangeEvent {
     pub offset: String,
     pub partition: u32,
     pub op: String,
     pub collection: String,
     pub key: String,
-    pub old_value: Option<String>,
-    pub new_value: Option<String>,
+    pub old_value: Option<nodedb_types::Value>,
+    pub new_value: Option<nodedb_types::Value>,
     pub timestamp_ms: u64,
 }
 
 /// A batch of change events emitted in a single `CHANGE_BATCH` frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChangeEventBatch {
     pub events: Vec<ChangeEvent>,
 }
@@ -85,8 +87,8 @@ impl NativeClient {
     ) -> NodeDbResult<ChangeStreamSubscription> {
         let mut conn = self.pool.dial_dedicated().await?;
         if (conn.capabilities & CAP_CHANGE_STREAM_PUSH) == 0 {
-            return Err(NodeDbError::internal(
-                "server does not advertise CAP_CHANGE_STREAM_PUSH",
+            return Err(NodeDbError::bad_request(
+                "unsupported feature (0A000): server does not advertise CAP_CHANGE_STREAM_PUSH",
             ));
         }
 
@@ -107,6 +109,21 @@ impl NativeClient {
         };
         conn.write_request(&wire_req).await?;
 
+        let Some(resp) = conn.read_response().await? else {
+            return Err(NodeDbError::sync_connection_failed(
+                "connection closed before SUBSCRIBED frame",
+            ));
+        };
+        check_error(&resp)?;
+        if resp.seq != seq
+            || resp.status != ResponseStatus::Partial
+            || resp.command.as_deref() != Some("SUBSCRIBED")
+        {
+            return Err(NodeDbError::internal(
+                "expected SUBSCRIBED acknowledgement frame",
+            ));
+        }
+
         Ok(ChangeStreamSubscription {
             conn,
             sub_seq: seq,
@@ -120,7 +137,8 @@ impl ChangeStreamSubscription {
     /// Receive the next batch of change events.
     ///
     /// Transparently skips `HEARTBEAT` frames and surfaces `RESET_REQUIRED`
-    /// as a typed error. Returns `Ok(None)` after clean unsubscribe or EOF.
+    /// or unexpected EOF as typed errors. Returns `Ok(None)` only after clean
+    /// unsubscribe/terminal completion.
     pub async fn next_batch(&mut self) -> NodeDbResult<Option<ChangeEventBatch>> {
         if let Some(batch) = self.buffered.pop_front() {
             return Ok(Some(batch));
@@ -132,14 +150,20 @@ impl ChangeStreamSubscription {
         loop {
             let Some(resp) = self.conn.read_response().await? else {
                 self.closed = true;
-                return Ok(None);
+                return Err(NodeDbError::sync_connection_failed(
+                    "change stream connection closed unexpectedly",
+                ));
             };
-            match decode_sub_frame(resp, self.sub_seq)? {
-                SubFrame::Batch(batch) => return Ok(Some(batch)),
-                SubFrame::Heartbeat => continue,
-                SubFrame::Terminal => {
+            match decode_sub_frame(resp, self.sub_seq) {
+                Ok(SubFrame::Batch(batch)) => return Ok(Some(batch)),
+                Ok(SubFrame::Heartbeat) => continue,
+                Ok(SubFrame::Terminal) => {
                     self.closed = true;
                     return Ok(None);
+                }
+                Err(e) => {
+                    self.closed = true;
+                    return Err(e);
                 }
             }
         }
@@ -150,6 +174,11 @@ impl ChangeStreamSubscription {
     /// Any interleaved `CHANGE_BATCH` frames arriving before the `ack` reply
     /// are buffered internally and returned by subsequent `next_batch()` calls.
     pub async fn ack(&mut self, partition: u32, offset: &str) -> NodeDbResult<()> {
+        if self.closed {
+            return Err(NodeDbError::sync_connection_failed(
+                "change stream subscription is closed",
+            ));
+        }
         let ack_seq = self.conn.next_seq();
         let req = NativeRequest {
             seq: ack_seq,
@@ -166,24 +195,36 @@ impl ChangeStreamSubscription {
         loop {
             let Some(resp) = self.conn.read_response().await? else {
                 self.closed = true;
-                return Err(NodeDbError::internal("connection closed before ack reply"));
+                return Err(NodeDbError::sync_connection_failed(
+                    "connection closed before ack reply",
+                ));
             };
             if resp.seq == ack_seq {
-                if resp.status == ResponseStatus::Error {
-                    let msg = resp
-                        .error
-                        .map(|e| e.message)
-                        .unwrap_or_else(|| "ack failed".into());
-                    return Err(NodeDbError::internal(msg));
-                }
+                check_error(&resp)?;
                 return Ok(());
             }
+            if resp.status == ResponseStatus::Error {
+                self.closed = true;
+                return Err(decode_error_frame(resp));
+            }
             if resp.seq == self.sub_seq {
-                match decode_sub_frame(resp, self.sub_seq)? {
-                    SubFrame::Batch(batch) => self.buffered.push_back(batch),
-                    SubFrame::Heartbeat => continue,
-                    SubFrame::Terminal => {
+                match decode_sub_frame(resp, self.sub_seq) {
+                    Ok(SubFrame::Batch(batch)) => {
+                        if self.buffered.len() >= MAX_BUFFERED_BATCHES {
+                            self.closed = true;
+                            return Err(NodeDbError::internal(
+                                "change stream client buffer exceeded MAX_BUFFERED_BATCHES",
+                            ));
+                        }
+                        self.buffered.push_back(batch);
+                    }
+                    Ok(SubFrame::Heartbeat) => continue,
+                    Ok(SubFrame::Terminal) => {
                         self.closed = true;
+                    }
+                    Err(e) => {
+                        self.closed = true;
+                        return Err(e);
                     }
                 }
             }
@@ -213,23 +254,26 @@ enum SubFrame {
     Terminal,
 }
 
-fn decode_sub_frame(resp: NativeResponse, sub_seq: u64) -> NodeDbResult<SubFrame> {
-    if resp.seq != sub_seq {
-        return Ok(SubFrame::Heartbeat);
-    }
-    if resp.status == ResponseStatus::Error {
-        if resp.command.as_deref() == Some("RESET_REQUIRED") {
-            let msg = resp
-                .error
-                .map(|e| e.message)
-                .unwrap_or_else(|| "RESET_REQUIRED".into());
-            return Err(NodeDbError::internal(format!("RESET_REQUIRED: {msg}")));
-        }
+fn decode_error_frame(resp: NativeResponse) -> NodeDbError {
+    if resp.command.as_deref() == Some("RESET_REQUIRED") {
         let msg = resp
             .error
             .map(|e| e.message)
-            .unwrap_or_else(|| "change stream error".into());
-        return Err(NodeDbError::internal(msg));
+            .unwrap_or_else(|| "RESET_REQUIRED".into());
+        return NodeDbError::internal(format!("RESET_REQUIRED: {msg}"));
+    }
+    match check_error(&resp) {
+        Err(e) => e,
+        Ok(()) => NodeDbError::internal("change stream error"),
+    }
+}
+
+fn decode_sub_frame(resp: NativeResponse, sub_seq: u64) -> NodeDbResult<SubFrame> {
+    if resp.status == ResponseStatus::Error {
+        return Err(decode_error_frame(resp));
+    }
+    if resp.seq != sub_seq {
+        return Ok(SubFrame::Heartbeat);
     }
     if resp.status == ResponseStatus::Ok {
         return Ok(SubFrame::Terminal);
@@ -243,18 +287,46 @@ fn decode_sub_frame(resp: NativeResponse, sub_seq: u64) -> NodeDbResult<SubFrame
         if row.len() < 8 {
             continue;
         }
+        let mut cells = row.into_iter();
+        let offset = cells
+            .next()
+            .and_then(|v| value_to_string(&v))
+            .unwrap_or_default();
+        let partition = cells.next().map(|v| value_to_u64(&v) as u32).unwrap_or(0);
+        let op = cells
+            .next()
+            .and_then(|v| value_to_string(&v))
+            .unwrap_or_default();
+        let collection = cells
+            .next()
+            .and_then(|v| value_to_string(&v))
+            .unwrap_or_default();
+        let key = cells
+            .next()
+            .and_then(|v| value_to_string(&v))
+            .unwrap_or_default();
+        let old_value = cells.next().and_then(value_to_opt);
+        let new_value = cells.next().and_then(value_to_opt);
+        let timestamp_ms = cells.next().map(|v| value_to_u64(&v)).unwrap_or(0);
         events.push(ChangeEvent {
-            offset: value_to_string(&row[0]).unwrap_or_default(),
-            partition: value_to_u64(&row[1]) as u32,
-            op: value_to_string(&row[2]).unwrap_or_default(),
-            collection: value_to_string(&row[3]).unwrap_or_default(),
-            key: value_to_string(&row[4]).unwrap_or_default(),
-            old_value: value_to_string(&row[5]),
-            new_value: value_to_string(&row[6]),
-            timestamp_ms: value_to_u64(&row[7]),
+            offset,
+            partition,
+            op,
+            collection,
+            key,
+            old_value,
+            new_value,
+            timestamp_ms,
         });
     }
     Ok(SubFrame::Batch(ChangeEventBatch { events }))
+}
+
+fn value_to_opt(v: nodedb_types::Value) -> Option<nodedb_types::Value> {
+    match v {
+        nodedb_types::Value::Null => None,
+        other => Some(other),
+    }
 }
 
 fn value_to_string(v: &nodedb_types::Value) -> Option<String> {
