@@ -16,6 +16,7 @@
 use crate::config::server::UnlockRequires;
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::security::blacklist::store::BlacklistStore;
+use crate::control::security::emergency::TwoPartyApproval;
 use crate::control::security::emergency_latch::{census, two_party_applies};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
@@ -165,19 +166,19 @@ pub(super) fn two_party_gate(
             format!("this superuser is still pending and cannot approve {operation} yet"),
         ));
     }
-    if state
+    match state
         .emergency
         .submit_two_party_approval(approval, &identity.username)
     {
-        return Err(err(
+        TwoPartyApproval::Pending => Err(err(
             "42000",
             "two-party authorization required: waiting for second admin approval",
-        ));
+        )),
+        TwoPartyApproval::Satisfied { first_approver } => Ok(TwoPartyGate {
+            applied: true,
+            first_approver: Some(first_approver),
+        }),
     }
-    Ok(TwoPartyGate {
-        applied: true,
-        first_approver: state.emergency.take_two_party_first_approver(approval),
-    })
 }
 
 /// Split a trailing `PERSIST` or `TRANSIENT` off the statement words.

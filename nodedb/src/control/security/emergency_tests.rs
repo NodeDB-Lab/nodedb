@@ -10,17 +10,22 @@ fn the_boot_override_covers_only_a_lockdown_set_before_the_boot() {
 #[test]
 fn a_satisfied_approval_names_its_first_approver_once() {
     let state = EmergencyState::default();
-    assert!(state.submit_two_party_approval("EMERGENCY LOCKDOWN", "a"));
-    assert!(!state.submit_two_party_approval("EMERGENCY LOCKDOWN", "b"));
-    assert_eq!(
+    assert!(
         state
-            .take_two_party_first_approver("EMERGENCY LOCKDOWN")
-            .as_deref(),
-        Some("a")
+            .submit_two_party_approval("EMERGENCY LOCKDOWN", "a")
+            .is_pending()
     );
     assert_eq!(
-        state.take_two_party_first_approver("EMERGENCY LOCKDOWN"),
-        None
+        state.submit_two_party_approval("EMERGENCY LOCKDOWN", "b"),
+        TwoPartyApproval::Satisfied {
+            first_approver: "a".into()
+        }
+    );
+    assert!(
+        state
+            .submit_two_party_approval("EMERGENCY LOCKDOWN", "b")
+            .is_pending(),
+        "a satisfied approval is consumed"
     );
 }
 use super::*;
@@ -43,13 +48,25 @@ fn two_party_auth() {
     let state = EmergencyState::default();
 
     // First approval — pending.
-    assert!(state.submit_two_party_approval("EMERGENCY LOCKDOWN", "admin_alice"));
+    assert!(
+        state
+            .submit_two_party_approval("EMERGENCY LOCKDOWN", "admin_alice")
+            .is_pending()
+    );
 
     // Same person — still pending.
-    assert!(state.submit_two_party_approval("EMERGENCY LOCKDOWN", "admin_alice"));
+    assert!(
+        state
+            .submit_two_party_approval("EMERGENCY LOCKDOWN", "admin_alice")
+            .is_pending()
+    );
 
     // Different person — satisfied.
-    assert!(!state.submit_two_party_approval("EMERGENCY LOCKDOWN", "admin_bob"));
+    assert!(
+        !state
+            .submit_two_party_approval("EMERGENCY LOCKDOWN", "admin_bob")
+            .is_pending()
+    );
 }
 
 #[test]
@@ -68,7 +85,11 @@ fn an_approval_stamped_ahead_of_the_clock_does_not_panic() {
         .write()
         .unwrap()
         .insert("EMERGENCY UNLOCK".into(), ("a".into(), now_secs() + 3_600));
-    assert!(!state.submit_two_party_approval("EMERGENCY UNLOCK", "b"));
+    assert!(
+        !state
+            .submit_two_party_approval("EMERGENCY UNLOCK", "b")
+            .is_pending()
+    );
 }
 
 #[test]

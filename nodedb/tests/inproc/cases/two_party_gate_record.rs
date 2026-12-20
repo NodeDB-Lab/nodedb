@@ -131,3 +131,45 @@ async fn a_refused_tenant_drop_keeps_its_approval() {
         .expect("the second approval drops it");
     handle.abort();
 }
+
+/// An approval that waits before a member user joins the tenant survives a
+/// second admin's refused attempt, and that admin's next attempt completes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_tenant_drop_approval_survives_a_refused_second_attempt() {
+    let server = TestServer::start().await;
+    let (su2, handle) = second_superuser(&server).await;
+    exec(&server, "CREATE TENANT pending_t ID 912").await;
+
+    let waiting = server
+        .exec("DROP TENANT pending_t")
+        .await
+        .expect_err("the first approval waits");
+    assert!(waiting.contains("42000"), "{waiting}");
+
+    let member_password = runtime_password();
+    exec(
+        &server,
+        &format!("CREATE USER pending_member PASSWORD '{member_password}' TENANT pending_t"),
+    )
+    .await;
+    let refused = su2
+        .simple_query("DROP TENANT pending_t")
+        .await
+        .expect_err("a member user refuses the drop");
+    assert!(
+        refused
+            .as_db_error()
+            .is_some_and(|e| e.message().contains("still belong")),
+        "{refused}"
+    );
+
+    exec(&server, "DROP USER pending_member").await;
+    su2.simple_query("DROP TENANT pending_t")
+        .await
+        .expect("the preserved first approval completes with the second admin's attempt");
+    assert_eq!(
+        rows_holding(&server, AuditEvent::TenantDeleted, "su2,nodedb"),
+        1
+    );
+    handle.abort();
+}
