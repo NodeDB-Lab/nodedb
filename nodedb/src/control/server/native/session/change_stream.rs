@@ -265,17 +265,14 @@ impl NativeSession {
         let crs = crate::control::crs_context::crs_context_for(&self.state);
 
         let reader_handle = tokio::spawn(async move {
-            loop {
-                match codec::read_frame(&mut read_half).await {
-                    Ok(Some(payload)) => match codec::decode_request(&payload, format) {
-                        Ok(req) => {
-                            if cmd_tx.send(req).await.is_err() {
-                                break;
-                            }
+            while let Ok(Some(payload)) = codec::read_frame(&mut read_half).await {
+                match codec::decode_request(&payload, format) {
+                    Ok(req) => {
+                        if cmd_tx.send(req).await.is_err() {
+                            break;
                         }
-                        Err(_) => break,
-                    },
-                    Ok(None) | Err(_) => break,
+                    }
+                    Err(_) => break,
                 }
             }
         });
