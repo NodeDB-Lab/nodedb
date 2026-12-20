@@ -67,12 +67,13 @@ pub(crate) async fn propose_if_free<F>(
 where
     F: FnOnce() -> Result<bool, DdlError>,
 {
-    propose_batch_if_free(state, vec![entry], taken).await
+    propose_all_if_free(state, vec![entry], taken).await
 }
 
-/// [`propose_if_free`] for a create that commits several entries together,
-/// such as a collection and the sequences its defaults read.
-pub(crate) async fn propose_batch_if_free<F>(
+/// [`propose_if_free`] for a create that writes several entries as one
+/// batch, such as an index record with its owner. The entries commit
+/// together or not at all.
+pub(crate) async fn propose_all_if_free<F>(
     state: &SharedState,
     entries: Vec<CatalogEntry>,
     taken: F,

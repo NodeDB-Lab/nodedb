@@ -27,6 +27,7 @@ mod sparse_index;
 mod support;
 mod text_index;
 mod vector_index;
+mod vector_reply;
 
 pub use crdt_merge::crdt_merge;
 pub use search_fusion::search_fusion;
