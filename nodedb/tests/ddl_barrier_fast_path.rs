@@ -272,3 +272,135 @@ async fn ddl_concurrent_if_not_exists_no_42p07() {
         h.await.expect("task join");
     }
 }
+
+#[tokio::test]
+async fn ddl_txn_create_index_then_insert_populates_index() {
+    let srv = TestServer::start().await;
+
+    srv.exec("BEGIN").await.expect("begin");
+    srv.exec("CREATE COLLECTION c_idx_pop (id INTEGER PRIMARY KEY, a INTEGER)")
+        .await
+        .expect("create c_idx_pop");
+    srv.exec("CREATE UNIQUE INDEX idx_c_idx_pop_a ON c_idx_pop (a)")
+        .await
+        .expect("create unique index");
+    srv.exec("INSERT INTO c_idx_pop (id, a) VALUES (1, 100)")
+        .await
+        .expect("insert into c_idx_pop");
+    srv.exec("COMMIT").await.expect("commit");
+
+    let rows = srv
+        .query_rows("SELECT id, a FROM c_idx_pop WHERE a = 100")
+        .await
+        .expect("indexed lookup");
+    assert_eq!(rows, vec![vec!["1".to_string(), "100".to_string()]]);
+
+    let dup = srv
+        .exec("INSERT INTO c_idx_pop (id, a) VALUES (2, 100)")
+        .await;
+    assert!(dup.is_err(), "duplicate value on unique index must fail");
+}
+
+#[tokio::test]
+async fn ddl_txn_create_two_indexes_single_barrier() {
+    let barriers = install_barrier_counter();
+    let srv = TestServer::start().await;
+
+    barriers.store(0, Ordering::SeqCst);
+
+    srv.exec("BEGIN").await.expect("begin");
+    srv.exec("CREATE COLLECTION c_two_idx (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
+        .await
+        .expect("create c_two_idx");
+    srv.exec("CREATE INDEX i1_two ON c_two_idx (a)")
+        .await
+        .expect("create i1_two");
+    srv.exec("CREATE INDEX i2_two ON c_two_idx (b)")
+        .await
+        .expect("create i2_two");
+    srv.exec("COMMIT").await.expect("commit");
+
+    assert_eq!(
+        barriers.load(Ordering::SeqCst),
+        1,
+        "CREATE + two CREATE INDEX in one txn must fire exactly one barrier"
+    );
+
+    srv.exec("INSERT INTO c_two_idx (id, a, b) VALUES (1, 11, 22)")
+        .await
+        .expect("insert c_two_idx");
+    let by_a = srv
+        .query_rows("SELECT id FROM c_two_idx WHERE a = 11")
+        .await
+        .expect("lookup by a");
+    let by_b = srv
+        .query_rows("SELECT id FROM c_two_idx WHERE b = 22")
+        .await
+        .expect("lookup by b");
+    assert_eq!(by_a, vec![vec!["1".to_string()]]);
+    assert_eq!(by_b, vec![vec!["1".to_string()]]);
+}
+
+#[tokio::test]
+async fn ddl_txn_create_drop_then_select_no_resurrection() {
+    let srv = TestServer::start().await;
+
+    srv.exec("BEGIN").await.expect("begin");
+    srv.exec("CREATE COLLECTION c_cd_sel (id INTEGER PRIMARY KEY)")
+        .await
+        .expect("create c_cd_sel");
+    srv.exec("DROP COLLECTION c_cd_sel")
+        .await
+        .expect("drop c_cd_sel");
+    srv.exec("SELECT 1").await.expect("select 1");
+    srv.exec("COMMIT").await.expect("commit");
+
+    assert!(
+        srv.exec("SELECT id FROM c_cd_sel").await.is_err(),
+        "CREATE->DROP->SELECT->COMMIT must not resurrect collection"
+    );
+}
+
+#[tokio::test]
+async fn ddl_streaming_mv_if_not_exists() {
+    let srv = TestServer::start().await;
+
+    srv.exec("CREATE COLLECTION smv_ine_src (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER)")
+        .await
+        .expect("create smv_ine_src");
+    srv.exec("CREATE CHANGE STREAM smv_ine_stream ON smv_ine_src")
+        .await
+        .expect("create smv_ine_stream");
+    let ddl = "CREATE MATERIALIZED VIEW IF NOT EXISTS smv_ine STREAMING AS \
+               SELECT region, COUNT(*) AS cnt, SUM(amount) AS total_amount \
+               FROM smv_ine_stream GROUP BY region";
+    srv.exec(ddl).await.expect("first streaming mv create");
+    srv.exec(ddl)
+        .await
+        .expect("second streaming mv IF NOT EXISTS must be a no-op");
+}
+
+#[tokio::test]
+async fn ddl_txn_savepoint_drop_rollback_then_insert() {
+    let srv = TestServer::start().await;
+
+    srv.exec("BEGIN").await.expect("begin");
+    srv.exec("CREATE COLLECTION c_sp (id TEXT PRIMARY KEY, v INTEGER)")
+        .await
+        .expect("create c_sp");
+    srv.exec("SAVEPOINT s1").await.expect("savepoint s1");
+    srv.exec("DROP COLLECTION c_sp").await.expect("drop c_sp");
+    srv.exec("ROLLBACK TO SAVEPOINT s1")
+        .await
+        .expect("rollback to savepoint s1");
+    srv.exec("INSERT INTO c_sp (id, v) VALUES ('k1', 1)")
+        .await
+        .expect("insert into c_sp");
+    let rows = srv
+        .query_rows("SELECT id FROM c_sp")
+        .await
+        .expect("select id from c_sp");
+    srv.exec("COMMIT").await.expect("commit");
+
+    assert_eq!(rows, vec![vec!["k1".to_string()]]);
+}

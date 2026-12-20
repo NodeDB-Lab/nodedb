@@ -9,8 +9,11 @@
 //! them. They share one task-local so the connection future gains one layer.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::{Duration, Instant};
+
+use crate::control::security::catalog::StoredCollection;
 
 use super::audit_context::AuditCtx;
 use super::ddl_buffer::DdlBuffer;
@@ -22,6 +25,11 @@ use super::read_scope::ReadSession;
 /// exposes the accessors; nothing outside reaches through this struct.
 pub(super) struct ConnScope {
     pub(super) ddl_buffer: RefCell<Option<DdlBuffer>>,
+    /// Uncommitted collections awaiting lazy local Data Plane registration,
+    /// always holding the latest buffered `StoredCollection` per key.
+    pub(super) pending_local_registrations: RefCell<HashMap<(u64, u64, String), StoredCollection>>,
+    /// Keys already flushed to local Data Plane cores during this transaction.
+    pub(super) flushed_local_registrations: RefCell<HashSet<(u64, u64, String)>>,
     pub(super) audit: RefCell<Option<AuditCtx>>,
     /// Sequences materialized from this connection's own buffered `CREATE
     /// SEQUENCE`, not yet visible in the shared registry. See
@@ -50,6 +58,8 @@ impl ConnScope {
     fn empty() -> Self {
         Self {
             ddl_buffer: RefCell::new(None),
+            pending_local_registrations: RefCell::new(HashMap::new()),
+            flushed_local_registrations: RefCell::new(HashSet::new()),
             audit: RefCell::new(None),
             ephemeral_sequences: RefCell::new(EphemeralSequences::new()),
             statement_deadline: Cell::new(None),

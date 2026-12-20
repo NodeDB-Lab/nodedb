@@ -30,7 +30,7 @@ use super::super::auth_support::status;
 use super::identity::canonical_stream_name;
 use super::replicate::propose_commit_offsets;
 
-fn authorize_offset_commit(
+pub(crate) fn authorize_offset_commit(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
