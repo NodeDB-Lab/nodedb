@@ -413,6 +413,7 @@ mod origination_tests {
             options: &[],
             flags: &[],
             balanced_raw: None,
+            if_not_exists: false,
         };
         create_collection(state, &test_identity(), &req, database_id)
             .await

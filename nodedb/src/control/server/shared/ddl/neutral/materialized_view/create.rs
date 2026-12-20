@@ -23,6 +23,7 @@ fn err(sqlstate: &str, message: String) -> DdlError {
 }
 
 /// `CREATE MATERIALIZED VIEW <name> ON <source> AS SELECT ... [WITH (...)]`
+#[allow(clippy::too_many_arguments)]
 pub async fn create_materialized_view(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
