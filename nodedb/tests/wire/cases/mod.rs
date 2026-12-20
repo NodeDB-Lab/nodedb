@@ -371,6 +371,7 @@ mod prepared_namespace_and_duplicate_557_558;
 mod procedural_local_vars_and_select_into;
 mod procedural_txn_visibility;
 mod procedure_e2e;
+mod procedure_sync_triggers;
 mod quantified_subquery_556;
 mod quantified_subquery_564;
 mod query_function_authorization;

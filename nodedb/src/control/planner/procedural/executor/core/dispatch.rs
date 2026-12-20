@@ -145,6 +145,7 @@ impl<'a> StatementExecutor<'a> {
             planned,
             lease_scope,
             sum_target_reads,
+            auth,
         } = self.plan_dml_tasks(&ctx, &bound_sql, read_txn).await?;
         // A lease this node lost ends the procedure with a retryable error
         // before the statement stages.
@@ -165,7 +166,10 @@ impl<'a> StatementExecutor<'a> {
                     sql: bound_sql.to_string(),
                 })
             }
-            StatementRoute::Local => self.stage_tasks(tasks, sum_target_reads, lease_scope).await,
+            StatementRoute::Local => {
+                self.stage_tasks(tasks, sum_target_reads, lease_scope, &auth)
+                    .await
+            }
         }
     }
 
@@ -176,14 +180,19 @@ impl<'a> StatementExecutor<'a> {
         tasks: Vec<nodedb_physical::physical_task::PhysicalTask>,
         reads: Vec<crate::control::server::shared::session::read_set::ReadSetEntry>,
         lease_scope: crate::control::lease::QueryLeaseScope,
+        auth: &crate::control::security::auth_context::AuthContext,
     ) -> crate::Result<()> {
         let mut txn = self.txn.lock().await;
         let open = self.open_txn(&mut txn).await?;
         open.record_reads(reads)?;
-        open.stage(SystemTxnStatement {
-            tasks,
-            lease_scope: std::sync::Arc::new(lease_scope),
-        })
+        open.stage_with_triggers(
+            SystemTxnStatement {
+                tasks,
+                lease_scope: std::sync::Arc::new(lease_scope),
+            },
+            auth,
+            self.cascade_depth,
+        )
         .await
         .map_err(crate::Error::from)
     }

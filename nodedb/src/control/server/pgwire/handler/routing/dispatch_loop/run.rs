@@ -125,6 +125,7 @@ impl NodeDbPgHandler {
             lease_scope: &plan_lease_scope,
             fire_triggers: true,
             single_statement_implicit,
+            cascade_depth: 0,
         });
         let mut statement_events = StatementEvents::default();
         // The statement's staged `RETURNING` replies are held to the

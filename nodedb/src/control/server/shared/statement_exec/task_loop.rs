@@ -120,6 +120,7 @@ pub(crate) async fn run_statement_loop(
         lease_scope: &plan_lease_scope,
         fire_triggers: true,
         single_statement_implicit,
+        cascade_depth: 0,
     });
     let mut statement_events = StatementEvents::default();
 

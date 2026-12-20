@@ -80,6 +80,8 @@ pub struct TxnTaskContext<'a> {
     /// `true` when running inside a single-statement implicit transaction
     /// outside any client `BEGIN` block (e.g., an autocommit `INSERT ... SELECT`).
     pub single_statement_implicit: bool,
+    /// Trigger cascade depth for nested DML triggered by procedural bodies.
+    pub cascade_depth: u32,
 }
 
 /// What one task of a statement came to in its transaction.
@@ -127,7 +129,7 @@ impl StatementEvents {
                     state: ctx.state,
                     identity: ctx.identity,
                     scope,
-                    cascade_depth: 0,
+                    cascade_depth: ctx.cascade_depth,
                     txn: ctx.txn,
                 },
                 &collection,

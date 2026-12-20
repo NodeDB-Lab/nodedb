@@ -13,6 +13,7 @@
 mod data_plane;
 mod joined;
 mod live;
+mod live_triggers;
 mod owned;
 mod run;
 mod scope;

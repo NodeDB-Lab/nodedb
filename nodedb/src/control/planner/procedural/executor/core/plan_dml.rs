@@ -25,6 +25,7 @@ pub(super) struct PlannedDml {
     pub(super) planned: usize,
     pub(super) lease_scope: QueryLeaseScope,
     pub(super) sum_target_reads: Vec<ReadSetEntry>,
+    pub(super) auth: crate::control::security::auth_context::AuthContext,
 }
 
 impl<'a> StatementExecutor<'a> {
@@ -90,6 +91,7 @@ impl<'a> StatementExecutor<'a> {
                         planned,
                         lease_scope,
                         sum_target_reads,
+                        auth: scope.auth().clone(),
                     })
                 },
             )
@@ -120,11 +122,14 @@ impl<'a> StatementExecutor<'a> {
             )
             .await?;
             let lease_scope = self.state.acquire_plan_lease_scope(&versions).await?;
+            let mut auth = security.auth().clone();
+            auth.database_id = Some(self.database_id);
             Ok(PlannedDml {
                 tasks,
                 planned,
                 lease_scope,
                 sum_target_reads,
+                auth,
             })
         })
         .await
