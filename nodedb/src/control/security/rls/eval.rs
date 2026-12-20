@@ -217,13 +217,14 @@ pub fn admit_compiled_write_value(
         .map_err(|error| crate::Error::PlanError {
             detail: format!("RLS write filter deserialization failed: {error}"),
         })?;
-    if crate::bridge::scan_filter::ScanFilter::rls_admits_value(&filters, image, crs) {
-        Ok(())
-    } else {
-        Err(crate::Error::RejectedAuthz {
-            tenant_id: crate::types::TenantId::new(tenant_id),
-            resource: format!("RLS write policy on '{collection}' rejected the row"),
-        })
+    let deny = |detail: String| crate::Error::RejectedAuthz {
+        tenant_id: crate::types::TenantId::new(tenant_id),
+        resource: format!("RLS write policy on '{collection}' {detail}"),
+    };
+    match crate::bridge::scan_filter::ScanFilter::all_truth(&filters, image, crs) {
+        Ok(truth) if nodedb_query::Edge::Policy.admits(truth) => Ok(()),
+        Ok(_) => Err(deny("rejected the row".into())),
+        Err(error) => Err(deny(format!("could not be evaluated: {error}"))),
     }
 }
 
