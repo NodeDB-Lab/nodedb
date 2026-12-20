@@ -59,8 +59,11 @@ const ALLOWED: &[&str] = &[
     // `tenant/move_tenant/cutover.rs` is absent: MOVE TENANT re-issues its
     // rows as durable writes and moves the namespace through one metadata
     // commit, whose post-apply lane reclaims the source storage.
-    // Event Plane rules dispatched back through the Control Plane.
+    // Event Plane rules and push notification sink storage ops dispatched
+    // back through the Control Plane.
     "event/alert/executor.rs",
+    "event/push/store_ops.rs",
+    "event/push/store_ops_point.rs",
     // Legs of a request whose capability was consumed at the entry point.
     "control/crdt_admission/legs.rs",
     // `sync/raft_dispatch/write.rs` is absent: a sync write proposes its

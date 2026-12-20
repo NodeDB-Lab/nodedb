@@ -519,21 +519,35 @@ async fn ws_live_halts_when_role_is_revoked_or_read_policy_is_added() {
         .await
         .expect("insert after-rls");
 
-    let halted_rls = tokio::time::timeout(Duration::from_secs(2), ws.next())
+    // Late read RLS policy filters events (failing closed when row image is absent)
+    // rather than halting the subscription with 0A000.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ws.next())
+            .await
+            .is_err(),
+        "late read RLS policy must suppress unauthorized/unverifiable event without leaking"
+    );
+
+    srv.exec("DROP RLS POLICY ws_halt_rls ON ws_halt_docs")
         .await
-        .expect("RLS halted error frame timeout")
+        .expect("drop ws_halt_rls");
+    srv.exec("INSERT INTO ws_halt_docs (id, owner) VALUES ('after-rls-drop', 'alice')")
+        .await
+        .expect("insert after-rls-drop");
+
+    let resumed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("resumed live frame timeout")
         .expect("stream ended")
         .expect("ws frame");
-    let Message::Text(halted_rls_text) = halted_rls else {
-        panic!("expected text RLS error frame, got {halted_rls:?}");
+    let Message::Text(resumed_text) = resumed else {
+        panic!("expected text resumed live frame, got {resumed:?}");
     };
-    let halted_rls_json: serde_json::Value = sonic_rs::from_str(&halted_rls_text).expect("json");
-    assert_eq!(
-        halted_rls_json["method"], "error",
-        "late read RLS policy must emit error frame and halt feed: {halted_rls_json}"
-    );
-    assert_eq!(halted_rls_json["params"]["sqlstate"], "0A000");
+    let resumed_json: serde_json::Value = sonic_rs::from_str(&resumed_text).expect("json");
+    assert_eq!(resumed_json["method"], "live");
+    assert_eq!(resumed_json["params"]["document_id"], "after-rls-drop");
 
+    drop(ws);
     for _ in 0..40 {
         if srv.shared.change_stream.subscriber_count() == baseline_subs {
             break;

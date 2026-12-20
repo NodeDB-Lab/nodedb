@@ -126,17 +126,14 @@ async fn live_select_and_show_changes_refuse_rls_permission_trees_and_redacted_p
         .await
         .expect("create read rls policy");
 
-    assert_sqlstate(
-        exec_as(
-            &server,
-            "live_reader",
-            "default",
-            "LIVE SELECT * FROM rls_live_docs",
-        )
-        .await,
-        "0A000",
-        "LIVE SELECT over read RLS policy",
-    );
+    exec_as(
+        &server,
+        "live_reader",
+        "default",
+        "LIVE SELECT * FROM rls_live_docs",
+    )
+    .await
+    .expect("LIVE SELECT over read RLS policy should succeed with per-event filtering");
     assert_sqlstate(
         exec_as(
             &server,
