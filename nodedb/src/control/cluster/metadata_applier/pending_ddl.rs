@@ -98,46 +98,18 @@ impl MetadataCommitApplier {
             return Ok(());
         }
         // Track the final live `PutCollection` per `(database_id, tenant_id, name)`
-        // and invalidate earlier entries on `DeleteCollection` / `PurgeCollection`
+        // and invalidate earlier entries on `DeactivateCollection` / `PurgeCollection`
         // so a deferred registration never resurrects a dropped/purged engine.
-        let mut coalesced_puts: std::collections::HashMap<
+        // `BTreeMap` keeps `(database_id, tenant_id, name)` iteration deterministic.
+        let mut coalesced_puts: std::collections::BTreeMap<
             (u64, u64, String),
             crate::control::security::catalog::StoredCollection,
-        > = std::collections::HashMap::new();
+        > = std::collections::BTreeMap::new();
         crate::control::catalog_entry::post_apply::collection::with_deferred_collection_register(
             async {
                 for object in &record.objects {
                     let entry = object_entry(object);
-                    if let Some(decoded) = decode_catalog_entry(entry) {
-                        match decoded {
-                            catalog_entry::CatalogEntry::PutCollection(stored)
-                            | catalog_entry::CatalogEntry::PutCollectionIfAbsent(stored) => {
-                                coalesced_puts.insert(
-                                    (
-                                        stored.database_id.as_u64(),
-                                        stored.tenant_id,
-                                        stored.name.clone(),
-                                    ),
-                                    *stored,
-                                );
-                            }
-                            catalog_entry::CatalogEntry::DeactivateCollection {
-                                database_id,
-                                tenant_id,
-                                name,
-                                ..
-                            }
-                            | catalog_entry::CatalogEntry::PurgeCollection {
-                                database_id,
-                                tenant_id,
-                                name,
-                                ..
-                            } => {
-                                coalesced_puts.remove(&(database_id, tenant_id, name));
-                            }
-                            _ => {}
-                        }
-                    }
+                    record_coalesced_entry(entry, &mut coalesced_puts);
                     self.apply_host_side_effects(entry, raft_index).await?;
                 }
                 Ok::<(), crate::Error>(())
@@ -146,12 +118,12 @@ impl MetadataCommitApplier {
         .await?;
 
         // Group surviving coalesced collection registrations by `(database_id, tenant_id)`
-        // so each tenant/database pair emits one `RegisterBatch` barrier instead of N.
+        // so each tenant/database pair emits one deterministic `RegisterBatch` barrier.
         if !coalesced_puts.is_empty() {
-            let mut by_scope: std::collections::HashMap<
+            let mut by_scope: std::collections::BTreeMap<
                 (u64, u64),
                 Vec<nodedb_physical::physical_plan::DocumentRegisterSpec>,
-            > = std::collections::HashMap::new();
+            > = std::collections::BTreeMap::new();
             let mut sum_sources = Vec::with_capacity(coalesced_puts.len());
             for ((db_id, tid, _name), stored) in coalesced_puts {
                 let spec = crate::control::server::shared::ddl::neutral::collection::register::build_register_spec_from_stored(
@@ -192,12 +164,12 @@ impl MetadataCommitApplier {
         Ok(())
     }
 
-    /// `DdlPendingCancel`: tear down the Data Plane engine registered for
-    /// every `Create`-shaped reserved object, then drop the pending
-    /// record. A collection's engine is registered eagerly at CREATE
-    /// statement time, independent of buffering, so an abandoned create
-    /// still needs the same `UnregisterCollection` teardown a real purge
-    /// uses. A name with any committed row keeps its engine.
+    /// `DdlPendingCancel`: tear down any Data Plane engine lazily registered
+    /// for a `Create`-shaped reserved object, then drop the pending record.
+    /// Collection registration is deferred until a same-txn Data Plane op or
+    /// finalize, so an abandoned create that triggered lazy registration still
+    /// needs the same `UnregisterCollection` teardown a real purge uses. A
+    /// name with any committed row keeps its engine.
     ///
     /// Each teardown is queued as a durable `_system.pending_reclaim` row
     /// before the record is dropped, so a crash before the teardown finishes
@@ -338,6 +310,54 @@ fn cancel_owns_engine(
     Ok(row.is_none())
 }
 
+/// Record coalesced collection puts and removals, recursing into
+/// `MetadataEntry::Batch` so deferred registration never suppresses an inner
+/// `PutCollection` without coalescing it.
+fn record_coalesced_entry(
+    entry: &MetadataEntry,
+    coalesced_puts: &mut std::collections::BTreeMap<
+        (u64, u64, String),
+        crate::control::security::catalog::StoredCollection,
+    >,
+) {
+    if let MetadataEntry::Batch { entries } = entry {
+        for inner in entries {
+            record_coalesced_entry(inner, coalesced_puts);
+        }
+        return;
+    }
+    if let Some(decoded) = decode_catalog_entry(entry) {
+        match decoded {
+            catalog_entry::CatalogEntry::PutCollection(stored)
+            | catalog_entry::CatalogEntry::PutCollectionIfAbsent(stored) => {
+                coalesced_puts.insert(
+                    (
+                        stored.database_id.as_u64(),
+                        stored.tenant_id,
+                        stored.name.clone(),
+                    ),
+                    *stored,
+                );
+            }
+            catalog_entry::CatalogEntry::DeactivateCollection {
+                database_id,
+                tenant_id,
+                name,
+                ..
+            }
+            | catalog_entry::CatalogEntry::PurgeCollection {
+                database_id,
+                tenant_id,
+                name,
+                ..
+            } => {
+                coalesced_puts.remove(&(database_id, tenant_id, name));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Decode a `CatalogEntry` payload from a `CatalogDdl` / `CatalogDdlAudited` entry.
 fn decode_catalog_entry(entry: &MetadataEntry) -> Option<catalog_entry::CatalogEntry> {
     let payload = match entry {
@@ -373,7 +393,7 @@ fn altered_descriptor(
 }
 
 /// `(database_id, tenant_id, name)` when `entry` is a collection create —
-/// the only shape that registers a Data Plane engine eagerly at DDL time.
+/// the only shape that may hold a Data Plane engine registered before finalize.
 fn created_collection_target(entry: &MetadataEntry) -> Option<CreatedCollection> {
     let payload = match entry {
         MetadataEntry::CatalogDdl { payload }

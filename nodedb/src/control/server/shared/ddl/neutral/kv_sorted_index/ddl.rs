@@ -51,21 +51,31 @@ pub async fn create_sorted_index(
         database_id,
         "sorted indexes",
     )?;
-    // Extract optional IF NOT EXISTS and index name.
+    // Extract optional IF NOT EXISTS and index name token-by-token so
+    // arbitrary whitespace (tabs, newlines, repeated spaces) is accepted.
     let rest = nodedb_types::strip_prefix_ascii_case_insensitive(sql, "CREATE SORTED INDEX ")
         .ok_or_else(|| ddl_err("42601", "expected CREATE SORTED INDEX"))?;
-    let (if_not_exists, rest) = match nodedb_types::strip_prefix_ascii_case_insensitive(
-        rest.trim_start(),
-        "IF NOT EXISTS ",
-    ) {
-        Some(after) => (true, after),
-        None => (false, rest),
+    let mut tokens = rest.split_whitespace();
+    let first = tokens
+        .next()
+        .ok_or_else(|| ddl_err("42601", "missing index name"))?;
+    let (if_not_exists, name_token) = if first.eq_ignore_ascii_case("IF") {
+        match (tokens.next(), tokens.next()) {
+            (Some(not_tok), Some(exists_tok))
+                if not_tok.eq_ignore_ascii_case("NOT")
+                    && exists_tok.eq_ignore_ascii_case("EXISTS") =>
+            {
+                let name = tokens
+                    .next()
+                    .ok_or_else(|| ddl_err("42601", "missing index name"))?;
+                (true, name)
+            }
+            _ => return Err(ddl_err("42601", "expected IF NOT EXISTS")),
+        }
+    } else {
+        (false, first)
     };
-    let index_name = parse_ident_token(
-        rest.split_whitespace()
-            .next()
-            .ok_or_else(|| ddl_err("42601", "missing index name"))?,
-    )?;
+    let index_name = parse_ident_token(name_token)?;
 
     // Extract collection name after ON.
     let on_pos = find_ascii_case_insensitive(sql, " ON ")
