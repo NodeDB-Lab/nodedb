@@ -13,6 +13,8 @@ use nodedb_types::DatabaseId;
 
 use crate::control::security::catalog::{StoredCollection, StoredMaterializedView};
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 
 use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
@@ -243,8 +245,22 @@ pub async fn create_materialized_view(
         crate::control::catalog_entry::CatalogEntry::PutMaterializedView(Box::new(view)),
         crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(target.clone())),
     ];
+    let guard = CreateGuard::new("materialized view", name.clone(), {
+        let name = name.clone();
+        move |state| Ok(name_taken(state, database_id, tenant_id.as_u64(), &name)?.is_some())
+    });
     let mut refused: Option<DdlError> = None;
+    let mut observed: Option<CreateGuard> = None;
     let batch = propose_catalog_batch_async(state, |_catalog| {
+        if ddl_buffer::is_active() {
+            match guard.clone().observe_committed(state) {
+                Ok(guard) => observed = Some(guard),
+                Err(err) => {
+                    refused = Some(err);
+                    return Ok(Vec::new());
+                }
+            }
+        }
         match name_taken(state, database_id, tenant_id.as_u64(), &name) {
             Ok(None) => Ok(entries),
             Ok(Some(err)) | Err(err) => {
@@ -266,7 +282,12 @@ pub async fn create_materialized_view(
     }
     let outcome = match batch.outcome {
         BatchOutcome::Replicated { log_index } => ProposeOutcome::Replicated { log_index },
-        BatchOutcome::Buffered => ProposeOutcome::Buffered,
+        BatchOutcome::Buffered => {
+            if let Some(observed) = observed {
+                ddl_buffer::attach_create_guard(batch.entries.len(), observed);
+            }
+            ProposeOutcome::Buffered
+        }
         BatchOutcome::Empty => {
             return Err(DdlError::internal(
                 "the materialized view create planned no catalog entry without a refusal",
@@ -409,13 +430,16 @@ async fn create_streaming_mv(
     // Reject a duplicate streaming MV. The check runs again under the DDL
     // preparation lock, so two concurrent creates cannot both commit.
     let duplicate = || err("42710", format!("streaming MV '{name}' already exists"));
-    let mv_exists = || {
-        state
-            .mv_registry
-            .get_def(database_id, tenant_id, name)
-            .is_some()
-    };
-    if mv_exists() {
+    let guard = CreateGuard::new("streaming MV", name, {
+        let name = name.to_string();
+        move |state| {
+            Ok(state
+                .mv_registry
+                .get_def(database_id, tenant_id, &name)
+                .is_some())
+        }
+    });
+    if guard.taken(state)? {
         if if_not_exists {
             return Ok(vec![DdlResult::Status {
                 command: "CREATE MATERIALIZED VIEW".to_string(),
@@ -445,7 +469,7 @@ async fn create_streaming_mv(
 
     let entry =
         crate::control::catalog_entry::CatalogEntry::PutStreamingMaterializedView(Box::new(def));
-    if propose_if_free(state, entry, || Ok(mv_exists())).await? == Created::Taken {
+    if propose_if_free(state, entry, guard).await? == Created::Taken {
         if if_not_exists {
             return Ok(vec![DdlResult::Status {
                 command: "CREATE MATERIALIZED VIEW".to_string(),

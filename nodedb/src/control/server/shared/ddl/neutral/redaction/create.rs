@@ -18,6 +18,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::redaction::{
     MAX_REDACTION_MASK_BYTES, RedactionMode, RedactionPolicy, RedactionRule,
 };
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -129,15 +130,18 @@ pub async fn create_redaction_policy(
             format!("a redaction policy already exists on '{collection}' for role '{for_role}'"),
         ))
     };
-    let policy_exists = |state: &SharedState| {
-        exists_in_block(
-            &RowKey::RedactionPolicy(tenant_id, &qualified_collection, for_role),
-            state
-                .redaction
-                .policy_exists(tenant_id, &qualified_collection, for_role),
-        )
-    };
-    if policy_exists(state) {
+    let guard = CreateGuard::new("redaction policy", name, {
+        let (collection, for_role) = (qualified_collection.clone(), for_role.to_string());
+        move |state| {
+            Ok(exists_in_block(
+                &RowKey::RedactionPolicy(tenant_id, &collection, &for_role),
+                state
+                    .redaction
+                    .policy_exists(tenant_id, &collection, &for_role),
+            ))
+        }
+    });
+    if guard.taken(state)? {
         return duplicate();
     }
 
@@ -154,7 +158,7 @@ pub async fn create_redaction_policy(
         .map_err(|e| DdlError::from_error_in_context("redaction serialize", &e))?;
 
     let entry = CatalogEntry::PutRedactionPolicy(Box::new(stored.clone()));
-    if propose_if_free(state, entry, || Ok(policy_exists(state))).await? == Created::Taken {
+    if propose_if_free(state, entry, guard).await? == Created::Taken {
         return duplicate();
     }
 

@@ -10,6 +10,7 @@ use crate::control::security::catalog::trigger_types::{
     TriggerEvents, TriggerExecutionMode, TriggerGranularity, TriggerSecurity, TriggerTiming,
 };
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -61,19 +62,22 @@ pub async fn create_trigger(
 
     let tenant_id = identity.tenant_id.as_u64();
 
-    let catalog = state.credentials.catalog();
-
     // The check runs again under the DDL preparation lock, so two concurrent
     // creates of one trigger cannot both commit. A catalog-read fault stops
     // the create: it must not pass as "no trigger".
     let duplicate = || DdlError::new("42710", format!("trigger '{name}' already exists"));
-    let trigger_exists = || -> Result<bool, DdlError> {
-        Ok(catalog
-            .get_trigger_in_database(database_id, tenant_id, name)
-            .map_err(|e| DdlError::from_error(&e))?
-            .is_some())
-    };
-    if !or_replace && trigger_exists()? {
+    let guard = CreateGuard::new("trigger", name, {
+        let name = name.to_string();
+        move |state| {
+            Ok(state
+                .credentials
+                .catalog()
+                .get_trigger_in_database(database_id, tenant_id, &name)
+                .map_err(|e| DdlError::from_error(&e))?
+                .is_some())
+        }
+    });
+    if !or_replace && guard.taken(state)? {
         return Err(duplicate());
     }
 
@@ -165,7 +169,7 @@ pub async fn create_trigger(
     let entry = crate::control::catalog_entry::CatalogEntry::PutTrigger(Box::new(stored.clone()));
     if or_replace {
         super::super::super::catalog::propose_and_apply_async(state, &entry).await?;
-    } else if propose_if_free(state, entry, trigger_exists).await? == Created::Taken {
+    } else if propose_if_free(state, entry, guard).await? == Created::Taken {
         return Err(duplicate());
     }
 

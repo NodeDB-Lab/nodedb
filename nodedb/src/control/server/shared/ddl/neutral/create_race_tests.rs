@@ -23,21 +23,21 @@ use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
 /// The SQLSTATEs a refused duplicate create answers with.
-const DUPLICATE: [&str; 4] = ["42710", "42P07", "42P04", "42723"];
+pub(super) const DUPLICATE: [&str; 4] = ["42710", "42P07", "42P04", "42723"];
 
 /// How long both statements get to reach the lock. A handler that takes a
 /// lock of its own first lets one statement in at a time, and the other
 /// arrives after the first commits.
 const REQUEST_WAIT: Duration = Duration::from_secs(3);
 
-struct Case {
-    label: &'static str,
+pub(super) struct Case {
+    pub(super) label: &'static str,
     /// Statements that create what the case depends on.
-    setup: &'static [&'static str],
-    sql: &'static str,
+    pub(super) setup: &'static [&'static str],
+    pub(super) sql: &'static str,
     /// The winner may refuse for a reason of the one-node harness, such as a
     /// rebuild that needs a data plane. The loser must still be a duplicate.
-    winner_may_refuse: bool,
+    pub(super) winner_may_refuse: bool,
 }
 
 const fn case(label: &'static str, setup: &'static [&'static str], sql: &'static str) -> Case {
@@ -51,7 +51,7 @@ const fn case(label: &'static str, setup: &'static [&'static str], sql: &'static
 
 const ITEMS: &str = "CREATE COLLECTION race_src (id TEXT PRIMARY KEY, v INT)";
 
-const CASES: &[Case] = &[
+pub(super) const CASES: &[Case] = &[
     case("role", &[], "CREATE ROLE race_role"),
     case(
         "user",
@@ -167,7 +167,7 @@ const CASES: &[Case] = &[
     ),
 ];
 
-fn superuser() -> AuthenticatedIdentity {
+pub(super) fn superuser() -> AuthenticatedIdentity {
     AuthenticatedIdentity::new_internal_service(
         1,
         "race",
@@ -180,7 +180,7 @@ fn superuser() -> AuthenticatedIdentity {
 }
 
 /// Run `sql` and report its outcome as `Ok` or the SQLSTATE of the refusal.
-async fn run(state: &SharedState, sql: &str) -> Result<(), String> {
+pub(super) async fn run(state: &SharedState, sql: &str) -> Result<(), String> {
     let scope = DetachedTxnScope::new();
     match ddl::dispatch(state, &superuser(), sql, DatabaseId::DEFAULT, &scope.ctx()).await {
         None => Err("unrecognized".to_string()),

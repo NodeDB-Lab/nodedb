@@ -30,6 +30,8 @@ pub mod consumer_group;
 pub mod continuous_agg;
 pub mod convert;
 pub mod crdt_ops;
+#[cfg(test)]
+mod create_commit_race_tests;
 mod create_propose;
 #[cfg(test)]
 mod create_race_tests;

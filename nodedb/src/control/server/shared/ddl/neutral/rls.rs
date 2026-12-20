@@ -9,6 +9,7 @@
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -211,15 +212,16 @@ pub async fn create_rls_policy(
             format!("RLS policy '{}' already exists on '{}'", name, collection),
         )
     };
-    let policy_exists = |state: &SharedState| {
-        exists_in_block(
-            &RowKey::RlsPolicy(tenant_id, &qualified_collection, name),
-            state
-                .rls
-                .policy_exists(tenant_id, &qualified_collection, name),
-        )
-    };
-    if policy_exists(state) {
+    let guard = CreateGuard::new("RLS policy", name, {
+        let (collection, policy) = (qualified_collection.clone(), name.to_string());
+        move |state| {
+            Ok(exists_in_block(
+                &RowKey::RlsPolicy(tenant_id, &collection, &policy),
+                state.rls.policy_exists(tenant_id, &collection, &policy),
+            ))
+        }
+    });
+    if guard.taken(state)? {
         if if_not_exists {
             return Ok(status("CREATE RLS POLICY"));
         }
@@ -247,7 +249,7 @@ pub async fn create_rls_policy(
         .map_err(|e| DdlError::from_error_in_context("rls serialize", &e))?;
 
     let entry = CatalogEntry::PutRlsPolicy(Box::new(stored));
-    if propose_if_free(state, entry, || Ok(policy_exists(state))).await? == Created::Taken {
+    if propose_if_free(state, entry, guard).await? == Created::Taken {
         if if_not_exists {
             return Ok(status("CREATE RLS POLICY"));
         }

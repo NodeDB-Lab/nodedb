@@ -14,6 +14,7 @@ use crate::control::server::shared::ddl::catalog::propose_and_apply_async;
 use crate::control::server::shared::ddl::neutral::auth_support::{require_tenant_admin, status};
 use crate::control::server::shared::ddl::neutral::create_propose::{Created, propose_if_free};
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::validate::validate_function_body;
@@ -55,10 +56,11 @@ pub(crate) async fn propose_function(
         return propose_and_apply_async(state, &entry).await.map(|_| ());
     }
     let (tenant_id, name) = (stored.tenant_id, stored.name.as_str());
-    let created = propose_if_free(state, entry, || {
-        function_exists(state, database_id, tenant_id, name)
-    })
-    .await?;
+    let guard = CreateGuard::new("function", name, {
+        let name = name.to_string();
+        move |state| function_exists(state, database_id, tenant_id, &name)
+    });
+    let created = propose_if_free(state, entry, guard).await?;
     match created {
         Created::Taken => Err(function_taken(name)),
         Created::Proposed { .. } => Ok(()),
