@@ -39,6 +39,7 @@ pub(super) async fn try_typed(
             predicate_raw,
             is_restrictive,
             on_deny_raw,
+            if_not_exists,
             tenant_id_override,
         }) => Some(
             rls::create_rls_policy(
@@ -51,6 +52,7 @@ pub(super) async fn try_typed(
                     predicate_raw,
                     is_restrictive: *is_restrictive,
                     on_deny_raw: on_deny_raw.as_deref(),
+                    if_not_exists: *if_not_exists,
                     tenant_id_override: *tenant_id_override,
                     database_id,
                 },

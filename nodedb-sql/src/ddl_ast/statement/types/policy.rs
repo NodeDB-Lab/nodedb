@@ -27,6 +27,7 @@ pub enum PolicyStmt {
         predicate_raw: String,
         is_restrictive: bool,
         on_deny_raw: Option<String>,
+        if_not_exists: bool,
         tenant_id_override: Option<u64>,
     },
     DropRlsPolicy {

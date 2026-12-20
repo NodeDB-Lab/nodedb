@@ -28,6 +28,7 @@ pub(super) async fn try_typed(
             name,
             collection,
             with_clause_raw,
+            if_not_exists,
         }) => Some(
             change_stream::create_change_stream(
                 state,
@@ -36,6 +37,7 @@ pub(super) async fn try_typed(
                 name,
                 collection,
                 with_clause_raw,
+                *if_not_exists,
             )
             .await,
         ),
@@ -65,6 +67,7 @@ pub(super) async fn try_typed(
         NodedbStatement::StreamView(StreamViewStmt::CreateConsumerGroup {
             group_name,
             stream_name,
+            if_not_exists,
         }) => Some(
             consumer_group::create_consumer_group(
                 state,
@@ -72,6 +75,7 @@ pub(super) async fn try_typed(
                 database_id,
                 group_name,
                 stream_name,
+                *if_not_exists,
             )
             .await,
         ),
@@ -122,6 +126,7 @@ pub(super) async fn try_typed(
             source,
             query_sql,
             refresh_mode,
+            if_not_exists,
         }) => Some(
             materialized_view::create_materialized_view(
                 state,
@@ -131,6 +136,7 @@ pub(super) async fn try_typed(
                 source,
                 query_sql,
                 refresh_mode,
+                *if_not_exists,
             )
             .await,
         ),
@@ -155,6 +161,7 @@ pub(super) async fn try_typed(
             aggregate_exprs_raw,
             group_by,
             with_clause_raw,
+            if_not_exists,
         }) => Some(
             continuous_agg::create_continuous_aggregate(
                 state,
@@ -166,6 +173,7 @@ pub(super) async fn try_typed(
                     aggregate_exprs_raw,
                     group_by,
                     with_clause_raw,
+                    if_not_exists: *if_not_exists,
                     database_id,
                 },
             )
