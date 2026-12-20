@@ -256,7 +256,7 @@ mod tests {
 
         let table_bytes = e.initial_table_bytes();
         // Cap tenant 1 so one table fits, a second does not.
-        gov.set_tenant_memory_limit(db, TenantId::new(1), table_bytes + 1024);
+        gov.set_tenant_budget(db, TenantId::new(1), table_bytes + 1024);
 
         put(&mut e, b"k1", b"v1");
         assert_eq!(e.tables.len(), 1);

@@ -152,7 +152,7 @@ mod tests {
     fn tenant_over_budget_rejects_only_that_tenant() {
         let (mut core, _tx, _rx, _dir) = make_core();
         let gov = make_governor_at(EngineId::Kv, 0);
-        gov.set_tenant_memory_limit(
+        gov.set_tenant_budget(
             nodedb_types::DatabaseId::DEFAULT,
             nodedb_types::TenantId::new(1),
             100,

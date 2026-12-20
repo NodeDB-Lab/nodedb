@@ -278,13 +278,13 @@ fn gate1_replicated_entry_check_respects_mode_delete_and_follower_exemptions() {
 fn gate1_rejects_over_budget_tenant_without_blocking_other_tenant_or_delete() {
     let (mut state, _dir) = make_state_with_emergency(EngineId::Vector);
     let gov = MemoryGovernor::new(GovernorConfig {
-        global_ceiling: 100_000,
+        global_ceiling: 200_000,
         engine_limits: EngineLimits::uniform(10_000),
     })
     .expect("gov");
     let t1 = TenantId::new(1);
     let t2 = TenantId::new(2);
-    gov.set_tenant_memory_limit(DatabaseId::DEFAULT, t1, 500);
+    gov.set_tenant_budget(DatabaseId::DEFAULT, t1, 500);
     let tok = gov
         .try_reserve(DatabaseId::DEFAULT, t1, EngineId::Kv, 500)
         .expect("fill t1 quota");
@@ -295,7 +295,8 @@ fn gate1_rejects_over_budget_tenant_without_blocking_other_tenant_or_delete() {
         key: b"k".to_vec(),
         value: b"v".to_vec(),
         ttl_ms: 0,
-        declared_columns: None,
+        surrogate: nodedb_types::Surrogate::new(1),
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::Pending,
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
