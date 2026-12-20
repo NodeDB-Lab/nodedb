@@ -29,6 +29,13 @@ pub(super) fn try_parse(
 
 fn parse_create(sql: &str) -> Result<NodedbStatement, SqlError> {
     let mut rest = statement_suffix(sql, "CREATE RLS POLICY")?;
+    let mut if_not_exists = false;
+    if starts_keyword(rest, "IF") {
+        rest = consume_keyword(rest, "IF")?;
+        rest = consume_keyword(rest, "NOT")?;
+        rest = consume_keyword(rest, "EXISTS")?;
+        if_not_exists = true;
+    }
     let (name, after_name) = parse_identifier(rest)?;
     rest = consume_keyword(after_name, "ON")?;
     let (collection, after_collection) = parse_identifier(rest)?;
@@ -45,6 +52,7 @@ fn parse_create(sql: &str) -> Result<NodedbStatement, SqlError> {
         predicate_raw,
         is_restrictive,
         on_deny_raw,
+        if_not_exists,
         tenant_id_override,
     }))
 }
@@ -307,5 +315,24 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn create_rls_policy_if_not_exists() {
+        let sql = "CREATE RLS POLICY IF NOT EXISTS p ON c FOR READ USING (x = 1)";
+        let NodedbStatement::Policy(PolicyStmt::CreateRlsPolicy {
+            name,
+            collection,
+            if_not_exists,
+            ..
+        }) = try_parse(&sql.to_uppercase(), &[], sql)
+            .expect("recognized")
+            .expect("parses")
+        else {
+            panic!("expected CreateRlsPolicy");
+        };
+        assert_eq!(name, "p");
+        assert_eq!(collection, "c");
+        assert!(if_not_exists);
     }
 }

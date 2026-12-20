@@ -9,6 +9,7 @@ pub enum StreamViewStmt {
         name: String,
         collection: String,
         with_clause_raw: String,
+        if_not_exists: bool,
     },
     DropChangeStream {
         name: String,
@@ -24,6 +25,7 @@ pub enum StreamViewStmt {
     CreateConsumerGroup {
         group_name: String,
         stream_name: String,
+        if_not_exists: bool,
     },
     DropConsumerGroup {
         name: String,
@@ -40,6 +42,7 @@ pub enum StreamViewStmt {
         source: String,
         query_sql: String,
         refresh_mode: String,
+        if_not_exists: bool,
     },
     DropMaterializedView {
         name: String,
@@ -55,6 +58,7 @@ pub enum StreamViewStmt {
         aggregate_exprs_raw: String,
         group_by: Vec<String>,
         with_clause_raw: String,
+        if_not_exists: bool,
     },
     DropContinuousAggregate {
         name: String,

@@ -29,6 +29,7 @@ pub async fn create_consumer_group(
     database_id: DatabaseId,
     group_name: &str,
     stream_name: &str,
+    if_not_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "create consumer groups")?;
 
@@ -74,6 +75,9 @@ pub async fn create_consumer_group(
         .get(database_id, tenant_id, &stream_name, &group_name)
         .is_some()
     {
+        if if_not_exists {
+            return Ok(status("CREATE CONSUMER GROUP"));
+        }
         return Err(DdlError::new(
             "42710",
             format!("consumer group '{group_name}' already exists on stream '{stream_name}'"),
