@@ -206,13 +206,7 @@ impl Pool {
                         .await
                         .is_ok()
                     {
-                        return Ok(PooledConnection {
-                            conn: Some(entry.conn),
-                            auth_gen: new_gen,
-                            token_exp: tok_exp,
-                            inner: Arc::clone(&self.inner),
-                            _permit: permit,
-                        });
+                        return Ok((entry.conn, new_gen, tok_exp));
                     }
                 }
                 drop(entry.conn);
