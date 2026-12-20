@@ -2,8 +2,8 @@
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::protocol::{
-    CAP_COLUMNAR, CAP_CRDT, CAP_FTS, CAP_GRAPHRAG, CAP_SPATIAL, CAP_STREAMING, CAP_TIMESERIES,
-    HelloAckFrame, HelloFrame, PROTO_VERSION,
+    CAP_CHANGE_STREAM_PUSH, CAP_COLUMNAR, CAP_CRDT, CAP_FTS, CAP_GRAPHRAG, CAP_SPATIAL,
+    CAP_STREAMING, CAP_TIMESERIES, HelloAckFrame, HelloFrame, PROTO_VERSION,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -19,7 +19,8 @@ impl NativeConnection {
             | CAP_CRDT
             | CAP_SPATIAL
             | CAP_TIMESERIES
-            | CAP_COLUMNAR;
+            | CAP_COLUMNAR
+            | CAP_CHANGE_STREAM_PUSH;
 
         let hello = HelloFrame {
             proto_min: 1,

@@ -184,6 +184,14 @@ pub enum OpCode {
     KvPut = 0xA3,
     /// Single-key KV delete (idempotent no-op on missing key).
     KvDel = 0xA4,
+
+    // ── Push change stream operations ────────────────────────────
+    /// Open a push change stream subscription on the current connection.
+    SubscribeChangeStream = 0xA5,
+    /// Acknowledge a processed change stream offset and replenish push credits.
+    AckChangeStream = 0xA6,
+    /// Close an active push change stream subscription.
+    UnsubscribeChangeStream = 0xA7,
 }
 
 impl OpCode {
@@ -234,6 +242,7 @@ impl OpCode {
                 | OpCode::PointPutIfVersion
                 | OpCode::KvPut
                 | OpCode::KvDel
+                | OpCode::AckChangeStream
         )
     }
 }
@@ -342,6 +351,9 @@ impl TryFrom<u8> for OpCode {
             0xA2 => Ok(OpCode::KvGet),
             0xA3 => Ok(OpCode::KvPut),
             0xA4 => Ok(OpCode::KvDel),
+            0xA5 => Ok(OpCode::SubscribeChangeStream),
+            0xA6 => Ok(OpCode::AckChangeStream),
+            0xA7 => Ok(OpCode::UnsubscribeChangeStream),
             other => Err(UnknownOpCode(other)),
         }
     }
@@ -468,5 +480,18 @@ mod tests {
         assert!(!OpCode::KvGet.is_write());
         assert!(OpCode::KvPut.is_write());
         assert!(OpCode::KvDel.is_write());
+    }
+
+    #[test]
+    fn change_stream_opcodes_roundtrip_and_write_classification() {
+        assert_eq!(OpCode::try_from(0xA5), Ok(OpCode::SubscribeChangeStream));
+        assert_eq!(OpCode::try_from(0xA6), Ok(OpCode::AckChangeStream));
+        assert_eq!(OpCode::try_from(0xA7), Ok(OpCode::UnsubscribeChangeStream));
+        assert_eq!(u8::from(OpCode::SubscribeChangeStream), 0xA5);
+        assert_eq!(u8::from(OpCode::AckChangeStream), 0xA6);
+        assert_eq!(u8::from(OpCode::UnsubscribeChangeStream), 0xA7);
+        assert!(!OpCode::SubscribeChangeStream.is_write());
+        assert!(OpCode::AckChangeStream.is_write());
+        assert!(!OpCode::UnsubscribeChangeStream.is_write());
     }
 }

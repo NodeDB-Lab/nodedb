@@ -13,8 +13,46 @@ use super::NativeConnection;
 use super::response::io_err;
 
 impl NativeConnection {
-    pub(super) fn next_seq(&self) -> u64 {
+    pub(crate) fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Write a single framed [`NativeRequest`] without waiting for a response.
+    pub(crate) async fn write_request(&mut self, req: &NativeRequest) -> NodeDbResult<()> {
+        let payload = zerompk::to_msgpack_vec(req)
+            .map_err(|e| NodeDbError::serialization("msgpack", format!("request encode: {e}")))?;
+        let len = payload.len() as u32;
+        self.stream
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(io_err)?;
+        self.stream.write_all(&payload).await.map_err(io_err)?;
+        self.stream.flush().await.map_err(io_err)?;
+        Ok(())
+    }
+
+    /// Read the next framed [`NativeResponse`], returning `Ok(None)` on clean EOF.
+    pub(crate) async fn read_response(&mut self) -> NodeDbResult<Option<NativeResponse>> {
+        let mut len_buf = [0u8; FRAME_HEADER_LEN];
+        match self.stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(io_err(e)),
+        }
+        let resp_len = u32::from_be_bytes(len_buf);
+        if resp_len > MAX_FRAME_SIZE {
+            return Err(NodeDbError::internal(format!(
+                "response frame too large: {resp_len}"
+            )));
+        }
+        let mut resp_buf = vec![0u8; resp_len as usize];
+        self.stream
+            .read_exact(&mut resp_buf)
+            .await
+            .map_err(io_err)?;
+        let resp: NativeResponse = zerompk::from_msgpack(&resp_buf)
+            .map_err(|e| NodeDbError::serialization("msgpack", format!("response decode: {e}")))?;
+        Ok(Some(resp))
     }
 
     /// Send a request and read the response.

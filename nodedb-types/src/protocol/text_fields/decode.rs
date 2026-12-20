@@ -338,6 +338,18 @@ impl<'a> zerompk::FromMessagePack<'a> for TextFields {
                 FID_VALID_AT_MS => {
                     out.valid_at_ms = Some(reader.read_i64()?);
                 }
+                FID_STREAM_NAME => {
+                    out.stream_name = Some(reader.read_string()?.into_owned());
+                }
+                FID_CONSUMER_GROUP => {
+                    out.consumer_group = Some(reader.read_string()?.into_owned());
+                }
+                FID_PARTITION => {
+                    out.partition = Some(reader.read_u32()?);
+                }
+                FID_CREDITS => {
+                    out.credits = Some(reader.read_u32()?);
+                }
                 // A field ID the encoder never writes is a malformed frame.
                 unknown => {
                     return Err(zerompk::Error::UnknownKey(format!(
@@ -704,5 +716,21 @@ mod tests {
         let decoded = roundtrip(&tf);
         assert_eq!(decoded.as_of_ms, Some(1_700_000_000_000));
         assert_eq!(decoded.valid_at_ms, Some(1_700_000_123_456));
+    }
+
+    #[test]
+    fn change_stream_fields_roundtrip() {
+        let tf = TextFields {
+            stream_name: Some("orders_stream".into()),
+            consumer_group: Some("billing".into()),
+            partition: Some(7),
+            credits: Some(16),
+            ..Default::default()
+        };
+        let decoded = roundtrip(&tf);
+        assert_eq!(decoded.stream_name.as_deref(), Some("orders_stream"));
+        assert_eq!(decoded.consumer_group.as_deref(), Some("billing"));
+        assert_eq!(decoded.partition, Some(7));
+        assert_eq!(decoded.credits, Some(16));
     }
 }

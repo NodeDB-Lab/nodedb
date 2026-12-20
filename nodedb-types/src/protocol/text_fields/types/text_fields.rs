@@ -395,4 +395,18 @@ pub struct TextFields {
     /// Optional valid-time timestamp (epoch ms) for `OpCode::PointGetAsOf`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_at_ms: Option<i64>,
+
+    // ── Push change streams ──────────────────────────────────
+    /// Change stream name for `SubscribeChangeStream` / `AckChangeStream`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_name: Option<String>,
+    /// Consumer group name for `SubscribeChangeStream` / `AckChangeStream`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumer_group: Option<String>,
+    /// Partition ID for `AckChangeStream` / `SubscribeChangeStream`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition: Option<u32>,
+    /// Initial or replenished in-flight batch credit count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits: Option<u32>,
 }
