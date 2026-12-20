@@ -71,6 +71,40 @@ impl KvEngine {
             )
         }))
     }
+
+    /// Fetch-or-create `tkey`'s table for a live write, reserving the new
+    /// table's initial memory budget before allocating it.
+    ///
+    /// Checks identity and reserves memory before mutating `hash_to_*`,
+    /// `write_epochs`, or `tables`, so a refused write leaves no state behind.
+    /// Recovery/undo/replay paths use [`Self::table_for_write_or_create`] or
+    /// [`Self::without_table_quota`].
+    pub(in crate::engine::kv) fn table_for_live_write_or_create(
+        &mut self,
+        tkey: u64,
+        database_id: u64,
+        tenant_id: u64,
+        collection: &str,
+    ) -> Result<&mut KvHashTable, crate::engine::kv::KvWriteRefusal> {
+        self.check_table_identity(tkey, database_id, tenant_id, collection)?;
+        if !self.bypass_quota() {
+            self.reserve_new_table_memory(tkey, database_id, tenant_id, collection)?;
+        }
+        self.register_table_identity(tkey, database_id, tenant_id, collection)?;
+        self.bump_write_epoch(tkey);
+        let default_capacity = self.default_capacity;
+        let load_factor_threshold = self.load_factor_threshold;
+        let rehash_batch_size = self.rehash_batch_size;
+        let inline_threshold = self.inline_threshold;
+        Ok(self.tables.entry(tkey).or_insert_with(|| {
+            KvHashTable::new(
+                default_capacity,
+                load_factor_threshold,
+                rehash_batch_size,
+                inline_threshold,
+            )
+        }))
+    }
 }
 
 #[cfg(test)]

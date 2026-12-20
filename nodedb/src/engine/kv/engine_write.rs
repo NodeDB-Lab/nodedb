@@ -194,6 +194,11 @@ impl KvEngine {
         if matches!(identity, RowIdentity::KeepExisting) && old_meta.is_none() {
             return Ok(None);
         }
+        // Pre-reserve memory for a brand-new table before cancelling any old
+        // expiry or mutating `hash_to_*` / `write_epochs` / `tables`.
+        if !self.bypass_quota() {
+            self.reserve_new_table_memory(tkey, database_id, tenant_id, collection)?;
+        }
         self.register_table_identity(tkey, database_id, tenant_id, collection)?;
 
         let has_indexes = self.indexes.get(&tkey).is_some_and(|idx| !idx.is_empty());

@@ -252,6 +252,9 @@ impl CoreLoop {
             crate::engine::kv::KvWriteRefusal::IdentityConflict(error) => {
                 self.replay_record_unapplied("kv", stage, record_lsn, &error.to_string());
             }
+            crate::engine::kv::KvWriteRefusal::MemoryQuotaExceeded(error) => {
+                self.replay_record_unapplied("kv", stage, record_lsn, &error.to_string());
+            }
         }
     }
 

@@ -87,8 +87,8 @@ impl CoreLoop {
         let pk_column = self
             .kv_row_shape_of(database_id, tenant_id, &collection)
             .declared_pk;
-        let result = match expire_at_ms {
-            Some(expire_at_ms) => self.kv_engine.incr_with_absolute_expiry(
+        let result = self.kv_engine.without_table_quota(|kv| match expire_at_ms {
+            Some(expire_at_ms) => kv.incr_with_absolute_expiry(
                 ctx,
                 IncrStep {
                     delta,
@@ -99,10 +99,8 @@ impl CoreLoop {
                 admit,
                 pk_column.as_deref(),
             ),
-            None => self
-                .kv_engine
-                .incr(ctx, delta, ttl_ms, &shape, admit, pk_column.as_deref()),
-        };
+            None => kv.incr(ctx, delta, ttl_ms, &shape, admit, pk_column.as_deref()),
+        });
         let applied = self.log_kv_incr_result(&collection, &key, delta, record_lsn, result);
         if applied > 0 {
             self.sync_kv_key_search_replay(
@@ -221,6 +219,10 @@ impl CoreLoop {
             // Table-key hash collision across tenants/databases/collections.
             Err(AtomicError::Identity(error)) => {
                 self.replay_record_unapplied("kv", "incr_identity", record_lsn, &error.to_string());
+                0
+            }
+            Err(AtomicError::MemoryQuotaExceeded(error)) => {
+                self.replay_record_unapplied("kv", "incr_quota", record_lsn, &error.to_string());
                 0
             }
         }

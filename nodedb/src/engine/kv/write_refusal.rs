@@ -43,6 +43,20 @@ impl KvRowTooLarge {
     }
 }
 
+/// A KV write refused before allocating a new hash table because the memory
+/// governor denied the reservation (e.g. tenant or KV engine budget exceeded).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "KV memory budget exhausted for '{collection}' (database {database_id}, tenant {tenant_id}): \
+     {detail}"
+)]
+pub struct KvMemoryQuotaExceeded {
+    pub database_id: u64,
+    pub tenant_id: u64,
+    pub collection: String,
+    pub detail: String,
+}
+
 /// A KV write the engine refuses whole, storing nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KvWriteRefusal {
@@ -55,6 +69,9 @@ pub enum KvWriteRefusal {
     /// The table key already names another tenant's, database's, or collection's table.
     #[error(transparent)]
     IdentityConflict(#[from] super::engine::KvIdentityConflict),
+    /// The memory governor denied the new table's pre-allocation reservation.
+    #[error(transparent)]
+    MemoryQuotaExceeded(#[from] KvMemoryQuotaExceeded),
 }
 
 impl KvWriteRefusal {

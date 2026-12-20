@@ -88,15 +88,17 @@ impl CoreLoop {
             }
         };
 
-        if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
-            database_id,
-            tenant_id,
-            collection: &collection,
-            key: &key,
-            value: &computed.new_value,
-            ttl_ms: 0,
-            now_ms,
-            surrogate: nodedb_types::Surrogate::new(surrogate),
+        if let Err(e) = self.kv_engine.without_table_quota(|kv| {
+            kv.put(crate::engine::kv::KvPutParams {
+                database_id,
+                tenant_id,
+                collection: &collection,
+                key: &key,
+                value: &computed.new_value,
+                ttl_ms: 0,
+                now_ms,
+                surrogate: nodedb_types::Surrogate::new(surrogate),
+            })
         }) {
             self.replay_kv_write_refused("field_set", record_lsn, e);
             return Some(0);

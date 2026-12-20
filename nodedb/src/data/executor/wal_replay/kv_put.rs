@@ -127,10 +127,10 @@ impl CoreLoop {
             surrogate,
         };
         // The prior value the put displaced is of no interest to replay.
-        let written = match expire_at_ms {
-            Some(instant) => self.kv_engine.put_with_absolute_expiry(params, instant),
-            None => self.kv_engine.put(params),
-        };
+        let written = self.kv_engine.without_table_quota(|kv| match expire_at_ms {
+            Some(instant) => kv.put_with_absolute_expiry(params, instant),
+            None => kv.put(params),
+        });
         if let Err(e) = written {
             self.replay_kv_write_refused("put", record_lsn, e);
             return Some(0);
@@ -299,12 +299,13 @@ impl CoreLoop {
         };
         // The engine's own write count is redundant here: the caller counts the
         // entries it handed over.
-        let written = if entry_expire_at_ms.iter().any(Option::is_some) {
-            self.kv_engine
-                .batch_put_with_absolute_expiry(params, &entry_expire_at_ms)
-        } else {
-            self.kv_engine.batch_put(params)
-        };
+        let written = self.kv_engine.without_table_quota(|kv| {
+            if entry_expire_at_ms.iter().any(Option::is_some) {
+                kv.batch_put_with_absolute_expiry(params, &entry_expire_at_ms)
+            } else {
+                kv.batch_put(params)
+            }
+        });
         if let Err(e) = written {
             self.replay_kv_write_refused("batch_put", record_lsn, e);
             return Some(0);
