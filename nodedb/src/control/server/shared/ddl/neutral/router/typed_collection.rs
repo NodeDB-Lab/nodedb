@@ -307,7 +307,9 @@ async fn register_created(
     // until either a same-txn Data Plane op needs it or `apply_ddl_pending_finalize`
     // emits one coalesced `RegisterBatch` barrier at COMMIT.
     if !created.outcome.is_durable()
-        && crate::control::server::shared::session::ddl_buffer::mark_needs_local_registration()
+        && crate::control::server::shared::session::ddl_buffer::mark_needs_local_registration(
+            &created.collection,
+        )
     {
         return Ok(created.results);
     }

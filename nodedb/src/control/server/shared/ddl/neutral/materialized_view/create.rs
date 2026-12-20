@@ -46,7 +46,15 @@ pub async fn create_materialized_view(
     // below — no `PutMaterializedView` proposal, no target collection, and no
     // `ON` source-collection existence check (those are periodic-only).
     if refresh_mode.eq_ignore_ascii_case("STREAMING") {
-        return create_streaming_mv(state, identity, database_id, &name, &query_sql).await;
+        return create_streaming_mv(
+            state,
+            identity,
+            database_id,
+            &name,
+            &query_sql,
+            if_not_exists,
+        )
+        .await;
     }
 
     // Creating a periodic view follows the node's DDL authorization mode.
@@ -220,6 +228,7 @@ async fn create_streaming_mv(
     database_id: DatabaseId,
     name: &str,
     query_sql: &str,
+    if_not_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     super::super::auth_support::require_tenant_admin(
         identity,
@@ -228,6 +237,17 @@ async fn create_streaming_mv(
     crate::control::relation_name::check_relation_name("materialized view", name)?;
 
     let tenant_id = identity.tenant_id.as_u64();
+    if if_not_exists
+        && state
+            .mv_registry
+            .get_def(database_id, tenant_id, name)
+            .is_some()
+    {
+        return Ok(vec![DdlResult::Status {
+            command: "CREATE MATERIALIZED VIEW".to_string(),
+            rows_affected: None,
+        }]);
+    }
     let catalog = state.credentials.catalog();
     if catalog
         .get_materialized_view(database_id.as_u64(), tenant_id, name)
@@ -286,6 +306,12 @@ async fn create_streaming_mv(
         .get_def(database_id, tenant_id, name)
         .is_some()
     {
+        if if_not_exists {
+            return Ok(vec![DdlResult::Status {
+                command: "CREATE MATERIALIZED VIEW".to_string(),
+                rows_affected: None,
+            }]);
+        }
         return Err(err(
             "42710",
             format!("streaming MV '{name}' already exists"),

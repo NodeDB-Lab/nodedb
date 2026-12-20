@@ -168,6 +168,8 @@ pub async fn create_index(
         index_name_holder(state, database_id, tenant_id, &index_name, "CREATE INDEX")?
     {
         if if_not_exists
+            && existing.is_active
+            && existing.state != IndexRecordState::Dropping
             && existing.collection == collection
             && existing.kind == crate::control::security::catalog::IndexKind::Secondary
         {
@@ -312,6 +314,8 @@ pub async fn create_index(
             index_name_holder(state, database_id, tenant_id, &index_name, "CREATE INDEX")?
         {
             if if_not_exists
+                && existing.is_active
+                && existing.state != IndexRecordState::Dropping
                 && existing.collection == collection
                 && existing.kind == crate::control::security::catalog::IndexKind::Secondary
             {
