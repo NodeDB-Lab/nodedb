@@ -11,6 +11,7 @@ pub mod position;
 pub mod redaction;
 mod redaction_warn;
 pub mod registry;
+pub mod rls;
 pub mod router;
 pub mod sink_gate;
 pub mod sink_owner;

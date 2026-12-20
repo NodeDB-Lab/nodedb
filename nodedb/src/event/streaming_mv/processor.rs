@@ -60,6 +60,8 @@ pub fn process_write_event_for_mvs(event: &WriteEvent, registry: &MvRegistry, st
         tenant_id: event.tenant_id.as_u64(),
         new_value,
         old_value: None,
+        new_value_mp: Default::default(),
+        old_value_mp: Default::default(),
         schema_version: 0,
         field_diffs: None,
         system_time_ms: event.system_time_ms,

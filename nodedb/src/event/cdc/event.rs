@@ -10,6 +10,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use sonic_rs;
 
+use super::rls::CachedMsgpack;
 use crate::types::DatabaseId;
 
 /// A formatted CDC event ready for consumer delivery.
@@ -48,6 +49,12 @@ pub struct CdcEvent {
     /// Old row value (for UPDATE and DELETE). JSON bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_value: Option<serde_json::Value>,
+    /// Lazy MessagePack encoding of `new_value` (per-instance, never cloned).
+    #[serde(skip, default)]
+    pub new_value_mp: CachedMsgpack,
+    /// Lazy MessagePack encoding of `old_value` (per-instance, never cloned).
+    #[serde(skip, default)]
+    pub old_value_mp: CachedMsgpack,
     /// Schema version of the collection at the time of the event.
     /// Incremented on ALTER TABLE / schema changes. Consumers can detect
     /// schema changes by watching this field.
@@ -277,6 +284,8 @@ impl<'a> zerompk::FromMessagePack<'a> for CdcEvent {
             schema_version: required(schema_version, "schema_version")?,
             new_value,
             old_value,
+            new_value_mp: CachedMsgpack::default(),
+            old_value_mp: CachedMsgpack::default(),
             field_diffs,
             system_time_ms,
             valid_time_ms,
@@ -306,6 +315,8 @@ mod tests {
             new_value: Some(serde_json::json!({"id": 1, "total": 99.99})),
             old_value: None,
             schema_version: 0,
+            new_value_mp: CachedMsgpack::default(),
+            old_value_mp: CachedMsgpack::default(),
             field_diffs: None,
             system_time_ms: None,
             valid_time_ms: None,
@@ -339,6 +350,8 @@ mod tests {
             new_value: Some(serde_json::json!({"name": "Alice"})),
             old_value: Some(serde_json::json!({"name": "Bob"})),
             schema_version: 0,
+            new_value_mp: CachedMsgpack::default(),
+            old_value_mp: CachedMsgpack::default(),
             field_diffs: None,
             system_time_ms: None,
             valid_time_ms: None,
@@ -372,6 +385,8 @@ mod tests {
             new_value: Some(serde_json::json!({"name": "Carol"})),
             old_value: None,
             schema_version: 0,
+            new_value_mp: CachedMsgpack::default(),
+            old_value_mp: CachedMsgpack::default(),
             field_diffs: None,
             system_time_ms: Some(1_700_000_000_000),
             valid_time_ms: Some(1_500_000_000_000),
@@ -406,6 +421,8 @@ mod tests {
             new_value: Some(serde_json::json!({"name": "Dana"})),
             old_value: None,
             schema_version: 0,
+            new_value_mp: CachedMsgpack::default(),
+            old_value_mp: CachedMsgpack::default(),
             field_diffs: None,
             system_time_ms: None,
             valid_time_ms: None,
@@ -439,6 +456,8 @@ mod tests {
             new_value: None,
             old_value: None,
             schema_version: 0,
+            new_value_mp: CachedMsgpack::default(),
+            old_value_mp: CachedMsgpack::default(),
             field_diffs: None,
             system_time_ms: None,
             valid_time_ms: None,

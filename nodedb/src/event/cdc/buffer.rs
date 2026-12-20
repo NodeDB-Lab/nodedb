@@ -28,6 +28,9 @@ pub struct StreamBuffer {
     /// Set when the retained events changed since the CDC ledger last
     /// persisted them: an event was inserted, evicted or compacted away.
     changed: std::sync::atomic::AtomicBool,
+    /// Wake-up notifier fired after releasing the `events` write lock when a
+    /// new event is inserted.
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl StreamBuffer {
@@ -42,7 +45,14 @@ impl StreamBuffer {
             total_pushed: std::sync::atomic::AtomicU64::new(0),
             total_evicted: std::sync::atomic::AtomicU64::new(0),
             changed: std::sync::atomic::AtomicBool::new(false),
+            notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Returns a handle to the wake-up notifier fired after new events are
+    /// appended and the write lock is released.
+    pub fn notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.notify)
     }
 
     /// Push an event, preserving its supplied composite position.
@@ -56,10 +66,13 @@ impl StreamBuffer {
             tracing::warn!(stream = %self.name, "StreamBuffer RwLock poisoned, recovering");
             poisoned.into_inner()
         });
-        match self.push_locked(&mut events, event) {
+        let result = self.push_locked(&mut events, event);
+        drop(events);
+        match result {
             Some(evicted) => {
                 self.total_pushed
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.notify.notify_waiters();
                 evicted
             }
             None => 0,
@@ -80,30 +93,41 @@ impl StreamBuffer {
         event: Arc<CdcEvent>,
     ) -> Option<u64> {
         let position = event.position();
-        if events
-            .iter()
-            .any(|current| current.partition == event.partition && current.position() == position)
-        {
-            return None;
-        }
+        let is_fast_append = {
+            let mut tails = self
+                .partition_tails
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tail = tails.entry(event.partition).or_insert(CdcOffset::ZERO);
+            if position > *tail {
+                *tail = position;
+                true
+            } else {
+                false
+            }
+        };
 
-        let mut tails = self
-            .partition_tails
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tail = tails.entry(event.partition).or_insert(CdcOffset::ZERO);
-        if position > *tail {
-            *tail = position;
+        if is_fast_append {
+            events.push_back(event);
+        } else {
+            // Out-of-order replay/hydration: scan from the back for duplicates
+            // and the earliest position strictly greater than `position`.
+            let mut insert_at = events.len();
+            for (idx, current) in events.iter().enumerate().rev() {
+                if current.partition == event.partition {
+                    let cur_pos = current.position();
+                    if cur_pos == position {
+                        return None;
+                    }
+                    if cur_pos > position {
+                        insert_at = idx;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            events.insert(insert_at, event);
         }
-        drop(tails);
-
-        let insertion_index = events
-            .iter()
-            .position(|current| {
-                current.partition == event.partition && current.position() > position
-            })
-            .unwrap_or(events.len());
-        events.insert(insertion_index, event);
         self.changed
             .store(true, std::sync::atomic::Ordering::Release);
 
@@ -363,6 +387,8 @@ mod tests {
             tenant_id: 1,
             new_value: None,
             old_value: None,
+            new_value_mp: Default::default(),
+            old_value_mp: Default::default(),
             schema_version: 0,
             field_diffs: None,
             system_time_ms: None,
@@ -428,5 +454,25 @@ mod tests {
             .pop()
             .unwrap();
         assert!(Arc::ptr_eq(&shared, &read));
+    }
+
+    #[tokio::test]
+    async fn push_notifies_waiters_after_unlock() {
+        let buffer = Arc::new(StreamBuffer::new(
+            "notify_test".into(),
+            RetentionConfig::default(),
+        ));
+        let notifier = buffer.notifier();
+        let notified = notifier.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let pushed = buffer.push(event(1, 10));
+        assert_eq!(pushed, 0);
+        notified.await;
+
+        let events = buffer.read_partition_from(0, CdcOffset::ZERO, 10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].position(), CdcOffset::new(10, 1));
     }
 }
