@@ -562,6 +562,7 @@ mod tests {
                 options: &[],
                 flags: &[],
                 balanced_raw: None,
+                if_not_exists: false,
             },
             DatabaseId::DEFAULT,
         )
