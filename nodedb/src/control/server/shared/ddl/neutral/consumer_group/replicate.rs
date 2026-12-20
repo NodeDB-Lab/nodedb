@@ -49,7 +49,7 @@ pub(super) async fn propose_delete(
 /// Offsets apply as a monotonic max and stamp no descriptor version, so the
 /// commit takes no DDL preparation lease. Inside a transaction block it is
 /// buffered until COMMIT, like every other DDL the transaction issues.
-pub(super) async fn propose_commit_offsets(
+pub(crate) async fn propose_commit_offsets(
     state: &SharedState,
     def: &ConsumerGroupDef,
     offsets: Vec<PartitionOffset>,
