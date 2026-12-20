@@ -118,6 +118,7 @@ fn document_post_apply_collection(op: &DocumentOp) -> Option<String> {
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }

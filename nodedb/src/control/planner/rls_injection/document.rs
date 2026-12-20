@@ -184,6 +184,7 @@ pub(super) fn inject_document(ctx: &RlsCtx<'_>, op: &mut DocumentOp) -> crate::R
         // No-op: DDL writes no user row; authorized by the permission check
         // that precedes this pass.
         DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. } => Ok(()),
 

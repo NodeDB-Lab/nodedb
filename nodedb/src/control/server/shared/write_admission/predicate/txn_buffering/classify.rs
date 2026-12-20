@@ -43,6 +43,7 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | DocumentOp::Scan { .. }
             | DocumentOp::RangeScan { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
             | DocumentOp::EstimateCount { .. }

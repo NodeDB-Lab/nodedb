@@ -178,6 +178,7 @@ fn claiming_collection(op: &DocumentOp) -> Option<&str> {
         | DocumentOp::EstimateCount { .. }
         | DocumentOp::MaterializeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. } => None,
     }
@@ -249,6 +250,7 @@ impl Claims {
             | DocumentOp::EstimateCount { .. }
             | DocumentOp::MaterializeScan { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::DropIndex { .. }
             | DocumentOp::BackfillIndex { .. } => {}
         }

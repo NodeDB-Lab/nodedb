@@ -5,20 +5,26 @@
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
-/// Existence check backing the `CreateCollection` `if_not_exists: true`
-/// short-circuit above.
+/// Existence check backing the `CreateCollection` / `CreateTable`
+/// `if_not_exists: true` short-circuit. Only an active collection matches;
+/// soft-dropped collections are eligible to be recreated, and catalog read
+/// errors propagate instead of being swallowed.
 pub(super) fn collection_exists(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     name: &str,
     database_id: DatabaseId,
-) -> bool {
+) -> Result<bool, DdlError> {
     let catalog = state.credentials.catalog();
     let tid = identity.tenant_id.as_u64();
-    matches!(catalog.get_collection(database_id, tid, name), Ok(Some(_)))
+    catalog
+        .get_collection(database_id, tid, name)
+        .map(|opt| opt.is_some_and(|c| c.is_active))
+        .map_err(|e| DdlError::from_error(&e))
 }
 
 /// Extract the single-quoted collection argument from `SELECT LAST_VALUES('coll')`.

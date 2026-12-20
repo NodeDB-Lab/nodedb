@@ -51,9 +51,16 @@ pub async fn create_sorted_index(
         database_id,
         "sorted indexes",
     )?;
-    // Extract index name.
+    // Extract optional IF NOT EXISTS and index name.
     let rest = nodedb_types::strip_prefix_ascii_case_insensitive(sql, "CREATE SORTED INDEX ")
         .ok_or_else(|| ddl_err("42601", "expected CREATE SORTED INDEX"))?;
+    let (if_not_exists, rest) = match nodedb_types::strip_prefix_ascii_case_insensitive(
+        rest.trim_start(),
+        "IF NOT EXISTS ",
+    ) {
+        Some(after) => (true, after),
+        None => (false, rest),
+    };
     let index_name = parse_ident_token(
         rest.split_whitespace()
             .next()
@@ -118,6 +125,12 @@ pub async fn create_sorted_index(
         &index_name,
         "CREATE SORTED INDEX",
     )? {
+        if if_not_exists && taken.collection == collection && taken.kind == IndexKind::Sorted {
+            return Ok(vec![DdlResult::Status {
+                command: "CREATE SORTED INDEX".to_string(),
+                rows_affected: None,
+            }]);
+        }
         return Err(ddl_err(
             "42710",
             format!(

@@ -180,7 +180,7 @@ pub(super) fn classify_document_op(
 
         // Index / DDL: never stageable into the overlay, so no row-level
         // redo shape carries them.
-        DocumentOp::Register { .. }
+        DocumentOp::Register { .. } | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. } => Err(crate::Error::PlanError {
             detail: "document index/DDL op is not supported in transaction resolve".to_string(),

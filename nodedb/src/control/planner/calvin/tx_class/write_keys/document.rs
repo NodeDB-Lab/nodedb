@@ -113,6 +113,7 @@ pub(super) fn add_keys(keys: &mut WriteKeys, op: &DocumentOp) -> crate::Result<(
         | DocumentOp::EstimateCount { .. }
         | DocumentOp::MaterializeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. } => {
             return Err(not_a_write("a document read or index DDL op"));

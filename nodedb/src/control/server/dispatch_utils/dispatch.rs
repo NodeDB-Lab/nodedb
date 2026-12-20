@@ -397,6 +397,12 @@ pub(super) fn dispatch_to_data_plane_inner(
 }
 
 async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate::Result<Response> {
+    if crate::control::server::shared::session::ddl_buffer::has_pending_local_registrations() {
+        crate::control::server::shared::session::ddl_buffer::flush_pending_local_registrations(
+            shared,
+        )
+        .await?;
+    }
     let DataPlaneDispatch {
         tenant_id,
         database_id,

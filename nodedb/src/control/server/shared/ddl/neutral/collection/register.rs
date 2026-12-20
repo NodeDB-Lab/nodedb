@@ -324,6 +324,54 @@ pub(crate) fn build_doc_config_from_stored<S: CollectionSource + ?Sized>(
     })
 }
 
+/// Build a batchable [`DocumentRegisterSpec`] from a stored collection using
+/// the same index derivation and config builder as
+/// [`dispatch_register_from_stored`].
+pub(crate) fn build_register_spec_from_stored(
+    state: &SharedState,
+    coll: &StoredCollection,
+) -> crate::Result<nodedb_physical::physical_plan::DocumentRegisterSpec> {
+    let tenant_id = crate::types::TenantId::new(coll.tenant_id);
+    let mut indexes = derive_auto_indexes(coll.fields.iter().map(|(n, _)| n.as_str()));
+    extend_with_catalog_indexes(&mut indexes, coll);
+    build_register_spec_with_pending(state, tenant_id, coll, indexes, None)
+}
+
+fn build_register_spec_with_pending(
+    state: &SharedState,
+    tenant_id: crate::types::TenantId,
+    coll: &StoredCollection,
+    indexes: Vec<nodedb_physical::physical_plan::RegisteredIndex>,
+    pending: Option<nodedb_physical::physical_plan::PendingColumns>,
+) -> crate::Result<nodedb_physical::physical_plan::DocumentRegisterSpec> {
+    let catalog = state.credentials.catalog();
+    let text_fields = super::text_fields::text_field_set(catalog, coll)?;
+    let config = build_doc_config_from_stored(catalog, tenant_id, coll, &indexes, text_fields)?;
+
+    Ok(nodedb_physical::physical_plan::DocumentRegisterSpec {
+        collection: nodedb_types::QualifiedCollection::from_stored(
+            coll.database_id,
+            config.name.clone(),
+        )?,
+        indexes,
+        crdt_enabled: config.crdt_enabled,
+        storage_mode: config.storage_mode,
+        enforcement: Box::new(config.enforcement),
+        bitemporal: config.bitemporal,
+        conflict_policy: config.conflict_policy.clone(),
+        timeseries: config.timeseries.clone(),
+        vector_primary: config.vector_primary.clone(),
+        vector_fields: config.vector_fields.clone(),
+        declared_columns: config.declared_columns.clone(),
+        declared_key: config.declared_key.clone(),
+        text_fields: config.text_fields.clone(),
+        incarnation: config.incarnation,
+        digest: config.digest,
+        added_columns: config.added_columns.clone(),
+        pending,
+    })
+}
+
 async fn dispatch_register_from_stored_inner(
     state: &SharedState,
     tenant_id: crate::types::TenantId,
@@ -331,34 +379,8 @@ async fn dispatch_register_from_stored_inner(
     indexes: Vec<nodedb_physical::physical_plan::RegisteredIndex>,
     pending: Option<nodedb_physical::physical_plan::PendingColumns>,
 ) -> crate::Result<()> {
-    let catalog = state.credentials.catalog();
-    let text_fields = super::text_fields::text_field_set(catalog, coll)?;
-    let config = build_doc_config_from_stored(catalog, tenant_id, coll, &indexes, text_fields)?;
-
-    let plan = crate::bridge::envelope::PhysicalPlan::Document(
-        nodedb_physical::physical_plan::DocumentOp::Register {
-            collection: nodedb_types::QualifiedCollection::from_stored(
-                coll.database_id,
-                config.name.clone(),
-            )?,
-            indexes,
-            crdt_enabled: config.crdt_enabled,
-            storage_mode: config.storage_mode,
-            enforcement: Box::new(config.enforcement),
-            bitemporal: config.bitemporal,
-            conflict_policy: config.conflict_policy.clone(),
-            timeseries: config.timeseries.clone(),
-            vector_primary: config.vector_primary.clone(),
-            vector_fields: config.vector_fields.clone(),
-            declared_columns: config.declared_columns.clone(),
-            declared_key: config.declared_key.clone(),
-            text_fields: config.text_fields.clone(),
-            incarnation: config.incarnation,
-            digest: config.digest,
-            added_columns: config.added_columns.clone(),
-            pending,
-        },
-    );
+    let spec = build_register_spec_with_pending(state, tenant_id, coll, indexes, pending)?;
+    let plan = crate::bridge::envelope::PhysicalPlan::Document(spec.into_register_op());
 
     crate::control::server::broadcast::broadcast_register_to_all_cores(
         state,

@@ -26,6 +26,12 @@ fn collection_key(entry: &CatalogEntry) -> Option<(u64, u64, &str)> {
             tenant_id,
             name,
             ..
+        }
+        | CatalogEntry::PurgeCollection {
+            database_id,
+            tenant_id,
+            name,
+            ..
         } => Some((*database_id, *tenant_id, name.as_str())),
         _ => None,
     }
@@ -103,6 +109,19 @@ pub(super) fn advance_after(prior: &CatalogEntry, current: CatalogEntry) -> Cata
         ) => {
             current.descriptor_version = prior.descriptor_version.saturating_add(1);
             CatalogEntry::PutContinuousAggregate(current)
+        }
+        (CatalogEntry::PurgeCollection { .. }, CatalogEntry::PutCollection(mut current)) => {
+            // A purge deletes the row from redb before the re-create applies,
+            // so the new incarnation starts at descriptor version 1.
+            current.descriptor_version = 1;
+            CatalogEntry::PutCollection(current)
+        }
+        (
+            CatalogEntry::PurgeCollection { .. },
+            CatalogEntry::PutCollectionIfAbsent(mut current),
+        ) => {
+            current.descriptor_version = 1;
+            CatalogEntry::PutCollectionIfAbsent(current)
         }
         (
             CatalogEntry::DeactivateCollection {

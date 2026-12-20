@@ -23,4 +23,5 @@ pub struct CreateCollectionRequest<'a> {
     pub options: &'a [(String, String)],
     pub flags: &'a [String],
     pub balanced_raw: Option<&'a str>,
+    pub if_not_exists: bool,
 }

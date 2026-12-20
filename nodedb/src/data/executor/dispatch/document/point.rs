@@ -174,6 +174,7 @@ impl CoreLoop {
             | DocumentOp::EstimateCount { .. }
             | DocumentOp::InsertSelect { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
             | DocumentOp::DropIndex { .. }

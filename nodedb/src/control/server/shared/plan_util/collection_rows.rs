@@ -46,6 +46,7 @@ pub(super) fn document_collection(op: &DocumentOp) -> Option<&str> {
         } => Some(target_collection.as_str()),
         // The wrapped op is the intercepted write verbatim.
         DocumentOp::ResolveWrite(inner) => document_collection(inner),
+        DocumentOp::RegisterBatch(specs) => specs.first().map(|s| s.collection.as_str()),
         // The mutations can span collections. `metered_collections` names
         // each one.
         DocumentOp::ResolvedWrite { .. } => None,

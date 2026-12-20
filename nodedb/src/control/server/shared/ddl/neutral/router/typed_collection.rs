@@ -47,11 +47,17 @@ pub(super) async fn try_typed(
             ) {
                 return Some(Err(err));
             }
-            if *if_not_exists && collection_exists(state, identity, name, database_id) {
-                return Some(Ok(vec![DdlResult::Status {
-                    command: "CREATE COLLECTION".to_string(),
-                    rows_affected: None,
-                }]));
+            if *if_not_exists {
+                match collection_exists(state, identity, name, database_id) {
+                    Ok(true) => {
+                        return Some(Ok(vec![DdlResult::Status {
+                            command: "CREATE COLLECTION".to_string(),
+                            rows_affected: None,
+                        }]));
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Some(Err(e)),
+                }
             }
             let result = collection::create_collection(
                 state,
@@ -63,6 +69,7 @@ pub(super) async fn try_typed(
                     options,
                     flags,
                     balanced_raw: balanced_raw.as_deref(),
+                    if_not_exists: *if_not_exists,
                 },
                 database_id,
             )
@@ -87,11 +94,17 @@ pub(super) async fn try_typed(
             ) {
                 return Some(Err(err));
             }
-            if *if_not_exists && collection_exists(state, identity, name, database_id) {
-                return Some(Ok(vec![DdlResult::Status {
-                    command: "CREATE TABLE".to_string(),
-                    rows_affected: None,
-                }]));
+            if *if_not_exists {
+                match collection_exists(state, identity, name, database_id) {
+                    Ok(true) => {
+                        return Some(Ok(vec![DdlResult::Status {
+                            command: "CREATE TABLE".to_string(),
+                            rows_affected: None,
+                        }]));
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Some(Err(e)),
+                }
             }
             let result = collection::create_table(
                 state,
@@ -103,6 +116,7 @@ pub(super) async fn try_typed(
                     options,
                     flags,
                     balanced_raw: balanced_raw.as_deref(),
+                    if_not_exists: *if_not_exists,
                 },
                 database_id,
             )
@@ -286,6 +300,17 @@ async fn register_created(
     created: Result<collection::create::build::CreatedCollection, DdlError>,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let created = created?;
+    if created.already_existed {
+        return Ok(created.results);
+    }
+    // Inside an open transaction (`BEGIN ... COMMIT`), defer registration
+    // until either a same-txn Data Plane op needs it or `apply_ddl_pending_finalize`
+    // emits one coalesced `RegisterBatch` barrier at COMMIT.
+    if !created.outcome.is_durable()
+        && crate::control::server::shared::session::ddl_buffer::mark_needs_local_registration()
+    {
+        return Ok(created.results);
+    }
     collection::register_proposed_collection(state, created.outcome, &created.collection)
         .await
         .map_err(|e| DdlError::from_error(&e))?;

@@ -83,6 +83,7 @@ pub(super) fn resolver_for_document_op(op: &DocumentOp) -> Option<Box<dyn Engine
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }

@@ -159,6 +159,7 @@ fn collect_requirements(plan: &PhysicalPlan, out: &mut Vec<AuthorizationRequirem
                     | DocumentOp::BatchInsert { .. }
                     | DocumentOp::RangeScan { .. }
                     | DocumentOp::Register { .. }
+                    | DocumentOp::RegisterBatch(_)
                     | DocumentOp::IndexLookup { .. }
                     | DocumentOp::IndexedFetch { .. }
                     | DocumentOp::DropIndex { .. }
@@ -230,6 +231,7 @@ fn collect_requirements(plan: &PhysicalPlan, out: &mut Vec<AuthorizationRequirem
                 | DocumentOp::BatchInsert { .. }
                 | DocumentOp::RangeScan { .. }
                 | DocumentOp::Register { .. }
+                | DocumentOp::RegisterBatch(_)
                 | DocumentOp::IndexLookup { .. }
                 | DocumentOp::IndexedFetch { .. }
                 | DocumentOp::DropIndex { .. }

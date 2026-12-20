@@ -206,6 +206,7 @@ fn document_point_key(op: &DocumentOp) -> Option<LockKey> {
         | DocumentOp::MaterializeScan { .. }
         | DocumentOp::ResolveWrite(_)
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. } => None,
     }
