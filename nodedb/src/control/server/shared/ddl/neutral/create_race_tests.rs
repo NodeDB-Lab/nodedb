@@ -199,7 +199,9 @@ async fn wait_for_requests(requests: &AtomicUsize, want: usize) {
     }
 }
 
-async fn race(case: &Case) -> Result<(), String> {
+/// Run `case.sql` twice with both statements past their early name check
+/// before either commits, and return the two outcomes.
+async fn race_outcomes(case: &Case) -> Result<(Result<(), String>, Result<(), String>), String> {
     let cluster = boot().await;
     let state = Arc::clone(&cluster.state);
     for statement in case.setup {
@@ -222,6 +224,11 @@ async fn race(case: &Case) -> Result<(), String> {
         b.await.expect("second create task"),
     );
     cluster.shutdown().await;
+    Ok((a, b))
+}
+
+async fn race(case: &Case) -> Result<(), String> {
+    let (a, b) = race_outcomes(case).await?;
     let is_duplicate = |e: &str| DUPLICATE.iter().any(|code| e.starts_with(code));
     match (a, b) {
         (Ok(()), Err(e)) | (Err(e), Ok(())) if is_duplicate(&e) => Ok(()),
@@ -242,6 +249,50 @@ async fn the_second_of_two_racing_creates_refuses_with_a_duplicate_error() {
     for case in CASES {
         if let Err(why) = race(case).await {
             failed.push(format!("{}: {why}", case.label));
+        }
+    }
+    assert!(failed.is_empty(), "racing creates:\n{}", failed.join("\n"));
+}
+
+/// Creates written with `IF NOT EXISTS`. The statement that loses the race
+/// finds the name taken under the lock and skips.
+const IF_NOT_EXISTS: &[Case] = &[
+    case(
+        "change stream",
+        &[ITEMS],
+        "CREATE CHANGE STREAM IF NOT EXISTS race_cs ON race_src",
+    ),
+    case(
+        "consumer group",
+        &[ITEMS, "CREATE CHANGE STREAM race_cs ON race_src"],
+        "CREATE CONSUMER GROUP IF NOT EXISTS race_cg ON race_cs",
+    ),
+    case(
+        "materialized view",
+        &[ITEMS],
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS race_mv ON race_src AS SELECT id, v FROM race_src",
+    ),
+    case(
+        "rls policy",
+        &[ITEMS],
+        "CREATE RLS POLICY IF NOT EXISTS race_rls ON race_src FOR READ USING (v > 0)",
+    ),
+    case(
+        "sorted index",
+        &["CREATE COLLECTION race_kv (id TEXT PRIMARY KEY, score INT) WITH (engine='kv')"],
+        "CREATE SORTED INDEX IF NOT EXISTS race_ki ON race_kv (score DESC) KEY id",
+    ),
+];
+
+/// Two racing creates with `IF NOT EXISTS` both succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_loser_of_two_racing_creates_with_if_not_exists_skips() {
+    let mut failed = Vec::new();
+    for case in IF_NOT_EXISTS {
+        match race_outcomes(case).await {
+            Ok((Ok(()), Ok(()))) => {}
+            Ok((a, b)) => failed.push(format!("{}: outcomes {a:?} and {b:?}", case.label)),
+            Err(why) => failed.push(format!("{}: {why}", case.label)),
         }
     }
     assert!(failed.is_empty(), "racing creates:\n{}", failed.join("\n"));
