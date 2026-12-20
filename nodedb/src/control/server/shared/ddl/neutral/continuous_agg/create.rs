@@ -631,6 +631,7 @@ mod tests {
                 group_by: &[],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
@@ -679,6 +680,7 @@ mod tests {
                 group_by: &[],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
@@ -712,6 +714,7 @@ mod tests {
                 group_by: &[],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
@@ -730,6 +733,7 @@ mod tests {
                 group_by: &[],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
@@ -747,6 +751,7 @@ mod tests {
                 group_by: &[String::from("missing_gb")],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
