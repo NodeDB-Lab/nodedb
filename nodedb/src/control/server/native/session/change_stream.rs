@@ -7,7 +7,6 @@
 //! outbound push batches cannot head-of-line block inbound `AckChangeStream`
 //! or `UnsubscribeChangeStream` frames.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,24 +18,27 @@ use nodedb_types::protocol::{
 
 use super::NativeSession;
 use super::change_stream_encode::{
-    build_change_batch_response, check_auth_still_valid, write_single_response,
+    AckCtx, AckOutcome, InitCursors, build_change_batch_response, check_auth_still_valid,
+    handle_ack_change_stream, init_stream_cursors, validate_stream_and_group,
+    write_single_response,
 };
 use super::codec::{self, FrameFormat};
 use crate::control::security::sessions::session_ended;
 use crate::control::server::native::sqlstate_code::sqlstate_error;
 use crate::control::server::shared::ddl::neutral::change_read_gate::gate_change_stream_target_allowing_rls;
-use crate::control::server::shared::ddl::neutral::consumer_group::propose_commit_offsets;
+use crate::control::server::shared::ddl::neutral::consumer_group::identity::canonical_stream_name;
 use crate::control::state::SharedState;
 use crate::event::cdc::CdcSubscriberScope;
 use crate::event::cdc::consume::{
     ConsumeError, ConsumeParams, consume_local_with_offsets, consume_remote,
 };
-use crate::event::cdc::consumer_group::PartitionOffset;
 use crate::event::cdc::offset::CdcOffset;
-use crate::event::cdc::rls::cdc_event_passes_rls;
+use crate::event::cdc::rls::filter_cdc_event_rls;
 use crate::types::{DatabaseId, TenantId};
 
 const DEFAULT_CREDITS: u32 = 16;
+const MAX_PUSH_CREDITS: u32 = 16;
+const OUT_CHANNEL_CAP: usize = 64;
 const DEFAULT_BATCH_LIMIT: usize = 128;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const REMOTE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -62,6 +64,12 @@ impl Drop for AssignmentGuard {
             &self.consumer_id,
         );
     }
+}
+
+/// Non-blocking send for control/error/heartbeat replies so a stalled client
+/// cannot block the subscription loop; returns `false` on `Full` or `Closed`.
+fn try_send_or_break(out_tx: &mpsc::Sender<NativeResponse>, resp: NativeResponse) -> bool {
+    out_tx.try_send(resp).is_ok()
 }
 
 impl NativeSession {
@@ -100,7 +108,7 @@ impl NativeSession {
             }
         };
 
-        let Some(stream_name) = fields.stream_name.as_deref().filter(|s| !s.is_empty()) else {
+        let Some(raw_stream_name) = fields.stream_name.as_deref().filter(|s| !s.is_empty()) else {
             let err = sqlstate_error(sub_seq, "22023", "missing stream_name");
             write_single_response(&mut self.stream, &err, format).await;
             return Ok(());
@@ -116,30 +124,60 @@ impl NativeSession {
             .get_current_database(self.peer_addr)
             .unwrap_or(DatabaseId::DEFAULT);
 
-        let (effective_identity, effective_verified_jwt) = match fields.request_auth.as_deref() {
-            Some(token) => match super::request_auth::resolve_frame_request_auth(
-                &self.state,
-                &base_identity,
-                database_id,
-                sub_seq,
-                token,
-            )
-            .await
-            {
-                Ok((id, jwt, _sid)) => (id, Some(jwt)),
-                Err(err_resp) => {
-                    write_single_response(&mut self.stream, &err_resp, format).await;
+        let base_session_id = match &self.auth_context {
+            Some(ctx) => ctx.session_id.clone(),
+            None => match crate::control::security::auth_context::generate_session_id() {
+                Ok(sid) => sid,
+                Err(e) => {
+                    let err = super::dispatch::error_to_native(sub_seq, &e);
+                    write_single_response(&mut self.stream, &err, format).await;
                     return Ok(());
                 }
             },
-            None => (base_identity, None),
         };
+        let (effective_identity, effective_verified_jwt, effective_sid) =
+            match fields.request_auth.as_deref() {
+                Some(token) => match super::request_auth::resolve_frame_request_auth(
+                    &self.state,
+                    &base_identity,
+                    database_id,
+                    sub_seq,
+                    token,
+                )
+                .await
+                {
+                    Ok((id, jwt, sid)) => (id, Some(jwt), sid),
+                    Err(err_resp) => {
+                        write_single_response(&mut self.stream, &err_resp, format).await;
+                        return Ok(());
+                    }
+                },
+                None => (base_identity, self.verified_jwt.clone(), base_session_id),
+            };
 
         let tenant_id = effective_identity.tenant_id.as_u64();
-        let auth_context = crate::control::security::auth_context::AuthContext::from_identity(
-            &effective_identity,
-            self.peer_addr.to_string(),
-        );
+        let peer_addr_str = self.peer_addr.to_string();
+        let request_scope =
+            match crate::control::security::request_scope::RequestAuthScope::builder(
+                &effective_identity,
+                self.state.auth_stores(),
+            )
+            .with_session_database(Some(database_id))
+            .with_session_id(effective_sid)
+            .with_optional_verified_jwt(effective_verified_jwt.as_ref())
+            .build_for_client(&peer_addr_str)
+            {
+                Ok(scope) => scope,
+                Err(e) => {
+                    let err = super::dispatch::error_to_native(sub_seq, &e);
+                    write_single_response(&mut self.stream, &err, format).await;
+                    return Ok(());
+                }
+            };
+        let auth_context = request_scope.into_resolved_scope().auth().clone();
+        let stream_name =
+            canonical_stream_name(&self.state, database_id, tenant_id, raw_stream_name);
+        let stream_name = stream_name.as_str();
 
         let roles = match gate_change_stream_target_allowing_rls(
             &self.state,
@@ -158,12 +196,27 @@ impl NativeSession {
             }
         };
 
+        if let Some(err) = validate_stream_and_group(
+            &self.state,
+            sub_seq,
+            database_id,
+            tenant_id,
+            stream_name,
+            group_name,
+        ) {
+            write_single_response(&mut self.stream, &err, format).await;
+            return Ok(());
+        }
+
         let mut scope = CdcSubscriberScope::new(TenantId::new(tenant_id), roles);
         let batch_limit = fields
             .limit
             .map(|n| (n as usize).clamp(1, 1024))
             .unwrap_or(DEFAULT_BATCH_LIMIT);
-        let mut credits: u32 = fields.credits.unwrap_or(DEFAULT_CREDITS);
+        let mut credits: u32 = fields
+            .credits
+            .unwrap_or(DEFAULT_CREDITS)
+            .min(MAX_PUSH_CREDITS);
         let partition_filter = fields.partition;
 
         let consumer_id = format!("native-{}", self.peer_addr);
@@ -183,90 +236,33 @@ impl NativeSession {
             consumer_id,
         };
 
-        let mut cursors: BTreeMap<u32, CdcOffset> = BTreeMap::new();
-        let start_token = fields
-            .cursor
-            .as_deref()
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .unwrap_or("committed");
-        let parsed_start = if matches!(start_token, "committed" | "latest" | "earliest") {
-            None
-        } else {
-            start_token.parse::<CdcOffset>().ok()
-        };
-        // Ensure the stream buffer exists BEFORE reading initial tails or
-        // registering `notified()`, otherwise subscribing before the first
-        // write leaves `notifier == None` and blocks forever on `pending()`.
-        let stream_buffer = self
-            .state
-            .stream_registry
-            .get(database_id, tenant_id, stream_name)
-            .map(|def| {
-                self.state.cdc_router.ensure_buffer(
-                    database_id,
-                    tenant_id,
-                    stream_name,
-                    &def.retention,
-                )
-            })
-            .or_else(|| {
-                self.state
-                    .cdc_router
-                    .get_buffer(database_id, tenant_id, stream_name)
-            });
-
-        let is_committed_mode = parsed_start.is_none() && start_token == "committed";
-        if let Some(p) = partition_filter {
-            let initial_offset = match parsed_start {
-                Some(off) => off,
-                None if start_token == "earliest" => CdcOffset::ZERO,
-                None if start_token == "latest" => stream_buffer
-                    .as_ref()
-                    .and_then(|b| b.partition_tails().get(&p).copied())
-                    .unwrap_or(CdcOffset::ZERO),
-                None => self.state.offset_store.get_offset(
-                    database_id,
-                    tenant_id,
-                    stream_name,
-                    group_name,
-                    p,
-                ),
-            };
-            cursors.insert(p, initial_offset);
-        } else {
-            if is_committed_mode {
-                for po in self.state.offset_store.get_all_offsets(
-                    database_id,
-                    tenant_id,
-                    stream_name,
-                    group_name,
-                ) {
-                    cursors.insert(po.partition_id, po.committed_offset);
-                }
-            }
-            if let Some(buf) = &stream_buffer {
-                for (p, tail) in buf.partition_tails() {
-                    cursors.entry(p).or_insert_with(|| match parsed_start {
-                        Some(off) => off,
-                        None if start_token == "latest" => tail,
-                        None if start_token == "earliest" => CdcOffset::ZERO,
-                        None => self.state.offset_store.get_offset(
-                            database_id,
-                            tenant_id,
-                            stream_name,
-                            group_name,
-                            p,
-                        ),
-                    });
-                }
-            }
-        }
+        let InitCursors {
+            stream_buffer,
+            mut cursors,
+            parsed_start,
+            is_committed_mode,
+        } = init_stream_cursors(
+            &self.state,
+            database_id,
+            tenant_id,
+            stream_name,
+            group_name,
+            &fields,
+        );
 
         let notifier = stream_buffer.as_ref().map(|b| b.notifier());
 
+        let mut subscribed = NativeResponse::ok(sub_seq);
+        subscribed.status = ResponseStatus::Partial;
+        subscribed.command = Some("SUBSCRIBED".into());
+        write_single_response(&mut self.stream, &subscribed, format).await;
+
         let (mut read_half, mut write_half) = tokio::io::split(self.stream);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<NativeRequest>(16);
-        let (out_tx, mut out_rx) = mpsc::channel::<NativeResponse>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<NativeResponse>(OUT_CHANNEL_CAP);
+        let mut pending_batch: Option<NativeResponse> = None;
+        let mut tails_version: u64 = 0;
+        let crs = crate::control::crs_context::crs_context_for(&self.state);
 
         let reader_handle = tokio::spawn(async move {
             loop {
@@ -308,20 +304,21 @@ impl NativeSession {
                 n.enable();
             }
 
-            if credits > 0 {
+            if credits > 0 && pending_batch.is_none() {
                 if let Some(err) = check_auth_still_valid(
                     &self.state,
                     &effective_identity,
                     effective_verified_jwt.as_ref(),
                 ) {
-                    let _ = out_tx.send(sqlstate_error(sub_seq, "28000", err)).await;
+                    let _ = try_send_or_break(&out_tx, sqlstate_error(sub_seq, "28000", err));
                     break;
                 }
 
                 if partition_filter.is_none()
                     && let Some(buf) = &stream_buffer
+                    && let Some(tails) = buf.partition_tails_if_changed(&mut tails_version)
                 {
-                    for (p, _tail) in buf.partition_tails() {
+                    for (p, _tail) in tails {
                         cursors.entry(p).or_insert_with(|| {
                             if is_committed_mode {
                                 self.state.offset_store.get_offset(
@@ -353,7 +350,7 @@ impl NativeSession {
                         Err(ConsumeError::OffsetOutOfRange { .. }) => {
                             let mut resp = sqlstate_error(sub_seq, "22023", "cursor out of range");
                             resp.command = Some("RESET_REQUIRED".into());
-                            let _ = out_tx.send(resp).await;
+                            let _ = try_send_or_break(&out_tx, resp);
                             break;
                         }
                         Err(ConsumeError::RemotePartition { leader_node, .. }) => {
@@ -375,7 +372,13 @@ impl NativeSession {
                     }
                     let mut deliverable = Vec::with_capacity(events.len());
                     for ev in events {
-                        if cdc_event_passes_rls(&self.state.rls, tenant_id, &auth_context, &ev) {
+                        if let Some(ev) = filter_cdc_event_rls(
+                            &self.state.rls,
+                            tenant_id,
+                            &auth_context,
+                            &crs,
+                            &ev,
+                        ) {
                             deliverable.push(ev);
                         }
                     }
@@ -384,17 +387,29 @@ impl NativeSession {
                     if !deliverable.is_empty() {
                         let resp = build_change_batch_response(sub_seq, &deliverable);
                         credits = credits.saturating_sub(1);
-                        if out_tx.send(resp).await.is_err() {
-                            break;
+                        match out_tx.try_send(resp) {
+                            Ok(()) => continue,
+                            Err(mpsc::error::TrySendError::Full(batch)) => {
+                                pending_batch = Some(batch);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
-                        continue;
-                    }
-                    if had_full_batch {
+                    } else if had_full_batch {
                         continue;
                     }
                 }
             }
 
+            let ack_ctx = AckCtx {
+                state: &self.state,
+                identity: &effective_identity,
+                verified_jwt: effective_verified_jwt.as_ref(),
+                database_id,
+                tenant_id,
+                stream_name,
+                group_name,
+                partition_filter,
+            };
             tokio::select! {
                 biased;
                 _ = session_ended(&mut self.binding) => break,
@@ -402,67 +417,49 @@ impl NativeSession {
                     let Some(cmd) = cmd else { break };
                     match cmd.op {
                         OpCode::AckChangeStream => {
-                            let ack_seq = cmd.seq;
-                            let (ack_part, ack_off, add_credits) = match &cmd.fields {
-                                RequestFields::Text(tf) => (
-                                    tf.partition.unwrap_or(0),
-                                    tf.cursor.as_deref(),
-                                    tf.credits.unwrap_or(1),
-                                ),
-                                _ => (0, None, 1),
-                            };
-                            let Some(offset_str) = ack_off.and_then(|b| std::str::from_utf8(b).ok()) else {
-                                let _ = out_tx.send(sqlstate_error(ack_seq, "22023", "missing or invalid cursor offset")).await;
-                                continue;
-                            };
-                            let Ok(offset) = offset_str.parse::<CdcOffset>() else {
-                                let _ = out_tx.send(sqlstate_error(ack_seq, "22023", "invalid offset token")).await;
-                                continue;
-                            };
-                            let lock = self.state.group_registry.lifecycle_lock(
-                                database_id,
-                                tenant_id,
-                                stream_name,
-                                group_name,
-                            );
-                            let _guard = lock.lock().await;
-                            let Some(def) = self.state.group_registry.get(database_id, tenant_id, stream_name, group_name) else {
-                                let _ = out_tx.send(sqlstate_error(ack_seq, "42704", "consumer group not found")).await;
-                                continue;
-                            };
-                            let commit_res = propose_commit_offsets(
-                                &self.state,
-                                &def,
-                                vec![PartitionOffset { partition_id: ack_part, committed_offset: offset }],
-                            )
-                            .await;
-                            drop(_guard);
-                            match commit_res {
-                                Ok(()) => {
-                                    credits = credits.saturating_add(add_credits);
-                                    let _ = out_tx.send(NativeResponse::ok(ack_seq)).await;
+                            match handle_ack_change_stream(&ack_ctx, cmd.seq, &cmd.fields).await {
+                                AckOutcome::Committed { credits: add, resp } => {
+                                    credits = credits.saturating_add(add).min(MAX_PUSH_CREDITS);
+                                    if !try_send_or_break(&out_tx, resp) {
+                                        break;
+                                    }
                                 }
-                                Err(err) => {
-                                    let _ = out_tx.send(sqlstate_error(ack_seq, &err.sqlstate, err.message)).await;
+                                AckOutcome::Rejected(resp) => {
+                                    if !try_send_or_break(&out_tx, resp) {
+                                        break;
+                                    }
+                                }
+                                AckOutcome::AuthRevoked(resp) => {
+                                    let _ = try_send_or_break(&out_tx, resp);
+                                    break;
                                 }
                             }
                         }
                         OpCode::UnsubscribeChangeStream => {
-                            let _ = out_tx.send(NativeResponse::ok(sub_seq)).await;
+                            let _ = try_send_or_break(&out_tx, NativeResponse::ok(sub_seq));
                             break;
                         }
                         OpCode::Ping => {
-                            let _ = out_tx.send(NativeResponse::ok(cmd.seq)).await;
+                            if !try_send_or_break(&out_tx, NativeResponse::ok(cmd.seq)) {
+                                break;
+                            }
                         }
                         other => {
-                            let _ = out_tx
-                                .send(sqlstate_error(
-                                    cmd.seq,
-                                    "0A000",
-                                    format!("opcode {other:?} not permitted during active SubscribeChangeStream"),
-                                ))
-                                .await;
+                            let err = sqlstate_error(
+                                cmd.seq,
+                                "0A000",
+                                format!("opcode {other:?} not permitted during active SubscribeChangeStream"),
+                            );
+                            if !try_send_or_break(&out_tx, err) {
+                                break;
+                            }
                         }
+                    }
+                }
+                permit = out_tx.reserve(), if pending_batch.is_some() => {
+                    let Ok(permit) = permit else { break };
+                    if let Some(batch) = pending_batch.take() {
+                        permit.send(batch);
                     }
                 }
                 _ = async {
@@ -471,21 +468,21 @@ impl NativeSession {
                     } else {
                         std::future::pending::<()>().await;
                     }
-                }, if credits > 0 => {}
-                _ = remote_poll.tick(), if credits > 0 && has_remote_partition => {}
+                }, if credits > 0 && pending_batch.is_none() => {}
+                _ = remote_poll.tick(), if credits > 0 && pending_batch.is_none() && has_remote_partition => {}
                 _ = heartbeat.tick() => {
                     if let Some(err) = check_auth_still_valid(
                         &self.state,
                         &effective_identity,
                         effective_verified_jwt.as_ref(),
                     ) {
-                        let _ = out_tx.send(sqlstate_error(sub_seq, "28000", err)).await;
+                        let _ = try_send_or_break(&out_tx, sqlstate_error(sub_seq, "28000", err));
                         break;
                     }
                     let mut hb = NativeResponse::ok(sub_seq);
                     hb.status = ResponseStatus::Partial;
                     hb.command = Some("HEARTBEAT".into());
-                    if out_tx.send(hb).await.is_err() {
+                    if !try_send_or_break(&out_tx, hb) {
                         break;
                     }
                 }
