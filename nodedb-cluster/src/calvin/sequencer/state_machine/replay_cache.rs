@@ -243,6 +243,15 @@ impl SequencerStateMachine {
             .forget_below(floor);
     }
 
+    /// Forget every held entry. A restored snapshot replaces the log the
+    /// entries were decoded from, so none of them can serve a later read.
+    pub(super) fn clear_replay_cache(&self) {
+        self.replay_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forget_below(None);
+    }
+
     /// How many decoded entries the replay holds.
     #[cfg(test)]
     pub(super) fn replay_cache_len(&self) -> usize {
@@ -426,6 +435,18 @@ mod tests {
         }
         assert_eq!(sm.replay_cache_len(), 1, "one vShard still owes index 0");
         sm.clear_catch_up_up_to(homes[3].1, 0);
+        assert_eq!(sm.replay_cache_len(), 0);
+    }
+
+    #[test]
+    fn restoring_a_snapshot_empties_the_cache() {
+        let homes = distinct_collections(4);
+        let (mut sm, _receivers) = armed_machine(&homes);
+        sm.apply(0, &encode(&header(&homes)));
+        assert_eq!(sm.replay_cache_len(), 1);
+
+        let snapshot = sm.capture_snapshot(1);
+        sm.restore_snapshot(snapshot);
         assert_eq!(sm.replay_cache_len(), 0);
     }
 
