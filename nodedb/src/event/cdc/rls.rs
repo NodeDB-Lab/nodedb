@@ -47,54 +47,76 @@ impl CachedMsgpack {
     }
 }
 
-/// Return `true` when `event` may be delivered to `auth` under the tenant's
-/// compiled RLS read policies for `event.collection`.
+/// Return `Some(event)` when `event` may be delivered to `auth` under the
+/// tenant's compiled RLS read policies for `event.collection`, or `None` when
+/// filtered out.
 ///
-/// - `INSERT` / `UPDATE`: evaluates against `new_value` (an `UPDATE` that moves
-///   a row out of scope fails RLS and is dropped).
-/// - `DELETE`: evaluates against `old_value`; fails closed (`false`) if
+/// - `INSERT`: evaluates against `new_value`.
+/// - `UPDATE`: evaluates against `new_value` (an `UPDATE` that moves a row out
+///   of scope fails RLS and returns `None`). If `new_value` passes while
+///   `old_value` fails subscriber RLS, `old_value` is nulled out (and
+///   `field_diffs` cleared) on a cloned event so previous-owner data is never
+///   leaked.
+/// - `DELETE`: evaluates against `old_value`; fails closed (`None`) if
 ///   `old_value` is absent while an RLS policy is active.
-/// - Superusers and collections without active read policies return `true`
-///   without touching `CachedMsgpack`.
-pub fn cdc_event_passes_rls(
+/// - Superusers and collections without active read policies return
+///   `Some(Arc::clone(event))` without touching `CachedMsgpack`.
+pub fn filter_cdc_event_rls(
     rls: &RlsPolicyStore,
     tenant_id: u64,
     auth: &AuthContext,
-    event: &CdcEvent,
-) -> bool {
+    crs: &nodedb_crs::CrsContext<'_>,
+    event: &std::sync::Arc<CdcEvent>,
+) -> Option<std::sync::Arc<CdcEvent>> {
     if auth.is_superuser() {
-        return true;
+        return Some(std::sync::Arc::clone(event));
     }
 
     let Ok(qualified) =
         nodedb_types::QualifiedCollection::from_request(event.database_id, &event.collection)
     else {
-        return false;
+        return None;
     };
     let compiled = match rls.combined_read_predicate_with_auth(tenant_id, qualified.as_str(), auth)
     {
-        Ok(Some(bytes)) if bytes.is_empty() => return true,
+        Ok(Some(bytes)) if bytes.is_empty() => return Some(std::sync::Arc::clone(event)),
         Ok(Some(bytes)) => bytes,
         // Missing required $auth.* field or unencodable filter set: fail closed.
-        Ok(None) | Err(_) => return false,
-    };
-
-    let (slot, value): (&CachedMsgpack, &Option<serde_json::Value>) = if event.op == "DELETE" {
-        (&event.old_value_mp, &event.old_value)
-    } else {
-        (&event.new_value_mp, &event.new_value)
-    };
-
-    let Some(image) = slot.get_or_encode(value) else {
-        // Active RLS policy with no row image to prove visibility: fail closed.
-        return false;
+        Ok(None) | Err(_) => return None,
     };
 
     let Ok(filters) = zerompk::from_msgpack::<Vec<ScanFilter>>(&compiled) else {
-        return false;
+        return None;
     };
-    let crs = nodedb_crs::CrsContext::builtin_only();
-    ScanFilter::all_match_binary(&filters, image, &crs).unwrap_or(false)
+
+    if event.op == "DELETE" {
+        let image = event.old_value_mp.get_or_encode(&event.old_value)?;
+        return ScanFilter::all_match_binary(&filters, image, crs)
+            .unwrap_or(false)
+            .then(|| std::sync::Arc::clone(event));
+    }
+
+    let new_image = event.new_value_mp.get_or_encode(&event.new_value)?;
+    if !ScanFilter::all_match_binary(&filters, new_image, crs).unwrap_or(false) {
+        return None;
+    }
+
+    if event.op == "UPDATE" && event.old_value.is_some() {
+        let old_visible = event
+            .old_value_mp
+            .get_or_encode(&event.old_value)
+            .is_some_and(|old_image| {
+                ScanFilter::all_match_binary(&filters, old_image, crs).unwrap_or(false)
+            });
+        if !old_visible {
+            let mut sanitized = CdcEvent::clone(event);
+            sanitized.old_value = None;
+            sanitized.field_diffs = None;
+            return Some(std::sync::Arc::new(sanitized));
+        }
+    }
+
+    Some(std::sync::Arc::clone(event))
 }
 
 #[cfg(test)]
@@ -170,27 +192,40 @@ mod tests {
         let actor_a = auth_for("u1");
         let actor_b = auth_for("u2");
 
-        let ins = make_event("INSERT", None, Some(serde_json::json!({"owner_id": "u1"})));
-        assert!(cdc_event_passes_rls(&store, 1, &actor_a, &ins));
-        assert!(!cdc_event_passes_rls(&store, 1, &actor_b, &ins));
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        let ins = std::sync::Arc::new(make_event(
+            "INSERT",
+            None,
+            Some(serde_json::json!({"owner_id": "u1"})),
+        ));
+        assert!(filter_cdc_event_rls(&store, 1, &actor_a, &crs, &ins).is_some());
+        assert!(filter_cdc_event_rls(&store, 1, &actor_b, &crs, &ins).is_none());
         assert!(ins.new_value_mp.is_initialized());
 
-        // UPDATE moving row from u1 -> u2: evaluated on new_value.
-        let upd = make_event(
+        // UPDATE moving row from u1 -> u2: dropped for u1, old_value nulled for u2.
+        let upd = std::sync::Arc::new(make_event(
             "UPDATE",
-            Some(serde_json::json!({"owner_id": "u1"})),
+            Some(serde_json::json!({"owner_id": "u1", "secret": "old"})),
             Some(serde_json::json!({"owner_id": "u2"})),
-        );
-        assert!(!cdc_event_passes_rls(&store, 1, &actor_a, &upd));
-        assert!(cdc_event_passes_rls(&store, 1, &actor_b, &upd));
+        ));
+        assert!(filter_cdc_event_rls(&store, 1, &actor_a, &crs, &upd).is_none());
+        let upd_for_b =
+            filter_cdc_event_rls(&store, 1, &actor_b, &crs, &upd).expect("u2 sees UPDATE");
+        assert!(upd_for_b.old_value.is_none());
+        assert!(upd_for_b.field_diffs.is_none());
+        assert!(upd_for_b.new_value.is_some());
 
         // DELETE evaluated on old_value.
-        let del = make_event("DELETE", Some(serde_json::json!({"owner_id": "u1"})), None);
-        assert!(cdc_event_passes_rls(&store, 1, &actor_a, &del));
-        assert!(!cdc_event_passes_rls(&store, 1, &actor_b, &del));
+        let del = std::sync::Arc::new(make_event(
+            "DELETE",
+            Some(serde_json::json!({"owner_id": "u1"})),
+            None,
+        ));
+        assert!(filter_cdc_event_rls(&store, 1, &actor_a, &crs, &del).is_some());
+        assert!(filter_cdc_event_rls(&store, 1, &actor_b, &crs, &del).is_none());
 
         // DELETE without old_value while RLS active fails closed.
-        let del_missing = make_event("DELETE", None, None);
-        assert!(!cdc_event_passes_rls(&store, 1, &actor_a, &del_missing));
+        let del_missing = std::sync::Arc::new(make_event("DELETE", None, None));
+        assert!(filter_cdc_event_rls(&store, 1, &actor_a, &crs, &del_missing).is_none());
     }
 }
