@@ -35,25 +35,28 @@ pub async fn create_change_stream(
     name: &str,
     collection: &str,
     with_clause_raw: &str,
+    if_not_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "create change streams")?;
+
+    let tenant_id = identity.tenant_id.as_u64();
+    let catalog = state.credentials.catalog();
+
+    if let Ok(Some(_)) = catalog.get_change_stream(database_id, tenant_id, name) {
+        if if_not_exists {
+            return Ok(status("CREATE CHANGE STREAM"));
+        }
+        return Err(DdlError::new(
+            "42710",
+            format!("change stream '{name}' already exists"),
+        ));
+    }
 
     if state.event_plane_budget.should_reject_new_streams() {
         return Err(DdlError::new(
             "53000",
             "Event Plane memory budget exceeded — cannot create new change streams. \
              Existing streams continue with reduced retention.",
-        ));
-    }
-
-    let tenant_id = identity.tenant_id.as_u64();
-
-    let catalog = state.credentials.catalog();
-
-    if let Ok(Some(_)) = catalog.get_change_stream(database_id, tenant_id, name) {
-        return Err(DdlError::new(
-            "42710",
-            format!("change stream '{name}' already exists"),
         ));
     }
 

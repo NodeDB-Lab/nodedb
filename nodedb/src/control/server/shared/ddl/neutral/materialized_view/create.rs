@@ -31,6 +31,7 @@ pub async fn create_materialized_view(
     source: &str,
     query_sql: &str,
     refresh_mode: &str,
+    if_not_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let name = name.to_string();
     let source = source.to_string();
@@ -79,6 +80,12 @@ pub async fn create_materialized_view(
             .map_err(|error| DdlError::from_error(&error))?
             .is_some()
         {
+            if if_not_exists {
+                return Ok(vec![DdlResult::Status {
+                    command: "CREATE MATERIALIZED VIEW".to_string(),
+                    rows_affected: None,
+                }]);
+            }
             return Err(err(
                 "42P07",
                 format!("materialized view '{name}' already exists"),

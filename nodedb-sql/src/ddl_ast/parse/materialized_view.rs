@@ -115,6 +115,7 @@ fn parse_create_mv<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<StreamViewStm
     let head = &toks[..with_at.unwrap_or(toks.len())];
     let mut c = ClauseCursor::new(sql, head, "CREATE MATERIALIZED VIEW");
     c.expect_keywords(&["CREATE", "MATERIALIZED", "VIEW"])?;
+    let if_not_exists = c.eat_keywords(&["IF", "NOT", "EXISTS"]);
     if c.peek_keyword("ON") || c.peek_keyword("AS") || c.at_end() {
         return Err(c.error(
             "missing the view name; write CREATE MATERIALIZED VIEW <name> ON \
@@ -181,6 +182,7 @@ fn parse_create_mv<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<StreamViewStm
         source,
         query_sql,
         refresh_mode,
+        if_not_exists,
     })
 }
 
@@ -189,6 +191,7 @@ fn parse_create_mv<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<StreamViewStm
 fn parse_create_continuous_aggregate(
     c: &mut ClauseCursor<'_, '_>,
 ) -> Result<StreamViewStmt, SqlError> {
+    let if_not_exists = c.eat_keywords(&["IF", "NOT", "EXISTS"]);
     let name = c.name("aggregate name")?;
     c.expect_keyword("ON")?;
     let source = c.name("source collection")?;
@@ -226,6 +229,7 @@ fn parse_create_continuous_aggregate(
         aggregate_exprs_raw,
         group_by,
         with_clause_raw,
+        if_not_exists,
     })
 }
 
@@ -268,6 +272,7 @@ mod tests {
             source,
             query_sql,
             refresh_mode,
+            ..
         } = mv(sql).expect("valid CREATE MATERIALIZED VIEW")
         else {
             panic!("expected CreateMaterializedView");
@@ -421,6 +426,7 @@ mod tests {
             source,
             refresh_mode,
             query_sql,
+            ..
         } = mv(sql).expect("streaming view takes no ON clause")
         else {
             panic!("expected CreateMaterializedView");
@@ -429,5 +435,34 @@ mod tests {
         assert!(source.is_empty());
         assert_eq!(refresh_mode, "STREAMING");
         assert_eq!(query_sql, "SELECT count(*) FROM orders");
+    }
+
+    #[test]
+    fn create_mv_and_cagg_if_not_exists() {
+        let StreamViewStmt::CreateMaterializedView {
+            name,
+            if_not_exists,
+            ..
+        } = mv("CREATE MATERIALIZED VIEW IF NOT EXISTS v ON orders AS SELECT * FROM orders")
+            .expect("parses")
+        else {
+            panic!("expected CreateMaterializedView");
+        };
+        assert_eq!((name.as_str(), if_not_exists), ("v", true));
+
+        let sql =
+            "CREATE CONTINUOUS AGGREGATE IF NOT EXISTS ca ON orders BUCKET '1h' AGGREGATE count(*)";
+        let parts: Vec<&str> = sql.split_whitespace().collect();
+        let NodedbStatement::StreamView(StreamViewStmt::CreateContinuousAggregate {
+            name,
+            if_not_exists,
+            ..
+        }) = try_parse(&sql.to_uppercase(), &parts, sql)
+            .expect("recognized")
+            .expect("parses")
+        else {
+            panic!("expected CreateContinuousAggregate");
+        };
+        assert_eq!((name.as_str(), if_not_exists), ("ca", true));
     }
 }

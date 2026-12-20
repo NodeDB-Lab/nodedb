@@ -49,10 +49,11 @@ fn parse(sql: &str) -> Result<StreamViewStmt, SqlError> {
         return Ok(StreamViewStmt::AlterChangeStream { name, action });
     }
     if c.eat_keywords(&["CREATE", "CONSUMER", "GROUP"]) {
-        // CREATE CONSUMER GROUP <name> ON <stream>
+        // CREATE CONSUMER GROUP [IF NOT EXISTS] <name> ON <stream>
         //
         // Both names stay raw. A stream name can carry the `topic:` buffer
         // prefix, which the handler resolves along with the identifier.
+        let if_not_exists = c.eat_keywords(&["IF", "NOT", "EXISTS"]);
         let group_name = c.raw_run("group name")?.to_string();
         c.expect_keyword("ON")?;
         let stream_name = c.raw_run("stream name")?.to_string();
@@ -60,6 +61,7 @@ fn parse(sql: &str) -> Result<StreamViewStmt, SqlError> {
         return Ok(StreamViewStmt::CreateConsumerGroup {
             group_name,
             stream_name,
+            if_not_exists,
         });
     }
     if c.eat_keywords(&["DROP", "CONSUMER", "GROUP"]) {
@@ -95,6 +97,7 @@ fn parse(sql: &str) -> Result<StreamViewStmt, SqlError> {
 /// handler converts the raw WITH pairs to OpFilter, StreamFormat, etc.
 fn parse_create_change_stream(c: &mut ClauseCursor<'_, '_>) -> Result<StreamViewStmt, SqlError> {
     c.expect_keywords(&["CREATE", "CHANGE", "STREAM"])?;
+    let if_not_exists = c.eat_keywords(&["IF", "NOT", "EXISTS"]);
     let name = c.ident("stream name")?;
     c.expect_keyword("ON")?;
     // `*` is the every-collection wildcard, not an identifier.
@@ -109,6 +112,7 @@ fn parse_create_change_stream(c: &mut ClauseCursor<'_, '_>) -> Result<StreamView
         name,
         collection,
         with_clause_raw,
+        if_not_exists,
     })
 }
 
@@ -138,6 +142,7 @@ mod tests {
             name,
             collection,
             with_clause_raw,
+            ..
         } = create("CREATE CHANGE STREAM orders_stream ON orders")
         else {
             panic!("expected CreateChangeStream");
@@ -194,6 +199,7 @@ mod tests {
         let StreamViewStmt::CreateConsumerGroup {
             group_name,
             stream_name,
+            ..
         } = parse("CREATE CONSUMER GROUP g ON topic:orders").expect("parses")
         else {
             panic!("expected CreateConsumerGroup");
@@ -232,6 +238,36 @@ mod tests {
         assert_eq!(
             (name.as_str(), stream.as_str(), if_exists),
             ("g", "s", true)
+        );
+    }
+
+    #[test]
+    fn create_change_stream_and_consumer_group_if_not_exists() {
+        let StreamViewStmt::CreateChangeStream {
+            name,
+            collection,
+            if_not_exists,
+            ..
+        } = parse("CREATE CHANGE STREAM IF NOT EXISTS cs ON orders").expect("parses")
+        else {
+            panic!("expected CreateChangeStream");
+        };
+        assert_eq!(
+            (name.as_str(), collection.as_str(), if_not_exists),
+            ("cs", "orders", true)
+        );
+
+        let StreamViewStmt::CreateConsumerGroup {
+            group_name,
+            stream_name,
+            if_not_exists,
+        } = parse("CREATE CONSUMER GROUP IF NOT EXISTS g ON cs").expect("parses")
+        else {
+            panic!("expected CreateConsumerGroup");
+        };
+        assert_eq!(
+            (group_name.as_str(), stream_name.as_str(), if_not_exists),
+            ("g", "cs", true)
         );
     }
 }
