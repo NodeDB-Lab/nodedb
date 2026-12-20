@@ -8,6 +8,7 @@ use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::catalog::StoredIndexRecord;
 use crate::control::server::shared::ddl::index_registry::{IndexRegistration, index_name_holder};
 use crate::control::server::shared::ddl::owner::owner_entry;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::result::DdlError;
@@ -51,29 +52,26 @@ where
         registration.name,
         owner,
     ));
-    let mut holder = None;
-    let mut kind_blocked = false;
-    let created = propose_all_if_free(state, entries, || {
-        holder = index_name_holder(
-            state,
-            registration.database_id,
-            registration.tenant_id,
-            registration.name,
-            command,
-        )?;
-        if holder.is_some() {
-            return Ok(true);
+    let guard = CreateGuard::new("index", registration.name, {
+        let (database_id, tenant_id) = (registration.database_id, registration.tenant_id);
+        let (name, command) = (registration.name.to_string(), command.to_string());
+        move |state| {
+            Ok(index_name_holder(state, database_id, tenant_id, &name, &command)?.is_some())
         }
-        kind_blocked = blocked()?;
-        Ok(kind_blocked)
-    })
-    .await?;
-    Ok(match (created, holder) {
-        (Created::Proposed(_), _) => IndexCreate::Created,
-        (Created::Taken, Some(holder)) => IndexCreate::NameTaken(Box::new(holder)),
-        (Created::Taken, None) => {
-            debug_assert!(kind_blocked);
-            IndexCreate::Blocked
-        }
+    });
+    let created = propose_all_if_free(state, entries, guard, blocked).await?;
+    if created != Created::Taken {
+        return Ok(IndexCreate::Created);
+    }
+    let holder = index_name_holder(
+        state,
+        registration.database_id,
+        registration.tenant_id,
+        registration.name,
+        command,
+    )?;
+    Ok(match holder {
+        Some(holder) => IndexCreate::NameTaken(Box::new(holder)),
+        None => IndexCreate::Blocked,
     })
 }

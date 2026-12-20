@@ -22,6 +22,7 @@
 use nodedb_types::{DatabaseId, quote_ident, quote_literal};
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::DeferredDdlEffect;
 use crate::control::state::SharedState;
@@ -187,21 +188,26 @@ pub async fn create_retention_policy(
     // The conflict checks run again under the DDL preparation lock, so two
     // concurrent creates cannot both commit a policy of one name or on one
     // collection.
-    let mut conflict: Option<DdlError> = None;
     let entry =
         crate::control::catalog_entry::CatalogEntry::PutRetentionPolicy(Box::new(def.clone()));
-    let created = propose_if_free(state, entry, || {
-        conflict = policy_conflict(
+    let guard = CreateGuard::new("retention policy", def.name.clone(), {
+        let (name, collection) = (def.name.clone(), def.collection.clone());
+        move |state| {
+            Ok(
+                policy_conflict(state, database_id.as_u64(), tenant_id, &name, &collection)
+                    .is_some(),
+            )
+        }
+    });
+    let created = propose_if_free(state, entry, guard).await?;
+    if created == Created::Taken {
+        let conflict = policy_conflict(
             state,
             database_id.as_u64(),
             tenant_id,
             &def.name,
             &def.collection,
         );
-        Ok(conflict.is_some())
-    })
-    .await?;
-    if created == Created::Taken {
         return Err(conflict.unwrap_or_else(|| {
             err(
                 "42710",

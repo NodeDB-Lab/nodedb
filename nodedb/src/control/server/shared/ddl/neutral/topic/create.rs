@@ -13,6 +13,7 @@ use crate::control::catalog_entry::incarnation::RowKey;
 use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::event::cdc::stream_def::RetentionConfig;
 use crate::event::topic::{TopicDef, validate_topic_name};
@@ -92,8 +93,9 @@ pub async fn create_topic(
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
 
-    // The duplicate check runs again under the DDL preparation lock. A caller
-    // that loses a race gets the refusal, or success with IF NOT EXISTS.
+    // The duplicate check runs again under the DDL preparation lock and at
+    // COMMIT. A caller that loses a race gets the refusal. With IF NOT EXISTS
+    // it succeeds, and the apply keeps the topic that exists.
     let duplicate = || {
         if if_not_exists {
             Ok(status("CREATE TOPIC"))
@@ -117,8 +119,21 @@ pub async fn create_topic(
         return duplicate();
     }
 
+    let guard = CreateGuard::new("topic", name.clone(), {
+        let name = name.clone();
+        move |state| {
+            Ok(!if_not_exists
+                && exists_in_block(
+                    &RowKey::Topic(database_id.as_u64(), tenant_id, &name),
+                    state
+                        .ep_topic_registry
+                        .get(database_id, tenant_id, &name)
+                        .is_some(),
+                ))
+        }
+    });
     let entry = crate::control::catalog_entry::CatalogEntry::CreateTopicIfAbsent(Box::new(def));
-    if propose_if_free(state, entry, || Ok(topic_exists())).await? == Created::Taken {
+    if propose_if_free(state, entry, guard).await? == Created::Taken {
         return duplicate();
     }
 

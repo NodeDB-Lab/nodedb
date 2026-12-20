@@ -35,6 +35,7 @@ use crate::control::security::catalog::{
 };
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::server::response_shape::types::ShapedRows;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
@@ -298,12 +299,15 @@ async fn persist_new(state: &SharedState, stored: StoredCustomType) -> Result<()
     let (database_id, tenant_id, name) =
         (stored.database_id, stored.tenant_id, stored.name.clone());
     let entry = crate::control::catalog_entry::CatalogEntry::PutCustomType(Box::new(stored));
-    let created = propose_if_free(state, entry, || {
-        Ok(state
-            .custom_type_registry
-            .exists(database_id, tenant_id, &name))
-    })
-    .await?;
+    let guard = CreateGuard::new("type", name.clone(), {
+        let name = name.clone();
+        move |state| {
+            Ok(state
+                .custom_type_registry
+                .exists(database_id, tenant_id, &name))
+        }
+    });
+    let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
         return Err(err("42710", &format!("type '{name}' already exists")));
     }

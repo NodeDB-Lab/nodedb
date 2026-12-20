@@ -24,6 +24,7 @@ use crate::control::propose_outcome::ProposeOutcome;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::super::super::result::{DdlError, DdlResult};
@@ -396,13 +397,18 @@ pub async fn build_and_persist(
     let outcome = if if_not_exists && !replacing_dropped {
         propose_batch_and_apply_async(state, entries).await?
     } else {
-        let created = propose_all_if_free(state, entries, || {
-            Ok(catalog
-                .get_collection(database_id, tenant_id.as_u64(), name)
-                .map_err(|error| DdlError::from_error(&error))?
-                .is_some_and(|existing| existing.is_active))
-        })
-        .await?;
+        let guard = CreateGuard::new(variant.label, name, {
+            let name = name.to_string();
+            move |state| {
+                Ok(state
+                    .credentials
+                    .catalog()
+                    .get_collection(database_id, tenant_id.as_u64(), &name)
+                    .map_err(|error| DdlError::from_error(&error))?
+                    .is_some_and(|existing| existing.is_active))
+            }
+        });
+        let created = propose_all_if_free(state, entries, guard, || Ok(false)).await?;
         let Created::Proposed(outcome) = created else {
             let label = variant.label;
             return Err(err("42P07", format!("{label} '{name}' already exists")));

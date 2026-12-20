@@ -5,6 +5,7 @@
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -140,15 +141,18 @@ pub async fn create_timeseries(
     // The name is checked again under the DDL preparation lock, so a create
     // that committed after the check above is refused, not replaced.
     let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll));
-    let created = propose_if_free(state, entry, || {
-        Ok(state
-            .credentials
-            .catalog()
-            .get_collection(database_id, tenant_id.as_u64(), &name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some())
-    })
-    .await?;
+    let guard = CreateGuard::new("collection", name.clone(), {
+        let name = name.clone();
+        move |state| {
+            Ok(state
+                .credentials
+                .catalog()
+                .get_collection(database_id, tenant_id.as_u64(), &name)
+                .map_err(|error| DdlError::from_error(&error))?
+                .is_some())
+        }
+    });
+    let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
         return Err(ddl_err(
             "42P07",

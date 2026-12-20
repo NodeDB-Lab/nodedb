@@ -16,6 +16,8 @@ use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::security::catalog::StoredUser;
 use crate::control::security::identity::Role;
+use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 use crate::types::TenantId;
 
@@ -87,10 +89,18 @@ pub(super) async fn propose_new_user(
     stored: StoredUser,
 ) -> Result<NewUser, DdlError> {
     let username = stored.username.clone();
+    let guard = CreateGuard::new("user", username.clone(), {
+        let username = username.clone();
+        move |state| Ok(visible_user(state, &username).is_some())
+    });
     let mut taken = false;
+    let mut observed: Option<CreateGuard> = None;
     let mut planned: Option<StoredUser> = None;
     let batch = propose_catalog_batch_async(state, |_catalog| {
-        if visible_user(state, &username).is_some() {
+        if ddl_buffer::is_active() {
+            observed = Some(guard.clone().observe_committed(state)?);
+        }
+        if guard.taken(state)? {
             taken = true;
             return Ok(Vec::new());
         }
@@ -101,6 +111,9 @@ pub(super) async fn propose_new_user(
     .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
     if taken {
         return Ok(NewUser::Taken);
+    }
+    if let (BatchOutcome::Buffered, Some(observed)) = (&batch.outcome, observed) {
+        ddl_buffer::attach_create_guard(1, observed);
     }
     proposed(batch.outcome, planned).map(|p| NewUser::Proposed(Box::new(p)))
 }

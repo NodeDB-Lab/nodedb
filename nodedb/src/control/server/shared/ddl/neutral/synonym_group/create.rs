@@ -4,6 +4,7 @@
 
 use crate::control::security::catalog::StoredSynonymGroup;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -71,12 +72,15 @@ pub async fn create_synonym_group(
     // The apply registers the group and installs it in every core's FTS
     // backend in post-apply. A buffered group registers nothing until COMMIT.
     let entry = crate::control::catalog_entry::CatalogEntry::PutSynonymGroup(Box::new(stored));
-    let created = propose_if_free(state, entry, || {
-        Ok(state
-            .synonym_registry
-            .exists(database_id_u64, tenant_id_u64, name))
-    })
-    .await?;
+    let guard = CreateGuard::new("synonym group", name, {
+        let name = name.to_string();
+        move |state| {
+            Ok(state
+                .synonym_registry
+                .exists(database_id_u64, tenant_id_u64, &name))
+        }
+    });
+    let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
         return Err(err(
             "42710",
