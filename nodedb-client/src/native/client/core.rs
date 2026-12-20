@@ -451,6 +451,7 @@ macro_rules! __with_pooled_conn_request_auth {
                                 {
                                     Ok(next) => $conn = next,
                                     Err(err) => break Err(err),
+                                }
                             }
                         }
                     }
