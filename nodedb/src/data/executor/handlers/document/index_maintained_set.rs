@@ -185,6 +185,15 @@ impl CoreLoop {
             if !matches!(idx.state, RegisteredIndexState::Ready) {
                 continue;
             }
+            // Auto-derived declared-field indexes (`derive_auto_indexes`) go
+            // through their own fenced build/reconcile lane; never bypass it.
+            if !idx.unique
+                && !idx.case_insensitive
+                && idx.predicate.is_none()
+                && idx.path.strip_prefix("$.") == Some(idx.name.as_str())
+            {
+                continue;
+            }
             let is_array = idx.path.ends_with("[]");
             let path = idx.path.strip_suffix("[]").unwrap_or(&idx.path);
             let parsed_predicate = parse_predicate(idx.predicate.as_deref())?;
