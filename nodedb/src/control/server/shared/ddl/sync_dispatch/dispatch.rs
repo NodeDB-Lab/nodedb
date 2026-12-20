@@ -114,6 +114,12 @@ pub(crate) async fn dispatch_authorized(
     deadline: StatementDeadline,
     linearizable: bool,
 ) -> crate::Result<Vec<u8>> {
+    if crate::control::server::shared::session::ddl_buffer::has_pending_local_registrations() {
+        crate::control::server::shared::session::ddl_buffer::flush_pending_local_registrations(
+            state,
+        )
+        .await?;
+    }
     // The write lease lives until the dispatch returns its outcome.
     let (authorized, _lease) = checked.into_parts();
     let task = authorized.into_physical_task();

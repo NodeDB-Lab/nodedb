@@ -224,6 +224,23 @@ impl CoreLoop {
         let last_value_cache = timeseries.map(|schema| schema.last_value_cache);
         let previous_config = self.doc_configs.insert(config_key.clone(), config);
 
+        if let Err(e) = self.adopt_empty_ready_indexes(
+            task.request.database_id,
+            tid,
+            collection,
+            incarnation,
+            indexes,
+        ) {
+            warn!(
+                core = self.core_id,
+                %collection,
+                error = %e,
+                "empty ready indexes did not adopt on register"
+            );
+            self.undo_register(config_key, previous_config, replaced_policy);
+            return self.response_error(task, ErrorCode::from(e));
+        }
+
         // `SET LAST_VALUE_CACHE` travels on the registration: turning it on
         // builds the cache from the stored rows, turning it off drops it. A
         // refused register leaves the config and the policy it found.
