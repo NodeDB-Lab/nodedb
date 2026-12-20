@@ -211,7 +211,7 @@ impl NativeSession {
         ))
     }
 
-    async fn run_guarded(mut self) -> crate::Result<()> {
+    async fn run_guarded(self) -> crate::Result<()> {
         let guard = NativeTxnCleanupGuard::new(Arc::clone(&self.cleanup));
         let result = self.run_loop().await;
         guard.finish().await;
@@ -220,7 +220,7 @@ impl NativeSession {
 
     /// Run the session loop: read frames, route by opcode, write responses.
     #[instrument(skip(self), fields(peer = %self.peer_addr))]
-    async fn run_loop(&mut self) -> crate::Result<()> {
+    async fn run_loop(mut self) -> crate::Result<()> {
         // Perform the version-negotiation handshake before any frame exchange.
         let limits = self.state.limits.clone();
         self.proto_ver =
@@ -325,6 +325,9 @@ impl NativeSession {
             // Decode and handle.
             let outcome = match codec::decode_request(&payload, format) {
                 Ok(req) => {
+                    if req.op == nodedb_types::protocol::OpCode::SubscribeChangeStream {
+                        return self.run_change_stream(req).await;
+                    }
                     if let (Some(binding), nodedb_types::protocol::RequestFields::Text(fields)) =
                         (&self.binding, &req.fields)
                         && let Some(sql) = fields.sql.as_deref()
