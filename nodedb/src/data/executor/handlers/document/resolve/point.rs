@@ -177,6 +177,20 @@ impl CoreLoop {
             &ctx.identity_column,
         )?;
 
+        let crs = self.crs_context();
+        rls_write_gate::admit_stored_row(
+            rls_write_check,
+            rls_write_gate::GatedRow {
+                body: &current_bytes,
+                identity: &row_identity,
+                strict_schema: ctx.strict_schema.as_ref(),
+                identity_column: &ctx.identity_column,
+            },
+            tid,
+            collection,
+            &crs,
+        )
+        .map_err(ErrorCode::from)?;
         rls_write_gate::admit_stored_row(
             rls_write_check,
             rls_write_gate::GatedRow {
@@ -187,7 +201,7 @@ impl CoreLoop {
             },
             tid,
             collection,
-            &self.crs_context(),
+            &crs,
         )
         .map_err(ErrorCode::from)?;
 

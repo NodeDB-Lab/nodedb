@@ -131,6 +131,49 @@ impl CoreLoop {
                 nodedb_physical::physical_plan::StorageMode::Schemaless => None,
                 nodedb_physical::physical_plan::StorageMode::Strict { schema } => Some(schema),
             };
+            if crate::data::executor::handlers::rls_write_gate::requires_preimage_check(
+                rls_write_check,
+            ) {
+                let prior =
+                    match self.current_row_body_in_txn(txn, database_id, tid, collection, &upd.key)
+                    {
+                        Ok(prior) => prior,
+                        Err(error) => {
+                            return Err(self.abort_merge_apply(MergeAbort {
+                                task,
+                                database_id,
+                                tid,
+                                applied_keys,
+                                undo_log: std::mem::take(undo_log),
+                                err: error.into(),
+                            }));
+                        }
+                    };
+                if let Some(prior_bytes) = prior {
+                    let prior_schema = self.resolve_strict_schema(database_id, tid, collection);
+                    if let Err(error) = gate_merge_row(
+                        self,
+                        &WriteSetRow {
+                            database_id,
+                            tid,
+                            collection,
+                            identity: row_identity.clone(),
+                        },
+                        rls_write_check,
+                        &prior_bytes,
+                        prior_schema.as_ref(),
+                    ) {
+                        return Err(self.abort_merge_apply(MergeAbort {
+                            task,
+                            database_id,
+                            tid,
+                            applied_keys,
+                            undo_log: std::mem::take(undo_log),
+                            err: error.into(),
+                        }));
+                    }
+                }
+            }
             if let Err(error) = gate_merge_row(
                 self,
                 &WriteSetRow {

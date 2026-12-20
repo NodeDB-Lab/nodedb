@@ -73,6 +73,28 @@ pub(in crate::data::executor) fn admit_document_value(
     })
 }
 
+/// Whether a write gate requires reading and judging an existing row's
+/// pre-image before overwriting it. Returns `false` when no policy applies
+/// so callers avoid extra storage reads on ungated writes.
+pub(in crate::data::executor) fn requires_preimage_check(rls_write_check: &RlsWriteCheck) -> bool {
+    !matches!(rls_write_check.decision(), WriteGateDecision::AdmitAll)
+}
+
+/// Decide an optional existing row body against the compiled write policy.
+/// When `row` is `None` (no live row exists yet), no pre-image is judged.
+pub(in crate::data::executor) fn admit_optional_stored_row(
+    rls_write_check: &RlsWriteCheck,
+    row: Option<GatedRow<'_>>,
+    tid: u64,
+    collection: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<()> {
+    match row {
+        Some(row) => admit_stored_row(rls_write_check, row, tid, collection, crs),
+        None => Ok(()),
+    }
+}
+
 /// Map the gate's decision to a result, running `passes` on the compiled
 /// predicate only when there is one to evaluate.
 fn decide(

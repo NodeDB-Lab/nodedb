@@ -244,6 +244,21 @@ impl CoreLoop {
                 )
                 .and_then(|prepared| {
                     let prepared = prepared.with_identity(&key.identity);
+                    let crs = self.crs_context();
+                    if let Some(prior) = key.committed.as_deref() {
+                        crate::data::executor::handlers::rls_write_gate::admit_stored_row(
+                            rls_write_check,
+                            crate::data::executor::handlers::rls_write_gate::GatedRow {
+                                body: prior,
+                                identity: &key.identity,
+                                strict_schema: strict_schema.as_ref(),
+                                identity_column: &identity_column,
+                            },
+                            tid,
+                            collection,
+                            &crs,
+                        )?;
+                    }
                     crate::data::executor::handlers::rls_write_gate::admit_installed_row(
                         rls_write_check,
                         prepared.installed(),
@@ -251,7 +266,7 @@ impl CoreLoop {
                         &identity_column,
                         tid,
                         collection,
-                        &self.crs_context(),
+                        &crs,
                     )?;
                     self.apply_prepared_point_put(&txn, prepared)
                 });

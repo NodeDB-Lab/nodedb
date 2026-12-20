@@ -117,7 +117,24 @@ impl CoreLoop {
             None => (value.to_vec(), None),
         };
 
-        // Both live branches gate the MessagePack body, no schema passed.
+        let crs = self.crs_context();
+        // `precondition` holds the raw stored bytes (Binary Tuple when strict).
+        rls_write_gate::admit_optional_stored_row(
+            rls_write_check,
+            precondition
+                .as_deref()
+                .map(|prior| rls_write_gate::GatedRow {
+                    body: prior,
+                    identity: &row_identity,
+                    strict_schema: ctx.strict_schema.as_ref(),
+                    identity_column: &ctx.identity_column,
+                }),
+            tid,
+            collection,
+            &crs,
+        )
+        .map_err(ErrorCode::from)?;
+        // Both live branches gate the MessagePack post-image body, no schema passed.
         rls_write_gate::admit_stored_row(
             rls_write_check,
             rls_write_gate::GatedRow {
@@ -128,7 +145,7 @@ impl CoreLoop {
             },
             tid,
             collection,
-            &self.crs_context(),
+            &crs,
         )
         .map_err(ErrorCode::from)?;
 

@@ -432,6 +432,13 @@ impl CoreLoop {
             }
             crate::data::executor::handlers::rls_write_gate::admit_row(
                 rls_write_check,
+                &row.old_doc,
+                tid,
+                collection,
+                &self.crs_context(),
+            )?;
+            crate::data::executor::handlers::rls_write_gate::admit_row(
+                rls_write_check,
                 &row.doc,
                 tid,
                 collection,

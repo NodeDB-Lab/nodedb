@@ -99,14 +99,44 @@ impl CoreLoop {
                 },
             )?;
             let prepared = prepared.with_identity(&identity);
+            let identity_column = self.identity_column(database_id, put.tid, put.collection);
+            let crs = self.crs_context();
+            if rls_write_gate::requires_preimage_check(put.rls_write_check) {
+                let fetched_prior = if put.precondition.is_none() {
+                    self.current_row_body_in_txn(
+                        txn,
+                        database_id,
+                        put.tid,
+                        put.collection,
+                        &storage_key,
+                    )?
+                } else {
+                    None
+                };
+                let prior = put.precondition.or(fetched_prior.as_deref());
+                let strict_schema =
+                    self.resolve_strict_schema(database_id, put.tid, put.collection);
+                rls_write_gate::admit_optional_stored_row(
+                    put.rls_write_check,
+                    prior.map(|body| rls_write_gate::GatedRow {
+                        body,
+                        identity: &identity,
+                        strict_schema: strict_schema.as_ref(),
+                        identity_column: &identity_column,
+                    }),
+                    put.tid,
+                    put.collection,
+                    &crs,
+                )?;
+            }
             rls_write_gate::admit_installed_row(
                 put.rls_write_check,
                 prepared.installed(),
                 &identity,
-                &self.identity_column(database_id, put.tid, put.collection),
+                &identity_column,
                 put.tid,
                 put.collection,
-                &self.crs_context(),
+                &crs,
             )?;
             let mut outcome = self.apply_prepared_point_put(txn, prepared)?;
             state.undo.append(&mut outcome.memory_undo);

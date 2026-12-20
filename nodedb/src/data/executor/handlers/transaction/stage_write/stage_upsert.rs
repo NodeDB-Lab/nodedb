@@ -84,6 +84,16 @@ impl CoreLoop {
                 (body, "insert")
             }
             Some(current_bytes) => {
+                if let Err(e) = self.stage_admit_write(
+                    rls_write_check,
+                    &current_bytes,
+                    &ctx.document_id,
+                    ctx.database_id,
+                    ctx.tid,
+                    ctx.collection,
+                ) {
+                    return self.response_error(ctx.task, e);
+                }
                 match self.stage_merge_upsert(
                     ctx,
                     &current_bytes,

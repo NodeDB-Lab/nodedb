@@ -164,14 +164,42 @@ impl CoreLoop {
                     document_id.as_str(),
                 );
                 let prepared = prepared.with_identity(&row_identity);
+                let identity_column = self.identity_column(db_id, tid, collection.as_str());
+                let crs = self.crs_context();
+                if crate::data::executor::handlers::rls_write_gate::requires_preimage_check(
+                    rls_write_check,
+                ) {
+                    let prior = self.current_row_body_in_txn(
+                        txn,
+                        db_id,
+                        tid,
+                        collection.as_str(),
+                        &storage_key,
+                    )?;
+                    let strict_schema = self.resolve_strict_schema(db_id, tid, collection.as_str());
+                    crate::data::executor::handlers::rls_write_gate::admit_optional_stored_row(
+                        rls_write_check,
+                        prior.as_deref().map(|body| {
+                            crate::data::executor::handlers::rls_write_gate::GatedRow {
+                                body,
+                                identity: &row_identity,
+                                strict_schema: strict_schema.as_ref(),
+                                identity_column: &identity_column,
+                            }
+                        }),
+                        tid,
+                        collection.as_str(),
+                        &crs,
+                    )?;
+                }
                 crate::data::executor::handlers::rls_write_gate::admit_installed_row(
                     rls_write_check,
                     prepared.installed(),
                     &row_identity,
-                    &self.identity_column(db_id, tid, collection.as_str()),
+                    &identity_column,
                     tid,
                     collection.as_str(),
-                    &self.crs_context(),
+                    &crs,
                 )?;
                 let document = self.check_batched_put_unique(
                     &batch[..=index],

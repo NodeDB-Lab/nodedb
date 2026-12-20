@@ -210,19 +210,35 @@ impl CoreLoop {
             }
         }
 
-        // Gate every matched row on the target's write policy before any write,
-        // so a rejected row can't leave rows ahead of it rewritten.
-        if !matches!(
-            rls_write_check.decision(),
-            nodedb_types::WriteGateDecision::AdmitAll
-        ) {
+        // Gate every matched row's pre-image and post-image on the target's
+        // write policy before any write, so a rejected row can't leave rows
+        // ahead of it rewritten or take over another owner's row.
+        if rls_write_gate::requires_preimage_check(rls_write_check) {
+            let identity_column =
+                self.identity_column(task.request.database_id.as_u64(), tid, target_collection);
+            let crs = self.crs_context();
             for row in &rows {
+                let row_identity = row.key.to_identity();
+                if let Err(e) = rls_write_gate::admit_stored_row(
+                    rls_write_check,
+                    rls_write_gate::GatedRow {
+                        body: &row.old_body,
+                        identity: &row_identity,
+                        strict_schema: strict_schema.as_ref(),
+                        identity_column: &identity_column,
+                    },
+                    tid,
+                    target_collection,
+                    &crs,
+                ) {
+                    return self.response_error(task, e);
+                }
                 if let Err(e) = rls_write_gate::admit_row(
                     rls_write_check,
                     &row.doc,
                     tid,
                     target_collection,
-                    &self.crs_context(),
+                    &crs,
                 ) {
                     return self.response_error(task, e);
                 }

@@ -106,6 +106,23 @@ impl CoreLoop {
 
         let identity_column = self.identity_column(database_id, tid, collection);
 
+        // Gate the pre-image before opening a write transaction so a caller
+        // cannot overwrite or take over another owner's row.
+        if let Err(e) = rls_write_gate::admit_stored_row(
+            rls_write_check,
+            rls_write_gate::GatedRow {
+                body: &current_bytes,
+                identity: &document_identity,
+                strict_schema,
+                identity_column: &identity_column,
+            },
+            tid,
+            collection,
+            &self.crs_context(),
+        ) {
+            return self.response_error(task, e);
+        }
+
         // One transaction for the body, every index that describes it,
         // and every derived write the collection's constraints imply.
         // The bare `sparse.put` this replaces reconciled none of them:
