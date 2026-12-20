@@ -156,6 +156,8 @@ mod tests {
     }
 
     fn owner_policy() -> RlsPolicy {
+        use crate::control::security::predicate::{CompareOp, PredicateValue, RlsPredicate};
+        use crate::control::security::rls::types::PolicyType;
         let qualified =
             nodedb_types::QualifiedCollection::from_request(DatabaseId::DEFAULT, "orders")
                 .expect("qualified orders")
@@ -164,16 +166,33 @@ mod tests {
         RlsPolicy {
             name: "owner_read".into(),
             collection: qualified,
+            display_collection: "orders".into(),
             tenant_id: 1,
-            predicate: "owner_id = $auth.user_id".into(),
-            for_read: true,
-            for_write: false,
-            roles: vec![],
+            policy_type: PolicyType::Read,
+            compiled_predicate: Some(RlsPredicate::Compare {
+                field: "owner_id".into(),
+                op: CompareOp::Eq,
+                value: PredicateValue::AuthRef("username".into()),
+            }),
+            mode: Default::default(),
+            on_deny: Default::default(),
+            enabled: true,
+            created_by: "owner".into(),
+            created_at: 0,
         }
     }
 
     fn auth_for(user_id: &str) -> AuthContext {
-        AuthContext::for_user(1, user_id.into(), vec!["reader".into()])
+        let identity = crate::control::security::identity::AuthenticatedIdentity::new_regular(
+            1,
+            user_id,
+            crate::types::TenantId::new(1),
+            crate::control::security::identity::AuthMethod::Trust,
+            vec![crate::control::security::identity::Role::ReadOnly],
+            Some(DatabaseId::DEFAULT),
+            crate::control::security::identity::DatabaseSet::All,
+        );
+        AuthContext::from_identity(&identity, "s_cdc_rls_test".into())
     }
 
     #[test]
