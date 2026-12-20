@@ -285,6 +285,37 @@ async fn create_streaming_mv(
     let qualified_source = (!source_def.is_wildcard())
         .then(|| nodedb_types::QualifiedCollection::new(database_id, &source_def.collection));
     let source_collection = qualified_source.as_ref().map(|q| q.as_str());
+    let has_rls_read_policy = match source_collection {
+        Some(qualified) => state
+            .rls
+            .read_policies(tenant_id, qualified)
+            .iter()
+            .any(|p| p.compiled_predicate.is_some()),
+        None => state
+            .rls
+            .all_policies_for_tenant(tenant_id)
+            .iter()
+            .any(|p| {
+                p.enabled
+                    && p.compiled_predicate.is_some()
+                    && matches!(
+                        p.policy_type,
+                        crate::control::security::rls::PolicyType::Read
+                            | crate::control::security::rls::PolicyType::All
+                    )
+            }),
+    };
+    if has_rls_read_policy {
+        let target = source_collection.unwrap_or("*");
+        return Err(err(
+            "0A000",
+            format!(
+                "RLS policies on '{target}' are not supported with streaming materialized views: \
+                 the view maintains aggregates directly from change events without per-reader row \
+                 filtering"
+            ),
+        ));
+    }
     crate::control::planner::redaction_refusal::refuse_redacted_streaming_mv(
         &state.redaction,
         tenant_id,
