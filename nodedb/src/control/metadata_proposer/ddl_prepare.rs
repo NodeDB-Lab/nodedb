@@ -223,11 +223,22 @@ pub(crate) async fn acquire_ddl_prepare_lease_async<'a>(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Counts the lock requests of the task a test runs under it. A test
+    /// holds the lock, starts statements under this counter, and waits until
+    /// each has asked for the lock. Every earlier read of those statements
+    /// then ran against the same committed state.
+    pub(crate) static LOCK_REQUESTS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
 /// Take the local DDL preparation lock from async code. The guard is `Send`,
 /// so the holder can await its post-apply while it holds the lock.
 pub(crate) async fn lock_ddl_preparation_async(
     shared: &SharedState,
 ) -> tokio::sync::MutexGuard<'_, ()> {
+    #[cfg(test)]
+    let _ = LOCK_REQUESTS.try_with(|requests| requests.fetch_add(1, Ordering::SeqCst));
     shared.metadata_ddl.lock.lock().await
 }
 

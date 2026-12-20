@@ -12,6 +12,8 @@
 //! preparation lock from the user read there, and the superuser-target check
 //! runs again on that read, so a concurrent change to the user is kept.
 
+use std::sync::Arc;
+
 use nodedb_sql::ddl_ast::AlterUserOp;
 
 use crate::control::security::audit::AuditEvent;
@@ -100,19 +102,33 @@ pub async fn alter_user(
             let target = resolve_self_or_admin_target(state, identity, username)?;
             // The password hash is built before the DDL preparation lock. It is
             // built again under the lock only when the user changed in between.
-            let prepared = state
-                .credentials
-                .prepare_user_update_from(target.clone(), Some(password.as_str()), None)
-                .map_err(|e| DdlError::from_error(&e))?;
+            // Argon2 is CPU-bound, so it runs off the async worker.
+            let credentials = Arc::clone(&state.credentials);
+            let (base, new_password) = (target.clone(), password.clone());
+            let prepared = tokio::task::spawn_blocking(move || {
+                credentials.prepare_user_update_from(base, Some(new_password.as_str()), None)
+            })
+            .await
+            .map_err(|e| DdlError::internal(format!("password hashing task failed: {e}")))?
+            .map_err(|e| DdlError::from_error(&e))?;
             // Password change — no role/access change; no invalidation.
             propose_alter(state, identity, &target, |base| {
                 if base == target {
                     return Ok(prepared);
                 }
-                state
-                    .credentials
-                    .prepare_user_update_from(base, Some(password.as_str()), None)
-                    .map_err(|e| DdlError::from_error(&e))
+                // The user changed since the read. The new password carries
+                // over onto the user as it is now, with no second hash under
+                // the lock. `is_service_account` cannot differ for one id.
+                Ok(StoredUser {
+                    scram_salted_password: prepared.scram_salted_password,
+                    scram_salt: prepared.scram_salt,
+                    password_hash: prepared.password_hash,
+                    password_expires_at: prepared.password_expires_at,
+                    must_change_password: prepared.must_change_password,
+                    password_changed_at: prepared.password_changed_at,
+                    updated_at: prepared.updated_at,
+                    ..base
+                })
             })
             .await?;
 

@@ -31,8 +31,15 @@ fn build_argon2(cfg: &Argon2Config) -> crate::Result<Argon2<'static>> {
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
+/// Argon2 hashes this process computed, for a test that counts them.
+#[cfg(test)]
+pub(crate) static ARGON2_HASHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Hash `password` using the supplied Argon2 config.
 pub(super) fn hash_password_argon2(password: &str, cfg: &Argon2Config) -> crate::Result<String> {
+    #[cfg(test)]
+    ARGON2_HASHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let argon2 = build_argon2(cfg)?;
     let hash = argon2
         .hash_password(password.as_bytes())
