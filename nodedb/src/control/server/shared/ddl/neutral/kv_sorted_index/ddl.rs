@@ -11,7 +11,7 @@
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 
 use crate::control::security::audit::AuditEvent;
-use crate::control::security::catalog::IndexKind;
+use crate::control::security::catalog::{IndexKind, StoredIndexRecord};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::server::shared::session::ddl_buffer;
@@ -21,9 +21,10 @@ use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
 
 use super::super::super::index_registry::{
-    IndexRegistration, index_name_holder, propose_delete_index_record, propose_index_record,
+    IndexRegistration, index_name_holder, index_record_entry, propose_delete_index_record,
 };
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::index_create::{IndexCreate, propose_new_index};
 use super::super::refuse_gate::RefusingReadGate;
 use super::dispatch::{SortedIndexTarget, drop_in_engine, register_in_engine};
 use super::gate::owning_collection;
@@ -141,14 +142,7 @@ pub async fn create_sorted_index(
                 rows_affected: None,
             }]);
         }
-        return Err(ddl_err(
-            "42710",
-            format!(
-                "CREATE SORTED INDEX: index '{index_name}' already exists on '{}' ({})",
-                taken.collection,
-                taken.kind.display_type()
-            ),
-        ));
+        return Err(name_taken(&index_name, &taken));
     }
 
     let gate = RefusingReadGate::open(state, identity, database_id, &collection, CREATE_WHAT)?;
@@ -203,32 +197,41 @@ pub async fn create_sorted_index(
         .await?
     };
 
-    // Identity record: what resolves the index's owning collection on every
-    // later read, what SHOW INDEXES lists, and what DROP INDEX resolves.
-    propose_index_record(
-        state,
-        &IndexRegistration {
-            database_id,
-            tenant_id,
-            name: &index_name,
-            kind: IndexKind::Sorted,
-            collection: &collection,
-            fields,
-            state: crate::control::security::catalog::IndexRecordState::Ready,
-        },
-    )
-    .await?;
-
-    // Ownership record backs authorization for a later DROP.
-    crate::control::server::shared::ddl::owner::propose_owner(
-        state,
-        IndexKind::Sorted.owner_object_type(),
-        database_id.as_u64(),
+    // Identity record and ownership: what resolves the index's owning
+    // collection on every later read, what SHOW INDEXES lists, what DROP INDEX
+    // resolves, and what authorizes a later DROP.
+    let registration = IndexRegistration {
+        database_id,
         tenant_id,
-        &index_name,
+        name: &index_name,
+        kind: IndexKind::Sorted,
+        collection: &collection,
+        fields,
+        state: crate::control::security::catalog::IndexRecordState::Ready,
+    };
+    match propose_new_index(
+        state,
+        &registration,
+        index_record_entry(&registration),
         &identity.username,
+        Vec::new(),
+        || Ok(false),
+        "CREATE SORTED INDEX",
     )
-    .await?;
+    .await?
+    {
+        IndexCreate::Created => {}
+        IndexCreate::NameTaken(taken) => {
+            if if_not_exists && taken.collection == collection && taken.kind == IndexKind::Sorted {
+                return Ok(vec![DdlResult::Status {
+                    command: "CREATE SORTED INDEX".to_string(),
+                    rows_affected: None,
+                }]);
+            }
+            return Err(name_taken(&index_name, &taken));
+        }
+        IndexCreate::Blocked => unreachable!("a sorted index has no check of its own"),
+    }
 
     if in_transaction {
         let deferred = ddl_buffer::defer_effect(DeferredDdlEffect::SortedIndexRegister {
@@ -358,4 +361,18 @@ pub async fn drop_sorted_index(
         command: "DROP SORTED INDEX".to_string(),
         rows_affected: None,
     }])
+}
+
+/// The error for a create whose index name is live. The registry is keyed by
+/// name: a second index under a taken name replaces the first one's record
+/// and leaves it undroppable.
+fn name_taken(index_name: &str, taken: &StoredIndexRecord) -> DdlError {
+    ddl_err(
+        "42710",
+        format!(
+            "CREATE SORTED INDEX: index '{index_name}' already exists on '{}' ({})",
+            taken.collection,
+            taken.kind.display_type()
+        ),
+    )
 }

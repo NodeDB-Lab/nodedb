@@ -14,16 +14,6 @@ use crate::types::DatabaseId;
 use super::super::super::result::DdlError;
 use super::super::replicate::propose_and_apply_async;
 
-/// Propose the group definition. The leader reports the duplicate before
-/// proposing, so apply is a create-only write that never rejects.
-pub(super) async fn propose_create(
-    state: &SharedState,
-    def: &ConsumerGroupDef,
-) -> Result<(), DdlError> {
-    let entry = CatalogEntry::PutConsumerGroupIfAbsent(Box::new(def.clone()));
-    propose_and_apply_async(state, &entry).await
-}
-
 /// Propose removal of the group row, its registration, and its durable offsets
 /// on every node.
 pub(super) async fn propose_delete(

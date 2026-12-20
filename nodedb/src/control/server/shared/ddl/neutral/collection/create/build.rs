@@ -35,7 +35,7 @@ use super::super::enforcement::{
 use super::engine_option::validate_engine_name;
 use super::request::CreateCollectionRequest;
 
-use super::super::super::create_propose::{Created, propose_batch_if_free};
+use super::super::super::create_propose::{Created, propose_all_if_free};
 use super::build_flags::{
     authorize_dropped_collection_replace, declare_hash_chain_columns, err, resolve_crdt_flag,
     validate_balanced_storage, validate_crdt_signing_storage, validate_name,
@@ -396,7 +396,7 @@ pub async fn build_and_persist(
     let outcome = if if_not_exists && !replacing_dropped {
         propose_batch_and_apply_async(state, entries).await?
     } else {
-        let created = propose_batch_if_free(state, entries, || {
+        let created = propose_all_if_free(state, entries, || {
             Ok(catalog
                 .get_collection(database_id, tenant_id.as_u64(), name)
                 .map_err(|error| DdlError::from_error(&error))?

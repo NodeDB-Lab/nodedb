@@ -40,6 +40,19 @@ pub async fn propose_index_record(
     propose_record(state, record_of(registration)).await
 }
 
+/// Build the [`CatalogEntry::PutIndexRecord`] of a full-text index with the
+/// analyzer and fuzzy default its statement names, without proposing it.
+pub fn text_index_record_entry(
+    registration: &IndexRegistration<'_>,
+    analyzer: Option<String>,
+    fuzzy_default: Option<bool>,
+) -> CatalogEntry {
+    let mut record = record_of(registration);
+    record.analyzer = analyzer;
+    record.fuzzy_default = fuzzy_default;
+    CatalogEntry::PutIndexRecord(Box::new(record))
+}
+
 /// Register a full-text index with the analyzer and fuzzy default its
 /// statement names. `None` means the statement names none.
 pub async fn propose_text_index_record(
