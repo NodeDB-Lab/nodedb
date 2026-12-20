@@ -103,6 +103,11 @@ fn document_touched_collections(
         // The only collection ApplyBalanceDelta touches — the causing
         // source row rides a separate task on its own vShard.
         | ApplyBalanceDelta { collection, .. } => out.push(collection.as_str().to_owned()),
+        RegisterBatch(specs) => {
+            for spec in specs {
+                out.push(spec.collection.as_str().to_owned());
+            }
+        }
 
         // The target, plus every collection the source relation reads.
         InsertSelect {

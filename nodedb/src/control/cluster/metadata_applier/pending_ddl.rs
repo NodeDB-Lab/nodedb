@@ -97,9 +97,91 @@ impl MetadataCommitApplier {
             );
             return Ok(());
         }
-        for object in &record.objects {
-            self.apply_host_side_effects(object_entry(object), raft_index)
+        // Track the final live `PutCollection` per `(database_id, tenant_id, name)`
+        // and invalidate earlier entries on `DeleteCollection` / `PurgeCollection`
+        // so a deferred registration never resurrects a dropped/purged engine.
+        let mut coalesced_puts: std::collections::HashMap<
+            (u64, u64, String),
+            crate::control::security::catalog::StoredCollection,
+        > = std::collections::HashMap::new();
+        crate::control::catalog_entry::post_apply::collection::with_deferred_collection_register(
+            async {
+                for object in &record.objects {
+                    let entry = object_entry(object);
+                    if let Some(decoded) = decode_catalog_entry(entry) {
+                        match decoded {
+                            catalog_entry::CatalogEntry::PutCollection(stored)
+                            | catalog_entry::CatalogEntry::PutCollectionIfAbsent(stored) => {
+                                coalesced_puts.insert(
+                                    (
+                                        stored.database_id.as_u64(),
+                                        stored.tenant_id,
+                                        stored.name.clone(),
+                                    ),
+                                    *stored,
+                                );
+                            }
+                            catalog_entry::CatalogEntry::DeactivateCollection {
+                                database_id,
+                                tenant_id,
+                                name,
+                                ..
+                            }
+                            | catalog_entry::CatalogEntry::PurgeCollection {
+                                database_id,
+                                tenant_id,
+                                name,
+                                ..
+                            } => {
+                                coalesced_puts.remove(&(database_id, tenant_id, name));
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.apply_host_side_effects(entry, raft_index).await?;
+                }
+                Ok::<(), crate::Error>(())
+            },
+        )
+        .await?;
+
+        // Group surviving coalesced collection registrations by `(database_id, tenant_id)`
+        // so each tenant/database pair emits one `RegisterBatch` barrier instead of N.
+        if !coalesced_puts.is_empty() {
+            let mut by_scope: std::collections::HashMap<
+                (u64, u64),
+                Vec<nodedb_physical::physical_plan::DocumentRegisterSpec>,
+            > = std::collections::HashMap::new();
+            let mut sum_sources = Vec::with_capacity(coalesced_puts.len());
+            for ((db_id, tid, _name), stored) in coalesced_puts {
+                let spec = crate::control::server::shared::ddl::neutral::collection::register::build_register_spec_from_stored(
+                    &shared, &stored,
+                )?;
+                by_scope.entry((db_id, tid)).or_default().push(spec);
+                sum_sources.push(stored);
+            }
+            for ((db_id, tid), specs) in by_scope {
+                if specs.is_empty() {
+                    continue;
+                }
+                let plan = nodedb_physical::physical_plan::PhysicalPlan::Document(
+                    nodedb_physical::physical_plan::DocumentOp::RegisterBatch(specs),
+                );
+                crate::control::server::broadcast::broadcast_register_to_all_cores(
+                    &shared,
+                    nodedb_types::TenantId::new(tid),
+                    nodedb_types::DatabaseId::new(db_id),
+                    plan,
+                    nodedb_types::TraceId::ZERO,
+                )
                 .await?;
+            }
+            for stored in &sum_sources {
+                crate::control::server::shared::ddl::neutral::collection::dispatch_register_for_sum_sources(
+                    &shared, stored,
+                )
+                .await?;
+            }
         }
         self.credentials.catalog().remove_pending_ddl(token)?;
         shared.pending_ddl.take(token);
@@ -254,6 +336,16 @@ fn cancel_owns_engine(
         &target.name,
     )?;
     Ok(row.is_none())
+}
+
+/// Decode a `CatalogEntry` payload from a `CatalogDdl` / `CatalogDdlAudited` entry.
+fn decode_catalog_entry(entry: &MetadataEntry) -> Option<catalog_entry::CatalogEntry> {
+    let payload = match entry {
+        MetadataEntry::CatalogDdl { payload }
+        | MetadataEntry::CatalogDdlAudited { payload, .. } => payload,
+        _ => return None,
+    };
+    catalog_entry::decode(payload).ok()
 }
 
 /// The `MetadataEntry` wrapped by a pending object, regardless of shape.

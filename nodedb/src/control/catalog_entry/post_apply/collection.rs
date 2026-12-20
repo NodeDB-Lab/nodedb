@@ -118,6 +118,20 @@ pub fn queue_tree_def_removal_sync(
     shared.authorization_fence.tree_defs().push(change);
 }
 
+tokio::task_local! {
+    static DEFER_COLLECTION_REGISTER: bool;
+}
+
+/// Run `f` with per-collection `put_async` registration deferred so
+/// `apply_ddl_pending_finalize` can emit one coalesced `RegisterBatch`
+/// barrier per `(database_id, tenant_id)` instead of N individual barriers.
+pub async fn with_deferred_collection_register<F, T>(f: F) -> T
+where
+    F: Future<Output = T>,
+{
+    DEFER_COLLECTION_REGISTER.scope(true, f).await
+}
+
 /// Register-dispatch half: dispatch a `Register` request to this node's
 /// Data Plane so subsequent `DocumentOp::Scan` calls find the collection
 /// in `doc_configs` and decode strict (Binary Tuple) documents correctly.
@@ -134,6 +148,9 @@ pub fn queue_tree_def_removal_sync(
 /// `Err` means one or more Data Plane cores did not acknowledge a Register.
 /// The dispatcher decides where that error goes, by who awaits the lane.
 pub async fn put_async(stored: &StoredCollection, shared: &SharedState) -> crate::Result<()> {
+    if DEFER_COLLECTION_REGISTER.try_with(|v| *v).unwrap_or(false) {
+        return Ok(());
+    }
     use crate::control::server::shared::ddl::neutral::collection::{
         dispatch_register_for_sum_sources, dispatch_register_from_stored,
     };

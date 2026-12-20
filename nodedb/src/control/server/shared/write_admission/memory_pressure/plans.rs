@@ -140,6 +140,7 @@ fn doc_plan_pressure_engines(
         | DocumentOp::Truncate { .. }
         | DocumentOp::DropIndex { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::PointGet { .. }
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }

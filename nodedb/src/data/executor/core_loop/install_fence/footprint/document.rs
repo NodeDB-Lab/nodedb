@@ -38,6 +38,13 @@ pub(super) fn document_footprint(op: &DocumentOp, scope: &Scope) -> Footprint {
         DocumentOp::Register { collection, .. }
         | DocumentOp::DropIndex { collection, .. }
         | DocumentOp::BackfillIndex { collection, .. } => write_of(collection, scope),
+        DocumentOp::RegisterBatch(specs) => {
+            let mut keys = KeySet::new(scope);
+            for spec in specs {
+                keys = keys.collection(&spec.collection);
+            }
+            keys.write()
+        }
         DocumentOp::InsertSelect {
             target_collection, ..
         } => write_of(target_collection, scope),

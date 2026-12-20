@@ -116,6 +116,7 @@ pub(in crate::data::executor) fn is_document_write(op: &DocumentOp) -> bool {
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::EstimateCount { .. }

@@ -32,6 +32,7 @@ pub(super) fn orchestrated_source(op: &DocumentOp) -> Option<(&'static str, &Row
         | DocumentOp::BatchInsert { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. }

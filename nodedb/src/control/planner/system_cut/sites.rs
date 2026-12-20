@@ -191,6 +191,7 @@ macro_rules! cut_site_walk {
                 | DocumentOp::BatchInsert { .. }
                 | DocumentOp::RangeScan { .. }
                 | DocumentOp::Register { .. }
+                | DocumentOp::RegisterBatch(_)
                 | DocumentOp::DropIndex { .. }
                 | DocumentOp::BackfillIndex { .. }
                 | DocumentOp::Truncate { .. }

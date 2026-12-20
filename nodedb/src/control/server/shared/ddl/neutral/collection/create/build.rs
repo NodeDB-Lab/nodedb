@@ -73,6 +73,10 @@ pub struct CreatedCollection {
     pub outcome: ProposeOutcome,
     /// The collection the entry carries.
     pub collection: StoredCollection,
+    /// `true` when `IF NOT EXISTS` absorbed a concurrent create race; no
+    /// catalog entry was written and callers must not fire a registration
+    /// barrier.
+    pub already_existed: bool,
 }
 
 /// Shared body. Validates the request, builds the
@@ -93,6 +97,7 @@ pub async fn build_and_persist(
         options,
         flags,
         balanced_raw,
+        if_not_exists,
     } = *req;
 
     crate::control::server::shared::ddl::neutral::object_permission::require_create_permission(
@@ -159,6 +164,17 @@ pub async fn build_and_persist(
         .map_err(|error| DdlError::from_error(&error))?;
     let replacing_dropped = match existing {
         Some(ref existing) if existing.is_active => {
+            if if_not_exists {
+                return Ok(CreatedCollection {
+                    results: vec![DdlResult::Status {
+                        command: variant.response_tag.to_string(),
+                        rows_affected: None,
+                    }],
+                    outcome: ProposeOutcome::Buffered,
+                    collection: existing.clone(),
+                    already_existed: true,
+                });
+            }
             return Err(err(
                 "42P07",
                 format!("{} '{name}' already exists", variant.label),
@@ -406,6 +422,7 @@ pub async fn build_and_persist(
         }],
         outcome,
         collection: coll,
+        already_existed: false,
     })
 }
 

@@ -179,6 +179,7 @@ impl CoreLoop {
             | DocumentOp::Truncate { .. }
             | DocumentOp::InsertSelect { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::DropIndex { .. }
             | DocumentOp::Merge { .. }
             | DocumentOp::ResolveWrite(_)

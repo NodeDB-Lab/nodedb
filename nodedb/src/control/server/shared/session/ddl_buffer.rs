@@ -32,6 +32,10 @@ pub struct BufferedDdl {
     /// Engine side effects the statement that buffered this entry owes at
     /// COMMIT, in statement order.
     pub effects: Vec<DeferredDdlEffect>,
+    /// True when this buffered `PutCollection` has not yet been registered on
+    /// local Data Plane cores (flushed lazily before the first same-txn Data
+    /// Plane op, or coalesced into one `RegisterBatch` at COMMIT).
+    pub needs_local_registration: bool,
 }
 
 /// Unstamped DDL entries buffered during a transaction.
@@ -66,6 +70,7 @@ pub fn try_buffer(entry: CatalogEntry) -> bool {
                 entry,
                 audit: super::audit_context::current(),
                 effects: Vec::new(),
+                needs_local_registration: false,
             });
             true
         } else {
@@ -182,6 +187,145 @@ pub fn discard() {
         let _ = b.borrow_mut().take();
     });
     super::ephemeral_sequence::clear();
+}
+
+/// Mark the most recently buffered `PutCollection` entry as needing lazy
+/// local Data Plane registration before the next same-txn Data Plane op.
+/// Returns `true` if marked, `false` if no buffer is active or empty.
+pub fn mark_needs_local_registration() -> bool {
+    with_slot(false, |b| {
+        let mut guard = b.borrow_mut();
+        match guard.as_mut().and_then(|buf| buf.last_mut()) {
+            Some(entry) => {
+                entry.needs_local_registration = true;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// Fast-path check for whether any buffered `PutCollection` awaits lazy
+/// local Data Plane registration on this connection.
+pub fn has_pending_local_registrations() -> bool {
+    with_slot(false, |b| {
+        b.borrow()
+            .as_ref()
+            .is_some_and(|buf| buf.iter().any(|item| item.needs_local_registration))
+    })
+}
+
+/// Returns `true` when `(database_id, tenant_id, name)` was created in this
+/// open transaction and has never been flushed to local Data Plane cores
+/// (so zero rows can exist yet — e.g. `CREATE INDEX` can mark the index
+/// `Ready` directly in the buffered `PutCollection` without a post-commit
+/// backfill + `mark_ready` barrier).
+pub fn is_unregistered_buffered_collection(
+    database_id: nodedb_types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> bool {
+    with_slot(false, |b| {
+        let guard = b.borrow();
+        let Some(buf) = guard.as_ref() else {
+            return false;
+        };
+        let mut unregistered = false;
+        for item in buf {
+            match &item.entry {
+                CatalogEntry::PutCollection(stored)
+                | CatalogEntry::PutCollectionIfAbsent(stored)
+                    if stored.database_id == database_id
+                        && stored.tenant_id == tenant_id
+                        && stored.name == name =>
+                {
+                    unregistered = item.needs_local_registration;
+                }
+                CatalogEntry::DeactivateCollection {
+                    database_id: db,
+                    tenant_id: tid,
+                    name: n,
+                    ..
+                }
+                | CatalogEntry::PurgeCollection {
+                    database_id: db,
+                    tenant_id: tid,
+                    name: n,
+                    ..
+                } if *db == database_id.as_u64() && *tid == tenant_id && n == name => {
+                    unregistered = false;
+                }
+                _ => {}
+            }
+        }
+        unregistered
+    })
+}
+
+/// Take all buffered `PutCollection` / `PutCollectionIfAbsent` collections
+/// currently marked `needs_local_registration`, clearing the flag on each.
+pub fn take_pending_local_registrations() -> Vec<crate::control::security::catalog::StoredCollection>
+{
+    with_slot(Vec::new(), |b| {
+        let mut guard = b.borrow_mut();
+        let Some(buf) = guard.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in buf.iter_mut() {
+            if !item.needs_local_registration {
+                continue;
+            }
+            item.needs_local_registration = false;
+            match &item.entry {
+                CatalogEntry::PutCollection(stored)
+                | CatalogEntry::PutCollectionIfAbsent(stored) => out.push((**stored).clone()),
+                _ => {}
+            }
+        }
+        out
+    })
+}
+
+/// Lazily register any buffered uncommitted collections on local Data Plane
+/// cores in a single `RegisterBatch` barrier per `(database_id, tenant_id)`.
+pub async fn flush_pending_local_registrations(
+    state: &crate::control::state::SharedState,
+) -> crate::Result<()> {
+    let pending = take_pending_local_registrations();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut by_scope: std::collections::HashMap<
+        (u64, u64),
+        Vec<nodedb_physical::physical_plan::DocumentRegisterSpec>,
+    > = std::collections::HashMap::new();
+    for stored in &pending {
+        let spec = crate::control::server::shared::ddl::neutral::collection::register::build_register_spec_from_stored(
+            state, stored,
+        )?;
+        by_scope
+            .entry((stored.database_id.as_u64(), stored.tenant_id))
+            .or_default()
+            .push(spec);
+    }
+    for ((db_id, tid), specs) in by_scope {
+        if specs.is_empty() {
+            continue;
+        }
+        let plan = nodedb_physical::physical_plan::PhysicalPlan::Document(
+            nodedb_physical::physical_plan::DocumentOp::RegisterBatch(specs),
+        );
+        crate::control::server::broadcast::broadcast_register_to_all_cores(
+            state,
+            nodedb_types::TenantId::new(tid),
+            nodedb_types::DatabaseId::new(db_id),
+            plan,
+            nodedb_types::TraceId::ZERO,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Returns `true` if a DDL buffer is currently active on this connection.

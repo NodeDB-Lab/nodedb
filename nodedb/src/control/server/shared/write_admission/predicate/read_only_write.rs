@@ -42,7 +42,7 @@ pub fn plan_write_command(plan: &PhysicalPlan) -> Option<&'static str> {
             DocumentOp::PointDelete { .. } | DocumentOp::BulkDelete { .. } => Some("DELETE"),
             DocumentOp::Truncate { .. } => Some("TRUNCATE"),
             DocumentOp::Merge { .. } => Some("MERGE"),
-            DocumentOp::Register { .. } => Some("CREATE COLLECTION"),
+            DocumentOp::Register { .. } | DocumentOp::RegisterBatch(_) => Some("CREATE COLLECTION"),
             DocumentOp::DropIndex { .. } => Some("DROP INDEX"),
             DocumentOp::BackfillIndex { .. } => Some("CREATE INDEX"),
         },

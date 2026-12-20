@@ -167,7 +167,10 @@ pub async fn create_index(
     if let Some(existing) =
         index_name_holder(state, database_id, tenant_id, &index_name, "CREATE INDEX")?
     {
-        if if_not_exists {
+        if if_not_exists
+            && existing.collection == collection
+            && existing.kind == crate::control::security::catalog::IndexKind::Secondary
+        {
             return Ok(create_index_ok());
         }
         return Err(err(
@@ -208,13 +211,27 @@ pub async fn create_index(
     // failed backfill (such as SQLSTATE 23505) or crash leaves a droppable
     // `Building` index rather than an unindexed orphan on the collection.
     // Readers skip `Building` indexes (the planner filters to `Ready`).
+    // A collection created in this same transaction that has never been
+    // flushed to Data Plane cores has zero rows by construction: mark the
+    // index `Ready` directly in the buffered `PutCollection` so COMMIT
+    // coalesces everything into a single `RegisterBatch` barrier instead
+    // of firing extra post-commit `mark_ready` barriers.
+    let freshly_created_empty = ddl_buffer::is_unregistered_buffered_collection(
+        database_id,
+        tenant_id.as_u64(),
+        collection,
+    );
     let mut building_index = Some(StoredIndex {
         name: index_name.clone(),
         field: canonical_field.clone(),
         unique: is_unique,
         case_insensitive,
         predicate: where_condition.clone(),
-        state: IndexBuildState::Building,
+        state: if freshly_created_empty {
+            IndexBuildState::Ready
+        } else {
+            IndexBuildState::Building
+        },
         owner: index_owner.clone(),
     });
     let mut index_record = Some(index_record_entry(&IndexRegistration {
@@ -294,7 +311,10 @@ pub async fn create_index(
         if let Some(existing) =
             index_name_holder(state, database_id, tenant_id, &index_name, "CREATE INDEX")?
         {
-            if if_not_exists {
+            if if_not_exists
+                && existing.collection == collection
+                && existing.kind == crate::control::security::catalog::IndexKind::Secondary
+            {
                 return Ok(create_index_ok());
             }
             return Err(err(
@@ -326,9 +346,12 @@ pub async fn create_index(
         case_insensitive,
         predicate: where_condition.clone(),
     };
-    let deferred = ddl_buffer::defer_effect(DeferredDdlEffect::SecondaryIndexBuild(build.clone()));
-    if !deferred && backfill_secondary_index(state, &build).await? {
-        mark_ready(state, &build).await?;
+    if !freshly_created_empty {
+        let deferred =
+            ddl_buffer::defer_effect(DeferredDdlEffect::SecondaryIndexBuild(build.clone()));
+        if !deferred && backfill_secondary_index(state, &build).await? {
+            mark_ready(state, &build).await?;
+        }
     }
 
     let kind = if is_unique { "unique index" } else { "index" };

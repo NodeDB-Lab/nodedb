@@ -142,6 +142,7 @@ pub(crate) fn document_sum_targets(op: &DocumentOp) -> Option<SumTargetSlots<'_>
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }

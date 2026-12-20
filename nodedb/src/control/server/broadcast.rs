@@ -296,76 +296,84 @@ pub async fn broadcast_register_to_all_cores(
     plan: PhysicalPlan,
     trace_id: TraceId,
 ) -> crate::Result<()> {
-    let num_cores = shared
-        .dispatcher
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .num_cores();
-
-    let mut receivers = Vec::with_capacity(num_cores);
-    for core_id in 0..num_cores {
-        let request_id = shared.next_request_id();
-        let vshard_id = VShardId::new(core_id as u32);
-        let admission = broadcast_admission(&plan);
-        let request = Request {
-            request_id,
-            tenant_id,
-            database_id,
-            vshard_id,
-            stream: connection_stream::current(),
-            plan: plan.clone(),
-            deadline: statement_deadline(shared.tuning.network.default_deadline_secs),
-            priority: Priority::Normal,
-            trace_id,
-            consistency: ReadConsistency::Strong,
-            idempotency_key: None,
-            event_source: crate::event::EventSource::User,
-            user_roles: Vec::new(),
-            user_id: None,
-            statement_digest: None,
-            txn_id: None,
-            wal_lsn: None,
-            resolved_now_ms: None,
-            commit_hlc: None,
-            system_ordinal: None,
-            config_pins: None,
-            admission,
-        };
-
-        let rx = shared.tracker.register(request_id);
-        shared
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .dispatch_to_core(core_id, request)?;
-        receivers.push((core_id, request_id, rx));
-    }
-
     // One statement, one deadline instant — and every exit that ends on it
     // reports the deadline rather than the closure that followed from it.
     let deadline = statement_deadline(shared.tuning.network.default_deadline_secs);
+    let admission = broadcast_admission(&plan);
+    let stream = connection_stream::current();
 
-    for (core_id, request_id, mut rx) in receivers {
-        let resp = match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            rx.recv(),
-        )
-        .await
-        {
-            Ok(Some(resp)) => resp,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                return Err(crate::Error::DeadlineExceeded { request_id });
-            }
-            Ok(None) => {
-                return Err(crate::Error::Dispatch {
-                    detail: format!("schema register barrier channel closed on core {core_id}"),
-                });
-            }
-            Err(_) => return Err(crate::Error::DeadlineExceeded { request_id }),
-        };
+    let (num_cores, receivers) = {
+        let mut dispatcher = shared.dispatcher.lock().unwrap_or_else(|p| p.into_inner());
+        let num_cores = dispatcher.num_cores();
+        let mut receivers = Vec::with_capacity(num_cores);
+        for core_id in 0..num_cores {
+            let request_id = shared.next_request_id();
+            let vshard_id = VShardId::new(core_id as u32);
+            let request = Request {
+                request_id,
+                tenant_id,
+                database_id,
+                vshard_id,
+                stream,
+                plan: plan.clone(),
+                deadline,
+                priority: Priority::Normal,
+                trace_id,
+                consistency: ReadConsistency::Strong,
+                idempotency_key: None,
+                event_source: crate::event::EventSource::User,
+                user_roles: Vec::new(),
+                user_id: None,
+                statement_digest: None,
+                txn_id: None,
+                wal_lsn: None,
+                resolved_now_ms: None,
+                commit_hlc: None,
+                system_ordinal: None,
+                config_pins: None,
+                admission,
+            };
 
-        if resp.status == crate::bridge::envelope::Status::Error {
-            return Err(typed_core_error(&resp));
+            let rx = shared.tracker.register(request_id);
+            dispatcher.dispatch_to_core(core_id, request)?;
+            receivers.push((core_id, request_id, rx));
+        }
+        (num_cores, receivers)
+    };
+
+    let deadline_instant = tokio::time::Instant::from_std(deadline);
+    let first_request_id = receivers
+        .first()
+        .map(|(_, id, _)| *id)
+        .unwrap_or_else(|| crate::types::RequestId::new(0));
+    let awaits = receivers
+        .into_iter()
+        .map(|(core_id, request_id, mut rx)| async move {
+            let resp = match rx.recv().await {
+                Some(resp) => resp,
+                None if std::time::Instant::now() >= deadline => {
+                    return Err(crate::Error::DeadlineExceeded { request_id });
+                }
+                None => {
+                    return Err(crate::Error::Dispatch {
+                        detail: format!("schema register barrier channel closed on core {core_id}"),
+                    });
+                }
+            };
+
+            if resp.status == crate::bridge::envelope::Status::Error {
+                return Err(typed_core_error(&resp));
+            }
+            Ok(())
+        });
+
+    match tokio::time::timeout_at(deadline_instant, futures::future::try_join_all(awaits)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(crate::Error::DeadlineExceeded {
+                request_id: first_request_id,
+            });
         }
     }
 

@@ -243,7 +243,7 @@ pub(super) fn apply_document(ctx: &PermCtx<'_>, op: &mut DocumentOp) -> crate::R
         }
 
         // No-op: DDL describes the collection, authorized separately.
-        DocumentOp::Register { .. }
+        DocumentOp::Register { .. } | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. } => Ok(()),
     }

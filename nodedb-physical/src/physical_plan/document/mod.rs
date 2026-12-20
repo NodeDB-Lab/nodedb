@@ -10,6 +10,7 @@ pub mod merge_types;
 pub mod ollp_edge;
 pub mod op;
 pub mod pending_columns;
+pub mod register_spec;
 pub mod resolved_mutation;
 pub mod row_source;
 pub mod sum_target;
@@ -29,6 +30,7 @@ pub use merge_types::{MergeActionOp, MergeClauseKind as MergeClauseKindOp, Merge
 pub use ollp_edge::OllpPredictedEdge;
 pub use op::DocumentOp;
 pub use pending_columns::PendingColumns;
+pub use register_spec::DocumentRegisterSpec;
 pub use resolved_mutation::{DocumentResolveOutcome, DocumentResolvedMutation};
 pub use row_source::{DocumentPageSource, QuerySource, RowSource};
 pub use sum_target::{RedoSumTargets, ResolvedSumTarget, SumTargetKey, resolved_sum_surrogate};

@@ -257,7 +257,7 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
 
         // DDL / schema changes.
         PhysicalPlan::Document(
-            DocumentOp::Register { .. }
+            DocumentOp::Register { .. } | DocumentOp::RegisterBatch(_)
             | DocumentOp::DropIndex { .. }
             | DocumentOp::BackfillIndex { .. },
         ) => Permission::Alter,

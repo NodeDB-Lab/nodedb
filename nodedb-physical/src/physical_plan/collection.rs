@@ -63,6 +63,7 @@ impl PhysicalPlan {
 fn document_collection(op: &DocumentOp) -> Option<&str> {
     use DocumentOp::*;
     match op {
+        RegisterBatch(specs) => specs.first().map(|s| s.collection.as_str()),
         PointGet { collection, .. }
         | PointPut { collection, .. }
         | PointInsert { collection, .. }

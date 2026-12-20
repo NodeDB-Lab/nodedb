@@ -421,6 +421,7 @@ impl CoreLoop {
                 | DocumentOp::EstimateCount { .. }
                 | DocumentOp::MaterializeScan { .. }
                 | DocumentOp::Register { .. }
+                | DocumentOp::RegisterBatch(_)
                 | DocumentOp::DropIndex { .. }
                 | DocumentOp::BackfillIndex { .. },
             ) => Ok(Vec::new()),
