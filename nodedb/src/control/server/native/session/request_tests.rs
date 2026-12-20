@@ -733,15 +733,8 @@ async fn active_transaction_forbids_mid_tx_identity_switch_and_unauthenticated_c
 #[tokio::test]
 async fn request_auth_rejects_expired_and_cross_tenant_on_text_graph_and_delete_opcodes() {
     let (state, signing_key, _dir) = test_state_with_es256(3600).await;
-    let addr: std::net::SocketAddr = "127.0.0.1:41009".parse().unwrap();
-    let pool_identity = AuthenticatedIdentity {
-        subject: "pool-svc".into(),
-        tenant_id: TenantId::from_raw(1),
-        roles: vec![Role::User],
-        allowed_databases: DatabaseSet::All,
-        ..Default::default()
-    };
-    let mut session = make_authenticated_session(Arc::clone(&state), addr, pool_identity);
+    let pool_identity = pool_anon_identity();
+    let (mut session, _addr) = make_test_session(Arc::clone(&state), pool_identity).await;
     let now = now_secs();
 
     let expired_jwt = sign_es256(
@@ -833,7 +826,11 @@ async fn request_auth_rejects_expired_and_cross_tenant_on_text_graph_and_delete_
             .await
             .into_response();
         assert_eq!(resp.status, ResponseStatus::Error, "{op:?} expired");
-        assert_eq!(resp.error_code.as_deref(), Some("28000"), "{op:?} expired");
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code.as_str()),
+            Some("28000"),
+            "{op:?} expired"
+        );
 
         let mut xt_fields = base_fields;
         xt_fields.request_auth = Some(cross_tenant_jwt.clone());
@@ -847,11 +844,11 @@ async fn request_auth_rejects_expired_and_cross_tenant_on_text_graph_and_delete_
             .into_response();
         assert_eq!(resp.status, ResponseStatus::Error, "{op:?} cross-tenant");
         assert_eq!(
-            resp.error_code.as_deref(),
+            resp.error.as_ref().map(|e| e.code.as_str()),
             Some("28000"),
             "{op:?} cross-tenant"
         );
     }
 
-    assert_eq!(session.identity.as_ref().unwrap().subject, "pool-svc");
+    assert_eq!(session.identity.as_ref().unwrap().username, "emp_pool_anon");
 }
