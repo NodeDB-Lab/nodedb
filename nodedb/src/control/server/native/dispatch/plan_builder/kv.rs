@@ -47,7 +47,12 @@ pub(crate) async fn build_put(
 ) -> crate::Result<PhysicalPlan> {
     require_kv_collection(ctx, collection)?;
     let key = require_key_bytes(fields)?;
-    let value = fields.data.clone().unwrap_or_default();
+    let value = fields
+        .data
+        .clone()
+        .ok_or_else(|| crate::Error::BadRequest {
+            detail: "missing 'data' field for KV put".to_string(),
+        })?;
     let ttl_ms = fields.ttl_ms.unwrap_or(0);
     let surrogate = super::helpers::assign_surrogate(ctx, collection, &key).await?;
     Ok(PhysicalPlan::Kv(KvOp::Put {

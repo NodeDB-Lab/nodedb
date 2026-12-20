@@ -16,7 +16,7 @@ use crate::control::server::shared::session::staging_gate::{
 use crate::types::{Lsn, RequestId};
 
 use super::raw_dispatch::dispatch_authorized_single_task;
-use super::response::data_plane_response_to_native;
+use super::response::{data_plane_response_to_native, kv_get_raw_response_to_native};
 use super::{
     DispatchCtx, apply_dml_outcome, error_code_to_native, error_to_native,
     error_to_native_with_sqlstate,
@@ -44,6 +44,7 @@ pub(super) async fn dispatch_single_task(
     ctx: &DispatchCtx<'_>,
     seq: u64,
     authorized: crate::control::server::shared::authorization::AuthorizedTask,
+    raw_kv_get: bool,
 ) -> NativeResponse {
     // Authorization must precede the staging decision. Non-stageable writes
     // are buffered without invoking the stage-dispatch closure, so authorizing
@@ -213,7 +214,11 @@ pub(super) async fn dispatch_single_task(
                 )
                 .await;
             }
-            let native = data_plane_response_to_native(ctx, seq, &plan_for_response, &resp).await;
+            let native = if raw_kv_get {
+                kv_get_raw_response_to_native(ctx, seq, &plan_for_response, &resp)
+            } else {
+                data_plane_response_to_native(ctx, seq, &plan_for_response, &resp).await
+            };
             // Metered here, once this task's real dispatch has already
             // succeeded — covers the `Read` route (autocommit writes/reads,
             // in-transaction reads); see `plan_metering_info`'s doc comment

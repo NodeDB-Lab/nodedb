@@ -373,7 +373,7 @@ pub(crate) async fn handle_direct_op(
             };
             let _request = ctx.state.tenant_request_guard(tenant_id);
             needs_top_level_metering = false;
-            return dispatch_single_task(ctx, seq, task).await;
+            return dispatch_single_task(ctx, seq, task, op == OpCode::KvGet).await;
         }
 
         let _request = ctx.state.tenant_request_guard(tenant_id);
@@ -449,7 +449,7 @@ pub(crate) async fn handle_direct_op(
             let mut doc_response: Option<NativeResponse> = None;
             let mut error: Option<NativeResponse> = None;
             for task in authorized_tasks.into_tasks() {
-                let resp = dispatch_single_task(ctx, seq, task).await;
+                let resp = dispatch_single_task(ctx, seq, task, op == OpCode::KvGet).await;
                 if resp.status == nodedb_types::protocol::ResponseStatus::Error {
                     error = Some(resp);
                     break;

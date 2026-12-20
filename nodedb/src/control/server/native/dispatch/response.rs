@@ -117,6 +117,85 @@ pub(crate) async fn data_plane_response_to_native(
     }
 }
 
+/// Convert a Data Plane `KvOp::Get` response for `OpCode::KvGet` directly
+/// from the stored tagged `nodedb_types::Value` bytes, bypassing
+/// `kv_row_msgpack_with_shape` so objects get no phantom `"key"` field and
+/// scalars/bytes/`Null` round-trip without lossy UTF-8 coercion.
+///
+/// Returns 1 column (`"value"`) with 1 row `[val]` on hit (including
+/// `[Value::Null]` when `Value::Null` was stored) and 0 rows on miss.
+pub(crate) fn kv_get_raw_response_to_native(
+    ctx: &DispatchCtx<'_>,
+    seq: u64,
+    plan: &PhysicalPlan,
+    response: &Response,
+) -> NativeResponse {
+    if response.status == Status::Error {
+        return error_response_to_native(seq, response);
+    }
+    let columns = Some(vec!["value".to_string()]);
+    if response.status == Status::NotFound {
+        return NativeResponse {
+            seq,
+            status: ResponseStatus::Ok,
+            columns,
+            rows: Some(Vec::new()),
+            rows_affected: None,
+            command: None,
+            watermark_lsn: response.watermark_lsn.as_u64(),
+            error: None,
+            auth: None,
+            warnings: Vec::new(),
+            version: None,
+        };
+    }
+    let mut value = if response.payload.is_empty() {
+        Value::Bytes(Vec::new())
+    } else {
+        let bytes = response.payload.as_ref();
+        nodedb_types::value_from_msgpack(bytes)
+            .or_else(|_| {
+                zerompk::from_msgpack::<std::collections::HashMap<String, Value>>(bytes)
+                    .map(Value::Object)
+            })
+            .unwrap_or_else(|_| Value::Bytes(bytes.to_vec()))
+    };
+    let redaction =
+        QueryRedaction::for_plan(ctx.tenant_id(), ctx.database_id(), ctx.auth_context(), plan);
+    if redaction.has_any_rule(&ctx.state.redaction) {
+        if let Value::Object(map) = &mut value {
+            let rctx = redaction.ctx(&ctx.state.redaction);
+            let mut scratch: BTreeMap<String, Value> = map.drain().collect();
+            rctx.store.apply_flat_row_typed(
+                rctx.tenant_id,
+                rctx.roles,
+                rctx.collections,
+                &mut scratch,
+            );
+            *map = scratch.into_iter().collect();
+        } else {
+            return crate::control::server::native::sqlstate_code::sqlstate_error(
+                seq,
+                "0A000",
+                "cannot apply column redaction to non-object KV value",
+            );
+        }
+    }
+    NativeResponse {
+        seq,
+        status: ResponseStatus::Ok,
+        columns,
+        rows: Some(vec![vec![value]]),
+        rows_affected: None,
+        command: None,
+        watermark_lsn: response.watermark_lsn.as_u64(),
+        error: None,
+        auth: None,
+        warnings: Vec::new(),
+        version: None,
+    }
+}
+
 /// Keep `"key"` and the collection's declared primary-key column aligned after
 /// redaction on native `KvScan` rows so neither alias exposes a redacted key.
 fn sync_kv_scan_key_aliases(

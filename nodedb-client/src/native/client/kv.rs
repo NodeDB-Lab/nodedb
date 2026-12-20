@@ -142,11 +142,7 @@ fn decode_kv_get_response(resp: NativeResponse) -> NodeDbResult<Option<Value>> {
     }
     if columns.len() == 1 && columns[0] == "value" {
         let cell = row.into_iter().next().unwrap_or(Value::Null);
-        return if matches!(cell, Value::Null) {
-            Ok(None)
-        } else {
-            Ok(Some(cell))
-        };
+        return Ok(Some(cell));
     }
     let map = columns.into_iter().zip(row).collect();
     Ok(Some(Value::Object(map)))
