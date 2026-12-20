@@ -176,8 +176,24 @@ pub fn enforce_statement_enum_labels(
     else {
         return Ok(());
     };
-    // Quick path: no user-defined types means nothing to validate.
-    if coll.fields.is_empty() {
+    // Quick path: a collection with no enum-typed column has no label to
+    // validate, so the statement text is never parsed.
+    let enum_columns: Vec<&(String, String)> = coll
+        .fields
+        .iter()
+        .filter(|(_, type_name)| {
+            state
+                .custom_type_registry
+                .get(database_id.as_u64(), tenant_id.as_u64(), type_name)
+                .is_some_and(|stored| {
+                    matches!(
+                        stored.def,
+                        crate::control::security::catalog::custom_types::CustomTypeDef::Enum { .. }
+                    )
+                })
+        })
+        .collect();
+    if enum_columns.is_empty() {
         return Ok(());
     }
 
@@ -192,7 +208,7 @@ pub fn enforce_statement_enum_labels(
     };
 
     for fields in &rows {
-        for (field_name, type_name) in &coll.fields {
+        for (field_name, type_name) in &enum_columns {
             let Some(nodedb_types::Value::String(label)) = fields.get(field_name.as_str()) else {
                 continue;
             };
