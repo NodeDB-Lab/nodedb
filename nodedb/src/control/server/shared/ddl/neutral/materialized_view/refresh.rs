@@ -86,7 +86,7 @@ pub async fn refresh_materialized_view(
     )
     .map_err(|error| DdlError::from_error(&error))?;
 
-    let owner_identity = crate::control::security::session_identity::resolve_live_owner_identity(
+    let owner_identity = crate::control::server::session_auth::resolve_live_owner_identity(
         state,
         &view.owner,
         tenant_id,
