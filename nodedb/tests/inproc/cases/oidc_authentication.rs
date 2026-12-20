@@ -616,6 +616,9 @@ async fn unified_bearer_routing_works_across_http_and_native_and_rejects_cross_s
                 add_roles: Vec::new(),
             }],
             created_at_lsn: 0,
+            revocation_url: None,
+            revocation_poll_secs: 0,
+            revocation_fail_closed: false,
         })
         .expect("seed colliding catalog provider");
 
