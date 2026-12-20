@@ -15,20 +15,27 @@ use super::event::CdcEvent;
 use super::offset::CdcOffset;
 use super::stream_def::RetentionConfig;
 
+struct BufferInner {
+    /// Oldest at front, newest at back. Events are appended in source order.
+    events: VecDeque<Arc<CdcEvent>>,
+    /// Per-partition high-water-mark position, retained after eviction.
+    partition_tails: HashMap<u32, CdcOffset>,
+}
+
 /// Per-stream bounded event retention buffer.
 pub struct StreamBuffer {
     name: String,
-    /// Oldest at front, newest at back. Events are appended in source order.
-    events: RwLock<VecDeque<Arc<CdcEvent>>>,
-    /// Per-partition high-water-mark position, retained after eviction.
-    partition_tails: RwLock<HashMap<u32, CdcOffset>>,
+    /// Events and partition high-water marks guarded by a single lock.
+    inner: RwLock<BufferInner>,
+    /// Monotonic counter bumped whenever a partition is inserted or advances.
+    tails_version: std::sync::atomic::AtomicU64,
     retention: RetentionConfig,
     total_pushed: std::sync::atomic::AtomicU64,
     total_evicted: std::sync::atomic::AtomicU64,
     /// Set when the retained events changed since the CDC ledger last
     /// persisted them: an event was inserted, evicted or compacted away.
     changed: std::sync::atomic::AtomicBool,
-    /// Wake-up notifier fired after releasing the `events` write lock when a
+    /// Wake-up notifier fired after releasing the `inner` write lock when a
     /// new event is inserted.
     notify: Arc<tokio::sync::Notify>,
 }
@@ -37,10 +44,11 @@ impl StreamBuffer {
     pub fn new(name: String, retention: RetentionConfig) -> Self {
         Self {
             name,
-            events: RwLock::new(VecDeque::with_capacity(
-                (retention.max_events as usize).min(65_536),
-            )),
-            partition_tails: RwLock::new(HashMap::new()),
+            inner: RwLock::new(BufferInner {
+                events: VecDeque::with_capacity((retention.max_events as usize).min(65_536)),
+                partition_tails: HashMap::new(),
+            }),
+            tails_version: std::sync::atomic::AtomicU64::new(0),
             retention,
             total_pushed: std::sync::atomic::AtomicU64::new(0),
             total_evicted: std::sync::atomic::AtomicU64::new(0),
@@ -62,12 +70,12 @@ impl StreamBuffer {
     /// and its concurrent hydration replay cannot appear twice.
     pub fn push(&self, event: impl Into<Arc<CdcEvent>>) -> u64 {
         let event = event.into();
-        let mut events = self.events.write().unwrap_or_else(|poisoned| {
+        let mut inner = self.inner.write().unwrap_or_else(|poisoned| {
             tracing::warn!(stream = %self.name, "StreamBuffer RwLock poisoned, recovering");
             poisoned.into_inner()
         });
-        let result = self.push_locked(&mut events, event);
-        drop(events);
+        let result = self.push_locked(&mut inner, event);
+        drop(inner);
         match result {
             Some(evicted) => {
                 self.total_pushed
@@ -87,33 +95,34 @@ impl StreamBuffer {
     /// is placed before it. Positions of different partitions are not
     /// comparable in a cluster, where each data group numbers its own log, so
     /// arrival order is what retention evicts by.
-    fn push_locked(
-        &self,
-        events: &mut VecDeque<Arc<CdcEvent>>,
-        event: Arc<CdcEvent>,
-    ) -> Option<u64> {
+    fn push_locked(&self, inner: &mut BufferInner, event: Arc<CdcEvent>) -> Option<u64> {
         let position = event.position();
-        let is_fast_append = {
-            let mut tails = self
-                .partition_tails
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let tail = tails.entry(event.partition).or_insert(CdcOffset::ZERO);
-            if position > *tail {
-                *tail = position;
-                true
-            } else {
-                false
+        let (is_fast_append, tail_changed) = match inner.partition_tails.entry(event.partition) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(position);
+                (position > CdcOffset::ZERO, true)
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if position > *slot.get() {
+                    slot.insert(position);
+                    (true, true)
+                } else {
+                    (false, false)
+                }
             }
         };
+        if tail_changed {
+            self.tails_version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
 
         if is_fast_append {
-            events.push_back(event);
+            inner.events.push_back(event);
         } else {
             // Out-of-order replay/hydration: scan from the back for duplicates
             // and the earliest position strictly greater than `position`.
-            let mut insert_at = events.len();
-            for (idx, current) in events.iter().enumerate().rev() {
+            let mut insert_at = inner.events.len();
+            for (idx, current) in inner.events.iter().enumerate().rev() {
                 if current.partition == event.partition {
                     let cur_pos = current.position();
                     if cur_pos == position {
@@ -126,7 +135,7 @@ impl StreamBuffer {
                     }
                 }
             }
-            events.insert(insert_at, event);
+            inner.events.insert(insert_at, event);
         }
         self.changed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -134,22 +143,25 @@ impl StreamBuffer {
         // Evict after ordered insertion. Hydrating an older committed event
         // must not displace a newer one merely because it arrived later.
         let mut evicted_this_push = 0;
-        while events.len() as u64 > self.retention.max_events {
-            events.pop_front();
+        while inner.events.len() as u64 > self.retention.max_events {
+            inner.events.pop_front();
             evicted_this_push += 1;
         }
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let cutoff_ms = now_ms.saturating_sub(self.retention.max_age_secs * 1000);
-        while events
-            .front()
-            .is_some_and(|current| current.event_time < cutoff_ms)
-        {
-            events.pop_front();
-            evicted_this_push += 1;
+        if self.retention.max_age_secs > 0 && !inner.events.is_empty() {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let cutoff_ms = now_ms.saturating_sub(self.retention.max_age_secs.saturating_mul(1000));
+            while inner
+                .events
+                .front()
+                .is_some_and(|current| current.event_time < cutoff_ms)
+            {
+                inner.events.pop_front();
+                evicted_this_push += 1;
+            }
         }
         if evicted_this_push > 0 {
             self.total_evicted
@@ -161,18 +173,42 @@ impl StreamBuffer {
     /// Latest observed composite position per partition, including evicted
     /// events. This is the source of truth for `COMMIT OFFSETS`.
     pub fn partition_tails(&self) -> HashMap<u32, CdcOffset> {
-        self.partition_tails
+        self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .partition_tails
             .clone()
+    }
+
+    /// Return a cloned `partition_tails` map only when `tails_version` has
+    /// advanced past `*seen_version`, updating `*seen_version` under the lock.
+    pub fn partition_tails_if_changed(
+        &self,
+        seen_version: &mut u64,
+    ) -> Option<HashMap<u32, CdcOffset>> {
+        let current = self
+            .tails_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        if current == *seen_version {
+            return None;
+        }
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *seen_version = self
+            .tails_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        Some(inner.partition_tails.clone())
     }
 
     /// The retained event of one partition with the highest position. Events
     /// are kept in position order, so it is the partition's last event.
     pub fn partition_tail_event(&self, partition_id: u32) -> Option<Arc<CdcEvent>> {
-        self.events
+        self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .events
             .iter()
             .rev()
             .find(|event| event.partition == partition_id)
@@ -181,11 +217,12 @@ impl StreamBuffer {
 
     /// Read events strictly after one composite position.
     pub fn read_from(&self, from: CdcOffset, limit: usize) -> Vec<Arc<CdcEvent>> {
-        let events = self
-            .events
+        let inner = self
+            .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        events
+        inner
+            .events
             .iter()
             .filter(|event| event.position() > from)
             .take(limit)
@@ -200,11 +237,12 @@ impl StreamBuffer {
         from: CdcOffset,
         limit: usize,
     ) -> Vec<Arc<CdcEvent>> {
-        let events = self
-            .events
+        let inner = self
+            .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        events
+        inner
+            .events
             .iter()
             .filter(|event| event.partition == partition_id && event.position() > from)
             .take(limit)
@@ -220,11 +258,12 @@ impl StreamBuffer {
         offsets: &HashMap<u32, CdcOffset>,
         limit: usize,
     ) -> Vec<Arc<CdcEvent>> {
-        let events = self
-            .events
+        let inner = self
+            .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        events
+        inner
+            .events
             .iter()
             .filter(|event| {
                 event.position()
@@ -240,10 +279,11 @@ impl StreamBuffer {
 
     /// Compact by key field, retaining the latest event for every key.
     pub fn compact(&self, key_field: &str, tombstone_grace_secs: u64) -> u32 {
-        let mut events = self.events.write().unwrap_or_else(|poisoned| {
+        let mut inner = self.inner.write().unwrap_or_else(|poisoned| {
             tracing::warn!(stream = %self.name, "StreamBuffer RwLock poisoned during compact, recovering");
             poisoned.into_inner()
         });
+        let events = &mut inner.events;
         let before = events.len();
         let cutoff_ms = (SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -284,9 +324,10 @@ impl StreamBuffer {
     }
 
     pub fn len(&self) -> usize {
-        self.events
+        self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .events
             .len()
     }
 
@@ -295,18 +336,20 @@ impl StreamBuffer {
     }
 
     pub fn earliest_offset(&self) -> Option<CdcOffset> {
-        self.events
+        self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .events
             .iter()
             .map(|event| event.position())
             .min()
     }
 
     pub fn latest_offset(&self) -> Option<CdcOffset> {
-        self.events
+        self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .events
             .iter()
             .map(|event| event.position())
             .max()
@@ -342,9 +385,10 @@ impl StreamBuffer {
 
     /// Every retained event, oldest first.
     pub fn snapshot(&self) -> Vec<Arc<CdcEvent>> {
-        self.events
+        self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .events
             .iter()
             .cloned()
             .collect()
@@ -369,110 +413,5 @@ fn extract_key_value(event: &CdcEvent, key_field: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn event(sequence: u64, lsn: u64) -> CdcEvent {
-        CdcEvent {
-            sequence,
-            partition: 0,
-            collection: "test".into(),
-            op: "INSERT".into(),
-            row_id: format!("row-{sequence}"),
-            event_time: u64::MAX,
-            lsn,
-            index: lsn,
-            epoch: 0,
-            database_id: crate::types::DatabaseId::new(7),
-            tenant_id: 1,
-            new_value: None,
-            old_value: None,
-            new_value_mp: Default::default(),
-            old_value_mp: Default::default(),
-            schema_version: 0,
-            field_diffs: None,
-            system_time_ms: None,
-            valid_time_ms: None,
-            source: crate::event::EventSource::User,
-        }
-    }
-
-    #[test]
-    fn transaction_siblings_at_one_index_remain_independently_readable() {
-        let buffer = StreamBuffer::new("test".into(), RetentionConfig::default());
-        buffer.push(event(1, 10));
-        buffer.push(event(2, 10));
-        assert_eq!(buffer.read_from(CdcOffset::new(10, 1), 1)[0].sequence, 2);
-        assert!(buffer.read_from(CdcOffset::new(10, 2), 1).is_empty());
-    }
-
-    #[test]
-    fn partition_tails_keep_the_exact_position_after_eviction() {
-        let buffer = StreamBuffer::new(
-            "test".into(),
-            RetentionConfig {
-                max_events: 1,
-                max_age_secs: u64::MAX / 1000,
-            },
-        );
-        buffer.push(event(1, 10));
-        buffer.push(event(2, 10));
-        assert_eq!(buffer.partition_tails()[&0], CdcOffset::new(10, 2));
-    }
-
-    #[test]
-    fn positions_are_ordered_and_exact_positions_are_deduplicated() {
-        let buffer = StreamBuffer::new("topic:test".into(), RetentionConfig::default());
-        buffer.push(event(3, 30));
-        buffer.push(event(1, 10));
-        buffer.push(event(2, 20));
-        buffer.push(event(2, 20));
-
-        let events = buffer.read_from(CdcOffset::ZERO, 16);
-        assert_eq!(events.len(), 3);
-        assert_eq!(
-            events
-                .iter()
-                .map(|event| event.position())
-                .collect::<Vec<_>>(),
-            vec![
-                CdcOffset::new(10, 1),
-                CdcOffset::new(20, 2),
-                CdcOffset::new(30, 3)
-            ]
-        );
-        assert_eq!(buffer.total_pushed(), 3);
-    }
-
-    #[test]
-    fn partition_reads_share_event_arcs() {
-        let buffer = StreamBuffer::new("test".into(), RetentionConfig::default());
-        let shared = Arc::new(event(1, 10));
-        buffer.push(Arc::clone(&shared));
-        let read = buffer
-            .read_partition_from(0, CdcOffset::ZERO, 1)
-            .pop()
-            .unwrap();
-        assert!(Arc::ptr_eq(&shared, &read));
-    }
-
-    #[tokio::test]
-    async fn push_notifies_waiters_after_unlock() {
-        let buffer = Arc::new(StreamBuffer::new(
-            "notify_test".into(),
-            RetentionConfig::default(),
-        ));
-        let notifier = buffer.notifier();
-        let notified = notifier.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        let pushed = buffer.push(event(1, 10));
-        assert_eq!(pushed, 0);
-        notified.await;
-
-        let events = buffer.read_partition_from(0, CdcOffset::ZERO, 10);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].position(), CdcOffset::new(10, 1));
-    }
-}
+#[path = "buffer_tests.rs"]
+mod tests;
