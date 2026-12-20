@@ -38,6 +38,12 @@ pub(crate) async fn enqueue_write(
     shared: &SharedState,
     params: SubmitWrite,
 ) -> crate::Result<PendingWrite> {
+    if crate::control::server::shared::session::ddl_buffer::has_pending_local_registrations() {
+        crate::control::server::shared::session::ddl_buffer::flush_pending_local_registrations(
+            shared,
+        )
+        .await?;
+    }
     let SubmitWrite {
         tenant_id,
         database_id,

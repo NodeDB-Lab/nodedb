@@ -15,10 +15,13 @@
 use redb::WriteTransaction;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::maintained_indexes::PreparedSet;
 use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
 use crate::engine::document::predicate::IndexPredicate;
-use crate::engine::sparse::btree::{EntryShape, FenceVerdict, MaintainedIndexSet};
-use nodedb_physical::physical_plan::{DocIndexFence, DocIndexOwner};
+use crate::engine::sparse::btree::{EntryShape, FenceVerdict, MaintainedIndexSet, MaintainedOwner};
+use nodedb_physical::physical_plan::{
+    DocIndexFence, DocIndexOwner, RegisteredIndex, RegisteredIndexState,
+};
 
 /// The path a set change touches, and the collection it lives in.
 pub(super) struct PathChange<'a> {
@@ -157,6 +160,87 @@ impl CoreLoop {
             engine: "sparse".into(),
             detail: format!("index fence commit: {e}"),
         })
+    }
+
+    /// Adopt `Ready` secondary indexes that are not yet in `maintained_indexes`
+    /// when this core holds zero rows for the collection.
+    ///
+    /// A secondary index created inside `BEGIN ... COMMIT` on a brand-new empty
+    /// collection is stamped `Ready` without dispatching a `SecondaryIndexBuild`.
+    /// Marking it maintained here keeps `judged_unique_paths` from rejecting the
+    /// transaction's subsequent `INSERT` with `StalePinnedSchema`. A non-empty
+    /// collection is left untouched so it can never be marked maintained without
+    /// a real backfill.
+    pub(in crate::data::executor) fn adopt_empty_ready_indexes(
+        &mut self,
+        database_id: crate::types::DatabaseId,
+        tid: u64,
+        collection: &str,
+        incarnation: nodedb_types::Hlc,
+        indexes: &[RegisteredIndex],
+    ) -> crate::Result<()> {
+        let db = database_id.as_u64();
+        let mut missing: Vec<(&str, MaintainedOwner)> = Vec::new();
+        for idx in indexes {
+            if !matches!(idx.state, RegisteredIndexState::Ready) {
+                continue;
+            }
+            let is_array = idx.path.ends_with("[]");
+            let path = idx.path.strip_suffix("[]").unwrap_or(&idx.path);
+            let parsed_predicate = parse_predicate(idx.predicate.as_deref())?;
+            let already_maintained = self
+                .maintained_indexes
+                .path(db, tid, collection, path)
+                .is_some_and(|kept| {
+                    kept.unique == idx.unique
+                        && kept.is_array == is_array
+                        && kept.case_insensitive == idx.case_insensitive
+                        && kept.predicate == parsed_predicate
+                });
+            if !already_maintained {
+                missing.push((
+                    path,
+                    MaintainedOwner {
+                        owner: DocIndexOwner::Named(idx.name.clone()),
+                        is_array,
+                        unique: idx.unique,
+                        case_insensitive: idx.case_insensitive,
+                        predicate: idx.predicate.clone(),
+                    },
+                ));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let mut has_rows = false;
+        self.for_each_current_row(db, tid, collection, |_, _| {
+            has_rows = true;
+            Ok(std::ops::ControlFlow::Break(()))
+        })?;
+        if has_rows {
+            return Ok(());
+        }
+
+        let txn = self.sparse.begin_write()?;
+        let mut set = self
+            .sparse
+            .maintained_indexes_in_txn(&txn, db, tid, collection)?;
+        if incarnation > set.incarnation {
+            set.reset(incarnation);
+        }
+        for (path, spec) in missing {
+            set.add_owner(path, spec);
+        }
+        self.sparse.put_maintained_indexes_in_txn(&txn, &set)?;
+        let prepared = PreparedSet::of(&set)?;
+        txn.commit().map_err(|e| crate::Error::Storage {
+            engine: "sparse".into(),
+            detail: format!("adopt empty ready indexes commit: {e}"),
+        })?;
+        self.maintained_indexes.apply(prepared);
+        Ok(())
     }
 }
 
