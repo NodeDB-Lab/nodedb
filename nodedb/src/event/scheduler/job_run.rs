@@ -5,7 +5,7 @@
 use crate::control::planner::procedural::executor::bindings::RowBindings;
 use crate::control::planner::procedural::executor::core::{AtomicBody, StatementExecutor};
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
-use crate::control::security::session_identity::resolve_live_owner_identity;
+use crate::control::server::session_auth::resolve_live_owner_identity;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
