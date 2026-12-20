@@ -127,6 +127,8 @@ impl Pool {
             &self.inner,
             permit,
         ))
+    }
+
     async fn connect_and_auth(
         &self,
         allow_auth_refresh: bool,
