@@ -67,12 +67,7 @@ pub fn create_auth_key(
         .unwrap_or_default();
 
     // Parse rate limit.
-    let rate_limit = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "RATE_LIMIT")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let rate_limit = parse_rate_limit(parts)?;
 
     // Parse expires. 0 means the key never expires, so an unreadable or zero
     // value is refused. Omit EXPIRES for a key that never expires.
@@ -141,12 +136,7 @@ pub fn rotate_auth_key(
         ));
     }
     let key_id = parts[3].trim_matches('\'');
-    let overlap_hours = parts
-        .iter()
-        .position(|p| p.to_uppercase() == "OVERLAP")
-        .and_then(|i| parts.get(i + 1))
-        .and_then(|s| s.trim_end_matches('h').parse::<u64>().ok())
-        .unwrap_or(24);
+    let overlap_hours = parse_overlap_hours(parts)?;
 
     super::audit_intent::record_action_intent(
         state,
@@ -250,6 +240,79 @@ pub fn list_auth_keys(
         .collect();
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
+}
+
+/// The `RATE_LIMIT <n>` clause. No clause is `0`, no limit. A missing or
+/// non-numeric value is refused, so a typo never reads as "no limit".
+fn parse_rate_limit(parts: &[&str]) -> Result<u64, DdlError> {
+    match parts
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case("RATE_LIMIT"))
+    {
+        None => Ok(0),
+        Some(at) => {
+            let value = parts.get(at + 1).copied().unwrap_or("");
+            value
+                .parse::<u64>()
+                .map_err(|_| err("42601", format!("invalid RATE_LIMIT: '{value}'")))
+        }
+    }
+}
+
+/// The `OVERLAP <n>[h]` clause. No clause is 24 hours. A missing or
+/// non-numeric value is refused, so a typo never reads as the default.
+fn parse_overlap_hours(parts: &[&str]) -> Result<u64, DdlError> {
+    match parts.iter().position(|p| p.eq_ignore_ascii_case("OVERLAP")) {
+        None => Ok(24),
+        Some(at) => {
+            let value = parts.get(at + 1).copied().unwrap_or("");
+            value
+                .strip_suffix('h')
+                .unwrap_or(value)
+                .parse::<u64>()
+                .map_err(|_| err("42601", format!("invalid OVERLAP hours: '{value}'")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod clause_tests {
+    use super::{parse_overlap_hours, parse_rate_limit};
+
+    fn parts(sql: &str) -> Vec<&str> {
+        sql.split_whitespace().collect()
+    }
+
+    #[test]
+    fn a_missing_clause_takes_its_default() {
+        assert_eq!(parse_rate_limit(&parts("CREATE AUTH KEY")).unwrap(), 0);
+        assert_eq!(
+            parse_overlap_hours(&parts("ROTATE AUTH KEY 'k'")).unwrap(),
+            24
+        );
+    }
+
+    #[test]
+    fn a_numeric_value_is_read() {
+        assert_eq!(
+            parse_rate_limit(&parts("X RATE_LIMIT 50 EXPIRES 5d")).unwrap(),
+            50
+        );
+        assert_eq!(parse_overlap_hours(&parts("X OVERLAP 6h")).unwrap(), 6);
+        assert_eq!(parse_overlap_hours(&parts("X OVERLAP 6")).unwrap(), 6);
+    }
+
+    #[test]
+    fn a_missing_or_malformed_value_is_refused() {
+        for sql in ["X RATE_LIMIT", "X RATE_LIMIT abc", "X RATE_LIMIT -1"] {
+            let refused = parse_rate_limit(&parts(sql)).expect_err(sql);
+            assert_eq!(refused.sqlstate, "42601", "{sql}");
+        }
+        for sql in ["X OVERLAP", "X OVERLAP soon", "X OVERLAP -2h"] {
+            let refused = parse_overlap_hours(&parts(sql)).expect_err(sql);
+            assert_eq!(refused.sqlstate, "42601", "{sql}");
+        }
+    }
 }
 
 #[cfg(test)]

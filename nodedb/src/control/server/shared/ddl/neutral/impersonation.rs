@@ -173,7 +173,18 @@ fn parse_delegation<'a>(parts: &[&'a str]) -> Result<Delegation<'a>, DdlError> {
 
     let mut reason = String::new();
     if keyword(at, "REASON") {
-        reason = parts[at + 1..].join(" ").trim_matches('\'').to_string();
+        let quoted = parts[at + 1..].join(" ");
+        reason = quoted
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+            .filter(|inner| !inner.contains('\''))
+            .ok_or_else(|| {
+                err(
+                    "42601",
+                    format!("invalid REASON, expected one quoted string: {quoted}"),
+                )
+            })?
+            .to_string();
     } else if at < parts.len() {
         return Err(syntax());
     }
@@ -350,6 +361,27 @@ mod delegation_tests {
         let tokens = parts("DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 'x','y' EXPIRES 1h");
         let parsed = parse_delegation(&tokens).unwrap();
         assert_eq!(parsed.scopes, vec!["x", "y"]);
+    }
+
+    #[test]
+    fn refuses_a_reason_that_is_not_one_quoted_string() {
+        for statement in [
+            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON 'x",
+            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON x'",
+            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON 'x' y",
+            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON x",
+            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON",
+        ] {
+            let refused = parse_delegation(&parts(statement)).expect_err(statement);
+            assert_eq!(refused.sqlstate, "42601", "{statement}");
+        }
+    }
+
+    #[test]
+    fn reads_a_reason_of_several_words() {
+        let tokens =
+            parts("DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON 'on long leave'");
+        assert_eq!(parse_delegation(&tokens).unwrap().reason, "on long leave");
     }
 
     #[test]
