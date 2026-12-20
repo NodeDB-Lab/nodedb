@@ -268,7 +268,10 @@ pub async fn unlock_with_key(
                 "this superuser is still pending and cannot approve a recovery key unlock",
             ));
         }
-        if emergency.submit_two_party_approval("EMERGENCY UNLOCK WITH KEY", &identity.username) {
+        if emergency
+            .submit_two_party_approval("EMERGENCY UNLOCK WITH KEY", &identity.username)
+            .is_pending()
+        {
             return Err(err(
                 "42000",
                 "two-party authorization required: waiting for a second eligible superuser to repeat the statement",

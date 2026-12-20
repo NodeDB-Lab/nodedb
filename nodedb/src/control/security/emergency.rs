@@ -52,8 +52,25 @@ struct TwoPartyTracker {
     required_operations: Vec<String>,
     /// Pending approvals: operation → (first_approver, timestamp).
     pending: RwLock<std::collections::HashMap<String, (String, u64)>>,
-    /// The first approver of the last satisfied approval, per operation.
-    satisfied_first: RwLock<std::collections::HashMap<String, String>>,
+}
+
+/// What one call of [`EmergencyState::submit_two_party_approval`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwoPartyApproval {
+    /// The approval waits for a second, different approver.
+    Pending,
+    /// A second approver completed the approval. The operation proceeds.
+    Satisfied {
+        /// The approver whose approval this one completed.
+        first_approver: String,
+    },
+}
+
+impl TwoPartyApproval {
+    /// True when the operation still waits for a second approver.
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
 }
 
 /// Two-party authorization config.
@@ -119,7 +136,6 @@ impl EmergencyState {
             two_party: TwoPartyTracker {
                 required_operations: two_party_config.require_for,
                 pending: RwLock::new(std::collections::HashMap::new()),
-                satisfied_first: RwLock::new(std::collections::HashMap::new()),
             },
         }
     }
@@ -192,16 +208,6 @@ impl EmergencyState {
     pub fn boot_override_covers(&self, set_at_ms: u64) -> bool {
         let boot_ms = self.boot_override_ms.load(Ordering::SeqCst);
         boot_ms != 0 && set_at_ms <= boot_ms
-    }
-
-    /// The first approver of the approval that `submit_two_party_approval`
-    /// satisfied last for `operation`. It is taken once.
-    pub fn take_two_party_first_approver(&self, operation: &str) -> Option<String> {
-        self.two_party
-            .satisfied_first
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&operation.to_uppercase())
     }
 
     /// Activate a lockdown held in memory on this node only. A restart clears it.
@@ -322,10 +328,10 @@ impl EmergencyState {
             .any(|op| operation.to_uppercase().starts_with(&op.to_uppercase()))
     }
 
-    /// Submit first approval for a two-party operation.
-    /// Returns `true` if this is the first approval (pending second).
-    /// Returns `false` if this is the second approval (operation may proceed).
-    pub fn submit_two_party_approval(&self, operation: &str, approver: &str) -> bool {
+    /// Submit an approval for a two-party operation. The first approval
+    /// stays [`TwoPartyApproval::Pending`]. A second, different approver
+    /// completes it and the result names the first approver.
+    pub fn submit_two_party_approval(&self, operation: &str, approver: &str) -> TwoPartyApproval {
         let now = now_secs();
         let op_key = operation.to_uppercase();
 
@@ -342,30 +348,25 @@ impl EmergencyState {
             if now.saturating_sub(ts) > 300 {
                 pending.remove(&op_key);
                 pending.insert(op_key, (approver.into(), now));
-                return true;
+                return TwoPartyApproval::Pending;
             }
             if first_approver == approver {
-                return true; // Same person — still pending.
+                return TwoPartyApproval::Pending; // Same person — still pending.
             }
             // Different approver — two-party satisfied.
             pending.remove(&op_key);
-            self.two_party
-                .satisfied_first
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(op_key.clone(), first_approver.clone());
             info!(
                 operation = %operation,
                 first = %first_approver,
                 second = %approver,
                 "two-party authorization satisfied"
             );
-            return false; // Proceed.
+            return TwoPartyApproval::Satisfied { first_approver };
         }
 
         // First approval.
         pending.insert(op_key, (approver.into(), now));
-        true // Pending second approval.
+        TwoPartyApproval::Pending
     }
 }
 
