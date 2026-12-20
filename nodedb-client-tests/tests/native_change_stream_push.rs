@@ -79,6 +79,9 @@ async fn native_change_stream_push_end_to_end() {
         "CREATE CONSUMER GROUP billing ON orders_stream",
         "CREATE CONSUMER GROUP billing_b ON orders_stream",
         "CREATE CONSUMER GROUP billing_c ON orders_stream",
+        "CREATE CONSUMER GROUP billing_cap ON orders_stream",
+        "CREATE CONSUMER GROUP billing_pm ON orders_stream",
+        "CREATE CONSUMER GROUP billing_xfer ON orders_stream",
         "GRANT ALL ON DATABASE default TO pool_user",
         "GRANT ALL ON DATABASE default TO actor_a",
         "GRANT ALL ON DATABASE default TO actor_b",
@@ -332,4 +335,151 @@ async fn native_change_stream_push_end_to_end() {
     assert_eq!(fc_batch2.events[0].key, "fc2");
 
     sub_fc.unsubscribe().await.expect("unsubscribe sub_fc");
+
+    // 6. Invalid consumer group rejected immediately at subscribe time.
+    let bad_group_err = pool
+        .subscribe_change_stream_with_request_auth(
+            ChangeStreamRequest {
+                stream_name: "orders_stream".into(),
+                consumer_group: "no_such_group".into(),
+                start_offset: Some("latest".into()),
+                batch_size: Some(1),
+                credits: Some(1),
+                partition: None,
+            },
+            Some(&jwt_a),
+        )
+        .await;
+    assert!(
+        bad_group_err.is_err(),
+        "missing consumer group must be rejected at subscribe time"
+    );
+
+    // 7. AckChangeStream partition mismatch rejected.
+    let mut sub_pm = pool
+        .subscribe_change_stream_with_request_auth(
+            ChangeStreamRequest {
+                stream_name: "orders_stream".into(),
+                consumer_group: "billing_pm".into(),
+                start_offset: Some("latest".into()),
+                batch_size: Some(1),
+                credits: Some(1),
+                partition: Some(0),
+            },
+            Some(&jwt_a),
+        )
+        .await
+        .expect("subscribe partition 0");
+    assert!(
+        sub_pm.ack(1, "0:1:1").await.is_err(),
+        "ack for partition 1 must be rejected on partition=0 subscription"
+    );
+    sub_pm.unsubscribe().await.expect("unsubscribe sub_pm");
+
+    // 8. UPDATE moving row from actor_b -> actor_a nulls old_value for actor_a.
+    let mut sub_xfer = pool
+        .subscribe_change_stream_with_request_auth(
+            ChangeStreamRequest {
+                stream_name: "orders_stream".into(),
+                consumer_group: "billing_xfer".into(),
+                start_offset: Some("latest".into()),
+                batch_size: Some(1),
+                credits: Some(2),
+                partition: None,
+            },
+            Some(&jwt_a),
+        )
+        .await
+        .expect("subscribe xfer");
+    admin
+        .execute_sql(
+            "INSERT INTO orders (id, owner_id, amount) VALUES ('xfer1', 'actor_b', 999)",
+            &[],
+        )
+        .await
+        .expect("insert xfer1 as actor_b");
+    admin
+        .execute_sql(
+            "UPDATE orders SET owner_id = 'actor_a', amount = 1000 WHERE id = 'xfer1'",
+            &[],
+        )
+        .await
+        .expect("transfer xfer1 to actor_a");
+    let xfer_batch = tokio::time::timeout(Duration::from_millis(500), sub_xfer.next_batch())
+        .await
+        .expect("xfer batch timeout")
+        .expect("xfer batch ok")
+        .expect("some xfer batch");
+    let xfer_ev = xfer_batch
+        .events
+        .iter()
+        .find(|e| e.key == "xfer1" && e.op == "UPDATE")
+        .expect("actor_a receives transferred UPDATE");
+    assert!(
+        xfer_ev.old_value.is_none(),
+        "old_value belonging to actor_b must be nulled out; got {:?}",
+        xfer_ev.old_value
+    );
+    assert!(
+        matches!(xfer_ev.new_value, Some(nodedb_client::Value::Object(_))),
+        "new_value must arrive as native Value::Object, got {:?}",
+        xfer_ev.new_value
+    );
+    sub_xfer.unsubscribe().await.expect("unsubscribe sub_xfer");
+
+    // 9. credits = 1000 is capped at MAX_PUSH_CREDITS (16) and non-deadlocking.
+    let mut sub_cap = pool
+        .subscribe_change_stream_with_request_auth(
+            ChangeStreamRequest {
+                stream_name: "orders_stream".into(),
+                consumer_group: "billing_cap".into(),
+                start_offset: Some("latest".into()),
+                batch_size: Some(1),
+                credits: Some(1000),
+                partition: None,
+            },
+            Some(&jwt_a),
+        )
+        .await
+        .expect("subscribe credits=1000");
+    for i in 0..20 {
+        admin
+            .execute_sql(
+                &format!(
+                    "INSERT INTO orders (id, owner_id, amount) VALUES ('cap_{i}', 'actor_a', {i})"
+                ),
+                &[],
+            )
+            .await
+            .expect("insert cap row");
+    }
+    let mut received = Vec::with_capacity(20);
+    for _ in 0..16 {
+        let b = tokio::time::timeout(Duration::from_millis(500), sub_cap.next_batch())
+            .await
+            .expect("cap batch timeout")
+            .expect("cap batch ok")
+            .expect("some cap batch");
+        for ev in b.events {
+            received.push((ev.partition, ev.offset));
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), sub_cap.next_batch())
+            .await
+            .is_err(),
+        "credits=1000 must be capped to MAX_PUSH_CREDITS=16"
+    );
+    for (p, off) in received.iter().take(4) {
+        sub_cap.ack(*p, off).await.expect("ack cap batch");
+    }
+    for _ in 0..4 {
+        let b = tokio::time::timeout(Duration::from_millis(500), sub_cap.next_batch())
+            .await
+            .expect("post-ack cap batch timeout")
+            .expect("post-ack cap batch ok")
+            .expect("some post-ack cap batch");
+        assert_eq!(b.events.len(), 1);
+    }
+    sub_cap.unsubscribe().await.expect("unsubscribe sub_cap");
 }
