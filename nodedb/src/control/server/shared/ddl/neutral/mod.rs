@@ -8,6 +8,8 @@
 //! delegation in the parent [`super::dispatch`] handles it.
 
 pub mod alert;
+#[cfg(test)]
+mod alter_password_hash_tests;
 pub mod apikey;
 pub mod audit_intent;
 pub mod auth_key;
