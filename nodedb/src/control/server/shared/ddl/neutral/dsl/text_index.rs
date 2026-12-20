@@ -7,10 +7,10 @@
 //! syntax, the column count, and the `ANALYZER` clause. Both spellings of the column list are accepted here, and the
 //! statement is rejected if any token goes unread.
 
-use crate::control::security::catalog::{IndexKind, IndexRecordState};
+use crate::control::security::catalog::{IndexKind, IndexRecordState, StoredIndexRecord};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::index_registry::{
-    IndexRegistration, index_name_holder, propose_text_index_record,
+    IndexRegistration, index_name_holder, text_index_record_entry,
 };
 use crate::control::server::shared::ddl::neutral::collection::index::text_build::build_text_index;
 use crate::control::server::shared::ddl::neutral::collection::text_analysis::analysis_conflict;
@@ -20,6 +20,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::index_create::{IndexCreate, propose_new_index};
 use super::options::{
     ColumnMode, HeaderSpec, IndexStatement, NameMode, OptionSpec, parse_index_statement,
 };
@@ -149,20 +150,7 @@ async fn create_text_index(
     // A `DROP INDEX` of the same name earlier in this transaction frees it.
     // The drop's deferred effect leaves the new record in place.
     if let Some(taken) = index_name_holder(state, database_id, tenant_id, &index_name, command)? {
-        if stmt.header.if_not_exists && taken.kind == IndexKind::FullText {
-            return Ok(vec![DdlResult::Status {
-                command: command.to_string(),
-                rows_affected: None,
-            }]);
-        }
-        return Err(ddl_err(
-            "42710",
-            format!(
-                "{command}: index '{index_name}' already exists on '{}' ({})",
-                taken.collection,
-                taken.kind.display_type()
-            ),
-        ));
+        return name_taken(&stmt, command, &index_name, &taken);
     }
 
     // One inverted index serves every full-text index of the collection, so
@@ -188,31 +176,54 @@ async fn create_text_index(
     // The record carries the analyzer and fuzzy default. Every node's
     // Register delivers them to its cores, so every write, query and rebuild
     // of the collection tokenizes with them.
-    propose_text_index_record(
-        state,
-        &IndexRegistration {
-            database_id,
-            tenant_id,
-            name: &index_name,
-            kind: IndexKind::FullText,
-            collection: &collection,
-            fields: stmt.header.columns.clone(),
-            // `Ready` once every node rebuilt the collection's text below.
-            state: IndexRecordState::Building,
-        },
-        analyzer_name.clone(),
-        fuzzy_default,
-    )
-    .await?;
-    crate::control::server::shared::ddl::owner::propose_owner(
-        state,
-        IndexKind::FullText.owner_object_type(),
-        database_id.as_u64(),
+    let registration = IndexRegistration {
+        database_id,
         tenant_id,
-        &index_name,
+        name: &index_name,
+        kind: IndexKind::FullText,
+        collection: &collection,
+        fields: stmt.header.columns.clone(),
+        // `Ready` once every node rebuilt the collection's text below.
+        state: IndexRecordState::Building,
+    };
+    let record = text_index_record_entry(&registration, analyzer_name.clone(), fuzzy_default);
+    let catalog = state.credentials.catalog();
+    let created = propose_new_index(
+        state,
+        &registration,
+        record,
         &identity.username,
+        Vec::new(),
+        || {
+            let records = catalog
+                .list_index_records_for_collection(
+                    database_id.as_u64(),
+                    tenant_id.as_u64(),
+                    &collection,
+                )
+                .map_err(|e| {
+                    DdlError::from_error_in_context(&format!("{command}: read index registry"), &e)
+                })?;
+            match analysis_conflict(
+                &records,
+                &collection,
+                analyzer_name.as_deref(),
+                fuzzy_default,
+            ) {
+                Some(conflict) => Err(ddl_err("0A000", format!("{command}: {conflict}"))),
+                None => Ok(false),
+            }
+        },
+        command,
     )
     .await?;
+    match created {
+        IndexCreate::Created => {}
+        IndexCreate::NameTaken(taken) => {
+            return name_taken(&stmt, command, &index_name, &taken);
+        }
+        IndexCreate::Blocked => unreachable!("the analysis check refuses with an error"),
+    }
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
         Some(tenant_id),
@@ -260,6 +271,30 @@ fn resolve_index_name(stmt: &IndexStatement, collection: &str) -> String {
     } else {
         stmt.header.name.clone()
     }
+}
+
+/// The reply to a create whose index name is live: success under
+/// `IF NOT EXISTS` for an index of this kind, an error otherwise.
+fn name_taken(
+    stmt: &IndexStatement,
+    command: &str,
+    index_name: &str,
+    taken: &StoredIndexRecord,
+) -> Result<Vec<DdlResult>, DdlError> {
+    if stmt.header.if_not_exists && taken.kind == IndexKind::FullText {
+        return Ok(vec![DdlResult::Status {
+            command: command.to_string(),
+            rows_affected: None,
+        }]);
+    }
+    Err(ddl_err(
+        "42710",
+        format!(
+            "{command}: index '{index_name}' already exists on '{}' ({})",
+            taken.collection,
+            taken.kind.display_type()
+        ),
+    ))
 }
 
 #[cfg(test)]

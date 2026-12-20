@@ -31,6 +31,8 @@ pub mod continuous_agg;
 pub mod convert;
 pub mod crdt_ops;
 mod create_propose;
+#[cfg(test)]
+mod create_race_tests;
 pub mod credential;
 pub mod custom_type;
 pub mod database;
@@ -49,6 +51,7 @@ pub mod function;
 pub mod grant;
 pub mod graph_ops;
 pub mod impersonation;
+mod index_create;
 pub mod inspect;
 pub mod inspect_audit;
 pub mod kv_atomic;

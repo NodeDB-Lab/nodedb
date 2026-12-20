@@ -15,10 +15,11 @@
 //! next boot to seed.
 
 use crate::bridge::envelope::PhysicalPlan;
+use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::catalog::IndexKind;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::index_registry::{
-    IndexRegistration, index_name_holder, propose_index_record,
+    IndexRegistration, index_name_holder, index_record_entry,
 };
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
@@ -26,13 +27,14 @@ use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::VectorOp;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::index_create::{IndexCreate, propose_new_index};
 use super::options::{
     ColumnMode, HeaderSpec, NameMode, OptionSpec, ParsedOptions, closed_set, parse_index_statement,
 };
 use super::support::ddl_err;
+use super::vector_reply::{describe_column, name_taken, params_exist, status};
 
 const CONTEXT: &str = "CREATE VECTOR INDEX";
-const COMMAND: &str = "CREATE VECTOR INDEX";
 const LEADING: &[&str] = &["CREATE", "VECTOR", "INDEX"];
 
 const SYNTAX: &str = "CREATE VECTOR INDEX [IF NOT EXISTS] <name> ON <collection> [(<column>)] \
@@ -152,33 +154,13 @@ pub async fn create_vector_index(
         )
         .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?;
     if existing.is_some() {
-        if stmt.header.if_not_exists {
-            return Ok(vec![status()]);
-        }
-        return Err(ddl_err(
-            "42710",
-            format!(
-                "a vector index already exists on '{collection}'{}; \
-                 use ALTER VECTOR INDEX to change its parameters",
-                describe_column(&field_name)
-            ),
-        ));
+        return params_exist(&stmt, collection, &field_name);
     }
 
     // A name already taken by an index of any kind will leave exactly one of
     // the two droppable, since the registry is keyed by name.
     if let Some(taken) = index_name_holder(state, database_id, tenant_id, index_name, CONTEXT)? {
-        if stmt.header.if_not_exists && taken.kind == IndexKind::Vector {
-            return Ok(vec![status()]);
-        }
-        return Err(ddl_err(
-            "42710",
-            format!(
-                "index '{index_name}' already exists on '{}' ({})",
-                taken.collection,
-                taken.kind.display_type()
-            ),
-        ));
+        return name_taken(&stmt, index_name, &taken);
     }
 
     let set_params_plan = PhysicalPlan::Vector(VectorOp::SetParams {
@@ -259,21 +241,41 @@ pub async fn create_vector_index(
         // Frozen by the proposer's stamp.
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
-    super::super::vector_replicate::propose_put_params(state, &stored).await?;
-
-    propose_index_record(
+    let registration = IndexRegistration {
+        database_id,
+        tenant_id,
+        name: index_name,
+        kind: IndexKind::Vector,
+        collection,
+        fields: vec![field_name.clone()],
+        state: crate::control::security::catalog::IndexRecordState::Ready,
+    };
+    let catalog = state.credentials.catalog();
+    let created = propose_new_index(
         state,
-        &IndexRegistration {
-            database_id,
-            tenant_id,
-            name: index_name,
-            kind: IndexKind::Vector,
-            collection,
-            fields: vec![field_name.clone()],
-            state: crate::control::security::catalog::IndexRecordState::Ready,
+        &registration,
+        index_record_entry(&registration),
+        &identity.username,
+        vec![CatalogEntry::PutVectorIndexParams(Box::new(stored))],
+        || {
+            Ok(catalog
+                .get_vector_index_params(
+                    database_id.as_u64(),
+                    tenant_id.as_u64(),
+                    collection,
+                    &field_name,
+                )
+                .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?
+                .is_some())
         },
+        CONTEXT,
     )
     .await?;
+    match created {
+        IndexCreate::Created => {}
+        IndexCreate::NameTaken(taken) => return name_taken(&stmt, index_name, &taken),
+        IndexCreate::Blocked => return params_exist(&stmt, collection, &field_name),
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -296,21 +298,6 @@ pub async fn create_vector_index(
     );
 
     Ok(vec![status()])
-}
-
-fn status() -> DdlResult {
-    DdlResult::Status {
-        command: COMMAND.to_string(),
-        rows_affected: None,
-    }
-}
-
-fn describe_column(field_name: &str) -> String {
-    if field_name.is_empty() {
-        String::new()
-    } else {
-        format!(" column '{field_name}'")
-    }
 }
 
 fn check_vector_dim(

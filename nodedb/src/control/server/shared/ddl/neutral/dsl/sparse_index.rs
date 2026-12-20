@@ -2,16 +2,17 @@
 
 //! `CREATE SPARSE INDEX` DSL handler.
 
-use crate::control::security::catalog::IndexKind;
+use crate::control::security::catalog::{IndexKind, StoredIndexRecord};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::index_registry::{
-    IndexRegistration, index_name_holder, propose_index_record,
+    IndexRegistration, index_name_holder, index_record_entry,
 };
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::options::{ColumnMode, HeaderSpec, NameMode, parse_index_statement};
+use super::super::index_create::{IndexCreate, propose_new_index};
+use super::options::{ColumnMode, HeaderSpec, IndexStatement, NameMode, parse_index_statement};
 use super::support::ddl_err;
 
 const CONTEXT: &str = "CREATE SPARSE INDEX";
@@ -75,44 +76,33 @@ pub async fn create_sparse_index(
         index_name.clone()
     };
     if let Some(taken) = index_name_holder(state, database_id, tenant_id, &index_name, CONTEXT)? {
-        if stmt.header.if_not_exists && taken.kind == IndexKind::Sparse {
-            return Ok(vec![DdlResult::Status {
-                command: CONTEXT.to_string(),
-                rows_affected: None,
-            }]);
-        }
-        return Err(ddl_err(
-            "42710",
-            format!(
-                "{CONTEXT}: index '{index_name}' already exists on '{}' ({})",
-                taken.collection,
-                taken.kind.display_type()
-            ),
-        ));
+        return name_taken(&stmt, &index_name, &taken);
     }
 
-    propose_index_record(
-        state,
-        &IndexRegistration {
-            database_id,
-            tenant_id,
-            name: &index_name,
-            kind: IndexKind::Sparse,
-            collection,
-            fields: vec![field.to_string()],
-            state: crate::control::security::catalog::IndexRecordState::Ready,
-        },
-    )
-    .await?;
-    crate::control::server::shared::ddl::owner::propose_owner(
-        state,
-        IndexKind::Sparse.owner_object_type(),
-        database_id.as_u64(),
+    let registration = IndexRegistration {
+        database_id,
         tenant_id,
-        &index_name,
+        name: &index_name,
+        kind: IndexKind::Sparse,
+        collection,
+        fields: vec![field.to_string()],
+        state: crate::control::security::catalog::IndexRecordState::Ready,
+    };
+    match propose_new_index(
+        state,
+        &registration,
+        index_record_entry(&registration),
         &identity.username,
+        Vec::new(),
+        || Ok(false),
+        CONTEXT,
     )
-    .await?;
+    .await?
+    {
+        IndexCreate::Created => {}
+        IndexCreate::NameTaken(taken) => return name_taken(&stmt, &index_name, &taken),
+        IndexCreate::Blocked => unreachable!("a sparse index has no check of its own"),
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -125,6 +115,29 @@ pub async fn create_sparse_index(
         command: CONTEXT.to_string(),
         rows_affected: None,
     }])
+}
+
+/// The reply to a create whose index name is live: success under
+/// `IF NOT EXISTS` for an index of this kind, an error otherwise.
+fn name_taken(
+    stmt: &IndexStatement,
+    index_name: &str,
+    taken: &StoredIndexRecord,
+) -> Result<Vec<DdlResult>, DdlError> {
+    if stmt.header.if_not_exists && taken.kind == IndexKind::Sparse {
+        return Ok(vec![DdlResult::Status {
+            command: CONTEXT.to_string(),
+            rows_affected: None,
+        }]);
+    }
+    Err(ddl_err(
+        "42710",
+        format!(
+            "{CONTEXT}: index '{index_name}' already exists on '{}' ({})",
+            taken.collection,
+            taken.kind.display_type()
+        ),
+    ))
 }
 
 #[cfg(test)]

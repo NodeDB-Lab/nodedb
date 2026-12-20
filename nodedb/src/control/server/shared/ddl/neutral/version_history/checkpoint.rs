@@ -10,6 +10,7 @@
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 
 use crate::bridge::envelope::PhysicalPlan;
+use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::catalog::types::{CheckpointDoc, CheckpointRecord};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
@@ -22,6 +23,7 @@ use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::CrdtOp;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::create_propose::{Created, propose_if_free};
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -99,7 +101,22 @@ pub async fn create_checkpoint(
             format!("checkpoint '{checkpoint_name}' already exists for {collection}/{doc_id}"),
         ));
     }
-    super::replicate::propose_put(state, &record).await?;
+    // The name is checked again under the DDL preparation lock, so a create
+    // that committed after the check above is refused, not replaced.
+    let entry = CatalogEntry::PutCheckpoint(Box::new(record));
+    let created = propose_if_free(state, entry, || {
+        Ok(catalog
+            .get_checkpoint(doc, &checkpoint_name)
+            .map_err(|e| DdlError::from_error(&e))?
+            .is_some())
+    })
+    .await?;
+    if created == Created::Taken {
+        return Err(err(
+            "42710",
+            format!("checkpoint '{checkpoint_name}' already exists for {collection}/{doc_id}"),
+        ));
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
