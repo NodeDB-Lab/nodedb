@@ -207,6 +207,7 @@ impl CoreLoop {
             | DocumentOp::BatchInsert { .. }
             | DocumentOp::InsertSelect { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
             | DocumentOp::DropIndex { .. }

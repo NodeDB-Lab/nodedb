@@ -93,6 +93,7 @@ pub(super) fn reads(op: &DocumentOp, out: &mut NodeReads) -> crate::Result<()> {
         | DocumentOp::PointInsert { .. }
         | DocumentOp::BatchInsert { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. }
         | DocumentOp::Truncate { .. }

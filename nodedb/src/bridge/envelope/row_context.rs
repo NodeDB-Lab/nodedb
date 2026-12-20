@@ -66,6 +66,7 @@ fn document_row_context(op: &DocumentOp) -> RowContext {
         | DocumentOp::BatchUpsert { .. }
         // Internal stages answer their own caller.
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. }

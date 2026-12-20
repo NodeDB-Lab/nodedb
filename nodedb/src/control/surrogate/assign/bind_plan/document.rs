@@ -166,6 +166,7 @@ pub(super) fn bind(binder: &IdentityBinder<'_>, op: &mut DocumentOp) -> crate::R
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }

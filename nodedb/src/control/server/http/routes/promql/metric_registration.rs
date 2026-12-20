@@ -64,6 +64,7 @@ pub(crate) async fn ensure_metric_collection(
         options: &[],
         flags: &[],
         balanced_raw: None,
+        if_not_exists: true,
     };
     match create_collection(state, identity, &request, database_id).await {
         Ok(created) => {

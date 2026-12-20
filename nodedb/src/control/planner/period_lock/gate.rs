@@ -73,6 +73,7 @@ pub(super) fn period_lock_targets(op: &DocumentOp) -> Option<(&str, &[ResolvedSu
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }
@@ -118,6 +119,7 @@ pub(super) fn push_resolved(op: &mut DocumentOp, entry: ResolvedSumTarget) {
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }

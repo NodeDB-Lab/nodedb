@@ -247,6 +247,7 @@ impl CoreLoop {
             }
 
             DocumentOp::Register { .. } => self.dispatch_register(task, tid, op),
+            DocumentOp::RegisterBatch(specs) => self.dispatch_register_batch(task, tid, specs),
 
             DocumentOp::DropIndex {
                 collection,

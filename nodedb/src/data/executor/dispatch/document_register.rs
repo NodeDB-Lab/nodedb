@@ -80,4 +80,24 @@ impl CoreLoop {
             },
         )
     }
+
+    /// Install every collection config a `RegisterBatch` op carries in order,
+    /// returning the first error status or the final ack.
+    pub(super) fn dispatch_register_batch(
+        &mut self,
+        task: &ExecutionTask,
+        tid: u64,
+        specs: &[nodedb_physical::physical_plan::DocumentRegisterSpec],
+    ) -> Response {
+        let mut last: Option<Response> = None;
+        for spec in specs {
+            let op = spec.clone().into_register_op();
+            let resp = self.dispatch_register(task, tid, &op);
+            if resp.status == crate::bridge::envelope::Status::Error {
+                return resp;
+            }
+            last = Some(resp);
+        }
+        last.unwrap_or_else(|| self.response_ok(task))
+    }
 }

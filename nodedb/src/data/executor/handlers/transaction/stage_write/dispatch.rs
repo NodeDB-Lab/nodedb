@@ -392,6 +392,7 @@ impl CoreLoop {
             | DocumentOp::BatchUpsert { .. }
             | DocumentOp::RangeScan { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
             | DocumentOp::DropIndex { .. }

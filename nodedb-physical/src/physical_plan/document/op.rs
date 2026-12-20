@@ -365,6 +365,10 @@ pub enum DocumentOp {
         pending: Option<super::pending_columns::PendingColumns>,
     },
 
+    /// Register multiple collections in a single cross-core barrier message
+    /// (DDL). Executed in order on each core; fails closed on the first error.
+    RegisterBatch(Vec<super::register_spec::DocumentRegisterSpec>),
+
     /// Lookup documents by secondary index value.
     IndexLookup {
         collection: QualifiedCollection,

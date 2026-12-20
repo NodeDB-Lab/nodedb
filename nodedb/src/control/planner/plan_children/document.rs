@@ -20,6 +20,7 @@ pub(super) fn child(op: &DocumentOp) -> Option<&PhysicalPlan> {
         | DocumentOp::BatchInsert { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }
@@ -52,6 +53,7 @@ pub(super) fn child_mut(op: &mut DocumentOp) -> Option<&mut PhysicalPlan> {
         | DocumentOp::BatchInsert { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }

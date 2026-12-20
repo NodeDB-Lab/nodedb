@@ -101,7 +101,7 @@ fn classify_document(op: &DocumentOp) -> (PlanKind, Option<&'static str>) {
         }
 
         // Index DDL and catalog maintenance: no row payload, no row count.
-        DocumentOp::Register { .. }
+        DocumentOp::Register { .. } | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. }

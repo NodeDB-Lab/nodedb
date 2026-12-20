@@ -78,6 +78,7 @@ fn document_read_key(op: &DocumentOp, found: bool) -> ReadKey {
         | DocumentOp::Scan { .. }
         | DocumentOp::BatchInsert { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. }
         | DocumentOp::Truncate { .. }

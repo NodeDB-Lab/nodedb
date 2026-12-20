@@ -247,7 +247,7 @@ pub(super) fn wal_append_document_op(
         // Plane refuses it.
         DocumentOp::InsertSelect { .. } => None,
         // Collection config: the catalog holds it.
-        DocumentOp::Register { .. } => None,
+        DocumentOp::Register { .. } | DocumentOp::RegisterBatch(_) => None,
         // A secondary index's build and purge journal themselves. Replay runs
         // each at its LSN, against the rows stored below it.
         DocumentOp::BackfillIndex {

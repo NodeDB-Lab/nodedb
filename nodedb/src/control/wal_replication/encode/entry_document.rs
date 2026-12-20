@@ -465,6 +465,7 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::EstimateCount { .. }
         | DocumentOp::MaterializeScan { .. }
-        | DocumentOp::Register { .. } => return None,
+        | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_) => return None,
     })
 }
