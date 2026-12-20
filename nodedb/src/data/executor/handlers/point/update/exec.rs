@@ -238,6 +238,22 @@ impl CoreLoop {
                     return self.response_error(task, e);
                 }
 
+                // Gate the pre-image first so a caller cannot take over
+                // another owner's row by rewriting the policy column.
+                if let Err(e) = rls_write_gate::admit_stored_row(
+                    rls_write_check,
+                    rls_write_gate::GatedRow {
+                        body: &current_bytes,
+                        identity: &document_identity,
+                        strict_schema: strict_schema.as_ref(),
+                        identity_column: &identity_column,
+                    },
+                    tid,
+                    collection,
+                    &self.crs_context(),
+                ) {
+                    return self.response_error(task, e);
+                }
                 // Gate the persist on the collection's write policy, decided
                 // against the post-update image the row will actually hold.
                 // Placed after the generated columns are recomputed — a policy

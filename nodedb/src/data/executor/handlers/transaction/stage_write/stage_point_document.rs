@@ -134,6 +134,26 @@ impl CoreLoop {
         ) {
             return self.response_error(ctx.task, refusal);
         }
+        if crate::data::executor::handlers::rls_write_gate::requires_preimage_check(rls_write_check)
+        {
+            let storage_key = StorageKey::for_surrogate(ctx.surrogate);
+            match self.stage_current_body(ctx) {
+                Ok(Some(prior)) => {
+                    if let Err(e) = self.stage_admit_write(
+                        rls_write_check,
+                        &prior,
+                        &storage_key.to_identity(),
+                        ctx.database_id,
+                        ctx.tid,
+                        ctx.collection,
+                    ) {
+                        return self.response_error(ctx.task, e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return self.response_error(ctx.task, e),
+            }
+        }
         // Upsert semantics: no primary-key existence check (overwrite allowed);
         // UNIQUE indexes still apply against a DIFFERENT row.
         if let Err(e) = self.stage_check_unique(ctx, value) {
@@ -257,6 +277,16 @@ impl CoreLoop {
         if let Err(e) = self.stage_check_doc_constraints(
             &body,
             &ctx.document_id,
+            ctx.database_id,
+            ctx.tid,
+            ctx.collection,
+        ) {
+            return self.response_error(ctx.task, e);
+        }
+        if let Err(e) = self.stage_admit_write(
+            rls_write_check,
+            &current_bytes,
+            &storage_key.to_identity(),
             ctx.database_id,
             ctx.tid,
             ctx.collection,

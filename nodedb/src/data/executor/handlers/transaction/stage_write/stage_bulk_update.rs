@@ -170,6 +170,16 @@ impl CoreLoop {
             }
             if let Err(e) = self.stage_admit_write(
                 rls_write_check,
+                current_body,
+                &row_key.to_identity(),
+                database_id.as_u64(),
+                tid,
+                collection,
+            ) {
+                return self.response_error(task, e);
+            }
+            if let Err(e) = self.stage_admit_write(
+                rls_write_check,
                 &new_body,
                 &identity,
                 database_id.as_u64(),

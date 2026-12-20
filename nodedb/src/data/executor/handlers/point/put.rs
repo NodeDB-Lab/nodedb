@@ -131,14 +131,42 @@ impl CoreLoop {
             )
             .and_then(|prepared| {
                 let prepared = prepared.with_identity(&document_identity);
+                let identity_column = self.identity_column(database_id, tid, collection);
+                let crs = self.crs_context();
+                if crate::data::executor::handlers::rls_write_gate::requires_preimage_check(
+                    rls_write_check,
+                ) {
+                    let prior = self.current_row_body_in_txn(
+                        &txn,
+                        database_id,
+                        tid,
+                        collection,
+                        &storage_key,
+                    )?;
+                    let strict_schema = self.resolve_strict_schema(database_id, tid, collection);
+                    crate::data::executor::handlers::rls_write_gate::admit_optional_stored_row(
+                        rls_write_check,
+                        prior.as_deref().map(|body| {
+                            crate::data::executor::handlers::rls_write_gate::GatedRow {
+                                body,
+                                identity: &document_identity,
+                                strict_schema: strict_schema.as_ref(),
+                                identity_column: &identity_column,
+                            }
+                        }),
+                        tid,
+                        collection,
+                        &crs,
+                    )?;
+                }
                 crate::data::executor::handlers::rls_write_gate::admit_installed_row(
                     rls_write_check,
                     prepared.installed(),
                     &document_identity,
-                    &self.identity_column(database_id, tid, collection),
+                    &identity_column,
                     tid,
                     collection,
-                    &self.crs_context(),
+                    &crs,
                 )?;
                 self.apply_prepared_point_put(&txn, prepared)
             }) {
