@@ -143,6 +143,8 @@ impl CsrIndex {
     ///   must treat this as an invalid buffer.
     /// - `Err(CsrCheckpointError::UnsupportedVersion)` — magic matches but the
     ///   version byte is not `CSR_FORMAT_VERSION`.
+    /// - `Err(CsrCheckpointError::RkyvDeserialize)` — magic and version match
+    ///   but the rkyv payload cannot be deserialized.
     pub fn from_checkpoint(
         bytes: &[u8],
         memory: ScopedMemory,
@@ -156,7 +158,7 @@ impl CsrIndex {
                     expected: CSR_FORMAT_VERSION,
                 });
             }
-            return Ok(Self::from_rkyv_checkpoint(&bytes[header_len..], memory));
+            return Self::from_rkyv_checkpoint(&bytes[header_len..], memory).map(Some);
         }
         Ok(None)
     }
@@ -167,7 +169,10 @@ impl CsrIndex {
     /// weights) are zero-copy: DenseArray points directly into the archived
     /// buffer with no per-element parsing. On big-endian, falls back to full
     /// deserialization.
-    fn from_rkyv_checkpoint(bytes: &[u8], memory: ScopedMemory) -> Option<Self> {
+    fn from_rkyv_checkpoint(
+        bytes: &[u8],
+        memory: ScopedMemory,
+    ) -> Result<Self, CsrCheckpointError> {
         let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
         aligned.extend_from_slice(bytes);
 
@@ -178,8 +183,9 @@ impl CsrIndex {
         #[cfg(not(target_endian = "little"))]
         {
             let snap: CsrSnapshotRkyv =
-                rkyv::from_bytes::<CsrSnapshotRkyv, rkyv::rancor::Error>(&aligned).ok()?;
-            Some(Self::from_snapshot_fields(snap, memory))
+                rkyv::from_bytes::<CsrSnapshotRkyv, rkyv::rancor::Error>(&aligned)
+                    .map_err(|_| CsrCheckpointError::RkyvDeserialize)?;
+            Ok(Self::from_snapshot_fields(snap, memory))
         }
     }
 
@@ -190,14 +196,18 @@ impl CsrIndex {
     /// casts are sound because `ArchivedVec<T>` stores contiguous `T_le`
     /// values, and the `Arc<AlignedVec>` keeps the buffer alive.
     #[cfg(target_endian = "little")]
-    fn from_rkyv_zero_copy(aligned: rkyv::util::AlignedVec, memory: ScopedMemory) -> Option<Self> {
+    fn from_rkyv_zero_copy(
+        aligned: rkyv::util::AlignedVec,
+        memory: ScopedMemory,
+    ) -> Result<Self, CsrCheckpointError> {
         use super::dense_array::DenseArray;
 
         let backing = std::sync::Arc::new(aligned);
 
         // Access archived data (zero-copy reference into the buffer).
         let archived =
-            rkyv::access::<rkyv::Archived<CsrSnapshotRkyv>, rkyv::rancor::Error>(&backing).ok()?;
+            rkyv::access::<rkyv::Archived<CsrSnapshotRkyv>, rkyv::rancor::Error>(&backing)
+                .map_err(|_| CsrCheckpointError::RkyvDeserialize)?;
 
         // Zero-copy DenseArrays for dense CSR arrays.
         let out_targets = unsafe {
@@ -235,8 +245,9 @@ impl CsrIndex {
 
         // Deserialize mutable/small fields (strings, buffers, offsets).
         let snap: CsrSnapshotRkyv =
-            rkyv::from_bytes::<CsrSnapshotRkyv, rkyv::rancor::Error>(&backing).ok()?;
-        Some(Self::assemble_restored(
+            rkyv::from_bytes::<CsrSnapshotRkyv, rkyv::rancor::Error>(&backing)
+                .map_err(|_| CsrCheckpointError::RkyvDeserialize)?;
+        Ok(Self::assemble_restored(
             snap,
             out_targets,
             out_labels,

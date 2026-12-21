@@ -145,3 +145,18 @@ fn checkpoint_v2_roundtrips_per_collection_surrogates() {
         None
     );
 }
+
+#[test]
+fn corrupt_rkyv_payload_returns_deserialize_error() {
+    let mut bytes = RKYV_MAGIC.to_vec();
+    bytes.push(CSR_FORMAT_VERSION);
+    bytes.extend_from_slice(&[0xff; 32]);
+    assert!(matches!(
+        CsrIndex::from_checkpoint(&bytes, test_memory()),
+        Err(CsrCheckpointError::RkyvDeserialize)
+    ));
+    assert!(matches!(
+        CsrIndex::from_checkpoint(b"NOHDR1234", test_memory()),
+        Ok(None)
+    ));
+}
