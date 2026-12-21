@@ -134,10 +134,26 @@ impl KvCompositeIndex {
     /// the `0xFF` upper-bound trick, which breaks if field values contain
     /// bytes >= `0xFF`.
     pub fn lookup_prefix(&self, prefix_values: &[&[u8]]) -> Vec<&[u8]> {
+        if prefix_values.is_empty() {
+            return self
+                .tree
+                .values()
+                .flat_map(|pks| pks.iter().map(Vec::as_slice))
+                .collect();
+        }
         let prefix = Self::build_key(prefix_values);
+        let full_key = prefix_values.len() >= self.fields.len();
         let mut results = Vec::new();
         for (composite_key, primary_keys) in self.tree.range(prefix.clone()..) {
             if !composite_key.starts_with(&prefix) {
+                break;
+            }
+            let tail = &composite_key[prefix.len()..];
+            if full_key {
+                if !tail.is_empty() {
+                    break;
+                }
+            } else if !tail.is_empty() && tail[0] != 0 {
                 break;
             }
             for pk in primary_keys {
