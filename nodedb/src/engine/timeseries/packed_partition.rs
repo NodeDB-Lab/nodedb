@@ -375,7 +375,12 @@ fn read_column_from_bytes(
         .try_into()
         .map_err(|_| PackedError::Corrupt("footer_len read failed".into()))?;
     let footer_body_len = u32::from_le_bytes(footer_len_bytes) as usize;
-    let payload_end = data.len() - tail_size - footer_body_len;
+    let tail_offset = data.len() - tail_size;
+    let payload_end = tail_offset.checked_sub(footer_body_len).ok_or_else(|| {
+        PackedError::Corrupt(format!(
+            "footer_len {footer_body_len} exceeds available bytes {tail_offset}"
+        ))
+    })?;
 
     let payload_region = &data[..payload_end];
 
@@ -403,8 +408,13 @@ fn read_column_from_bytes(
         }
     };
 
-    let start = offset as usize;
-    let end = start + length as usize;
+    let start = usize::try_from(offset)
+        .map_err(|_| PackedError::Corrupt("column range offset overflows usize".into()))?;
+    let len = usize::try_from(length)
+        .map_err(|_| PackedError::Corrupt("column range length overflows usize".into()))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| PackedError::Corrupt("column range overflows usize".into()))?;
     if end > plaintext.len() {
         return Err(PackedError::Corrupt(
             "column range exceeds payload size".into(),

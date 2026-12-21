@@ -86,21 +86,30 @@ const BLOCK_HEADER_SIZE: usize = 10;
 
 /// Compress a log entry using a dictionary.
 ///
-/// Returns `BLOCK_HEADER + zstd_compressed_data`.
+/// Returns `BLOCK_HEADER + zstd_compressed_data`, or an error if compression
+/// fails or `data.len()` exceeds `u32::MAX`.
 /// If no dictionary is provided, uses plain zstd compression.
-pub fn compress_log(data: &[u8], dict: Option<&LogDictionary>, level: i32) -> Vec<u8> {
+pub fn compress_log(
+    data: &[u8],
+    dict: Option<&LogDictionary>,
+    level: i32,
+) -> Result<Vec<u8>, LogCompressError> {
+    let raw_len = u32::try_from(data.len()).map_err(|_| LogCompressError::SizeMismatch {
+        expected: u32::MAX as usize,
+        actual: data.len(),
+    })?;
     let compressed = match dict {
-        Some(d) => zstd_compress_with_dict(data, &d.data, level),
-        None => zstd_compress(data, level),
+        Some(d) => zstd_compress_with_dict(data, &d.data, level)?,
+        None => zstd_compress(data, level)?,
     };
 
     let dict_id = dict.map_or(0, |d| d.id);
     let mut buf = Vec::with_capacity(BLOCK_HEADER_SIZE + compressed.len());
     buf.extend_from_slice(&BLOCK_MAGIC);
     buf.extend_from_slice(&dict_id.to_le_bytes());
-    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&raw_len.to_le_bytes());
     buf.extend_from_slice(&compressed);
-    buf
+    Ok(buf)
 }
 
 /// Decompress a log block.
@@ -173,23 +182,25 @@ pub enum LogCompressError {
 // --- Zstd wrappers ---
 // These use the `zstd` crate's streaming API.
 
-fn zstd_compress(data: &[u8], level: i32) -> Vec<u8> {
-    zstd::bulk::compress(data, level).unwrap_or_else(|_| data.to_vec())
+fn zstd_compress(data: &[u8], level: i32) -> Result<Vec<u8>, LogCompressError> {
+    zstd::bulk::compress(data, level).map_err(|e| LogCompressError::Zstd(e.to_string()))
 }
 
-fn zstd_compress_with_dict(data: &[u8], dict: &[u8], level: i32) -> Vec<u8> {
+fn zstd_compress_with_dict(
+    data: &[u8],
+    dict: &[u8],
+    level: i32,
+) -> Result<Vec<u8>, LogCompressError> {
     let dict = zstd::dict::EncoderDictionary::copy(dict, level);
     let mut out = Vec::new();
-    let Ok(mut encoder) = zstd::stream::Encoder::with_prepared_dictionary(&mut out, &dict) else {
-        return data.to_vec();
-    };
-    if std::io::Write::write_all(&mut encoder, data).is_err() {
-        return data.to_vec();
-    }
-    if encoder.finish().is_err() {
-        return data.to_vec();
-    }
-    out
+    let mut encoder = zstd::stream::Encoder::with_prepared_dictionary(&mut out, &dict)
+        .map_err(|e| LogCompressError::Zstd(e.to_string()))?;
+    std::io::Write::write_all(&mut encoder, data)
+        .map_err(|e| LogCompressError::Zstd(e.to_string()))?;
+    encoder
+        .finish()
+        .map_err(|e| LogCompressError::Zstd(e.to_string()))?;
+    Ok(out)
 }
 
 fn zstd_decompress(data: &[u8], capacity: usize) -> Result<Vec<u8>, LogCompressError> {

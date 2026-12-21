@@ -300,3 +300,19 @@ fn packed_partition_read_column_decrypts() {
     let val_read = read_column(&path, &footer, "value", Some(&kek)).unwrap();
     assert_eq!(val_read, val_data);
 }
+
+#[test]
+fn read_column_rejects_footer_len_exceeding_file_bytes() {
+    let mut data = vec![0u8; PACKED_TAIL_SIZE + 4];
+    let n = data.len();
+    data[n - PACKED_TAIL_SIZE..n - PACKED_TAIL_SIZE + 4].copy_from_slice(&100u32.to_le_bytes());
+    let footer = PackedFooter {
+        column_ranges: HashMap::new(),
+        sparse_index_range: None,
+        schema: vec![],
+        meta: test_meta(),
+        payload_encrypted: false,
+    };
+    let err = read_column_from_bytes(&data, &footer, 0, 1, None).unwrap_err();
+    assert!(matches!(err, PackedError::Corrupt(_)));
+}
