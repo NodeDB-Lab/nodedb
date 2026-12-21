@@ -212,7 +212,10 @@ fn declare_target_column(
     schema.version = new_version;
 
     coll.collection_type = CollectionType::strict(schema.clone());
-    coll.timeseries_config = sonic_rs::to_string(&schema).ok();
+    coll.timeseries_config = Some(
+        sonic_rs::to_string(&schema)
+            .map_err(|e| DdlError::internal(format!("strict schema encode: {e}")))?,
+    );
     super::strict_schema::add_field(coll, column, declared_type);
     Ok(())
 }
