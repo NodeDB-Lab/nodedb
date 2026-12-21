@@ -26,8 +26,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::debug;
@@ -86,7 +85,9 @@ struct LimitEntry {
     /// Configured cap. `None` means uncapped but still counted.
     limit: Option<u32>,
     /// Permits owed back to a shrink that could not complete immediately.
-    pending_shrink: AtomicU32,
+    /// The mutex serializes shrink settlement with permit acquisition so no
+    /// reader acquires a freed permit before outstanding debt absorbs it.
+    pending_shrink: Mutex<u32>,
 }
 
 impl LimitEntry {
@@ -94,7 +95,7 @@ impl LimitEntry {
         Self {
             semaphore: Arc::new(Semaphore::new(capacity_of(limit))),
             limit,
-            pending_shrink: AtomicU32::new(0),
+            pending_shrink: Mutex::new(0),
         }
     }
 
@@ -104,50 +105,53 @@ impl LimitEntry {
     /// excess becomes `pending_shrink` and takes effect as they close.
     fn resize(&mut self, limit: Option<u32>) {
         // `&mut self` is exclusive here (held under the map's write lock), so
-        // a plain read-and-reset avoids an unneeded atomic RMW.
-        let owed = std::mem::replace(self.pending_shrink.get_mut(), 0) as usize;
+        // `get_mut` avoids locking.
+        let owed = std::mem::replace(
+            self.pending_shrink
+                .get_mut()
+                .unwrap_or_else(|p| p.into_inner()),
+            0,
+        ) as usize;
         let current = capacity_of(self.limit).saturating_add(owed);
         let target = capacity_of(limit);
         if target > current {
             self.semaphore.add_permits(target - current);
         } else {
-            self.forget_up_to(current - target);
+            let amount = current - target;
+            let forgot = self.semaphore.forget_permits(amount);
+            let remaining = u32::try_from(amount - forgot).unwrap_or(u32::MAX);
+            *self
+                .pending_shrink
+                .get_mut()
+                .unwrap_or_else(|p| p.into_inner()) = remaining;
         }
         self.limit = limit;
     }
 
-    /// Absorb outstanding debt with permits freed since the last attempt.
-    fn settle_shrink(&self) {
-        let owed = self.pending_shrink.swap(0, Ordering::AcqRel) as usize;
-        self.forget_up_to(owed);
-    }
-
-    /// Forget up to `amount` permits, recording whatever could not be forgotten.
-    fn forget_up_to(&self, amount: usize) {
-        if amount == 0 {
-            return;
-        }
-        let forgot = self.semaphore.forget_permits(amount);
-        self.record_debt(amount - forgot);
-    }
-
-    /// Return unabsorbed debt to the counter, saturating at `u32::MAX`.
-    fn record_debt(&self, owed: usize) {
-        if owed == 0 {
-            return;
-        }
-        let owed = u32::try_from(owed).unwrap_or(u32::MAX);
-        let _ = self
+    /// Absorb outstanding shrink debt and acquire one permit atomically with
+    /// respect to other acquirers on this entry.
+    fn settle_and_try_acquire(&self) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        let mut owed = self
             .pending_shrink
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                Some(current.saturating_add(owed))
-            });
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *owed > 0 {
+            let forgot = self.semaphore.forget_permits(*owed as usize);
+            *owed = owed.saturating_sub(u32::try_from(forgot).unwrap_or(u32::MAX));
+            if *owed > 0 {
+                return Err(TryAcquireError::NoPermits);
+            }
+        }
+        self.semaphore.clone().try_acquire_owned()
     }
 
     /// Permits held by live connections, cap or no cap.
     fn live(&self) -> u32 {
-        let total = capacity_of(self.limit)
-            .saturating_add(self.pending_shrink.load(Ordering::Relaxed) as usize);
+        let owed = *self
+            .pending_shrink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) as usize;
+        let total = capacity_of(self.limit).saturating_add(owed);
         let live = total.saturating_sub(self.semaphore.available_permits());
         u32::try_from(live).unwrap_or(u32::MAX)
     }
@@ -323,17 +327,18 @@ fn try_acquire_entry(
     let Some(entry) = entry else {
         return Ok(None); // No entry configured.
     };
-    entry.settle_shrink();
-    match entry.semaphore.clone().try_acquire_owned() {
-        Ok(permit) => Ok(Some(permit)),
-        Err(TryAcquireError::NoPermits) => match entry.limit {
-            Some(limit) => Err(on_exhausted(limit)),
-            // An uncapped entry holds `Semaphore::MAX_PERMITS`.
-            None => Ok(None),
-        },
-        // Semaphore was closed (registry teardown) — treat as no-limit.
-        Err(TryAcquireError::Closed) => Ok(None),
-    }
+    entry
+        .settle_and_try_acquire()
+        .map(Some)
+        .or_else(|err| match err {
+            TryAcquireError::NoPermits => match entry.limit {
+                Some(limit) => Err(on_exhausted(limit)),
+                // An uncapped entry holds `Semaphore::MAX_PERMITS`.
+                None => Ok(None),
+            },
+            // Semaphore was closed (registry teardown) — treat as no-limit.
+            TryAcquireError::Closed => Ok(None),
+        })
 }
 
 impl Default for AdmissionRegistry {
