@@ -101,8 +101,12 @@ pub async fn put_async(
     entry: StoredVectorIndexParams,
     shared: Arc<SharedState>,
 ) -> crate::Result<()> {
+    let stamp = crate::wal::manager::effect_stamp::effect_stamp();
     let (ready_tx, ready_rx) = oneshot::channel();
-    tokio::spawn(install_params(entry, shared, ready_tx));
+    tokio::spawn(crate::wal::manager::effect_stamp::with_effect_stamp(
+        stamp,
+        install_params(entry, shared, ready_tx),
+    ));
     ready_rx
         .await
         .unwrap_or_else(|_| Err(unreported("install")))
@@ -264,16 +268,20 @@ pub async fn delete_async(
     field_name: String,
     shared: Arc<SharedState>,
 ) -> crate::Result<()> {
+    let stamp = crate::wal::manager::effect_stamp::effect_stamp();
     let (ready_tx, ready_rx) = oneshot::channel();
-    tokio::spawn(drop_index(
-        IndexName {
-            database_id,
-            tenant_id,
-            collection,
-            field_name,
-        },
-        shared,
-        ready_tx,
+    tokio::spawn(crate::wal::manager::effect_stamp::with_effect_stamp(
+        stamp,
+        drop_index(
+            IndexName {
+                database_id,
+                tenant_id,
+                collection,
+                field_name,
+            },
+            shared,
+            ready_tx,
+        ),
     ));
     ready_rx.await.unwrap_or_else(|_| Err(unreported("drop")))
 }
@@ -401,4 +409,56 @@ fn report(error: &crate::Error, stage: &'static str, target: &IndexTarget<'_>) {
         target.collection,
         target.field_name,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::wal::manager::effect_stamp::with_effect_stamp;
+
+    /// The record the spawned install task appends carries the caller's stamp.
+    #[tokio::test]
+    async fn effect_stamp_crosses_spawned_vector_apply_task() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            crate::wal::manager::WalManager::open_for_testing(&dir.path().join("wal"))
+                .expect("open wal"),
+        );
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        let shared = SharedState::new(dispatcher, Arc::clone(&wal)).expect("shared state");
+        let entry = StoredVectorIndexParams {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            tenant_id: 1,
+            collection: "docs".into(),
+            field_name: "embedding".into(),
+            dim: 3,
+            metric: "l2".into(),
+            m: 16,
+            ef_construction: 200,
+            index_type: String::new(),
+            pq_m: 0,
+            ivf_cells: 0,
+            ivf_nprobe: 0,
+            modification_hlc: Default::default(),
+        };
+
+        // No core answers, so the call ends at its dispatch deadline or here.
+        // The record is appended before the dispatch either way.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            with_effect_stamp(Some(42), put_async(entry, shared)),
+        )
+        .await;
+
+        wal.sync().expect("sync");
+        let stamps: Vec<u64> = wal
+            .replay()
+            .expect("replay")
+            .into_iter()
+            .map(|r| r.header.commit_hlc)
+            .collect();
+        assert!(!stamps.is_empty(), "the install appended no record");
+        assert!(stamps.iter().all(|s| *s == 42), "{stamps:?}");
+    }
 }
