@@ -74,6 +74,37 @@ impl<B: FtsBackend> FtsIndex<B> {
         let fieldnorm = smallfloat::encode(doc_len);
 
         let term_count = term_data.len();
+
+        // Persist backend metadata before mutating the memtable so any backend
+        // error leaves memtable and backend consistent.
+        let prev_doc_len = self
+            .backend
+            .read_doc_length(database_id, tid, index, doc_id)
+            .map_err(FtsIndexError::backend)?;
+        self.backend
+            .write_doc_length(database_id, tid, index, doc_id, doc_len)
+            .map_err(FtsIndexError::backend)?;
+        let prev_fieldnorm =
+            match self.write_fieldnorm_with_prev(database_id, tid, index, doc_id, doc_len) {
+                Ok(prev) => prev,
+                Err(err) => {
+                    self.restore_doc_length(database_id, tid, index, doc_id, prev_doc_len);
+                    return Err(FtsIndexError::backend(err));
+                }
+            };
+        if let Err(err) = self
+            .backend
+            .increment_stats(database_id, tid, index, doc_len)
+        {
+            if let Err(undo) =
+                self.restore_fieldnorm(database_id, tid, index, doc_id, prev_fieldnorm)
+            {
+                tracing::warn!(error = %undo, "fieldnorm rollback failed");
+            }
+            self.restore_doc_length(database_id, tid, index, doc_id, prev_doc_len);
+            return Err(FtsIndexError::backend(err));
+        }
+
         self.memtable.insert_doc(
             database_id,
             tid,
@@ -92,16 +123,6 @@ impl<B: FtsBackend> FtsIndex<B> {
                 )
             }),
         );
-
-        // Write document length, fieldnorm, and update incremental stats.
-        self.backend
-            .write_doc_length(database_id, tid, index, doc_id, doc_len)
-            .map_err(FtsIndexError::backend)?;
-        self.write_fieldnorm(database_id, tid, index, doc_id, doc_len)
-            .map_err(FtsIndexError::backend)?;
-        self.backend
-            .increment_stats(database_id, tid, index, doc_len)
-            .map_err(FtsIndexError::backend)?;
 
         if self.memtable.should_flush() {
             self.flush_all_memtables()?;
@@ -195,6 +216,28 @@ impl<B: FtsBackend> FtsIndex<B> {
         }
 
         Ok(())
+    }
+
+    fn restore_doc_length(
+        &self,
+        database_id: u64,
+        tid: u64,
+        index: IndexScope<'_>,
+        doc_id: Surrogate,
+        prev_doc_len: Option<u32>,
+    ) {
+        let restored = match prev_doc_len {
+            Some(old_len) => {
+                self.backend
+                    .write_doc_length(database_id, tid, index, doc_id, old_len)
+            }
+            None => self
+                .backend
+                .remove_doc_length(database_id, tid, index, doc_id),
+        };
+        if let Err(undo) = restored {
+            tracing::warn!(error = %undo, "document length rollback failed");
+        }
     }
 
     fn check_surrogate(doc_id: Surrogate) -> Result<(), FtsIndexError<B::Error>> {
@@ -598,5 +641,64 @@ mod tests {
         assert!(matches!(err, FtsIndexError::PositionsTooLarge { .. }));
         assert!(idx.memtable.is_empty());
         assert_eq!(idx.backend.collection_stats(DB, T, DOCS).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn index_analyzed_document_keeps_memtable_and_backend_consistent_on_errors() {
+        use crate::test_support::{FailOp, FailingBackend};
+
+        let tokens = vec!["alpha".to_string(), "beta".to_string()];
+        let fail_ops = [
+            FailOp::WriteDocLength,
+            FailOp::WriteMeta("fieldnorms".to_string()),
+            FailOp::IncrementStats,
+        ];
+        for op in fail_ops {
+            let idx = FtsIndex::new(FailingBackend::new(op), test_governor());
+            assert!(
+                idx.index_analyzed_document(DB, T, "docs", Surrogate(1), &tokens)
+                    .is_err()
+            );
+            assert!(idx.memtable.is_empty());
+            assert_eq!(
+                idx.backend
+                    .read_doc_length(DB, T, DOCS, Surrogate(1))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(idx.read_fieldnorm(DB, T, DOCS, Surrogate(1)).unwrap(), None);
+            assert_eq!(idx.backend.collection_stats(DB, T, DOCS).unwrap(), (0, 0));
+        }
+
+        // Overwrite rollback preserves previous doc length and fieldnorm.
+        let idx = FtsIndex::new(
+            FailingBackend::new(FailOp::WriteMeta("unused".to_string())),
+            test_governor(),
+        );
+        idx.index_analyzed_document(DB, T, "docs", Surrogate(1), &["one".into()])
+            .unwrap();
+        idx.backend.arm(FailOp::IncrementStats);
+        assert!(
+            idx.index_analyzed_document(
+                DB,
+                T,
+                "docs",
+                Surrogate(1),
+                &["two".into(), "three".into(), "four".into()],
+            )
+            .is_err()
+        );
+        assert_eq!(
+            idx.backend
+                .read_doc_length(DB, T, DOCS, Surrogate(1))
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            idx.read_fieldnorm(DB, T, DOCS, Surrogate(1)).unwrap(),
+            Some(smallfloat::decode(smallfloat::encode(1)))
+        );
+        assert_eq!(idx.backend.collection_stats(DB, T, DOCS).unwrap(), (1, 1));
+        assert_eq!(idx.memtable.stats(DB, T, DOCS), (1, 1));
     }
 }

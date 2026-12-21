@@ -42,21 +42,33 @@ impl<B: FtsBackend> FtsIndex<B> {
         tid: u64,
         record: &SynonymGroupRecord,
     ) -> Result<(), B::Error> {
-        // Write the record itself.
         let bytes = sonic_rs::to_vec(record).unwrap_or_default();
-        self.backend.write_meta(
+
+        // Update the name index before writing the record so a crash between
+        // writes never leaves an unlisted orphan record.
+        let mut names = self.read_name_index(database_id, tid)?;
+        let prev_names = if names.contains(&record.name) {
+            None
+        } else {
+            let prev = names.clone();
+            names.push(record.name.clone());
+            self.write_name_index(database_id, tid, &names)?;
+            Some(prev)
+        };
+
+        if let Err(err) = self.backend.write_meta(
             database_id,
             tid,
             SYNONYM_GROUPS_COLLECTION,
             &record.name,
             &bytes,
-        )?;
-
-        // Update the name index.
-        let mut names = self.read_name_index(database_id, tid)?;
-        if !names.contains(&record.name) {
-            names.push(record.name.clone());
-            self.write_name_index(database_id, tid, &names)?;
+        ) {
+            if let Some(prev) = prev_names
+                && let Err(undo) = self.write_name_index(database_id, tid, &prev)
+            {
+                tracing::warn!(error = %undo, "synonym name index rollback failed");
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -70,21 +82,43 @@ impl<B: FtsBackend> FtsIndex<B> {
     ) -> Result<bool, B::Error> {
         // An empty byte slice is a tombstone written by a prior delete.
         // Only treat a non-empty (non-tombstoned) record as "existing".
-        let existed = self
+        let Some(prev_bytes) = self
             .backend
             .read_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name)?
-            .is_some_and(|b| !b.is_empty());
+            .filter(|b| !b.is_empty())
+        else {
+            return Ok(false);
+        };
 
-        if existed {
-            // Tombstone the record.
-            self.backend
-                .write_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name, &[])?;
-            // Remove from the name index.
-            let mut names = self.read_name_index(database_id, tid)?;
-            names.retain(|n| n != name);
-            self.write_name_index(database_id, tid, &names)?;
+        // Tombstone the record before updating the index so a crash between
+        // writes never resurrects a deleted group.
+        self.backend
+            .write_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name, &[])?;
+
+        let index_update = self
+            .read_name_index(database_id, tid)
+            .and_then(|mut names| {
+                let before = names.len();
+                names.retain(|n| n != name);
+                if names.len() != before {
+                    self.write_name_index(database_id, tid, &names)
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(err) = index_update {
+            if let Err(undo) = self.backend.write_meta(
+                database_id,
+                tid,
+                SYNONYM_GROUPS_COLLECTION,
+                name,
+                &prev_bytes,
+            ) {
+                tracing::warn!(error = %undo, "synonym record rollback failed");
+            }
+            return Err(err);
         }
-        Ok(existed)
+        Ok(true)
     }
 
     /// Read a single synonym group by name. Returns `None` if not found or tombstoned.
@@ -338,5 +372,36 @@ mod tests {
         assert!(expanded.contains(&"databas".to_string()));
         assert!(expanded.contains(&"datastor".to_string()));
         assert!(expanded.contains(&"perform".to_string()));
+    }
+
+    #[test]
+    fn put_rolls_back_name_index_on_record_write_error() {
+        use crate::test_support::{FailOp, FailingBackend};
+
+        let i = FtsIndex::new(
+            FailingBackend::new(FailOp::WriteMeta("g1".to_string())),
+            test_governor(),
+        );
+        assert!(i.put_synonym_group(DB, T, &rec("g1", &["a", "b"])).is_err());
+        assert!(i.get_synonym_group(DB, T, "g1").unwrap().is_none());
+        assert!(i.read_name_index(DB, T).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_rolls_back_record_on_name_index_write_error() {
+        use crate::test_support::{FailOp, FailingBackend};
+
+        let i = FtsIndex::new(
+            FailingBackend::new(FailOp::WriteMeta("unrelated".to_string())),
+            test_governor(),
+        );
+        i.put_synonym_group(DB, T, &rec("g1", &["a", "b"])).unwrap();
+        i.backend
+            .arm(FailOp::WriteMeta(super::INDEX_SUBKEY.to_string()));
+
+        assert!(i.delete_synonym_group(DB, T, "g1").is_err());
+        let got = i.get_synonym_group(DB, T, "g1").unwrap().unwrap();
+        assert_eq!(got.name, "g1");
+        assert_eq!(i.read_name_index(DB, T).unwrap(), vec!["g1"]);
     }
 }
