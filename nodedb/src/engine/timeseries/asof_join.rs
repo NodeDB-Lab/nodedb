@@ -24,6 +24,11 @@ pub struct AsofMatch<L: Clone, R: Clone> {
     pub right: Option<TimestampedRow<R>>,
 }
 
+fn within_tolerance(left_ts: i64, candidate_ts: i64, tolerance_ms: i64) -> bool {
+    let gap = i128::from(left_ts) - i128::from(candidate_ts);
+    gap >= 0 && (tolerance_ms == i64::MAX || gap <= i128::from(tolerance_ms))
+}
+
 /// Perform an ASOF join between two timestamp-sorted sequences.
 ///
 /// For each row in `left`, finds the row in `right` with the largest
@@ -50,8 +55,7 @@ pub fn asof_join<L: Clone, R: Clone>(
         // The match candidate is at right_cursor - 1 (if it exists).
         let matched = if right_cursor > 0 {
             let candidate = &right[right_cursor - 1];
-            let gap = left_row.timestamp_ms - candidate.timestamp_ms;
-            if gap >= 0 && (tolerance_ms == i64::MAX || gap <= tolerance_ms) {
+            if within_tolerance(left_row.timestamp_ms, candidate.timestamp_ms, tolerance_ms) {
                 Some(candidate.clone())
             } else {
                 None
@@ -106,8 +110,7 @@ where
             let pos = group.partition_point(|r| r.timestamp_ms <= target);
             if pos > 0 {
                 let candidate = group[pos - 1];
-                let gap = target - candidate.timestamp_ms;
-                if tolerance_ms == i64::MAX || gap <= tolerance_ms {
+                if within_tolerance(target, candidate.timestamp_ms, tolerance_ms) {
                     Some(candidate.clone())
                 } else {
                     None

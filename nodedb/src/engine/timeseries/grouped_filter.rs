@@ -360,8 +360,12 @@ fn eval_single_truth_mask<'a>(
                 .value
                 .as_str()
                 .ok_or(UnsupportedPredicate::new(f, "literal is not a string"))?;
-            let dict = sym_lookup(col_pos)
-                .ok_or(UnsupportedPredicate::new(f, "symbol dictionary not loaded"))?;
+            if !matches!(f.op, FilterOp::Eq | FilterOp::Ne) {
+                return Err(UnsupportedPredicate::new(f, "operator on a symbol column"));
+            }
+            let Some(dict) = sym_lookup(col_pos) else {
+                return Ok(TruthMask::all_unknown(row_count));
+            };
             let sym_ids = col_data.as_symbols();
             let slice = &sym_ids[..row_count.min(sym_ids.len())];
             match f.op {
@@ -378,7 +382,7 @@ fn eval_single_truth_mask<'a>(
                     }
                     None => known.clone(),
                 },
-                _ => return Err(UnsupportedPredicate::new(f, "operator on a symbol column")),
+                _ => unreachable!(),
             }
         }
         ColumnType::Decimal(_) | ColumnType::Uuid | ColumnType::Bool => unreachable!(),

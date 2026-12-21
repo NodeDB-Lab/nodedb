@@ -37,6 +37,7 @@ fn integer_and_float_cells_key_by_value() {
         GroupCell::of(Some(&floats), None, 0).to_value(),
         Value::Float(1.5)
     );
+    assert_eq!(GroupCell::of(Some(&floats), None, 1), GroupCell::Null);
 }
 
 /// A decimal key is one group across scales and shows the scale it was
