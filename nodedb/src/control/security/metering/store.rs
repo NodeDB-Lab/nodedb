@@ -357,10 +357,15 @@ fn is_read_operation(operation: &str) -> bool {
         operation,
         "point_get"
             | "range_scan"
+            | "document_scan"
             | "kv_get"
             | "kv_scan"
             | "text_search"
             | "vector_search"
+            | "hybrid_search"
+            | "graph_hop"
+            | "graph_path"
+            | "aggregate"
             | "timeseries_scan"
             | "columnar_scan"
     )

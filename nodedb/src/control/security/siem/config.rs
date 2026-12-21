@@ -20,7 +20,7 @@ pub struct SiemConfig {
     /// Webhook URL for audit events.
     #[serde(default)]
     pub webhook_url: String,
-    /// HMAC secret for webhook signature (hex-encoded).
+    /// HMAC secret for webhook signature (hashed as raw UTF-8 bytes).
     #[serde(default)]
     pub webhook_hmac_secret: String,
     /// Maximum events to buffer before dropping oldest.

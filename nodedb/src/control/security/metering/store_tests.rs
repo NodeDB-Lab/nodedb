@@ -103,3 +103,26 @@ fn totals_stop_growing_past_bound_and_overflow_is_observable() {
     assert_eq!(store.user_total("u1"), 15);
     assert_eq!(store.dropped_user_entries(), 1); // No new drop for an existing key.
 }
+
+#[test]
+fn configured_read_operations_classify_as_reads() {
+    for op in [
+        "point_get",
+        "range_scan",
+        "document_scan",
+        "kv_get",
+        "kv_scan",
+        "text_search",
+        "vector_search",
+        "hybrid_search",
+        "graph_hop",
+        "graph_path",
+        "aggregate",
+        "timeseries_scan",
+        "columnar_scan",
+    ] {
+        assert!(is_read_operation(op), "{op} must classify as read");
+    }
+    assert!(!is_read_operation("point_put"));
+    assert!(!is_read_operation("batch_insert"));
+}
