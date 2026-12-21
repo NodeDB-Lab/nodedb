@@ -17,9 +17,9 @@ use crate::types::TenantId;
 /// Read-then-conditional-write: if the collection is already flagged the write
 /// is SKIPPED, so the common steady-state insert path issues zero catalog
 /// proposals (only the very first edge into a fresh collection pays the cost).
-/// If the catalog is unavailable or the collection row is absent, this is a
-/// no-op `Ok(())` — flag bookkeeping must never fail a write that otherwise
-/// succeeds. A genuine propose/put error IS propagated (not swallowed).
+/// If the collection row is absent, this is a no-op `Ok(())` — missing rows
+/// must not fail flag bookkeeping. Catalog read errors and propose/put errors
+/// are propagated (not swallowed).
 ///
 /// The flag is committed via the REPLICATED metadata path
 /// (`propose_catalog_entry` → `CatalogEntry::PutCollection`), exactly like

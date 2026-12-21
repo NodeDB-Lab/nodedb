@@ -128,3 +128,27 @@ fn tokenize_comment_skipped() {
         2
     );
 }
+
+#[test]
+fn return_variable_named_query_is_not_return_query() {
+    let var_tokens = tokenize("RETURN query;").expect("tokenize var");
+    assert_eq!(
+        &*var_tokens,
+        &[
+            Token::Return,
+            Token::Ident("query".into()),
+            Token::Semicolon
+        ]
+    );
+
+    let expr_tokens = tokenize("RETURN query + 1;").expect("tokenize expr");
+    assert_eq!(expr_tokens[0], Token::Return);
+    assert_eq!(expr_tokens[1], Token::Ident("query".into()));
+
+    let stmt_tokens = tokenize("RETURN QUERY SELECT 1;").expect("tokenize stmt");
+    assert_eq!(stmt_tokens[0], Token::ReturnQuery);
+    assert_eq!(stmt_tokens[1], Token::Ident("SELECT".into()));
+
+    let subq_tokens = tokenize("RETURN QUERY (SELECT 1);").expect("tokenize subq");
+    assert_eq!(subq_tokens[0], Token::ReturnQuery);
+}
