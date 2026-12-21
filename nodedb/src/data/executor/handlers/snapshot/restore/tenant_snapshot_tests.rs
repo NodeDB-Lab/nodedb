@@ -375,3 +375,89 @@ fn a_snapshot_vector_without_a_surrogate_fails_the_restore() {
         "a refused restore installs no collection"
     );
 }
+
+/// A merged Raft snapshot dispatches under db=0, tenant=0 while its
+/// timeseries section carries a non-default database and non-zero tenant.
+/// The install must rebuild that scope's enabled last-value cache.
+#[test]
+fn raft_snapshot_rebuilds_last_value_cache_for_non_default_scope() {
+    use crate::engine::document::store::CollectionConfig;
+    use crate::engine::timeseries::columnar_memtable::{
+        ColumnType, ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, ColumnarSchema, TimeKind,
+    };
+    use nodedb_physical::physical_plan::TimeseriesSchema;
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut core = open_core(dir.path());
+    let db = nodedb_types::DatabaseId::new(1025);
+    let tid = crate::types::TenantId::new(7);
+    let coll = "1025/metrics".to_string();
+    let key = (db, tid, coll.clone());
+
+    let ts_schema = TimeseriesSchema {
+        time_key: "ts".to_string(),
+        columns: vec![
+            ("ts".to_string(), "TIMESTAMP".to_string()),
+            ("value".to_string(), "DOUBLE PRECISION".to_string()),
+        ],
+        partition_interval: "1d".to_string(),
+        last_value_cache: true,
+    };
+    let mut cfg = CollectionConfig::new(&coll);
+    cfg.timeseries = Some(Box::new(ts_schema));
+    core.doc_configs.insert(key.clone(), cfg);
+
+    let schema = ColumnarSchema {
+        columns: vec![
+            ("ts".into(), ColumnType::Timestamp(TimeKind::Millis)),
+            ("value".into(), ColumnType::Float64),
+            (
+                nodedb_types::columnar::schema::TS_SERIES.into(),
+                ColumnType::Int64,
+            ),
+            (
+                nodedb_types::columnar::schema::TS_SYSTEM.into(),
+                ColumnType::Int64,
+            ),
+        ],
+        timestamp_idx: 0,
+        codecs: Vec::new(),
+    };
+    let mut mt = ColumnarMemtable::new(schema, ColumnarMemtableConfig::default());
+    mt.ingest_row(
+        1,
+        &[
+            ColumnValue::Timestamp(1_700_000_000_000),
+            ColumnValue::Float64(42.5),
+            ColumnValue::Int64(1),
+            ColumnValue::Int64(10),
+        ],
+    )
+    .expect("ingest");
+    let ts_bytes = zerompk::to_msgpack_vec(&mt.export_snapshot()).expect("encode memtable");
+    let snap = crate::types::TenantDataSnapshot {
+        timeseries: vec![("1025:7:1025/metrics".to_string(), ts_bytes)],
+        ..Default::default()
+    };
+    let bytes = zerompk::to_msgpack_vec(&snap).expect("encode snapshot");
+    let task = CoreLoop::replay_vector_task(
+        crate::types::TenantId::new(0),
+        nodedb_types::DatabaseId::DEFAULT,
+        nodedb_types::CollectionKey::from_qualified_str(db, &coll)
+            .expect("qualified")
+            .vshard(),
+        PhysicalPlan::Meta(MetaOp::WalAppend {
+            payload: Vec::new(),
+        }),
+        None,
+    );
+    let response = core.execute_restore_tenant_snapshot(&task, 0, &bytes, true, &[], &[]);
+    assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
+
+    let lvc = core
+        .ts_last_value_caches
+        .get(&key)
+        .expect("last-value cache rebuilt for non-default scope");
+    let entries: Vec<_> = lvc.all().map(|(_, e)| (e.ts, e.value)).collect();
+    assert_eq!(entries, vec![(1_700_000_000_000, 42.5)]);
+}
