@@ -221,3 +221,51 @@ fn a_fixed_srid_survives_the_rebuild() {
         "{result:?}"
     );
 }
+
+#[test]
+fn failed_geometry_rebuild_preserves_prior_spatial_maps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let key = key();
+    let idx_key = (key.0, key.1, key.2.clone(), "loc".to_string());
+    let doc_key = (key.0, key.1, key.2.clone(), "loc".to_string(), 99);
+    let memory = nodedb_mem::ScopedMemory::new(
+        core.governor.clone(),
+        key.0,
+        key.1,
+        nodedb_mem::EngineId::Spatial,
+    );
+    core.spatial_indexes.insert(
+        idx_key.clone(),
+        crate::engine::spatial::RTree::new(memory, crate::engine::spatial::TreeSrid::WGS84),
+    );
+    core.spatial_doc_map.insert(doc_key.clone(), "prior".into());
+
+    let mut engine = MutationEngine::new(key.2.clone(), schema());
+    engine
+        .insert(
+            &[
+                Value::String("a".into()),
+                Value::String(r#"{"type":"Point","coordinates":[1.0,2.0]}"#.into()),
+            ],
+            1,
+        )
+        .expect("insert");
+    engine
+        .insert(
+            &[
+                Value::String("b".into()),
+                Value::String("SRID=3857;POINT(1 2)".into()),
+            ],
+            2,
+        )
+        .expect("insert");
+
+    let result = core.restore_columnar_geometry_indexes(&key, &engine, &[]);
+    assert!(result.is_err());
+    assert!(core.spatial_indexes.contains_key(&idx_key));
+    assert_eq!(
+        core.spatial_doc_map.get(&doc_key).map(String::as_str),
+        Some("prior")
+    );
+}
