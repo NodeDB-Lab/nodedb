@@ -88,9 +88,6 @@ pub fn wal_append_kv_op(
         } => {
             check_kv_row(collection.as_str(), key, value)?;
             let declared = declared_columns.columns(collection.as_str())?;
-            if let Some(prov) = provenance {
-                append_sync_mark(wal, prov)?;
-            }
             let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override)?;
             resolved_now_ms = now_ms;
             let entry = encode_kv_put(
@@ -102,6 +99,9 @@ pub fn wal_append_kv_op(
                 surrogate.as_u32(),
                 declared,
             )?;
+            if let Some(prov) = provenance {
+                append_sync_mark(wal, prov)?;
+            }
             Some(wal.append_put(tenant_id, vshard_id, database_id, &entry)?)
         }
         // A conditional write that skips a stored row would leave a record
@@ -183,10 +183,10 @@ pub fn wal_append_kv_op(
             provenance,
             ..
         } => {
+            let entry = encode_kv_delete(collection.as_str(), keys)?;
             if let Some(prov) = provenance {
                 append_sync_mark(wal, prov)?;
             }
-            let entry = encode_kv_delete(collection.as_str(), keys)?;
             Some(wal.append_delete(tenant_id, vshard_id, database_id, &entry)?)
         }
         KvOp::BatchPut {
