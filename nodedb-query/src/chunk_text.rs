@@ -212,7 +212,10 @@ fn split_sentences(text: &str) -> Vec<(usize, String)> {
     segments
 }
 
-/// Split text into paragraphs at double-newline (`\n\n`) boundaries.
+/// Split text into paragraphs at double-newline (`\n\n` or `\r\n\r\n`) boundaries.
+///
+/// Preserves the paragraph break with its segment so consecutive segments
+/// contiguously partition the original text and character offsets stay exact.
 fn split_paragraphs(text: &str) -> Vec<(usize, String)> {
     let mut segments = Vec::new();
     let mut char_offset = 0usize;
@@ -220,23 +223,20 @@ fn split_paragraphs(text: &str) -> Vec<(usize, String)> {
     // Split on \n\n (or \r\n\r\n).
     let mut remaining = text;
     while let Some(pos) = find_paragraph_break(remaining) {
-        let para = &remaining[..pos];
-        let para_chars: Vec<char> = para.chars().collect();
-        if !para_chars.is_empty() {
-            segments.push((char_offset, para.to_string()));
-        }
-        char_offset += para.chars().count();
-
-        // Skip the paragraph break characters.
         let break_str = &remaining[pos..];
         let break_len = if break_str.starts_with("\r\n\r\n") {
             4
         } else {
             2 // \n\n
         };
-        let break_chars = remaining[pos..pos + break_len].chars().count();
-        char_offset += break_chars;
-        remaining = &remaining[pos + break_len..];
+        let end_pos = pos + break_len;
+        let seg = &remaining[..end_pos];
+        let seg_chars = seg.chars().count();
+        if seg_chars > 0 {
+            segments.push((char_offset, seg.to_string()));
+        }
+        char_offset += seg_chars;
+        remaining = &remaining[end_pos..];
     }
 
     // Remaining text.
@@ -403,6 +403,27 @@ mod tests {
         let chunks = chunk_text(text, 20, 0, ChunkStrategy::Paragraph).unwrap();
         assert!(chunks.len() >= 2);
         assert!(chunks[0].text.contains("Paragraph one"));
+    }
+
+    #[test]
+    fn paragraph_offsets_and_overlap_match_source_text() {
+        for (text, chunk_size, overlap) in [
+            ("aaa\n\nbbb\n\nccc", 12, 0),
+            ("aaa\n\nbbb\n\nccc", 10, 3),
+            ("a\n\n\n\nb\n\nc", 6, 2),
+            ("one\r\n\r\ntwo\r\n\r\nthree", 14, 3),
+        ] {
+            let chars: Vec<char> = text.chars().collect();
+            let chunks = chunk_text(text, chunk_size, overlap, ChunkStrategy::Paragraph).unwrap();
+            assert!(!chunks.is_empty(), "text={text:?}");
+            for chunk in &chunks {
+                let slice: String = chars[chunk.start..chunk.end].iter().collect();
+                assert_eq!(
+                    chunk.text, slice,
+                    "offset mismatch for text={text:?} chunk={chunk:?}"
+                );
+            }
+        }
     }
 
     #[test]
