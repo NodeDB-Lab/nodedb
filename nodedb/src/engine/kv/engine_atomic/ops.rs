@@ -14,7 +14,6 @@ use super::super::engine::KvEngine;
 use super::super::engine_helpers::{expiry_key, table_key};
 use super::super::engine_write::require_bound;
 use super::super::entry::NO_EXPIRY;
-use super::super::hash_table::KvHashTable;
 use super::super::write_refusal::{KvRowTooLarge, KvWriteRefusal};
 use super::types::{
     AtomicError, AtomicImageGate, AtomicKeyCtx, CasResult, GetSetResult, IncrStep, Incremented,
@@ -120,9 +119,12 @@ impl KvEngine {
         } = step;
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
-        let table = self.ensure_table(tkey, &ctx)?;
-
-        let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
+        self.check_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
+        let current = self
+            .tables
+            .get(&tkey)
+            .and_then(|table| table.get(ctx.key, ctx.now_ms))
+            .map(|v| v.to_vec());
         let (value, computed) = compute::incr_with_pk(current.as_deref(), delta, shape, pk_column)?;
         // Decided before `atomic_put`, so a refused image is never durable and
         // never reaches the expiry wheel or the secondary indexes. A declared
@@ -166,9 +168,12 @@ impl KvEngine {
     ) -> Result<Incremented<f64>, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
-        let table = self.ensure_table(tkey, &ctx)?;
-
-        let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
+        self.check_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
+        let current = self
+            .tables
+            .get(&tkey)
+            .and_then(|table| table.get(ctx.key, ctx.now_ms))
+            .map(|v| v.to_vec());
         let (value, computed) =
             compute::incr_float_with_pk(current.as_deref(), delta, shape, pk_column)?;
         // Decided before the value is installed — see `incr_resolved`.
@@ -199,9 +204,12 @@ impl KvEngine {
     ) -> Result<CasResult, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
-        let table = self.ensure_table(tkey, &ctx)?;
-
-        let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
+        self.check_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
+        let current = self
+            .tables
+            .get(&tkey)
+            .and_then(|table| table.get(ctx.key, ctx.now_ms))
+            .map(|v| v.to_vec());
 
         let (matches, write_bytes) =
             compute::cas_with_pk(current.as_deref(), expected, new_value, pk_column)?;
@@ -235,8 +243,12 @@ impl KvEngine {
     ) -> Result<GetSetResult, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
-        let table = self.ensure_table(tkey, &ctx)?;
-        let old = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
+        self.check_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
+        let old = self
+            .tables
+            .get(&tkey)
+            .and_then(|table| table.get(ctx.key, ctx.now_ms))
+            .map(|v| v.to_vec());
         let write_bytes = compute::getset_with_pk(old.as_deref(), new_value, pk_column)?;
         // Decided before the value is installed — see `incr_resolved`.
         let write_bytes = gated(admit, write_bytes)?;
@@ -247,32 +259,6 @@ impl KvEngine {
             old,
             written: write_bytes,
         })
-    }
-
-    /// Ensure a hash table exists for (database, tenant, collection),
-    /// creating if needed. Returns a mutable reference to the table.
-    fn ensure_table(
-        &mut self,
-        tkey: u64,
-        ctx: &AtomicKeyCtx<'_>,
-    ) -> Result<&mut KvHashTable, AtomicError> {
-        self.check_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
-        if !self.bypass_quota() {
-            self.reserve_new_table_memory(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
-        }
-        self.register_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
-        let default_capacity = self.default_capacity;
-        let load_factor_threshold = self.load_factor_threshold;
-        let rehash_batch_size = self.rehash_batch_size;
-        let inline_threshold = self.inline_threshold;
-        Ok(self.tables.entry(tkey).or_insert_with(|| {
-            KvHashTable::new(
-                default_capacity,
-                load_factor_threshold,
-                rehash_batch_size,
-                inline_threshold,
-            )
-        }))
     }
 
     /// Internal helper: put a value into the hash table, handling TTL and expiry.
