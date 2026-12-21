@@ -24,12 +24,14 @@ use nodedb_types::columnar::ColumnDef;
 use nodedb_types::{CollectionType, DocumentMode};
 
 use super::text::text_names_srid;
+use crate::control::security::catalog::function_types::StoredFunction;
+use crate::control::security::catalog::procedure_types::StoredProcedure;
+use crate::control::security::catalog::trigger_types::StoredTrigger;
 use crate::control::security::catalog::types::{StoredCollection, SystemCatalog, catalog_err};
 
 impl SystemCatalog {
     /// Every catalog object whose definition names `srid`, one line each,
-    /// sorted: `collection '<name>' (tenant <t>, database <d>): <part>` or
-    /// `array '<name>' (tenant <t>, database <d>): GEOREF`.
+    /// sorted: collections, arrays, triggers, functions, and procedures.
     pub fn srid_referrers(&self, srid: Srid) -> crate::Result<Vec<String>> {
         let code = srid.code();
         let mut referrers = Vec::new();
@@ -55,10 +57,91 @@ impl SystemCatalog {
                 ));
             }
         }
+        for trigger in self.load_all_triggers()? {
+            for part in trigger_parts_naming(&trigger, code) {
+                referrers.push(format!(
+                    "trigger '{}' (tenant {}, database {}): {part}",
+                    trigger.name,
+                    trigger.tenant_id,
+                    trigger.database_id.as_u64()
+                ));
+            }
+        }
+        for func in self.load_all_functions()? {
+            for part in function_parts_naming(&func, code) {
+                referrers.push(format!(
+                    "function '{}' (tenant {}, database {}): {part}",
+                    func.name,
+                    func.tenant_id,
+                    func.database_id.as_u64()
+                ));
+            }
+        }
+        for proc in self.load_all_procedures()? {
+            for part in procedure_parts_naming(&proc, code) {
+                referrers.push(format!(
+                    "procedure '{}' (tenant {}, database {}): {part}",
+                    proc.name,
+                    proc.tenant_id,
+                    proc.database_id.as_u64()
+                ));
+            }
+        }
         referrers.sort();
         referrers.dedup();
         Ok(referrers)
     }
+}
+
+fn trigger_parts_naming(trigger: &StoredTrigger, code: u32) -> Vec<&'static str> {
+    let mut parts = Vec::new();
+    if trigger
+        .when_condition
+        .as_deref()
+        .is_some_and(|cond| text_names_srid(cond, code))
+    {
+        parts.push("WHEN");
+    }
+    if text_names_srid(&trigger.body_sql, code) {
+        parts.push("body");
+    }
+    parts
+}
+
+fn function_parts_naming(func: &StoredFunction, code: u32) -> Vec<String> {
+    let mut parts = Vec::new();
+    for param in &func.parameters {
+        if type_names_srid(&param.data_type, code) {
+            parts.push(format!("parameter '{}' type", param.name));
+        }
+    }
+    if type_names_srid(&func.return_type, code) {
+        parts.push("return type".into());
+    }
+    if text_names_srid(&func.body_sql, code) {
+        parts.push("body".into());
+    }
+    if func
+        .compiled_body_sql
+        .as_deref()
+        .is_some_and(|sql| text_names_srid(sql, code))
+    {
+        parts.push("compiled body".into());
+    }
+    parts
+}
+
+fn procedure_parts_naming(proc: &StoredProcedure, code: u32) -> Vec<String> {
+    let mut parts = Vec::new();
+    for param in &proc.parameters {
+        if type_names_srid(&param.data_type, code) {
+            parts.push(format!("parameter '{}' type", param.name));
+        }
+    }
+    if text_names_srid(&proc.body_sql, code) {
+        parts.push("body".into());
+    }
+    parts
 }
 
 /// What one definition part holds.
