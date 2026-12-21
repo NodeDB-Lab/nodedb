@@ -223,3 +223,30 @@ fn bounds_follow_the_designated_time_column() {
     .expect("a row fits its schema");
     assert_eq!((mt.min_ts(), mt.max_ts()), (1000, 1000));
 }
+
+#[test]
+fn missing_symbol_dict_rolls_back_partial_row() {
+    let schema = ColumnarSchema {
+        columns: vec![
+            ("timestamp".into(), ColumnType::Timestamp(TimeKind::Millis)),
+            ("value".into(), ColumnType::Float64),
+            ("host".into(), ColumnType::Symbol),
+        ],
+        timestamp_idx: 0,
+        codecs: vec![nodedb_codec::ColumnCodec::Auto; 3],
+    };
+    let mut mt = ColumnarMemtable::new(schema, default_config());
+    mt.symbol_dicts.remove(&2);
+    let res = mt.ingest_row(
+        1,
+        &[
+            ColumnValue::Timestamp(1000),
+            ColumnValue::Float64(42.0),
+            ColumnValue::Symbol("prod-1".into()),
+        ],
+    );
+    assert!(res.is_err());
+    assert_eq!(mt.row_count(), 0);
+    assert!(mt.column(0).as_timestamps().is_empty());
+    assert!(mt.column(1).as_f64().is_empty());
+}
