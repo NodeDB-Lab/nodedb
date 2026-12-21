@@ -442,3 +442,31 @@ async fn no_gateway_invalidator_is_safe_noop() {
     // Must not panic.
     invalidate_gateway_cache_for_entry(&entry, &shared);
 }
+
+#[tokio::test]
+async fn delete_array_evicts_using_array_version_key() {
+    let (shared, cache, _dir) = make_test_state();
+    let version_key = crate::control::gateway::version_set::array_version_key(7, 3, "scene");
+    let keyed = plant_sentinel(&cache, &version_key);
+    let bare = plant_sentinel(&cache, "scene");
+
+    invalidate_gateway_cache_for_entry(
+        &CatalogEntry::DeleteArray {
+            database_id: 7,
+            tenant_id: 3,
+            name: "scene".into(),
+            target_hlc: nodedb_types::Hlc::ZERO,
+            moved_to: None,
+        },
+        &shared,
+    );
+
+    assert!(
+        cache.get(&keyed).is_none(),
+        "array entry under array_version_key must be evicted"
+    );
+    assert!(
+        cache.get(&bare).is_some(),
+        "unrelated bare collection named 'scene' must survive"
+    );
+}
