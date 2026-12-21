@@ -447,7 +447,9 @@ pub fn wal_append_kv_op(
             )?;
             Some(wal.append_put(tenant_id, vshard_id, database_id, &entry)?)
         }
-        // Each mutation gets its own record; returned LSN is the last appended.
+        // Validate and encode every mutation before appending any record so a
+        // later invalid mutation never leaves a partial write in the WAL.
+        // Returned LSN is the last appended.
         KvOp::ResolvedWrite {
             mutations,
             // Reply is decided per request; replay re-applies state, not answers a client.
@@ -455,14 +457,18 @@ pub fn wal_append_kv_op(
             // Already decided when proposed; a redo re-applies rather than re-decides.
             rls_write_check: _,
         } => {
+            let prepared: Vec<_> = mutations
+                .iter()
+                .map(super::append_resolved::prepare_kv_resolved_mutation)
+                .collect::<crate::Result<_>>()?;
             let mut last: Option<crate::types::Lsn> = None;
-            for mutation in mutations {
-                last = Some(super::append_resolved::append_kv_resolved_mutation(
+            for entry in &prepared {
+                last = Some(super::append_resolved::append_prepared_kv_mutation(
                     wal,
                     tenant_id,
                     vshard_id,
                     database_id,
-                    mutation,
+                    entry,
                 )?);
             }
             last

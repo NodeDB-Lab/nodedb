@@ -11,15 +11,18 @@ use super::encode::{
     encode_kv_rewrite,
 };
 
-/// Append one mutation of a resolved KV write and return its LSN. Uses the
-/// absolute expiry already resolved — no clock read here, so redo matches apply.
-pub(super) fn append_kv_resolved_mutation(
-    wal: WalAppender<'_>,
-    tenant_id: TenantId,
-    vshard_id: VShardId,
-    database_id: DatabaseId,
+/// Pre-validated and encoded WAL entry for one resolved KV mutation.
+pub(super) struct PreparedKvMutation {
+    payload: Vec<u8>,
+    is_delete: bool,
+}
+
+/// Validate and encode one mutation of a resolved KV write without touching
+/// the WAL. Uses the absolute expiry already resolved — no clock read here, so
+/// redo matches apply.
+pub(super) fn prepare_kv_resolved_mutation(
     mutation: &nodedb_physical::physical_plan::KvResolvedMutation,
-) -> crate::Result<crate::types::Lsn> {
+) -> crate::Result<PreparedKvMutation> {
     use nodedb_physical::physical_plan::KvResolvedMutation as M;
     match mutation {
         M::Put {
@@ -33,7 +36,7 @@ pub(super) fn append_kv_resolved_mutation(
             expected_expire_at_ms: _,
         } => {
             check_kv_row(collection.as_str(), key, value)?;
-            let entry = encode_kv_put(
+            let payload = encode_kv_put(
                 collection.as_str(),
                 key,
                 value,
@@ -46,7 +49,10 @@ pub(super) fn append_kv_resolved_mutation(
                 // nothing.
                 &[],
             )?;
-            wal.append_put(tenant_id, vshard_id, database_id, &entry)
+            Ok(PreparedKvMutation {
+                payload,
+                is_delete: false,
+            })
         }
         M::Rewrite {
             collection,
@@ -58,8 +64,12 @@ pub(super) fn append_kv_resolved_mutation(
             expected_expire_at_ms: _,
         } => {
             check_kv_row(collection.as_str(), key, value)?;
-            let entry = encode_kv_rewrite(collection.as_str(), key, value, *ttl_ms, *expire_at_ms)?;
-            wal.append_put(tenant_id, vshard_id, database_id, &entry)
+            let payload =
+                encode_kv_rewrite(collection.as_str(), key, value, *ttl_ms, *expire_at_ms)?;
+            Ok(PreparedKvMutation {
+                payload,
+                is_delete: false,
+            })
         }
         M::Delete {
             collection,
@@ -67,8 +77,11 @@ pub(super) fn append_kv_resolved_mutation(
             precondition: _,
             expected_expire_at_ms: _,
         } => {
-            let entry = encode_kv_delete(collection.as_str(), std::slice::from_ref(key))?;
-            wal.append_delete(tenant_id, vshard_id, database_id, &entry)
+            let payload = encode_kv_delete(collection.as_str(), std::slice::from_ref(key))?;
+            Ok(PreparedKvMutation {
+                payload,
+                is_delete: true,
+            })
         }
         M::Expire {
             collection,
@@ -77,29 +90,53 @@ pub(super) fn append_kv_resolved_mutation(
             resolved_now_ms,
             precondition: _,
         } => {
-            let entry = encode_kv_expire(
+            let payload = encode_kv_expire(
                 collection.as_str(),
                 key,
                 *ttl_ms,
                 resolved_now_ms.saturating_add(*ttl_ms),
             )?;
-            wal.append_put(tenant_id, vshard_id, database_id, &entry)
+            Ok(PreparedKvMutation {
+                payload,
+                is_delete: false,
+            })
         }
         M::Persist {
             collection,
             key,
             precondition: _,
         } => {
-            let entry = encode_kv_persist(collection.as_str(), key)?;
-            wal.append_put(tenant_id, vshard_id, database_id, &entry)
+            let payload = encode_kv_persist(collection.as_str(), key)?;
+            Ok(PreparedKvMutation {
+                payload,
+                is_delete: false,
+            })
         }
         M::Reap {
             collection,
             key,
             expire_at_ms,
         } => {
-            let entry = encode_kv_reap(collection.as_str(), key, *expire_at_ms)?;
-            wal.append_put(tenant_id, vshard_id, database_id, &entry)
+            let payload = encode_kv_reap(collection.as_str(), key, *expire_at_ms)?;
+            Ok(PreparedKvMutation {
+                payload,
+                is_delete: false,
+            })
         }
+    }
+}
+
+/// Append one pre-validated, pre-encoded KV mutation and return its LSN.
+pub(super) fn append_prepared_kv_mutation(
+    wal: WalAppender<'_>,
+    tenant_id: TenantId,
+    vshard_id: VShardId,
+    database_id: DatabaseId,
+    prepared: &PreparedKvMutation,
+) -> crate::Result<crate::types::Lsn> {
+    if prepared.is_delete {
+        wal.append_delete(tenant_id, vshard_id, database_id, &prepared.payload)
+    } else {
+        wal.append_put(tenant_id, vshard_id, database_id, &prepared.payload)
     }
 }
