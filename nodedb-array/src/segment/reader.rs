@@ -31,6 +31,15 @@ use crate::types::coord::value::CoordValue;
 /// The returned `Vec<u8>` is always freshly allocated (no lifetime coupling to
 /// the tile).
 pub fn extract_cell_bytes(tile: &SparseTile, coord: &[CoordValue]) -> ArrayResult<Option<Vec<u8>>> {
+    if coord.len() != tile.dim_dicts.len() {
+        return Err(ArrayError::SegmentCorruption {
+            detail: format!(
+                "extract_cell_bytes: coord arity {} does not match tile dim count {}",
+                coord.len(),
+                tile.dim_dicts.len()
+            ),
+        });
+    }
     let n = tile.row_count();
     'rows: for row in 0..n {
         // Reconstruct the coordinate for this row.
@@ -709,6 +718,29 @@ mod tests {
             "expected CELL_GDPR_ERASURE_SENTINEL, got {bytes:?}"
         );
         assert_eq!(bytes, CELL_GDPR_ERASURE_SENTINEL);
+    }
+
+    #[test]
+    fn extract_cell_bytes_rejects_mismatched_coord_arity() {
+        let s = schema();
+        let tile = make_sparse(&s, 2);
+        for bad in [
+            vec![],
+            vec![CoordValue::Int64(0)],
+            vec![
+                CoordValue::Int64(0),
+                CoordValue::Int64(0),
+                CoordValue::Int64(0),
+            ],
+        ] {
+            assert!(
+                matches!(
+                    extract_cell_bytes(&tile, &bad),
+                    Err(ArrayError::SegmentCorruption { .. })
+                ),
+                "expected arity error for {bad:?}"
+            );
+        }
     }
 
     #[test]
