@@ -94,15 +94,12 @@ impl SegmentWriter {
                 ),
             });
         }
+        let framed_len = checked_framed_len(payload.len())?;
         let offset = self.buf.len() as u64;
-        let framed_len = BlockFraming::encode(payload, &mut self.buf);
+        let written = BlockFraming::encode(payload, &mut self.buf);
+        debug_assert_eq!(written, framed_len as usize);
         self.entries.push(TileEntry::new(
-            tile_id,
-            placement,
-            kind,
-            offset,
-            framed_len as u32,
-            mbr,
+            tile_id, placement, kind, offset, framed_len, mbr,
         ));
         Ok(())
     }
@@ -140,6 +137,15 @@ impl SegmentWriter {
     pub fn header_size(&self) -> usize {
         HEADER_SIZE
     }
+}
+
+fn checked_framed_len(payload_len: usize) -> ArrayResult<u32> {
+    payload_len
+        .checked_add(super::format::framing::FRAMING_OVERHEAD)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| ArrayError::SegmentCorruption {
+            detail: format!("framed tile length exceeds u32::MAX: payload_len={payload_len}"),
+        })
 }
 
 #[cfg(test)]
@@ -345,5 +351,20 @@ mod tests {
             let tile = reader.read_tile(idx).unwrap();
             assert!(matches!(tile, super::super::reader::TilePayload::Sparse(_)));
         }
+    }
+
+    #[test]
+    fn checked_framed_len_rejects_overflow_above_u32_max() {
+        use super::super::format::framing::FRAMING_OVERHEAD;
+        let max_payload = (u32::MAX as usize) - FRAMING_OVERHEAD;
+        assert_eq!(checked_framed_len(max_payload).unwrap(), u32::MAX);
+        assert!(matches!(
+            checked_framed_len(max_payload + 1),
+            Err(ArrayError::SegmentCorruption { .. })
+        ));
+        assert!(matches!(
+            checked_framed_len(usize::MAX),
+            Err(ArrayError::SegmentCorruption { .. })
+        ));
     }
 }
