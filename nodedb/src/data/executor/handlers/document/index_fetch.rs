@@ -404,7 +404,7 @@ impl CoreLoop {
                         skipped += 1;
                         continue;
                     }
-                    let payload = if let Some(narrow) = narrow.as_mut() {
+                    let (payload, retained_bytes) = if let Some(narrow) = narrow.as_mut() {
                         match narrow.narrow_row(doc_id, bytes, &identity_column) {
                             Ok(row) => row,
                             Err(code) => return self.response_error(task, code),
@@ -415,7 +415,7 @@ impl CoreLoop {
                         match super::super::super::strict_format::binary_tuple_to_msgpack(
                             &bytes, schema,
                         ) {
-                            Some(mp) => mp,
+                            Some(mp) => (mp, 0),
                             None => {
                                 return self.response_error(
                                     task,
@@ -429,7 +429,7 @@ impl CoreLoop {
                             }
                         }
                     } else {
-                        bytes
+                        (bytes, 0)
                     };
                     let payload = if sorted && narrow.is_none() {
                         inject_row_identity(&payload, doc_id, &identity_column).into_owned()
@@ -439,7 +439,8 @@ impl CoreLoop {
                     let doc_id = doc_id.to_string();
                     total_bytes = total_bytes
                         .saturating_add(doc_id.len())
-                        .saturating_add(payload.len());
+                        .saturating_add(payload.len())
+                        .saturating_add(retained_bytes);
                     if unbounded
                         && crate::data::executor::handlers::scan_budget::budget_exceeded(
                             total_bytes,
