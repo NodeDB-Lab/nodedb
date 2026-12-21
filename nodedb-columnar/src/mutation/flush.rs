@@ -25,6 +25,11 @@ impl MutationEngine {
         &mut self,
         new_segment_id: u64,
     ) -> Result<MutationResult, ColumnarError> {
+        // Validate segment ID counter before mutating any index or memtable state.
+        let next = self
+            .next_segment_id
+            .checked_add(1)
+            .ok_or(ColumnarError::SegmentIdExhausted)?;
         let row_count = self.memtable_row_counter;
 
         // Remap PK index entries from virtual memtable segment to real segment.
@@ -55,12 +60,6 @@ impl MutationEngine {
         if let Some(stamps) = self.versions.remove(&self.memtable_segment_id) {
             self.versions.insert(new_segment_id, stamps);
         }
-
-        // Advance the segment ID counter with overflow protection.
-        let next = self
-            .next_segment_id
-            .checked_add(1)
-            .ok_or(ColumnarError::SegmentIdExhausted)?;
 
         // Reset memtable tracking.
         self.next_segment_id = next;
@@ -151,5 +150,37 @@ mod tests {
             &[ended],
             "the chain names the segment row"
         );
+    }
+
+    #[test]
+    fn exhausted_segment_id_leaves_memtable_state_intact() {
+        let mut e = engine();
+        e.insert(&[Value::Integer(1)], 1).expect("insert 1");
+        e.insert(&[Value::Integer(2)], 2).expect("insert 2");
+        e.delete(&Value::Integer(1), 3).expect("delete 1");
+        let mem_seg = e.memtable_segment_id();
+        let target_seg = 99;
+        e.next_segment_id = u64::MAX;
+
+        let err = e
+            .on_memtable_flushed(target_seg)
+            .expect_err("must reject exhausted segment id");
+        assert!(matches!(err, ColumnarError::SegmentIdExhausted));
+        assert_eq!(
+            e.pk_index()
+                .get(&encode_pk(&Value::Integer(2)))
+                .map(|l| l.segment_id),
+            Some(mem_seg)
+        );
+        assert!(e.delete_bitmap(mem_seg).is_some_and(|bm| bm.is_deleted(0)));
+        assert!(e.delete_bitmap(target_seg).is_none());
+        assert_eq!(
+            e.sys_from_at(RowLocation {
+                segment_id: mem_seg,
+                row_index: 0,
+            }),
+            Some(1)
+        );
+        assert_eq!(e.memtable_row_counter, 2);
     }
 }

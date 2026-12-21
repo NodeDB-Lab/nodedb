@@ -288,6 +288,13 @@ impl<'a> SegmentReader<'a> {
 
         for (block, block_stat) in col_meta.block_stats.iter().enumerate() {
             let block_row_count = block_stat.row_count;
+            let next_global_row = global_row.checked_add(block_row_count).ok_or_else(|| {
+                ColumnarError::Corruption {
+                    segment_id: None,
+                    reason: "segment row count overflows u32".into(),
+                    offset: None,
+                }
+            })?;
 
             let header_end = cursor
                 .checked_add(4)
@@ -333,7 +340,7 @@ impl<'a> SegmentReader<'a> {
 
             if pred_skip || delete_skip || unselected {
                 append_null_fill(&mut result, block_row_count as usize);
-                global_row += block_row_count;
+                global_row = next_global_row;
                 continue;
             }
 
@@ -354,7 +361,7 @@ impl<'a> SegmentReader<'a> {
                 deletes.apply_to_validity(valid_slice, global_row);
             }
 
-            global_row += block_row_count;
+            global_row = next_global_row;
         }
 
         Ok(result)
@@ -463,5 +470,18 @@ mod tests {
             checked_slice(&[], usize::MAX, 1),
             Err(ColumnarError::Corruption { .. })
         ));
+    }
+
+    #[test]
+    fn read_column_rejects_global_row_overflow() {
+        let segment = two_column_segment(2500);
+        let mut reader = SegmentReader::open(&segment).expect("open");
+        reader.footer.columns[0].block_stats[0].row_count = 1;
+        reader.footer.columns[0].block_stats[1].row_count = u32::MAX;
+        let none = BlockSelection::from_fn(reader.block_count(), |_| false);
+        let err = reader
+            .read_columns_selected(&[0], &none)
+            .expect_err("row count overflow must error");
+        assert!(matches!(err, ColumnarError::Corruption { .. }));
     }
 }
