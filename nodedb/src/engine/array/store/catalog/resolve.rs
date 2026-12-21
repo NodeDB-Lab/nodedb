@@ -13,8 +13,6 @@
 //! rows are read from the decoded tile's columns: no cell is encoded to bytes
 //! and decoded again.
 
-use std::cmp::Reverse;
-
 use nodedb_array::query::ceiling::CeilingParams;
 use nodedb_array::query::region::ArrayRegion;
 use nodedb_array::segment::TilePayload;
@@ -36,6 +34,8 @@ enum VersionSource<'a> {
 
 /// One tile version of a prefix.
 struct PrefixVersion<'a> {
+    segment_id: &'a str,
+    flush_lsn: u64,
     tile_id: TileId,
     source: VersionSource<'a>,
 }
@@ -84,25 +84,37 @@ impl ArrayStore {
             .memtable
             .iter_tile_versions(prefix, i64::MAX)
             .map(|(tile_id, buf)| PrefixVersion {
+                segment_id: "",
+                flush_lsn: 0,
                 tile_id,
                 source: VersionSource::Memtable(buf),
             })
             .collect();
+        let flush_lsns = self.segment_flush_lsns();
         let mut segment_versions = Vec::new();
-        for h in self.segments.values() {
+        for (seg_id, h) in &self.segments {
+            let flush_lsn = flush_lsns.get(seg_id.as_str()).copied().unwrap_or(0);
             let reader = h.reader();
             for item in reader.iter_tile_versions(prefix, i64::MAX)? {
                 let (tile_id, payload) = item?;
                 if let TilePayload::Sparse(tile) = payload {
                     segment_versions.push(PrefixVersion {
+                        segment_id: seg_id.as_str(),
+                        flush_lsn,
                         tile_id,
                         source: VersionSource::Segment(Box::new(tile)),
                     });
                 }
             }
         }
-        // Stable: segments with one system time keep their read order.
-        segment_versions.sort_by_key(|v| Reverse(v.tile_id.system_from_ms));
+        // Newest first: system time, then flush_lsn, then segment id.
+        segment_versions.sort_by(|a, b| {
+            b.tile_id
+                .system_from_ms
+                .cmp(&a.tile_id.system_from_ms)
+                .then_with(|| b.flush_lsn.cmp(&a.flush_lsn))
+                .then_with(|| b.segment_id.cmp(a.segment_id))
+        });
         versions.extend(segment_versions);
         Ok(versions)
     }
