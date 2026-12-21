@@ -465,16 +465,29 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
             // no-op: drain claims reach no plan.
         }
         CatalogEntry::PutArray(stored) => {
-            // An array plan carries its schema and routing prefix. Version 0
-            // evicts every cached plan over the name.
+            // An array plan carries its schema and routing prefix under
+            // `array_version_key`. Version 0 evicts every cached plan for it.
             inv.invalidate(
-                &stored.name,
+                &crate::control::gateway::version_set::array_version_key(
+                    stored.array_id.database_id.as_u64(),
+                    stored.array_id.tenant_id.as_u64(),
+                    &stored.name,
+                ),
                 crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
             );
         }
-        CatalogEntry::DeleteArray { name, .. } => {
+        CatalogEntry::DeleteArray {
+            database_id,
+            tenant_id,
+            name,
+            ..
+        } => {
             inv.invalidate(
-                name,
+                &crate::control::gateway::version_set::array_version_key(
+                    *database_id,
+                    *tenant_id,
+                    name,
+                ),
                 crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
             );
         }
