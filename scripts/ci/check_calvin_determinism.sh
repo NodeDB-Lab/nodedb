@@ -73,7 +73,7 @@ for rel in "${scan_paths[@]}"; do
         lineno="${rest%%:*}"
 
         # Separate Rust test modules are test-only, like inline cfg(test) bodies.
-        [[ "$file" == */tests.rs ]] && continue
+        [[ "$file" == */tests.rs || "$file" == *_tests.rs ]] && continue
 
         # Skip pure comment lines (first non-whitespace is //).
         line_content=$(sed -n "${lineno}p" "$file")

@@ -1,0 +1,312 @@
+use super::*;
+use nodedb_types::QualifiedCollection;
+
+const ROW: Surrogate = Surrogate(77);
+
+fn literal(value: serde_json::Value) -> UpdateValue {
+    UpdateValue::Literal(nodedb_types::json_to_msgpack(&value).expect("encode literal"))
+}
+
+fn assignments() -> Vec<(String, UpdateValue)> {
+    vec![(
+        "account_id".to_string(),
+        literal(serde_json::json!("acc-2")),
+    )]
+}
+
+fn point_delete() -> DocumentOp {
+    DocumentOp::PointDelete {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        surrogate: Some(ROW),
+        pk_bytes: b"e1".to_vec(),
+        returning: None,
+        rls_filters: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        resolved_sum_targets: Vec::new(),
+    }
+}
+
+fn point_update() -> DocumentOp {
+    DocumentOp::PointUpdate {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        surrogate: Some(ROW),
+        pk_bytes: b"e1".to_vec(),
+        updates: assignments(),
+        returning: None,
+        rls_filters: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        resolved_sum_targets: Vec::new(),
+        declared_primary_key: None,
+        valid_time: Default::default(),
+    }
+}
+
+fn point_put() -> DocumentOp {
+    DocumentOp::PointPut {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        value: Vec::new(),
+        surrogate: ROW,
+        pk_bytes: b"e1".to_vec(),
+        returning: None,
+        rls_filters: Vec::new(),
+        resolved_sum_targets: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
+        expected_version: None,
+    }
+}
+
+fn upsert() -> DocumentOp {
+    DocumentOp::Upsert {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        value: Vec::new(),
+        on_conflict_updates: assignments(),
+        surrogate: ROW,
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        returning: None,
+        rls_filters: Vec::new(),
+        resolved_sum_targets: Vec::new(),
+        valid_time: None,
+        on_conflict_valid_time: Default::default(),
+    }
+}
+
+fn point_insert() -> DocumentOp {
+    DocumentOp::PointInsert {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        value: Vec::new(),
+        if_absent: false,
+        surrogate: ROW,
+        returning: None,
+        rls_filters: Vec::new(),
+        resolved_sum_targets: Vec::new(),
+        deferred_sum_targets: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
+    }
+}
+
+/// Every point-shaped write that can land on an EXISTING row names that row
+/// for the resolution — including the two that carry a body, whose body
+/// names only the target the row moves ONTO.
+#[test]
+fn every_point_shape_names_the_stored_row_it_rewrites() {
+    for op in [point_delete(), point_update(), point_put(), upsert()] {
+        let scope = stored_row_scope(&op, None)
+            .unwrap_or_else(|| panic!("a point write must name its stored row: {op:?}"));
+        assert_eq!(scope.collection, "entries");
+        assert_eq!(scope.document_id, "e1");
+        assert_eq!(
+            scope.surrogate, ROW,
+            "the row is addressed by its surrogate, never by the primary-key string"
+        );
+    }
+}
+
+/// An insert's row is new by construction, so there is no stored image to
+/// read and no round trip to spend learning that.
+#[test]
+fn an_insert_names_no_stored_row() {
+    assert!(stored_row_scope(&point_insert(), None).is_none());
+}
+
+/// The assignments travel on the scope, so a write that rewrites the join
+/// column resolves the target it moves the row ONTO as well as the one it
+/// moves it off. An upsert's conflict-branch assignments count for exactly
+/// the same reason.
+#[test]
+fn assignments_that_rewrite_the_join_column_travel_on_the_scope() {
+    for op in [point_update(), upsert()] {
+        let scope = stored_row_scope(&op, None).expect("a point write names its stored row");
+        assert_eq!(
+            scope.updates.len(),
+            1,
+            "the statement's assignments must reach the resolution: {op:?}"
+        );
+        assert_eq!(scope.updates[0].0, "account_id");
+    }
+}
+
+/// A delete and a whole-row put assign nothing: the stored row's own join
+/// value is the whole of what each owes.
+#[test]
+fn the_shapes_without_assignments_carry_none() {
+    for op in [point_delete(), point_put()] {
+        let scope = stored_row_scope(&op, None).expect("a point write names its stored row");
+        assert!(scope.updates.is_empty(), "{op:?}");
+    }
+}
+
+fn body(account: &str, amount: i64) -> Vec<u8> {
+    nodedb_types::json_to_msgpack(&serde_json::json!({
+        "account_id": account,
+        "amount": amount,
+    }))
+    .expect("encode body")
+}
+
+fn upsert_with(value: Vec<u8>, on_conflict_updates: Vec<(String, UpdateValue)>) -> DocumentOp {
+    DocumentOp::Upsert {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        value,
+        on_conflict_updates,
+        surrogate: ROW,
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        returning: None,
+        rls_filters: Vec::new(),
+        resolved_sum_targets: Vec::new(),
+        valid_time: None,
+        on_conflict_valid_time: Default::default(),
+    }
+}
+
+fn excluded(column: &str) -> UpdateValue {
+    UpdateValue::Expr(nodedb_query::expr::SqlExpr::ExcludedColumn(
+        column.to_string(),
+    ))
+}
+
+fn amount_of(image: Option<&serde_json::Value>) -> Option<i64> {
+    image
+        .and_then(|row| row.get("amount"))
+        .and_then(serde_json::Value::as_i64)
+}
+
+/// The conflict branch's post-image takes its value from the SUBMITTED
+/// body. `SET amount = EXCLUDED.amount` is the ordinary way to write the
+/// statement, and evaluating it without that body resolves `EXCLUDED.amount`
+/// to NULL — the fold then reads the post-image's value as zero and debits
+/// the target the row's whole old contribution instead of crediting the
+/// difference.
+#[test]
+fn an_upsert_conflict_branch_folds_the_submitted_body() {
+    let op = upsert_with(
+        body("acc-1", 60),
+        vec![("amount".to_string(), excluded("amount"))],
+    );
+    let scope = stored_row_scope(&op, None).expect("an upsert names its stored row");
+    let stored = serde_json::json!({"account_id": "acc-1", "amount": 25});
+    let images = images_of(
+        &scope,
+        Some(&stored),
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("images");
+
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].0.as_ref(), Some(&stored));
+    assert_eq!(amount_of(images[0].1.as_ref()), Some(60));
+}
+
+/// An upsert with NO conflict assignments merges the submitted body over
+/// the stored row, so a body that raises the value settles the difference
+/// rather than nothing at all.
+#[test]
+fn an_upsert_without_conflict_assignments_merges_the_body() {
+    let op = upsert_with(body("acc-1", 60), Vec::new());
+    let scope = stored_row_scope(&op, None).expect("an upsert names its stored row");
+    let stored = serde_json::json!({"account_id": "acc-1", "amount": 25, "memo": "kept"});
+    let images = images_of(
+        &scope,
+        Some(&stored),
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("images");
+
+    assert_eq!(amount_of(images[0].1.as_ref()), Some(60));
+    assert_eq!(
+        images[0]
+            .1
+            .as_ref()
+            .and_then(|row| row.get("memo"))
+            .and_then(serde_json::Value::as_str),
+        Some("kept"),
+        "a column the body omits survives the merge"
+    );
+}
+
+/// A conflict assignment that rewrites the join column from `EXCLUDED`
+/// moves the row between two targets, and the post-image names the one it
+/// moves ONTO.
+#[test]
+fn an_upsert_conflict_branch_can_move_the_join_key() {
+    let op = upsert_with(
+        body("acc-2", 60),
+        vec![
+            ("account_id".to_string(), excluded("account_id")),
+            ("amount".to_string(), excluded("amount")),
+        ],
+    );
+    let scope = stored_row_scope(&op, None).expect("an upsert names its stored row");
+    let stored = serde_json::json!({"account_id": "acc-1", "amount": 25});
+    let images = images_of(
+        &scope,
+        Some(&stored),
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("images");
+
+    assert_eq!(
+        images[0]
+            .1
+            .as_ref()
+            .and_then(|row| row.get("account_id"))
+            .and_then(serde_json::Value::as_str),
+        Some("acc-2")
+    );
+    assert_eq!(amount_of(images[0].1.as_ref()), Some(60));
+}
+
+/// With no stored row the upsert INSERTS, so its post-image is the
+/// submitted body and it owes the target the row's whole value.
+#[test]
+fn an_upsert_onto_no_row_folds_the_body_as_an_insert() {
+    let op = upsert_with(
+        body("acc-1", 60),
+        vec![("amount".to_string(), excluded("amount"))],
+    );
+    let scope = stored_row_scope(&op, None).expect("an upsert names its stored row");
+    let images = images_of(&scope, None, &nodedb_crs::CrsContext::builtin_only()).expect("images");
+
+    assert_eq!(images.len(), 1);
+    assert!(images[0].0.is_none(), "an insert has no pre-image");
+    assert_eq!(amount_of(images[0].1.as_ref()), Some(60));
+}
+
+/// A whole-row PUT does not share the conflict branch's gap: it carries no
+/// assignments at all, so its post-image is the submitted body and there is
+/// no `EXCLUDED` reference to resolve.
+#[test]
+fn a_put_onto_an_existing_row_folds_the_body_wholesale() {
+    let op = DocumentOp::PointPut {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        value: body("acc-1", 60),
+        surrogate: ROW,
+        pk_bytes: b"e1".to_vec(),
+        returning: None,
+        rls_filters: Vec::new(),
+        resolved_sum_targets: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
+        expected_version: None,
+    };
+
+    let scope = stored_row_scope(&op, None).expect("a put names its stored row");
+    let stored = serde_json::json!({"account_id": "acc-1", "amount": 25});
+    let images = images_of(
+        &scope,
+        Some(&stored),
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("images");
+
+    assert_eq!(images[0].0.as_ref(), Some(&stored));
+    assert_eq!(amount_of(images[0].1.as_ref()), Some(60));
+}

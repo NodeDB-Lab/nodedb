@@ -23,11 +23,5 @@ pub enum CrossShardTxnMode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_is_strict() {
-        assert_eq!(CrossShardTxnMode::default(), CrossShardTxnMode::Strict);
-    }
-}
+#[path = "cross_shard_mode_tests.rs"]
+mod tests;

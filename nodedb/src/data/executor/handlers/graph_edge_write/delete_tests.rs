@@ -1,0 +1,234 @@
+use super::*;
+use crate::bridge::envelope::Status;
+use crate::event::WriteOp;
+use crate::event::bus::create_event_bus_with_capacity;
+use nodedb_types::{RlsWriteCheck, Surrogate};
+
+use super::super::shared::EdgePutParams;
+use super::super::shared::test_support::{affected_count, make_core, make_task_with_lsn};
+
+/// Compiled filters equivalent to a `FOR WRITE` policy on `owner`.
+fn owner_write_check(owner: &str) -> Vec<u8> {
+    let filter = crate::bridge::scan_filter::ScanFilter {
+        field: "owner".into(),
+        op: crate::bridge::scan_filter::FilterOp::Eq,
+        value: nodedb_types::Value::String(owner.into()),
+        clauses: Vec::new(),
+        expr: None,
+    };
+    zerompk::to_msgpack_vec(&vec![filter]).expect("encode policy filter")
+}
+
+/// The stored property map `{"owner": owner}`, as plain MessagePack.
+fn owner_properties(owner: &str) -> Vec<u8> {
+    nodedb_types::json_msgpack::json_to_msgpack(&serde_json::json!({ "owner": owner }))
+        .expect("encode properties")
+}
+
+/// The delete is decided against the edge's STORED property object before
+/// the tombstone is written, so a rejected delete leaves the edge in place.
+#[test]
+fn edge_delete_rejected_by_the_write_policy_leaves_the_edge() {
+    let mut h = make_core();
+    let put_task = make_task_with_lsn(90);
+    assert_eq!(
+        h.core
+            .execute_edge_put(
+                &put_task,
+                EdgePutParams {
+                    tid: 1,
+                    collection: "knows",
+                    src_id: "a",
+                    label: "KNOWS",
+                    dst_id: "b",
+                    edge_id: "",
+                    properties: &owner_properties("alice"),
+                    src_surrogate: Surrogate::new(1),
+                    dst_surrogate: Surrogate::new(2),
+                    valid_from_ms: None,
+                    valid_until_ms: None,
+                },
+            )
+            .status,
+        Status::Ok
+    );
+
+    let check = RlsWriteCheck::Predicate(owner_write_check("mallory"));
+    let del_task = make_task_with_lsn(91);
+    let resp = h.core.execute_edge_delete(
+        &del_task,
+        EdgeDeleteParams {
+            tid: 1,
+            collection: "knows",
+            src_id: "a",
+            label: "KNOWS",
+            dst_id: "b",
+            edge_id: "",
+            src_surrogate: Surrogate::new(1),
+            dst_surrogate: Surrogate::new(2),
+            rls_write_check: &check,
+        },
+    );
+    assert_eq!(resp.status, Status::Error);
+    assert!(
+        h.core
+            .edge_store
+            .get_edge(
+                crate::types::DatabaseId::DEFAULT.as_u64(),
+                TenantId::new(1),
+                "knows",
+                "a",
+                "KNOWS",
+                "b",
+            )
+            .expect("read edge back")
+            .is_some(),
+        "a refused delete must leave the edge present"
+    );
+}
+
+/// …and a policy the stored properties satisfy lets the delete through, and
+/// reports the one edge it removed.
+#[test]
+fn edge_delete_admitted_by_the_write_policy_applies() {
+    let mut h = make_core();
+    let put_task = make_task_with_lsn(92);
+    assert_eq!(
+        h.core
+            .execute_edge_put(
+                &put_task,
+                EdgePutParams {
+                    tid: 1,
+                    collection: "knows",
+                    src_id: "a",
+                    label: "KNOWS",
+                    dst_id: "b",
+                    edge_id: "",
+                    properties: &owner_properties("alice"),
+                    src_surrogate: Surrogate::new(1),
+                    dst_surrogate: Surrogate::new(2),
+                    valid_from_ms: None,
+                    valid_until_ms: None,
+                },
+            )
+            .status,
+        Status::Ok
+    );
+
+    let check = RlsWriteCheck::Predicate(owner_write_check("alice"));
+    let del_task = make_task_with_lsn(93);
+    let resp = h.core.execute_edge_delete(
+        &del_task,
+        EdgeDeleteParams {
+            tid: 1,
+            collection: "knows",
+            src_id: "a",
+            label: "KNOWS",
+            dst_id: "b",
+            edge_id: "",
+            src_surrogate: Surrogate::new(1),
+            dst_surrogate: Surrogate::new(2),
+            rls_write_check: &check,
+        },
+    );
+    assert_eq!(resp.status, Status::Ok);
+    assert_eq!(affected_count(&resp), 1, "the live edge was removed");
+}
+
+/// Deleting an edge that was never written affects nothing.
+#[test]
+fn edge_delete_of_an_absent_edge_reports_zero_affected() {
+    let mut h = make_core();
+    let no_policy = RlsWriteCheck::NoPolicyApplies;
+    let del_task = make_task_with_lsn(94);
+    let resp = h.core.execute_edge_delete(
+        &del_task,
+        EdgeDeleteParams {
+            tid: 1,
+            collection: "knows",
+            src_id: "ghost-a",
+            label: "KNOWS",
+            dst_id: "ghost-b",
+            edge_id: "",
+            src_surrogate: Surrogate::new(3),
+            dst_surrogate: Surrogate::new(4),
+            rls_write_check: &no_policy,
+        },
+    );
+    assert_eq!(resp.status, Status::Ok);
+    assert_eq!(
+        affected_count(&resp),
+        0,
+        "there was never an edge to remove"
+    );
+}
+
+#[test]
+fn edge_delete_emits_cdc_delete_on_its_collection() {
+    let (mut producers, mut consumers) = create_event_bus_with_capacity(1, 64);
+    let mut h = make_core();
+    h.core
+        .set_event_producer(producers.pop().expect("producer"));
+
+    // Seed the edge so the delete has something to remove.
+    let put_task = make_task_with_lsn(80);
+    assert_eq!(
+        h.core
+            .execute_edge_put(
+                &put_task,
+                EdgePutParams {
+                    tid: 1,
+                    collection: "knows",
+                    src_id: "a",
+                    label: "KNOWS",
+                    dst_id: "b",
+                    edge_id: "",
+                    properties: b"",
+                    src_surrogate: Surrogate::new(1),
+                    dst_surrogate: Surrogate::new(2),
+                    valid_from_ms: None,
+                    valid_until_ms: None,
+                },
+            )
+            .status,
+        Status::Ok
+    );
+    let _ = consumers[0].try_recv(); // drain the put event
+
+    let del_task = make_task_with_lsn(81);
+    // This test exercises CDC emission on delete, not the RLS write gate,
+    // so it carries no policy — mirrors the old empty-slice "admits
+    // everything" convention.
+    let no_policy = RlsWriteCheck::NoPolicyApplies;
+    let resp = h.core.execute_edge_delete(
+        &del_task,
+        EdgeDeleteParams {
+            tid: 1,
+            collection: "knows",
+            src_id: "a",
+            label: "KNOWS",
+            dst_id: "b",
+            edge_id: "",
+            src_surrogate: Surrogate::new(1),
+            dst_surrogate: Surrogate::new(2),
+            rls_write_check: &no_policy,
+        },
+    );
+    assert_eq!(resp.status, Status::Ok);
+    assert_eq!(affected_count(&resp), 1);
+
+    let event = consumers[0]
+        .try_recv()
+        .expect("edge delete must emit a CDC WriteEvent");
+    assert_eq!(event.collection.as_ref(), "knows");
+    assert_eq!(
+        event.row_id.as_str(),
+        crate::event::graph_cdc::edge_row_id("a", "KNOWS", "b").as_str()
+    );
+    assert_eq!(event.op, WriteOp::Delete);
+    let crate::event::types::RowId::Edge(edge) = &event.row_id else {
+        panic!("an edge delete names an edge row");
+    };
+    assert_eq!(edge.src_surrogate(), Surrogate::new(1));
+    assert_eq!(edge.dst_surrogate(), Surrogate::new(2));
+}

@@ -22,13 +22,5 @@ pub(super) fn trigger_identity(tenant_id: TenantId) -> AuthenticatedIdentity {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn trigger_identity_is_superuser() {
-        let id = trigger_identity(TenantId::new(5));
-        assert!(id.is_superuser());
-        assert_eq!(id.tenant_id, TenantId::new(5));
-    }
-}
+#[path = "identity_tests.rs"]
+mod tests;

@@ -472,27 +472,5 @@ fn parse_drop_index<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn routed(sql: &str) -> Option<String> {
-        parse_drop_index(sql, &sql.to_uppercase(), DatabaseId::DEFAULT)
-            .map(|request| request.index_name.to_string())
-    }
-
-    #[test]
-    fn drop_index_with_an_empty_tail_or_on_collection_takes_the_router_path() {
-        assert_eq!(routed("DROP INDEX x").as_deref(), Some("x"));
-        assert_eq!(routed("DROP INDEX x;").as_deref(), Some("x"));
-        assert_eq!(routed("DROP INDEX IF EXISTS x ON t").as_deref(), Some("x"));
-        assert_eq!(routed("DROP INDEX x ON t;").as_deref(), Some("x"));
-    }
-
-    #[test]
-    fn drop_index_with_any_other_tail_goes_to_the_sql_planner() {
-        assert_eq!(routed("DROP INDEX x CASCADE"), None);
-        assert_eq!(routed("DROP INDEX x RESTRICT"), None);
-        assert_eq!(routed("DROP INDEX x ON t CASCADE"), None);
-        assert_eq!(routed("DROP INDEX x FOR SYSTEM_TIME AS OF 5"), None);
-    }
-}
+#[path = "string_introspection_tests.rs"]
+mod tests;
