@@ -768,3 +768,31 @@ fn a_float_group_partial_carries_the_typed_key() {
         ]
     );
 }
+
+#[test]
+fn aggregate_out_of_range_group_by_dim_errors() {
+    let mut h = Harness::new();
+    let s = schema_2d_f64("t6_bad_dim");
+    let aid = ArrayId::new(TenantId::new(1), "t6_bad_dim");
+    h.open(&aid, &s, 0xAD);
+    h.put(&aid, vec![cell(0, 0, 1.0)], 1);
+
+    let r = h.send(ArrayOp::Aggregate {
+        array_id: aid,
+        attr_idx: 0,
+        reducer: ArrayReducer::Sum,
+        group_by_dim: 2,
+        cell_filter: None,
+        return_partial: false,
+        shard_bucket: None,
+        system_time: nodedb_types::SystemTimeScope::Current,
+        valid_at_ms: None,
+        region_msgpack: Vec::new(),
+        physical: false,
+    });
+    assert_eq!(r.status, Status::Error);
+    assert!(matches!(
+        r.error_code.as_deref(),
+        Some(ErrorCode::Internal { detail }) if detail.contains("group_by_dim 2 of 2 dims")
+    ));
+}
