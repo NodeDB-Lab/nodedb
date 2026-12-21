@@ -439,7 +439,14 @@ pub async fn fetch_old_row(
     )
     .await?;
 
-    if resp.payload.is_empty() {
+    if resp.status == crate::bridge::envelope::Status::Error {
+        let msg = String::from_utf8_lossy(resp.payload.as_ref());
+        let sep = if msg.is_empty() { "" } else { ": " };
+        return Err(crate::Error::PlanError {
+            detail: format!("OLD-row read failed for collection '{collection}'{sep}{msg}"),
+        });
+    }
+    if resp.status == crate::bridge::envelope::Status::NotFound || resp.payload.is_empty() {
         return Ok(HashMap::new());
     }
 
