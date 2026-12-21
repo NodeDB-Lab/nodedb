@@ -218,3 +218,45 @@ fn clearing_a_tenant_limit_with_no_live_permits_drops_the_entry() {
     assert_eq!(reg.tenant_live_connections(db(5), tenant(8)), None);
     assert!(reg.try_acquire_tenant(db(5), tenant(8)).unwrap().is_none());
 }
+
+#[test]
+fn concurrent_acquire_during_shrink_never_exceeds_new_cap() {
+    use std::sync::{Arc, Barrier};
+
+    for _ in 0..32 {
+        let reg = Arc::new(AdmissionRegistry::new());
+        reg.set_database_limit(db(11), 8);
+        let mut held: Vec<_> = (0..8)
+            .map(|_| reg.try_acquire_database(db(11)).unwrap().unwrap())
+            .collect();
+        reg.set_database_limit(db(11), 2);
+        // Drop 6 permits -> live count drops from 8 to 2 (zero free slots under cap 2).
+        held.truncate(2);
+
+        let barrier = Arc::new(Barrier::new(9));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let reg = Arc::clone(&reg);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                reg.try_acquire_database(db(11)).ok().flatten()
+            }));
+        }
+        barrier.wait();
+        let acquired: Vec<_> = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect();
+        assert!(
+            acquired.is_empty(),
+            "no connection may acquire above shrunk cap of 2"
+        );
+        assert_eq!(reg.database_live_connections(db(11)), Some(2));
+        // Drop one of the two held permits -> exactly one slot opens.
+        held.truncate(1);
+        let extra = reg.try_acquire_database(db(11)).unwrap();
+        assert!(extra.is_some());
+        assert!(reg.try_acquire_database(db(11)).is_err());
+    }
+}
