@@ -160,8 +160,9 @@ impl SharedState {
     /// Returns the report and the highest seq the log holds in that range.
     /// The scan holds one catalog or WAL entry at a time, plus a copy of the bounded buffer.
     /// It ends at the seq the tail hash belongs to, so a later record changes nothing.
-    /// While entries live only in the WAL, the flush gate stays held, so no truncation moves them.
-    /// That is only during a catalog outage, when flushes fail anyway.
+    /// The flush gate stays held during the scan so neither retention pruning
+    /// nor WAL truncation moves entries between snapshotting the buffer and
+    /// reading the catalog.
     pub fn verify_audit_chain(
         &self,
         from_seq: u64,
@@ -169,7 +170,7 @@ impl SharedState {
     ) -> crate::Result<(ChainReport, Option<u64>)> {
         crate::control::security::audit::log_commit::hand_off_worker(|| {
             let control = self.lock_audit().flush_control();
-            let gate = control.serialize();
+            let _gate = control.serialize();
             let (buffered, wal_only, last_seq, tail_hash) = {
                 let log = self.lock_audit();
                 (
@@ -179,7 +180,8 @@ impl SharedState {
                     log.last_hash().to_string(),
                 )
             };
-            let _gate = wal_only.is_some().then_some(gate);
+
+            crate::fail_point!("audit::verify::after_snapshot");
 
             let mut feed = ChainFeed {
                 verifier: ChainVerifier::new(from_seq, to_seq, &tail_hash),
