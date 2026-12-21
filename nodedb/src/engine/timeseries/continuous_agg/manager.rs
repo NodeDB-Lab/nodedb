@@ -345,14 +345,9 @@ impl ContinuousAggregateManager {
 
     // -- Schema invalidation --
 
-    /// Reset every aggregate that depends on `source`, directly or through a
-    /// chain, to its freshly-registered state: no buckets, no folded
-    /// partitions, and unloaded. The definitions stay registered and active.
-    /// The maintenance tick reloads the root's image from disk and folds
-    /// every partition the image does not name. This is what a `TRUNCATE`
-    /// of the source, a clear-then-install, and a truncate undo owe their
-    /// aggregates.
-    pub fn reset_for_source(&mut self, database_id: u64, tenant_id: u64, source: &str) {
+    /// Every registered aggregate depending on `source`, directly or through a
+    /// chain. Accepts either a bare catalog name or a database-qualified root.
+    fn dependents_of(&self, database_id: u64, tenant_id: u64, source: &str) -> Vec<String> {
         let bare = super::fold::source_name(database_id, source);
         let mut pending: Vec<String> = self
             .dependencies
@@ -360,6 +355,7 @@ impl ContinuousAggregateManager {
             .cloned()
             .unwrap_or_default();
         let mut seen = HashSet::new();
+        let mut out = Vec::new();
         while let Some(name) = pending.pop() {
             if !seen.insert(name.clone()) {
                 continue;
@@ -368,6 +364,24 @@ impl ContinuousAggregateManager {
             if !self.definitions.contains_key(&key) {
                 continue;
             }
+            out.push(name.clone());
+            if let Some(downstream) = self.dependencies.get(&(database_id, tenant_id, name)) {
+                pending.extend(downstream.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Reset every aggregate that depends on `source`, directly or through a
+    /// chain, to its freshly-registered state: no buckets, no folded
+    /// partitions, and unloaded. The definitions stay registered and active.
+    /// The maintenance tick reloads the root's image from disk and folds
+    /// every partition the image does not name. This is what a `TRUNCATE`
+    /// of the source, a clear-then-install, and a truncate undo owe their
+    /// aggregates.
+    pub fn reset_for_source(&mut self, database_id: u64, tenant_id: u64, source: &str) {
+        for name in self.dependents_of(database_id, tenant_id, source) {
+            let key = (database_id, tenant_id, name);
             // Every row the cuts named is gone: pending cuts complete with
             // nothing left to fold, and parked rows go with the source.
             let cut = self.cuts.remove(&key).map(|mut state| {
@@ -385,9 +399,6 @@ impl ContinuousAggregateManager {
                 .insert(key.clone(), WatermarkState::default());
             self.materialized.insert(key.clone(), Buckets::default());
             self.folded.insert(key, HashSet::new());
-            if let Some(downstream) = self.dependencies.get(&(database_id, tenant_id, name)) {
-                pending.extend(downstream.iter().cloned());
-            }
         }
         let root = (database_id, tenant_id, source.to_string());
         if let Some(orphans) = self.orphan_cuts.get_mut(&root) {
@@ -401,16 +412,11 @@ impl ContinuousAggregateManager {
         self.dirty_images.insert(root);
     }
 
-    /// Mark aggregates as stale after source schema change.
+    /// Mark every aggregate that depends on `source`, directly or through a
+    /// chain, as stale after a source schema change.
     pub fn invalidate_for_source(&mut self, database_id: u64, tenant_id: u64, source: &str) {
-        if let Some(agg_names) = self
-            .dependencies
-            .get(&(database_id, tenant_id, source.to_string()))
-            .cloned()
-        {
-            for name in &agg_names {
-                self.invalidate(database_id, tenant_id, name);
-            }
+        for name in self.dependents_of(database_id, tenant_id, source) {
+            self.invalidate(database_id, tenant_id, &name);
         }
     }
 
