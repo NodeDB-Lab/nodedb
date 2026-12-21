@@ -181,6 +181,11 @@ impl ShuffleFanoutSink {
     /// reaches the row threshold. Bounded memory: the chunk is exploded once and
     /// only the residual per-part buffers are held.
     async fn route_chunk(&mut self, payload: Vec<u8>) -> crate::Result<()> {
+        if self.num_parts == 0 {
+            return Err(crate::Error::Internal {
+                detail: "shuffle fanout: num_parts must be greater than zero".into(),
+            });
+        }
         // Normalize storage `{id, data:<value>}` scan wrappers → flat relational
         // rows BEFORE hashing/staging — the same canonical boundary the broadcast
         // path applies (`flatten_rows_in_context` under the plan's row shape).
@@ -192,9 +197,8 @@ impl ShuffleFanoutSink {
         let flat = flatten_rows_in_context(&payload, self.row_context)?;
         let rows = explode_row_array(&flat)?;
         for row in rows {
-            let part = (nodedb_query::partition_hash(row, &self.keys)
-                .map_err(crate::Error::from)?
-                % self.num_parts as u64) as u32;
+            let hash = nodedb_query::partition_hash(row, &self.keys).map_err(crate::Error::from)?;
+            let part = select_part(hash, self.num_parts)?;
             // Push into the part buffer, then drop the borrow before any flush so
             // the `&mut self` flush call below does not alias the `state` borrow.
             let needs_flush = {
@@ -407,6 +411,16 @@ impl ShuffleFanoutSink {
     }
 }
 
+/// Map a row hash onto `0..num_parts`, refusing `num_parts == 0`.
+fn select_part(hash: u64, num_parts: u32) -> crate::Result<u32> {
+    if num_parts == 0 {
+        return Err(crate::Error::Internal {
+            detail: "shuffle fanout: num_parts must be greater than zero".into(),
+        });
+    }
+    Ok((hash % num_parts as u64) as u32)
+}
+
 /// `ChunkSink` is implemented on `&mut ShuffleFanoutSink` (not the owned value)
 /// so the producer hook RETAINS ownership of the sink across the streaming call:
 /// `execute_plan_streaming` consumes the `&mut` borrow, and once it returns the
@@ -434,5 +448,16 @@ impl nodedb_cluster::ChunkSink for &mut ShuffleFanoutSink {
             .map_err(|e| nodedb_cluster::ClusterError::Storage {
                 detail: format!("shuffle fanout route: {e}"),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_part_rejects_zero_parts() {
+        assert!(select_part(42, 0).is_err());
+        assert_eq!(select_part(42, 4).unwrap(), 2);
     }
 }
