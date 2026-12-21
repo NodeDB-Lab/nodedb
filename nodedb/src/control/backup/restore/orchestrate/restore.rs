@@ -328,14 +328,5 @@ fn restore_id_of(envelope_bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::restore_id_of;
-
-    #[test]
-    fn one_envelope_has_one_nonzero_restore_id() {
-        let a = restore_id_of(b"envelope a");
-        assert_eq!(a, restore_id_of(b"envelope a"));
-        assert_ne!(a, restore_id_of(b"envelope b"));
-        assert_ne!(restore_id_of(b""), 0);
-    }
-}
+#[path = "restore_tests.rs"]
+mod tests;

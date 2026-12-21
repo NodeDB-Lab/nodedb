@@ -56,12 +56,5 @@ async fn storage_round(state: &SharedState, aggregator: &mut StorageAggregator) 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_period_is_the_configured_interval() {
-        assert_eq!(storage_sample_period(30_000), Duration::from_secs(30));
-        assert_eq!(storage_sample_period(0), Duration::from_millis(1));
-    }
-}
+#[path = "storage_bytes_tests.rs"]
+mod tests;

@@ -398,12 +398,5 @@ fn decode_count_field(payload: &[u8], key: &str) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::broadcast_call_count;
-
-    #[test]
-    fn call_count_readable() {
-        let before = broadcast_call_count();
-        assert!(before < u64::MAX);
-    }
-}
+#[path = "broadcast_tests.rs"]
+mod tests;

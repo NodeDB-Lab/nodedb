@@ -1,0 +1,60 @@
+use super::super::super::command_tag::render;
+use super::*;
+use crate::bridge::envelope::PhysicalPlan;
+use crate::control::server::response_shape::types::{payload_to_dml_outcome, staged_dml_outcome};
+use crate::control::server::shared::sql::staging_predicates::StagedTagKind;
+use nodedb_physical::physical_plan::KvOp;
+use nodedb_types::{DatabaseId, QualifiedCollection};
+
+#[test]
+fn an_empty_payload_is_an_empty_result_set() {
+    let response =
+        multirow_payload_to_response(&[], RowContext::Flat).expect("an empty payload encodes");
+    assert!(matches!(response, Response::Query(_)));
+}
+
+/// The folded Calvin upsert tag renders as the SQL `UPSERT` command.
+#[test]
+fn foldable_tag_still_matches_operation() {
+    use crate::control::server::response_shape::calvin_fold::calvin_tag_for_plan;
+
+    let plan = PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "items"),
+        key: Vec::new(),
+        value: Vec::new(),
+        ttl_ms: 0,
+        surrogate: nodedb_types::Surrogate::new(1),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+        provenance: None,
+    });
+    let outcome = calvin_tag_for_plan(&plan).expect("an upsert folds without a round-trip");
+    let tag: pgwire::messages::response::CommandComplete = render(outcome).into();
+    assert_eq!(tag.tag, "UPSERT 1");
+}
+
+/// A staged `TRUNCATE` renders the same bare tag autocommit does.
+#[test]
+fn staged_truncate_renders_a_bare_tag() {
+    let outcome = staged_dml_outcome(StagedTagKind::Truncate, 0);
+    let tag: pgwire::messages::response::CommandComplete =
+        crate::control::server::pgwire::command_tag::render(outcome).into();
+    assert_eq!(tag.tag, "TRUNCATE");
+}
+
+/// `DmlResultByOp` renders the verb the handler reported.
+#[test]
+fn dml_result_by_op_renders_the_reported_verb() {
+    let update = nodedb_types::json_to_msgpack(&serde_json::json!({
+        "affected": 1,
+        "op": "update"
+    }))
+    .expect("encode payload");
+    let outcome = payload_to_dml_outcome(&update, PlanKind::DmlResultByOp)
+        .expect("update tag")
+        .expect("count-bearing");
+    let tag: pgwire::messages::response::CommandComplete = render(outcome).into();
+    assert_eq!(tag.tag, "UPDATE 1");
+}

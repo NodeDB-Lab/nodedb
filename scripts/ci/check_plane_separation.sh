@@ -92,6 +92,9 @@ for i in "${!rule_labels[@]}"; do
             lineno="${rest%%:*}"
             checked=$((checked + 1))
 
+            # Separate Rust test modules are test-only, like inline cfg(test) bodies.
+            [[ "$file" == */tests.rs || "$file" == *_tests.rs ]] && continue
+
             # Skip pure comment lines (first non-whitespace is // or *).
             line_content=$(sed -n "${lineno}p" "$file")
             stripped="${line_content#"${line_content%%[![:space:]]*}"}"

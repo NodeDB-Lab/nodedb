@@ -270,6 +270,8 @@ def workspace_sources():
         if src.is_dir() and is_first_party_source_path(src)
         for path in src.rglob("*.rs")
         if is_first_party_source_path(path)
+        and path.name != "tests.rs"
+        and not path.name.endswith("_tests.rs")
     )
 
 

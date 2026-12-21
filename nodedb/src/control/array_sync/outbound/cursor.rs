@@ -28,24 +28,5 @@ pub fn mark_sent(map: &SubscriberMap, session_id: &str, array_name: &str, op_hlc
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nodedb_array::sync::replica_id::ReplicaId;
-
-    fn hlc(ms: u64) -> Hlc {
-        Hlc::new(ms, 0, ReplicaId::new(1)).unwrap()
-    }
-
-    #[test]
-    fn should_send_above_watermark() {
-        assert!(should_send(hlc(10), Hlc::ZERO));
-        assert!(should_send(hlc(20), hlc(10)));
-    }
-
-    #[test]
-    fn should_not_send_at_or_below_watermark() {
-        assert!(!should_send(hlc(10), hlc(10)));
-        assert!(!should_send(hlc(5), hlc(10)));
-        assert!(!should_send(Hlc::ZERO, Hlc::ZERO));
-    }
-}
+#[path = "cursor_tests.rs"]
+mod tests;

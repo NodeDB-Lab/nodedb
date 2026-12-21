@@ -1,0 +1,178 @@
+use super::*;
+use crate::bridge::envelope::Status;
+use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+use crate::data::executor::doc_format;
+use crate::engine::document::store::CollectionConfig;
+use crate::types::{DatabaseId, TenantId};
+use nodedb_physical::physical_plan::PeriodLockConfig;
+use nodedb_types::{StorageKey, Surrogate};
+
+const TID: u64 = 1;
+const COLLECTION: &str = "journal";
+
+fn seed(core: &mut CoreLoop, database_id: u64, surrogate: u32, row: serde_json::Value) {
+    core.sparse
+        .put(
+            database_id,
+            TID,
+            COLLECTION,
+            &StorageKey::for_surrogate(Surrogate(surrogate)),
+            &doc_format::encode_to_msgpack(&row),
+            core.bitemporal_ordinal(),
+        )
+        .expect("seed row");
+}
+
+/// A closed period holds one matched row. The refusal code claims
+/// nothing applied, so no matched row can be removed, including the rows
+/// the lock does not hold.
+#[test]
+fn a_period_lock_on_any_matched_row_removes_no_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    let task = make_default_task();
+    let database_id = task.request.database_id.as_u64();
+    let mut config = CollectionConfig::new(COLLECTION);
+    config.enforcement.period_lock = Some(PeriodLockConfig {
+        period_column: "fiscal_period".into(),
+        ref_table: "fiscal_periods".into(),
+        ref_pk: "period_key".into(),
+        status_column: "status".into(),
+        allowed_statuses: vec!["OPEN".into()],
+    });
+    core.doc_configs.insert(
+        (
+            DatabaseId::new(database_id),
+            TenantId::new(TID),
+            COLLECTION.to_string(),
+        ),
+        config,
+    );
+    seed(&mut core, database_id, 1, serde_json::json!({"amount": 1}));
+    // No reference row resolves this period, so the lock refuses it.
+    seed(
+        &mut core,
+        database_id,
+        2,
+        serde_json::json!({"amount": 2, "fiscal_period": "2026-01"}),
+    );
+    seed(&mut core, database_id, 3, serde_json::json!({"amount": 3}));
+
+    let response = core.execute_bulk_delete(
+        &task,
+        TID,
+        BulkDeleteParams {
+            collection: COLLECTION,
+            filter_bytes: &[],
+            returning: None,
+            rls_filters: &[],
+            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: &[],
+            ollp: OllpPrediction {
+                surrogates: None,
+                edges: None,
+            },
+            declared_primary_key: None,
+        },
+        None,
+    );
+
+    assert_eq!(response.status, Status::Error);
+    assert!(
+        matches!(
+            response.error_code.as_deref(),
+            Some(ErrorCode::PeriodLocked { .. })
+        ),
+        "got {:?}",
+        response.error_code
+    );
+    for surrogate in [1, 2, 3] {
+        let stored = core
+            .sparse
+            .get(
+                database_id,
+                TID,
+                COLLECTION,
+                &StorageKey::for_surrogate(Surrogate(surrogate)),
+            )
+            .expect("read row");
+        assert!(stored.is_some(), "row {surrogate} must remain");
+    }
+}
+
+fn delete_all(core: &mut CoreLoop, task: &ExecutionTask) -> Response {
+    core.execute_bulk_delete(
+        task,
+        TID,
+        BulkDeleteParams {
+            collection: COLLECTION,
+            filter_bytes: &[],
+            returning: None,
+            rls_filters: &[],
+            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: &[],
+            ollp: OllpPrediction {
+                surrogates: None,
+                edges: None,
+            },
+            declared_primary_key: None,
+        },
+        None,
+    )
+}
+
+/// Append-only and legal hold refuse a predicate delete as they refuse a
+/// point delete, and no matched row is removed.
+#[test]
+fn append_only_and_legal_hold_refuse_a_predicate_delete() {
+    for legal_hold in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let database_id = task.request.database_id.as_u64();
+        let mut config = CollectionConfig::new(COLLECTION);
+        if legal_hold {
+            config.enforcement.has_legal_hold = true;
+        } else {
+            config.enforcement.append_only = true;
+        }
+        core.doc_configs.insert(
+            (
+                DatabaseId::new(database_id),
+                TenantId::new(TID),
+                COLLECTION.to_string(),
+            ),
+            config,
+        );
+        seed(&mut core, database_id, 1, serde_json::json!({"amount": 1}));
+        seed(&mut core, database_id, 2, serde_json::json!({"amount": 2}));
+
+        let response = delete_all(&mut core, &task);
+
+        assert_eq!(response.status, Status::Error);
+        let expected = if legal_hold {
+            matches!(
+                response.error_code.as_deref(),
+                Some(ErrorCode::LegalHoldActive { .. })
+            )
+        } else {
+            matches!(
+                response.error_code.as_deref(),
+                Some(ErrorCode::AppendOnlyViolation { .. })
+            )
+        };
+        assert!(expected, "got {:?}", response.error_code);
+        for surrogate in [1, 2] {
+            let stored = core
+                .sparse
+                .get(
+                    database_id,
+                    TID,
+                    COLLECTION,
+                    &StorageKey::for_surrogate(Surrogate(surrogate)),
+                )
+                .expect("read row");
+            assert!(stored.is_some(), "row {surrogate} must remain");
+        }
+    }
+}

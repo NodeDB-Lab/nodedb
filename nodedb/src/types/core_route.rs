@@ -17,13 +17,5 @@ pub fn core_for_vshard(vshard: VShardId, num_cores: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vshards_spread_round_robin() {
-        assert_eq!(core_for_vshard(VShardId::new(0), 4), 0);
-        assert_eq!(core_for_vshard(VShardId::new(5), 4), 1);
-        assert_eq!(core_for_vshard(VShardId::new(7), 0), 0);
-    }
-}
+#[path = "core_route_tests.rs"]
+mod tests;
