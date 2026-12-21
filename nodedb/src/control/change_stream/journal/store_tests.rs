@@ -145,3 +145,31 @@ fn staged_rows_count_once_their_floor_covers_them() {
         .expect("read");
     assert!(read.changes.is_empty());
 }
+
+#[test]
+fn load_drops_rows_for_partition_without_feed_record() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let journal = ChangeJournal::open(dir.path(), 64).expect("open");
+    let orphan = ChangePartition(99);
+    let staged = [event_at(1, 1)];
+    journal
+        .spill(orphan, staged.iter().map(JournalRow::of_sequenced))
+        .expect("spill orphan");
+    assert!(journal.load(16).expect("load").is_empty());
+    let read = journal
+        .read(orphan, CdcOffset::ZERO, CdcOffset::whole_index(1), None, 16)
+        .expect("read orphan");
+    assert!(read.changes.is_empty());
+}
+
+#[test]
+fn read_with_zero_limit_returns_no_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let journal = ChangeJournal::open(dir.path(), 64).expect("open");
+    persist(&journal, 0, 2, &[event(1), event(2)]);
+    let read = journal
+        .read(GROUP, CdcOffset::ZERO, CdcOffset::whole_index(2), None, 0)
+        .expect("read limit 0");
+    assert!(read.changes.is_empty());
+    assert_eq!(read.scanned_through, CdcOffset::ZERO);
+}

@@ -256,9 +256,8 @@ impl ChangeStream {
         )
     }
 
-    pub fn unsubscribe(&self) {
-        self.active_subscriptions.fetch_sub(1, Ordering::Relaxed);
-    }
+    /// No-op: `Subscription::drop` decrements the active subscriber count.
+    pub fn unsubscribe(&self) {}
 
     /// Publish `events` as the data-group entry `(group_id, log_index)`,
     /// the way a replica's apply stages the entry's changes and its apply

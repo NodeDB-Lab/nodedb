@@ -364,3 +364,14 @@ fn cdc_query_changes_scopes_the_requested_tenant_before_limit() {
     assert_eq!(a_events[0].tenant_id, TenantId::new(TENANT_A));
     assert_eq!(a_events[0].document_id.as_str(), "l_a");
 }
+
+#[test]
+fn unsubscribe_does_not_double_decrement_with_drop() {
+    let stream = ChangeStream::new(16);
+    let sub = stream.subscribe(None, None);
+    assert_eq!(stream.subscriber_count(), 1);
+    stream.unsubscribe();
+    assert_eq!(stream.subscriber_count(), 1);
+    drop(sub);
+    assert_eq!(stream.subscriber_count(), 0);
+}
