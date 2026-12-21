@@ -319,6 +319,9 @@ fn make_polygon(function: &'static str, args: &[Value]) -> Result<Value, EvalErr
             ) else {
                 return Err(bad("holds a vertex without two numbers"));
             };
+            if !x.is_finite() || !y.is_finite() {
+                return Err(bad("holds a vertex with non-finite coordinates"));
+            }
             ring.push([x, y]);
         }
         if ring.len() < 4 {
@@ -688,5 +691,39 @@ mod tests {
     #[test]
     fn unknown_name_falls_through() {
         assert_eq!(eval("st_x", &[]), None);
+    }
+
+    #[test]
+    fn make_polygon_rejects_non_finite_coordinates() {
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let ring_x = Value::Array(vec![
+                Value::Array(vec![Value::Float(bad_val), Value::Float(0.0)]),
+                Value::Array(vec![Value::Float(1.0), Value::Float(0.0)]),
+                Value::Array(vec![Value::Float(1.0), Value::Float(1.0)]),
+                Value::Array(vec![Value::Float(bad_val), Value::Float(0.0)]),
+            ]);
+            assert!(matches!(
+                eval("st_makepolygon", &[ring_x]),
+                Some(Err(EvalError::ArgumentValue {
+                    function: "st_makepolygon",
+                    position: 1,
+                    ..
+                }))
+            ));
+            let ring_y = Value::Array(vec![
+                Value::Array(vec![Value::Float(0.0), Value::Float(0.0)]),
+                Value::Array(vec![Value::Float(1.0), Value::Float(bad_val)]),
+                Value::Array(vec![Value::Float(1.0), Value::Float(1.0)]),
+                Value::Array(vec![Value::Float(0.0), Value::Float(0.0)]),
+            ]);
+            assert!(matches!(
+                eval("st_makepolygon", &[ring_y]),
+                Some(Err(EvalError::ArgumentValue {
+                    function: "st_makepolygon",
+                    position: 1,
+                    ..
+                }))
+            ));
+        }
     }
 }
