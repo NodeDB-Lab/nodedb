@@ -160,8 +160,13 @@ fn plan_merge_source(factor: &ast::TableFactor, catalog: &dyn SqlCatalog) -> Res
             lateral: _,
             subquery,
             alias,
-            sample: _,
+            sample,
         } => {
+            if sample.is_some() {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: "MERGE USING does not support TABLESAMPLE on a derived subquery".into(),
+                });
+            }
             use crate::functions::registry::FunctionRegistry;
             let alias_name = alias
                 .as_ref()
@@ -337,5 +342,30 @@ fn extract_table_factor_name_alias(factor: &ast::TableFactor) -> Result<(String,
         other => Err(SqlError::Unsupported {
             detail: format!("MERGE target must be a plain table name, not: {other}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::statement::parse_sql;
+    use crate::valid_time::test_catalog::Catalog;
+
+    #[test]
+    fn merge_using_derived_rejects_tablesample() {
+        let stmts = parse_sql(
+            "MERGE INTO t USING (SELECT id FROM s) AS src TABLESAMPLE SYSTEM (10) \
+             ON t.id = src.id WHEN MATCHED THEN DELETE",
+        )
+        .expect("parse merge");
+        let ast::Statement::Merge(merge) = &stmts[0] else {
+            panic!("expected MERGE statement");
+        };
+        let err =
+            plan_merge_source(&merge.source, &Catalog(vec![])).expect_err("must reject sample");
+        assert!(
+            matches!(err, SqlError::FeatureNotSupported { ref detail } if detail.contains("TABLESAMPLE")),
+            "unexpected error: {err:?}"
+        );
     }
 }

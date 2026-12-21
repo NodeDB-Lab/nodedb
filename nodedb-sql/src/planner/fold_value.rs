@@ -50,7 +50,7 @@ pub(crate) fn ndb_to_sql_value(v: Value) -> SqlValue {
         Value::NaiveDateTime(dt) => SqlValue::Timestamp(dt),
         Value::Uuid(u) => SqlValue::Uuid(u),
         Value::Ulid(s) | Value::Regex(s) => SqlValue::String(s),
-        Value::Duration(d) => SqlValue::String(d.to_human()),
+        Value::Duration(d) => SqlValue::Duration(d),
         Value::Decimal(d) => SqlValue::Decimal(d),
         // A geometry keeps its SRID, Z and M through the fold.
         Value::Geometry(g) => SqlValue::Geometry(g),
@@ -67,5 +67,20 @@ pub(crate) fn ndb_to_sql_value(v: Value) -> SqlValue {
         // Value is #[non_exhaustive]; future variants collapse to Null in the
         // constant-folding path — runtime expression evaluation handles them.
         _ => SqlValue::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::NdbDuration;
+
+    use super::*;
+
+    #[test]
+    fn duration_round_trips_preserving_type() {
+        let dur = NdbDuration::from_secs(90).expect("valid duration");
+        let sql = ndb_to_sql_value(Value::Duration(dur));
+        assert_eq!(sql, SqlValue::Duration(dur));
+        assert_eq!(sql_to_ndb_value(sql), Value::Duration(dur));
     }
 }
