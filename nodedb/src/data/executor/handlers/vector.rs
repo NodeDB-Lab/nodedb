@@ -251,6 +251,11 @@ impl CoreLoop {
             field_name,
             surrogate,
         } = args;
+        if dim == 0 {
+            return Err(ErrorCode::DataException {
+                detail: "vector dimension must be greater than zero".into(),
+            });
+        }
         if vector.len() != dim {
             return Err(dimension_mismatch(dim, vector.len()));
         }

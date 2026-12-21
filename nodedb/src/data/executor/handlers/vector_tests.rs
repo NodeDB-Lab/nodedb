@@ -395,3 +395,24 @@ fn delete_by_surrogate_targets_requested_field_index() {
         None
     );
 }
+
+#[test]
+fn non_sync_insert_rejects_zero_dimension() {
+    let mut h = make_core();
+    let task = make_task_with_lsn(13);
+    let resp = h.core.execute_vector_insert(VectorInsertParams {
+        task: &task,
+        tid: 1,
+        collection: "docs",
+        vector: &[],
+        dim: 0,
+        field_name: "",
+        surrogate: Surrogate::new(50),
+        provenance: None,
+    });
+    assert!(matches!(
+        resp.error_code.as_deref(),
+        Some(ErrorCode::DataException { detail }) if detail.contains("greater than zero")
+    ));
+    assert!(h.core.vector_collections.is_empty());
+}
