@@ -7,6 +7,30 @@ NodeDB uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.7.2] - 2026-12-21
+
+Feature, performance, security, and reliability release.
+
+### Added
+
+- **Built-in push notifications (FCM):** send Firebase Cloud Messaging notifications directly from database rules and events, with device token management and delivery tracking.
+- **Real-time push change streams:** subscribe to live change streams over the native binary protocol with flow control, heartbeats, consumer-group offset acknowledgments, and row-level security — removing the need for polling loops.
+- **Per-request user authentication:** attach an end-user identity token to individual SQL, document, full-text search, graph, key-value, and point-in-time read requests while sharing one connection pool safely across users.
+- **Native key-value and point-in-time reads:** direct binary get, put, and delete operations for key-value collections and historical point-in-time document lookups, all enforcing row-level security and redaction policies.
+- **Emergency lockdown mode:** immediately halt incoming client traffic during an incident while preserving controlled administrator recovery paths.
+- **Faster schema startup and broader `IF NOT EXISTS` support:** added `IF NOT EXISTS` support for row-level security policies, change streams, consumer groups, materialized views, continuous aggregates, and sorted key-value indexes; repeated idempotent schema definitions and batched DDL transactions now avoid redundant synchronization barriers.
+
+### Fixed
+
+- **Security and multi-tenant isolation:** hardened row-level security checks on document updates and upserts, enforced tenant isolation and storage quotas across key-value and schema operations, respected owner permissions during materialized view refreshes and stored procedures, and isolated cached query plans by user role.
+- **Connection pooling and transactions:** pinned pooled connections for the full duration of active transactions and session settings so concurrent workloads cannot lose transaction state.
+- **SQL and PostgreSQL compatibility:** fixed a 0.7.1 regression where `TIMESTAMP` columns read back as null over PostgreSQL wire clients; fixed empty-string key-value reads, `HAVING` clauses, window frames, date/time parsing, and strict rejection of unsupported SQL forms instead of silently ignoring them.
+- **Query and analytics correctness:** fixed generated column evaluation, `CEIL` rounding, UTF-8 string length counting, JSON text output, moving averages on large numbers, and reads from streaming materialized views.
+- **Storage engines and backups:** improved write atomicity and bounds validation across document, key-value, columnar, timeseries, spatial, vector, full-text, and array collections; fixed backup archives larger than 4 GiB and pre-epoch timestamp handling.
+- **Cluster reliability:** resolved distributed transaction lock-upgrade deadlocks, snapshot replay edge cases, node promotion during cut-overs, and stalled handshake connections.
+
+---
+
 ## [0.7.1] - 2026-12-14
 
 Security, identity-provider parity, CRDT SQL, and query correctness patch release.

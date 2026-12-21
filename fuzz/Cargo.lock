@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-codec"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "lz4_flex",
  "nalgebra",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-columnar"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "crc32c",
  "nodedb-codec",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-crs"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "nodedb-srid",
  "ruzstd",
@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-fts"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "crc32c",
  "icu_segmenter",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-mem"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "libc",
  "nodedb-types",
@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-query"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "hex",
  "nodedb-crs",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-raster"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "flate2",
  "lerc-rs",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-spatial"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "geo",
  "h3o",
@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-sql"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "chrono",
  "hex",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-srid"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "serde",
  "thiserror",
@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-strict"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "arrow",
  "nodedb-spatial",
@@ -1788,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-types"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "aes-gcm",
  "bytemuck",
@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "nodedb-wal"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "aes-gcm",
  "crc32c",

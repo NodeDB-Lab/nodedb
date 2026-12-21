@@ -32,7 +32,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.96"
 license = "BUSL-1.1"
@@ -42,32 +42,32 @@ homepage = "https://nodedb.dev"
 
 [workspace.dependencies]
 # Foundation crates (internal)
-nodedb = { path = "nodedb", version = "0.7.1" }
-nodedb-types = { path = "nodedb-types", version = "0.7.1" }
-nodedb-srid = { path = "nodedb-srid", version = "0.7.1" }
+nodedb = { path = "nodedb", version = "0.7.2" }
+nodedb-types = { path = "nodedb-types", version = "0.7.2" }
+nodedb-srid = { path = "nodedb-srid", version = "0.7.2" }
 # Default features off: the full EPSG table (`epsg`) is the final binary's
 # choice. A library crate that enables it forces it on every embedder.
-nodedb-crs = { path = "nodedb-crs", version = "0.7.1", default-features = false }
-nodedb-client = { path = "nodedb-client", version = "0.7.1" }
-nodedb-bridge = { path = "nodedb-bridge", version = "0.7.1" }
-nodedb-wal = { path = "nodedb-wal", version = "0.7.1" }
-nodedb-mem = { path = "nodedb-mem", version = "0.7.1" }
-nodedb-crdt = { path = "nodedb-crdt", version = "0.7.1" }
-nodedb-raft = { path = "nodedb-raft", version = "0.7.1" }
-nodedb-cluster = { path = "nodedb-cluster", version = "0.7.1" }
-nodedb-query = { path = "nodedb-query", version = "0.7.1" }
-nodedb-codec = { path = "nodedb-codec", version = "0.7.1" }
-nodedb-spatial = { path = "nodedb-spatial", version = "0.7.1" }
-nodedb-graph = { path = "nodedb-graph", version = "0.7.1" }
-nodedb-vector = { path = "nodedb-vector", version = "0.7.1" }
-nodedb-fts = { path = "nodedb-fts", version = "0.7.1" }
-nodedb-strict = { path = "nodedb-strict", version = "0.7.1" }
-nodedb-columnar = { path = "nodedb-columnar", version = "0.7.1" }
-nodedb-array = { path = "nodedb-array", version = "0.7.1" }
-nodedb-raster = { path = "nodedb-raster", version = "0.7.1" }
-nodedb-raster-load = { path = "nodedb-raster-load", version = "0.7.1" }
-nodedb-sql = { path = "nodedb-sql", version = "0.7.1" }
-nodedb-physical = { path = "nodedb-physical", version = "0.7.1" }
+nodedb-crs = { path = "nodedb-crs", version = "0.7.2", default-features = false }
+nodedb-client = { path = "nodedb-client", version = "0.7.2" }
+nodedb-bridge = { path = "nodedb-bridge", version = "0.7.2" }
+nodedb-wal = { path = "nodedb-wal", version = "0.7.2" }
+nodedb-mem = { path = "nodedb-mem", version = "0.7.2" }
+nodedb-crdt = { path = "nodedb-crdt", version = "0.7.2" }
+nodedb-raft = { path = "nodedb-raft", version = "0.7.2" }
+nodedb-cluster = { path = "nodedb-cluster", version = "0.7.2" }
+nodedb-query = { path = "nodedb-query", version = "0.7.2" }
+nodedb-codec = { path = "nodedb-codec", version = "0.7.2" }
+nodedb-spatial = { path = "nodedb-spatial", version = "0.7.2" }
+nodedb-graph = { path = "nodedb-graph", version = "0.7.2" }
+nodedb-vector = { path = "nodedb-vector", version = "0.7.2" }
+nodedb-fts = { path = "nodedb-fts", version = "0.7.2" }
+nodedb-strict = { path = "nodedb-strict", version = "0.7.2" }
+nodedb-columnar = { path = "nodedb-columnar", version = "0.7.2" }
+nodedb-array = { path = "nodedb-array", version = "0.7.2" }
+nodedb-raster = { path = "nodedb-raster", version = "0.7.2" }
+nodedb-raster-load = { path = "nodedb-raster-load", version = "0.7.2" }
+nodedb-sql = { path = "nodedb-sql", version = "0.7.2" }
+nodedb-physical = { path = "nodedb-physical", version = "0.7.2" }
 nodedb-test-support = { path = "nodedb-test-support" }
 
 # Async runtimes
