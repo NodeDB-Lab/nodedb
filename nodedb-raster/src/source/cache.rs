@@ -88,7 +88,7 @@ impl RangeCache {
             if range.end <= available_end {
                 let (Ok(from), Ok(to)) = (
                     usize::try_from(skip),
-                    usize::try_from(range.end - entry.range.start),
+                    usize::try_from(range.end.saturating_sub(entry.range.start)),
                 ) else {
                     continue;
                 };
@@ -167,5 +167,16 @@ mod tests {
             Err(RasterError::RangeOverrun { got: 3, .. })
         ));
         assert_eq!(cache.held_bytes(), 8);
+    }
+
+    #[test]
+    fn inverted_range_does_not_panic() {
+        let mut cache = RangeCache::new(1024);
+        cache
+            .insert(r(10, 20), Some((10..20).collect()))
+            .expect("fits");
+        assert_eq!(cache.get(r(15, 5)), Lookup::Bytes(&[]));
+        assert_eq!(cache.get(r(100, 5)), Lookup::Missing);
+        assert_eq!(cache.get(r(5, 2)), Lookup::Missing);
     }
 }
