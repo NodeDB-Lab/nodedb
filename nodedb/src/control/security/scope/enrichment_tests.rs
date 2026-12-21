@@ -383,3 +383,76 @@ fn claim_supplied_expiry_and_quota_metadata_does_not_survive_enrichment() {
     assert!(!ctx.metadata.contains_key("quota_remaining.pro:all"));
     assert!(!ctx.metadata.contains_key("quota_pct.pro:all"));
 }
+
+#[test]
+fn org_inherited_scope_reports_active_status_and_expiry() {
+    let grants = ScopeGrantStore::new();
+    let quotas = QuotaManager::new();
+    let expires_at = crate::control::security::time::now_secs() + 3_600;
+    grants
+        .grant(ScopeGrantParams {
+            scope_name: "org:read",
+            grantee_type: "org",
+            grantee_id: "acme",
+            granted_by: "admin",
+            expires_at,
+            grace_period_secs: 0,
+            on_expire_action: "",
+            conditions: Vec::new(),
+        })
+        .expect("grant org scope");
+
+    let mut ctx = test_ctx("u-org-member");
+    let orgs = vec!["acme".to_string()];
+    enrich_auth_context_with_scopes(&mut ctx, &grants, &quotas, &orgs, None, 1_000);
+
+    assert_eq!(
+        ctx.metadata.get("scope_status.org:read"),
+        Some(&Value::String("active".into()))
+    );
+    assert_eq!(
+        ctx.metadata.get("scope_expires_at.org:read"),
+        Some(&Value::Integer(expires_at as i64))
+    );
+}
+
+#[test]
+fn permanent_org_grant_clears_expiry_from_expiring_direct_grant() {
+    let grants = ScopeGrantStore::new();
+    let quotas = QuotaManager::new();
+    let expires_at = crate::control::security::time::now_secs() + 3_600;
+    grants
+        .grant(ScopeGrantParams {
+            scope_name: "dual:scope",
+            grantee_type: "user",
+            grantee_id: "u-dual",
+            granted_by: "admin",
+            expires_at,
+            grace_period_secs: 0,
+            on_expire_action: "",
+            conditions: Vec::new(),
+        })
+        .expect("grant direct");
+    grants
+        .grant(ScopeGrantParams {
+            scope_name: "dual:scope",
+            grantee_type: "org",
+            grantee_id: "acme",
+            granted_by: "admin",
+            expires_at: 0,
+            grace_period_secs: 0,
+            on_expire_action: "",
+            conditions: Vec::new(),
+        })
+        .expect("grant permanent org");
+
+    let mut ctx = test_ctx("u-dual");
+    let orgs = vec!["acme".to_string()];
+    enrich_auth_context_with_scopes(&mut ctx, &grants, &quotas, &orgs, None, 1_000);
+
+    assert_eq!(
+        ctx.metadata.get("scope_status.dual:scope"),
+        Some(&Value::String("active".into()))
+    );
+    assert!(!ctx.metadata.contains_key("scope_expires_at.dual:scope"));
+}

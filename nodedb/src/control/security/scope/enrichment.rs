@@ -145,16 +145,34 @@ pub fn enrich_auth_context_with_scopes(
     }
 
     for scope_name in &effective {
-        let status = scope_grants.scope_status(scope_name, "user", &ctx.id);
+        use crate::control::security::scope::grant::types::ScopeStatus;
+        let mut status = ScopeStatus::None;
+        let mut has_permanent = false;
+        let mut max_expires_at: u64 = 0;
+        for (grant, (_, refused)) in grants.iter().zip(verdicts.iter()) {
+            if refused.is_some() || grant.scope_name.as_str() != *scope_name {
+                continue;
+            }
+            let grant_status = grant.status();
+            status = match (status, grant_status) {
+                (ScopeStatus::Active, _) | (_, ScopeStatus::Active) => ScopeStatus::Active,
+                (ScopeStatus::Grace, _) | (_, ScopeStatus::Grace) => ScopeStatus::Grace,
+                _ => grant_status,
+            };
+            if grant.expires_at == 0 {
+                has_permanent = true;
+            } else {
+                max_expires_at = max_expires_at.max(grant.expires_at);
+            }
+        }
         ctx.metadata.insert(
             format!("{SCOPE_STATUS_PREFIX}{scope_name}"),
             Value::String(status.to_string()),
         );
-        let expires_at = scope_grants.scope_expires_at(scope_name, "user", &ctx.id);
-        if expires_at > 0 {
+        if !has_permanent && max_expires_at > 0 {
             ctx.metadata.insert(
                 format!("{SCOPE_EXPIRES_PREFIX}{scope_name}"),
-                Value::Integer(expires_at as i64),
+                Value::Integer(max_expires_at as i64),
             );
         }
         if let Some(quota_status) = quota_manager.get_status(scope_name, &ctx.id, now_secs) {
