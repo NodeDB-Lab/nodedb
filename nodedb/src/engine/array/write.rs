@@ -100,6 +100,30 @@ impl ArrayEngine {
     }
 }
 
+/// Check that `tile` does not already hold another vShard's version.
+fn check_tile_placement(
+    store: &ArrayStore,
+    tile: nodedb_array::types::TileId,
+    placement: u32,
+) -> ArrayEngineResult<()> {
+    if let Some(buffer) = store.memtable.tile(&tile)
+        && buffer.placement() != placement
+    {
+        return Err(nodedb_array::ArrayError::InvalidOp {
+            detail: format!(
+                "tile version ({}, {}) holds vShard {}'s cells; a write of vShard {} \
+                 cannot join it",
+                tile.hilbert_prefix,
+                tile.system_from_ms,
+                buffer.placement(),
+                placement
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Shared memtable-stamping core for puts. Recovery routes through here
 /// directly so write ordering is identical to the live dispatch path.
 pub(crate) fn stamp_put_cells(
@@ -128,6 +152,13 @@ pub(crate) fn stamp_put_cells(
     // Every attr value has its attr's declared type, so a stored column
     // holds one type plus NULL. One refused cell refuses the whole batch.
     schema.check_cells(cells.iter().map(|c| c.attrs.as_slice()))?;
+    // Validate coordinates and tile placement for every cell before mutating
+    // the memtable or newest version stamps.
+    let mut check_tiles = nodedb_array::tile::TilePrefixMemo::new();
+    for c in &cells {
+        let tile = check_tiles.tile_id(&schema, &c.coord, c.system_from_ms)?;
+        check_tile_placement(store, tile, placement)?;
+    }
     let mut tiles = nodedb_array::tile::TilePrefixMemo::new();
     for c in cells {
         store.note_version_stamp(placement, c.system_from_ms);
@@ -156,6 +187,12 @@ pub(crate) fn stamp_delete_cells(
     lsn: u64,
 ) -> ArrayEngineResult<()> {
     let schema = store.schema().clone();
+    // Validate coordinates and tile placement for every cell before mutating
+    // the memtable or newest version stamps.
+    for c in &cells {
+        let tile = nodedb_array::tile::tile_id_for_cell(&schema, &c.coord, c.system_from_ms)?;
+        check_tile_placement(store, tile, placement)?;
+    }
     for c in cells {
         store.note_version_stamp(placement, c.system_from_ms);
         if c.erasure {
