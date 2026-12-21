@@ -109,3 +109,33 @@ fn keyed_asof_join() {
     // host-a at 300 → right host-a at 250
     assert_eq!(results[2].right.as_ref().unwrap().data.1, 30.0);
 }
+
+#[test]
+fn wide_timestamp_range_does_not_overflow() {
+    let left = vec![row(i64::MAX, "a")];
+    let right = vec![row(i64::MIN, "x")];
+
+    let unlimited = asof_join(&left, &right, i64::MAX);
+    assert_eq!(unlimited[0].right.as_ref().unwrap().data, "x");
+
+    let limited = asof_join(&left, &right, 1000);
+    assert!(limited[0].right.is_none());
+
+    let keyed_unlimited = asof_join_keyed(&left, &right, i64::MAX, |_| "k", |_| "k");
+    assert_eq!(keyed_unlimited[0].right.as_ref().unwrap().data, "x");
+
+    let keyed_limited = asof_join_keyed(&left, &right, i64::MAX - 1, |_| "k", |_| "k");
+    assert!(keyed_limited[0].right.is_none());
+}
+
+#[test]
+fn keyed_asof_join_rejects_negative_gap() {
+    assert!(!within_tolerance(100, 200, 0));
+    assert!(!within_tolerance(100, 200, i64::MAX));
+    assert!(!within_tolerance(100, 100, -1));
+
+    let left = vec![row(100, "a")];
+    let right = vec![row(100, "exact")];
+    let results = asof_join_keyed(&left, &right, -1, |_| "k", |_| "k");
+    assert!(results[0].right.is_none());
+}
