@@ -130,6 +130,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: SystemTimeScope::Current,
+                limit: None,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,

@@ -211,6 +211,7 @@ async fn doc_point_get_clone_rewrite_propagates_surrogate_lookup_error() {
         rls_filters: Vec::new(),
         system_time: SystemTimeScope::Current,
         valid_at_ms: None,
+        include_version: false,
     };
     let plan = PhysicalPlan::Document(op.clone());
 
