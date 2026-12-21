@@ -3,7 +3,7 @@
 //! In-memory memtable for the FTS LSM engine.
 //!
 //! Accumulates postings per index until a spill threshold is reached.
-//! Serves queries from memory. Thread-safe via interior mutability.
+//! Serves queries from memory. Single-threaded via interior mutability (`RefCell`/`Cell`, `!Sync`).
 //!
 //! Every index `(database, tenant, collection, field)` owns its postings,
 //! corpus stats, and fieldnorms. Indexes are keyed structurally, so no
