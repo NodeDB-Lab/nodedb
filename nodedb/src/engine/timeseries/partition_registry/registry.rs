@@ -29,12 +29,17 @@ pub struct PartitionRegistry {
     pub(super) config: TieredPartitionConfig,
 }
 
+/// Resolve `Auto` to the initial adaptive duration (`DAY_MS`).
+fn resolve_interval(interval: &PartitionInterval) -> PartitionInterval {
+    match interval {
+        PartitionInterval::Auto => PartitionInterval::Duration(DAY_MS),
+        other => other.clone(),
+    }
+}
+
 impl PartitionRegistry {
     pub fn new(config: TieredPartitionConfig) -> Self {
-        let current_interval = match &config.partition_by {
-            PartitionInterval::Auto => PartitionInterval::Duration(86_400_000), // start at 1d
-            other => other.clone(),
-        };
+        let current_interval = resolve_interval(&config.partition_by);
         Self {
             partitions: BTreeMap::new(),
             current_interval,
@@ -158,7 +163,7 @@ impl PartitionRegistry {
     /// Change the partition interval (online ALTER).
     /// Only affects new partitions — existing partitions keep their width.
     pub fn set_partition_interval(&mut self, interval: PartitionInterval) {
-        self.current_interval = interval.clone();
+        self.current_interval = resolve_interval(&interval);
         self.config.partition_by = interval;
     }
 
