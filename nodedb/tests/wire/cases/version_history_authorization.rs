@@ -138,7 +138,7 @@ async fn version_reads_without_a_read_grant_are_denied() {
         run_as(
             &server,
             "vh_grant_stranger",
-            "SELECT DIFF('vh_authz_grant', 'doc-1', 'ckpt_a', 'ckpt_b')",
+            "SELECT DIFF('vh_authz_grant', 'doc-1', 'ckpt_a', 'CURRENT')",
         )
         .await,
         "SELECT DIFF(…)",
@@ -185,7 +185,7 @@ async fn version_reads_refuse_while_a_read_policy_exists() {
         run_as(
             &server,
             "vh_rls_user",
-            "SELECT DIFF('vh_authz_rls', 'doc-1', 'ckpt_a', 'ckpt_b')",
+            "SELECT DIFF('vh_authz_rls', 'doc-1', 'ckpt_a', 'CURRENT')",
         )
         .await,
         "SELECT DIFF(…)",
@@ -229,7 +229,7 @@ async fn granted_principal_reaches_version_history() {
         run_as(
             &server,
             "vh_ok_user",
-            "SELECT DIFF('vh_authz_ok', 'doc-1', 'ckpt_a', 'ckpt_b')",
+            "SELECT DIFF('vh_authz_ok', 'doc-1', 'ckpt_a', 'CURRENT')",
         )
         .await,
         "SELECT DIFF(…)",
