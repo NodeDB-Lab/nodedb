@@ -40,6 +40,7 @@ fn grouped_tier_read_is_refused() {
         bucket_interval_ms: 0,
         filter_predicates: &[],
         time_key: "ts",
+        time_key_kind: crate::engine::timeseries::columnar_memtable::TimeKind::Millis,
         temporal: false,
     };
     assert!(refuse_unmergeable("m", &split.tiers[0], shape).is_err());
@@ -55,6 +56,7 @@ fn stddev_tier_read_is_refused() {
         bucket_interval_ms: 0,
         filter_predicates: &[],
         time_key: "ts",
+        time_key_kind: crate::engine::timeseries::columnar_memtable::TimeKind::Millis,
         temporal: false,
     };
     assert!(refuse_unmergeable("m", &split.tiers[0], shape).is_err());
@@ -67,6 +69,7 @@ fn count_shape<'a>(filters: &'a [ScanFilter]) -> TierMergeShape<'a> {
         bucket_interval_ms: 0,
         filter_predicates: filters,
         time_key: "ts",
+        time_key_kind: crate::engine::timeseries::columnar_memtable::TimeKind::Millis,
         temporal: false,
     }
 }
@@ -103,4 +106,31 @@ fn non_range_time_predicate_is_refused() {
     assert!(refuse_unmergeable("m", &split.tiers[0], count_shape(&ne)).is_err());
     let gte = [filter(FilterOp::Gte)];
     assert!(refuse_unmergeable("m", &split.tiers[0], count_shape(&gte)).is_ok());
+
+    let non_lowering = [
+        ScanFilter {
+            field: "ts".into(),
+            op: FilterOp::Gte,
+            value: nodedb_types::Value::String("not-a-date".into()),
+            clauses: Vec::new(),
+            expr: None,
+        },
+        ScanFilter {
+            field: "ts".into(),
+            op: FilterOp::Gt,
+            value: nodedb_types::Value::Float(60_000.5),
+            clauses: Vec::new(),
+            expr: None,
+        },
+        ScanFilter {
+            field: "ts".into(),
+            op: FilterOp::Gte,
+            value: nodedb_types::Value::Integer(60_000),
+            clauses: Vec::new(),
+            expr: Some(nodedb_query::expr::SqlExpr::Column("ts".into())),
+        },
+    ];
+    for bad in non_lowering {
+        assert!(refuse_unmergeable("m", &split.tiers[0], count_shape(&[bad])).is_err());
+    }
 }
