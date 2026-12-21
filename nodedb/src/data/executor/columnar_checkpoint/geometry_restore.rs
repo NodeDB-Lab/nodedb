@@ -93,23 +93,8 @@ impl CoreLoop {
         // The checkpoint key carries the stored, database-qualified name.
         let vshard = nodedb_types::CollectionKey::from_qualified_str(*db_id, collection)?.vshard();
 
+        let qualified = nodedb_types::QualifiedCollection::from_stored(*db_id, collection.clone())?;
         let documents = self.document_geometry_entries(key)?;
-
-        // Every other entry is derived from the restored rows alone. An
-        // entry a restored spatial checkpoint holds for a row this generation
-        // no longer has (deleted or truncated after that checkpoint) must not
-        // survive, so the collection's entries are dropped before the rebuild.
-        // A fixed SRID outlives its rows: each such index stays, emptied.
-        for ((d, t, c, _), rtree) in &mut self.spatial_indexes {
-            if d == db_id && t == tenant_id && c == collection {
-                *rtree = rtree.emptied();
-            }
-        }
-        self.spatial_indexes.retain(|(d, t, c, _), rtree| {
-            rtree.srid_fixed() || !(d == db_id && t == tenant_id && c == collection)
-        });
-        self.spatial_doc_map
-            .retain(|(d, t, c, _, _), _| !(d == db_id && t == tenant_id && c == collection));
 
         // The indexer takes documents, not positional rows: rebuild each row as
         // the `Value::Object` shape the live insert path hands it, so the two
@@ -137,10 +122,7 @@ impl CoreLoop {
             *db_id,
             vshard,
             PhysicalPlan::Columnar(ColumnarOp::Insert {
-                collection: nodedb_types::QualifiedCollection::from_stored(
-                    *db_id,
-                    collection.clone(),
-                )?,
+                collection: qualified,
                 payload: Vec::new(),
                 format: "msgpack".into(),
                 intent: ColumnarInsertIntent::Insert,
@@ -161,15 +143,57 @@ impl CoreLoop {
             None,
         );
 
+        // The R-tree is derived from the restored rows and nothing else. Save
+        // the collection's prior entries so any fallible rebuild step leaves
+        // them unchanged on error.
+        let prev_indexes: Vec<_> = self
+            .spatial_indexes
+            .extract_if(|(d, t, c, _), _| d == db_id && t == tenant_id && c == collection)
+            .collect();
+        let prev_doc_map: Vec<_> = self
+            .spatial_doc_map
+            .extract_if(|(d, t, c, _, _), _| d == db_id && t == tenant_id && c == collection)
+            .collect();
+
         let indexed = docs.len();
         // Boot-time rebuild: nothing to roll back, so the delta is dropped. A
         // restored row set in mixed SRIDs refuses the restore, as an
         // unreadable row does.
-        self.index_columnar_geometry_columns(&task, &schema, collection, &docs)?;
-        // The engine is not installed yet, so the indexer stamps no start.
-        // The history rebuild installs every start and every ended entry.
-        self.restore_columnar_geometry_history(key, engine, segments)?;
-        self.restore_document_geometry_entries(key, documents)?;
+        // Every entry except a sparse document's is derived from the restored
+        // rows alone. The prior entries leave the maps before the rebuild and
+        // come back when a step of it fails. A fixed SRID outlives its rows:
+        // each such index stays, emptied.
+        let prev_indexes: Vec<_> = self
+            .spatial_indexes
+            .extract_if(|(d, t, c, _), _| d == db_id && t == tenant_id && c == collection)
+            .collect();
+        let prev_doc_map: Vec<_> = self
+            .spatial_doc_map
+            .extract_if(|(d, t, c, _, _), _| d == db_id && t == tenant_id && c == collection)
+            .collect();
+        for (index_key, rtree) in &prev_indexes {
+            if rtree.srid_fixed() {
+                self.spatial_indexes
+                    .insert(index_key.clone(), rtree.emptied());
+            }
+        }
+
+        let result = (|| {
+            self.index_columnar_geometry_columns(&task, &schema, collection, &docs)?;
+            // The engine is not installed yet, so the indexer stamps no start.
+            // The history rebuild installs every start and every ended entry.
+            self.restore_columnar_geometry_history(key, engine, segments)?;
+            self.restore_document_geometry_entries(key, documents)
+        })();
+        if let Err(err) = result {
+            self.spatial_indexes
+                .retain(|(d, t, c, _), _| !(d == db_id && t == tenant_id && c == collection));
+            self.spatial_doc_map
+                .retain(|(d, t, c, _, _), _| !(d == db_id && t == tenant_id && c == collection));
+            self.spatial_indexes.extend(prev_indexes);
+            self.spatial_doc_map.extend(prev_doc_map);
+            return Err(err);
+        }
         Ok(indexed)
     }
 
