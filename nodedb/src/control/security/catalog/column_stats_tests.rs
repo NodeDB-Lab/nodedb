@@ -101,3 +101,17 @@ fn the_range_excludes_a_collection_sharing_a_name_prefix() {
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].collection, "users");
 }
+
+#[test]
+fn load_excludes_colon_delimited_sibling_collection() {
+    let (_dir, cat) = make_catalog();
+    let mut exact = sample(2, "id");
+    exact.collection = "a".into();
+    let mut sibling = sample(2, "id");
+    sibling.collection = "a:b".into();
+    cat.put_column_stats_batch(&[exact, sibling]).unwrap();
+
+    let loaded = cat.load_column_stats(2, 1, "a").unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].collection, "a");
+}

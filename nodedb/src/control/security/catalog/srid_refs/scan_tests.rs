@@ -73,3 +73,96 @@ fn the_same_number_in_another_role_is_not_a_reference() {
     coll.field_defs = vec![field("limit", "910042", false)];
     assert!(collection_parts_naming(&coll, CODE).is_empty());
 }
+
+#[test]
+fn trigger_function_and_procedure_srid_refs_are_reported() {
+    use crate::control::security::catalog::function_types::{
+        FunctionLanguage, FunctionParam, FunctionSecurity, FunctionVolatility,
+    };
+    use crate::control::security::catalog::procedure_types::{
+        ParamDirection, ProcedureParam, ProcedureRoutability,
+    };
+    use crate::control::security::catalog::trigger_types::{
+        TriggerBatchMode, TriggerEvents, TriggerExecutionMode, TriggerGranularity, TriggerSecurity,
+        TriggerTiming,
+    };
+    use nodedb_types::DatabaseId;
+
+    let trigger = StoredTrigger {
+        tenant_id: 1,
+        database_id: DatabaseId::DEFAULT,
+        name: "trg_zone".into(),
+        collection: "parcels".into(),
+        timing: TriggerTiming::After,
+        events: TriggerEvents {
+            on_insert: true,
+            on_update: false,
+            on_delete: false,
+        },
+        granularity: TriggerGranularity::Row,
+        when_condition: Some("ST_SRID(ST_SetSRID(NEW.g, 910042)) > 0".into()),
+        body_sql: "INSERT INTO logs (g) VALUES ('SRID=910042;POINT(0 0)')".into(),
+        priority: 0,
+        enabled: true,
+        execution_mode: TriggerExecutionMode::Async,
+        security: TriggerSecurity::Definer,
+        batch_mode: TriggerBatchMode::RowAtATime,
+        owner: "admin".into(),
+        created_at: 0,
+        descriptor_version: 1,
+        modification_hlc: nodedb_types::Hlc::ZERO,
+    };
+    assert_eq!(trigger_parts_naming(&trigger, CODE), vec!["WHEN", "body"]);
+
+    let func = StoredFunction {
+        tenant_id: 1,
+        database_id: DatabaseId::DEFAULT,
+        name: "fn_proj".into(),
+        parameters: vec![FunctionParam {
+            name: "g".into(),
+            data_type: "GEOMETRY(Point, 910042)".into(),
+        }],
+        return_type: "GEOMETRY(Point, 910042)".into(),
+        body_sql: "ST_Transform(g, 910042)".into(),
+        compiled_body_sql: Some("ST_SetSRID(g, 910042)".into()),
+        volatility: FunctionVolatility::Immutable,
+        security: FunctionSecurity::Invoker,
+        language: FunctionLanguage::Sql,
+        owner: "admin".into(),
+        created_at: 0,
+        wasm_module: None,
+        wasm_hash: None,
+        wasm_fuel: 0,
+        wasm_memory: 0,
+        dependencies: Vec::new(),
+        descriptor_version: 1,
+        modification_hlc: nodedb_types::Hlc::ZERO,
+    };
+    assert_eq!(
+        function_parts_naming(&func, CODE),
+        vec!["parameter 'g' type", "return type", "body", "compiled body",]
+    );
+
+    let proc = StoredProcedure {
+        tenant_id: 1,
+        database_id: DatabaseId::DEFAULT,
+        name: "sp_log".into(),
+        parameters: vec![ProcedureParam {
+            name: "p".into(),
+            data_type: "GEOMETRY(Point, 910042)".into(),
+            direction: ParamDirection::In,
+        }],
+        body_sql: "INSERT INTO logs (g) VALUES ('SRID=910042;POINT(1 2)')".into(),
+        max_iterations: 10,
+        timeout_secs: 5,
+        routability: ProcedureRoutability::MultiCollection,
+        owner: "admin".into(),
+        created_at: 0,
+        descriptor_version: 1,
+        modification_hlc: nodedb_types::Hlc::ZERO,
+    };
+    assert_eq!(
+        procedure_parts_naming(&proc, CODE),
+        vec!["parameter 'p' type", "body"]
+    );
+}
