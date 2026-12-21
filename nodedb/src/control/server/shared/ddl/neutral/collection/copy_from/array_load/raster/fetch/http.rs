@@ -172,18 +172,23 @@ impl HttpRange {
 
     /// The error of a failed send or body read, with the URL removed.
     fn send_error(&self, error: reqwest::Error) -> FetchError {
-        let source_name = self.name.clone();
-        match classify(&error) {
-            EgressFault::Refused(error) => FetchError::Egress { source_name, error },
-            EgressFault::TooManyRedirects(max) => FetchError::Protocol {
-                source_name,
-                what: format!("more than {max} redirects"),
-            },
-            EgressFault::Other => FetchError::Network {
-                source_name,
-                what: error.without_url().to_string(),
-            },
-        }
+        classify_send_error(self.name.clone(), error)
+    }
+}
+
+/// Map a reqwest error to `FetchError`, preserving egress-policy refusals and
+/// redirect-limit errors while stripping the URL from network messages.
+pub(super) fn classify_send_error(source_name: String, error: reqwest::Error) -> FetchError {
+    match classify(&error) {
+        EgressFault::Refused(error) => FetchError::Egress { source_name, error },
+        EgressFault::TooManyRedirects(max) => FetchError::Protocol {
+            source_name,
+            what: format!("more than {max} redirects"),
+        },
+        EgressFault::Other => FetchError::Network {
+            source_name,
+            what: error.without_url().to_string(),
+        },
     }
 }
 
