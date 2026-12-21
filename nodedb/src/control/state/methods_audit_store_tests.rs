@@ -34,6 +34,40 @@ fn chain_verdict(state: &SharedState) -> Option<u64> {
         .broken_at
 }
 
+/// A flush moves and prunes entries, so it waits for a running
+/// verification to finish its scan.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_waits_for_a_running_chain_verification() {
+    use std::time::{Duration, Instant};
+
+    use crate::fail_point::{FailAction, FailGuard};
+
+    let (state, _dir) = test_state();
+    record(&state, "row", 3);
+    let _pause = FailGuard::install(
+        "audit::verify::after_snapshot",
+        FailAction::Sleep(Duration::from_secs(2)),
+    );
+    let verifier = {
+        let state = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || chain_verdict(&state))
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let started = Instant::now();
+    let flusher = {
+        let state = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || state.flush_audit_log())
+    };
+    assert!(flusher.await.expect("flush task"), "the flush commits");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1000),
+        "the flush ran inside the verification scan"
+    );
+    assert_eq!(verifier.await.expect("verify task"), None);
+}
+
 /// A reader with a limit keeps only that many entries of a long WAL-only range.
 #[tokio::test]
 async fn a_limit_bounds_the_wal_only_read() {
