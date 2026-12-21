@@ -54,8 +54,7 @@ pub fn handle_show_storage(
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id, &collection)
-        .ok()
-        .flatten()
+        .map_err(|e| DdlError::from_error_in_context("catalog error", &e))?
         .is_none()
     {
         return Err(ddl_err(
@@ -69,8 +68,7 @@ pub fn handle_show_storage(
         .credentials
         .catalog()
         .load_column_stats(database_id.as_u64(), tenant_id, &collection)
-        .ok()
-        .unwrap_or_default();
+        .map_err(|e| DdlError::from_error_in_context("catalog error", &e))?;
 
     let columns = ColumnSpec::names(SHOW_STORAGE_COLUMNS);
 
