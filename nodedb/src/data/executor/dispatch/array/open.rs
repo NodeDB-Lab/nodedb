@@ -22,10 +22,9 @@ impl CoreLoop {
         prefix_bits: u8,
     ) -> Response {
         // Verify the Control-Plane-owned catalog when an authorized DDL has
-        // installed an entry. The Data Plane never registers entries itself:
-        // planning and raw engine opening must not create an in-memory catalog
-        // side effect.
-        {
+        // installed an entry. Do not mutate the catalog until schema decode and
+        // engine open succeed.
+        let needs_register = {
             let cat = match self.array_catalog.read() {
                 Ok(g) => g,
                 Err(_) => {
@@ -53,47 +52,11 @@ impl CoreLoop {
                         },
                     );
                 }
+                false
             } else {
-                // The Data Plane may reconstruct its in-memory mirror during
-                // WAL recovery and direct already-admitted execution. It never
-                // persists catalog state here; client authorization and the
-                // durable transition remain Control-Plane responsibilities.
-                drop(cat);
-                let entry = ArrayCatalogEntry {
-                    array_id: array_id.clone(),
-                    name: array_id.name.clone(),
-                    schema_msgpack: schema_msgpack.to_vec(),
-                    schema_hash,
-                    created_at_ms: now_epoch_ms(),
-                    prefix_bits,
-                    audit_retain_ms: None,
-                    minimum_audit_retain_ms: None,
-                    modification_hlc: nodedb_types::Hlc::ZERO,
-                    incarnation: nodedb_types::Hlc::ZERO,
-                };
-                let mut cat = match self.array_catalog.write() {
-                    Ok(guard) => guard,
-                    Err(_) => {
-                        return self.response_error(
-                            task,
-                            ErrorCode::Internal {
-                                detail: "array catalog lock poisoned".to_string(),
-                            },
-                        );
-                    }
-                };
-                if cat.lookup_by_id(array_id).is_none()
-                    && let Err(error) = cat.register(entry)
-                {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("array catalog register: {error}"),
-                        },
-                    );
-                }
+                true
             }
-        }
+        };
 
         // Decode the schema and open the engine side. zerompk-encoded
         // (matches the wire contract documented on
@@ -134,6 +97,46 @@ impl CoreLoop {
                 },
             );
         }
+
+        if needs_register {
+            // The Data Plane may reconstruct its in-memory mirror during
+            // WAL recovery and direct already-admitted execution. It never
+            // persists catalog state here; client authorization and the
+            // durable transition remain Control-Plane responsibilities.
+            let entry = ArrayCatalogEntry {
+                array_id: array_id.clone(),
+                name: array_id.name.clone(),
+                schema_msgpack: schema_msgpack.to_vec(),
+                schema_hash,
+                created_at_ms: now_epoch_ms(),
+                prefix_bits,
+                audit_retain_ms: None,
+                minimum_audit_retain_ms: None,
+                modification_hlc: nodedb_types::Hlc::ZERO,
+                incarnation: nodedb_types::Hlc::ZERO,
+            };
+            let mut cat = match self.array_catalog.write() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: "array catalog lock poisoned".to_string(),
+                        },
+                    );
+                }
+            };
+            if cat.lookup_by_id(array_id).is_none()
+                && let Err(error) = cat.register(entry)
+            {
+                return self.response_error(
+                    task,
+                    ErrorCode::Internal {
+                        detail: format!("array catalog register: {error}"),
+                    },
+                );
+            }
+        }
         self.fold_array_versions(array_id);
 
         match super::super::super::response_codec::encode_count("opened", 1) {
@@ -148,4 +151,30 @@ fn now_epoch_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::envelope::Status;
+    use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+    use crate::types::TenantId;
+
+    #[test]
+    fn failed_schema_decode_leaves_catalog_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let array_id = ArrayId::new(TenantId::new(1), "bad_schema_arr");
+
+        let resp = core.handle_array_open(&task, &array_id, &[0xC1], 0x1234, 8);
+        assert_eq!(resp.status, Status::Error);
+        assert!(
+            core.array_catalog
+                .read()
+                .expect("catalog")
+                .lookup_by_id(&array_id)
+                .is_none()
+        );
+    }
 }
