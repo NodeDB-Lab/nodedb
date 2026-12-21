@@ -88,7 +88,7 @@ pub(in crate::data::executor) fn narrow_time_range(
 
 /// Whether a time literal names a whole millisecond, so the stored
 /// millisecond it lowers to is the literal itself, with nothing truncated.
-fn is_whole_ms(value: &Value) -> bool {
+pub(super) fn is_whole_ms(value: &Value) -> bool {
     match value {
         Value::Integer(_) => true,
         Value::Float(ms) => ms.is_finite() && ms.fract() == 0.0,
