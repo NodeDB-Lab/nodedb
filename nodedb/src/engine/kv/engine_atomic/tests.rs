@@ -617,3 +617,44 @@ fn pk_column_excludes_declared_primary_key_across_kv_atomics() {
     );
     assert_eq!(cols.get("status"), Some(&Value::String("closed".into())));
 }
+
+#[test]
+fn failed_or_mismatched_atomics_do_not_create_empty_table() {
+    let mut engine = make_engine();
+    let tkey = crate::engine::kv::engine_helpers::table_key(0, 1, "missing");
+
+    let cas_res = engine
+        .cas(ctx("missing", b"k1"), b"expected", b"new", &admit_any, None)
+        .expect("cas miss");
+    assert!(!cas_res.success());
+    assert!(!engine.tables.contains_key(&tkey));
+
+    let deny = |_: &[u8]| -> Result<Option<Vec<u8>>, AtomicError> {
+        Err(AtomicError::Rejected(Box::new(
+            crate::Error::RejectedAuthz {
+                tenant_id: crate::types::TenantId::new(1),
+                resource: "test".into(),
+            },
+        )))
+    };
+    assert!(
+        engine
+            .incr(ctx("missing", b"k1"), 1, 0, &RAW, &deny, None)
+            .is_err()
+    );
+    assert!(!engine.tables.contains_key(&tkey));
+
+    assert!(
+        engine
+            .incr_float(ctx("missing", b"k1"), "not-a-float", &RAW, &admit_any, None)
+            .is_err()
+    );
+    assert!(!engine.tables.contains_key(&tkey));
+
+    assert!(
+        engine
+            .getset(ctx("missing", b"k1"), b"v", &deny, None)
+            .is_err()
+    );
+    assert!(!engine.tables.contains_key(&tkey));
+}
