@@ -126,3 +126,33 @@ fn plan_no_droppable_versions_returns_empty() {
     assert!(plan.segment_actions.is_empty());
     assert_eq!(plan.cells_carried_forward, 0);
 }
+
+#[test]
+fn plan_keeps_newer_flush_on_system_from_tie() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ArrayEngineConfig::new(dir.path().to_path_buf());
+    cfg.flush_cell_threshold = 1;
+    let mut e = ArrayEngine::new(cfg).unwrap();
+    let schema = test_schema();
+    e.open_array(test_aid(), schema.clone(), 0x1).unwrap();
+    put_cell(&mut e, 1, 10, 100, 1); // older flush, sys=100
+    put_cell(&mut e, 1, 20, 100, 2); // newer flush, sys=100
+    assert_eq!(e.store(&test_aid()).unwrap().manifest().segments.len(), 2);
+
+    let store = e.store(&test_aid()).unwrap();
+    let plan = super::plan(store, 500, &schema).unwrap();
+    let ceiling = plan
+        .segment_actions
+        .iter()
+        .flat_map(|a| &a.emit_ceiling_tiles)
+        .next()
+        .expect("one ceiling tile");
+    let rows = nodedb_array::query::retention::decode_sparse_rows(&ceiling.tile).unwrap();
+    assert_eq!(rows.len(), 1);
+    let payload = rows[0].payload.as_ref().expect("live payload");
+    assert_eq!(
+        payload.attrs,
+        vec![CellValue::Int64(20)],
+        "newer flush must win on system_from_ms tie"
+    );
+}
