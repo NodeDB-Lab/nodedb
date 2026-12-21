@@ -137,8 +137,12 @@ fn column_string(value: &Value) -> Option<String> {
 }
 
 /// A whole `f64` inside the i64 range, as an i64.
+///
+/// `i64::MAX as f64` rounds up to `2^63`, so the upper bound is strict against
+/// `-(i64::MIN as f64)` (`2^63`, which is exact in `f64`).
 fn integral_f64_to_i64(v: f64) -> Option<i64> {
-    (v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64).then_some(v as i64)
+    const I64_UPPER_EXCL: f64 = -(i64::MIN as f64);
+    (v.fract() == 0.0 && v >= i64::MIN as f64 && v < I64_UPPER_EXCL).then_some(v as i64)
 }
 
 fn not_an_integer_column() -> AtomicComputeError {
@@ -748,5 +752,23 @@ mod tests {
                 Err(AtomicComputeError::TypeMismatch { .. })
             ));
         }
+    }
+
+    #[test]
+    fn incr_rejects_two_pow_63_float_column() {
+        let two_pow_63 = -(i64::MIN as f64);
+        assert_eq!(integral_f64_to_i64(two_pow_63), None);
+        assert_eq!(integral_f64_to_i64(i64::MIN as f64), Some(i64::MIN));
+        let max_f64_in_i64 = 9_223_372_036_854_774_784.0_f64;
+        assert_eq!(
+            integral_f64_to_i64(max_f64_in_i64),
+            Some(9_223_372_036_854_774_784)
+        );
+
+        let current = row(&[("n", Value::Float(two_pow_63))]);
+        assert!(matches!(
+            incr(Some(&current), 0, &RAW),
+            Err(AtomicComputeError::TypeMismatch { .. })
+        ));
     }
 }

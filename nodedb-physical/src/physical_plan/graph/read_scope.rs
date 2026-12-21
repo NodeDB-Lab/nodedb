@@ -32,8 +32,9 @@ pub enum GraphSystemCut {
     /// this ordinal, with the reading transaction's staged edge writes merged
     /// on top. Every graph read of the block reads at it.
     TxnSnapshot(i64),
-    /// Every system-time version (`AS OF SYSTEM TIME NULL`). Only
-    /// `GraphOp::TemporalNeighbors` accepts it.
+    /// Every system-time version (`AS OF SYSTEM TIME NULL`). Refused by
+    /// graph ops, including `GraphOp::TemporalNeighbors` (see
+    /// [`ALL_VERSIONS_REFUSED`]).
     AllVersions,
 }
 
