@@ -86,3 +86,23 @@ async fn an_endpoint_the_policy_refuses_at_copy_time_sends_nothing() {
     }
     assert_eq!(served.requests.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn bucket_region_preserves_egress_refusal_sqlstate() {
+    let strict = Arc::new(EgressPolicy::strict());
+    let client = egress_client(
+        strict,
+        table(&[("private-bucket.s3.amazonaws.com", "127.0.0.1")]),
+        EgressClientOptions {
+            timeout: Some(std::time::Duration::from_secs(10)),
+            connect_timeout: std::time::Duration::from_secs(5),
+            read_timeout: std::time::Duration::from_secs(5),
+            max_redirects: 0,
+        },
+    )
+    .expect("client");
+    let err = bucket_region(&client, "private-bucket")
+        .await
+        .expect_err("strict policy refuses loopback s3 HEAD");
+    assert_eq!(err.sqlstate(), "42501", "{err}");
+}

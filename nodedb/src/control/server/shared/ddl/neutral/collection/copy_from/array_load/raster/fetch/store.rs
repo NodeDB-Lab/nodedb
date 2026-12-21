@@ -203,10 +203,7 @@ pub async fn bucket_region(client: &reqwest::Client, bucket: &str) -> Result<Str
         .head(&url)
         .send()
         .await
-        .map_err(|e| FetchError::Network {
-            source_name: name.clone(),
-            what: e.without_url().to_string(),
-        })?;
+        .map_err(|e| super::http::classify_send_error(name.clone(), e))?;
     response
         .headers()
         .get("x-amz-bucket-region")
