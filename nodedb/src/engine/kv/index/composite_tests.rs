@@ -40,6 +40,26 @@ fn composite_index_prefix_lookup() {
 }
 
 #[test]
+fn composite_index_prefix_lookup_respects_field_boundary() {
+    let mut ci = KvCompositeIndex::new(
+        vec!["region".into(), "status".into()],
+        vec![0, 1],
+        IndexCoverage::Complete,
+    );
+    ci.insert(&[b"us", b"active"], b"k1".to_vec());
+    ci.insert(&[b"us-east", b"active"], b"k2".to_vec());
+    ci.insert(&[b"us-west", b"inactive"], b"k3".to_vec());
+
+    assert_eq!(ci.lookup_prefix(&[b"us"]), vec![b"k1".as_slice()]);
+    assert_eq!(
+        ci.lookup_prefix(&[b"us", b"active"]),
+        vec![b"k1".as_slice()]
+    );
+    assert!(ci.lookup_prefix(&[b"us", b"act"]).is_empty());
+    assert_eq!(ci.lookup_prefix(&[]).len(), 3);
+}
+
+#[test]
 fn composite_index_remove() {
     let mut ci = KvCompositeIndex::new(
         vec!["a".into(), "b".into()],

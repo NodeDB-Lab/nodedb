@@ -45,6 +45,19 @@ fn a_complete_composite_answers_for_its_leading_field() {
 }
 
 #[test]
+fn composite_eq_candidates_do_not_match_longer_prefix_values() {
+    let mut set = KvIndexSet::new();
+    set.add_composite_index(vec!["region".into(), "status".into()], vec![0, 1], COMPLETE);
+    set.on_put(b"k1", &[("region", b"us"), ("status", b"on")], None);
+    set.on_put(b"k2", &[("region", b"us-east"), ("status", b"on")], None);
+
+    assert_eq!(
+        set.complete_eq_candidates("region", b"us"),
+        Some(vec![b"k1".as_slice()])
+    );
+}
+
+#[test]
 fn index_set_zero_index_fast_path() {
     let set = KvIndexSet::new();
     assert!(set.is_empty());
