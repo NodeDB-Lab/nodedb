@@ -147,7 +147,14 @@ impl RerankCodec for TernaryRerank {
                 "ternary distance: failed to parse encoded bytes: {e}"
             ))
         })?;
-        let quant_mode = header_ref.header().quant_mode;
+        let header = header_ref.header();
+        if usize::from(header.dim) != self.dim {
+            return Err(RerankError::BadInput(format!(
+                "ternary distance: candidate dim {} != codec dim {}",
+                header.dim, self.dim
+            )));
+        }
+        let quant_mode = header.quant_mode;
         let candidate_packed_len = if quant_mode == QuantMode::TernarySimd as u16 {
             packed_len
         } else if quant_mode == QuantMode::TernaryPacked as u16 {
@@ -316,5 +323,26 @@ mod tests {
                 .distance_prepared(&prepared, &hot_enc[..32 + cold_len(dim)])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn distance_prepared_rejects_mismatched_header_dim_and_mode() {
+        let codec = TernaryRerank::new(DIM);
+        let v = vector(1.0);
+        let prep = codec.prepare_query(&v).expect("prepare");
+
+        let mut wrong_dim = codec.encode(&v).expect("encode");
+        wrong_dim[2..4].copy_from_slice(&((DIM + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_dim),
+            Err(RerankError::BadInput(_))
+        ));
+
+        let mut wrong_mode = codec.encode(&v).expect("encode");
+        wrong_mode[0..2].copy_from_slice(&(QuantMode::Sq8 as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_mode),
+            Err(RerankError::BadInput(_))
+        ));
     }
 }

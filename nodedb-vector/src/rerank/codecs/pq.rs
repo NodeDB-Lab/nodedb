@@ -13,7 +13,7 @@
 //! variant already holds `Vec<Vec<f32>>` which is exactly the PQ distance
 //! table (`lut[sub][centroid]`).
 
-use nodedb_codec::vector_quant::layout::UnifiedQuantizedVectorRef;
+use nodedb_codec::vector_quant::layout::{QuantMode, UnifiedQuantizedVectorRef};
 use nodedb_mem::ScopedMemory;
 
 use crate::{
@@ -171,6 +171,20 @@ impl RerankCodec for PqRerank {
         let uqv_ref = UnifiedQuantizedVectorRef::from_bytes(encoded, packed_len).map_err(|e| {
             RerankError::BadInput(format!("pq distance: failed to parse encoded bytes: {e}"))
         })?;
+        let header = uqv_ref.header();
+        if usize::from(header.dim) != self.dim {
+            return Err(RerankError::BadInput(format!(
+                "pq distance: candidate dim {} != codec dim {}",
+                header.dim, self.dim
+            )));
+        }
+        if header.quant_mode != QuantMode::Pq as u16 {
+            return Err(RerankError::BadInput(format!(
+                "pq distance: candidate quant mode {} is not PQ ({})",
+                header.quant_mode,
+                QuantMode::Pq as u16
+            )));
+        }
 
         let packed = uqv_ref.packed_bits();
         // ADC: sum lut[sub][code[sub]] for each subspace.
@@ -457,5 +471,26 @@ mod tests {
             .distance_prepared(&prep, &enc)
             .expect_err("out-of-range centroid code must fail");
         assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn distance_prepared_rejects_mismatched_header_mode_and_dim() {
+        let codec = trained();
+        let v = det_vec(0, DIM);
+        let prep = codec.prepare_query(&v).expect("prepare_query");
+
+        let mut wrong_mode = codec.encode(&v).expect("encode");
+        wrong_mode[0..2].copy_from_slice(&(QuantMode::Sq8 as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_mode),
+            Err(RerankError::BadInput(_))
+        ));
+
+        let mut wrong_dim = codec.encode(&v).expect("encode");
+        wrong_dim[2..4].copy_from_slice(&((DIM + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_dim),
+            Err(RerankError::BadInput(_))
+        ));
     }
 }
