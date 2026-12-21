@@ -21,9 +21,9 @@ fn partition_by_key() {
     match partition_by_field(&rows, "status", 32) {
         PartitionResult::Partitions(parts) => {
             assert_eq!(parts.len(), 2);
-            let active = parts.iter().find(|p| p.key == "active").unwrap();
+            let active = parts.iter().find(|p| p.key == "str:active").unwrap();
             assert_eq!(active.row_indices, vec![0, 2]);
-            let inactive = parts.iter().find(|p| p.key == "inactive").unwrap();
+            let inactive = parts.iter().find(|p| p.key == "str:inactive").unwrap();
             assert_eq!(inactive.row_indices, vec![1, 3]);
         }
         PartitionResult::CircuitBroken { .. } => panic!("unexpected circuit break"),
@@ -70,8 +70,32 @@ fn null_field_partitions_together() {
     match partition_by_field(&rows, "missing", 32) {
         PartitionResult::Partitions(parts) => {
             assert_eq!(parts.len(), 1);
-            assert_eq!(parts[0].key, "__null__");
+            assert_eq!(parts[0].key, "missing");
         }
+        PartitionResult::CircuitBroken { .. } => panic!("unexpected"),
+    }
+}
+
+#[test]
+fn distinct_value_types_do_not_collide() {
+    let row = |id: &str, val: Option<nodedb_types::Value>| {
+        let mut map = std::collections::HashMap::new();
+        if let Some(v) = val {
+            map.insert("k".to_string(), v);
+        }
+        TriggerBatchRow::from_decoded(Some(map), None, id.to_string())
+    };
+    let rows = vec![
+        row("r0", None),
+        row("r1", Some(nodedb_types::Value::Null)),
+        row("r2", Some(nodedb_types::Value::String("missing".into()))),
+        row("r3", Some(nodedb_types::Value::String("1".into()))),
+        row("r4", Some(nodedb_types::Value::Integer(1))),
+        row("r5", Some(nodedb_types::Value::String("true".into()))),
+        row("r6", Some(nodedb_types::Value::Bool(true))),
+    ];
+    match partition_by_field(&rows, "k", 32) {
+        PartitionResult::Partitions(parts) => assert_eq!(parts.len(), rows.len()),
         PartitionResult::CircuitBroken { .. } => panic!("unexpected"),
     }
 }
