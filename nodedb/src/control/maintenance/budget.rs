@@ -84,6 +84,12 @@ struct TrackerInner {
     caps: HashMap<DatabaseId, f64>,
     /// Per-database cumulative lease wall microseconds since process start.
     lease_micros: HashMap<DatabaseId, u64>,
+    /// Estimated CPU-seconds reserved by active leases per database.
+    reserved_secs: HashMap<DatabaseId, f64>,
+    /// Current incarnation id per live database so leases from before
+    /// `clear_database` cannot recreate removed state on drop.
+    generations: HashMap<DatabaseId, u64>,
+    next_generation: u64,
 }
 
 impl TrackerInner {
@@ -92,6 +98,9 @@ impl TrackerInner {
             windows: HashMap::new(),
             caps: HashMap::new(),
             lease_micros: HashMap::new(),
+            reserved_secs: HashMap::new(),
+            generations: HashMap::new(),
+            next_generation: 0,
         }
     }
 
@@ -101,6 +110,16 @@ impl TrackerInner {
 
     fn window_for_mut(&mut self, db: DatabaseId) -> &mut DbWindow {
         self.windows.entry(db).or_insert_with(DbWindow::new)
+    }
+
+    fn generation_for_mut(&mut self, db: DatabaseId) -> u64 {
+        if let Some(&generation) = self.generations.get(&db) {
+            return generation;
+        }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.generations.insert(db, generation);
+        generation
     }
 }
 
@@ -144,39 +163,59 @@ impl MaintenanceBudgetTracker {
             .collect()
     }
 
-    /// Remove all window, cap, and cumulative state of a dropped database.
+    /// Remove all window, cap, reservation, and cumulative state of a dropped database.
     pub fn clear_database(&self, db: DatabaseId) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.windows.remove(&db);
         inner.caps.remove(&db);
         inner.lease_micros.remove(&db);
+        inner.reserved_secs.remove(&db);
+        inner.generations.remove(&db);
     }
 
     /// Attempt to acquire a maintenance lease for `db`.
     ///
-    /// Returns `Some(MaintenanceLease)` when `consumed + estimated_secs ≤ cap`
-    /// for the current 60-second window. Returns `None` when the database is
-    /// over its budget (caller should defer the task to the next window).
+    /// Returns `Some(MaintenanceLease)` when
+    /// `consumed + reserved + estimated_secs ≤ cap` for the current 60-second
+    /// window. Returns `None` when the database is over its budget (caller
+    /// should defer the task to the next window).
     ///
-    /// `estimated_secs` is the caller's estimate of how long the task will
-    /// run. The lease records the actual elapsed time on drop — the estimate
-    /// is used only to pre-screen against the cap.
+    /// `estimated_secs` is reserved while the lease is held so overlapping
+    /// callers cannot all pass pre-screening against the same remaining budget.
+    /// On drop, the reservation is released and actual elapsed time is recorded.
     pub fn try_acquire(
         self: &Arc<Self>,
         db: DatabaseId,
         estimated_secs: f64,
     ) -> Option<MaintenanceLease> {
         let now_secs = current_secs();
+        // A negative estimate must not offset consumed time. NaN stays NaN and
+        // fails the cap comparison below.
+        let estimate = if estimated_secs.is_nan() {
+            estimated_secs
+        } else {
+            estimated_secs.max(0.0)
+        };
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let cap = inner.cap_for(db);
-        let window = inner.window_for_mut(db);
-        window.advance(now_secs);
-        let consumed = window.window_total();
+        let consumed = {
+            let window = inner.window_for_mut(db);
+            window.advance(now_secs);
+            window.window_total()
+        };
+        let reserved = inner.reserved_secs.get(&db).copied().unwrap_or(0.0);
 
-        if consumed + estimated_secs <= cap {
+        if consumed + reserved + estimate <= cap {
+            let generation = inner.generation_for_mut(db);
+            let reserved_this = if estimate.is_finite() { estimate } else { 0.0 };
+            if reserved_this > 0.0 {
+                *inner.reserved_secs.entry(db).or_insert(0.0) += reserved_this;
+            }
             Some(MaintenanceLease {
                 tracker: Arc::clone(self),
                 db,
+                generation,
+                reserved_secs: reserved_this,
                 start: Instant::now(),
             })
         } else {
@@ -193,11 +232,14 @@ impl Default for MaintenanceBudgetTracker {
 
 /// RAII lease returned by [`MaintenanceBudgetTracker::try_acquire`].
 ///
-/// On drop, the actual elapsed wall-clock seconds are recorded into the
-/// sliding window for the database.
+/// On drop, the lease releases its reserved estimate and records actual
+/// elapsed wall-clock seconds into the database's sliding window, unless
+/// `clear_database` has already dropped this lease's database incarnation.
 pub struct MaintenanceLease {
     tracker: Arc<MaintenanceBudgetTracker>,
     db: DatabaseId,
+    generation: u64,
+    reserved_secs: f64,
     start: Instant,
 }
 
@@ -207,6 +249,17 @@ impl Drop for MaintenanceLease {
         let now_secs = current_secs();
         let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         let mut inner = self.tracker.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.generations.get(&self.db).copied() != Some(self.generation) {
+            return;
+        }
+        if self.reserved_secs > 0.0
+            && let Some(reserved) = inner.reserved_secs.get_mut(&self.db)
+        {
+            *reserved = (*reserved - self.reserved_secs).max(0.0);
+            if *reserved == 0.0 {
+                inner.reserved_secs.remove(&self.db);
+            }
+        }
         inner
             .window_for_mut(self.db)
             .record(now_secs, elapsed.as_secs_f64());
