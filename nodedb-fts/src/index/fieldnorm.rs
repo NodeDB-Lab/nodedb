@@ -18,6 +18,15 @@ use crate::scope::IndexScope;
 /// (64 KiB). Surrogates at or above this cap use per-doc sparse metadata keys.
 pub(crate) const FLAT_FIELDNORM_CAP: u32 = 65_536;
 
+/// Previous fieldnorm slot state for rollback on a partial document write.
+pub(crate) enum PrevFieldnorm {
+    Sparse(Option<Vec<u8>>),
+    Flat {
+        prev_len: usize,
+        prev_byte: Option<u8>,
+    },
+}
+
 fn sparse_fieldnorm_key(doc_id: Surrogate) -> String {
     format!("fieldnorms:d:{}", doc_id.0)
 }
@@ -62,13 +71,26 @@ impl<B: FtsBackend> FtsIndex<B> {
         doc_id: Surrogate,
         doc_length: u32,
     ) -> Result<(), B::Error> {
-        let index = index.into();
+        self.write_fieldnorm_with_prev(database_id, tid, index.into(), doc_id, doc_length)
+            .map(|_| ())
+    }
+
+    /// Write a fieldnorm byte and return the prior slot state for rollback.
+    pub(crate) fn write_fieldnorm_with_prev(
+        &self,
+        database_id: u64,
+        tid: u64,
+        index: IndexScope<'_>,
+        doc_id: Surrogate,
+        doc_length: u32,
+    ) -> Result<PrevFieldnorm, B::Error> {
         let encoded = smallfloat::encode(doc_length);
         if doc_id.0 >= FLAT_FIELDNORM_CAP {
             let key = sparse_fieldnorm_key(doc_id);
-            return self
-                .backend
-                .write_meta(database_id, tid, index, &key, &[encoded]);
+            let prev = self.backend.read_meta(database_id, tid, index, &key)?;
+            self.backend
+                .write_meta(database_id, tid, index, &key, &[encoded])?;
+            return Ok(PrevFieldnorm::Sparse(prev));
         }
 
         let mut data = self
@@ -77,13 +99,57 @@ impl<B: FtsBackend> FtsIndex<B> {
             .unwrap_or_default();
 
         let idx = doc_id.0 as usize;
+        let prev_len = data.len();
+        let prev_byte = data.get(idx).copied();
         if idx >= data.len() {
             data.resize(idx + 1, 0);
         }
         data[idx] = encoded;
 
         self.backend
-            .write_meta(database_id, tid, index, "fieldnorms", &data)
+            .write_meta(database_id, tid, index, "fieldnorms", &data)?;
+        Ok(PrevFieldnorm::Flat {
+            prev_len,
+            prev_byte,
+        })
+    }
+
+    /// Restore a fieldnorm slot to the state returned by [`Self::write_fieldnorm_with_prev`].
+    pub(crate) fn restore_fieldnorm(
+        &self,
+        database_id: u64,
+        tid: u64,
+        index: IndexScope<'_>,
+        doc_id: Surrogate,
+        prev: PrevFieldnorm,
+    ) -> Result<(), B::Error> {
+        match prev {
+            PrevFieldnorm::Sparse(prev_bytes) => {
+                let key = sparse_fieldnorm_key(doc_id);
+                let bytes = prev_bytes.unwrap_or_default();
+                self.backend
+                    .write_meta(database_id, tid, index, &key, &bytes)
+            }
+            PrevFieldnorm::Flat {
+                prev_len,
+                prev_byte,
+            } => {
+                let mut data = self
+                    .backend
+                    .read_meta(database_id, tid, index, "fieldnorms")?
+                    .unwrap_or_default();
+                let idx = doc_id.0 as usize;
+                if let Some(byte) = prev_byte {
+                    if idx < data.len() {
+                        data[idx] = byte;
+                    }
+                } else if data.len() > prev_len {
+                    data.truncate(prev_len);
+                }
+                self.backend
+                    .write_meta(database_id, tid, index, "fieldnorms", &data)
+            }
+        }
     }
 }
 
