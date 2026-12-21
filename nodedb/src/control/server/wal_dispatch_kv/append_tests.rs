@@ -170,3 +170,49 @@ fn wal_append_kv_op_preserves_now_override_for_delta_and_resolved_writes() {
         assert_eq!(outcome.resolved_now_ms, Some(leader_ms));
     }
 }
+
+#[test]
+fn resolved_write_validates_all_mutations_before_appending() {
+    use nodedb_physical::physical_plan::KvResolvedMutation;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("kv_batch.wal")).expect("open wal");
+    let appender = wal
+        .appender(NO_APPLY_KEY)
+        .with_event_source(crate::event::EventSource::User);
+    let col = QualifiedCollection::new(DatabaseId::DEFAULT, "cache");
+    let tid = TenantId::new(1);
+    let vs = VShardId::new(0);
+    let db = DatabaseId::DEFAULT;
+
+    let op = KvOp::ResolvedWrite {
+        mutations: vec![
+            KvResolvedMutation::Put {
+                collection: col.clone(),
+                key: b"ok".to_vec(),
+                value: b"v".to_vec(),
+                ttl_ms: 0,
+                expire_at_ms: 0,
+                surrogate: Surrogate::new(1),
+                precondition: None,
+            },
+            KvResolvedMutation::Put {
+                collection: col,
+                key: b"too_big".to_vec(),
+                value: vec![0u8; nodedb_types::MAX_ROW_IMAGE_BYTES + 1],
+                ttl_ms: 0,
+                expire_at_ms: 0,
+                surrogate: Surrogate::new(2),
+                precondition: None,
+            },
+        ],
+        response_payload: Vec::new(),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+    };
+    assert!(wal_append_kv_op(appender, tid, vs, db, &op, None).is_err());
+    wal.sync().expect("sync");
+    assert!(
+        wal.replay().expect("replay").is_empty(),
+        "failed batch must not leave the earlier mutation in the WAL"
+    );
+}
