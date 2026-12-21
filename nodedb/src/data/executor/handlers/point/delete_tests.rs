@@ -457,3 +457,31 @@ fn a_delete_refused_after_apply_leaves_the_sparse_postings() {
         "the refused delete leaves the sparse postings as they were"
     );
 }
+
+/// A commit whose outcome is unknown stops the core, as the insert and
+/// put paths do.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_delete_commit_stops_the_core() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut core = seeded_core(dir.path());
+    let _fail = crate::fail_point::FailGuard::fail("point_delete::commit", "injected");
+
+    let task = make_default_task();
+    let resp = core.execute_point_delete(
+        &task,
+        PointDeleteExec {
+            tid: TID,
+            collection: TARGET,
+            document_id: A1,
+            surrogate: Some(T1),
+            returning: None,
+            rls_filters: &[],
+            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: &[],
+        },
+    );
+
+    assert_eq!(resp.status, Status::Error);
+    assert!(core.is_fail_stopped(), "the core kept serving");
+}
