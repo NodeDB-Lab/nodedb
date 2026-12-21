@@ -96,3 +96,28 @@ fn unbounded_partition() {
     // All go to the same unbounded partition.
     assert_eq!(reg.partition_count(), 1);
 }
+
+#[test]
+fn set_partition_interval_auto_resolves_current_interval() {
+    let mut cfg = test_config();
+    cfg.partition_by = PartitionInterval::Duration(3_600_000);
+    let mut reg = PartitionRegistry::new(cfg);
+
+    reg.set_partition_interval(PartitionInterval::Auto);
+    assert_eq!(reg.current_interval(), &PartitionInterval::Duration(DAY_MS));
+
+    let dir = reg
+        .get_or_create_partition(DAY_MS as i64)
+        .0
+        .dir_name
+        .clone();
+    let key = reg.key_of_dir(&dir).expect("registered");
+    if let Some(entry) = reg.partitions.get_mut(&key) {
+        entry.meta.row_count = 10;
+    }
+    reg.seal_partition(&key);
+    assert_eq!(
+        reg.current_interval(),
+        &PartitionInterval::Duration(2 * DAY_MS)
+    );
+}
