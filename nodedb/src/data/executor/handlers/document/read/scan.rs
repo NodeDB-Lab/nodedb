@@ -230,10 +230,20 @@ impl CoreLoop {
                         Err(error) => return self.response_error(task, error),
                     }
                 } else {
-                    filtered
+                    match filtered
                         .into_iter()
-                        .map(|(key, body)| (key.to_string(), body))
-                        .collect()
+                        .map(|(key, body)| {
+                            let mp = crate::data::executor::row_shape::sparse_body_to_msgpack(
+                                &body,
+                                body_format,
+                            )?;
+                            Ok((key.to_string(), mp.into_owned()))
+                        })
+                        .collect::<crate::Result<Vec<_>>>()
+                    {
+                        Ok(rows) => rows,
+                        Err(error) => return self.response_error(task, error),
+                    }
                 };
 
                 // With window functions the window pass runs first and the
@@ -367,4 +377,63 @@ fn distinct_rows(rows: Vec<(String, Vec<u8>)>) -> crate::Result<Vec<(String, Vec
         }
     }
     Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::envelope::Status;
+    use crate::data::executor::core_loop::tests::{make_core_with_dir, task_with_vshard};
+    use crate::engine::sparse::btree_versioned::VersionedPut;
+    use crate::types::VShardId;
+    use nodedb_types::{CollectionKey, DatabaseId, StorageKey, Surrogate};
+
+    #[test]
+    fn unnormalized_current_schemaless_scan_converts_raw_json_to_msgpack() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let coll = "raw_json_docs";
+        let raw_json = br#"{"name":"alice","age":30}"#;
+        core.sparse
+            .versioned_put(VersionedPut {
+                database_id: 0,
+                tenant: 1,
+                coll,
+                doc_id: &StorageKey::for_surrogate(Surrogate::new(5)),
+                sys_from: 10,
+                valid_from_ms: i64::MIN,
+                valid_until_ms: i64::MAX,
+                body: raw_json,
+            })
+            .expect("put");
+        let home = CollectionKey::from_bare(DatabaseId::DEFAULT, coll).vshard();
+        let task = task_with_vshard(VShardId::new(home.as_u32()));
+        let resp = core.execute_document_scan(
+            &task,
+            DocumentScanParams {
+                tid: 1,
+                collection: coll,
+                limit: 10,
+                offset: 0,
+                sort_keys: &[],
+                filters: &[],
+                rls_filters: &[],
+                distinct: false,
+                projection: &[],
+                computed_columns_bytes: &[],
+                window_functions_bytes: &[],
+                mode: DocScanMode::Current,
+                prefilter: None,
+            },
+        );
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        let decoded =
+            crate::data::executor::response_codec::decode_payload_value(resp.payload.as_ref())
+                .expect("valid msgpack response");
+        let rows = decoded.as_array().expect("rows array");
+        assert_eq!(rows.len(), 1);
+        let data = rows[0].get("data").expect("data field");
+        assert_eq!(data.get("name").and_then(|v| v.as_str()), Some("alice"));
+        assert_eq!(data.get("age").and_then(|v| v.as_i64()), Some(30));
+    }
 }

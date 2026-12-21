@@ -51,19 +51,21 @@ impl<'s> NarrowSort<'s> {
         }
     }
 
-    /// The narrow row of a candidate. Keeps the stored `body` for
-    /// [`Self::full_rows`].
+    /// The narrow row of a candidate and the bytes retained for its stored body
+    /// and duplicate map key. Keeps the stored `body` for [`Self::full_rows`].
     pub(super) fn narrow_row(
         &mut self,
         doc_id: &StorageKey,
         body: Vec<u8>,
         identity_column: &str,
-    ) -> Result<Vec<u8>, ErrorCode> {
+    ) -> Result<(Vec<u8>, usize), ErrorCode> {
         let narrow = binary_tuple_columns_to_msgpack(&body, self.schema, &self.columns)
             .ok_or_else(|| self.undecodable(doc_id))?;
         let narrow = inject_row_identity(&narrow, doc_id, identity_column).into_owned();
-        self.bodies.insert(doc_id.to_string(), (*doc_id, body));
-        Ok(narrow)
+        let key = doc_id.to_string();
+        let retained = key.len().saturating_add(body.len());
+        self.bodies.insert(key, (*doc_id, body));
+        Ok((narrow, retained))
     }
 
     /// The full rows of the candidates the sort kept, in the order it left
@@ -97,5 +99,43 @@ impl<'s> NarrowSort<'s> {
                 self.collection
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_physical::physical_plan::SortKeySpec;
+    use nodedb_types::Surrogate;
+    use nodedb_types::columnar::{ColumnDef, ColumnType};
+
+    #[test]
+    fn narrow_row_reports_retained_body_and_key_bytes() {
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64),
+            ColumnDef::required("pad", ColumnType::String),
+        ])
+        .expect("schema");
+        let sort_keys = vec![SortKeySpec {
+            expr: nodedb_query::expr::SqlExpr::Column("id".into()),
+            ascending: true,
+            nulls_first: false,
+        }];
+        let mut narrow = NarrowSort::new(&schema, "docs", &sort_keys);
+        let doc_id = StorageKey::for_surrogate(Surrogate::new(7));
+        let pad = "x".repeat(256);
+        let mut map = std::collections::HashMap::new();
+        map.insert("id".to_string(), nodedb_types::Value::Integer(1));
+        map.insert("pad".to_string(), nodedb_types::Value::String(pad));
+        let body = crate::data::executor::strict_format::value_to_binary_tuple(
+            &nodedb_types::Value::Object(map),
+            &schema,
+            "docs",
+        )
+        .expect("encode");
+        let expected_retained = doc_id.to_string().len() + body.len();
+        let (row, retained) = narrow.narrow_row(&doc_id, body, "_id").expect("narrow_row");
+        assert_eq!(retained, expected_retained);
+        assert!(row.len() < expected_retained);
     }
 }
