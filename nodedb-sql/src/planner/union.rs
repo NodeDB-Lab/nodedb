@@ -40,14 +40,14 @@ pub fn plan_set_operation(
 
     match op {
         SetOperator::Union => {
-            let distinct = matches!(quantifier, SetQuantifier::Distinct | SetQuantifier::None);
+            let distinct = union_distinct(quantifier)?;
             Ok(SqlPlan::Union {
                 inputs: vec![left_plan, right_plan],
                 distinct,
             })
         }
         SetOperator::Intersect => {
-            let all = matches!(quantifier, SetQuantifier::All);
+            let all = set_op_all("INTERSECT", quantifier)?;
             Ok(SqlPlan::Intersect {
                 left: Box::new(left_plan),
                 right: Box::new(right_plan),
@@ -55,7 +55,7 @@ pub fn plan_set_operation(
             })
         }
         SetOperator::Except => {
-            let all = matches!(quantifier, SetQuantifier::All);
+            let all = set_op_all("EXCEPT", quantifier)?;
             Ok(SqlPlan::Except {
                 left: Box::new(left_plan),
                 right: Box::new(right_plan),
@@ -64,6 +64,26 @@ pub fn plan_set_operation(
         }
         _ => Err(SqlError::Unsupported {
             detail: format!("set operation: {op}"),
+        }),
+    }
+}
+
+fn union_distinct(quantifier: &SetQuantifier) -> Result<bool> {
+    match quantifier {
+        SetQuantifier::Distinct | SetQuantifier::None => Ok(true),
+        SetQuantifier::All => Ok(false),
+        other => Err(SqlError::Unsupported {
+            detail: format!("UNION quantifier: {other}"),
+        }),
+    }
+}
+
+fn set_op_all(op: &str, quantifier: &SetQuantifier) -> Result<bool> {
+    match quantifier {
+        SetQuantifier::All => Ok(true),
+        SetQuantifier::Distinct | SetQuantifier::None => Ok(false),
+        other => Err(SqlError::Unsupported {
+            detail: format!("{op} quantifier: {other}"),
         }),
     }
 }
@@ -116,5 +136,39 @@ fn plan_set_expr(
         _ => Err(SqlError::Unsupported {
             detail: format!("set expression: {expr}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_quantifiers_reject_unsupported_variants() {
+        assert!(union_distinct(&SetQuantifier::Distinct).unwrap());
+        assert!(union_distinct(&SetQuantifier::None).unwrap());
+        assert!(!union_distinct(&SetQuantifier::All).unwrap());
+        assert!(set_op_all("INTERSECT", &SetQuantifier::All).unwrap());
+        assert!(!set_op_all("INTERSECT", &SetQuantifier::Distinct).unwrap());
+        assert!(!set_op_all("EXCEPT", &SetQuantifier::None).unwrap());
+
+        for q in [
+            SetQuantifier::ByName,
+            SetQuantifier::AllByName,
+            SetQuantifier::DistinctByName,
+        ] {
+            assert!(matches!(
+                union_distinct(&q),
+                Err(SqlError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                set_op_all("INTERSECT", &q),
+                Err(SqlError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                set_op_all("EXCEPT", &q),
+                Err(SqlError::Unsupported { .. })
+            ));
+        }
     }
 }
