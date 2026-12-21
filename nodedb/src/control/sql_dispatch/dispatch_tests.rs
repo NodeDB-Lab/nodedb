@@ -41,3 +41,18 @@ fn empty_input_rejected() {
 fn trailing_tokens_after_close_rejected() {
     assert!(parse_payload("'a' junk").is_err());
 }
+
+#[test]
+fn publish_prefix_matches_body_allowlist_comments_and_whitespace() {
+    assert!(super::is_sql_extension("PUBLISH TO alerts 'ok'"));
+    assert!(super::is_sql_extension(
+        "  /* /* nested */ */ -- comment\n  publish /* mid */ to alerts 'ok'; "
+    ));
+    assert!(super::is_sql_extension("PUBLISH\tTO\nalerts 'ok'"));
+    assert!(!super::is_sql_extension("PUBLISH alerts 'no TO'"));
+    assert!(!super::is_sql_extension("PUBLISH TO_TOPIC alerts 'bad'"));
+    assert_eq!(
+        super::strip_publish_to_prefix("/* c */ publish /* m */ to alerts 'ok';"),
+        Some("alerts 'ok'")
+    );
+}

@@ -38,6 +38,7 @@ fn refuses_disallowed_statements_with_rejected_authz() {
         "DEFINE EVENT ev ON orders WHEN INSERT THEN SELECT 1",
         "PUBLISH alerts 'no TO keyword'",
         "PUBLISH TO_TOPIC alerts 'bad boundary'",
+        "PUBLISH TO\"alerts\" 'bad boundary'",
         "WITHIN orders SELECT 1",
         "SELECT 1; CREATE COLLECTION stacked",
         "/* /* nested */ */ CREATE COLLECTION commented",

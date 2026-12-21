@@ -76,8 +76,76 @@ pub struct PreparedPublish {
 
 /// Whether `sql` is a NodeDB SQL extension this module dispatches.
 pub fn is_sql_extension(sql: &str) -> bool {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    nodedb_types::starts_with_ascii_case_insensitive(trimmed, "PUBLISH TO ")
+    strip_publish_to_prefix(sql).is_some()
+}
+
+/// Strip leading comments/whitespace and a `PUBLISH <ws/comment> TO` prefix.
+/// Returns the remainder after `TO` when a word boundary follows `TO`.
+fn strip_publish_to_prefix(sql: &str) -> Option<&str> {
+    let after_leading = skip_ws_and_comments(sql.trim_end().trim_end_matches(';'));
+    let (first, rest) = read_leading_word(after_leading)?;
+    if !first.eq_ignore_ascii_case("PUBLISH") {
+        return None;
+    }
+    let after_publish = skip_ws_and_comments(rest);
+    if after_publish.len() == rest.len() {
+        return None;
+    }
+    let (second, after_to) = read_leading_word(after_publish)?;
+    if !second.eq_ignore_ascii_case("TO") {
+        return None;
+    }
+    let tail = skip_ws_and_comments(after_to);
+    if !tail.is_empty() && tail.len() == after_to.len() {
+        return None;
+    }
+    Some(tail)
+}
+
+fn skip_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after) = s.strip_prefix("--") {
+            match after.find('\n') {
+                Some(nl) => s = &after[nl + 1..],
+                None => return "",
+            }
+            continue;
+        }
+        if s.starts_with("/*") {
+            let bytes = s.as_bytes();
+            let mut i = 2usize;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return s;
+            }
+            s = &s[i..];
+            continue;
+        }
+        return s;
+    }
+}
+
+fn read_leading_word(s: &str) -> Option<(&str, &str)> {
+    let first = s.chars().next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    Some((&s[..end], &s[end..]))
 }
 
 /// Handle `PUBLISH TO <topic> <payload>` without pgwire coupling.
@@ -103,15 +171,13 @@ pub fn prepare_publish(
     database_id: crate::types::DatabaseId,
     sql: &str,
 ) -> crate::Result<PreparedPublish> {
-    let sql = sql.trim().trim_end_matches(';').trim();
-    let prefix = "PUBLISH TO ";
-    if !nodedb_types::starts_with_ascii_case_insensitive(sql, prefix) {
-        return Err(crate::Error::BadRequest {
+    let rest = strip_publish_to_prefix(sql)
+        .ok_or_else(|| crate::Error::BadRequest {
             detail: "expected PUBLISH TO <topic> <payload>".into(),
-        });
-    }
-
-    let rest = sql[prefix.len()..].trim();
+        })?
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end();
 
     let (topic_name, payload_part) =
         rest.split_once(char::is_whitespace)
