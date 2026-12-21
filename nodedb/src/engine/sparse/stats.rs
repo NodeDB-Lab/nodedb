@@ -97,6 +97,9 @@ impl ColumnStats {
                 }
 
                 // Update HyperLogLog for cardinality estimation.
+                if self.hll_registers.len() < DEFAULT_HLL_M {
+                    self.hll_registers.resize(DEFAULT_HLL_M, 0);
+                }
                 let hash = crate::util::fnv1a_hash(val_str.as_bytes());
                 let register_idx = (hash as usize) & (DEFAULT_HLL_M - 1);
                 let remaining = hash >> DEFAULT_HLL_P;
@@ -264,8 +267,8 @@ impl StatsStore {
 
     /// Update statistics incrementally for a document's fields.
     ///
-    /// Called on every PointPut. Loads existing stats for each field,
-    /// observes the new value, and persists.
+    /// Called on every PointPut. Opens one write transaction so all fields of
+    /// `doc` update atomically.
     pub fn observe_document(
         &self,
         database_id: u64,
@@ -273,15 +276,21 @@ impl StatsStore {
         collection: &str,
         doc: &serde_json::Value,
     ) -> crate::Result<()> {
-        if let Some(obj) = doc.as_object() {
-            for (field, value) in obj {
-                let mut stats = self
-                    .get(database_id, tenant_id, collection, field)?
-                    .unwrap_or_default();
-                stats.observe(Some(value));
-                self.put(database_id, tenant_id, collection, field, &stats)?;
-            }
+        let Some(obj) = doc.as_object() else {
+            return Ok(());
+        };
+        if obj.is_empty() {
+            return Ok(());
         }
+        let write_txn = self.db.begin_write().map_err(|e| crate::Error::Storage {
+            engine: "stats".into(),
+            detail: format!("write txn: {e}"),
+        })?;
+        self.observe_document_in_txn(&write_txn, database_id, tenant_id, collection, doc)?;
+        write_txn.commit().map_err(|e| crate::Error::Storage {
+            engine: "stats".into(),
+            detail: format!("commit: {e}"),
+        })?;
         Ok(())
     }
 

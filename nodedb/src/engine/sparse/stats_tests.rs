@@ -95,3 +95,39 @@ fn stats_store_roundtrip() {
     assert_eq!(loaded.non_null_count, 1);
     assert_eq!(loaded.min_value, Some("hello".to_string()));
 }
+
+#[test]
+fn observe_resizes_short_hll_registers_without_panic() {
+    let mut stats = ColumnStats::new();
+    stats.hll_registers.truncate(16);
+    stats.observe(Some(&serde_json::Value::String("alpha".into())));
+    assert_eq!(stats.hll_registers.len(), DEFAULT_HLL_M);
+    assert!(stats.distinct_count >= 1);
+
+    let mut empty = ColumnStats::new();
+    empty.hll_registers.clear();
+    empty.observe(Some(&serde_json::Value::String("beta".into())));
+    assert_eq!(empty.hll_registers.len(), DEFAULT_HLL_M);
+    assert!(empty.distinct_count >= 1);
+}
+
+#[test]
+fn observe_document_is_atomic_across_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(GatedDatabase::create(dir.path().join("stats.redb")).unwrap());
+    let store = StatsStore::open(db).unwrap();
+    let corrupt = [0xc1];
+    store.restore("0:1:users:z_bad", Some(&corrupt)).unwrap();
+
+    let err = store.observe_document(
+        0,
+        1,
+        "users",
+        &serde_json::json!({"a_good": "alice", "z_bad": "broken"}),
+    );
+    assert!(err.is_err());
+    assert!(
+        store.get(0, 1, "users", "a_good").unwrap().is_none(),
+        "earlier field must not commit when a later field fails"
+    );
+}
