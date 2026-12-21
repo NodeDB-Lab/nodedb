@@ -170,3 +170,39 @@ async fn superuser_can_grant_and_revoke_cluster_admin() {
 
     cluster.shutdown().await;
 }
+
+#[tokio::test]
+async fn revoke_role_from_role_sees_buffered_parent_in_transaction() {
+    use crate::control::security::catalog::StoredRole;
+    use crate::control::server::shared::session::{conn_scope, ddl_buffer};
+
+    let (_dir, state) = test_state();
+    let su = superuser();
+    conn_scope::scoped(async {
+        ddl_buffer::activate();
+        assert!(ddl_buffer::try_buffer(CatalogEntry::PutRole(Box::new(
+            StoredRole {
+                name: "parent_r".into(),
+                tenant_id: 1,
+                parent: String::new(),
+                created_at: 0,
+            },
+        ))));
+        assert!(ddl_buffer::try_buffer(CatalogEntry::PutRole(Box::new(
+            StoredRole {
+                name: "child_r".into(),
+                tenant_id: 1,
+                parent: "parent_r".into(),
+                created_at: 0,
+            },
+        ))));
+
+        let res = revoke_role(&state, &su, &["parent_r".to_string()], "child_r").await;
+        assert!(res.is_ok(), "buffered parent must be visible: {res:?}");
+        let err = revoke_role(&state, &su, &["other_r".to_string()], "child_r")
+            .await
+            .expect_err("wrong parent must be refused");
+        assert_eq!(err.sqlstate, "42704");
+    })
+    .await;
+}

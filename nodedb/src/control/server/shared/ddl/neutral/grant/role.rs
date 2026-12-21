@@ -278,7 +278,9 @@ async fn revoke_role_from_role(
     }
     let parent = &role_names[0];
     require_superuser_for_role(identity, &parse_role(parent))?;
-    let current_parent = state.roles.get_role(child).and_then(|r| r.parent);
+    let current_parent = super::super::role_checks::visible_roles(state)
+        .get(child)
+        .and_then(|r| r.parent.clone());
     if current_parent.as_deref() != Some(parent.as_str()) {
         return Err(DdlError::new(
             "42704",
