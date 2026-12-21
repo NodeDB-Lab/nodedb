@@ -36,6 +36,12 @@ fn hot_len(dim: usize) -> usize {
     dim.div_ceil(4)
 }
 
+/// Cold-packed trit bytes for `dim` components: 5 trits per byte.
+#[inline]
+fn cold_len(dim: usize) -> usize {
+    dim.div_ceil(5)
+}
+
 /// Squared norm of hot-packed trits scaled by `scale`.
 fn scaled_norm_sq(hot: &[u8], dim: usize, scale: f32) -> f32 {
     let nonzero = unpack_hot(hot, dim).iter().filter(|&&t| t != 0).count();
@@ -136,23 +142,34 @@ impl RerankCodec for TernaryRerank {
         let q_scale = f32::from_le_bytes(scale_bytes);
         let q_hot = &payload[4..];
 
-        let uqv = UnifiedQuantizedVectorRef::from_bytes(encoded, packed_len).map_err(|e| {
+        let header_ref = UnifiedQuantizedVectorRef::from_bytes(encoded, 0).map_err(|e| {
             RerankError::BadInput(format!(
                 "ternary distance: failed to parse encoded bytes: {e}"
             ))
         })?;
-        let header = uqv.header();
-        let v_hot = if header.quant_mode == QuantMode::TernarySimd as u16 {
-            uqv.packed_bits().to_vec()
-        } else if header.quant_mode == QuantMode::TernaryPacked as u16 {
-            cold_to_hot(uqv.packed_bits(), self.dim)
+        let quant_mode = header_ref.header().quant_mode;
+        let candidate_packed_len = if quant_mode == QuantMode::TernarySimd as u16 {
+            packed_len
+        } else if quant_mode == QuantMode::TernaryPacked as u16 {
+            cold_len(self.dim)
         } else {
             return Err(RerankError::BadInput(format!(
-                "ternary distance: candidate quant mode {} is not ternary",
-                header.quant_mode
+                "ternary distance: candidate quant mode {quant_mode} is not ternary"
             )));
         };
-        let v_scale = header.global_scale;
+
+        let uqv =
+            UnifiedQuantizedVectorRef::from_bytes(encoded, candidate_packed_len).map_err(|e| {
+                RerankError::BadInput(format!(
+                    "ternary distance: failed to parse encoded bytes: {e}"
+                ))
+            })?;
+        let v_scale = uqv.header().global_scale;
+        let v_hot = if quant_mode == QuantMode::TernarySimd as u16 {
+            std::borrow::Cow::Borrowed(uqv.packed_bits())
+        } else {
+            std::borrow::Cow::Owned(cold_to_hot(uqv.packed_bits(), self.dim))
+        };
         let dot = ternary_dot(q_hot, &v_hot, self.dim);
         let norm_q = scaled_norm_sq(q_hot, self.dim, q_scale);
         let norm_v = scaled_norm_sq(&v_hot, self.dim, v_scale);
@@ -228,5 +245,76 @@ mod tests {
         let codec = TernaryRerank::new(DIM);
         assert!(codec.encode(&[0.0; DIM + 1]).is_err());
         assert!(codec.prepare_query(&[0.0; DIM - 1]).is_err());
+    }
+
+    #[test]
+    fn cold_packed_candidate_uses_cold_length() {
+        use nodedb_codec::vector_quant::ternary::{pack_cold, quantize};
+
+        let dim = 20;
+        assert!(cold_len(dim) < hot_len(dim));
+        let codec = TernaryRerank::new(dim);
+        let v: Vec<f32> = (0..dim)
+            .map(|i| match i % 3 {
+                0 => 1.0,
+                1 => -1.0,
+                _ => 0.0,
+            })
+            .collect();
+        let (trits, scale) = quantize(&v);
+        let cold = pack_cold(&trits);
+        assert_eq!(cold.len(), cold_len(dim));
+
+        let build_cold = |outlier_bitmask: u64, outliers: &[(u32, f32)]| {
+            let mut buf = Vec::with_capacity(32 + cold.len() + outliers.len() * 8);
+            buf.extend_from_slice(&(QuantMode::TernaryPacked as u16).to_le_bytes());
+            buf.extend_from_slice(&(dim as u16).to_le_bytes());
+            buf.extend_from_slice(&scale.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&outlier_bitmask.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 8]);
+            buf.extend_from_slice(&cold);
+            for &(idx, val) in outliers {
+                buf.extend_from_slice(&idx.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            buf
+        };
+
+        let prepared = codec.prepare_query(&v).expect("prepare");
+        let hot_enc = codec.encode(&v).expect("encode hot");
+        let hot_dist = codec.distance_prepared(&prepared, &hot_enc).expect("hot");
+
+        // Tightly-packed cold buffer has length 32 + cold_len(20) = 36 < 32 + hot_len(20) = 37.
+        let cold_enc = build_cold(0, &[]);
+        let cold_dist = codec.distance_prepared(&prepared, &cold_enc).expect("cold");
+        assert!(
+            (cold_dist - hot_dist).abs() < 1e-4,
+            "cold {cold_dist} hot {hot_dist}"
+        );
+
+        // Cold buffer with one outlier has length 32 + cold_len(20) + 8 = 44 < 45.
+        let cold_outlier = build_cold(1, &[(0, 9.0)]);
+        let outlier_dist = codec
+            .distance_prepared(&prepared, &cold_outlier)
+            .expect("cold with outlier");
+        assert!(
+            (outlier_dist - hot_dist).abs() < 1e-4,
+            "outlier {outlier_dist} hot {hot_dist}"
+        );
+
+        // Truncated cold buffer is still rejected.
+        assert!(
+            codec
+                .distance_prepared(&prepared, &cold_enc[..cold_enc.len() - 1])
+                .is_err()
+        );
+        // Hot header with only cold-length payload is rejected.
+        assert!(
+            codec
+                .distance_prepared(&prepared, &hot_enc[..32 + cold_len(dim)])
+                .is_err()
+        );
     }
 }
