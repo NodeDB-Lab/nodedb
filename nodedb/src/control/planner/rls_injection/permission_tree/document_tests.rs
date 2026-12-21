@@ -216,6 +216,7 @@ fn document_resolved_write_checks_put_resource_column_and_sets_predicate() {
                 pk_bytes: b"row1".to_vec(),
                 value: body,
                 precondition: None,
+                precondition_valid_time: None,
                 resolved_sum_targets: Vec::new(),
                 valid_time: Default::default(),
             }],

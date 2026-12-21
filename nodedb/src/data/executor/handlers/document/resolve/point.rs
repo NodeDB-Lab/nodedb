@@ -6,15 +6,14 @@
 //! reuse is what stops resolve and apply diverging on the admitted image.
 
 use nodedb_physical::physical_plan::{
-    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue, ValidTimeChange,
+    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue, ValidTimeBounds,
+    ValidTimeChange,
 };
-
-use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use nodedb_types::{RlsWriteCheck, Surrogate};
 
 use super::context::{
-    ResolveResult, ResolvedPut, delete_mutation, put_mutation, resolved_response_payload,
-    row_key_of,
+    ResolveResult, ResolvedDelete, ResolvedPut, delete_mutation, put_mutation,
+    resolved_response_payload, row_key_of,
 };
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
@@ -119,7 +118,7 @@ impl CoreLoop {
 
         // A gone row answers empty `RETURNING` rows or `{"affected": 0}`, same
         // as `execute_point_update`.
-        let Some(current_bytes) = self.doc_resolve_read(&ctx, collection, &row_key)? else {
+        let Some(existing) = self.doc_resolve_read(&ctx, collection, &row_key)? else {
             return Ok(DocumentResolveOutcome {
                 mutations: Vec::new(),
                 response_payload: resolved_response_payload(
@@ -131,6 +130,8 @@ impl CoreLoop {
                 )?,
             });
         };
+        let current_bytes = existing.body;
+        let precondition_valid_time = existing.valid_time;
 
         let is_strict = ctx.strict_schema.is_some();
         // Stamped as the live handler stamps it; apply mints its own on write.
@@ -141,18 +142,14 @@ impl CoreLoop {
         };
         // The resolve decides the interval once, from the version it read,
         // and every replica stores the decided interval.
-        let valid = self
-            .resolve_valid_time(
-                ValidTimeRow {
-                    database_id: ctx.database_id,
-                    tid,
-                    collection,
-                    key: &row_key,
-                },
-                ctx.bitemporal,
-                valid_time,
-            )
-            .map_err(ErrorCode::from)?;
+        let prior_valid_time = if ctx.bitemporal {
+            precondition_valid_time.unwrap_or(ValidTimeBounds::ALL_TIME)
+        } else {
+            ValidTimeBounds::ALL_TIME
+        };
+        let valid = valid_time
+            .apply_to(prior_valid_time)
+            .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
         let image_params = PointUpdateImage {
             config_key: &config_key,
             current_bytes: &current_bytes,
@@ -221,6 +218,7 @@ impl CoreLoop {
                     surrogate,
                     value,
                     precondition: Some(current_bytes),
+                    precondition_valid_time,
                     resolved_sum_targets,
                     valid_time: valid,
                 },
@@ -276,7 +274,7 @@ impl CoreLoop {
         rls_write_gate::admit_stored_row(
             rls_write_check,
             rls_write_gate::GatedRow {
-                body: &prior,
+                body: &prior.body,
                 identity: &row_identity,
                 strict_schema: ctx.strict_schema.as_ref(),
                 identity_column: &ctx.identity_column,
@@ -291,17 +289,20 @@ impl CoreLoop {
             returning,
             rls_filters,
             &ctx,
-            &[(&document_identity, prior.as_slice())],
+            &[(&document_identity, prior.body.as_slice())],
             &self.crs_context(),
         )?;
         Ok(DocumentResolveOutcome {
             mutations: vec![delete_mutation(
                 task.request.database_id,
-                collection,
-                document_id,
-                surrogate,
-                Some(prior),
-                resolved_sum_targets,
+                ResolvedDelete {
+                    collection,
+                    document_id,
+                    surrogate,
+                    precondition: Some(prior.body),
+                    precondition_valid_time: prior.valid_time,
+                    resolved_sum_targets,
+                },
             )?],
             response_payload,
         })

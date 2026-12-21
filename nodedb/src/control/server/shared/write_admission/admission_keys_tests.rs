@@ -178,6 +178,7 @@ fn a_resolved_write_locks_the_rows_it_names() {
             surrogate: Surrogate::new(17),
             pk_bytes: b"x".to_vec(),
             precondition: None,
+            precondition_valid_time: None,
             resolved_sum_targets: Vec::new(),
         }],
         response_payload: Vec::new(),

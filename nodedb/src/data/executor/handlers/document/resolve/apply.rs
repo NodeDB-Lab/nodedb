@@ -8,7 +8,7 @@
 //! a surrogate-existence check alone would miss a concurrent content change
 //! (a lost update).
 
-use nodedb_physical::physical_plan::DocumentResolvedMutation;
+use nodedb_physical::physical_plan::{DocumentResolvedMutation, ValidTimeBounds};
 use tracing::debug;
 
 use super::apply_row::{ApplyResolvedDelete, ApplyResolvedPut};
@@ -50,6 +50,7 @@ impl CoreLoop {
                     surrogate,
                     value,
                     precondition,
+                    precondition_valid_time: _,
                     resolved_sum_targets,
                     document_id,
                     pk_bytes: _,
@@ -77,6 +78,7 @@ impl CoreLoop {
                     resolved_sum_targets,
                     pk_bytes: _,
                     precondition: _,
+                    precondition_valid_time: _,
                 } => self.apply_resolved_document_delete(
                     task,
                     &txn,
@@ -171,11 +173,22 @@ impl CoreLoop {
         let database_id = task.request.database_id.as_u64();
         for mutation in mutations {
             let row_key = StorageKey::for_surrogate(mutation.surrogate());
+            let collection = mutation.collection().as_str();
             let current = self
-                .current_row_body(database_id, tid, mutation.collection().as_str(), &row_key)
+                .sparse
+                .versioned_get_stamped(database_id, tid, collection, &row_key, None)
                 .map_err(ErrorCode::from)?;
-            if current.as_deref() != mutation.precondition() {
+            let current_body = current.as_ref().map(|version| version.body.as_slice());
+            if current_body != mutation.precondition() {
                 return Err(ErrorCode::OllpRetryRequired);
+            }
+            if let Some(expected_valid_time) = mutation.precondition_valid_time() {
+                let current_valid_time = current.as_ref().map(|version| {
+                    ValidTimeBounds::from((version.valid_from_ms, version.valid_until_ms))
+                });
+                if current_valid_time != Some(expected_valid_time) {
+                    return Err(ErrorCode::OllpRetryRequired);
+                }
             }
         }
         Ok(())

@@ -17,7 +17,7 @@ use nodedb_physical::physical_plan::{
 use nodedb_types::{RlsWriteCheck, SystemTimeScope};
 
 use super::context::{
-    ResolveResult, ResolvedPut, affected_payload, delete_mutation, put_mutation,
+    ResolveResult, ResolvedDelete, ResolvedPut, affected_payload, delete_mutation, put_mutation,
     resolved_response_payload,
 };
 use crate::bridge::envelope::ErrorCode;
@@ -138,6 +138,8 @@ impl CoreLoop {
             rls_write_gate::admit_row(rls_write_check, &doc, tid, collection, &crs)
                 .map_err(ErrorCode::from)?;
             let surrogate = storage_key.surrogate();
+            let precondition_valid_time =
+                self.doc_resolve_valid_time(&ctx, collection, &storage_key)?;
             // Rendered once here — `ResolvedPut::document_id` is the one `&str`
             // API downstream that still needs the storage key as text.
             let doc_id = storage_key.to_string();
@@ -149,6 +151,7 @@ impl CoreLoop {
                     surrogate,
                     value: doc_format::encode_to_msgpack(&doc),
                     precondition: Some(current_bytes),
+                    precondition_valid_time,
                     resolved_sum_targets,
                     valid_time: valid,
                 },
@@ -221,13 +224,18 @@ impl CoreLoop {
             )
             .map_err(ErrorCode::from)?;
             let surrogate = key.surrogate();
+            let precondition_valid_time = self.doc_resolve_valid_time(&ctx, collection, &key)?;
+            let doc_id = key.to_string();
             mutations.push(delete_mutation(
                 task.request.database_id,
-                collection,
-                &key.to_string(),
-                surrogate,
-                Some(stored.clone()),
-                resolved_sum_targets,
+                ResolvedDelete {
+                    collection,
+                    document_id: &doc_id,
+                    surrogate,
+                    precondition: Some(stored.clone()),
+                    precondition_valid_time,
+                    resolved_sum_targets,
+                },
             )?);
             rows.push((identity, stored));
         }

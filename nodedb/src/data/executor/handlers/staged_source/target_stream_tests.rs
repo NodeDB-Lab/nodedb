@@ -35,6 +35,7 @@ fn seed_base_doc(core: &mut CoreLoop, coll: &str, sur: u32, pairs: Vec<(&str, Va
         pk_bytes: Vec::new(),
         value: bytes,
         precondition: None,
+        precondition_valid_time: None,
         resolved_sum_targets: Vec::new(),
         valid_time: Default::default(),
     };

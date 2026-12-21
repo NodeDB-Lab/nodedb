@@ -6,7 +6,8 @@
 //! read) so the apply can refuse a resolution state has moved past.
 
 use nodedb_physical::physical_plan::{
-    DocumentResolveOutcome, DocumentResolvedMutation, ResolvedSumTarget, ReturningSpec, StorageMode,
+    DocumentResolveOutcome, DocumentResolvedMutation, ResolvedSumTarget, ReturningSpec,
+    StorageMode, ValidTimeBounds,
 };
 use nodedb_types::columnar::StrictSchema;
 use nodedb_types::{DatabaseId, Surrogate};
@@ -32,6 +33,13 @@ pub(super) struct DocResolveCtx {
     /// The column a row renders its identity under, per
     /// `CoreLoop::identity_column`.
     pub identity_column: String,
+}
+
+/// A row's current stored body and (on bitemporal collections) valid interval,
+/// read from one snapshot so resolve checks both atomically.
+pub(super) struct ResolvedRow {
+    pub body: Vec<u8>,
+    pub valid_time: Option<ValidTimeBounds>,
 }
 
 impl CoreLoop {
@@ -64,15 +72,45 @@ impl CoreLoop {
         }
     }
 
-    /// The row's current stored body as a resolve error type, or `None` when
-    /// absent. It becomes the mutation's `precondition`.
+    /// The row's current stored body and (when bitemporal) valid interval as a
+    /// resolve error type, or `None` when absent. Both become the mutation's
+    /// preconditions.
     pub(super) fn doc_resolve_read(
         &self,
         ctx: &DocResolveCtx,
         collection: &str,
         row_key: &StorageKey,
-    ) -> Result<Option<Vec<u8>>, ErrorCode> {
-        self.current_row_body(ctx.database_id, ctx.tid, collection, row_key)
+    ) -> Result<Option<ResolvedRow>, ErrorCode> {
+        let Some(version) = self
+            .sparse
+            .versioned_get_stamped(ctx.database_id, ctx.tid, collection, row_key, None)
+            .map_err(ErrorCode::from)?
+        else {
+            return Ok(None);
+        };
+        let valid_time = ctx
+            .bitemporal
+            .then(|| ValidTimeBounds::from((version.valid_from_ms, version.valid_until_ms)));
+        Ok(Some(ResolvedRow {
+            body: version.body,
+            valid_time,
+        }))
+    }
+
+    /// The row's current valid interval when the collection is bitemporal, or
+    /// `None` when absent or not bitemporal.
+    pub(super) fn doc_resolve_valid_time(
+        &self,
+        ctx: &DocResolveCtx,
+        collection: &str,
+        row_key: &StorageKey,
+    ) -> Result<Option<ValidTimeBounds>, ErrorCode> {
+        if !ctx.bitemporal {
+            return Ok(None);
+        }
+        self.sparse
+            .versioned_current_validity(ctx.database_id, ctx.tid, collection, row_key)
+            .map(|bounds| bounds.map(ValidTimeBounds::from))
             .map_err(ErrorCode::from)
     }
 }
@@ -87,9 +125,23 @@ pub(super) struct ResolvedPut<'a> {
     pub value: Vec<u8>,
     /// Raw stored bytes read at resolve time, `None` for an absent row.
     pub precondition: Option<Vec<u8>>,
+    /// Valid-time interval read at resolve time on a bitemporal collection.
+    pub precondition_valid_time: Option<ValidTimeBounds>,
     pub resolved_sum_targets: &'a [ResolvedSumTarget],
     /// The valid interval the stored version takes.
-    pub valid_time: nodedb_physical::physical_plan::ValidTimeBounds,
+    pub valid_time: ValidTimeBounds,
+}
+
+/// Bundled inputs for [`delete_mutation`].
+pub(super) struct ResolvedDelete<'a> {
+    pub collection: &'a str,
+    pub document_id: &'a str,
+    pub surrogate: Surrogate,
+    /// Raw stored pre-image read at resolve time.
+    pub precondition: Option<Vec<u8>>,
+    /// Valid-time interval read at resolve time on a bitemporal collection.
+    pub precondition_valid_time: Option<ValidTimeBounds>,
+    pub resolved_sum_targets: &'a [ResolvedSumTarget],
 }
 
 /// One decided row write.
@@ -107,6 +159,7 @@ pub(super) fn put_mutation(
         pk_bytes: put.document_id.as_bytes().to_vec(),
         value: put.value,
         precondition: put.precondition,
+        precondition_valid_time: put.precondition_valid_time,
         resolved_sum_targets: put.resolved_sum_targets.to_vec(),
         valid_time: put.valid_time,
     })
@@ -115,22 +168,19 @@ pub(super) fn put_mutation(
 /// One decided row removal.
 pub(super) fn delete_mutation(
     database_id: DatabaseId,
-    collection: &str,
-    document_id: &str,
-    surrogate: Surrogate,
-    precondition: Option<Vec<u8>>,
-    resolved_sum_targets: &[ResolvedSumTarget],
+    del: ResolvedDelete<'_>,
 ) -> Result<DocumentResolvedMutation, ErrorCode> {
     let collection =
-        nodedb_types::QualifiedCollection::from_stored(database_id, collection.to_owned())
+        nodedb_types::QualifiedCollection::from_stored(database_id, del.collection.to_owned())
             .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
     Ok(DocumentResolvedMutation::Delete {
         collection,
-        document_id: document_id.to_owned(),
-        surrogate,
-        pk_bytes: document_id.as_bytes().to_vec(),
-        precondition,
-        resolved_sum_targets: resolved_sum_targets.to_vec(),
+        document_id: del.document_id.to_owned(),
+        surrogate: del.surrogate,
+        pk_bytes: del.document_id.as_bytes().to_vec(),
+        precondition: del.precondition,
+        precondition_valid_time: del.precondition_valid_time,
+        resolved_sum_targets: del.resolved_sum_targets.to_vec(),
     })
 }
 

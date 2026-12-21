@@ -12,8 +12,6 @@ use nodedb_physical::physical_plan::{
     DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue, UpsertValidTime,
     ValidTimeBounds, ValidTimeChange,
 };
-
-use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use nodedb_types::{RlsWriteCheck, Surrogate};
 
 use super::context::{
@@ -50,6 +48,8 @@ struct ResolvedKey<'a> {
     surrogate: Surrogate,
     /// The stored row the page read. `None` when the key was absent.
     precondition: Option<Vec<u8>>,
+    /// The stored valid interval the page read on a bitemporal collection.
+    precondition_valid_time: Option<ValidTimeBounds>,
     /// The MessagePack body the page stores.
     body: Vec<u8>,
     /// The fields the merges wrote. `None` for an absent key.
@@ -136,23 +136,22 @@ impl CoreLoop {
             } else {
                 valid_time.on_insert()
             };
-            let valid = self
-                .resolve_valid_time(
-                    ValidTimeRow {
-                        database_id: ctx.database_id,
-                        tid,
-                        collection,
-                        key: &row_key_of(surrogate),
-                    },
-                    ctx.bitemporal,
-                    change,
-                )
-                .map_err(ErrorCode::from)?;
-            let (body, assigned) = match &existing {
-                Some(current_bytes) => {
+            let prior_valid_time = if ctx.bitemporal {
+                existing
+                    .as_ref()
+                    .and_then(|row| row.valid_time)
+                    .unwrap_or(ValidTimeBounds::ALL_TIME)
+            } else {
+                ValidTimeBounds::ALL_TIME
+            };
+            let valid = change
+                .apply_to(prior_valid_time)
+                .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
+            let (precondition, precondition_valid_time, body, assigned) = match existing {
+                Some(row) => {
                     let existing_value =
                         crate::data::executor::handlers::upsert::decode_stored_row(
-                            current_bytes,
+                            &row.body,
                             ctx.strict_schema.as_ref(),
                         )?;
                     let merged = merge_upsert_body(
@@ -162,16 +161,22 @@ impl CoreLoop {
                         assigns,
                         &self.crs_context(),
                     )?;
-                    (merged.body, Some(merged.assigned))
+                    (
+                        Some(row.body),
+                        row.valid_time,
+                        merged.body,
+                        Some(merged.assigned),
+                    )
                 }
-                None => (value.clone(), None),
+                None => (None, None, value.clone(), None),
             };
             slot_of.insert(surrogate, keys.len());
             row_slots.push(keys.len());
             keys.push(ResolvedKey {
                 document_id: document_id.as_str(),
                 surrogate,
-                precondition: existing,
+                precondition,
+                precondition_valid_time,
                 body,
                 assigned,
                 valid,
@@ -273,6 +278,7 @@ impl CoreLoop {
                             surrogate: key.surrogate,
                             value: key.body,
                             precondition: key.precondition,
+                            precondition_valid_time: key.precondition_valid_time,
                             resolved_sum_targets,
                             valid_time: key.valid,
                         },

@@ -167,6 +167,7 @@ fn non_growing_document_ops_are_exempt_from_pressure_but_track_history_changes()
             surrogate: Surrogate::new(1),
             pk_bytes: Vec::new(),
             precondition: None,
+            precondition_valid_time: None,
             resolved_sum_targets: Vec::new(),
         }],
         response_payload: Vec::new(),

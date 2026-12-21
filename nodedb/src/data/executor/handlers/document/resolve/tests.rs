@@ -51,6 +51,7 @@ fn put(
         pk_bytes: Vec::new(),
         value: doc_format::encode_to_msgpack(&value),
         precondition,
+        precondition_valid_time: None,
         resolved_sum_targets: if collection == SOURCE {
             targets()
         } else {
@@ -235,6 +236,7 @@ fn resolved_late_refusal_restores_source_target_history_indexes_and_publication(
                 surrogate: Surrogate::new(1),
                 pk_bytes: Vec::new(),
                 precondition: prior,
+                precondition_valid_time: None,
                 resolved_sum_targets: targets(),
             },
         ],
@@ -349,4 +351,107 @@ fn resolve_point_update_matched_nothing_returns_empty_returning_payload() {
     let decoded: std::collections::HashMap<String, i64> =
         zerompk::from_msgpack(&plain.response_payload).expect("affected map");
     assert_eq!(decoded.get("affected"), Some(&0));
+}
+
+#[test]
+fn resolved_write_refuses_concurrent_valid_time_drift_with_same_body() {
+    use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds, ValidTimeChange};
+
+    let directory = tempfile::tempdir().expect("directory");
+    let (mut core, _requests, _responses) = make_core_with_dir(directory.path());
+    let collection = "resolved_vt_drift";
+    let mut config = CollectionConfig::new(collection);
+    config.bitemporal = true;
+    core.doc_configs.insert(config_key(collection), config);
+    core.maintain_registered_paths_for_test();
+
+    let initial_valid_time = ValidTimeBounds::new(1_000, 2_000).expect("valid interval");
+    let concurrent_valid_time = ValidTimeBounds::new(3_000, 4_000).expect("valid interval");
+    let body = serde_json::json!({"title": "unchanged"});
+    seed(
+        &mut core,
+        &[DocumentResolvedMutation::Put {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
+            document_id: "row-1".into(),
+            surrogate: Surrogate::new(1),
+            pk_bytes: Vec::new(),
+            value: doc_format::encode_to_msgpack(&body),
+            precondition: None,
+            precondition_valid_time: None,
+            resolved_sum_targets: Vec::new(),
+            valid_time: initial_valid_time,
+        }],
+    );
+
+    let task = make_default_task();
+    let updates = vec![(
+        "title".to_owned(),
+        UpdateValue::Literal(doc_format::encode_to_msgpack(&serde_json::json!("updated"))),
+    )];
+    let resolved = core
+        .resolve_point_update(
+            &task,
+            super::point::ResolvePointUpdate {
+                tid: 1,
+                collection,
+                document_id: "row-1",
+                surrogate: Some(Surrogate::new(1)),
+                updates: &updates,
+                returning: None,
+                rls_filters: &[],
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                resolved_sum_targets: &[],
+                declared_primary_key: None,
+                valid_time: ValidTimeChange::default(),
+            },
+        )
+        .expect("resolve point update");
+    assert_eq!(resolved.mutations.len(), 1);
+    assert_eq!(
+        resolved.mutations[0].precondition_valid_time(),
+        Some(initial_valid_time)
+    );
+
+    // Concurrent write keeps identical body bytes and changes only valid time.
+    let stored_before = core
+        .sparse
+        .get(0, 1, collection, &key(1))
+        .expect("stored row");
+    seed(
+        &mut core,
+        &[DocumentResolvedMutation::Put {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
+            document_id: "row-1".into(),
+            surrogate: Surrogate::new(1),
+            pk_bytes: Vec::new(),
+            value: doc_format::encode_to_msgpack(&body),
+            precondition: stored_before.clone(),
+            precondition_valid_time: Some(initial_valid_time),
+            resolved_sum_targets: Vec::new(),
+            valid_time: concurrent_valid_time,
+        }],
+    );
+    assert_eq!(
+        core.sparse
+            .get(0, 1, collection, &key(1))
+            .expect("stored row after valid-time change"),
+        stored_before,
+        "body bytes must be identical for this drift test"
+    );
+
+    let response = apply(&mut core, collection, resolved.mutations);
+    assert_eq!(response.status, Status::Error, "{response:?}");
+    assert!(matches!(
+        response.error_code.as_deref(),
+        Some(ErrorCode::OllpRetryRequired)
+    ));
+    assert_eq!(
+        core.sparse
+            .versioned_current_validity(0, 1, collection, &key(1))
+            .expect("validity"),
+        Some((
+            concurrent_valid_time.from_ms,
+            concurrent_valid_time.until_ms
+        ))
+    );
 }

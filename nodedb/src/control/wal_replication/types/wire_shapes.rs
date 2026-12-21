@@ -226,6 +226,9 @@ pub enum DocumentResolvedMutationWire {
         surrogate: u32,
         value: Vec<u8>,
         precondition: Option<Vec<u8>>,
+        /// Valid-time interval the resolve read on a bitemporal collection.
+        #[serde(default)]
+        precondition_valid_time: Option<nodedb_physical::physical_plan::ValidTimeBounds>,
         /// `(target collection, join value)` -> target surrogate, resolved by
         /// the proposing node; no applying node can resolve it locally.
         resolved_sum_targets: Vec<ReplicatedSumTarget>,
@@ -237,6 +240,9 @@ pub enum DocumentResolvedMutationWire {
         document_id: String,
         surrogate: u32,
         precondition: Option<Vec<u8>>,
+        /// Valid-time interval the resolve read on a bitemporal collection.
+        #[serde(default)]
+        precondition_valid_time: Option<nodedb_physical::physical_plan::ValidTimeBounds>,
         /// See `Put::resolved_sum_targets`.
         resolved_sum_targets: Vec<ReplicatedSumTarget>,
     },

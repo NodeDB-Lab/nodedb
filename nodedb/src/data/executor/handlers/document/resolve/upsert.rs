@@ -7,9 +7,8 @@
 
 use nodedb_physical::physical_plan::{
     DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue, UpsertValidTime,
+    ValidTimeBounds,
 };
-
-use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use nodedb_types::{RlsWriteCheck, Surrogate};
 
 use super::context::{
@@ -89,32 +88,31 @@ impl CoreLoop {
         } else {
             valid_time.on_insert()
         };
-        let valid = self
-            .resolve_valid_time(
-                ValidTimeRow {
-                    database_id: ctx.database_id,
-                    tid,
-                    collection,
-                    key: &row_key,
-                },
-                ctx.bitemporal,
-                change,
-            )
-            .map_err(ErrorCode::from)?;
-        let (body, precondition) = match existing {
-            Some(current_bytes) => {
+        let prior_valid_time = if ctx.bitemporal {
+            existing
+                .as_ref()
+                .and_then(|row| row.valid_time)
+                .unwrap_or(ValidTimeBounds::ALL_TIME)
+        } else {
+            ValidTimeBounds::ALL_TIME
+        };
+        let valid = change
+            .apply_to(prior_valid_time)
+            .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
+        let (body, precondition, precondition_valid_time) = match existing {
+            Some(row) => {
                 let merged = self.merged_upsert_body(
-                    &current_bytes,
+                    &row.body,
                     value,
                     on_conflict_updates,
                     assigns,
                     ctx.strict_schema.as_ref(),
                 )?;
-                (merged, Some(current_bytes))
+                (merged, Some(row.body), row.valid_time)
             }
             // No merge on the insert branch: the incoming body IS the
             // post-image, exactly as `execute_upsert_insert` treats it.
-            None => (value.to_vec(), None),
+            None => (value.to_vec(), None, None),
         };
 
         let crs = self.crs_context();
@@ -193,6 +191,7 @@ impl CoreLoop {
                     surrogate,
                     value: body,
                     precondition,
+                    precondition_valid_time,
                     resolved_sum_targets,
                     valid_time: valid,
                 },
