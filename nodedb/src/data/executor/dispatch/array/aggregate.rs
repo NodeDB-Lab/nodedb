@@ -345,6 +345,18 @@ impl CoreLoop {
         }
 
         let dim = group_by_dim_idx as usize;
+        if dim >= schema.dims.len() {
+            return self.response_error(
+                task,
+                ErrorCode::Internal {
+                    detail: format!(
+                        "array '{}' aggregate: group_by_dim {dim} of {} dims",
+                        schema.name,
+                        schema.dims.len()
+                    ),
+                },
+            );
+        }
         let mut order: Vec<CoordValue> = Vec::new();
         let mut by_key: HashMap<CoordValue, AggregateResult> = HashMap::new();
         for tile in all_tiles {
