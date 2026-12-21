@@ -2,11 +2,11 @@
 
 //! Collection-to-database reverse mapping.
 //!
-//! Maps `(TenantId, collection_name)` → `DatabaseId` so the Event Plane
-//! consumer can look up which database a collection belongs to without a
-//! catalog round-trip on every write event.
-//!
-//! Updated synchronously when collections are created or dropped.
+//! Maps `(TenantId, collection_name)` → `DatabaseId`. Populated from the
+//! system catalog at boot and metadata image reload via [`CollectionToDatabase::load_from_catalog`].
+//! `lookup`, `insert`, and `remove` are available for callers, though
+//! CREATE/DROP DDL handlers do not currently call `insert`/`remove` and the
+//! Event Plane hot path does not currently call `lookup`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -44,7 +44,7 @@ impl CollectionToDatabase {
             .copied()
     }
 
-    /// Register a collection-to-database mapping.
+    /// Register a collection-to-database mapping. Not currently called by CREATE DDL.
     pub fn insert(&self, tenant_id: TenantId, collection: Arc<str>, db_id: DatabaseId) {
         self.inner
             .write()
@@ -52,7 +52,7 @@ impl CollectionToDatabase {
             .insert((tenant_id, collection), db_id);
     }
 
-    /// Remove a collection-to-database mapping on collection drop.
+    /// Remove a collection-to-database mapping. Not currently called by DROP DDL.
     pub fn remove(&self, tenant_id: TenantId, collection: &str) {
         self.inner
             .write()
