@@ -134,20 +134,34 @@ impl SurrogateAssigner {
             return Ok(existing.into_iter().flatten().collect());
         }
         let registry = self.registry_write()?;
-        let bound = self.commit_bindings(key, tenant_id, rows, None)?;
-        if let Some(highest) = bound
+        let bound = self
+            .credential_store
+            .catalog()
+            .put_surrogates_with_hwm(key, tenant_id, rows, None)?;
+        let highest = bound
             .iter()
             .filter(|binding| binding.inserted)
             .map(|binding| binding.surrogate.as_u32())
-            .max()
-        {
-            // Keeps a later local draw from re-issuing a carried value.
-            registry
-                .restore_hwm(highest)
-                .map_err(|e| crate::Error::Internal {
-                    detail: format!("surrogate bind restore_hwm failed: {e}"),
-                })?;
+            .max();
+        let wal_result = self.append_inserted_binds(key, tenant_id, rows, &bound);
+        if let Some(highest) = highest {
+            // Keeps a later local draw from re-issuing a committed carried value,
+            // even if appending the WAL record failed.
+            let restore_result = registry.restore_hwm(highest);
+            if let Err(e) = restore_result {
+                if wal_result.is_ok() {
+                    return Err(crate::Error::Internal {
+                        detail: format!("surrogate bind restore_hwm failed: {e}"),
+                    });
+                }
+                tracing::error!(
+                    highest,
+                    error = %e,
+                    "surrogate bind restore_hwm failed after WAL append error"
+                );
+            }
         }
+        wal_result?;
         Ok(bound.into_iter().map(|binding| binding.surrogate).collect())
     }
 
@@ -165,15 +179,25 @@ impl SurrogateAssigner {
             .credential_store
             .catalog()
             .put_surrogates_with_hwm(key, tenant_id, rows, hwm)?;
+        self.append_inserted_binds(key, tenant_id, rows, &bound)?;
+        Ok(bound)
+    }
+
+    fn append_inserted_binds(
+        &self,
+        key: CollectionKey<'_>,
+        tenant_id: TenantId,
+        rows: &[(&[u8], Surrogate)],
+        bound: &[BatchBinding],
+    ) -> crate::Result<()> {
         let inserted: Vec<(u32, &[u8])> = rows
             .iter()
-            .zip(&bound)
+            .zip(bound)
             .filter(|(_, binding)| binding.inserted)
             .map(|(&(pk, _), binding)| (binding.surrogate.as_u32(), pk))
             .collect();
         self.wal_appender
-            .record_binds_to_wal(key, tenant_id, &inserted)?;
-        Ok(bound)
+            .record_binds_to_wal(key, tenant_id, &inserted)
     }
 }
 
