@@ -177,3 +177,25 @@ fn evict_tenant_removes_correct_entries() {
     assert_eq!(cache.get(1, 2, "col", &key(1)), Some(b"t2".as_slice()));
     assert_eq!(cache.get(2, 1, "col", &key(1)), Some(b"db2".as_slice()));
 }
+
+#[test]
+fn zero_capacity_caches_nothing() {
+    let mut cache = DocCache::new(0);
+    cache.put(1, 1, "col", &key(1), 1, b"v1");
+    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.get(1, 1, "col", &key(1)), None);
+}
+
+#[test]
+fn invalidate_then_reinsert_preserves_fifo_order() {
+    let mut cache = DocCache::new(2);
+    cache.put(1, 1, "col", &key(1), 1, b"a1");
+    cache.invalidate(1, 1, "col", &key(1));
+    cache.put(1, 1, "col", &key(2), 2, b"b");
+    cache.put(1, 1, "col", &key(1), 3, b"a2");
+    cache.put(1, 1, "col", &key(3), 4, b"c");
+    assert_eq!(cache.get(1, 1, "col", &key(2)), None);
+    assert_eq!(cache.get(1, 1, "col", &key(1)), Some(b"a2".as_slice()));
+    assert_eq!(cache.get(1, 1, "col", &key(3)), Some(b"c".as_slice()));
+}
