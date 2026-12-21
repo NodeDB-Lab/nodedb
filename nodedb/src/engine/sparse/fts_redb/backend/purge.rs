@@ -88,7 +88,11 @@ pub(super) fn release_segments(backend: &RedbFtsBackend, database_id: u64, tid: 
 }
 
 pub(super) fn tenant(backend: &RedbFtsBackend, database_id: u64, tid: u64) -> crate::Result<usize> {
-    purge(backend, KeyOwner::tenant(database_id, tid), MetaRows::All)
+    let removed = purge(backend, KeyOwner::tenant(database_id, tid), MetaRows::All)?;
+    if let Some(registry) = &backend.quarantine_registry {
+        registry.release_tenant(database_id, tid);
+    }
+    Ok(removed)
 }
 
 /// Every collection of the tenant that holds index stats, each once.
@@ -287,4 +291,52 @@ fn drop_doc_rows(
             .map_err(|e| redb_err(&format!("remove {name}"), e))?;
     }
     Ok(keys.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::engine::durability_gate::GatedDatabase;
+    use crate::storage::quarantine::engines::FtsSegmentRef;
+    use crate::storage::quarantine::{QuarantineRegistry, SegmentKey};
+
+    fn seg_key(db: u64, tid: u64, coll: &str, seg: &str) -> SegmentKey {
+        let scope = CollectionScope::new(db, tid, coll);
+        FtsSegmentRef {
+            scope: &scope,
+            field: None,
+            segment_id: seg,
+        }
+        .key()
+    }
+
+    fn quarantine(reg: &QuarantineRegistry, key: SegmentKey) {
+        reg.record_failure(key.clone(), "crc").expect("strike");
+        reg.record_failure(key.clone(), "crc")
+            .expect_err("second strike");
+        assert!(reg.is_quarantined(&key));
+    }
+
+    #[test]
+    fn tenant_purge_releases_quarantine_records_for_scope_only() {
+        let reg = Arc::new(QuarantineRegistry::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = GatedDatabase::create(dir.path().join("fts.redb")).expect("create");
+        let mut backend = RedbFtsBackend::open(Arc::new(db)).expect("open");
+        backend.set_quarantine_registry(Arc::clone(&reg));
+
+        let k_target = seg_key(1, 2, "docs", "seg-1");
+        let k_other_tid = seg_key(1, 3, "docs", "seg-1");
+        let k_other_db = seg_key(2, 2, "docs", "seg-1");
+        quarantine(&reg, k_target.clone());
+        quarantine(&reg, k_other_tid.clone());
+        quarantine(&reg, k_other_db.clone());
+
+        tenant(&backend, 1, 2).expect("purge tenant");
+        assert!(!reg.is_quarantined(&k_target));
+        assert!(reg.is_quarantined(&k_other_tid));
+        assert!(reg.is_quarantined(&k_other_db));
+    }
 }
