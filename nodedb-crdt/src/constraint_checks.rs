@@ -143,6 +143,10 @@ impl Validator {
         let field_value = change.fields.iter().find(|(f, _)| f == &constraint.field)?;
 
         let value = &field_value.1;
+        // NULL never collides with NULL under standard UNIQUE semantics.
+        if matches!(value, LoroValue::Null) {
+            return None;
+        }
 
         // Loro holds one entry per row id, so every present row counts. The
         // row's own committed entry is excluded so re-validation does not
@@ -307,5 +311,49 @@ mod bitemporal_fk_tests {
         let v = violation.unwrap();
         assert_eq!(v.constraint_name, "test_btfk");
         assert!(v.reason.contains("surr-99"));
+    }
+
+    #[test]
+    fn unique_allows_multiple_nulls_and_rejects_duplicate_values() {
+        let state = CrdtState::new(1).unwrap();
+        state
+            .upsert("users", "r1", &[("email", LoroValue::Null)])
+            .unwrap();
+        state
+            .upsert(
+                "users",
+                "r2",
+                &[("email", LoroValue::String("a@b.c".into()))],
+            )
+            .unwrap();
+        let validator = Validator::new(Default::default(), 16);
+        let constraint = Constraint {
+            name: "u_email".to_string(),
+            collection: "users".to_string(),
+            field: "email".to_string(),
+            kind: ConstraintKind::Unique,
+        };
+        let null_change = ProposedChange {
+            collection: "users".to_string(),
+            row_id: "r3".to_string(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![("email".to_string(), LoroValue::Null)],
+        };
+        assert!(
+            validator
+                .check_unique(&state, &null_change, &constraint)
+                .is_none()
+        );
+        let dup_change = ProposedChange {
+            collection: "users".to_string(),
+            row_id: "r3".to_string(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![("email".to_string(), LoroValue::String("a@b.c".into()))],
+        };
+        assert!(
+            validator
+                .check_unique(&state, &dup_change, &constraint)
+                .is_some()
+        );
     }
 }

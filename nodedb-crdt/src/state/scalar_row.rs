@@ -92,6 +92,9 @@ impl CrdtState {
     /// The base a scalar write of row `row_id` of `collection` reads. `None`
     /// when the row is absent or not a map: the write makes a new row.
     pub fn scalar_row_base(&self, collection: &str, row_id: &str) -> Option<ScalarRowBase> {
+        if !crate::list_ops::has_root_map(&self.doc, collection) {
+            return None;
+        }
         match self.doc.get_map(collection).get(row_id) {
             Some(ValueOrContainer::Container(loro::Container::Map(map))) => Some(ScalarRowBase {
                 entries: map_entries(map.get_deep_value()),

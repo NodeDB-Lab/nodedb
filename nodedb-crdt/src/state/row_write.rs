@@ -425,4 +425,57 @@ mod tests {
             "a prediction writes nothing"
         );
     }
+
+    #[test]
+    fn predict_row_on_absent_collection_registers_no_root() {
+        let state = CrdtState::new(9).expect("state");
+        let upsert = [("title", LoroValue::String("t".into()))];
+        let block = [("id".to_string(), LoroValue::String("b0".into()))];
+        assert!(
+            state
+                .predict_row("missing", "r1", &RowWrite::Upsert(&upsert))
+                .is_ok()
+        );
+        assert!(
+            state
+                .predict_row("missing", "r1", &RowWrite::SetFields(&upsert))
+                .is_ok()
+        );
+        assert!(matches!(
+            state.predict_row(
+                "missing",
+                "r1",
+                &RowWrite::ListInsert {
+                    list_path: "blocks",
+                    index: 0,
+                    fields: &block,
+                },
+            ),
+            Err(CrdtError::BlockListRowAbsent { .. })
+        ));
+        assert!(matches!(
+            state.predict_row(
+                "missing",
+                "r1",
+                &RowWrite::ListDelete {
+                    list_path: "blocks",
+                    index: 0,
+                },
+            ),
+            Err(CrdtError::BlockListRowAbsent { .. })
+        ));
+        assert!(matches!(
+            state.predict_row(
+                "missing",
+                "r1",
+                &RowWrite::ListMove {
+                    list_path: "blocks",
+                    from: 0,
+                    to: 0,
+                },
+            ),
+            Err(CrdtError::BlockListRowAbsent { .. })
+        ));
+        assert!(state.collection_names().is_empty());
+    }
 }
