@@ -63,6 +63,7 @@ fn a_resolved_write_keys_every_mutated_collection() {
         surrogate: Surrogate::new(1),
         pk_bytes: Vec::new(),
         precondition: None,
+        precondition_valid_time: None,
         resolved_sum_targets: Vec::new(),
     };
     let op = DocumentOp::ResolvedWrite {

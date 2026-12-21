@@ -347,6 +347,7 @@ pub(super) fn resolved_write(
                     pk_bytes: _,
                     value,
                     precondition,
+                    precondition_valid_time,
                     resolved_sum_targets,
                     valid_time,
                 } => W::Put {
@@ -355,6 +356,7 @@ pub(super) fn resolved_write(
                     surrogate: surrogate.as_u32(),
                     value: value.clone(),
                     precondition: precondition.clone(),
+                    precondition_valid_time: *precondition_valid_time,
                     resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
                     valid_time: *valid_time,
                 },
@@ -365,12 +367,14 @@ pub(super) fn resolved_write(
                     // Decode re-derives this from `document_id.as_bytes()`.
                     pk_bytes: _,
                     precondition,
+                    precondition_valid_time,
                     resolved_sum_targets,
                 } => W::Delete {
                     collection: collection.as_str().to_owned(),
                     document_id: document_id.clone(),
                     surrogate: surrogate.as_u32(),
                     precondition: precondition.clone(),
+                    precondition_valid_time: *precondition_valid_time,
                     resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
                 },
             })

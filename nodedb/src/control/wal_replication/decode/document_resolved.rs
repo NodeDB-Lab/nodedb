@@ -28,6 +28,7 @@ pub(super) fn resolved_write(
                 surrogate,
                 value,
                 precondition,
+                precondition_valid_time,
                 resolved_sum_targets,
                 valid_time,
             } => Ok(M::Put {
@@ -37,6 +38,7 @@ pub(super) fn resolved_write(
                 pk_bytes: document_id.as_bytes().to_vec(),
                 value: value.clone(),
                 precondition: precondition.clone(),
+                precondition_valid_time: *precondition_valid_time,
                 resolved_sum_targets: plan_targets(resolved_sum_targets),
                 valid_time: *valid_time,
             }),
@@ -45,6 +47,7 @@ pub(super) fn resolved_write(
                 document_id,
                 surrogate,
                 precondition,
+                precondition_valid_time,
                 resolved_sum_targets,
             } => Ok(M::Delete {
                 surrogate: nodedb_types::Surrogate::new(*surrogate),
@@ -52,6 +55,7 @@ pub(super) fn resolved_write(
                 document_id: document_id.clone(),
                 pk_bytes: document_id.as_bytes().to_vec(),
                 precondition: precondition.clone(),
+                precondition_valid_time: *precondition_valid_time,
                 resolved_sum_targets: plan_targets(resolved_sum_targets),
             }),
         })

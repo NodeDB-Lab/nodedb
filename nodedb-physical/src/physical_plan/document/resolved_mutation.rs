@@ -8,6 +8,8 @@
 //! ships the mutations themselves. `value` is always pre-encode MessagePack;
 //! `precondition` is always raw stored bytes (Binary Tuple or MessagePack).
 //! Swapping the two forms fails silently or never matches — never mix them.
+//! `precondition_valid_time` records the stored valid interval on bitemporal
+//! collections so concurrent valid-time-only changes also trigger a retry.
 
 use nodedb_types::{QualifiedCollection, Surrogate};
 
@@ -44,6 +46,10 @@ pub enum DocumentResolvedMutation {
         value: Vec<u8>,
         /// Raw stored bytes the resolve read, or `None` for an absent row.
         precondition: Option<Vec<u8>>,
+        /// Valid-time interval the resolve read on a bitemporal collection, or
+        /// `None` when absent, non-bitemporal, or unrecorded by an older record.
+        #[serde(default)]
+        precondition_valid_time: Option<ValidTimeBounds>,
         /// `(target collection, join value)` → target row surrogate,
         /// resolved by the Control Plane (Data Plane has no PK→surrogate map).
         resolved_sum_targets: Vec<ResolvedSumTarget>,
@@ -59,6 +65,10 @@ pub enum DocumentResolvedMutation {
         pk_bytes: Vec<u8>,
         /// Raw stored pre-image the resolve read and decided the policy against.
         precondition: Option<Vec<u8>>,
+        /// Valid-time interval the resolve read on a bitemporal collection, or
+        /// `None` when absent, non-bitemporal, or unrecorded by an older record.
+        #[serde(default)]
+        precondition_valid_time: Option<ValidTimeBounds>,
         /// See [`DocumentResolvedMutation::Put::resolved_sum_targets`].
         resolved_sum_targets: Vec<ResolvedSumTarget>,
     },
@@ -94,6 +104,21 @@ impl DocumentResolvedMutation {
         match self {
             DocumentResolvedMutation::Put { precondition, .. }
             | DocumentResolvedMutation::Delete { precondition, .. } => precondition.as_deref(),
+        }
+    }
+
+    /// The valid-time interval this mutation requires the row to hold before
+    /// it applies, or `None` when absent, non-bitemporal, or unrecorded.
+    pub fn precondition_valid_time(&self) -> Option<ValidTimeBounds> {
+        match self {
+            DocumentResolvedMutation::Put {
+                precondition_valid_time,
+                ..
+            }
+            | DocumentResolvedMutation::Delete {
+                precondition_valid_time,
+                ..
+            } => *precondition_valid_time,
         }
     }
 }

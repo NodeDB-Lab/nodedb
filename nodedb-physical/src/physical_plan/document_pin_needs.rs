@@ -258,6 +258,7 @@ mod tests {
             pk_bytes: document_id.as_bytes().to_vec(),
             value: vec![0x80],
             precondition: None,
+            precondition_valid_time: None,
             resolved_sum_targets: Vec::new(),
             valid_time: Default::default(),
         };

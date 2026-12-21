@@ -44,6 +44,7 @@ fn seed_base(core: &mut CoreLoop, coll: &str, sur: u32, pairs: Vec<(&str, Value)
         pk_bytes: Vec::new(),
         value: row_bytes(pairs),
         precondition: None,
+        precondition_valid_time: None,
         resolved_sum_targets: Vec::new(),
         valid_time: Default::default(),
     };
