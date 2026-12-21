@@ -87,8 +87,9 @@ impl CoreLoop {
             prior_entry,
         } = undo;
         // The ordinal of the version the write appended: the forward write
-        // ended the prior R-tree entry there.
-        let written_at = self
+        // ended the prior R-tree entry there. If no new version landed, the
+        // write did not touch the row or its R-tree entry.
+        let Some(written_at) = self
             .sparse
             .versioned_latest_sys_from(key.0.as_u64(), key.1.as_u64(), &key.2, &row.key)
             .map_err(|e| {
@@ -99,7 +100,9 @@ impl CoreLoop {
                 )
             })?
             .filter(|sys| row.floor.is_none_or(|floor| *sys > floor))
-            .unwrap_or(nodedb_spatial::rtree::UNVERSIONED);
+        else {
+            return Ok(());
+        };
         self.remove_written_row_versions(
             WrittenRows {
                 entry_index,
