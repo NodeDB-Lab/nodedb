@@ -56,9 +56,9 @@ impl DescriptorStamp {
 /// comparisons between two sets are insertion-order independent. De-duped
 /// == a second insertion of the same descriptor id with the
 /// same version is a no-op; a second insertion with a
-/// different version panics (in debug) / replaces (in release)
-/// because a single plan compilation should never observe two
-/// different versions of the same descriptor.
+/// different version keeps the lower stamp so cache
+/// validation conservatively evicts a plan compiled across
+/// two different catalog versions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DescriptorVersionSet {
     /// Sorted by `(kind, database_id, tenant_id, name)`.
@@ -118,11 +118,9 @@ impl DescriptorVersionSet {
     /// observation; O(log n) no-op on re-observation of the
     /// same `(id, version)`.
     ///
-    /// Panics in debug builds if the same `id` is recorded with
-    /// a different version — that would indicate the planner
-    /// read the same descriptor twice under different catalog
-    /// snapshots, which is a planning bug. In release builds
-    /// the later value wins.
+    /// If the same `id` is recorded with a different stamp,
+    /// the lower one is retained (and a warning is logged)
+    /// so cache freshness checks conservatively evict the plan.
     pub fn record(&mut self, id: DescriptorId, stamp: DescriptorStamp) {
         insert_sorted(&mut self.entries, id, stamp);
     }
@@ -179,11 +177,8 @@ impl DescriptorVersionSet {
 }
 
 /// Insert `(id, stamp)` into the sorted `entries`. A repeat of the same
-/// `id` keeps one entry.
-///
-/// Panics in debug builds if `id` repeats with a different stamp: the
-/// planner read the same descriptor twice under different catalog snapshots,
-/// which is a planning bug. In release builds the later value wins.
+/// `id` keeps one entry. On mismatch the lower (incarnation, version) stamp is
+/// kept, so cache validation rejects a plan compiled across a version bump.
 fn insert_sorted(
     entries: &mut Vec<(DescriptorId, DescriptorStamp)>,
     id: DescriptorId,
@@ -191,11 +186,18 @@ fn insert_sorted(
 ) {
     match entries.binary_search_by(|(k, _)| cmp_id(k, &id)) {
         Ok(idx) => {
-            debug_assert_eq!(
-                entries[idx].1, stamp,
-                "planner observed two versions of the same descriptor in one plan"
-            );
-            entries[idx].1 = stamp;
+            let kept = entries[idx].1;
+            if kept != stamp {
+                tracing::warn!(
+                    ?id,
+                    earlier = ?kept,
+                    later = ?stamp,
+                    "planner observed two versions of the same descriptor in one plan; keeping lower version"
+                );
+                if (stamp.incarnation, stamp.version) < (kept.incarnation, kept.version) {
+                    entries[idx].1 = stamp;
+                }
+            }
         }
         Err(idx) => {
             entries.insert(idx, (id, stamp));
