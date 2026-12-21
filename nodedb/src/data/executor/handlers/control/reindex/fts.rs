@@ -195,7 +195,15 @@ impl CoreLoop {
             BuildPass::CatchUp(catch_up) => Some(catch_up.previous.scratch_path().to_path_buf()),
         };
         let engine_rows =
-            self.engine_live_rows_with_ordinals(key.0.as_u64(), key.1.as_u64(), &key.2)?;
+            match self.engine_live_rows_with_ordinals(key.0.as_u64(), key.1.as_u64(), &key.2) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    if let Some(path) = previous_scratch {
+                        remove_scratch(&path);
+                    }
+                    return Err(e);
+                }
+            };
         let job = TextBuildJob {
             pass,
             text_fields: shared.text_fields.to_vec(),
