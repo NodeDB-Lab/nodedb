@@ -422,10 +422,9 @@ impl CoreLoop {
         captures: &[(u64, Vec<u8>)],
         installs: InstallRows<'_>,
     ) -> crate::Result<()> {
-        let settled = std::mem::take(&mut self.write_set_journal.settled);
         let txn = self.sparse.begin_durable_write()?;
         self.sparse
-            .remove_write_set_captures_in_txn(&txn, &settled)?;
+            .remove_write_set_captures_in_txn(&txn, &self.write_set_journal.settled)?;
         match installs {
             InstallRows::None => {}
             InstallRows::Ended(lsns) => self.sparse.remove_redo_install_in_txn(&txn, lsns)?,
@@ -439,6 +438,7 @@ impl CoreLoop {
             engine: "sparse".into(),
             detail: format!("commit write set captures: {e}"),
         })?;
+        self.write_set_journal.settled.clear();
         self.edge_store.persist()
     }
 }
