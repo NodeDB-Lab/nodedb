@@ -37,6 +37,22 @@ pub fn decode(deltas: &[u32]) -> Vec<u32> {
     values
 }
 
+/// Decode delta-encoded values back to absolute sorted values, returning `None`
+/// if the prefix sum overflows `u32`.
+pub fn try_decode(deltas: &[u32]) -> Option<Vec<u32>> {
+    if deltas.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut values = Vec::with_capacity(deltas.len());
+    let mut acc = deltas[0];
+    values.push(acc);
+    for &delta in &deltas[1..] {
+        acc = acc.checked_add(delta)?;
+        values.push(acc);
+    }
+    Some(values)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

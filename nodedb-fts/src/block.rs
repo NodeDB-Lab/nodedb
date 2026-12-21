@@ -223,7 +223,7 @@ impl PostingBlock {
         }
         let packed_deltas = &buf[pos..pos + ids_len];
         let deltas = bitpack::unpack(packed_deltas);
-        let raw_ids = delta::decode(&deltas);
+        let raw_ids = delta::try_decode(&deltas)?;
         let doc_ids: Vec<Surrogate> = raw_ids.into_iter().map(Surrogate).collect();
         pos += ids_len;
 
@@ -443,6 +443,21 @@ mod tests {
     #[test]
     fn rejects_huge_doc_count_with_tiny_payload_before_allocation() {
         assert!(PostingBlock::from_bytes(&u16::MAX.to_le_bytes()).is_none());
+    }
+
+    #[test]
+    fn from_bytes_returns_none_on_overflowing_deltas() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        let packed_ids = bitpack::pack(&[u32::MAX, 1]);
+        buf.extend_from_slice(&(packed_ids.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&packed_ids);
+        let packed_freqs = bitpack::pack(&[1, 1]);
+        buf.extend_from_slice(&(packed_freqs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&packed_freqs);
+        buf.extend_from_slice(&[1, 1]);
+        buf.extend_from_slice(&[0u8; 8]);
+        assert!(PostingBlock::from_bytes(&buf).is_none());
     }
 
     #[test]
