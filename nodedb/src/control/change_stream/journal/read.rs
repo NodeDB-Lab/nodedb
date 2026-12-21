@@ -103,17 +103,40 @@ impl ChangeJournal {
         }
         {
             let mut rows = txn.open_table(ROWS).map_err(storage)?;
-            for (partition, feed) in &feeds {
-                let (_, last) = row_bounds(*partition);
-                let through = row_key(*partition, feed.through);
-                rows.retain_in(
-                    (
-                        Bound::Excluded(through.as_slice()),
-                        Bound::Included(last.as_slice()),
-                    ),
-                    |_, _| false,
-                )
-                .map_err(storage)?;
+            if feeds.is_empty() {
+                rows.retain_in(.., |_, _| false).map_err(storage)?;
+            } else {
+                // `FEEDS` iterates in `partition_key` order, which is the
+                // prefix of `ROWS` keys. Drop every row above each feed's
+                // `through`, and every row belonging to a partition without
+                // a feed record.
+                let mut prev_last: Option<[u8; super::codec::ROW_KEY_LEN]> = None;
+                for (partition, feed) in &feeds {
+                    let (first, last) = row_bounds(*partition);
+                    let gap_low = match &prev_last {
+                        Some(prev) => Bound::Excluded(prev.as_slice()),
+                        None => Bound::Unbounded,
+                    };
+                    rows.retain_in((gap_low, Bound::Excluded(first.as_slice())), |_, _| false)
+                        .map_err(storage)?;
+                    let through = row_key(*partition, feed.through);
+                    rows.retain_in(
+                        (
+                            Bound::Excluded(through.as_slice()),
+                            Bound::Included(last.as_slice()),
+                        ),
+                        |_, _| false,
+                    )
+                    .map_err(storage)?;
+                    prev_last = Some(last);
+                }
+                if let Some(last) = &prev_last {
+                    rows.retain_in(
+                        (Bound::Excluded(last.as_slice()), Bound::Unbounded),
+                        |_, _| false,
+                    )
+                    .map_err(storage)?;
+                }
             }
         }
         txn.commit().map_err(storage)?;
@@ -151,6 +174,13 @@ impl ChangeJournal {
             .map_err(storage)?
             .and_then(|bytes| FeedRecord::decode(bytes.value()))
             .map(|feed| feed.after);
+        if limit == 0 {
+            return Ok(JournalRead {
+                after,
+                changes: Vec::new(),
+                scanned_through: from,
+            });
+        }
         let low = row_key(partition, from);
         let high = row_key(partition, upto);
         let mut changes = Vec::new();
