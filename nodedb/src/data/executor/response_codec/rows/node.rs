@@ -75,7 +75,7 @@ pub(super) fn classify(bytes: &[u8], pos: usize, depth: usize, context: RowConte
 /// Whether any top-level value of `payload` holds a native object at a row
 /// position. JSON text holds none.
 pub(super) fn holds_native_row(payload: &[u8], context: RowContext) -> bool {
-    if payload.first().copied().is_some_and(looks_like_json) {
+    if looks_like_json(payload) {
         return false;
     }
     let mut at = 0;
