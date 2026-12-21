@@ -162,7 +162,21 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
-        if let Err(e) = txn.commit() {
+        #[cfg(feature = "failpoints")]
+        let injected =
+            crate::fail_point::eval_fail(crate::fail_point::FailScope::Any, "point_delete::commit");
+        #[cfg(not(feature = "failpoints"))]
+        let injected: Option<String> = None;
+        let committed = match injected {
+            Some(detail) => Err(detail),
+            None => txn.commit().map_err(|e| e.to_string()),
+        };
+        if let Err(e) = committed {
+            self.seal_journalled();
+            self.fail_stop_core(
+                crate::data::executor::core_loop::fail_stop::FailStopCause::WriteSetUnpersisted,
+                &format!("document commit outcome is unknown: {e}"),
+            );
             let e = abandon_write(
                 self,
                 AbandonedWrite::row(database_id, tid, collection, &storage_key)
