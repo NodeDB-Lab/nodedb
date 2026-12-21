@@ -161,14 +161,15 @@ impl DeferredQueue {
     /// Returns all entries whose `next_retry_ms <= now_ms`.
     pub fn poll_ready(&mut self, now_ms: u64) -> Vec<DeferredEntry> {
         let mut ready = Vec::new();
+        let remaining = self.entries.len();
 
-        while let Some(front) = self.entries.front() {
-            if front.next_retry_ms <= now_ms
-                && let Some(entry) = self.entries.pop_front()
-            {
-                ready.push(entry);
-            } else {
-                break;
+        for _ in 0..remaining {
+            if let Some(entry) = self.entries.pop_front() {
+                if entry.next_retry_ms <= now_ms {
+                    ready.push(entry);
+                } else {
+                    self.entries.push_back(entry);
+                }
             }
         }
 
@@ -451,6 +452,49 @@ mod tests {
         let ready = queue.poll_ready(now + 500);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].peer_id, 2);
+    }
+
+    #[test]
+    fn poll_ready_skips_unready_front_entries() {
+        let mut queue = DeferredQueue::new(10);
+        let now = 1000;
+
+        queue
+            .enqueue(EnqueueDeferredArgs {
+                first_retry_after_ms: 5000,
+                ..test_args(1, b"later1", now)
+            })
+            .unwrap();
+        queue
+            .enqueue(EnqueueDeferredArgs {
+                first_retry_after_ms: 500,
+                ..test_args(2, b"ready1", now)
+            })
+            .unwrap();
+        queue
+            .enqueue(EnqueueDeferredArgs {
+                first_retry_after_ms: 4000,
+                ..test_args(3, b"later2", now)
+            })
+            .unwrap();
+        queue
+            .enqueue(EnqueueDeferredArgs {
+                first_retry_after_ms: 1000,
+                ..test_args(4, b"ready2", now)
+            })
+            .unwrap();
+
+        let ready = queue.poll_ready(now + 1000);
+        let ids: Vec<u64> = ready.iter().map(|e| e.peer_id).collect();
+        assert_eq!(ids, vec![2, 4]);
+        assert_eq!(queue.len(), 2);
+
+        let next = queue.poll_ready(now + 4000);
+        assert_eq!(next.iter().map(|e| e.peer_id).collect::<Vec<_>>(), vec![3]);
+
+        let last = queue.poll_ready(now + 5000);
+        assert_eq!(last.iter().map(|e| e.peer_id).collect::<Vec<_>>(), vec![1]);
+        assert!(queue.is_empty());
     }
 
     #[test]
