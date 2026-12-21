@@ -15,6 +15,9 @@ name: NodeDB CodeQL config
 paths-ignore:
   # Integration tests: every crate's `tests/` directory.
   - "**/tests/**"
+  # Sibling unit-test modules (excluded from published crates via Cargo.toml).
+  - "**/*_tests.rs"
+  - "**/tests.rs"
   # Benchmarks — fixture data, never linked into the server.
   - "**/benches/**"
   # Fuzz targets: deliberately malformed inputs and seed corpora.
