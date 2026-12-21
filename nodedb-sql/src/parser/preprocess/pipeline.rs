@@ -73,10 +73,12 @@ pub fn preprocess(sql: &str) -> Result<Option<PreprocessedSql>, SqlError> {
     let first_word = first_sql_word(&temporal_sql)
         .map(|w| w.to_uppercase())
         .unwrap_or_default();
-    let is_upsert = first_word == "UPSERT";
+    let mut sql_buf = temporal_sql;
+    let mut any_rewrite = any_temporal || search_vector_rewritten;
+    let mut is_upsert = false;
 
-    if is_upsert {
-        let Some(after_into) = text_after_into(&temporal_sql) else {
+    if first_word == "UPSERT" {
+        let Some(after_into) = text_after_into(&sql_buf) else {
             return Err(SqlError::Parse {
                 detail: "UPSERT needs the form UPSERT INTO <collection> ...".to_string(),
             });
@@ -92,15 +94,11 @@ pub fn preprocess(sql: &str) -> Result<Option<PreprocessedSql>, SqlError> {
                 temporal,
             }));
         }
-        return Ok(Some(PreprocessedSql {
-            sql: rewritten,
-            is_upsert: true,
-            temporal,
-        }));
-    }
-
-    if first_word == "INSERT"
-        && let Some(result) = try_rewrite_object_literal(&temporal_sql)?
+        sql_buf = rewritten;
+        is_upsert = true;
+        any_rewrite = true;
+    } else if first_word == "INSERT"
+        && let Some(result) = try_rewrite_object_literal(&sql_buf)?
     {
         return Ok(Some(PreprocessedSql {
             sql: result,
@@ -108,9 +106,6 @@ pub fn preprocess(sql: &str) -> Result<Option<PreprocessedSql>, SqlError> {
             temporal,
         }));
     }
-
-    let mut sql_buf = temporal_sql;
-    let mut any_rewrite = any_temporal || search_vector_rewritten;
 
     if has_operator_outside_literals(&sql_buf, "<->")
         && let Some(rewritten) = rewrite_arrow_distance(&sql_buf)
@@ -143,7 +138,7 @@ pub fn preprocess(sql: &str) -> Result<Option<PreprocessedSql>, SqlError> {
     if any_rewrite {
         return Ok(Some(PreprocessedSql {
             sql: sql_buf,
-            is_upsert: false,
+            is_upsert,
             temporal,
         }));
     }
@@ -165,6 +160,28 @@ mod tests {
         assert!(pp("SELECT * FROM users").is_none());
         assert!(pp("INSERT INTO users (name) VALUES ('alice')").is_none());
         assert!(pp("DELETE FROM users WHERE id = 1").is_none());
+    }
+
+    #[test]
+    fn non_object_literal_upsert_rewrites_vector_ops_and_object_args() {
+        let vec_res =
+            pp("UPSERT INTO docs (dist) SELECT embedding <-> ARRAY[1.0, 2.0] FROM items").unwrap();
+        assert!(vec_res.is_upsert);
+        assert!(
+            vec_res
+                .sql
+                .contains("vector_distance(embedding, ARRAY[1.0, 2.0])"),
+            "got: {}",
+            vec_res.sql
+        );
+        assert!(!vec_res.sql.contains("<->"), "got: {}", vec_res.sql);
+
+        let arg_res =
+            pp("UPSERT INTO docs (score) SELECT text_match(body, 'q', { fuzzy: true }) FROM items")
+                .unwrap();
+        assert!(arg_res.is_upsert);
+        assert!(arg_res.sql.contains("\"fuzzy\""), "got: {}", arg_res.sql);
+        assert!(!arg_res.sql.contains("{ fuzzy"), "got: {}", arg_res.sql);
     }
 
     #[test]

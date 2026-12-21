@@ -16,6 +16,7 @@ use sqlparser::ast::{self, Expr, Ident, VisitMut, VisitorMut};
 use super::outer_ref::marked_qualifier;
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::normalize_ident;
+use crate::planner::select::helpers::unaliased_item_name;
 use crate::resolver::columns::TableScope;
 
 /// The relations a LATERAL subquery's names resolve against.
@@ -46,11 +47,12 @@ pub(super) fn mark_outer_references(
         for item in &mut select.projection {
             match item {
                 ast::SelectItem::UnnamedExpr(expr) => {
-                    // An evaluated entry goes by its text as written, so it
-                    // keeps that name when a column inside it changes.
-                    let written = format!("{expr}").to_lowercase();
+                    // An evaluated entry keeps its unaliased display name
+                    // (preserving string-literal case) when an outer column
+                    // inside it takes its marked qualifier.
+                    let written = unaliased_item_name(expr);
                     qualifier.rewrite(expr)?;
-                    let renamed = format!("{expr}").to_lowercase() != written;
+                    let renamed = unaliased_item_name(expr) != written;
                     if renamed && !matches!(expr, Expr::CompoundIdentifier(_)) {
                         let named = ast::SelectItem::ExprWithAlias {
                             expr: expr.clone(),
@@ -196,4 +198,44 @@ impl VisitorMut for OuterQualifier<'_> {
 /// The identifier of the marked qualifier of outer relation `relation`.
 fn marked_ident(relation: &str) -> Ident {
     Ident::with_quote('"', marked_qualifier(relation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::statement::parse_sql;
+    use crate::resolver::columns::test_support::open_scope;
+
+    fn query(sql: &str) -> ast::Query {
+        let stmts = parse_sql(sql).expect("parse");
+        let ast::Statement::Query(q) = &stmts[0] else {
+            panic!("expected query: {sql}");
+        };
+        (**q).clone()
+    }
+
+    #[test]
+    fn evaluated_entry_preserves_string_literal_case_when_rewritten() {
+        let inner = open_scope("items");
+        let outer = open_scope("users");
+        let outer_names = ["users"];
+        let names = SubqueryNames {
+            inner_scope: &inner,
+            inner_name: "items",
+            outer_scope: &outer,
+            outer_names: &outer_names,
+        };
+        let rewritten =
+            mark_outer_references(&query("SELECT users.tag || 'AbC' FROM items"), &names)
+                .expect("rewrite");
+        let ast::SetExpr::Select(select) = rewritten.body.as_ref() else {
+            panic!("expected select");
+        };
+        match &select.projection[0] {
+            ast::SelectItem::ExprWithAlias { alias, .. } => {
+                assert_eq!(alias.value, "users.tag || 'AbC'");
+            }
+            other => panic!("expected ExprWithAlias, got {other:?}"),
+        }
+    }
 }

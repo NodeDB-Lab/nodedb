@@ -9,7 +9,7 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast;
+use sqlparser::ast::{self, Visit, Visitor};
 
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
@@ -355,21 +355,130 @@ fn outer_field(expr: &ast::Expr, column: &str, outer: &TableScope) -> Result<Str
 }
 
 /// Whether any column reference anywhere in `expr` classifies as a side
-/// `matches` accepts. The walk descends into nested subqueries.
+/// `matches` accepts.
+///
+/// Inside a nested subquery that has its own `FROM` clause, bare identifiers
+/// may bind to the nested query's tables (whose catalog schemas are not loaded
+/// here), and qualifiers matching those tables shadow outer relations. Such
+/// references are skipped rather than blamed on the enclosing scopes.
 fn any_side(
     expr: &ast::Expr,
     inner: &TableScope,
     outer: &TableScope,
     matches: fn(&Side) -> bool,
 ) -> bool {
-    let walk = ast::visit_expressions(expr, |node| {
-        if matches(&classify(node, inner, outer)) {
+    let mut finder = SideFinder {
+        inner,
+        outer,
+        matches,
+        nested_scopes: Vec::new(),
+    };
+    expr.visit(&mut finder).is_break()
+}
+
+struct NestedScope {
+    refs: Vec<String>,
+    has_from: bool,
+}
+
+struct SideFinder<'a> {
+    inner: &'a TableScope,
+    outer: &'a TableScope,
+    matches: fn(&Side) -> bool,
+    nested_scopes: Vec<NestedScope>,
+}
+
+impl Visitor for SideFinder<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+        let mut scope = NestedScope {
+            refs: Vec::new(),
+            has_from: false,
+        };
+        collect_set_expr_scope(query.body.as_ref(), &mut scope);
+        self.nested_scopes.push(scope);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.nested_scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+        match expr {
+            ast::Expr::Identifier(_) if self.nested_scopes.iter().any(|s| s.has_from) => {
+                return ControlFlow::Continue(());
+            }
+            ast::Expr::CompoundIdentifier(parts)
+                if parts.len() == 2
+                    && self
+                        .nested_scopes
+                        .iter()
+                        .any(|s| s.refs.contains(&normalize_ident(&parts[0]))) =>
+            {
+                return ControlFlow::Continue(());
+            }
+            _ => {}
+        }
+        if (self.matches)(&classify(expr, self.inner, self.outer)) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
-    });
-    walk.is_break()
+    }
+}
+
+fn collect_set_expr_scope(set_expr: &ast::SetExpr, scope: &mut NestedScope) {
+    match set_expr {
+        ast::SetExpr::Select(select) => {
+            if !select.from.is_empty() {
+                scope.has_from = true;
+            }
+            for twj in &select.from {
+                collect_factor_refs(&twj.relation, &mut scope.refs);
+                for join in &twj.joins {
+                    collect_factor_refs(&join.relation, &mut scope.refs);
+                }
+            }
+        }
+        ast::SetExpr::SetOperation { left, right, .. } => {
+            collect_set_expr_scope(left, scope);
+            collect_set_expr_scope(right, scope);
+        }
+        _ => {}
+    }
+}
+
+fn collect_factor_refs(factor: &ast::TableFactor, out: &mut Vec<String>) {
+    match factor {
+        ast::TableFactor::Table { name, alias, .. } => {
+            if let Some(alias) = alias {
+                out.push(normalize_ident(&alias.name));
+            } else if let Some(last) = name.0.last().and_then(|part| part.as_ident()) {
+                out.push(normalize_ident(last));
+            }
+        }
+        ast::TableFactor::Derived {
+            alias: Some(alias), ..
+        } => {
+            out.push(normalize_ident(&alias.name));
+        }
+        ast::TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => {
+            if let Some(alias) = alias {
+                out.push(normalize_ident(&alias.name));
+            }
+            collect_factor_refs(&table_with_joins.relation, out);
+            for join in &table_with_joins.joins {
+                collect_factor_refs(&join.relation, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether any column reference anywhere in `expr` names an outer relation.
@@ -553,5 +662,53 @@ mod tests {
             SubqueryForm::In,
         );
         assert!(detail.contains("two or more query levels"), "{detail}");
+    }
+
+    /// A bare column inside a nested subquery with its own FROM clause may
+    /// belong to that nested table and is not refused as a two-level
+    /// correlation even when an outer scope accepts the same column name.
+    #[test]
+    fn nested_subquery_own_bare_column_is_not_refused_as_two_level() {
+        let strict_orders = TableScope::single(ResolvedTable {
+            name: "orders".into(),
+            alias: Some("o2".into()),
+            info: CollectionInfo {
+                name: "orders".into(),
+                engine: EngineType::DocumentStrict,
+                columns: vec![crate::types::ColumnInfo {
+                    name: "amount".into(),
+                    data_type: crate::types_expr::SqlDataType::Int64,
+                    nullable: false,
+                    is_primary_key: false,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                }],
+                primary_key: None,
+                has_auto_tier: false,
+                indexes: Vec::new(),
+                bitemporal: false,
+                primary: nodedb_types::PrimaryEngine::Document,
+                vector_primary: None,
+                partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                open_schema: false,
+                text_indexes: None,
+                vector_indexes: None,
+            },
+        })
+        .expect("scope");
+        let body = split_over(
+            &select(
+                "SELECT o2.amount FROM orders o2 \
+                 WHERE o2.amount IN (SELECT t.v FROM tags t WHERE id = 1)",
+            ),
+            strict_orders,
+            &open_scope("users"),
+            SubqueryForm::In,
+        )
+        .expect("bare column in nested subquery must not be treated as outer");
+        assert!(!body.is_correlated());
+        assert_eq!(body.local_conjuncts.len(), 1);
     }
 }

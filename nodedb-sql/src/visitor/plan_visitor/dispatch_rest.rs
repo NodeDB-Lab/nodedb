@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Second half of the exhaustive [`SqlPlan`] → [`PlanVisitor`] dispatcher.
 //!
-//! Handles set-ops, array DDL/DML/TVF, merge, lateral, and index-DDL
-//! variants. Called only from [`super::dispatch::dispatch`]'s trailing
-//! `other => dispatch_rest(visitor, other)` arm; the variants handled there
-//! reach the trailing `unreachable!()` arm here, which exists solely to
-//! satisfy the compiler that this match is exhaustive over the full
-//! `SqlPlan` enum without repeating their field lists.
+//! Handles hybrid/spatial/recursive, set-ops, array DDL/DML/TVF, merge,
+//! lateral, and index-DDL variants. Called only from
+//! [`super::dispatch::dispatch`]'s explicit variant-list arm; the variants
+//! handled in `dispatch` reach the trailing `unreachable!()` arm here.
 use super::args::{
     AlterArrayVisitArgs, ArrayAggVisitArgs, ArraySliceVisitArgs, CreateArrayVisitArgs,
-    LateralLoopVisitArgs, LateralTopKVisitArgs, MergeVisitArgs, VectorPrimaryDeleteVisitArgs,
-    VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
+    HybridSearchTripleVisitArgs, HybridSearchVisitArgs, LateralLoopVisitArgs, LateralTopKVisitArgs,
+    MergeVisitArgs, RecursiveScanVisitArgs, RecursiveValueVisitArgs, SpatialScanVisitArgs,
+    VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
 };
 use super::trait_def::PlanVisitor;
 use crate::types::SqlPlan;
 use crate::types::{
     AlterArrayPlan, ArrayAggPlan, ArrayElementwisePlan, ArraySlicePlan, CreateArrayPlan,
-    CreateIndexPlan, CtePlan, DeleteArrayPlan, DropIndexPlan, InsertArrayPlan, LateralLoopPlan,
-    LateralTopKPlan, MergePlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan,
+    CreateIndexPlan, CtePlan, DeleteArrayPlan, DropIndexPlan, HybridSearchPlan,
+    HybridSearchTriplePlan, InsertArrayPlan, LateralLoopPlan, LateralTopKPlan, MergePlan,
+    RecursiveScanPlan, RecursiveValuePlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan,
     VectorPrimaryTruncatePlan, VectorPrimaryUpdatePlan,
 };
 
@@ -26,6 +26,128 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
     plan: &SqlPlan,
 ) -> Result<V::Output, V::Error> {
     match plan {
+        SqlPlan::HybridSearch(HybridSearchPlan {
+            collection,
+            vector_field,
+            query_vector,
+            text_field,
+            query_text,
+            filters,
+            top_k,
+            ef_search,
+            vector_weight,
+            mode,
+            fuzzy,
+            score_alias,
+            projection: _,
+            temporal,
+        }) => visitor.hybrid_search(HybridSearchVisitArgs {
+            collection,
+            vector_field,
+            query_vector,
+            text_field: text_field.as_deref(),
+            query_text,
+            filters,
+            top_k: *top_k,
+            ef_search: *ef_search,
+            vector_weight: *vector_weight,
+            mode: *mode,
+            fuzzy: *fuzzy,
+            score_alias: score_alias.as_deref(),
+            temporal,
+        }),
+        SqlPlan::HybridSearchTriple(HybridSearchTriplePlan {
+            collection,
+            vector_field,
+            query_vector,
+            text_field,
+            query_text,
+            filters,
+            graph_seed_id,
+            graph_depth,
+            graph_edge_label,
+            top_k,
+            ef_search,
+            mode,
+            fuzzy,
+            rrf_k,
+            score_alias,
+            projection: _,
+            temporal,
+        }) => visitor.hybrid_search_triple(HybridSearchTripleVisitArgs {
+            collection,
+            vector_field,
+            query_vector,
+            text_field: text_field.as_deref(),
+            query_text,
+            filters,
+            graph_seed_id,
+            graph_depth: *graph_depth,
+            graph_edge_label: graph_edge_label.as_deref(),
+            top_k: *top_k,
+            ef_search: *ef_search,
+            mode: *mode,
+            fuzzy: *fuzzy,
+            rrf_k: *rrf_k,
+            score_alias: score_alias.as_deref(),
+            temporal,
+        }),
+        SqlPlan::SpatialScan {
+            collection,
+            field,
+            predicate,
+            query_geometry,
+            distance_meters,
+            attribute_filters,
+            limit,
+            projection,
+            temporal,
+        } => visitor.spatial_scan(SpatialScanVisitArgs {
+            collection,
+            field,
+            predicate,
+            query_geometry,
+            distance_meters: *distance_meters,
+            attribute_filters,
+            limit: *limit,
+            projection,
+            temporal,
+        }),
+        SqlPlan::RecursiveScan(RecursiveScanPlan {
+            collection,
+            base_filters,
+            recursive_filters,
+            join_link,
+            max_iterations,
+            distinct,
+            limit,
+            projection: _,
+        }) => visitor.recursive_scan(RecursiveScanVisitArgs {
+            collection,
+            base_filters,
+            recursive_filters,
+            join_link: join_link.as_ref(),
+            max_iterations: *max_iterations,
+            distinct: *distinct,
+            limit: *limit,
+        }),
+        SqlPlan::RecursiveValue(RecursiveValuePlan {
+            cte_name,
+            columns,
+            init_exprs,
+            step_exprs,
+            condition,
+            max_depth,
+            distinct,
+        }) => visitor.recursive_value(RecursiveValueVisitArgs {
+            cte_name,
+            columns,
+            init_exprs,
+            step_exprs,
+            condition: condition.as_deref(),
+            max_depth: *max_depth,
+            distinct: *distinct,
+        }),
         SqlPlan::Union { inputs, distinct } => visitor.union(inputs, *distinct),
         SqlPlan::Intersect { left, right, all } => visitor.intersect(left, right, *all),
         SqlPlan::Except { left, right, all } => visitor.except(left, right, *all),
