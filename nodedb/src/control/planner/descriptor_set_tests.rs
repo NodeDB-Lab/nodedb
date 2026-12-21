@@ -153,3 +153,33 @@ fn equal_sets_are_byte_equal_regardless_of_insert_order() {
     b.record(id("z"), s(1));
     assert_eq!(a, b);
 }
+
+#[test]
+fn duplicate_descriptor_with_different_versions_keeps_lower_version() {
+    let mut set = DescriptorVersionSet::new();
+    set.record(id("a"), 1);
+    set.record(id("a"), 2);
+    assert_eq!(set.iter().next().map(|(_, v)| v), Some(1));
+    assert!(!set.all_fresh(|_| Some(2), policies(0, 0, 0)));
+    assert!(set.all_fresh(|_| Some(1), policies(0, 0, 0)));
+
+    let mut rev = DescriptorVersionSet::new();
+    rev.record(id("a"), 2);
+    rev.record(id("a"), 1);
+    assert_eq!(rev.iter().next().map(|(_, v)| v), Some(1));
+}
+
+#[test]
+fn duplicate_descriptor_with_different_versions_keeps_lower_version() {
+    let mut set = DescriptorVersionSet::new();
+    set.record(id("a"), s(1));
+    set.record(id("a"), s(2));
+    assert_eq!(set.iter().next().map(|(_, v)| v), Some(s(1)));
+    assert!(!set.all_fresh(|_| Some(s(2)), policies(0, 0, 0)));
+    assert!(set.all_fresh(|_| Some(s(1)), policies(0, 0, 0)));
+
+    let mut rev = DescriptorVersionSet::new();
+    rev.record(id("a"), s(2));
+    rev.record(id("a"), s(1));
+    assert_eq!(rev.iter().next().map(|(_, v)| v), Some(s(1)));
+}

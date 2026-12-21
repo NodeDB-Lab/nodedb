@@ -435,7 +435,16 @@ fn peek_two_word_keyword(
     match (first_upper, second_upper.as_str()) {
         ("END", "IF") => Some(("END IF", j)),
         ("END", "LOOP") => Some(("END LOOP", j)),
-        ("RETURN", "QUERY") => Some(("RETURN QUERY", j)),
+        ("RETURN", "QUERY") => {
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let starts_query = bytes
+                .get(k)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'(');
+            starts_query.then_some(("RETURN QUERY", j))
+        }
         _ => None,
     }
 }
