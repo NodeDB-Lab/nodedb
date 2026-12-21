@@ -110,15 +110,6 @@ impl CoreLoop {
         self.graph_tuning = tuning;
     }
 
-    /// Set timeseries engine tuning (memtable soft/hard budgets + tag
-    /// cardinality ceiling), called after open, before the event loop starts.
-    ///
-    /// Call this before any ingest or WAL replay. Each collection's memtable
-    /// captures these limits when it is CREATED and keeps them for its whole
-    /// life, so a memtable built ahead of this call would silently keep the
-    /// defaults.
-    /// Apply vector engine tuning. Must land before the checkpoint restore:
-    /// restored collections take its seal threshold.
     /// Set the commit snapshot window: a commit whose snapshot trails its
     /// own ordinal by more is refused on every replica. Every node runs one
     /// value.
@@ -132,10 +123,19 @@ impl CoreLoop {
         self.redo_apply.stream_batch_bytes = bytes;
     }
 
+    /// Apply vector engine tuning. Must land before the checkpoint restore:
+    /// restored collections take its seal threshold.
     pub fn set_vector_tuning(&mut self, tuning: nodedb_types::config::tuning::VectorTuning) {
         self.vector_tuning = tuning;
     }
 
+    /// Set timeseries engine tuning (memtable soft/hard budgets + tag
+    /// cardinality ceiling), called after open, before the event loop starts.
+    ///
+    /// Call this before any ingest or WAL replay. Each collection's memtable
+    /// captures these limits when it is CREATED and keeps them for its whole
+    /// life, so a memtable built ahead of this call would silently keep the
+    /// defaults.
     pub fn set_timeseries_tuning(
         &mut self,
         tuning: nodedb_types::config::tuning::TimeseriesToning,
