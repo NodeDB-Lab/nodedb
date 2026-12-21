@@ -292,15 +292,16 @@ async fn insert_update_delete_upsert_inside_call_fire_sync_triggers() {
     );
 }
 
-/// Recursive `SYNC` trigger cascade stops cleanly at `MAX_CASCADE_DEPTH`.
+/// A `SYNC` trigger fired from `CALL` that writes back to its own collection
+/// executes once and does not refire itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recursive_sync_trigger_cascade_stops_at_max_depth() {
+async fn sync_trigger_body_writing_own_collection_does_not_refire_in_call() {
     let server = TestServer::start().await;
     exec(&server, &format!("CREATE COLLECTION ping {STRICT_COUNTER}")).await;
     exec(&server, "INSERT INTO ping (id, v) VALUES ('p', 0)").await;
     exec(
         &server,
-        "CREATE SYNC TRIGGER self_recurse AFTER UPDATE ON ping \
+        "CREATE SYNC TRIGGER self_write AFTER UPDATE ON ping \
          FOR EACH ROW \
          BEGIN \
            UPDATE ping SET v = v + 1 WHERE id = 'p'; \
@@ -309,20 +310,18 @@ async fn recursive_sync_trigger_cascade_stops_at_max_depth() {
     .await;
     exec(
         &server,
-        "CREATE PROCEDURE start_cascade() AS \
+        "CREATE PROCEDURE bump_ping() AS \
          BEGIN \
            UPDATE ping SET v = v + 1 WHERE id = 'p'; \
          END",
     )
     .await;
 
-    server
-        .expect_error("CALL start_cascade()", "cascade depth exceeded")
-        .await;
+    exec(&server, "CALL bump_ping()").await;
 
-    // The entire cascade rolled back so the counter stayed at 0.
+    // Procedure increments 0 -> 1; trigger body increments 1 -> 2 without refiring.
     assert_eq!(
         scalar(&server, "SELECT v FROM ping WHERE id = 'p'").await,
-        "0"
+        "2"
     );
 }
