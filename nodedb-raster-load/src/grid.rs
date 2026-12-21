@@ -57,10 +57,26 @@ impl CellGrid {
     }
 }
 
+/// Convert a finite `f64` rounded to the nearest integer to `i64`, returning
+/// `None` if it falls outside `[i64::MIN, i64::MAX]`.
+fn checked_f64_to_i64(value: f64) -> Option<i64> {
+    const LOWER: f64 = i64::MIN as f64;
+    const UPPER_EXCLUSIVE: f64 = -LOWER;
+    let rounded = value.round();
+    if rounded.is_finite() && (LOWER..UPPER_EXCLUSIVE).contains(&rounded) {
+        Some(rounded as i64)
+    } else {
+        None
+    }
+}
+
 fn world_coord(value: f64, int: bool) -> CoordLiteral {
     if int {
-        // Open proved every centre on this axis whole and inside the domain.
-        CoordLiteral::Int64(value.round() as i64)
+        // Open proved every centre on this axis whole and inside the i64 domain.
+        CoordLiteral::Int64(
+            checked_f64_to_i64(value)
+                .expect("INT64 world coordinate outside i64 range after open check"),
+        )
     } else {
         CoordLiteral::Float64(value)
     }
@@ -206,7 +222,12 @@ fn check_world_span(dim: &ViewDim, corners: &[f64; 4]) -> Result<(), RasterLoadE
     let lo = corners.iter().copied().fold(f64::INFINITY, f64::min);
     let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     match dim.dtype {
-        DimType::Int64 => check_int_span(dim, lo.round() as i64, hi.round() as i64),
+        DimType::Int64 => {
+            let (Some(lo_i), Some(hi_i)) = (checked_f64_to_i64(lo), checked_f64_to_i64(hi)) else {
+                return Err(outside(dim, lo.to_string(), hi.to_string()));
+            };
+            check_int_span(dim, lo_i, hi_i)
+        }
         DimType::Float64 | DimType::TimestampMs | DimType::String => {
             let inside = match (&dim.lo, &dim.hi) {
                 (DomainBound::Float64(d_lo), DomainBound::Float64(d_hi)) => {
@@ -409,5 +430,27 @@ mod tests {
             let err = check_world_span(&idim, &corners).expect_err("int non-finite corner");
             assert_eq!(err.sqlstate(), "22003");
         }
+    }
+
+    #[test]
+    fn check_world_span_rejects_out_of_i64_range_on_int_axis() {
+        let full_i64 = int_dim("x", i64::MIN, i64::MAX);
+        for corners in [
+            [1e20, 1e20, 1e20, 1e20],
+            [-1e20, -1e20, -1e20, -1e20],
+            [i64::MAX as f64, 0.0, 0.0, 0.0],
+        ] {
+            let err = check_world_span(&full_i64, &corners).expect_err("out of i64 range");
+            assert_eq!(err.sqlstate(), "22003");
+        }
+        let max_exact_f64_in_i64 = 9_223_372_036_854_774_784.0_f64;
+        assert!(check_world_span(&full_i64, &[i64::MIN as f64; 4]).is_ok());
+        assert!(check_world_span(&full_i64, &[max_exact_f64_in_i64; 4]).is_ok());
+
+        let y_dim = int_dim("y", i64::MIN, i64::MAX);
+        let overflow_gt = [1e20, 1.0, 0.0, 0.5, 0.0, -1.0];
+        let err = plan_grid(&input(&full_i64, &y_dim, None, overflow_gt))
+            .expect_err("overflowing world origin on INT64 axis");
+        assert_eq!(err.sqlstate(), "22003");
     }
 }
