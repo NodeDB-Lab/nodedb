@@ -178,3 +178,89 @@ async fn a_grant_event_applies_to_its_own_database_only() {
     assert!(guard.get_grant(db2, "d1", "role_a").is_none());
     assert!(guard.get_grant(SCOPE, "d1", "role_a").is_none());
 }
+
+#[tokio::test]
+async fn update_clearing_parent_id_removes_stale_edge_and_bulk_marks_reload() {
+    let cache = cache_with_tree();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let make_doc = |sequence: u64, op: WriteOp, row: serde_json::Value| WriteEvent {
+        sequence,
+        collection: Arc::from(
+            nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "docs").as_str(),
+        ),
+        op,
+        row_id: RowId::row(nodedb_types::RowIdentity::from_user_key("d1")),
+        lsn: Lsn::new(sequence),
+        record: None,
+        database_id: DatabaseId::DEFAULT,
+        tenant_id: TenantId::new(TENANT),
+        vshard_id: VShardId::new(0),
+        source: EventSource::User,
+        new_value: Some(Arc::from(
+            nodedb_types::json_to_msgpack(&row).expect("encode doc row"),
+        )),
+        old_value: None,
+        system_time_ms: None,
+        valid_time_ms: None,
+        valid_interval: None,
+        user_id: None,
+        statement_digest: None,
+        commit_hlc: Some(crate::event::test_utils::test_commit_hlc()),
+        image_fault: None,
+    };
+
+    apply_ring_events(
+        0,
+        &[make_doc(
+            1,
+            WriteOp::Insert,
+            serde_json::json!({"id": "child", "parent_id": "root"}),
+        )],
+        &cache,
+        &notify,
+    )
+    .await;
+    assert_eq!(cache.read().await.get_parent(SCOPE, "child"), Some("root"));
+
+    apply_ring_events(
+        0,
+        &[make_doc(
+            2,
+            WriteOp::Update,
+            serde_json::json!({"id": "child", "parent_id": null}),
+        )],
+        &cache,
+        &notify,
+    )
+    .await;
+    assert_eq!(cache.read().await.get_parent(SCOPE, "child"), None);
+
+    apply_ring_events(
+        0,
+        &[make_doc(
+            3,
+            WriteOp::BulkInsert { count: 5 },
+            serde_json::json!({}),
+        )],
+        &cache,
+        &notify,
+    )
+    .await;
+    assert!(cache.read().await.progress().is_stale());
+
+    cache.write().await.progress_mut().install_reload(&[3]);
+    assert!(!cache.read().await.progress().is_stale());
+
+    apply_ring_events(
+        0,
+        &[make_doc(
+            4,
+            WriteOp::BulkDelete { count: 2 },
+            serde_json::json!({}),
+        )],
+        &cache,
+        &notify,
+    )
+    .await;
+    assert!(cache.read().await.progress().is_stale());
+}

@@ -94,11 +94,15 @@ fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
             {
                 invalidation::on_grant_upsert(cache, scope, &grant);
             }
-            if is_resource_graph
-                && let Some(ref val) = new_val
-                && let Some((child_id, parent_id)) = extract_edge(val)
-            {
-                invalidation::on_edge_upsert(cache, scope, child_id, parent_id);
+            if is_resource_graph && let Some(ref val) = new_val {
+                if let Some((child_id, parent_id)) = extract_edge(val) {
+                    invalidation::on_edge_upsert(cache, scope, child_id, parent_id);
+                } else if matches!(event.op, crate::event::types::WriteOp::Update)
+                    && let Some(child_id) = val.get("id").and_then(|v| v.as_str())
+                    && cache.get_parent(scope, child_id).is_some()
+                {
+                    invalidation::on_edge_delete(cache, scope, child_id);
+                }
             }
         }
         crate::event::types::WriteOp::Delete => {
@@ -125,9 +129,11 @@ fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
             }
         }
         crate::event::types::WriteOp::BulkInsert { .. }
-        | crate::event::types::WriteOp::BulkDelete { .. }
-        | crate::event::types::WriteOp::Heartbeat
-        | crate::event::types::WriteOp::Publish => {}
+        | crate::event::types::WriteOp::BulkDelete { .. } => {
+            cache.progress_mut().mark_reload_needed();
+            cache.bump_tenant_version(scope.tenant_id);
+        }
+        crate::event::types::WriteOp::Heartbeat | crate::event::types::WriteOp::Publish => {}
     }
 
     debug!(
