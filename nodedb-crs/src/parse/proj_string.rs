@@ -217,13 +217,22 @@ fn parse_ellipsoid(
         if f == 0.0 {
             0.0
         } else {
-            1.0 / positive("f", f)?
+            let f = positive("f", f)?;
+            let inv = 1.0 / f;
+            if !inv.is_finite() {
+                return Err(CrsParseError::invalid("f", &f.to_string()));
+            }
+            inv
         }
     } else if let Some(b) = p.number("b")? {
         if b == a {
             0.0
         } else if b > 0.0 && b < a {
-            a / (a - b)
+            let inv = a / (a - b);
+            if !inv.is_finite() {
+                return Err(CrsParseError::invalid("b", &b.to_string()));
+            }
+            inv
         } else {
             return Err(CrsParseError::invalid("b", &b.to_string()));
         }
@@ -509,5 +518,13 @@ mod tests {
             panic!("expected stere");
         };
         assert_eq!(s.lat0_deg, -90.0);
+    }
+
+    #[test]
+    fn rejects_subnormal_flattening_overflow() {
+        assert!(matches!(
+            parse("+proj=longlat +a=6378137 +f=1e-320"),
+            Err(CrsParseError::InvalidValue { ref key, .. }) if key.as_ref() == "f"
+        ));
     }
 }
