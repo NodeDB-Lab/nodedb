@@ -196,13 +196,9 @@ fn parse_value(s: &str) -> Option<Value> {
         return Some(Value::Bool(false));
     }
 
-    // Quoted string: 'text' or "text"
-    if let Some(inner) = s
-        .strip_prefix('\'')
-        .and_then(|rest| rest.strip_suffix('\''))
-        .or_else(|| s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')))
-    {
-        return Some(Value::String(inner.to_string()));
+    // Quoted string: 'text' (unescaping SQL `''`) or "text"
+    if let Some(unescaped) = parse_quoted_string(s, '\'').or_else(|| parse_quoted_string(s, '"')) {
+        return Some(Value::String(unescaped));
     }
 
     // Integer
@@ -215,6 +211,26 @@ fn parse_value(s: &str) -> Option<Value> {
         return Some(Value::Float(f));
     }
 
+    None
+}
+
+/// Parse a single quoted literal, unescaping doubled quotes (`''` or `""`).
+/// Returns `None` if unterminated or if trailing characters follow the closing quote.
+fn parse_quoted_string(s: &str, quote: char) -> Option<String> {
+    let rest = s.strip_prefix(quote)?;
+    let mut chars = rest.chars().peekable();
+    let mut out = String::with_capacity(rest.len());
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            if chars.peek() == Some(&quote) {
+                chars.next();
+                out.push(quote);
+                continue;
+            }
+            return chars.next().is_none().then_some(out);
+        }
+        out.push(ch);
+    }
     None
 }
 
