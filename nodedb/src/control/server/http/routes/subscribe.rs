@@ -130,9 +130,10 @@ impl SubscriptionManager {
 
 /// Check if a change event matches a subscription's filter.
 ///
-/// If no filter is set, all events for the collection match.
-/// If a filter is set, the event matches if all filter fields
-/// are present in the event metadata (shallow JSON comparison).
+/// If no filter is set, all events for the collection and tenant match.
+/// If a filter is set, it must be a JSON object and every key/value pair must
+/// match `event.after` (shallow JSON equality); events without an `after`
+/// object do not match a non-empty filter.
 pub fn matches_filter(
     event: &ChangeEvent,
     collection: &str,
@@ -145,18 +146,19 @@ pub fn matches_filter(
     if event.tenant_id != tenant_id {
         return false;
     }
-    // If no filter, all events for this collection match.
-    if filter.is_none() {
+    let Some(filter) = filter else {
+        return true;
+    };
+    let Some(predicates) = filter.as_object() else {
+        return false;
+    };
+    if predicates.is_empty() {
         return true;
     }
-    // Filter matching happens at the document level, not the event level.
-    // Since change events don't carry the full document body (only doc_id),
-    // filter evaluation would require a secondary read. For now, we deliver
-    // all events for the collection and let the client filter.
-    //
-    // Future: integrate with the change stream to carry relevant fields
-    // in the event payload for server-side filtering without a secondary read.
-    true
+    let Some(doc) = event.after.as_ref().and_then(|v| v.as_object()) else {
+        return false;
+    };
+    predicates.iter().all(|(k, v)| doc.get(k) == Some(v))
 }
 
 #[cfg(test)]

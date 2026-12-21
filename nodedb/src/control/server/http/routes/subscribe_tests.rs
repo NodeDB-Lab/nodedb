@@ -35,6 +35,41 @@ fn filter_matching() {
     assert!(matches_filter(&event, "orders", TenantId::new(1), None));
     assert!(!matches_filter(&event, "users", TenantId::new(1), None));
     assert!(!matches_filter(&event, "orders", TenantId::new(99), None));
+
+    let status_filter = serde_json::json!({"status": "pending"});
+    assert!(!matches_filter(
+        &event,
+        "orders",
+        TenantId::new(1),
+        Some(&status_filter)
+    ));
+    assert!(matches_filter(
+        &event,
+        "orders",
+        TenantId::new(1),
+        Some(&serde_json::json!({}))
+    ));
+    assert!(!matches_filter(
+        &event,
+        "orders",
+        TenantId::new(1),
+        Some(&serde_json::json!("not-an-object"))
+    ));
+
+    let mut with_after = event.clone();
+    with_after.after = Some(serde_json::json!({"status": "pending", "total": 42}));
+    assert!(matches_filter(
+        &with_after,
+        "orders",
+        TenantId::new(1),
+        Some(&status_filter)
+    ));
+    assert!(!matches_filter(
+        &with_after,
+        "orders",
+        TenantId::new(1),
+        Some(&serde_json::json!({"status": "paid"}))
+    ));
 }
 
 #[test]
