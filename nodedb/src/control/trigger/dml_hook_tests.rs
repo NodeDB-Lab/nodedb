@@ -287,3 +287,79 @@ async fn fetch_old_row_enforces_fenced_permission_tree_on_point_get() {
         "lapsed-lease refusal must not dispatch to Data Plane"
     );
 }
+
+#[tokio::test]
+async fn fetch_old_row_propagates_error_status_instead_of_empty_row() {
+    use std::time::Duration;
+
+    use crate::bridge::envelope::{Payload, Response, Status};
+
+    let directory = tempfile::tempdir().expect("create trigger hook error directory");
+    let wal = Arc::new(
+        WalManager::open_for_testing(&directory.path().join("trigger-hook-err.wal"))
+            .expect("open trigger hook test WAL"),
+    );
+    let (dispatcher, mut data_sides) = Dispatcher::new(1, 2);
+    let state = SharedState::new(dispatcher, wal).expect("construct trigger hook state");
+    let database_id = DatabaseId::new(17);
+    let identity = AuthenticatedIdentity::new_regular(
+        42,
+        "trigger-reader",
+        TenantId::new(7),
+        AuthMethod::Trust,
+        vec![Role::ReadWrite],
+        Some(database_id),
+        DatabaseSet::Some(smallvec::smallvec![database_id]),
+    );
+    let mut auth = AuthContext::from_identity(&identity, "trigger-hook-err-session".into());
+    auth.database_id = Some(database_id);
+    let collection = nodedb_types::QualifiedCollection::new(database_id, "orders");
+    let key = nodedb_types::CollectionKey::from_bare(database_id, "orders");
+    state
+        .surrogate_assigner
+        .assign_bound(key, identity.tenant_id, b"order-err")
+        .await
+        .expect("bind test surrogate");
+
+    let mut ds = data_sides.remove(0);
+    let responder_state = Arc::clone(&state);
+    let responder = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(req) = ds.request_rx.try_pop() {
+                responder_state.tracker.complete(Response {
+                    request_id: req.inner.request_id,
+                    status: Status::Error,
+                    attempt: 0,
+                    partial: false,
+                    payload: Payload::empty(),
+                    watermark_lsn: crate::types::Lsn::new(1),
+                    read_vshards: crate::types::ReadShards::new(),
+                    error_code: None,
+                    stage_vote: None,
+                    write_set: Vec::new(),
+                });
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for PointGet dispatch"
+            );
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let err = fetch_old_row(
+        &state,
+        &identity,
+        database_id,
+        &auth,
+        &collection,
+        "order-err",
+        None,
+    )
+    .await
+    .expect_err("error status must not be treated as absent row");
+    responder.await.expect("responder joins");
+    assert!(matches!(err, crate::Error::PlanError { .. }), "{err:?}");
+}
