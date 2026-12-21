@@ -23,6 +23,11 @@ fn parse_vector_string_accepts_all_forms() {
         None,
         "trailing text must be refused"
     );
+    assert_eq!(
+        parse_vector_string("ARRAY[0.1, 0.2, 0.3] extra"),
+        None,
+        "trailing text after ARRAY[...] must be refused"
+    );
     assert_eq!(parse_vector_string("not-json"), None);
     assert_eq!(
         parse_vector_string("7"),

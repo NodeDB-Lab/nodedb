@@ -12,9 +12,9 @@
 ///
 /// Bare numbers (`"7"`) and non-finite values (`"nan"`, `"inf"`) are refused.
 pub fn parse_vector_string(s: &str) -> Option<Vec<f32>> {
-    if crate::starts_with_ascii_case_insensitive(s, "ARRAY[") {
+    if crate::starts_with_ascii_case_insensitive(s, "ARRAY[") && s.ends_with(']') {
         let start = "ARRAY[".len();
-        let end = s.rfind(']')?;
+        let end = s.len() - 1;
         if end <= start {
             return None;
         }
