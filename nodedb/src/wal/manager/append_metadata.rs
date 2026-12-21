@@ -18,6 +18,7 @@ impl WalAppender<'_> {
     /// metadata, not sharded user data.
     pub fn append_temporal_purge(
         &self,
+        database_id: DatabaseId,
         tid: TenantId,
         engine: nodedb_wal::TemporalPurgeEngine,
         collection: &str,
@@ -36,7 +37,7 @@ impl WalAppender<'_> {
             RecordType::TemporalPurge,
             tid,
             VShardId::new(0),
-            DatabaseId::DEFAULT,
+            database_id,
             &payload,
         )
     }
