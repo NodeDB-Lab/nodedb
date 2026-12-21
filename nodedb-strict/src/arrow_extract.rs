@@ -69,7 +69,7 @@ pub fn extract_column_to_arrow(
             ulid::Ulid::from_bytes(b).to_string()
         }),
         ColumnType::Duration => extract_int64(decoder, tuples, col_idx, n), // i64 microseconds
-        ColumnType::Regex => extract_string(decoder, tuples, col_idx, n),   // stored as string
+        ColumnType::Regex => extract_regex(decoder, tuples, col_idx, n),
         ColumnType::SparseVector => extract_string(decoder, tuples, col_idx, n), // stored as string
         ColumnType::Vector(dim) => extract_vector(decoder, tuples, col_idx, n, *dim as usize),
         // ColumnType is #[non_exhaustive]; unknown future types are extracted
@@ -235,6 +235,39 @@ fn extract_string(
     } else {
         Ok(Arc::new(array))
     }
+}
+
+fn extract_regex(
+    decoder: &TupleDecoder,
+    tuples: &[&[u8]],
+    col_idx: usize,
+    n: usize,
+) -> Result<ArrayRef, StrictError> {
+    let mut strs: Vec<Option<String>> = Vec::with_capacity(n);
+
+    for tuple in tuples {
+        if let Some(raw) = decoder.extract_variable_raw(tuple, col_idx)? {
+            match zerompk::from_msgpack::<nodedb_types::value::Value>(raw) {
+                Ok(nodedb_types::value::Value::Regex(pattern)) => strs.push(Some(pattern)),
+                Ok(other) => {
+                    return Err(StrictError::CorruptCell {
+                        column_type: ColumnType::Regex,
+                        detail: format!("expected a regex value, got {other:?}"),
+                    });
+                }
+                Err(e) => {
+                    return Err(StrictError::CorruptCell {
+                        column_type: ColumnType::Regex,
+                        detail: e.to_string(),
+                    });
+                }
+            }
+        } else {
+            strs.push(None);
+        }
+    }
+
+    Ok(Arc::new(StringArray::from(strs)))
 }
 
 fn extract_binary(
@@ -575,5 +608,30 @@ mod tests {
         assert!(dec_strs.is_null(1));
         assert_eq!(dec_strs.value(2), "-0.005");
         assert_eq!(dec_strs.null_count(), 1);
+    }
+
+    #[test]
+    fn extract_regex_column_decodes_msgpack() {
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("pat", ColumnType::Regex),
+        ])
+        .unwrap();
+        let decoder = TupleDecoder::new(&schema);
+        let rows = vec![
+            vec![Value::Integer(1), Value::Regex("^[a-z]+$".into())],
+            vec![Value::Integer(2), Value::Null],
+            vec![Value::Integer(3), Value::Regex("foo|bar".into())],
+        ];
+        let encoded = encode_rows(&schema, &rows);
+        let refs: Vec<&[u8]> = encoded.iter().map(|v| v.as_slice()).collect();
+
+        let arr = extract_column_to_arrow(&schema, &decoder, &refs, 1).unwrap();
+        let str_arr = arr.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(str_arr.len(), 3);
+        assert_eq!(str_arr.value(0), "^[a-z]+$");
+        assert!(str_arr.is_null(1));
+        assert_eq!(str_arr.value(2), "foo|bar");
+        assert_eq!(str_arr.null_count(), 1);
     }
 }
