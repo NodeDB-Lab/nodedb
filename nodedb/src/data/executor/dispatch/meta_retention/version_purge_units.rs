@@ -110,11 +110,21 @@ impl CoreLoop {
                     horizon,
                 )?;
                 if docs + index > 0 {
-                    // The purged versions leave the tenant's history charge.
-                    self.recharge_document_history(
+                    // The purge already committed; a history recharge error
+                    // must not abort the batch or report the purge as failed.
+                    if let Err(e) = self.recharge_document_history(
                         DatabaseId::new(*database_id),
                         TenantId::new(*tenant),
-                    )?;
+                    ) {
+                        tracing::warn!(
+                            core = self.core_id,
+                            database_id = *database_id,
+                            tenant = *tenant,
+                            collection,
+                            error = %e,
+                            "document history recharge failed after committed version purge"
+                        );
+                    }
                 }
                 Ok(docs + index)
             }
