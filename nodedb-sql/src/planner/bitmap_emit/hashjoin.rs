@@ -11,8 +11,8 @@
 //! Selection policy (no cost model; no statistics required):
 //! - Left child qualifies → emit `left_bitmap` hint.
 //! - Right child qualifies → emit `right_bitmap` hint.
-//! - Both qualify → emit the side that is already a `DocumentIndexLookup`
-//!   (already indexed), preferring left if both are the same shape.
+//! - Both qualify → emit both hints; the executor applies only the bitmap
+//!   matching the collection it scans.
 //! - Neither qualifies → both hints are `None`.
 
 use crate::types::SqlPlan;

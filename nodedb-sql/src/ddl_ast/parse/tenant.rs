@@ -150,6 +150,14 @@ fn try_parse_show_tenant(parts: &[&str]) -> Option<Result<NodedbStatement, SqlEr
             detail: "expected IN DATABASE <db> after tenant name".into(),
         }));
     }
+    if parts.len() != 8 {
+        return Some(Err(SqlError::Parse {
+            detail: format!(
+                "expected: SHOW TENANT {kw} FOR <name> IN DATABASE <db>",
+                kw = parts[2].to_uppercase()
+            ),
+        }));
+    }
 
     let name = parts[4].to_string();
     let database = parts[7].to_string();
@@ -237,5 +245,19 @@ mod tests {
     fn show_tenant_quota_missing_in_database() {
         let result = parse("SHOW TENANT QUOTA FOR acme");
         assert!(matches!(result, Some(Err(SqlError::Parse { .. }))));
+    }
+
+    #[test]
+    fn show_tenant_quota_rejects_trailing_tokens() {
+        for sql in [
+            "SHOW TENANT QUOTA FOR acme IN DATABASE production EXTRA",
+            "SHOW TENANT USAGE FOR acme IN DATABASE production EXTRA TOKEN",
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(result, Some(Err(SqlError::Parse { .. }))),
+                "{sql}: got {result:?}"
+            );
+        }
     }
 }

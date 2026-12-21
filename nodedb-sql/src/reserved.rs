@@ -101,8 +101,10 @@ fn normalize_bare(value: &str) -> Result<String, SqlError> {
 ///
 /// Quoted tokens must use SQL doubled-quote escaping. Their decoded content
 /// preserves case and bypasses the reserved-word restriction, but all control
-/// characters and embedded quotes are rejected. Bare tokens must use NodeDB's
-/// canonical ASCII identifier grammar.
+/// characters and embedded quotes are rejected. Bare tokens must start with a
+/// letter or underscore, contain only letters, digits, underscores, or dollar
+/// signs (Unicode alphanumeric accepted), exclude control characters, and not
+/// match a NodeDB reserved keyword.
 pub fn check_identifier(raw_name: &str) -> Result<String, SqlError> {
     if raw_name.starts_with('"') {
         return decode_raw_quoted_identifier(raw_name);

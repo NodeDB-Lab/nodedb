@@ -90,7 +90,7 @@ pub(in crate::planner::select) fn apply_limit(
             *offset = offset_val;
         }
         // A subquery/derived-table post-processing node applies its own
-        // filter → offset → sort → distinct → project → limit pipeline.
+        // filter → window/computed → sort → distinct → offset → project → limit pipeline.
         SqlPlan::Subquery {
             ref mut limit,
             ref mut offset,
