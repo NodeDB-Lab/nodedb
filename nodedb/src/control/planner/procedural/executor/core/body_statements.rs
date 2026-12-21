@@ -61,10 +61,13 @@ fn check_single_statement(stmt: &str, tenant_id: TenantId) -> crate::Result<()> 
 
     if first.eq_ignore_ascii_case("PUBLISH") {
         let after_publish = skip_ws_and_comments(rest);
-        if let Some((second, _)) = read_leading_word(after_publish)
+        if let Some((second, after_to)) = read_leading_word(after_publish)
             && second.eq_ignore_ascii_case("TO")
         {
-            return Ok(());
+            let tail = skip_ws_and_comments(after_to);
+            if tail.is_empty() || tail.len() < after_to.len() {
+                return Ok(());
+            }
         }
     }
 
