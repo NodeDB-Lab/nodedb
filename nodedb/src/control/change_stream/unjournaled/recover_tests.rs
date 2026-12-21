@@ -142,3 +142,26 @@ fn boot_keeps_a_cancelled_forward_with_parts_and_reads_redo_rows() {
     assert_eq!(redo_changes.lsn, redo_marker);
     assert_eq!(redo_changes.rows, vec![row("r1"), row("r2")]);
 }
+
+#[test]
+fn boot_skips_of_redo_marker_when_redo_record_is_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("wal");
+
+    marker(&wal, 0x10, 30, &MarkerChanges::OfRedo);
+    forward(&wal, 0x10);
+    marker(&wal, 0x11, 31, &MarkerChanges::Rows(vec![row("kept")]));
+    forward(&wal, 0x11);
+    wal.sync().expect("sync");
+
+    let entries = UnjournaledEntries::new();
+    let kept = entries
+        .recover(&wal.replay().expect("replay"), wal.floor_holds())
+        .expect("missing redo must not abort boot recovery");
+    assert_eq!(kept, 1);
+    assert_eq!(entries.take_recovered(4, 30), None);
+    assert_eq!(
+        entries.take_recovered(4, 31).expect("valid entry").rows,
+        vec![row("kept")]
+    );
+}

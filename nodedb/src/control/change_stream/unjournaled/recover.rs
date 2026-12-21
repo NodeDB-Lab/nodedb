@@ -153,7 +153,21 @@ impl UnjournaledEntries {
             }
             let rows = match marked.tail {
                 MarkedTail::Rows(rows) => rows,
-                MarkedTail::OfRedo => redo_rows(records, &scan.redo_records, key, marked.lsn)?,
+                MarkedTail::OfRedo => {
+                    match redo_rows(records, &scan.redo_records, key, marked.lsn)? {
+                        Some(rows) => rows,
+                        None => {
+                            tracing::warn!(
+                                marker_lsn = marked.lsn,
+                                apply_key = %format_args!("{key:#x}"),
+                                group_id = marked.marker.position.group_id,
+                                log_index = marked.marker.position.log_index,
+                                "unjournaled recovery skipped marker whose TransactionRedo record is absent from the WAL"
+                            );
+                            continue;
+                        }
+                    }
+                }
             };
             let at = (
                 marked.marker.position.group_id,
@@ -186,24 +200,22 @@ impl UnjournaledEntries {
 
 /// The row changes the `TransactionRedo` record of proposal `key` names:
 /// the applied write whose marker at `marker_lsn` says its record holds
-/// them.
+/// them. Returns `None` when the WAL holds no matching `TransactionRedo`
+/// record after `marker_lsn`, so boot skips the entry instead of aborting.
 fn redo_rows(
     records: &[WalRecord],
     redo_records: &HashMap<u64, usize>,
     key: u64,
     marker_lsn: u64,
-) -> crate::Result<Vec<RedoRowChange>> {
-    let record = redo_records
+) -> crate::Result<Option<Vec<RedoRowChange>>> {
+    let Some(record) = redo_records
         .get(&key)
         .and_then(|at| records.get(*at))
         .filter(|record| record.header.lsn > marker_lsn)
-        .ok_or_else(|| crate::Error::Internal {
-            detail: format!(
-                "the change marker at lsn {marker_lsn} names its write's TransactionRedo \
-                 record, and the WAL holds no such record after it for proposal {key:#x}"
-            ),
-        })?;
-    Ok(RedoRecord::from_bytes(&record.payload)?.row_changes)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(RedoRecord::from_bytes(&record.payload)?.row_changes))
 }
 
 #[cfg(test)]
