@@ -151,10 +151,19 @@ pub(super) fn run_grace_merge(
     p: GraceMergeParams<'_>,
     lease: &mut SpillLease,
 ) -> crate::Result<()> {
+    let has_nmbs = p.clauses.iter().any(|c| {
+        matches!(
+            c.kind,
+            nodedb_physical::physical_plan::document::merge_types::MergeClauseKind::NotMatchedBySource
+        )
+    });
+    let mut empty_src_targets: Vec<TargetPartition> = Vec::new();
     let mut queue: VecDeque<(usize, u64, PartitionStream, TargetPartition)> = VecDeque::new();
     for (sp, tp) in src_parts.into_iter().zip(tgt_parts) {
         if !sp.is_empty() {
             queue.push_back((0, 0, sp, tp));
+        } else if has_nmbs && !tp.is_empty() {
+            empty_src_targets.push(tp);
         }
     }
     let mut repart_seq = 0u64;
@@ -181,6 +190,8 @@ pub(super) fn run_grace_merge(
             for (ss, st) in children {
                 if !ss.is_empty() {
                     queue.push_back((depth + 1, next_seed, ss, st));
+                } else if has_nmbs && !st.is_empty() {
+                    empty_src_targets.push(st);
                 }
             }
             continue;
@@ -237,30 +248,10 @@ pub(super) fn run_grace_merge(
     }
 
     if !nmbs_targets.is_empty() {
-        let crs = core.crs_context();
-        for_each_in_target_partition(nmbs_targets, |key, seq, body| {
-            let row_ctx = MergeRowCtx {
-                target_collection: sink.coll_key.2.as_str(),
-                source_alias: p.source_alias,
-                target_join_col: p.target_join_col,
-                clauses: p.clauses,
-                strict_schema: &sink.strict_schema,
-                identity_column: &sink.identity_column,
-                config_key: &sink.coll_key,
-                declared_primary_key: p.declared_primary_key,
-                total_source_rows: p.total_source_rows,
-                crs: &crs,
-            };
-            if let Some(act) = core.classify_merge_target_not_matched_by_source(
-                &row_ctx,
-                key,
-                &body,
-                usize::try_from(seq).unwrap_or(usize::MAX),
-            )? {
-                sink.record_merge_target(core, act, &body)?;
-            }
-            Ok(())
-        })?;
+        run_nmbs_partition(core, sink, nmbs_targets, &p)?;
+    }
+    for tp in empty_src_targets {
+        run_nmbs_partition(core, sink, tp, &p)?;
     }
 
     if p.has_not_matched_insert && !null_source.is_empty() {
@@ -276,4 +267,36 @@ pub(super) fn run_grace_merge(
         }
     }
     Ok(())
+}
+
+fn run_nmbs_partition(
+    core: &mut CoreLoop,
+    sink: &mut ClassifySink<'_>,
+    targets: TargetPartition,
+    p: &GraceMergeParams<'_>,
+) -> crate::Result<()> {
+    let crs = core.crs_context();
+    for_each_in_target_partition(targets, |key, seq, body| {
+        let row_ctx = MergeRowCtx {
+            target_collection: sink.coll_key.2.as_str(),
+            source_alias: p.source_alias,
+            target_join_col: p.target_join_col,
+            clauses: p.clauses,
+            strict_schema: &sink.strict_schema,
+            identity_column: &sink.identity_column,
+            config_key: &sink.coll_key,
+            declared_primary_key: p.declared_primary_key,
+            total_source_rows: p.total_source_rows,
+            crs: &crs,
+        };
+        if let Some(act) = core.classify_merge_target_not_matched_by_source(
+            &row_ctx,
+            key,
+            &body,
+            usize::try_from(seq).unwrap_or(usize::MAX),
+        )? {
+            sink.record_merge_target(core, act, &body)?;
+        }
+        Ok(())
+    })
 }

@@ -787,3 +787,76 @@ fn strict_unique_returning_direct_and_reaper_cleanup() {
     assert!(!source_spill_dir(&core.data_dir, core.core_id, TxnId::new(40), 1).exists());
     assert!(!classify_spill_path(&core.data_dir, core.core_id, TxnId::new(41), 1).exists());
 }
+
+#[test]
+fn grace_merge_repartition_preserves_not_matched_by_source_rows() {
+    let (mut core, _req, _resp, _dir) = make_core();
+    let coll = "merge_nmbs_repart";
+    // Target has distinct keys so after grace repartitioning some target rows
+    // fall into sub-partitions whose source sub-partition is empty.
+    for i in 1..=20u32 {
+        seed_base(
+            &mut core,
+            coll,
+            i,
+            vec![
+                ("id", Value::Integer(i as i64)),
+                ("state", Value::String("old".into())),
+            ],
+        );
+    }
+
+    // Only a subset of keys exist on the source, padded to force repartitioning
+    // under a tight memory budget.
+    let pad = "p".repeat(1024);
+    let src_rows: Vec<Vec<u8>> = (1..=4i64)
+        .map(|k| {
+            row_bytes(vec![
+                ("id", Value::Integer(k)),
+                ("pad", Value::String(pad.clone())),
+            ])
+        })
+        .collect();
+    core.query_tuning.max_scan_result_bytes = 2048;
+    let txn_id = TxnId::new(77);
+    stage_pages(&mut core, txn_id, 1, "id", vec![src_rows]);
+
+    let merge_op = DocumentOp::Merge {
+        target_collection: QualifiedCollection::new(DatabaseId::DEFAULT, coll),
+        source: dummy_source(),
+        source_alias: "s".into(),
+        target_join_col: "id".into(),
+        source_join_col: "id".into(),
+        clauses: vec![MergeClauseOp {
+            kind: MergeClauseKind::NotMatchedBySource,
+            extra_predicate: Vec::new(),
+            action: MergeActionOp::Update {
+                updates: vec![(
+                    "state".into(),
+                    UpdateValue::Literal(
+                        nodedb_types::value_to_msgpack(&Value::String("nmbs".into())).expect("lit"),
+                    ),
+                )],
+            },
+        }],
+        returning: None,
+        resolved_inserts: None,
+        resolved_insert_identities: Vec::new(),
+        source_rows: None,
+        rls_filters: Vec::new(),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        resolved_sum_targets: Vec::new(),
+        declared_primary_key: None,
+        target_system_time: SystemTimeScope::Current,
+    };
+
+    let pages = collect_classify_pages(&mut core, txn_id, 1, merge_op, 0, false).expect("classify");
+    let mut updated_ids: Vec<u32> = pages
+        .into_iter()
+        .flat_map(|p| p.updates)
+        .map(|(_, sur, _, _, _)| sur)
+        .collect();
+    updated_ids.sort();
+    // Every target row 5..=20 has no matching source row and must be classified.
+    assert_eq!(updated_ids.len(), 16, "got {updated_ids:?}");
+}
