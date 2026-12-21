@@ -606,3 +606,15 @@ pub(super) fn reject_captures(core: &CoreLoop) {
         .expect("incompatible table");
     txn.commit().expect("commit table type");
 }
+
+#[test]
+fn settled_origins_survive_store_commit_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    reject_captures(&core);
+    core.write_set_journal.settled.extend([41, 42]);
+
+    let result = core.store_encoded_write_sets(&[], InstallRows::None);
+    assert!(result.is_err());
+    assert_eq!(core.write_set_journal.settled, [41, 42]);
+}
