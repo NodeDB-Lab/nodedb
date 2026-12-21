@@ -32,11 +32,17 @@ impl PhysicalPlan {
             }
 
             PhysicalPlan::Timeseries(timeseries::TimeseriesOp::Scan {
+                sort_keys,
                 group_by,
                 aggregates,
                 bucket_interval_ms,
                 ..
-            }) => group_by.is_empty() && aggregates.is_empty() && *bucket_interval_ms == 0,
+            }) => {
+                sort_keys.is_empty()
+                    && group_by.is_empty()
+                    && aggregates.is_empty()
+                    && *bucket_interval_ms == 0
+            }
 
             PhysicalPlan::Query(query::QueryOp::ProviderScan {
                 sort_keys,
@@ -80,5 +86,40 @@ impl PhysicalPlan {
             }
             _ => usize::MAX,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physical_plan::{SortKeySpec, timeseries::TimeseriesOp};
+    use nodedb_types::{DatabaseId, QualifiedCollection, SystemTimeScope};
+
+    fn ts_scan(sort_keys: Vec<SortKeySpec>) -> PhysicalPlan {
+        PhysicalPlan::Timeseries(TimeseriesOp::Scan {
+            collection: QualifiedCollection::new(DatabaseId::new(1), "metrics"),
+            time_range: (0, 100),
+            projection: Vec::new(),
+            limit: 10,
+            filters: Vec::new(),
+            sort_keys,
+            bucket_interval_ms: 0,
+            group_by: Vec::new(),
+            aggregates: Vec::new(),
+            gap_fill: String::new(),
+            computed_columns: Vec::new(),
+            rls_filters: Vec::new(),
+            system_time: SystemTimeScope::Current,
+            valid_at_ms: None,
+            having: Vec::new(),
+            tiering: None,
+            output_columns: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn timeseries_scan_with_sort_keys_is_not_unordered_streamable() {
+        assert!(ts_scan(Vec::new()).is_streamable_unordered_scan());
+        assert!(!ts_scan(vec![SortKeySpec::column("ts", true)]).is_streamable_unordered_scan());
     }
 }

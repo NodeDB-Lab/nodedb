@@ -107,7 +107,8 @@ impl TieringPlan {
                     finer_ms,
                 });
             }
-            boundary = boundary.saturating_sub(retain as i64);
+            boundary = ((boundary as i128) - (retain as i128))
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
             let edge = align_up(boundary, tier.resolution_ms);
             push_segment(&mut segments, source, edge.max(query_start), upper);
             upper = upper.min(edge);
@@ -206,5 +207,20 @@ mod tests {
             plan.segments((0, now), now),
             Err(TieringError::UnalignedResolution { tier_index: 2, .. })
         ));
+    }
+
+    #[test]
+    fn huge_retention_clamps_to_raw_only() {
+        for (now, retain) in [
+            (100_000 * DAY, (i64::MAX as u64) + 1),
+            (100_000 * DAY, u64::MAX),
+            (i64::MAX, u64::MAX),
+        ] {
+            let mut plan = plan();
+            plan.raw_retain_ms = retain;
+            let segments = plan.segments((now - DAY, now), now).expect("split");
+            assert_eq!(segments.len(), 1);
+            assert_eq!(segments[0].source, TierSource::Raw);
+        }
     }
 }
