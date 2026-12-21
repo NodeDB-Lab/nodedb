@@ -25,6 +25,7 @@ pub(super) struct PlannedDml {
     pub(super) planned: usize,
     pub(super) lease_scope: QueryLeaseScope,
     pub(super) sum_target_reads: Vec<ReadSetEntry>,
+    pub(super) identity: crate::control::security::identity::AuthenticatedIdentity,
     pub(super) auth: crate::control::security::auth_context::AuthContext,
 }
 
@@ -91,6 +92,7 @@ impl<'a> StatementExecutor<'a> {
                         planned,
                         lease_scope,
                         sum_target_reads,
+                        identity: self.identity.clone(),
                         auth: scope.auth().clone(),
                     })
                 },
@@ -129,6 +131,7 @@ impl<'a> StatementExecutor<'a> {
                 planned,
                 lease_scope,
                 sum_target_reads,
+                identity: security.identity().clone(),
                 auth,
             })
         })

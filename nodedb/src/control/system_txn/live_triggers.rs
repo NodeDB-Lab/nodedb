@@ -3,6 +3,7 @@
 //! Trigger-aware statement staging for [`OpenSystemTxn`].
 
 use crate::control::security::auth_context::AuthContext;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::server::shared::txn_route::{
     StatementEvents, TxnTaskContext, TxnTaskOutcome, route_txn_task,
@@ -23,6 +24,7 @@ impl<'s> OpenSystemTxn<'s> {
     pub async fn stage_with_triggers(
         &self,
         statement: SystemTxnStatement,
+        identity: &AuthenticatedIdentity,
         auth: &AuthContext,
         cascade_depth: u32,
     ) -> Result<(), SystemTxnError> {
@@ -42,7 +44,7 @@ impl<'s> OpenSystemTxn<'s> {
         };
         let route_ctx = TxnTaskContext {
             state: self.state,
-            identity: &self.identity,
+            identity,
             auth,
             txn: &txn_ctx,
             lease_scope: &lease_scope,
