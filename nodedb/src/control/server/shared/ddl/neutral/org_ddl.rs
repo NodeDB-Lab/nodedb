@@ -98,7 +98,7 @@ fn create_org(
     state
         .orgs
         .create_org(org_id, org_id, tenant_id)
-        .map_err(|e| err("23505", e.to_string()))?;
+        .map_err(|e| DdlError::from_error(&e))?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
