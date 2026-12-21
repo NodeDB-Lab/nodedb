@@ -17,7 +17,7 @@
 
 use nodedb_codec::vector_quant::codec::VectorCodec as _;
 use nodedb_codec::vector_quant::hamming::hamming_distance;
-use nodedb_codec::vector_quant::layout::UnifiedQuantizedVectorRef;
+use nodedb_codec::vector_quant::layout::{QuantMode, UnifiedQuantizedVectorRef};
 use nodedb_codec::vector_quant::rabitq::{RaBitQCodec, RaBitQQuery};
 
 use crate::{
@@ -177,6 +177,19 @@ impl RerankCodec for RaBitQRerank {
         })?;
 
         let vh = uqv_ref.header();
+        if usize::from(vh.dim) != self.dim {
+            return Err(RerankError::BadInput(format!(
+                "rabitq distance: candidate dim {} != codec dim {}",
+                vh.dim, self.dim
+            )));
+        }
+        if vh.quant_mode != QuantMode::RaBitQ as u16 {
+            return Err(RerankError::BadInput(format!(
+                "rabitq distance: candidate quant mode {} is not RaBitQ ({})",
+                vh.quant_mode,
+                QuantMode::RaBitQ as u16
+            )));
+        }
         let vb = uqv_ref.packed_bits();
         let h = hamming_distance(&rotated_signs, vb);
         let dim = self.dim as f32;
@@ -334,5 +347,26 @@ mod tests {
     fn name_is_expected() {
         let codec = RaBitQRerank::new(DIM, DEFAULT_ROTATION_SEED);
         assert_eq!(codec.name(), CodecName::RaBitQ);
+    }
+
+    #[test]
+    fn distance_prepared_rejects_mismatched_header_mode_and_dim() {
+        let codec = trained();
+        let v = det_vec(0, DIM);
+        let prep = codec.prepare_query(&v).expect("prepare_query");
+
+        let mut wrong_mode = codec.encode(&v).expect("encode");
+        wrong_mode[0..2].copy_from_slice(&(QuantMode::Binary as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_mode),
+            Err(RerankError::BadInput(_))
+        ));
+
+        let mut wrong_dim = codec.encode(&v).expect("encode");
+        wrong_dim[2..4].copy_from_slice(&((DIM + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_dim),
+            Err(RerankError::BadInput(_))
+        ));
     }
 }

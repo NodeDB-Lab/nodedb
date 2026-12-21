@@ -7,7 +7,7 @@
 //!
 //! Binary has no learned state: `train()` is satisfied by the default no-op.
 
-use nodedb_codec::vector_quant::layout::UnifiedQuantizedVectorRef;
+use nodedb_codec::vector_quant::layout::{QuantMode, UnifiedQuantizedVectorRef};
 
 use crate::{
     quantize::binary_codec::BinaryCodec,
@@ -112,6 +112,20 @@ impl RerankCodec for BinaryRerank {
                 "binary distance: failed to parse encoded bytes: {e}"
             ))
         })?;
+        let header = uqv_ref.header();
+        if usize::from(header.dim) != self.dim {
+            return Err(RerankError::BadInput(format!(
+                "binary distance: candidate dim {} != codec dim {}",
+                header.dim, self.dim
+            )));
+        }
+        if header.quant_mode != QuantMode::Binary as u16 {
+            return Err(RerankError::BadInput(format!(
+                "binary distance: candidate quant mode {} is not Binary ({})",
+                header.quant_mode,
+                QuantMode::Binary as u16
+            )));
+        }
 
         let packed = uqv_ref.packed_bits();
         // Compute Hamming distance directly via the public helper.
@@ -251,5 +265,26 @@ mod tests {
             .distance_prepared(&long, &enc)
             .expect_err("long prepared bytes must fail");
         assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn distance_prepared_rejects_mismatched_header_mode_and_dim() {
+        let codec = BinaryRerank::new(DIM);
+        let v = all_pos();
+        let prep = codec.prepare_query(&v).expect("prepare");
+
+        let mut wrong_mode = codec.encode(&v).expect("encode");
+        wrong_mode[0..2].copy_from_slice(&(QuantMode::Sq8 as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_mode),
+            Err(RerankError::BadInput(_))
+        ));
+
+        let mut wrong_dim = codec.encode(&v).expect("encode");
+        wrong_dim[2..4].copy_from_slice(&((DIM + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_dim),
+            Err(RerankError::BadInput(_))
+        ));
     }
 }

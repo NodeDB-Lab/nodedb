@@ -109,6 +109,12 @@ pub fn rerank_codec_from_bytes(
                 return Err(RerankError::BadInput("binary from_bytes: bad magic".into()));
             }
             // bytes[6] is version, bytes[7..11] is dim as u32 LE.
+            if bytes[6] != 1 {
+                return Err(RerankError::BadInput(format!(
+                    "binary from_bytes: unsupported version {}",
+                    bytes[6]
+                )));
+            }
             let dim = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]) as usize;
             Ok(Arc::new(BinaryRerank::new(dim)))
         }
@@ -132,6 +138,33 @@ pub fn rerank_codec_from_bytes(
             let inner = OpqCodec::from_bytes(bytes)
                 .map_err(|e| RerankError::BadInput(format!("opq from_bytes: {e}")))?;
             Ok(Arc::new(OpqRerank::from_codec(inner)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_memory;
+
+    #[test]
+    fn binary_from_bytes_rejects_unknown_version() {
+        let mut bytes = Vec::with_capacity(11);
+        bytes.extend_from_slice(b"NDBIN\0");
+        bytes.push(1);
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+
+        assert!(rerank_codec_from_bytes(CodecName::Binary, &bytes, test_memory()).is_ok());
+
+        for bad_version in [0u8, 2, 255] {
+            bytes[6] = bad_version;
+            let err = rerank_codec_from_bytes(CodecName::Binary, &bytes, test_memory())
+                .err()
+                .expect("unknown version must fail");
+            assert!(
+                matches!(err, RerankError::BadInput(ref msg) if msg.contains("version")),
+                "unexpected error for version {bad_version}: {err:?}"
+            );
         }
     }
 }

@@ -5,7 +5,7 @@
 //! Bridges `Sq8Codec` (which implements `VectorCodec` with associated types)
 //! into the object-safe `RerankCodec` trait used by the rerank sidecar.
 
-use nodedb_codec::vector_quant::layout::UnifiedQuantizedVectorRef;
+use nodedb_codec::vector_quant::layout::{QuantMode, UnifiedQuantizedVectorRef};
 
 use crate::{
     quantize::sq8::Sq8Codec,
@@ -109,6 +109,20 @@ impl RerankCodec for Sq8Rerank {
         let uqv_ref = UnifiedQuantizedVectorRef::from_bytes(encoded, packed_len).map_err(|e| {
             RerankError::BadInput(format!("sq8 distance: failed to parse encoded bytes: {e}"))
         })?;
+        let header = uqv_ref.header();
+        if usize::from(header.dim) != self.dim {
+            return Err(RerankError::BadInput(format!(
+                "sq8 distance: candidate dim {} != codec dim {}",
+                header.dim, self.dim
+            )));
+        }
+        if header.quant_mode != QuantMode::Sq8 as u16 {
+            return Err(RerankError::BadInput(format!(
+                "sq8 distance: candidate quant mode {} is not SQ8 ({})",
+                header.quant_mode,
+                QuantMode::Sq8 as u16
+            )));
+        }
 
         let packed = uqv_ref.packed_bits();
         let dist = self.codec.asymmetric_l2(q, packed);
@@ -257,5 +271,26 @@ mod tests {
             .distance_prepared(&long, &enc)
             .expect_err("long prepared query must fail");
         assert!(matches!(err, RerankError::BadInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn distance_prepared_rejects_mismatched_header_mode_and_dim() {
+        let codec = trained_codec();
+        let v = make_vec(0.5);
+        let prep = codec.prepare_query(&v).expect("prepare_query");
+
+        let mut wrong_mode = codec.encode(&v).expect("encode");
+        wrong_mode[0..2].copy_from_slice(&(QuantMode::Binary as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_mode),
+            Err(RerankError::BadInput(_))
+        ));
+
+        let mut wrong_dim = codec.encode(&v).expect("encode");
+        wrong_dim[2..4].copy_from_slice(&((DIM + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            codec.distance_prepared(&prep, &wrong_dim),
+            Err(RerankError::BadInput(_))
+        ));
     }
 }

@@ -115,16 +115,19 @@ impl HnswIndex {
     /// Approximate memory usage in bytes (vector data + neighbor lists).
     pub fn memory_usage_bytes(&self) -> usize {
         let vector_bytes = self.nodes.len() * self.params.dtype.bytes_for_dim(self.dim);
-        let neighbor_bytes: usize = self
-            .nodes
-            .iter()
-            .map(|n| {
-                n.neighbors
-                    .iter()
-                    .map(|layer| layer.len() * 4)
-                    .sum::<usize>()
-            })
-            .sum();
+        let neighbor_bytes: usize = match self.flat_neighbors {
+            Some(ref flat) => flat.memory_usage_bytes(),
+            None => self
+                .nodes
+                .iter()
+                .map(|n| {
+                    n.neighbors
+                        .iter()
+                        .map(|layer| layer.len() * std::mem::size_of::<u32>())
+                        .sum::<usize>()
+                })
+                .sum(),
+        };
         let node_overhead = self.nodes.len() * std::mem::size_of::<Node>();
         vector_bytes + neighbor_bytes + node_overhead
     }
@@ -441,5 +444,27 @@ mod tests {
                 "wrong byte len for dtype={dtype:?}"
             );
         }
+    }
+
+    #[test]
+    fn memory_usage_bytes_includes_flat_neighbors_after_restore() {
+        let mut idx = HnswIndex::with_seed(3, make_params(VectorStorageDtype::F32), 7);
+        for i in 0..8u32 {
+            idx.insert(vec![i as f32, 0.0, 0.0]).unwrap();
+        }
+        let bytes = idx.checkpoint_to_bytes().unwrap();
+        let restored = HnswIndex::from_checkpoint(&bytes)
+            .unwrap()
+            .expect("checkpoint must restore");
+        let flat = restored
+            .flat_neighbors
+            .as_ref()
+            .expect("restored index must use flat_neighbors");
+        let expected_base = restored.nodes.len()
+            * (restored.params.dtype.bytes_for_dim(restored.dim)
+                + std::mem::size_of::<crate::hnsw::graph::types::Node>());
+        let flat_bytes = flat.memory_usage_bytes();
+        assert!(flat_bytes > 0);
+        assert_eq!(restored.memory_usage_bytes(), expected_base + flat_bytes);
     }
 }

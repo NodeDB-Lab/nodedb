@@ -143,6 +143,11 @@ impl FlatNeighborStore {
         }
         result
     }
+
+    /// Approximate memory usage in bytes (data, offsets, and starts arrays).
+    pub fn memory_usage_bytes(&self) -> usize {
+        (self.data.len() + self.offsets.len() + self.starts.len()) * std::mem::size_of::<u32>()
+    }
 }
 
 #[cfg(test)]
