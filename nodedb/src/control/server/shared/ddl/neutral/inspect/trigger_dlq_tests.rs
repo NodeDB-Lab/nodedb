@@ -123,6 +123,13 @@ fn requeue_and_show_trigger_dlq_enforce_role_and_tenant_boundaries() {
 
     // Same-tenant requeue by tenant_admin succeeds; superuser sees & requeues id2.
     requeue_trigger_dlq(&state, &admin1, id1).expect("admin1 requeues id1");
+    // LIMIT 0 returns zero rows rather than one.
+    let shown_zero = show_trigger_dlq(&state, &su, 0).expect("show dlq limit 0");
+    let DdlResult::Rows(zero_rows) = &shown_zero[0] else {
+        panic!("expected rows");
+    };
+    assert!(zero_rows.rows.is_empty());
+
     let shown_su = show_trigger_dlq(&state, &su, 100).expect("show su");
     let DdlResult::Rows(su_rows) = &shown_su[0] else {
         panic!("expected rows");

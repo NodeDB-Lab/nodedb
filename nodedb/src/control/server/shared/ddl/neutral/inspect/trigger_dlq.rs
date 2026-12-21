@@ -53,6 +53,7 @@ pub fn show_trigger_dlq(
     for entry in dlq
         .list()
         .filter(|e| !e.resolved && !dlq.is_claimed(e.entry_id) && visible(e.tenant_id()))
+        .take(limit)
     {
         let mut row = Map::new();
         row.insert("entry_id".into(), JsonValue::from(entry.entry_id));
@@ -66,9 +67,6 @@ pub fn show_trigger_dlq(
         row.insert("error".into(), JsonValue::from(entry.error()));
         row.insert("retry_count".into(), JsonValue::from(entry.retry_count()));
         rows.push(row);
-        if rows.len() >= limit {
-            break;
-        }
     }
 
     Ok(vec![DdlResult::Rows(ShapedRows::from_json_rows(
