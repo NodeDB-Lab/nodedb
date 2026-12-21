@@ -544,3 +544,25 @@ fn sync_delete_enforces_rls_pre_image_per_row_and_fails_closed() {
     assert_eq!(res.applied_seq, 2);
     assert_eq!(live_rows(&core, SINGLE), 1);
 }
+
+#[test]
+fn repeated_key_sync_delete_applies_once_and_consumes_sequence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    seed(
+        &mut core,
+        SINGLE,
+        &single_schema(),
+        vec![single_row(1), single_row(2)],
+    );
+
+    let result = ack(&sync_delete(
+        &mut core,
+        SINGLE,
+        &[Value::Integer(1), Value::Integer(1)],
+        &prov(1, 1),
+    ));
+    assert_eq!(result.outcome, SyncOutcome::Ack(AckStatus::Applied));
+    assert_eq!(result.applied_seq, 1);
+    assert_eq!(live_rows(&core, SINGLE), 1);
+}
