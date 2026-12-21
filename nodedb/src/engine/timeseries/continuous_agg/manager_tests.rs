@@ -189,3 +189,20 @@ fn reregister_with_another_shape_drops_old_state() {
     );
     assert!(mgr.has_unloaded(0, 1, "metrics"));
 }
+
+#[test]
+fn invalidate_for_source_handles_qualified_root_and_downstream_tiers() {
+    let mut tier1 = exact_def("v_1m", "metrics", "1m");
+    tier1.database_id = 2;
+    let mut tier2 = exact_def("v_1h", "v_1m", "1h");
+    tier2.database_id = 2;
+    let mut mgr = super::ContinuousAggregateManager::new();
+    mgr.register(1, tier1);
+    mgr.register(1, tier2);
+
+    let qualified = super::super::fold::storage_root(2, "metrics");
+    assert_ne!(qualified, "metrics");
+    mgr.invalidate_for_source(2, 1, &qualified);
+    assert!(mgr.get_definition(2, 1, "v_1m").expect("tier1").stale);
+    assert!(mgr.get_definition(2, 1, "v_1h").expect("tier2").stale);
+}
