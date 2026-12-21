@@ -102,3 +102,53 @@ fn a_batch_with_a_mistyped_cell_is_refused_and_writes_nothing() {
     ));
     assert_eq!(e.store(&aid()).unwrap().memtable.stats().cell_count, 0);
 }
+
+#[test]
+fn put_batch_with_conflicting_later_placement_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut e = ArrayEngine::new(ArrayEngineConfig::new(dir.path().to_path_buf())).unwrap();
+    e.open_array(aid(), schema(), 0xCAFE).unwrap();
+    let cell = |x: i64, sys: i64, surrogate: u32| ArrayPutCell {
+        coord: vec![CoordValue::Int64(x), CoordValue::Int64(x)],
+        attrs: vec![CellValue::Int64(x)],
+        surrogate: nodedb_types::Surrogate::new(surrogate),
+        system_from_ms: sys,
+        valid_from_ms: 0,
+        valid_until_ms: i64::MAX,
+    };
+    // Seed tile version (x=0, sys=10) under placement 1.
+    e.put_cells(&aid(), 1, vec![cell(0, 10, 1)], 1).unwrap();
+
+    // Batch under placement 0: first cell is valid, second collides with placement 1.
+    assert!(
+        e.put_cells(&aid(), 0, vec![cell(1, 20, 2), cell(0, 10, 3)], 2)
+            .is_err()
+    );
+    let store = e.store(&aid()).unwrap();
+    assert_eq!(store.memtable.stats().cell_count, 1);
+    assert_eq!(store.newest_version_stamp_at(0), None);
+}
+
+#[test]
+fn delete_batch_with_invalid_later_coord_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut e = ArrayEngine::new(ArrayEngineConfig::new(dir.path().to_path_buf())).unwrap();
+    e.open_array(aid(), schema(), 0xCAFE).unwrap();
+
+    let cells = vec![
+        crate::engine::array::wal::ArrayDeleteCell {
+            coord: vec![CoordValue::Int64(1), CoordValue::Int64(1)],
+            system_from_ms: 10,
+            erasure: false,
+        },
+        crate::engine::array::wal::ArrayDeleteCell {
+            coord: vec![CoordValue::Int64(1)], // wrong rank
+            system_from_ms: 20,
+            erasure: false,
+        },
+    ];
+    assert!(e.delete_cells(&aid(), 0, cells, 1).is_err());
+    let store = e.store(&aid()).unwrap();
+    assert!(store.memtable.is_empty());
+    assert_eq!(store.newest_version_stamp_at(0), None);
+}

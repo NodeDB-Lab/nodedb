@@ -165,10 +165,14 @@ pub fn plan(
             .next()
             .is_some();
 
-        // Sort outside-horizon versions newest → oldest.
-        group
-            .outside
-            .sort_by_key(|(_, _, tid, _)| std::cmp::Reverse(tid.system_from_ms));
+        // Sort outside-horizon versions newest → oldest. Break ties on
+        // system_from_ms by higher flush_lsn, then descending segment id.
+        group.outside.sort_by(|a, b| {
+            b.2.system_from_ms
+                .cmp(&a.2.system_from_ms)
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| b.1.cmp(&a.1))
+        });
 
         // Accumulate ceiling: coord_key → DecodedRow.
         let mut ceiling: HashMap<Vec<u8>, DecodedRow> = HashMap::new();
