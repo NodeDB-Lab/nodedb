@@ -131,9 +131,32 @@ pub fn list_get(
     })
 }
 
+/// True when `doc` already holds a root map container named `collection`.
+///
+/// Checking `get_value()` avoids registering an absent root map, which
+/// `doc.get_map(collection)` does as a side effect.
+pub(crate) fn has_root_map(doc: &LoroDoc, collection: &str) -> bool {
+    matches!(
+        doc.get_value(),
+        LoroValue::Map(roots) if matches!(
+            roots.get(collection),
+            Some(LoroValue::Container(loro::ContainerID::Root {
+                container_type: loro::ContainerType::Map,
+                ..
+            }))
+        )
+    )
+}
+
 /// The row map `list_path` is resolved in. A block list lives inside an
 /// existing row map, so an absent or non-map row is refused.
 pub(crate) fn block_list_row(doc: &LoroDoc, collection: &str, row_id: &str) -> Result<LoroMap> {
+    if !has_root_map(doc, collection) {
+        return Err(CrdtError::BlockListRowAbsent {
+            collection: collection.to_string(),
+            row_id: row_id.to_string(),
+        });
+    }
     match doc.get_map(collection).get(row_id) {
         Some(ValueOrContainer::Container(loro::Container::Map(m))) => Ok(m),
         _ => Err(CrdtError::BlockListRowAbsent {

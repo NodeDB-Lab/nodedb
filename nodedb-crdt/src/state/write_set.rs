@@ -215,13 +215,10 @@ fn present_rows(doc: &LoroDoc, scope: Option<&str>) -> ImportedRows {
                     container: name.to_string(),
                     container_type: format!("{container_type:?}"),
                 });
-            } else if scope.is_none() {
+            } else if scope.is_none_or(|wanted| wanted == name.as_str()) {
                 add_collection(name.as_str());
             }
         }
-    }
-    if let Some(collection) = scope {
-        add_collection(collection);
     }
     imported.faults.extend(root_faults);
     imported
@@ -792,6 +789,19 @@ mod tests {
             matches!(err, CrdtError::NonMapRowValue { ref row_id, .. } if row_id == "u1"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn present_rows_does_not_register_absent_scope() {
+        let dst = CrdtState::new(1).unwrap();
+        let imported = present_rows(&dst.doc, Some("absent_scope"));
+        assert!(imported.rows.is_empty());
+        assert!(imported.faults.is_empty());
+        assert!(dst.collection_names().is_empty());
+
+        let (_, imported) = collect_imported_rows(&dst.doc, Some("absent_scope"), || ());
+        assert!(imported.rows.is_empty());
+        assert!(dst.collection_names().is_empty());
     }
 
     // (16) A row set to a non-map container is refused, and so is a later
