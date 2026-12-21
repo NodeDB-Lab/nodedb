@@ -52,6 +52,20 @@ fn over_cap_defers() {
 }
 
 #[test]
+fn non_finite_estimate_does_not_pass_an_exhausted_cap() {
+    let t = tracker();
+    let db = DatabaseId::new(4);
+    t.set_cap(db, 10);
+    {
+        let now = current_secs();
+        let mut inner = t.inner.lock().unwrap();
+        inner.window_for_mut(db).record(now, 7.0);
+    }
+    assert!(t.try_acquire(db, f64::NEG_INFINITY).is_none());
+    assert!(t.try_acquire(db, f64::NAN).is_none());
+}
+
+#[test]
 fn acquire_within_cap() {
     let t = tracker();
     let db = DatabaseId::new(2);
@@ -114,4 +128,55 @@ fn window_resets_after_sixty_seconds() {
         lease.is_some(),
         "old consumption should have expired out of the window"
     );
+}
+
+#[test]
+fn overlapping_leases_reserve_estimated_time() {
+    let t = tracker();
+    let db = DatabaseId::new(20);
+    t.set_cap(db, 10); // 6s cap
+
+    let first = t.try_acquire(db, 4.0).expect("first fits");
+    assert!(
+        t.try_acquire(db, 3.0).is_none(),
+        "overlapping lease exceeding cap minus reservation must defer"
+    );
+    let second = t.try_acquire(db, 2.0).expect("exact remaining fits");
+    drop(first);
+    drop(second);
+    assert!(t.try_acquire(db, 5.0).is_some());
+}
+
+#[test]
+fn lease_dropped_after_clear_database_does_not_recreate_state() {
+    let t = tracker();
+    let db = DatabaseId::new(21);
+    t.set_cap(db, 10);
+    let stale = t.try_acquire(db, 4.0).expect("lease");
+    t.clear_database(db);
+    drop(stale);
+
+    let inner = t.inner.lock().unwrap();
+    assert!(!inner.windows.contains_key(&db));
+    assert!(!inner.lease_micros.contains_key(&db));
+    assert!(!inner.reserved_secs.contains_key(&db));
+    assert!(!inner.generations.contains_key(&db));
+}
+
+#[test]
+fn stale_lease_does_not_affect_recreated_database_with_same_id() {
+    let t = tracker();
+    let db = DatabaseId::new(22);
+    t.set_cap(db, 10);
+    let stale = t.try_acquire(db, 4.0).expect("old lease");
+    t.clear_database(db);
+    t.set_cap(db, 10);
+    let fresh = t.try_acquire(db, 3.0).expect("new lease");
+    drop(stale);
+    assert_eq!(
+        t.inner.lock().unwrap().reserved_secs.get(&db).copied(),
+        Some(3.0)
+    );
+    assert!(t.cumulative_lease_secs_snapshot().is_empty());
+    drop(fresh);
 }
