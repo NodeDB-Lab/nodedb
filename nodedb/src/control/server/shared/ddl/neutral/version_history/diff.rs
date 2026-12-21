@@ -68,6 +68,20 @@ pub async fn select_diff(
     // this document, so the gate runs before it.
     RefusingReadGate::open(state, identity, database_id, collection, DIFF_WHAT)?;
 
+    // `CrdtOp::ExportDelta` exports only from `version_a` to the document's
+    // current state. Refuse any other `version_b` instead of mislabeling the
+    // delta to current state.
+    if !version_b_name.eq_ignore_ascii_case("CURRENT")
+        && !version_b_name.eq_ignore_ascii_case("HEAD")
+    {
+        return Err(err(
+            "0A000",
+            format!(
+                "SELECT DIFF supports only 'CURRENT' or 'HEAD' as version_b, got '{version_b_name}'"
+            ),
+        ));
+    }
+
     // Resolve version names to VV JSON.
     let from_vv = super::at_version::resolve_checkpoint_vv(
         state,
@@ -134,4 +148,41 @@ fn parse_diff_args(sql: &str) -> Result<Vec<String>, DdlError> {
         .split(',')
         .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_string())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::wal::manager::WalManager;
+
+    #[tokio::test]
+    async fn select_diff_rejects_non_current_version_b() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal =
+            Arc::new(WalManager::open_for_testing(&dir.path().join("test.wal")).expect("open wal"));
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("shared state");
+        let identity = AuthenticatedIdentity::new_regular(
+            1,
+            "alice",
+            crate::types::TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::ReadWrite],
+            None,
+            DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT]),
+        );
+        let err = select_diff(
+            &state,
+            &identity,
+            DatabaseId::DEFAULT,
+            "SELECT DIFF('docs', 'doc1', 'v1', 'v2')",
+        )
+        .await
+        .expect_err("non-current version_b must be rejected");
+        assert_eq!(err.sqlstate, "0A000");
+    }
 }
