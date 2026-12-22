@@ -7,9 +7,7 @@
 //! local predicate of the inner query. Any other read of an outer column is
 //! refused with a typed error that names the subquery form.
 
-use std::ops::ControlFlow;
-
-use sqlparser::ast::{self, Visit, Visitor};
+use sqlparser::ast::{self, Visit};
 
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
@@ -20,6 +18,8 @@ use crate::resolver::ColumnScope;
 use crate::resolver::columns::{BareColumn, TableScope};
 use crate::resolver::expr::convert_expr;
 use crate::types::SqlCatalog;
+
+use super::correlate_scope::SideFinder;
 
 /// The kind of WHERE subquery a correlation split serves. Error texts name
 /// it.
@@ -200,7 +200,7 @@ fn deeper_correlation(form: SubqueryForm) -> SqlError {
 }
 
 /// Which query a column reference belongs to.
-enum Side {
+pub(super) enum Side {
     /// A column of a relation in the subquery's own FROM clause.
     Inner(String),
     /// A column of a relation in the enclosing query.
@@ -306,7 +306,7 @@ fn correlation_pair(
 /// A qualifier names the relation directly. A bare name goes to whichever
 /// scope resolves it, inner first, matching the resolution order the
 /// expression converter already applied.
-fn classify(expr: &ast::Expr, inner: &TableScope, outer: &TableScope) -> Side {
+pub(super) fn classify(expr: &ast::Expr, inner: &TableScope, outer: &TableScope) -> Side {
     match expr {
         ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
             let qualifier = normalize_ident(&parts[0]);
@@ -367,118 +367,8 @@ fn any_side(
     outer: &TableScope,
     matches: fn(&Side) -> bool,
 ) -> bool {
-    let mut finder = SideFinder {
-        inner,
-        outer,
-        matches,
-        nested_scopes: Vec::new(),
-    };
+    let mut finder = SideFinder::new(inner, outer, matches);
     expr.visit(&mut finder).is_break()
-}
-
-struct NestedScope {
-    refs: Vec<String>,
-    has_from: bool,
-}
-
-struct SideFinder<'a> {
-    inner: &'a TableScope,
-    outer: &'a TableScope,
-    matches: fn(&Side) -> bool,
-    nested_scopes: Vec<NestedScope>,
-}
-
-impl Visitor for SideFinder<'_> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
-        let mut scope = NestedScope {
-            refs: Vec::new(),
-            has_from: false,
-        };
-        collect_set_expr_scope(query.body.as_ref(), &mut scope);
-        self.nested_scopes.push(scope);
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
-        self.nested_scopes.pop();
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-        match expr {
-            ast::Expr::Identifier(_) if self.nested_scopes.iter().any(|s| s.has_from) => {
-                return ControlFlow::Continue(());
-            }
-            ast::Expr::CompoundIdentifier(parts)
-                if parts.len() == 2
-                    && self
-                        .nested_scopes
-                        .iter()
-                        .any(|s| s.refs.contains(&normalize_ident(&parts[0]))) =>
-            {
-                return ControlFlow::Continue(());
-            }
-            _ => {}
-        }
-        if (self.matches)(&classify(expr, self.inner, self.outer)) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-}
-
-fn collect_set_expr_scope(set_expr: &ast::SetExpr, scope: &mut NestedScope) {
-    match set_expr {
-        ast::SetExpr::Select(select) => {
-            if !select.from.is_empty() {
-                scope.has_from = true;
-            }
-            for twj in &select.from {
-                collect_factor_refs(&twj.relation, &mut scope.refs);
-                for join in &twj.joins {
-                    collect_factor_refs(&join.relation, &mut scope.refs);
-                }
-            }
-        }
-        ast::SetExpr::SetOperation { left, right, .. } => {
-            collect_set_expr_scope(left, scope);
-            collect_set_expr_scope(right, scope);
-        }
-        _ => {}
-    }
-}
-
-fn collect_factor_refs(factor: &ast::TableFactor, out: &mut Vec<String>) {
-    match factor {
-        ast::TableFactor::Table { name, alias, .. } => {
-            if let Some(alias) = alias {
-                out.push(normalize_ident(&alias.name));
-            } else if let Some(last) = name.0.last().and_then(|part| part.as_ident()) {
-                out.push(normalize_ident(last));
-            }
-        }
-        ast::TableFactor::Derived {
-            alias: Some(alias), ..
-        } => {
-            out.push(normalize_ident(&alias.name));
-        }
-        ast::TableFactor::NestedJoin {
-            table_with_joins,
-            alias,
-        } => {
-            if let Some(alias) = alias {
-                out.push(normalize_ident(&alias.name));
-            }
-            collect_factor_refs(&table_with_joins.relation, out);
-            for join in &table_with_joins.joins {
-                collect_factor_refs(&join.relation, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Whether any column reference anywhere in `expr` names an outer relation.

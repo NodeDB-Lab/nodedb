@@ -5,6 +5,7 @@
 //! the same scalar join in WHERE and in the SELECT list.
 
 pub mod correlate;
+mod correlate_scope;
 pub mod correlated_side;
 pub mod empty_group;
 pub mod exists;
