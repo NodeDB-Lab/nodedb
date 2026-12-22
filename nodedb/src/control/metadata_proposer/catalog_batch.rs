@@ -183,6 +183,13 @@ where
             &entries,
             shared.credentials.catalog(),
         )?;
+        let mut wrapped = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            wrapped.push(catalog_ddl_entry(entry)?);
+        }
+        let batch = MetadataEntry::Batch { entries: wrapped };
+        // Refused before any intent is recorded or anything is proposed.
+        super::batch_size::refuse_oversized_batch(&batch)?;
         let audit = crate::control::server::shared::session::audit_context::current();
         super::audit_intent::record_ddl_intents(
             shared,
@@ -191,16 +198,12 @@ where
                 .map(|entry| (entry, audit.as_ref()))
                 .collect::<Vec<_>>(),
         )?;
-        let mut wrapped = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            wrapped.push(catalog_ddl_entry(entry)?);
-        }
         // A batch of slow purges applies for as long as the statement lets it.
         let log_index = propose_prepared(
             shared,
             handle,
             lease.token(),
-            MetadataEntry::Batch { entries: wrapped },
+            batch,
             crate::control::server::shared::session::StatementDeadline::of_statement(shared)
                 .instant(),
         )

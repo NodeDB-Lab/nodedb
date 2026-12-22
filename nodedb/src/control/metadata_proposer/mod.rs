@@ -33,6 +33,7 @@
 //!    `Error::DeadlineExceeded`: the outcome is unknown.
 
 pub(crate) mod audit_intent;
+pub(crate) mod batch_size;
 pub mod catalog;
 pub mod catalog_batch;
 pub mod ddl_owner;
