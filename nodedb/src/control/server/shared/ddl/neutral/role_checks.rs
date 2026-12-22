@@ -227,19 +227,16 @@ fn ensure_two_eligible_remain(
         return Ok(());
     }
     let census = crate::control::security::emergency_latch::census(state);
-    if !census.is_eligible(target_username) {
-        return Ok(());
-    }
-    let eligible_after = view
-        .users
-        .iter()
-        .filter(|(name, user)| {
-            user.is_superuser
-                && name.as_str() != target_username
-                && census.is_eligible(name.as_str())
-        })
-        .count();
-    if eligible_after < 2 {
+    let superusers = || {
+        view.users
+            .iter()
+            .filter(|(_, user)| user.is_superuser)
+            .map(|(name, _)| name.as_str())
+    };
+    if let Some((_, eligible_after)) = census.two_person_shortfall(
+        superusers().chain(std::iter::once(target_username)),
+        superusers().filter(|name| *name != target_username),
+    ) {
         return Err(DdlError::new(
             "55006",
             format!(
