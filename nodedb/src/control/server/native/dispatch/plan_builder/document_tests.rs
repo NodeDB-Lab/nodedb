@@ -274,3 +274,32 @@ async fn upsert_routes_to_full_crdt_doc_upsert() {
         PhysicalPlan::Document(DocumentOp::Upsert { .. })
     ));
 }
+
+#[tokio::test]
+async fn insert_select_reads_a_mixed_case_or_own_qualified_source() {
+    use nodedb_physical::physical_plan::RowSource;
+
+    let fx = TestFixture::new();
+    let ctx = fx.ctx();
+    for source in ["PLAIN", "0/plain"] {
+        let fields = TextFields {
+            source_collection: Some(source.into()),
+            ..Default::default()
+        };
+        let plan = super::super::document_bulk::build_insert_select(&ctx, &fields, "plain")
+            .await
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+        let PhysicalPlan::Document(DocumentOp::InsertSelect {
+            source: RowSource::DocumentPages(page),
+            ..
+        }) = &plan
+        else {
+            panic!("{source}: expected a document page source, got {plan:?}");
+        };
+        assert_eq!(
+            page.collection,
+            QualifiedCollection::new(DatabaseId::DEFAULT, "plain"),
+            "{source}"
+        );
+    }
+}
