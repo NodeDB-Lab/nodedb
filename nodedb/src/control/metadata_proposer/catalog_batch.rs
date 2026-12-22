@@ -77,9 +77,34 @@ pub async fn propose_catalog_batch_checked_async(
     check: impl Future<Output = crate::Result<()>>,
 ) -> Result<CatalogBatch, Error> {
     let catalog = shared.credentials.catalog();
+    propose_planned(shared, move || std::future::ready(plan(catalog)), check).await
+}
+
+/// [`propose_catalog_batch_async`] for a plan that awaits, such as one that
+/// allocates an id, while it holds the DDL preparation lock and lease.
+pub async fn propose_catalog_batch_async_plan<F, Fut>(
+    shared: &SharedState,
+    plan: F,
+) -> Result<CatalogBatch, Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = crate::Result<Vec<CatalogEntry>>>,
+{
+    propose_planned(shared, plan, std::future::ready(Ok(()))).await
+}
+
+async fn propose_planned<F, Fut>(
+    shared: &SharedState,
+    plan: F,
+    check: impl Future<Output = crate::Result<()>>,
+) -> Result<CatalogBatch, Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = crate::Result<Vec<CatalogEntry>>>,
+{
     if ddl_buffer::is_active() {
         check.await?;
-        let entries = plan(catalog)?;
+        let entries = plan().await?;
         if entries.is_empty() {
             return Ok(CatalogBatch::empty());
         }
@@ -133,12 +158,16 @@ type ReplicatedBatch = (u64, Vec<CatalogEntry>, DataLogTargets);
 /// lease, and wait until this node applied it. Returns the
 /// [`ReplicatedBatch`], or `None` for a plan with no entries. Both guards
 /// are released before it returns.
-async fn propose_replicated(
+async fn propose_replicated<F, Fut>(
     shared: &SharedState,
     handle: &dyn MetadataRaftHandle,
-    plan: impl FnOnce(&SystemCatalog) -> crate::Result<Vec<CatalogEntry>>,
+    plan: F,
     check: impl Future<Output = crate::Result<()>>,
-) -> Result<Option<ReplicatedBatch>, Error> {
+) -> Result<Option<ReplicatedBatch>, Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = crate::Result<Vec<CatalogEntry>>>,
+{
     let _local_ddl_guard = lock_ddl_preparation_async(shared).await;
     let lease = acquire_ddl_prepare_lease_async(shared, handle).await?;
     let mut drains = DrainHolds::new(shared);
@@ -193,13 +222,17 @@ async fn propose_replicated(
 /// Plan, drain, and stamp a batch, and name the data-log steps the stamped
 /// batch owes. The caller holds the DDL preparation lock and lease, and owns
 /// every drain recorded in `drains`. `None` is a plan with no entries.
-async fn plan_drain_and_stamp(
+async fn plan_drain_and_stamp<F, Fut>(
     shared: &SharedState,
-    plan: impl FnOnce(&SystemCatalog) -> crate::Result<Vec<CatalogEntry>>,
+    plan: F,
     drains: &mut DrainHolds<'_>,
-) -> Result<Option<(Vec<CatalogEntry>, DataLogTargets)>, Error> {
+) -> Result<Option<(Vec<CatalogEntry>, DataLogTargets)>, Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = crate::Result<Vec<CatalogEntry>>>,
+{
     let catalog = shared.credentials.catalog();
-    let entries = plan(catalog)?;
+    let entries = plan().await?;
     if entries.is_empty() {
         return Ok(None);
     }

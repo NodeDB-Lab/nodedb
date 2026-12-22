@@ -90,3 +90,94 @@ async fn drop_database_gates_before_default_if_exists_or_3d000() {
         .expect_err("superuser sees immutable default rejection");
     assert_eq!(su_default.sqlstate, "0A000");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_database_rechecks_arrays_and_live_clones_inside_batch_lock() {
+    use crate::control::array_catalog::ArrayCatalogEntry;
+    use crate::control::cluster::test_one_node::boot;
+    use crate::control::server::shared::ddl::neutral::database::create::create_database;
+    use nodedb_array::types::ArrayId;
+    use nodedb_types::Hlc;
+
+    let cluster = boot().await;
+    let state = &cluster.state;
+    let su = AuthenticatedIdentity::new_internal_service(
+        1,
+        "su",
+        TenantId::new(1),
+        vec![Role::Superuser],
+        true,
+        None,
+        DatabaseSet::All,
+    );
+    create_database(state, &su, "array_db", false, &[])
+        .await
+        .expect("create array_db");
+    let catalog = state.credentials.catalog();
+    let db_id = catalog
+        .get_database_id_by_name("array_db")
+        .unwrap()
+        .expect("array_db id");
+    catalog
+        .put_array(&ArrayCatalogEntry {
+            array_id: ArrayId::in_database(TenantId::new(1), db_id, "grid"),
+            name: "grid".to_string(),
+            schema_msgpack: vec![0x90],
+            schema_hash: 7,
+            created_at_ms: 0,
+            prefix_bits: 8,
+            audit_retain_ms: None,
+            minimum_audit_retain_ms: None,
+            modification_hlc: Hlc::ZERO,
+            incarnation: Hlc::ZERO,
+        })
+        .expect("seed array");
+
+    let err = drop_database(state, &su, "array_db", false, false)
+        .await
+        .expect_err("non-cascade DROP DATABASE must refuse while array exists");
+    assert_eq!(err.sqlstate, "2BP01");
+    assert!(catalog.get_database(db_id).unwrap().is_some());
+
+    // Live clone child check also fires inside the batch lock.
+    let child_id = DatabaseId::new(9999);
+    catalog
+        .put_database(&DatabaseDescriptor {
+            id: child_id,
+            name: "array_db_clone".into(),
+            status: DatabaseStatus::Cloning,
+            created_at_lsn: 1,
+            quota_ref: 0,
+            parent_clone: None,
+            mirror_origin: None,
+            audit_dml: nodedb_types::AuditDmlMode::None,
+            idle_session_timeout_secs: 0,
+        })
+        .expect("seed clone descriptor");
+    catalog
+        .add_clone_child(db_id, child_id)
+        .expect("seed clone edge");
+    assert!(
+        refuse_if_live_clone_children(catalog, db_id, "array_db", &[])
+            .expect("check")
+            .is_err()
+    );
+    assert!(
+        refuse_if_live_clone_children(catalog, db_id, "array_db", &[child_id])
+            .expect("check")
+            .is_ok(),
+        "a clone CASCADE materialized does not refuse the drop"
+    );
+    catalog
+        .remove_clone_child(db_id, child_id)
+        .expect("clear clone edge");
+    catalog
+        .delete_database(child_id)
+        .expect("clear clone descriptor");
+
+    drop_database(state, &su, "array_db", false, true)
+        .await
+        .expect("CASCADE drop succeeds");
+    assert!(catalog.get_database(db_id).unwrap().is_none());
+    cluster.shutdown().await;
+}

@@ -126,43 +126,54 @@ pub async fn drop_database(
         }
     }
 
-    // ── Teardown ──────────────────────────────────────────────────────────────
-    let collections = catalog
-        .load_all_collections(db_id)
-        .map_err(|e| DdlError::from_error_in_context("catalog scan failed", &e))?;
+    // One metadata commit removes every object of the database and then the
+    // database, on every node. Existence, live clone children, collections,
+    // and arrays are rechecked under the DDL preparation lock and lease so a
+    // concurrent CLONE DATABASE or CREATE ARRAY cannot slip past DROP DATABASE.
+    let mut deferred_err: Option<DdlError> = None;
+    let mut if_exists_noop = false;
+    propose_catalog_batch_async(state, |catalog| {
+        match catalog.get_database_id_by_name(name)? {
+            Some(current_id) if current_id == db_id => {}
+            _ => {
+                if if_exists {
+                    if_exists_noop = true;
+                } else {
+                    deferred_err = Some(ddl_err(
+                        "3D000",
+                        format!("database '{name}' does not exist"),
+                    ));
+                }
+                return Ok(Vec::new());
+            }
+        }
+        // CASCADE materialized `dependent_ids` above. A clone made since then
+        // still depends on this database and refuses the drop.
+        if let Err(err) = refuse_if_live_clone_children(catalog, db_id, name, &dependent_ids)? {
+            deferred_err = Some(err);
+            return Ok(Vec::new());
+        }
+        if !cascade {
+            refuse_if_collections(catalog, db_id, name)?;
+            if let Err(err) = refuse_if_arrays(catalog, db_id, name)? {
+                deferred_err = Some(err);
+                return Ok(Vec::new());
+            }
+        }
+        plan_database_teardown(catalog, db_id)
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("catalog propose failed", &e))?;
 
-    if !cascade && !collections.is_empty() {
-        return Err(ddl_err(
-            "2BP01",
-            format!(
-                "database '{name}' has {} collection(s); \
-                 use CASCADE to drop all collections automatically",
-                collections.len()
-            ),
-        ));
+    if if_exists_noop {
+        return Ok(status("DROP DATABASE"));
     }
-    // Arrays register per node, so this node's array catalog is the one to
-    // read. Every node drops its own arrays when it applies the drop.
-    let arrays = catalog
-        .load_all_arrays()
-        .map_err(|e| DdlError::from_error_in_context("array catalog scan failed", &e))?
-        .into_iter()
-        .filter(|entry| entry.array_id.database_id == db_id)
-        .count();
-    if !cascade && arrays > 0 {
-        return Err(ddl_err(
-            "2BP01",
-            format!(
-                "database '{name}' has {arrays} array(s); \
-                 use CASCADE to drop them automatically"
-            ),
-        ));
+    if let Some(err) = deferred_err {
+        return Err(err);
     }
 
-    // Best-effort operator trail of the attempt: this row is buffered and can
-    // be lost in a crash. The durable record is the proposer's `ActionIntent`
-    // row, which syncs before the propose below and refuses the statement if
-    // it fails.
+    // Best-effort operator trail of the drop: the durable record is the
+    // proposer's `ActionIntent` row synced before the commit above.
     state.audit_record_with_db(
         crate::control::security::audit::AuditEvent::DatabaseDropped,
         None,
@@ -171,20 +182,56 @@ pub async fn drop_database(
         &format!("DROP DATABASE {name}"),
     );
 
-    // One metadata commit removes every object of the database and then the
-    // database, on every node. The plan is rebuilt under the DDL preparation
-    // lease, so a collection created after the check above is still refused
-    // without CASCADE.
-    propose_catalog_batch_async(state, |catalog| {
-        if !cascade {
-            refuse_if_collections(catalog, db_id, name)?;
-        }
-        plan_database_teardown(catalog, db_id)
-    })
-    .await
-    .map_err(|e| DdlError::from_error_in_context("catalog propose failed", &e))?;
-
     Ok(status("DROP DATABASE"))
+}
+
+/// Refuse dropping `db_id` while a live clone child outside `materialized`
+/// still depends on it.
+fn refuse_if_live_clone_children(
+    catalog: &SystemCatalog,
+    db_id: DatabaseId,
+    name: &str,
+    materialized: &[DatabaseId],
+) -> crate::Result<Result<(), DdlError>> {
+    let mut dependent_ids = catalog.get_live_clone_children(db_id)?;
+    dependent_ids.retain(|id| !materialized.contains(id));
+    if dependent_ids.is_empty() {
+        return Ok(Ok(()));
+    }
+    let id_list: Vec<String> = dependent_ids
+        .iter()
+        .map(|id| id.as_u64().to_string())
+        .collect();
+    Ok(Err(DdlError::clone_dependency(format!(
+        "database '{}' cannot be dropped: {} clone(s) depend on it \
+         (database ids: {}); use FORCE or CASCADE to materialize them first",
+        name,
+        dependent_ids.len(),
+        id_list.join(", ")
+    ))))
+}
+
+/// Refuse a drop without CASCADE of a database that holds arrays.
+fn refuse_if_arrays(
+    catalog: &SystemCatalog,
+    db_id: DatabaseId,
+    name: &str,
+) -> crate::Result<Result<(), DdlError>> {
+    let arrays = catalog
+        .load_all_arrays()?
+        .into_iter()
+        .filter(|entry| entry.array_id.database_id == db_id)
+        .count();
+    if arrays > 0 {
+        return Ok(Err(ddl_err(
+            "2BP01",
+            format!(
+                "database '{name}' has {arrays} array(s); \
+                 use CASCADE to drop them automatically"
+            ),
+        )));
+    }
+    Ok(Ok(()))
 }
 
 /// Refuse a drop without CASCADE of a database that holds collections.
