@@ -280,20 +280,10 @@ async fn reserve_buffered(
     // until the finalize applies.
     let data_log_targets = DataLogTargets::of(catalog, &stamped)?;
 
-    // Durable before the batch reserves anything, so a failed record refuses the COMMIT.
-    crate::control::metadata_proposer::audit_intent::record_ddl_intents(
-        state,
-        &stamped
-            .iter()
-            .zip(&audits)
-            .map(|(entry, audit)| (entry, audit.as_ref()))
-            .collect::<Vec<_>>(),
-    )?;
-
     let mut objects = Vec::with_capacity(stamped.len());
-    for (entry, audit) in stamped.iter().zip(audits) {
+    for (entry, audit) in stamped.iter().zip(&audits) {
         let payload = catalog_entry::encode(entry)?;
-        let wire = match audit {
+        let wire = match audit.clone() {
             Some(ctx) => MetadataEntry::CatalogDdlAudited {
                 payload,
                 auth_user_id: ctx.auth_user_id,
@@ -318,6 +308,17 @@ async fn reserve_buffered(
         objects: objects.clone(),
         proposed_at: state.hlc_clock.now(),
     };
+    crate::control::metadata_proposer::batch_size::refuse_oversized_batch(&pending)?;
+
+    // Durable before the batch reserves anything, so a failed record refuses the COMMIT.
+    crate::control::metadata_proposer::audit_intent::record_ddl_intents(
+        state,
+        &stamped
+            .iter()
+            .zip(&audits)
+            .map(|(entry, audit)| (entry, audit.as_ref()))
+            .collect::<Vec<_>>(),
+    )?;
     let log_index = propose_and_await(state, handle, &pending).await?;
     // The propose reserves only while `token` owns the lease. A lease the
     // metadata leader reclaimed meanwhile left no record.
