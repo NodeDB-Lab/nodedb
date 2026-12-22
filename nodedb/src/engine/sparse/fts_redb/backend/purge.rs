@@ -90,7 +90,7 @@ pub(super) fn release_segments(backend: &RedbFtsBackend, database_id: u64, tid: 
 pub(super) fn tenant(backend: &RedbFtsBackend, database_id: u64, tid: u64) -> crate::Result<usize> {
     let removed = purge(backend, KeyOwner::tenant(database_id, tid), MetaRows::All)?;
     if let Some(registry) = &backend.quarantine_registry {
-        registry.release_tenant(database_id, tid);
+        registry.release_tenant_engine(QuarantineEngine::Fts, database_id, tid);
     }
     Ok(removed)
 }
@@ -333,9 +333,15 @@ mod tests {
         quarantine(&reg, k_target.clone());
         quarantine(&reg, k_other_tid.clone());
         quarantine(&reg, k_other_db.clone());
+        let k_vector = SegmentKey::Vector {
+            scope: CollectionScope::new(1, 2, "docs"),
+            segment_id: "seg-1".into(),
+        };
+        quarantine(&reg, k_vector.clone());
 
         tenant(&backend, 1, 2).expect("purge tenant");
         assert!(!reg.is_quarantined(&k_target));
+        assert!(reg.is_quarantined(&k_vector));
         assert!(reg.is_quarantined(&k_other_tid));
         assert!(reg.is_quarantined(&k_other_db));
     }
