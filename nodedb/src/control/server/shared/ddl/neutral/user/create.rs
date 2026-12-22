@@ -8,7 +8,10 @@
 
 use nodedb_sql::ddl_ast::TenantSelector;
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::security::audit::AuditEvent;
+use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::state::SharedState;
 use crate::types::TenantId;
@@ -17,18 +20,15 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{
     parse_role, require_superuser_for_role, require_tenant_admin, status,
 };
-use super::super::user_propose::{NewUser, propose_new_user};
 
-/// Resolve a [`TenantSelector`] to a numeric [`TenantId`]. Numeric ids pass
-/// through; names are resolved against the redb catalog.
-fn resolve_tenant_selector(
-    state: &SharedState,
+/// Resolve a [`TenantSelector`] to a numeric [`TenantId`] against `catalog`.
+fn resolve_tenant_selector_in(
+    catalog: &SystemCatalog,
     selector: &TenantSelector,
 ) -> Result<TenantId, DdlError> {
     match selector {
         TenantSelector::Id(id) => Ok(TenantId::new(*id)),
         TenantSelector::Name(name) => {
-            let catalog = state.credentials.catalog();
             let stored = catalog
                 .find_tenant_by_name(name)
                 .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?
@@ -67,11 +67,11 @@ pub async fn create_user(
 
     let role = role_name.map(parse_role).unwrap_or(Role::ReadWrite);
     require_superuser_for_role(identity, &role)?;
-    let tenant_id = if let Some(selector) = tenant {
-        if !identity.is_superuser {
-            return Err(DdlError::new("42501", "only superuser can assign tenants"));
-        }
-        resolve_tenant_selector(state, selector)?
+    if tenant.is_some() && !identity.is_superuser {
+        return Err(DdlError::new("42501", "only superuser can assign tenants"));
+    }
+    let pre_tenant_id = if let Some(selector) = tenant {
+        resolve_tenant_selector_in(state.credentials.catalog(), selector)?
     } else {
         identity.tenant_id
     };
@@ -80,38 +80,116 @@ pub async fn create_user(
     // in its transaction counts, dropped earlier in it frees the name.
     // `IF NOT EXISTS`: re-creating an existing user in the target tenant is
     // a no-op success; a collision with another tenant is refused with 42710.
-    // The proposal checks the name again under the DDL preparation lock.
+    // The plan checks the name again under the DDL preparation lock.
     if super::super::role_checks::visible_user(state, username).is_some() {
-        return name_taken(state, username, tenant_id, if_not_exists);
+        return name_taken(state, username, pre_tenant_id, if_not_exists);
     }
 
-    // A role that is neither built in nor defined in the tenant will leave
-    // the user with no permissions: refuse it by name.
-    super::super::role_checks::check_user_roles(state, std::slice::from_ref(&role), tenant_id)?;
+    let tenant_recorded =
+        super::super::role_checks::tenant_recorded(state.credentials.catalog(), pre_tenant_id)
+            .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?;
+    crate::fail_point!("user::create::before_batch");
 
-    // Build the full `StoredUser` locally (hash + salt + user_id).
-    // Followers cannot reproduce the random salt, so this step
-    // MUST happen on the proposer node. The computed record is
-    // then replicated verbatim.
-    let stored = state
-        .credentials
-        .prepare_new_user(username, password, tenant_id, vec![role.clone()])
-        .map_err(|e| DdlError::new("42710", e.to_string()))?;
+    let mut deferred_err: Option<DdlError> = None;
+    let mut if_not_exists_noop = false;
+    let mut planned: Option<(TenantId, u64)> = None;
 
-    let proposed = match propose_new_user(state, stored).await? {
-        NewUser::Taken => return name_taken(state, username, tenant_id, if_not_exists),
-        NewUser::Proposed(proposed) => proposed,
+    // Re-check tenant resolution, username uniqueness, and role validity, then
+    // allocate/hash via `prepare_new_user` and propose `PutUser` under the
+    // serialized DDL preparation lock and cluster lease so concurrent CREATE
+    // USER or DROP TENANT requests cannot collide or waste user IDs.
+    let batch = propose_catalog_batch_async(state, |catalog| {
+        let tenant_id = if let Some(selector) = tenant {
+            match resolve_tenant_selector_in(catalog, selector) {
+                Ok(tid) => tid,
+                Err(err) => {
+                    deferred_err = Some(err);
+                    return Ok(Vec::new());
+                }
+            }
+        } else {
+            identity.tenant_id
+        };
+
+        if let Err(err) =
+            super::super::role_checks::refuse_dropped_tenant(catalog, tenant_id, tenant_recorded)?
+        {
+            deferred_err = Some(err);
+            return Ok(Vec::new());
+        }
+
+        if let Some(existing) =
+            super::super::role_checks::visible_user_from_catalog(catalog, username)?
+        {
+            match taken_by(existing.tenant_id, username, tenant_id, if_not_exists) {
+                Ok(_) => if_not_exists_noop = true,
+                Err(err) => deferred_err = Some(err),
+            }
+            return Ok(Vec::new());
+        }
+
+        if let Err(err) = super::super::role_checks::check_user_roles_in(
+            catalog,
+            std::slice::from_ref(&role),
+            tenant_id,
+        )? {
+            deferred_err = Some(err);
+            return Ok(Vec::new());
+        }
+
+        // Build the full `StoredUser` locally (hash + salt + user_id).
+        // Followers cannot reproduce the random salt, so this step MUST happen
+        // on the proposer node.
+        let stored = match state.credentials.prepare_new_user(
+            username,
+            password,
+            tenant_id,
+            vec![role.clone()],
+        ) {
+            Ok(stored) => stored,
+            Err(err) => {
+                deferred_err = Some(DdlError::new("42710", err.to_string()));
+                return Ok(Vec::new());
+            }
+        };
+        planned = Some((tenant_id, stored.user_id));
+        Ok(vec![CatalogEntry::PutUser(Box::new(stored))])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+
+    if if_not_exists_noop {
+        return Ok(status("CREATE USER"));
+    }
+    if let Some(err) = deferred_err {
+        return Err(err);
+    }
+    let Some((tenant_id, user_id)) = planned else {
+        return Err(DdlError::internal(
+            "CREATE USER planned no catalog entry without an error",
+        ));
     };
-    if proposed.applied {
-        // `propose_new_user` returns once the entry applied on THIS
-        // node, and the synchronous post_apply
-        // (`install_replicated_user`) runs before the applied-index watermark
-        // bumps. So a committed entry is visible now. A missing user means
-        // the applier skipped the entry because its role was dropped first,
-        // or the entry was truncated by a leader change (`propose` returns
-        // the assigned index before the quorum ack). The first is refused by
-        // name; the second is retryable, and `exec_ddl_on_any_leader`
-        // re-proposes against whoever leads now.
+
+    if matches!(batch.outcome, BatchOutcome::Replicated { .. }) {
+        // The batch returns once the entry applied on THIS node, and the
+        // synchronous post_apply (`install_replicated_user`) runs before the
+        // applied-index watermark bumps. So a committed entry is visible now.
+        // A record with another user id means a racing CREATE USER won the
+        // name. A missing user means the applier skipped the entry because
+        // its role was dropped first, or the entry was truncated by a leader
+        // change (`propose` returns the assigned index before the quorum
+        // ack). The first two are refused by name; the last is retryable, and
+        // `exec_ddl_on_any_leader` re-proposes against whoever leads now.
+        let persisted = state
+            .credentials
+            .catalog()
+            .get_user(username)
+            .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?;
+        if let Some(existing) = persisted
+            && existing.user_id != user_id
+        {
+            return taken_by(existing.tenant_id, username, tenant_id, if_not_exists);
+        }
         super::super::role_checks::confirm_user_roles(
             state,
             username,
@@ -141,15 +219,27 @@ fn name_taken(
     tenant_id: TenantId,
     if_not_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let same_tenant = super::super::role_checks::visible_user(state, username)
-        .is_some_and(|existing| existing.tenant_id == tenant_id.as_u64());
-    if if_not_exists && same_tenant {
+    match super::super::role_checks::visible_user(state, username) {
+        Some(existing) => taken_by(existing.tenant_id, username, tenant_id, if_not_exists),
+        None => Err(already_exists(username)),
+    }
+}
+
+/// [`name_taken`] for a holder of tenant `holder_tenant`.
+fn taken_by(
+    holder_tenant: u64,
+    username: &str,
+    tenant_id: TenantId,
+    if_not_exists: bool,
+) -> Result<Vec<DdlResult>, DdlError> {
+    if if_not_exists && holder_tenant == tenant_id.as_u64() {
         return Ok(status("CREATE USER"));
     }
-    Err(DdlError::new(
-        "42710",
-        format!("user '{username}' already exists"),
-    ))
+    Err(already_exists(username))
+}
+
+fn already_exists(username: &str) -> DdlError {
+    DdlError::new("42710", format!("user '{username}' already exists"))
 }
 
 #[cfg(test)]

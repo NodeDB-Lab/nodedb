@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::control::security::audit::AuditEvent;
+use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 use crate::control::wal_replication::propose::propose_replicated_entry;
@@ -128,57 +129,148 @@ pub(crate) fn data_groups(state: &SharedState) -> crate::Result<BTreeMap<u64, Ve
         .collect())
 }
 
-/// The databases a purge covers: every catalog database, the default one, and
-/// the session's.
-fn purge_databases(
-    state: &SharedState,
-    session: DatabaseId,
-) -> crate::Result<BTreeSet<DatabaseId>> {
-    let mut databases: BTreeSet<DatabaseId> = state
-        .credentials
-        .catalog()
+/// Every database whose engines must be purged for `tenant_id`, together with
+/// the tenant's cataloged collections in each database.
+///
+/// Covers every database recorded in the catalog, plus `DatabaseId::DEFAULT`
+/// and `caller_database_id` as fallbacks so uncataloged or single-db fixtures
+/// never miss a scope.
+fn purge_targets(
+    catalog: &SystemCatalog,
+    tenant_id: TenantId,
+    caller_database_id: DatabaseId,
+) -> crate::Result<Vec<(DatabaseId, Vec<String>)>> {
+    let mut database_ids: BTreeSet<DatabaseId> = catalog
         .list_databases()?
         .into_iter()
-        .map(|database| database.id)
+        .map(|db| db.id)
         .collect();
-    databases.insert(DatabaseId::DEFAULT);
-    databases.insert(session);
-    Ok(databases)
-}
+    database_ids.insert(DatabaseId::DEFAULT);
+    database_ids.insert(caller_database_id);
 
-/// Propose the purge of each database to every data group and await each one's
-/// apply here.
-async fn propose_to_every_group(
-    state: &SharedState,
-    tenant_id: TenantId,
-    session: DatabaseId,
-) -> crate::Result<()> {
-    let proposer = state.async_raft_proposer()?;
-    let deadline = tokio::time::Instant::now() + PURGE_TIMEOUT;
-    for database_id in purge_databases(state, session)? {
-        let collections: Vec<String> = state
-            .credentials
-            .catalog()
-            .load_collections_for_tenant(database_id, tenant_id.as_u64())?
+    let tid = tenant_id.as_u64();
+    let mut targets = Vec::with_capacity(database_ids.len());
+    for db_id in database_ids {
+        let collections: Vec<String> = catalog
+            .load_collections_for_tenant(db_id, tid)?
             .into_iter()
             .map(|collection| collection.name)
             .collect();
-        let proposals = data_groups(state)?.into_values().filter_map(|vshards| {
-            let vshard_id = vshards.first().copied()?;
-            let entry = ReplicatedEntry::new(
-                tenant_id.as_u64(),
-                database_id.as_u64(),
+        targets.push((db_id, collections));
+    }
+    Ok(targets)
+}
+
+/// Build the per-(database, group) `TenantPurge` entries for `tenant_id`.
+fn build_purge_entries(
+    targets: &[(DatabaseId, Vec<String>)],
+    groups: &BTreeMap<u64, Vec<u32>>,
+    tenant_id: TenantId,
+) -> Vec<ReplicatedEntry> {
+    let tid = tenant_id.as_u64();
+    let mut entries = Vec::with_capacity(targets.len() * groups.len());
+    for (db_id, collections) in targets {
+        for vshards in groups.values() {
+            let Some(vshard_id) = vshards.first().copied() else {
+                continue;
+            };
+            entries.push(ReplicatedEntry::new(
+                tid,
+                db_id.as_u64(),
                 vshard_id,
                 ReplicatedWrite::TenantPurge {
                     collections: collections.clone(),
-                    vshards,
+                    vshards: vshards.clone(),
                 },
-            );
-            Some(propose_replicated_entry(state, proposer, entry, deadline))
-        });
+            ));
+        }
+    }
+    entries
+}
+
+/// Propose the purge for every database to every data group and await each
+/// one's apply here.
+async fn propose_to_every_group(
+    state: &SharedState,
+    tenant_id: TenantId,
+    database_id: DatabaseId,
+) -> crate::Result<()> {
+    let targets = purge_targets(state.credentials.catalog(), tenant_id, database_id)?;
+    let groups = data_groups(state)?;
+    let proposer = state.async_raft_proposer()?;
+    let deadline = tokio::time::Instant::now() + PURGE_TIMEOUT;
+    for (db_id, collections) in targets {
+        let entries = build_purge_entries(&[(db_id, collections)], &groups, tenant_id);
+        let proposals = entries
+            .into_iter()
+            .map(|entry| propose_replicated_entry(state, proposer, entry, deadline));
         for applied in futures::future::join_all(proposals).await {
             applied?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::security::catalog::StoredCollection;
+    use crate::control::security::catalog::database_types::{DatabaseDescriptor, DatabaseStatus};
+
+    fn db_descriptor(id: u64, name: &str) -> DatabaseDescriptor {
+        DatabaseDescriptor {
+            id: DatabaseId::new(id),
+            name: name.to_string(),
+            status: DatabaseStatus::Active,
+            created_at_lsn: 1,
+            quota_ref: 0,
+            parent_clone: None,
+            mirror_origin: None,
+            audit_dml: nodedb_types::AuditDmlMode::None,
+            idle_session_timeout_secs: 0,
+        }
+    }
+
+    #[test]
+    fn purge_targets_cover_every_database_and_its_collections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = SystemCatalog::open(&dir.path().join("system.redb")).expect("open catalog");
+        let db_a = DatabaseId::new(1024);
+        let db_b = DatabaseId::new(1025);
+        catalog.put_database(&db_descriptor(1024, "alpha")).unwrap();
+        catalog.put_database(&db_descriptor(1025, "beta")).unwrap();
+
+        let mut c0 = StoredCollection::stamped_for_test(7, "default_docs", "admin");
+        c0.database_id = DatabaseId::DEFAULT;
+        catalog.put_collection(DatabaseId::DEFAULT, &c0).unwrap();
+
+        let mut ca = StoredCollection::stamped_for_test(7, "alpha_orders", "admin");
+        ca.database_id = db_a;
+        catalog.put_collection(db_a, &ca).unwrap();
+
+        let mut other_tenant = StoredCollection::stamped_for_test(8, "foreign_orders", "admin");
+        other_tenant.database_id = db_b;
+        catalog.put_collection(db_b, &other_tenant).unwrap();
+
+        // Caller runs PURGE TENANT from the default database; every live database
+        // must still be targeted with its own tenant-7 collection list.
+        let targets =
+            purge_targets(&catalog, TenantId::new(7), DatabaseId::DEFAULT).expect("targets");
+        assert_eq!(
+            targets,
+            vec![
+                (DatabaseId::DEFAULT, vec!["default_docs".to_string()]),
+                (db_a, vec!["alpha_orders".to_string()]),
+                (db_b, Vec::new()),
+            ]
+        );
+
+        let mut groups = BTreeMap::new();
+        groups.insert(1, vec![0, 1]);
+        groups.insert(2, vec![2, 3]);
+        let entries = build_purge_entries(&targets, &groups, TenantId::new(7));
+        assert_eq!(entries.len(), 6);
+        let covered_dbs: BTreeSet<u64> = entries.iter().map(|e| e.database_id).collect();
+        assert_eq!(covered_dbs, BTreeSet::from([0, 1024, 1025]));
+    }
 }

@@ -147,3 +147,29 @@ fn put_tenant_with_explicit_id_advances_hwm() {
         .unwrap();
     assert_eq!(catalog.allocate_tenant_id().unwrap(), 11);
 }
+
+#[test]
+fn allocate_refuses_overflow_at_u64_max_instead_of_wrapping_to_system_tenant() {
+    let (_dir, catalog) = open();
+    catalog
+        .put_tenant(&StoredTenant {
+            tenant_id: u64::MAX,
+            name: "ceiling".into(),
+            created_at: 0,
+            is_active: true,
+            admin_username: "ceiling_admin".into(),
+        })
+        .unwrap();
+    let err = catalog
+        .allocate_tenant_id()
+        .expect_err("allocating past u64::MAX must fail");
+    assert!(
+        err.to_string().contains("u64::MAX"),
+        "expected overflow error, got: {err}"
+    );
+
+    // Even after dropping the ceiling tenant, the monotonic HWM remains
+    // u64::MAX and must keep refusing allocation instead of returning 0.
+    catalog.delete_tenant(u64::MAX).unwrap();
+    assert!(catalog.allocate_tenant_id().is_err());
+}
