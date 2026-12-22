@@ -181,6 +181,21 @@ impl QuarantineRegistry {
         self.release_where(|key| key.scope() == Some(scope));
     }
 
+    /// Forgets every key of one engine for the tenant in the database.
+    pub fn release_tenant_engine(
+        &self,
+        engine: QuarantineEngine,
+        database_id: u64,
+        tenant_id: u64,
+    ) {
+        self.release_where(|key| {
+            key.engine() == engine
+                && key
+                    .scope()
+                    .is_some_and(|s| s.database_id == database_id && s.tenant_id == tenant_id)
+        });
+    }
+
     /// Forgets every key of the tenant in the database.
     pub fn release_tenant(&self, database_id: u64, tenant_id: u64) {
         self.release_where(|key| {
