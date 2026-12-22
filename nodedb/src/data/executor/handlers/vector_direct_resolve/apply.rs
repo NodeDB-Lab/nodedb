@@ -243,6 +243,14 @@ impl CoreLoop {
         let collection = index.collection;
         let probe_key = CoreLoop::vector_index_key(database_id, tid, collection, index.field);
         for mutation in mutations {
+            crate::fail_point_err!(
+                self.fail_scope,
+                &format!(
+                    "vector_resolved::before_row::{}",
+                    mutation.surrogate().as_u32()
+                ),
+                |detail| ErrorCode::Internal { detail }
+            );
             match mutation {
                 VectorResolvedMutation::Delete { surrogate, .. } => {
                     if self

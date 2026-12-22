@@ -252,30 +252,18 @@ fn a_row_outside_the_policy_refuses_the_whole_resolve() {
 
 /// A batch that fails part way still finishes the rows it already
 /// changed, so their pages are flushed and their versions recorded.
+#[cfg(feature = "failpoints")]
 #[test]
 fn a_batch_failing_midway_finishes_the_rows_it_touched() {
     let mut h = make_core();
     seed(&mut h, Surrogate::new(1), &[1.0, 0.0], "alice");
     seed(&mut h, Surrogate::new(2), &[0.0, 1.0], "alice");
     let mut outcome = decode(&resolve(&h, &delete_everything(owner_policy("alice"))));
-    outcome.mutations.sort_by_key(|m| match m {
-        VectorResolvedMutation::Delete { surrogate, .. }
-        | VectorResolvedMutation::Update { surrogate, .. }
-        | VectorResolvedMutation::Upsert { surrogate, .. } => surrogate.as_u32(),
-    });
-    let VectorResolvedMutation::Delete {
-        surrogate,
-        old_payload,
-    } = outcome.mutations[1].clone()
-    else {
-        panic!("the resolve plans deletes");
-    };
-    outcome.mutations[1] = VectorResolvedMutation::Update {
-        surrogate,
-        new_vector: None,
-        merged_payload: payload("bob"),
-        old_payload,
-    };
+    outcome.mutations.sort_by_key(|m| m.surrogate().as_u32());
+    let _fail = nodedb_types::fail_point::FailGuard::fail(
+        "vector_resolved::before_row::2",
+        "injected failure on the second row",
+    );
     let dirty_before = h.core.checkpoint_coordinator.total_dirty_pages();
 
     let t = task();
