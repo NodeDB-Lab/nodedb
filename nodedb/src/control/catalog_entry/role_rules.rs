@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 use crate::control::security::catalog::{StoredRole, StoredUser, SystemCatalog};
+use crate::control::security::emergency_latch::Census;
 use crate::control::security::role_assignment::{self, RoleRefusal};
 
 use super::entry::CatalogEntry;
@@ -107,3 +108,63 @@ pub fn check_batch<'a>(
     }
     Ok(())
 }
+
+/// While two-person mode is on, refuse a batch whose user entries remove or
+/// demote an eligible superuser and leave fewer than two eligible ones.
+/// `census` is the census of this node, or `None` while the mode is off.
+pub fn check_two_person_batch<'a>(
+    entries: impl IntoIterator<Item = &'a CatalogEntry>,
+    catalog: &SystemCatalog,
+    census: Option<&Census>,
+) -> crate::Result<()> {
+    let Some(census) = census else {
+        return Ok(());
+    };
+    let committed: HashMap<String, StoredUser> = catalog
+        .load_all_users()?
+        .into_iter()
+        .map(|user| (user.username.clone(), user))
+        .collect();
+    let mut users = committed.clone();
+    for entry in entries {
+        match entry {
+            CatalogEntry::PutUser(user) => {
+                users.insert(user.username.clone(), (**user).clone());
+            }
+            CatalogEntry::PutTenantWithAdmin { admin, .. } => {
+                users.insert(admin.username.clone(), (**admin).clone());
+            }
+            CatalogEntry::DropUser { username } => {
+                users.remove(username);
+            }
+            // Every other entry leaves users as they are.
+            _ => {}
+        }
+    }
+    let superusers = |users: &HashMap<String, StoredUser>| -> Vec<String> {
+        users
+            .values()
+            .filter(|user| is_active_superuser(user))
+            .map(|user| user.username.clone())
+            .collect()
+    };
+    let (before, after) = (superusers(&committed), superusers(&users));
+    match census.two_person_shortfall(
+        before.iter().map(String::as_str),
+        after.iter().map(String::as_str),
+    ) {
+        Some((removed, remaining)) => Err(crate::Error::ObjectNotInPrerequisiteState {
+            object: removed.clone(),
+            detail: format!(
+                "cannot remove or demote '{removed}': two-person mode needs two eligible \
+                 superusers and only {remaining} would remain; keep two eligible superusers \
+                 in the transaction, or promote one and wait out its cooling period first"
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[path = "role_rules_tests.rs"]
+mod tests;
