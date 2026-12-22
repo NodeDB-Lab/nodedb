@@ -45,7 +45,8 @@ pub(crate) mod wait;
 
 pub use catalog::propose_catalog_entry_async;
 pub use catalog_batch::{
-    BatchOutcome, CatalogBatch, propose_catalog_batch_async, propose_catalog_batch_checked_async,
+    BatchOutcome, CatalogBatch, propose_catalog_batch_async, propose_catalog_batch_async_plan,
+    propose_catalog_batch_checked_async,
 };
 pub use ddl_owner::DdlPrepareOwner;
 pub(crate) use ddl_prepare::{

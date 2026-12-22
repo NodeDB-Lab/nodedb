@@ -13,6 +13,17 @@ use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use super::database_types::DatabaseDescriptor;
 use super::types::{DATABASE_HWM, DATABASES, DATABASES_BY_NAME, SystemCatalog, catalog_err};
 
+/// Outcome of applying a conflict-checked database descriptor write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatabaseWrite {
+    /// Descriptor written to both forward and reverse tables.
+    Written,
+    /// Descriptor already existed with identical serialized bytes.
+    Unchanged,
+    /// Another database already owns the target name.
+    Conflict { detail: String },
+}
+
 /// Row key of the highest issued database id.
 const HWM_KEY: &str = "global";
 
@@ -92,6 +103,80 @@ impl SystemCatalog {
     }
 
     // ── databases + databases_by_name ──────────────────────────────────────
+
+    /// Insert or update a database descriptor, refusing when another database
+    /// already holds `descriptor.name` instead of overwriting the reverse index.
+    pub fn try_put_database(
+        &self,
+        descriptor: &DatabaseDescriptor,
+    ) -> crate::Result<DatabaseWrite> {
+        let bytes = zerompk::to_msgpack_vec(descriptor)
+            .map_err(|e| catalog_err("serialize DatabaseDescriptor", e))?;
+        let db_id = descriptor.id.as_u64();
+
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| catalog_err("databases write txn", e))?;
+        {
+            let existing_by_name = {
+                let rev = txn
+                    .open_table(DATABASES_BY_NAME)
+                    .map_err(|e| catalog_err("open databases_by_name for conflict check", e))?;
+                rev.get(descriptor.name.as_str())
+                    .map_err(|e| catalog_err("get databases_by_name for conflict check", e))?
+                    .map(|v| v.value())
+            };
+            if let Some(existing_id) = existing_by_name
+                && existing_id != db_id
+            {
+                return Ok(DatabaseWrite::Conflict {
+                    detail: format!(
+                        "database name '{}' already exists (database {existing_id})",
+                        descriptor.name
+                    ),
+                });
+            }
+
+            let old_name: Option<String> = {
+                let read_table = txn
+                    .open_table(DATABASES)
+                    .map_err(|e| catalog_err("open databases for old-name read", e))?;
+                if let Some(existing) = read_table
+                    .get(db_id)
+                    .map_err(|e| catalog_err("get databases for old-name read", e))?
+                {
+                    if existing.value() == bytes.as_slice() && existing_by_name == Some(db_id) {
+                        return Ok(DatabaseWrite::Unchanged);
+                    }
+                    let existing_desc: DatabaseDescriptor = zerompk::from_msgpack(existing.value())
+                        .map_err(|e| catalog_err("deser old DatabaseDescriptor", e))?;
+                    (existing_desc.name != descriptor.name).then_some(existing_desc.name)
+                } else {
+                    None
+                }
+            };
+
+            let mut fwd = txn
+                .open_table(DATABASES)
+                .map_err(|e| catalog_err("open databases fwd", e))?;
+            fwd.insert(db_id, bytes.as_slice())
+                .map_err(|e| catalog_err("insert databases", e))?;
+
+            let mut rev = txn
+                .open_table(DATABASES_BY_NAME)
+                .map_err(|e| catalog_err("open databases_by_name", e))?;
+            if let Some(old) = old_name {
+                rev.remove(old.as_str())
+                    .map_err(|e| catalog_err("remove stale databases_by_name", e))?;
+            }
+            rev.insert(descriptor.name.as_str(), db_id)
+                .map_err(|e| catalog_err("insert databases_by_name", e))?;
+        }
+        txn.commit()
+            .map_err(|e| catalog_err("databases commit", e))?;
+        Ok(DatabaseWrite::Written)
+    }
 
     /// Insert or overwrite a database descriptor. Writes both the forward
     /// (`DATABASES`) and reverse (`DATABASES_BY_NAME`) rows in one txn.

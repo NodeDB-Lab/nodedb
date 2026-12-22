@@ -13,7 +13,7 @@ use nodedb_types::{DatabaseId, MAX_CLONE_DEPTH};
 
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::clone::lsn_resolve::{anchored_clone_point, wall_ms_to_lsn};
-use crate::control::metadata_proposer::propose_catalog_batch_async;
+use crate::control::metadata_proposer::propose_catalog_batch_async_plan;
 use crate::control::security::catalog::database_types::{
     DatabaseDescriptor, DatabaseStatus, ParentCloneRef,
 };
@@ -159,63 +159,108 @@ pub async fn clone_database(
         }
     };
 
-    // ── Allocate target database id ───────────────────────────────────────────
-    let target_db_id = crate::control::database::allocate_database_id(state)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("database id allocation failed", &e))?;
-
-    // ── Build descriptor ──────────────────────────────────────────────────────
-    let target_descriptor = DatabaseDescriptor {
-        id: target_db_id,
-        name: params.new_name.to_string(),
-        status: DatabaseStatus::Cloning,
-        created_at_lsn: clone_created_at.as_u64(),
-        quota_ref: source_descriptor.quota_ref,
-        parent_clone: Some(ParentCloneRef {
-            source_db_id,
-            as_of_lsn: as_of_lsn.as_u64(),
-            as_of_ms: as_of_ms as u64,
-            // Capture the surrogate high-water at clone-create time.
-            // Source bindings allocated AFTER this point belong to writes
-            // that happened after the clone's AS-OF and must not be
-            // visible from the clone — the lazy KV read path uses this
-            // ceiling to filter source-delegated rows.
-            kv_surrogate_ceiling: Some(state.surrogate_assigner.current_hwm()),
-        }),
-        mirror_origin: None,
-        audit_dml: nodedb_types::AuditDmlMode::None,
-        idle_session_timeout_secs: 0,
-    };
-
-    // ── Propose via Raft ──────────────────────────────────────────────────────
-    // The proposer stamps the incarnation the shadow collections take.
-    let entry = CatalogEntry::CloneDatabase {
-        target_descriptor: Box::new(target_descriptor),
-        source_db_id: source_db_id.as_u64(),
-        incarnation: nodedb_types::Hlc::ZERO,
-    };
-
-    // The apply writes the descriptor, stamps a shadow descriptor and an
-    // owner row for every active source collection, copies the source's
-    // database-scoped catalog rows, and writes the lineage edge last.
+    // ── Serialized plan + allocate + atomic batch propose ─────────────────────
     //
-    // The name is checked again under the DDL preparation lock, so a
-    // concurrent create or clone of the name cannot also commit. A loser
-    // wastes the id it allocated.
-    let mut taken = false;
-    let batch = propose_catalog_batch_async(state, |catalog| {
-        if name_held_by_other(catalog, params.new_name, None)? {
-            taken = true;
+    // Re-check source existence, mirror status, clone depth, and target name
+    // uniqueness under the DDL preparation lock and cluster lease, then
+    // allocate target_db_id and commit the CloneDatabase entry.
+    let mut deferred_err: Option<DdlError> = None;
+    let mut planned_target_id: Option<DatabaseId> = None;
+    let batch = propose_catalog_batch_async_plan(state, || async {
+        let catalog = state.credentials.catalog();
+        let Some(live_source_id) = catalog.get_database_id_by_name(params.source_name)? else {
+            deferred_err = Some(ddl_err(
+                "42P01",
+                format!("source database '{}' not found", params.source_name),
+            ));
+            return Ok(Vec::new());
+        };
+        let Some(live_source_desc) = catalog.get_database(live_source_id)? else {
+            deferred_err = Some(ddl_err(
+                "42P01",
+                format!(
+                    "source database '{}' descriptor missing",
+                    params.source_name
+                ),
+            ));
+            return Ok(Vec::new());
+        };
+        if is_mirror_database(&live_source_desc) {
+            deferred_err = Some(DdlError::cannot_clone_mirror(format!(
+                "database '{}' is a mirror and cannot be cloned; \
+                 promote it with ALTER DATABASE {} PROMOTE first",
+                params.source_name, params.source_name,
+            )));
             return Ok(Vec::new());
         }
-        Ok(vec![entry])
+        let live_depth = clone_chain_depth(state, live_source_id)?;
+        if live_depth >= MAX_CLONE_DEPTH {
+            deferred_err = Some(ddl_err(
+                nodedb_types::error::sqlstate::CLONE_DEPTH_EXCEEDED,
+                format!(
+                    "clone chain depth {} equals the maximum of {}; \
+                     materialize a clone to flatten the chain before cloning again",
+                    live_depth, MAX_CLONE_DEPTH,
+                ),
+            ));
+            return Ok(Vec::new());
+        }
+        if name_held_by_other(catalog, params.new_name, None)? {
+            deferred_err = Some(already_exists(params.new_name));
+            return Ok(Vec::new());
+        }
+
+        let target_db_id = crate::control::database::allocate_database_id(state).await?;
+        let target_descriptor = DatabaseDescriptor {
+            id: target_db_id,
+            name: params.new_name.to_string(),
+            status: DatabaseStatus::Cloning,
+            created_at_lsn: clone_created_at.as_u64(),
+            quota_ref: live_source_desc.quota_ref,
+            parent_clone: Some(ParentCloneRef {
+                source_db_id: live_source_id,
+                as_of_lsn: as_of_lsn.as_u64(),
+                as_of_ms: as_of_ms as u64,
+                kv_surrogate_ceiling: Some(state.surrogate_assigner.current_hwm()),
+            }),
+            mirror_origin: None,
+            audit_dml: nodedb_types::AuditDmlMode::None,
+            idle_session_timeout_secs: 0,
+        };
+
+        // The proposer stamps the incarnation the shadow collections take. The
+        // apply writes the descriptor, stamps a shadow descriptor and an owner
+        // row for every active source collection, copies the source's
+        // database-scoped catalog rows (synonym groups and custom types
+        // included), and writes the lineage edge last.
+        planned_target_id = Some(target_db_id);
+        Ok(vec![CatalogEntry::CloneDatabase {
+            target_descriptor: Box::new(target_descriptor),
+            source_db_id: live_source_id.as_u64(),
+            incarnation: nodedb_types::Hlc::ZERO,
+        }])
     })
     .await
     .map_err(|e| DdlError::from_error_in_context("catalog propose failed", &e))?;
-    if taken {
-        return Err(already_exists(params.new_name));
+
+    if let Some(err) = deferred_err {
+        return Err(err);
     }
-    if landed(catalog, batch.outcome, target_db_id, params.new_name)? == Landed::NameTaken {
+    let Some(target_db_id) = planned_target_id else {
+        return Err(DdlError::internal(
+            "CLONE DATABASE planned no catalog entry without an error",
+        ));
+    };
+
+    // The applier refuses a name another database holds. A replicated entry
+    // that did not land lost the name to a racing create or clone.
+    if landed(
+        state.credentials.catalog(),
+        batch.outcome,
+        target_db_id,
+        params.new_name,
+    )? == Landed::NameTaken
+    {
         return Err(already_exists(params.new_name));
     }
 

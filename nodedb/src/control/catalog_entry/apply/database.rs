@@ -4,15 +4,22 @@
 
 use super::outcome::{ApplyOutcome, ApplyRefusal};
 use crate::control::security::catalog::auth_types::object_type;
+use crate::control::security::catalog::database::DatabaseWrite;
 use crate::control::security::catalog::database_types::{DatabaseDescriptor, ParentCloneRef};
 use crate::control::security::catalog::{SystemCatalog, catalog_err};
 use nodedb_types::{DatabaseId, Hlc};
 
+#[cfg(test)]
+#[path = "database_conflict_tests.rs"]
+mod conflict_tests;
+
 /// Apply a `PutDatabase` entry — upsert the descriptor into
 /// `_system.databases` and `_system.databases_by_name`.
 ///
-/// A promoted mirror keeps its cut state. A replica whose data group lags the
-/// promotion still decides each held entry from that row.
+/// Refuses conflicting names held by a different database id with
+/// `ApplyOutcome::Refused(ApplyRefusal::CatalogConflict)` so metadata apply
+/// never halts or corrupts `_system.databases_by_name`. Idempotent replays
+/// return `ApplyOutcome::Unchanged`; same-id updates (`ALTER DATABASE`) apply.
 ///
 /// A `PutDatabase` never moves a mirror's status: the entry was planned against
 /// an older read, and `StepMirrorStatus` owns the status. The row's own status
@@ -21,6 +28,9 @@ use nodedb_types::{DatabaseId, Hlc};
 /// A name another database holds refuses the entry before it writes, so two
 /// databases never share a name. The database's own name, and a rename onto
 /// a free name, apply.
+///
+/// A promoted mirror keeps its cut state. A replica whose data group lags the
+/// promotion still decides each held entry from that row.
 pub fn put(
     descriptor: &DatabaseDescriptor,
     catalog: &SystemCatalog,
@@ -44,8 +54,7 @@ pub fn put(
         origin.status = row.status.clone();
         descriptor.status = held.status;
     }
-    let descriptor = &descriptor;
-    catalog.put_database(descriptor).map_err(|e| {
+    match catalog.try_put_database(&descriptor).map_err(|e| {
         catalog_err(
             &format!(
                 "put_database '{}' (database {})",
@@ -54,8 +63,21 @@ pub fn put(
             ),
             e,
         )
-    })?;
-    Ok(ApplyOutcome::Applied)
+    })? {
+        DatabaseWrite::Written => Ok(ApplyOutcome::Applied),
+        DatabaseWrite::Unchanged => Ok(ApplyOutcome::Unchanged),
+        DatabaseWrite::Conflict { detail } => {
+            tracing::warn!(
+                database = %descriptor.name,
+                database_id = descriptor.id.as_u64(),
+                %detail,
+                "catalog_entry: database entry refused at log position"
+            );
+            Ok(ApplyOutcome::Refused(ApplyRefusal::CatalogConflict {
+                detail,
+            }))
+        }
+    }
 }
 
 /// The refusal for `descriptor` when a database other than its own holds its
