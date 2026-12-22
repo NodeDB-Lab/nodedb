@@ -470,3 +470,41 @@ async fn delete_array_evicts_using_array_version_key() {
         "unrelated bare collection named 'scene' must survive"
     );
 }
+
+#[tokio::test]
+async fn put_array_evicts_using_array_version_key() {
+    use crate::control::array_catalog::ArrayCatalogEntry;
+    use crate::types::{DatabaseId, TenantId};
+
+    let (shared, cache, _dir) = make_test_state();
+    let version_key = crate::control::gateway::version_set::array_version_key(7, 3, "scene");
+    let keyed = plant_sentinel(&cache, &version_key);
+    let bare = plant_sentinel(&cache, "scene");
+
+    let stored = ArrayCatalogEntry {
+        array_id: nodedb_array::types::ArrayId::in_database(
+            TenantId::new(3),
+            DatabaseId::new(7),
+            "scene",
+        ),
+        name: "scene".into(),
+        schema_msgpack: vec![0x90],
+        schema_hash: 7,
+        created_at_ms: 0,
+        prefix_bits: 8,
+        audit_retain_ms: None,
+        minimum_audit_retain_ms: None,
+        modification_hlc: nodedb_types::Hlc::ZERO,
+        incarnation: nodedb_types::Hlc::ZERO,
+    };
+    invalidate_gateway_cache_for_entry(&CatalogEntry::PutArray(Box::new(stored)), &shared);
+
+    assert!(
+        cache.get(&keyed).is_none(),
+        "array entry under array_version_key must be evicted"
+    );
+    assert!(
+        cache.get(&bare).is_some(),
+        "unrelated bare collection named 'scene' must survive"
+    );
+}
