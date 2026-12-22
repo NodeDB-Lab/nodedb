@@ -101,6 +101,7 @@ struct CacheState {
 /// and a lazily initialized shared [`FcmClient`] pool.
 pub struct FcmOAuthCache {
     state: RwLock<CacheState>,
+    #[cfg(test)]
     token_endpoint: String,
     http: reqwest::Client,
     egress_policy: Option<Arc<EgressPolicy>>,
@@ -121,6 +122,7 @@ impl FcmOAuthCache {
         })?;
         Ok(Self {
             state: RwLock::new(CacheState::default()),
+            #[cfg(test)]
             token_endpoint: GOOGLE_OAUTH_TOKEN_URI.to_string(),
             http,
             egress_policy: Some(egress_policy),
@@ -129,7 +131,8 @@ impl FcmOAuthCache {
     }
 
     /// Construct with an explicit token endpoint (for unit tests).
-    pub fn with_token_endpoint(token_endpoint: String, http: reqwest::Client) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_token_endpoint(token_endpoint: String, http: reqwest::Client) -> Self {
         Self {
             state: RwLock::new(CacheState::default()),
             token_endpoint,
@@ -235,15 +238,20 @@ impl FcmOAuthCache {
         private_key_id: &str,
         client_email: &str,
     ) -> Result<(Zeroizing<String>, u64), PushError> {
+        #[cfg(test)]
+        let token_endpoint = self.token_endpoint.as_str();
+        #[cfg(not(test))]
+        let token_endpoint = GOOGLE_OAUTH_TOKEN_URI;
+
         if let Some(policy) = &self.egress_policy {
-            policy.check_url(&self.token_endpoint)?;
+            policy.check_url(token_endpoint)?;
         }
 
         let now = chrono::Utc::now().timestamp();
         let pem_owned = Zeroizing::new(private_key_pem.to_owned());
         let kid_owned = private_key_id.to_owned();
         let email_owned = client_email.to_owned();
-        let aud_owned = self.token_endpoint.clone();
+        let aud_owned = token_endpoint.to_owned();
         let jwt = tokio::task::spawn_blocking(move || {
             build_rs256_jwt(&pem_owned, &kid_owned, &email_owned, &aud_owned, now)
         })
@@ -259,7 +267,7 @@ impl FcmOAuthCache {
         ));
         let resp = match self
             .http
-            .post(&self.token_endpoint)
+            .post(token_endpoint)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
