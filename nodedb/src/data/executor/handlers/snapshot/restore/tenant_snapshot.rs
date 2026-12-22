@@ -399,46 +399,13 @@ impl CoreLoop {
                 );
             }
 
-            // The install replaced the rows every enabled last-value cache
-            // of every installed scope was built from. A merged Raft snapshot
-            // dispatches with the default database and tenant 0 while each
-            // timeseries entry names its own database and tenant.
-            let mut lvc_scopes = std::collections::BTreeSet::new();
-            lvc_scopes.insert((
-                task.request.database_id,
-                crate::types::TenantId::new(tenant_id),
-            ));
-            for target in collections_to_clear {
-                lvc_scopes.insert((
-                    nodedb_types::DatabaseId::new(target.database_id),
-                    crate::types::TenantId::new(target.tenant_id),
-                ));
-            }
-            for key in snap
-                .ts_series_catalogs
-                .iter()
-                .map(|(k, _)| k)
-                .chain(snap.timeseries.iter().map(|(k, _)| k))
-                .chain(snap.flushed_ts_segments.iter().map(|b| &b.collection_key))
-            {
-                let (db_id, tid, _) = match super::keys::parse_scoped_snapshot_key(key) {
-                    Ok(parts) => parts,
-                    Err(e) => return self.response_error(task, e),
-                };
-                lvc_scopes.insert((
-                    nodedb_types::DatabaseId::new(db_id),
-                    crate::types::TenantId::new(tid),
-                ));
-            }
-            for (db_id, tid) in lvc_scopes {
-                if let Err(e) = self.rebuild_last_value_caches_of(db_id, tid) {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("restore: last-value cache rebuild failed: {e}"),
-                        },
-                    );
-                }
+            if let Err(e) = self.rebuild_installed_last_value_caches(
+                task,
+                tenant_id,
+                &snap,
+                collections_to_clear,
+            ) {
+                return self.response_error(task, e);
             }
 
             // Restore plain-columnar engines.
