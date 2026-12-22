@@ -31,6 +31,27 @@ impl Census {
     pub fn is_eligible(&self, user: &str) -> bool {
         self.eligible.iter().any(|name| name == user)
     }
+
+    /// The eligible superuser a change removes or demotes, and how many
+    /// eligible superusers remain after it, when fewer than two remain.
+    /// `before` and `after` name the active superusers on each side of the
+    /// change. A pending superuser does not count, and removing one does not
+    /// lower the count.
+    pub fn two_person_shortfall<'a>(
+        &self,
+        before: impl IntoIterator<Item = &'a str>,
+        after: impl IntoIterator<Item = &'a str>,
+    ) -> Option<(String, usize)> {
+        let after: std::collections::BTreeSet<&str> = after
+            .into_iter()
+            .filter(|name| self.is_eligible(name))
+            .collect();
+        let removed = before
+            .into_iter()
+            .filter(|name| self.is_eligible(name) && !after.contains(name))
+            .min()?;
+        (after.len() < 2).then(|| (removed.to_string(), after.len()))
+    }
 }
 
 /// One active superuser.
