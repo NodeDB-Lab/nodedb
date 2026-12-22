@@ -181,6 +181,11 @@ impl Validator {
     ) -> Option<Violation> {
         let field_value = change.fields.iter().find(|(f, _)| f == &constraint.field)?;
 
+        // A NULL key references no row.
+        if matches!(field_value.1, LoroValue::Null) {
+            return None;
+        }
+
         // The FK value should reference an existing row_id in the ref collection.
         let ref_id = render_value(&field_value.1);
 
@@ -354,6 +359,22 @@ mod bitemporal_fk_tests {
             validator
                 .check_unique(&state, &dup_change, &constraint)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn foreign_key_ignores_a_null_key() {
+        let state = CrdtState::new(1).unwrap();
+        let validator = Validator::new(Default::default(), 16);
+        let constraint = make_btfk_constraint("variants", "id");
+        let mut change = make_change("surr-1");
+        for field in &mut change.fields {
+            field.1 = LoroValue::Null;
+        }
+        assert!(
+            validator
+                .check_foreign_key(&state, &change, &constraint, "variants", "id")
+                .is_none()
         );
     }
 }
