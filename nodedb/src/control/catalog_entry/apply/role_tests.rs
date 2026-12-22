@@ -118,3 +118,26 @@ fn refused_role_drop_preserves_role_grants() {
     assert_eq!(perms.len(), 1);
     assert_eq!(perms[0].grantee, "held");
 }
+
+#[test]
+fn put_role_refuses_cross_tenant_conflict_while_allowing_same_tenant_update() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog = SystemCatalog::open(&dir.path().join("system.redb")).expect("open catalog");
+
+    assert_eq!(
+        put(&stored_role("analyst", ""), &catalog).unwrap(),
+        ApplyOutcome::Applied
+    );
+    // Same-tenant parent update (ALTER ROLE SET INHERIT) applies.
+    assert_eq!(
+        put(&stored_role("analyst", "readonly"), &catalog).unwrap(),
+        ApplyOutcome::Applied
+    );
+    // Different-tenant role with same name is refused cleanly.
+    let mut foreign = stored_role("analyst", "");
+    foreign.tenant_id = 2;
+    assert!(matches!(
+        put(&foreign, &catalog).unwrap(),
+        ApplyOutcome::Refused(ApplyRefusal::CatalogConflict { .. })
+    ));
+}

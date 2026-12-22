@@ -145,3 +145,89 @@ fn taken_name_is_a_no_op_only_under_if_not_exists_in_the_same_tenant() {
     let err = name_taken(&state, "u", TenantId::new(2), true).expect_err("other tenant");
     assert_eq!(err.sqlstate, "42710");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_create_user_same_name_serializes_without_wasting_ids() {
+    let cluster = crate::control::cluster::test_one_node::boot().await;
+    let state = Arc::clone(&cluster.state);
+    let state_a = Arc::clone(&state);
+    let state_b = Arc::clone(&state);
+    let pw = test_password(1);
+    let su_a = AuthenticatedIdentity::new_internal_service(
+        1,
+        "nodedb",
+        TenantId::new(1),
+        vec![Role::Superuser],
+        true,
+        None,
+        DatabaseSet::All,
+    );
+    let su_b = su_a.clone();
+
+    let (res_a, res_b) = tokio::join!(
+        create_user(&state_a, &su_a, "concurrent_u", &pw, None, None, false),
+        create_user(&state_b, &su_b, "concurrent_u", &pw, None, None, false),
+    );
+
+    let ok_count = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
+    assert_eq!(ok_count, 1, "exactly one wins: {res_a:?} / {res_b:?}");
+    let err = res_a.err().or_else(|| res_b.err()).expect("loser error");
+    assert_eq!(err.sqlstate, "42710");
+
+    let created = state
+        .credentials
+        .catalog()
+        .get_user("concurrent_u")
+        .unwrap()
+        .expect("user exists");
+    assert_eq!(
+        state.credentials.catalog().load_next_user_id().unwrap(),
+        created.user_id + 1,
+        "losing CREATE USER must not leak a user_id"
+    );
+    cluster.shutdown().await;
+}
+
+/// DROP TENANT can commit between the start of CREATE USER and its plan.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_user_refuses_a_tenant_dropped_after_the_statement_started() {
+    use crate::control::security::catalog::StoredTenant;
+    use crate::fail_point::{FailAction, FailGuard};
+    use std::time::Duration;
+
+    let cluster = crate::control::cluster::test_one_node::boot().await;
+    let state = Arc::clone(&cluster.state);
+    let catalog = state.credentials.catalog();
+    catalog
+        .put_tenant(&StoredTenant {
+            tenant_id: 7,
+            name: "acme".into(),
+            created_at: 0,
+            is_active: true,
+            admin_username: "acme_admin".into(),
+        })
+        .expect("seed tenant");
+
+    let _pause = FailGuard::install(
+        "user::create::before_batch",
+        FailAction::Sleep(Duration::from_secs(2)),
+    );
+    let creator = {
+        let state = Arc::clone(&state);
+        let pw = test_password(2);
+        tokio::spawn(async move {
+            create_user(&state, &tenant_admin(7), "late_u", &pw, None, None, false).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    catalog.delete_tenant(7).expect("drop tenant");
+
+    let err = creator
+        .await
+        .expect("creator task")
+        .expect_err("the tenant is gone");
+    assert_eq!(err.sqlstate, "42704");
+    assert!(catalog.get_user("late_u").expect("read user").is_none());
+    cluster.shutdown().await;
+}
