@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use nodedb_types::error::ErrorCode;
 
 use super::*;
@@ -92,5 +94,37 @@ async fn create_persists_the_hwm_of_every_issued_id() {
             .expect("created");
         assert_eq!(catalog.get_database_hwm().expect("hwm"), id.as_u64());
     }
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_create_database_same_name_serializes_without_wasting_ids() {
+    let cluster = test_one_node::boot().await;
+    let state = Arc::clone(&cluster.state);
+    let state_a = Arc::clone(&state);
+    let state_b = Arc::clone(&state);
+    let id_a = admin();
+    let id_b = admin();
+
+    let (res_a, res_b) = tokio::join!(
+        create_database(&state_a, &id_a, "billing", false, &[]),
+        create_database(&state_b, &id_b, "billing", false, &[]),
+    );
+
+    let ok_count = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
+    assert_eq!(ok_count, 1, "exactly one wins: {res_a:?} / {res_b:?}");
+    let err = res_a.err().or_else(|| res_b.err()).expect("loser error");
+    assert_eq!(err.sqlstate, "42P04");
+
+    let catalog = state.credentials.catalog();
+    let db_id = catalog
+        .get_database_id_by_name("billing")
+        .expect("lookup")
+        .expect("created");
+    assert_eq!(
+        catalog.get_database_hwm().expect("hwm"),
+        db_id.as_u64(),
+        "losing concurrent CREATE DATABASE must not leak a database id"
+    );
     cluster.shutdown().await;
 }
