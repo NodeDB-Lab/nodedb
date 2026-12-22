@@ -114,3 +114,35 @@ fn delete_user_removes_user_grants_only_and_passes_integrity_on_reopen() {
         "integrity violations: {violations:?}"
     );
 }
+
+#[test]
+fn put_user_refuses_conflicting_identity_while_allowing_same_user_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog = SystemCatalog::open(&dir.path().join("system.redb")).expect("open catalog");
+
+    let original = replicated_user(10, "alice");
+    assert_eq!(
+        put(&original, &catalog).expect("initial put"),
+        ApplyOutcome::Applied
+    );
+
+    // Same user_id + tenant_id update (ALTER USER / GRANT ROLE) applies.
+    let mut altered = original.clone();
+    altered.roles = vec!["readwrite".to_string()];
+    assert_eq!(
+        put(&altered, &catalog).expect("alter put"),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(
+        catalog.get_user("alice").unwrap().unwrap().roles,
+        vec!["readwrite".to_string()]
+    );
+
+    // Conflicting user_id for same username (racing CREATE USER) is refused.
+    let conflicting = replicated_user(11, "alice");
+    assert!(matches!(
+        put(&conflicting, &catalog).expect("conflict returns Refused"),
+        ApplyOutcome::Refused(ApplyRefusal::CatalogConflict { .. })
+    ));
+    assert_eq!(catalog.get_user("alice").unwrap().unwrap().user_id, 10);
+}

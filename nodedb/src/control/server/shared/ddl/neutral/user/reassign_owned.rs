@@ -28,85 +28,72 @@
 //! `DROP USER` error rather than a silently-skipped dangling reference.
 
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::catalog::{StoredOwner, SystemCatalog};
-use crate::control::state::SharedState;
 use crate::types::TenantId;
 
 use super::super::super::result::DdlError;
 use super::owner_kind::OwnerKind;
 
-/// Reassign every object owned by `username` (within `user_tenant`) to the
-/// tenant's validated ownership fallback, then revoke every grant made to the
-/// user. A fallback is required only when owned objects exist, allowing tenant
-/// teardown to remove an object-free final admin. Returns the selected target.
-pub(super) async fn reassign_owned_and_sweep_grants(
-    state: &SharedState,
+/// Plan catalog entries that reassign every object owned by `username` (within
+/// `user_tenant`) to the tenant's validated ownership fallback and revoke every
+/// grant made to the user. A fallback is required only when owned objects
+/// exist. Returns `(entries, selected_fallback_admin)`.
+pub(super) fn plan_reassign_owned_and_sweep_grants(
+    catalog: &SystemCatalog,
     username: &str,
     user_tenant: TenantId,
-) -> Result<Option<String>, DdlError> {
-    let catalog = state.credentials.catalog();
-
+) -> Result<(Vec<CatalogEntry>, Option<String>), DdlError> {
     let owned = catalog
         .owners_for_user(username, user_tenant.as_u64())
         .map_err(|e| DdlError::from_error_in_context("load owner rows", &e))?;
-    if owned.is_empty() {
-        sweep_grants(state, catalog, username).await?;
-        return Ok(None);
-    }
-    let admin_name = catalog
-        .resolve_ownership_fallback(user_tenant.as_u64(), username)
-        .map_err(|e| DdlError::from_error_in_context("resolve ownership fallback", &e))?
-        .ok_or_else(|| {
-            DdlError::new(
-                "55000",
-                format!(
-                    "cannot drop user '{username}': tenant {} has no active administrative \
-                     principal available for ownership reassignment",
-                    user_tenant.as_u64()
-                ),
-            )
-        })?;
-    for owner in &owned {
-        let kind = OwnerKind::from_object_type(&owner.object_type).ok_or_else(|| {
-            DdlError::internal(format!(
-                "cannot reassign object of unknown owner type '{}' ('{}') owned by \
-                 '{username}' — refusing to drop user to avoid a dangling owner reference",
-                owner.object_type, owner.object_name
-            ))
-        })?;
-        reassign_one(
-            state,
-            catalog,
-            kind,
-            owner.database_id,
-            user_tenant,
-            &owner.object_name,
-            &admin_name,
-        )
-        .await?;
-    }
+    let mut entries = Vec::new();
+    let admin_name = if owned.is_empty() {
+        None
+    } else {
+        let admin = catalog
+            .resolve_ownership_fallback(user_tenant.as_u64(), username)
+            .map_err(|e| DdlError::from_error_in_context("resolve ownership fallback", &e))?
+            .ok_or_else(|| {
+                DdlError::new(
+                    "55000",
+                    format!(
+                        "cannot drop user '{username}': tenant {} has no active administrative \
+                         principal available for ownership reassignment",
+                        user_tenant.as_u64()
+                    ),
+                )
+            })?;
+        for owner in &owned {
+            let kind = OwnerKind::from_object_type(&owner.object_type).ok_or_else(|| {
+                DdlError::internal(format!(
+                    "cannot reassign object of unknown owner type '{}' ('{}') owned by \
+                     '{username}' — refusing to drop user to avoid a dangling owner reference",
+                    owner.object_type, owner.object_name
+                ))
+            })?;
+            entries.push(plan_reassign_one(catalog, kind, owner, &admin)?);
+        }
+        Some(admin)
+    };
 
-    sweep_grants(state, catalog, username).await?;
-    Ok(Some(admin_name))
+    plan_sweep_grants(catalog, username, &mut entries)?;
+    Ok((entries, admin_name))
 }
 
-/// Reassign a single owned object to `admin_name`. Re-proposes the
-/// object's `Put<Kind>` catalog entry with the rewritten in-band owner.
-/// Its apply rewrites the primary row, the `StoredOwner` row, and the
-/// in-memory owner map on every node.
-async fn reassign_one(
-    state: &SharedState,
+/// Build the `Put<Kind>` catalog entry that reassigns one owned object to
+/// `admin_name`. Its apply rewrites the primary row, the `StoredOwner` row,
+/// and the in-memory owner map on every node.
+fn plan_reassign_one(
     catalog: &SystemCatalog,
     kind: OwnerKind,
-    database_id: u64,
-    tenant: TenantId,
-    name: &str,
+    owner: &StoredOwner,
     admin_name: &str,
-) -> Result<(), DdlError> {
-    let tenant_id = tenant.as_u64();
+) -> Result<CatalogEntry, DdlError> {
+    let database_id = owner.database_id;
+    let tenant_id = owner.tenant_id;
+    let name = owner.object_name.as_str();
     let object_type = kind.as_object_type();
-    match kind {
+    let entry = match kind {
         OwnerKind::Collection => {
             let database_id = nodedb_types::DatabaseId::new(database_id);
             let mut stored = catalog
@@ -114,8 +101,7 @@ async fn reassign_one(
                 .map_err(object_error("get", object_type, name))?
                 .ok_or_else(|| missing(object_type, name))?;
             stored.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutCollection(Box::new(stored));
-            propose(state, &entry).await?;
+            CatalogEntry::PutCollection(Box::new(stored))
         }
         OwnerKind::Function => {
             let mut s = catalog
@@ -127,8 +113,7 @@ async fn reassign_one(
                 .map_err(object_error("get", object_type, name))?
                 .ok_or_else(|| missing(object_type, name))?;
             s.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutFunction(Box::new(s));
-            propose(state, &entry).await?;
+            CatalogEntry::PutFunction(Box::new(s))
         }
         OwnerKind::Procedure => {
             let mut s = catalog
@@ -140,8 +125,7 @@ async fn reassign_one(
                 .map_err(object_error("get", object_type, name))?
                 .ok_or_else(|| missing(object_type, name))?;
             s.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutProcedure(Box::new(s));
-            propose(state, &entry).await?;
+            CatalogEntry::PutProcedure(Box::new(s))
         }
         OwnerKind::Trigger => {
             let mut s = catalog
@@ -153,8 +137,7 @@ async fn reassign_one(
                 .map_err(object_error("get", object_type, name))?
                 .ok_or_else(|| missing(object_type, name))?;
             s.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutTrigger(Box::new(s));
-            propose(state, &entry).await?;
+            CatalogEntry::PutTrigger(Box::new(s))
         }
         OwnerKind::MaterializedView => {
             let mut s = catalog
@@ -162,8 +145,7 @@ async fn reassign_one(
                 .map_err(object_error("get", object_type, name))?
                 .ok_or_else(|| missing(object_type, name))?;
             s.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutMaterializedView(Box::new(s));
-            propose(state, &entry).await?;
+            CatalogEntry::PutMaterializedView(Box::new(s))
         }
         OwnerKind::StreamingMaterializedView => {
             let mut s = catalog
@@ -179,8 +161,7 @@ async fn reassign_one(
                 })
                 .ok_or_else(|| missing(object_type, name))?;
             s.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutStreamingMaterializedView(Box::new(s));
-            propose(state, &entry).await?;
+            CatalogEntry::PutStreamingMaterializedView(Box::new(s))
         }
         OwnerKind::Sequence => {
             let mut s = catalog
@@ -188,8 +169,7 @@ async fn reassign_one(
                 .map_err(object_error("get", object_type, name))?
                 .ok_or_else(|| missing(object_type, name))?;
             s.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutSequence(Box::new(s));
-            propose(state, &entry).await?;
+            CatalogEntry::PutSequence(Box::new(s))
         }
         OwnerKind::Schedule => {
             // Schedules have no single-key getter; find within the tenant.
@@ -202,8 +182,7 @@ async fn reassign_one(
                 })
                 .ok_or_else(|| missing(object_type, name))?;
             s.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutSchedule(Box::new(s));
-            propose(state, &entry).await?;
+            CatalogEntry::PutSchedule(Box::new(s))
         }
         OwnerKind::ChangeStream => {
             let mut s = catalog
@@ -211,8 +190,7 @@ async fn reassign_one(
                 .map_err(object_error("get", object_type, name))?
                 .ok_or_else(|| missing(object_type, name))?;
             s.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutChangeStream(Box::new(s));
-            propose(state, &entry).await?;
+            CatalogEntry::PutChangeStream(Box::new(s))
         }
         OwnerKind::ContinuousAggregate => {
             let mut stored = catalog
@@ -220,8 +198,7 @@ async fn reassign_one(
                 .map_err(object_error("get", object_type, name))?
                 .ok_or_else(|| missing(object_type, name))?;
             stored.owner = admin_name.to_string();
-            let entry = CatalogEntry::PutContinuousAggregate(Box::new(stored));
-            propose(state, &entry).await?;
+            CatalogEntry::PutContinuousAggregate(Box::new(stored))
         }
         OwnerKind::Index => {
             // Standalone owner row — the `StoredOwner` row is the whole
@@ -233,40 +210,30 @@ async fn reassign_one(
                 tenant_id,
                 owner_username: admin_name.to_string(),
             };
-            let entry = CatalogEntry::PutOwner(Box::new(stored));
-            propose(state, &entry).await?;
+            CatalogEntry::PutOwner(Box::new(stored))
         }
-    }
-    Ok(())
+    };
+    Ok(entry)
 }
 
-/// Revoke every grant whose grantee is the dropped user, so no
-/// `permission.grantee → user` reference outlives the user row.
-pub(super) async fn sweep_grants(
-    state: &SharedState,
+/// Append a `DeletePermission` for every grant whose grantee is `username`, so
+/// no `permission.grantee -> user` reference outlives the user row.
+pub(super) fn plan_sweep_grants(
     catalog: &SystemCatalog,
     username: &str,
+    entries: &mut Vec<CatalogEntry>,
 ) -> Result<(), DdlError> {
     let grantee = format!("user:{username}");
     let grants = catalog
         .load_all_permissions()
         .map_err(|e| DdlError::from_error_in_context("load permissions", &e))?;
     for grant in grants.into_iter().filter(|grant| grant.grantee == grantee) {
-        let entry = CatalogEntry::DeletePermission {
-            target: grant.target.clone(),
+        entries.push(CatalogEntry::DeletePermission {
+            target: grant.target,
             grantee: grantee.clone(),
-            permission: grant.permission.clone(),
-        };
-        propose(state, &entry).await?;
+            permission: grant.permission,
+        });
     }
-    Ok(())
-}
-
-/// Propose `entry` and await its apply on this node, post-apply included.
-pub(super) async fn propose(state: &SharedState, entry: &CatalogEntry) -> Result<(), DdlError> {
-    propose_catalog_entry_async(state, entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
     Ok(())
 }
 

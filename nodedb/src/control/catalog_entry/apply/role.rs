@@ -9,25 +9,44 @@
 use crate::control::security::catalog::{StoredRole, SystemCatalog, catalog_err};
 use crate::control::security::role_assignment::{self, RoleRefusal};
 
-use super::outcome::ApplyOutcome;
+use super::outcome::{ApplyOutcome, ApplyRefusal};
 
 /// Write the role, unless its inheritance parent is neither built in nor
-/// defined.
+/// defined, or another tenant already owns the role name.
 pub fn put(stored: &StoredRole, catalog: &SystemCatalog) -> crate::Result<ApplyOutcome> {
+    let roles = catalog.load_all_roles()?;
+    if let Some(existing) = roles.iter().find(|role| role.name == stored.name)
+        && existing.tenant_id != stored.tenant_id
+    {
+        let detail = format!(
+            "role '{}' already exists in tenant {}",
+            stored.name, existing.tenant_id
+        );
+        tracing::warn!(
+            role = %stored.name,
+            tenant_id = stored.tenant_id,
+            existing_tenant_id = existing.tenant_id,
+            %detail,
+            "catalog_entry: role entry refused at log position"
+        );
+        return Ok(ApplyOutcome::Refused(ApplyRefusal::CatalogConflict {
+            detail,
+        }));
+    }
     let parent = stored.parent.as_str();
-    if !parent.is_empty() && !role_assignment::is_builtin_role_name(parent) {
-        let roles = catalog.load_all_roles()?;
-        if !roles.iter().any(|role| role.name == parent) {
-            let refusal = RoleRefusal::Undefined {
-                name: parent.to_string(),
-            };
-            tracing::warn!(
-                role = %stored.name,
-                %refusal,
-                "catalog_entry: role entry refused; its parent is undefined"
-            );
-            return Ok(ApplyOutcome::Refused(refusal.into()));
-        }
+    if !parent.is_empty()
+        && !role_assignment::is_builtin_role_name(parent)
+        && !roles.iter().any(|role| role.name == parent)
+    {
+        let refusal = RoleRefusal::Undefined {
+            name: parent.to_string(),
+        };
+        tracing::warn!(
+            role = %stored.name,
+            %refusal,
+            "catalog_entry: role entry refused; its parent is undefined"
+        );
+        return Ok(ApplyOutcome::Refused(refusal.into()));
     }
     catalog
         .put_role(stored)

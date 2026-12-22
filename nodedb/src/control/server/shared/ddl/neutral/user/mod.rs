@@ -12,5 +12,5 @@ mod tenant_purge;
 
 pub use alter::alter_user;
 pub use create::create_user;
-pub(super) use drop::drop_tenant_admin;
 pub use drop::drop_user;
+pub(super) use tenant_purge::plan_owned_purge_for_tenant_teardown;
