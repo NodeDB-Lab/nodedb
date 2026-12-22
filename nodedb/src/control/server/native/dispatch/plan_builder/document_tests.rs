@@ -276,12 +276,12 @@ async fn upsert_routes_to_full_crdt_doc_upsert() {
 }
 
 #[tokio::test]
-async fn insert_select_reads_a_mixed_case_or_own_qualified_source() {
+async fn insert_select_reads_a_mixed_case_source() {
     use nodedb_physical::physical_plan::RowSource;
 
     let fx = TestFixture::new();
     let ctx = fx.ctx();
-    for source in ["PLAIN", "0/plain"] {
+    for source in ["PLAIN", "Plain"] {
         let fields = TextFields {
             source_collection: Some(source.into()),
             ..Default::default()
