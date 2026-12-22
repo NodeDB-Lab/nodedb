@@ -3,6 +3,7 @@
 //! Protocol-neutral materialized view DDL — CREATE / DROP / REFRESH / SHOW.
 
 pub mod create;
+mod create_streaming;
 pub mod drop;
 pub mod refresh;
 mod select_exec;
