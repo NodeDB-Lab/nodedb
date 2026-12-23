@@ -11,46 +11,6 @@ use crate::harness::TestServer;
 
 const STRICT: &str = "(id TEXT PRIMARY KEY, v INT) WITH (engine='document_strict')";
 
-/// The DDL of one collection or array per engine, each with the name it
-/// creates.
-const ENGINES: [(&str, &str); 9] = [
-    (
-        "e_strict",
-        "CREATE COLLECTION e_strict (id TEXT PRIMARY KEY, v INT) \
-         WITH (engine='document_strict')",
-    ),
-    ("e_schemaless", "CREATE COLLECTION e_schemaless"),
-    (
-        "e_columnar",
-        "CREATE COLLECTION e_columnar (id TEXT PRIMARY KEY, v INT) WITH (engine='columnar')",
-    ),
-    (
-        "e_kv",
-        "CREATE COLLECTION e_kv (key TEXT PRIMARY KEY, v INT) WITH (engine='kv')",
-    ),
-    (
-        "e_timeseries",
-        "CREATE COLLECTION e_timeseries COLUMNS (id TEXT, ts BIGINT TIME_KEY, v INT) \
-         WITH (engine='timeseries')",
-    ),
-    (
-        "e_spatial",
-        "CREATE COLLECTION e_spatial (id TEXT, location GEOMETRY SPATIAL_INDEX, name TEXT) \
-         WITH (engine='spatial')",
-    ),
-    (
-        "e_vector",
-        "CREATE COLLECTION e_vector (id STRING PRIMARY KEY, vec VECTOR(3), owner STRING) \
-         WITH (engine='vector', primary='vector', vector_field='vec', dim=3, \
-               payload_indexes=['owner'])",
-    ),
-    ("e_graph", "CREATE COLLECTION e_graph"),
-    (
-        "e_array",
-        "CREATE ARRAY e_array DIMS (x INT64 [0..15]) ATTRS (v FLOAT64) TILE_EXTENTS (4)",
-    ),
-];
-
 async fn exec(server: &TestServer, sql: &str) {
     server
         .exec(sql)
@@ -89,21 +49,16 @@ async fn registered_mode(server: &TestServer, name: &str) -> String {
         .unwrap_or_else(|| panic!("SHOW TRIGGERS must list {name}: {rows:?}"))
 }
 
-/// On every engine the option registers the mode it names.
+/// On the strict and the schemaless engine the option registers the mode it
+/// names. `sql_trigger_engine_support` covers the other engines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_execution_option_registers_its_mode_on_every_engine() {
+async fn the_execution_option_registers_its_mode() {
     let server = TestServer::start().await;
     exec(&server, "CREATE COLLECTION trg_log").await;
 
-    for (collection, ddl) in ENGINES {
-        exec(&server, ddl).await;
-        if collection == "e_graph" {
-            exec(
-                &server,
-                "GRAPH INSERT EDGE IN 'e_graph' FROM 'a' TO 'b' TYPE 'knows'",
-            )
-            .await;
-        }
+    for (engine, shape) in [("strict", STRICT), ("schemaless", "")] {
+        let collection = format!("e_{engine}");
+        exec(&server, &format!("CREATE COLLECTION {collection} {shape}")).await;
         for mode in ["SYNC", "DEFERRED", "ASYNC"] {
             let name = format!("t_{collection}_{}", mode.to_ascii_lowercase());
             exec(
