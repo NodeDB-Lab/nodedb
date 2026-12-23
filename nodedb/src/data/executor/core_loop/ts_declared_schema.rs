@@ -219,24 +219,38 @@ impl CoreLoop {
         .unwrap_or(TimeKind::Millis)
     }
 
-    /// The declared DECIMAL, UUID and BOOLEAN columns of a timeseries
-    /// collection, as `(column, memtable type)`. Empty for a collection with
-    /// no declared shape: an ILP-inferred collection has none of them.
+    /// The declared TEXT, SYMBOL, DECIMAL, UUID and BOOLEAN columns of a
+    /// timeseries collection, as `(column, memtable type)`. Text bound for one
+    /// of them is read as sent, never as a number. A column an open
+    /// transaction added is declared, so it is listed. Empty for a collection
+    /// with no declared shape: an ILP-inferred measurement keeps the types
+    /// inference gives it.
     pub(in crate::data::executor) fn declared_ts_exact_columns(
         &self,
         database_id: DatabaseId,
         tid: TenantId,
         collection: &str,
     ) -> Vec<(String, ColumnType)> {
-        self.declared_ts_memtable_schema(database_id, tid, collection)
-            .map(|schema| {
-                schema
-                    .columns
-                    .into_iter()
-                    .filter(|(_, ty)| is_declared_exact(*ty))
-                    .collect()
+        let Some(declared) = self.declared_timeseries(database_id, tid, collection) else {
+            return Vec::new();
+        };
+        let Some(timestamp_idx) = declared.time_key_index() else {
+            return Vec::new();
+        };
+        declared
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, (name, type_str))| {
+                (
+                    name.clone(),
+                    memtable_column_type(type_str, i == timestamp_idx),
+                )
             })
-            .unwrap_or_default()
+            .filter(|(_, ty)| {
+                matches!(ty, ColumnType::Symbol | ColumnType::Text) || is_declared_exact(*ty)
+            })
+            .collect()
     }
 
     /// Refuse a batch whose lines carry a value a declared DECIMAL, UUID or
@@ -263,11 +277,13 @@ impl CoreLoop {
                     declared_cell(column, *ty, value)?;
                 }
             }
-            if let Some((key, _)) = line
-                .tags
-                .iter()
-                .find(|(key, _)| exact.iter().any(|(name, _)| name == key.as_ref()))
-            {
+            // A TEXT or SYMBOL column takes a tag. No other listed column
+            // does.
+            if let Some((key, _)) = line.tags.iter().find(|(key, _)| {
+                exact
+                    .iter()
+                    .any(|(name, ty)| is_declared_exact(*ty) && name == key.as_ref())
+            }) {
                 return Err(crate::Error::DatatypeMismatch {
                     detail: format!(
                         "column '{key}': a tag cannot be stored in a DECIMAL, UUID or BOOLEAN \

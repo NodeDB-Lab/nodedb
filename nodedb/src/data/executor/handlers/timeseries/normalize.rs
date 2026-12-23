@@ -2,7 +2,8 @@
 
 //! Rewriting every timeseries ingest payload shape into line protocol — where
 //! a structured ingest's values become the values that are STORED (time
-//! column moves to the line's timestamp, numeric strings become numbers).
+//! column moves to the line's timestamp, numeric strings become numbers
+//! unless the column's declaration keeps them as text).
 //! Anything reasoning about the persisted row (RLS gate, resolve pass) must
 //! go through here, not the submitted values.
 
@@ -15,10 +16,10 @@ use crate::data::executor::strict_format::float_to_i64;
 use crate::engine::timeseries::columnar_memtable::ColumnType;
 use crate::engine::timeseries::ilp::{self, IlpError};
 
-/// The declared DECIMAL, UUID and BOOLEAN columns of the collection being
-/// ingested, as `(column, type)`. Their values travel so the column reads
-/// them exactly: a DECIMAL float or text and a UUID text are string fields,
-/// never a number parsed from the text.
+/// The declared TEXT, SYMBOL, DECIMAL, UUID and BOOLEAN columns of the
+/// collection being ingested, as `(column, type)`. Text bound for one of them
+/// is a string field holding that text, never a number parsed from it. A
+/// DECIMAL float travels as its decimal text.
 pub(in crate::data::executor) type ExactColumns = [(String, ColumnType)];
 
 /// The declared type of `column` among `exact`, when it is one of them.
@@ -29,9 +30,10 @@ fn exact_type(exact: &ExactColumns, column: &str) -> Option<ColumnType> {
         .map(|(_, ty)| *ty)
 }
 
-/// `text` as a quoted ILP string field value.
+/// `text` as a quoted ILP string field value. The backslash is escaped
+/// first, so the parser reads back exactly `text`.
 fn ilp_string(text: &str) -> String {
-    format!("\"{}\"", text.replace('\"', "\\\""))
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('\"', "\\\""))
 }
 
 /// Nanoseconds per millisecond — line protocol timestamps are nanoseconds, the
@@ -133,19 +135,32 @@ fn json_temporal_field(key: &str, val: &sonic_rs::Value) -> Option<String> {
 }
 
 /// One line's accumulated fields and timestamp, rendered into `buf`.
-/// Returns `true` when a line was written, `false` when `fields` was empty.
+///
+/// Line protocol needs one field at least. A row with no value cell names its
+/// declared time key as that field. The ingest takes the time column from the
+/// line's timestamp, never from a field, so the row stores its time and NULL
+/// cells.
+///
+/// Returns `false`, with no line written, for a row with no value cell and no
+/// declared time key.
 fn push_line(
     buf: &mut String,
     measurement: &str,
     fields: &[String],
+    time_key: Option<&str>,
     timestamp_ns: Option<i64>,
 ) -> bool {
-    if fields.is_empty() {
-        return false;
-    }
+    let field_set = match (fields.is_empty(), time_key) {
+        (false, _) => fields.join(","),
+        (true, Some(column)) => {
+            let millis = timestamp_ns.map_or(0, |ns| ns / NANOS_PER_MILLI);
+            format!("{column}={millis}i")
+        }
+        (true, None) => return false,
+    };
     buf.push_str(measurement);
     buf.push(' ');
-    buf.push_str(&fields.join(","));
+    buf.push_str(&field_set);
     if let Some(ts) = timestamp_ns {
         buf.push(' ');
         buf.push_str(&ts.to_string());
@@ -171,8 +186,8 @@ pub(in crate::data::executor) fn msgpack_rows_to_ilp(
 }
 
 /// Normalize decoded MessagePack rows into line protocol and report, for each
-/// input row, the emitted 0-based ILP line index (`None` when `push_line`
-/// skipped the row because it had no non-null fields).
+/// input row, the emitted 0-based ILP line index. `None` marks a row
+/// [`push_line`] writes no line for.
 pub(in crate::data::executor) fn msgpack_rows_to_ilp_with_lines(
     rows: &[Vec<(String, MsgpackValue)>],
     measurement: &str,
@@ -203,7 +218,8 @@ pub(in crate::data::executor) fn msgpack_rows_to_ilp_with_lines(
                 MsgpackValue::Float(f) if matches!(declared, Some(ColumnType::Decimal(_))) => {
                     fields.push(format!("{key}={}", ilp_string(&f.to_string())));
                 }
-                // Text bound for a DECIMAL or UUID column keeps every digit.
+                // Text bound for a declared column that keeps text is stored
+                // as sent.
                 MsgpackValue::Str(s) if declared.is_some() => {
                     fields.push(format!("{key}={}", ilp_string(s)));
                 }
@@ -212,9 +228,10 @@ pub(in crate::data::executor) fn msgpack_rows_to_ilp_with_lines(
                 // An unsigned field keeps its exact number. A column whose
                 // type cannot hold it refuses the line at ingest.
                 MsgpackValue::UInt(u) => fields.push(format!("{key}={u}u")),
+                // A numeric column, or a column with no declaration: text
+                // that spells a number is that number. A decimal literal
+                // arrives here as its text too.
                 MsgpackValue::Str(s) => {
-                    // Recover the numeric type `SqlValue::Decimal` encoded as a
-                    // string, so schema inference picks Float64/Int64, not Symbol.
                     if let Ok(i) = s.parse::<i64>() {
                         fields.push(format!("{key}={i}i"));
                     } else if let Ok(f) = s.parse::<f64>()
@@ -222,20 +239,21 @@ pub(in crate::data::executor) fn msgpack_rows_to_ilp_with_lines(
                     {
                         fields.push(format!("{key}={f}"));
                     } else {
-                        fields.push(format!("{key}=\"{}\"", s.replace('\"', "\\\"")));
+                        fields.push(format!("{key}={}", ilp_string(s)));
                     }
                 }
                 // An instant in a non-time column is carried as ISO 8601 text,
                 // the form a text-spelled instant field takes above.
                 MsgpackValue::Instant(micros) => {
-                    fields.push(format!("{key}=\"{}\"", instant_to_iso8601(*micros)));
+                    let text = instant_to_iso8601(*micros);
+                    fields.push(format!("{key}={}", ilp_string(&text)));
                 }
                 MsgpackValue::Bool(b) => fields.push(format!("{key}={b}")),
                 MsgpackValue::Null => {}
             }
         }
 
-        if push_line(&mut ilp_buf, measurement, &fields, timestamp_ns) {
+        if push_line(&mut ilp_buf, measurement, &fields, time_key, timestamp_ns) {
             line_indices.push(Some(next_line));
             next_line += 1;
         } else {
@@ -383,13 +401,13 @@ pub(in crate::data::executor) fn json_rows_to_ilp(
             } else if let Some(n) = val.as_i64() {
                 fields.push(format!("{key}={n}i"));
             } else if let Some(s) = val.as_str() {
-                fields.push(format!("{key}=\"{}\"", s.replace('\"', "\\\"")));
+                fields.push(format!("{key}={}", ilp_string(s)));
             } else if let Some(b) = val.as_bool() {
                 fields.push(format!("{key}={b}"));
             }
         }
 
-        push_line(&mut ilp_buf, measurement, &fields, timestamp_ns);
+        push_line(&mut ilp_buf, measurement, &fields, time_key, timestamp_ns);
     }
     Ok(ilp_buf)
 }

@@ -60,3 +60,26 @@ fn huge_array_count_with_tiny_payload_is_rejected_without_reservation() {
         Err("unexpected EOF in map header") | Err("msgpack array length exceeds usize")
     ));
 }
+
+/// The decimal ext the planner writes for a decimal literal decodes as its
+/// exact text.
+#[test]
+fn a_decimal_ext_decodes_as_its_exact_text() {
+    let decimal = Value::Decimal("1.50".parse().expect("decimal"));
+    let (ext_type, bytes) = nodedb_types::json_msgpack::scalar_ext(&decimal).expect("ext");
+    let mut payload = vec![0x91, 0x81, 0xA1, b'k', 0xD8, ext_type as u8];
+    payload.extend_from_slice(&bytes);
+    let rows = decode_msgpack_rows(&payload).expect("decode");
+    assert!(matches!(&rows[0][0].1, MsgpackValue::Str(text) if text == "1.50"));
+}
+
+/// A `fixext16` of a type that is neither a decimal nor a UUID is refused.
+#[test]
+fn a_fixext16_of_another_type_is_rejected() {
+    let mut payload = vec![0x91, 0x81, 0xA1, b'k', 0xD8, 0x09];
+    payload.extend_from_slice(&[0; 16]);
+    assert!(matches!(
+        decode_msgpack_rows(&payload),
+        Err("unsupported msgpack ext type in timeseries row")
+    ));
+}

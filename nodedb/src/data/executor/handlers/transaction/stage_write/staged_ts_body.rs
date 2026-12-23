@@ -6,8 +6,9 @@
 //! carry the types a committed row reads with. Each declared DECIMAL, UUID
 //! and BOOLEAN cell is typed once, here, by the reader the committed ingest
 //! uses ([`declared_value`]): a DECIMAL fitted to its typmod, a UUID in
-//! canonical text. The body is a native object, so those types survive to
-//! the overlay merge and the staged aggregate fold.
+//! canonical text. A decimal in a TEXT or SYMBOL column is its text. The
+//! body is a native object, so those types survive to the overlay merge and
+//! the staged aggregate fold.
 
 use nodedb_types::Value;
 

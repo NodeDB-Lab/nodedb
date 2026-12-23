@@ -190,3 +190,20 @@ fn a_typmod_fits_as_the_strict_engine_fits_it() {
         ));
     }
 }
+
+/// A decimal in a TEXT or SYMBOL column is its exact text. Text of those
+/// columns is left as it is.
+#[test]
+fn a_decimal_in_a_text_column_is_its_text() {
+    let decimal = Value::Decimal(Decimal::from_str_exact("1.50").expect("d"));
+    for column_type in [ColumnType::Text, ColumnType::Symbol] {
+        assert_eq!(
+            declared_value("t", column_type, &decimal).expect("text"),
+            Some(Value::String("1.50".into()))
+        );
+        assert_eq!(
+            declared_value("t", column_type, &Value::String("007".into())).expect("text"),
+            None
+        );
+    }
+}

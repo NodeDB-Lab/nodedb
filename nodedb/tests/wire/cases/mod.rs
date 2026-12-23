@@ -703,6 +703,7 @@ mod timeseries_aggregate_values;
 mod timeseries_auto_tier_reads;
 mod timeseries_auto_tier_snapshot;
 mod timeseries_auto_tier_two_tiers;
+mod timeseries_declared_text;
 mod timeseries_declared_time_key;
 mod timeseries_join_time_rendering;
 mod timeseries_null_text;
