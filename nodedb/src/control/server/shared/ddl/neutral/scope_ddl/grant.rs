@@ -287,11 +287,19 @@ fn parse_expires(parts: &[&str]) -> Result<u64, DdlError> {
         return Ok(0);
     };
     let value = parts.get(at + 1).map_or("", |s| s.trim_matches('\''));
-    value
+    let timestamp = value
         .parse::<u64>()
         .ok()
         .filter(|ts| *ts > 0)
-        .ok_or_else(|| err("42601", format!("invalid EXPIRES timestamp: '{value}'")))
+        .ok_or_else(|| err("42601", format!("invalid EXPIRES timestamp: '{value}'")))?;
+    // Readers show and compare an expiry as a signed integer.
+    if i64::try_from(timestamp).is_err() {
+        return Err(err(
+            "22003",
+            format!("EXPIRES timestamp '{value}' is out of range"),
+        ));
+    }
+    Ok(timestamp)
 }
 
 /// Parse GRACE PERIOD <duration> from parts. Returns 0 (no grace) if the
@@ -341,6 +349,12 @@ fn parse_on_expire(parts: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expiry_past_the_signed_range_is_refused() {
+        let refused = parse_expires(&["EXPIRES", "'18446744073709551615'"]).unwrap_err();
+        assert_eq!(refused.sqlstate, "22003");
+    }
 
     #[test]
     fn expires_and_grace_default_only_when_absent() {
