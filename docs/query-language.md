@@ -449,7 +449,8 @@ CREATE TIMESERIES metrics;
 -- Drop (two-phase: soft-delete, reversible within retention window)
 DROP COLLECTION users;
 
--- Restore a soft-deleted collection (within retention window)
+-- Restore a soft-deleted collection (within retention window, and before a
+-- CREATE COLLECTION reuses the name: that purges the dropped data)
 UNDROP COLLECTION users;
 
 -- Hard-delete immediately (admin-only, skips retention, no UNDROP)
@@ -480,6 +481,14 @@ skips the window and is admin-only. If any triggers, RLS policies,
 materialized views, change streams, schedules, or implicit sequences
 reference the collection, the handler rejects with SQLSTATE `2BP01`
 listing every dependent.
+
+**`CREATE COLLECTION` over a dropped name purges the dropped data.** The
+new collection starts empty, and `UNDROP COLLECTION` can no longer restore
+the old rows, even inside the retention window. `CREATE COLLECTION IF NOT
+EXISTS` does the same, because a dropped collection does not count as
+existing. To keep the old rows, run `UNDROP COLLECTION` first. Only the
+owner of the dropped collection, a superuser or a `tenant_admin` can
+replace it, and the statement is refused inside a transaction block.
 
 #### Columnar Family DDL
 
