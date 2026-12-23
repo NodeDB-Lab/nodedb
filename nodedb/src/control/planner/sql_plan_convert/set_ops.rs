@@ -2,6 +2,8 @@
 
 //! Set operations and miscellaneous plan conversions (UNION, INTERSECT, EXCEPT, CTE, etc.).
 
+use std::borrow::Cow;
+
 use nodedb_sql::types::{EngineType, Projection, SortKey, SqlPlan, SqlValue, WindowSpec};
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -298,6 +300,7 @@ pub(super) fn convert_subquery(
     // the body's own order. The body can sit under the `Exchange{Gather}`
     // wrapper, so the detection looks through it.
     let merged_doc_body = is_merged_doc_body(&child);
+    let sort_keys = set_tail_sort_keys(&child, sort_keys);
 
     Ok(vec![PhysicalTask {
         tenant_id,
@@ -323,7 +326,7 @@ pub(super) fn convert_subquery(
                 window_functions,
                 merged_doc_body,
             )?,
-            sort_keys: lower_subquery_sort_keys(sort_keys, merged_doc_body),
+            sort_keys: lower_subquery_sort_keys(&sort_keys, merged_doc_body),
             limit,
             offset,
             distinct,
@@ -331,6 +334,23 @@ pub(super) fn convert_subquery(
         post_set_op: PostSetOp::None,
         txn_id: None,
     }])
+}
+
+/// `keys` as the rows of `body` name their columns.
+///
+/// A set operation's rows hold each column under the first branch's row key,
+/// so a key that names an output column by position reads that key. Every
+/// other body keeps its keys.
+fn set_tail_sort_keys<'k>(body: &PhysicalPlan, keys: &'k [SortKey]) -> Cow<'k, [SortKey]> {
+    match body {
+        PhysicalPlan::Query(QueryOp::SetOp { columns, .. }) => {
+            let row_keys = columns.first().map_or(&[][..], Vec::as_slice);
+            Cow::Owned(nodedb_sql::planner::select::bind_set_tail_keys(
+                keys, row_keys,
+            ))
+        }
+        _ => Cow::Borrowed(keys),
+    }
 }
 
 /// Whether a body plan is a join / lateral whose rows keep their table

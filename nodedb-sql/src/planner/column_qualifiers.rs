@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dropping the qualifier of the columns that name given relations, and
-//! renaming a bare column.
+//! Rewriting the columns of an expression: dropping the qualifier of the
+//! columns that name given relations, and renaming columns.
 //!
 //! The rows of one relation carry its columns unqualified. An expression
 //! over such rows names each of that relation's columns bare. A column of
@@ -30,7 +30,7 @@ pub(crate) fn rename_bare_column(expr: &mut SqlExpr, from: &str, to: &str) {
 
 /// Rewrite each column of `expr` with `qualifier`, which can change its
 /// qualifier and its name.
-fn requalify(expr: &mut SqlExpr, qualifier: &impl Fn(&mut Option<String>, &mut String)) {
+pub(crate) fn requalify(expr: &mut SqlExpr, qualifier: &impl Fn(&mut Option<String>, &mut String)) {
     match expr {
         SqlExpr::Column { table, name } => qualifier(table, name),
         SqlExpr::Literal(_) | SqlExpr::Wildcard | SqlExpr::Subquery(_) => {}

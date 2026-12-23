@@ -226,3 +226,28 @@ fn a_text_match_sorted_by_its_own_score_takes_the_tail_limit() {
     assert_eq!(body_top_k(&wrapped("rust db", true)), usize::MAX);
     assert_eq!(body_top_k(&wrapped("rust", false)), usize::MAX);
 }
+
+/// A positional key of a set operation's tail reads the first branch's row
+/// key, which the converter alone knows.
+#[test]
+fn a_set_tail_sorts_by_the_first_branch_row_key() {
+    let catalog = super::super::output_schema::NoCollectionCatalog;
+    let plan = nodedb_sql::plan_sql("SELECT 1 AS v UNION SELECT 2 ORDER BY 1", &catalog)
+        .expect("plans")
+        .remove(0);
+    let tasks = convert_one(&plan, TenantId::new(1), &bare_ctx()).expect("converts");
+    let PhysicalPlan::Query(QueryOp::PostProcess {
+        input, sort_keys, ..
+    }) = &tasks[0].plan
+    else {
+        panic!("expected PostProcess, got {:?}", tasks[0].plan);
+    };
+    assert!(matches!(
+        **input,
+        PhysicalPlan::Query(QueryOp::SetOp { .. })
+    ));
+    assert!(
+        matches!(&sort_keys[0].expr, nodedb_query::expr::SqlExpr::Column(name) if name == "v"),
+        "{sort_keys:?}"
+    );
+}

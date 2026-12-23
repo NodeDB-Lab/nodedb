@@ -151,6 +151,9 @@ WITH RECURSIVE subordinates AS (
 SELECT * FROM subordinates;
 ```
 
+A `WITH RECURSIVE` definition takes no ORDER BY, LIMIT, OFFSET, FETCH or FOR UPDATE.
+Put the clause on the query that reads the definition.
+
 ### Set Operations
 
 ```sql
@@ -166,6 +169,9 @@ SELECT id FROM collection_a
 EXCEPT
 SELECT id FROM collection_b;
 ```
+
+ORDER BY, LIMIT, OFFSET and FETCH after the last branch apply to the combined rows.
+ORDER BY names output columns or positions.
 
 ### Computed Columns & Expressions
 

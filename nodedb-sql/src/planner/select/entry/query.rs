@@ -193,18 +193,23 @@ fn plan_query_at(
             left,
             right,
             set_quantifier,
-        } => crate::planner::union::plan_set_operation(
-            crate::planner::union::SetOperation {
-                op,
-                left,
-                right,
-                quantifier: set_quantifier,
-            },
-            catalog,
-            functions,
-            temporal,
-            statement_output,
-        ),
+        } => {
+            let plan = crate::planner::union::plan_set_operation(
+                crate::planner::union::SetOperation {
+                    op,
+                    left,
+                    right,
+                    quantifier: set_quantifier,
+                },
+                catalog,
+                functions,
+                temporal,
+                statement_output,
+            )?;
+            crate::planner::select::set_tail::apply_set_tail(
+                plan, query, catalog, functions, temporal,
+            )
+        }
         SetExpr::Update(inner_stmt) if statement_output => {
             refuse_dml_outer_query_clauses(query, "UPDATE")?;
             crate::valid_time::refuse_temporal_clause_on(inner_stmt, temporal)?;
