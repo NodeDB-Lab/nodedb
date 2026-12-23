@@ -11,6 +11,7 @@
 use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
 use super::index_record::StoredIndexRecord;
+use super::index_registry::index_key;
 use super::tables::{INDEX_REGISTRY, INDEX_REGISTRY_BY_COLLECTION};
 use super::types::{SystemCatalog, catalog_err};
 
@@ -82,6 +83,25 @@ pub(super) fn list_committed_index_records_for_collection_in(
         .open_table(INDEX_REGISTRY)
         .map_err(|e| catalog_err("open index_registry", e))?;
     let mut out = Vec::new();
+    for name in collection_index_names(&keys, database_id, tenant_id, collection)? {
+        let value = records
+            .get(index_key(database_id, tenant_id, &name).as_str())
+            .map_err(|e| catalog_err("get index record", e))?
+            .ok_or_else(|| missing_index_record(database_id, tenant_id, collection, &name))?;
+        out.push(decode_index_record(value.value())?);
+    }
+    Ok(out)
+}
+
+/// The name of every index of `collection` in one (database, tenant), in
+/// name order, read from the open collection-key table `keys`.
+pub(super) fn collection_index_names(
+    keys: &impl ReadableTable<(u64, u64, &'static str, &'static str), ()>,
+    database_id: u64,
+    tenant_id: u64,
+    collection: &str,
+) -> crate::Result<Vec<String>> {
+    let mut names = Vec::new();
     for item in keys
         .range((database_id, tenant_id, collection, "")..)
         .map_err(|e| catalog_err("range index_registry_by_collection", e))?
@@ -91,20 +111,26 @@ pub(super) fn list_committed_index_records_for_collection_in(
         if db != database_id || tenant != tenant_id || owner != collection {
             break;
         }
-        let record_key = format!("{database_id}:{tenant_id}:{name}");
-        let value = records
-            .get(record_key.as_str())
-            .map_err(|e| catalog_err("get index record", e))?
-            .ok_or_else(|| crate::Error::Internal {
-                detail: format!(
-                    "index registry: collection key ({database_id}, {tenant_id}, \
-                     {collection}, {name}) names no index record; the catalog is \
-                     inconsistent, restore it from a backup"
-                ),
-            })?;
-        out.push(decode_index_record(value.value())?);
+        names.push(name.to_owned());
     }
-    Ok(out)
+    Ok(names)
+}
+
+/// The error for a collection key that names no index record. Every write
+/// moves both in one transaction, so a key alone is a corrupt catalog.
+pub(super) fn missing_index_record(
+    database_id: u64,
+    tenant_id: u64,
+    collection: &str,
+    name: &str,
+) -> crate::Error {
+    crate::Error::Internal {
+        detail: format!(
+            "index registry: collection key ({database_id}, {tenant_id}, \
+             {collection}, {name}) names no index record; the catalog is \
+             inconsistent, restore it from a backup"
+        ),
+    }
 }
 
 impl SystemCatalog {

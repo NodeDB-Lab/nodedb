@@ -9,13 +9,14 @@
 
 use super::index_record::{IndexKind, StoredIndexRecord};
 use super::index_registry_by_collection::{
-    decode_index_record, put_collection_key, remove_collection_key,
+    collection_index_names, decode_index_record, missing_index_record, put_collection_key,
+    remove_collection_key,
 };
 use super::types::{INDEX_REGISTRY, SystemCatalog, catalog_err};
 use redb::{ReadableDatabase, ReadableTable};
 
 /// Key of one index record.
-fn index_key(database_id: u64, tenant_id: u64, name: &str) -> String {
+pub(super) fn index_key(database_id: u64, tenant_id: u64, name: &str) -> String {
     format!("{database_id}:{tenant_id}:{name}")
 }
 
@@ -267,7 +268,8 @@ impl SystemCatalog {
 
     /// Flip `is_active` on every index record of one collection atomically,
     /// mirroring the collection's own soft-delete state. Returns the number of
-    /// records changed.
+    /// records changed. A collection key that names no record fails the call
+    /// and changes nothing.
     pub fn set_index_records_active_for_collection(
         &self,
         database_id: u64,
@@ -287,23 +289,17 @@ impl SystemCatalog {
                 .open_table(INDEX_REGISTRY)
                 .map_err(|e| catalog_err("open index_registry", e))?;
             let mut updates = Vec::new();
-            for item in keys
-                .range((database_id, tenant_id, collection, "")..)
-                .map_err(|e| catalog_err("range index_registry_by_collection", e))?
-            {
-                let (key, _) = item.map_err(|e| catalog_err("read index collection key", e))?;
-                let (db, tenant, owner, name) = key.value();
-                if db != database_id || tenant != tenant_id || owner != collection {
-                    break;
-                }
-                let record_key = index_key(database_id, tenant_id, name);
-                let Some(value) = records
-                    .get(record_key.as_str())
-                    .map_err(|e| catalog_err("get index record", e))?
-                else {
-                    continue;
+            for name in collection_index_names(&keys, database_id, tenant_id, collection)? {
+                let record_key = index_key(database_id, tenant_id, &name);
+                let mut record = {
+                    let value = records
+                        .get(record_key.as_str())
+                        .map_err(|e| catalog_err("get index record", e))?
+                        .ok_or_else(|| {
+                            missing_index_record(database_id, tenant_id, collection, &name)
+                        })?;
+                    decode_index_record(value.value())?
                 };
-                let mut record = decode_index_record(value.value())?;
                 if record.is_active == is_active {
                     continue;
                 }
@@ -327,7 +323,8 @@ impl SystemCatalog {
     }
 
     /// Remove every index record of one collection atomically. Returns the
-    /// number removed.
+    /// number removed. A collection key that names no record fails the call
+    /// and removes nothing.
     pub fn delete_index_records_for_collection(
         &self,
         database_id: u64,
@@ -339,40 +336,28 @@ impl SystemCatalog {
             .begin_write()
             .map_err(|e| catalog_err("write txn", e))?;
         let removed = {
-            let mut to_remove = Vec::new();
-            {
+            let to_remove = {
                 let keys = write_txn
                     .open_table(super::tables::INDEX_REGISTRY_BY_COLLECTION)
                     .map_err(|e| catalog_err("open index_registry_by_collection", e))?;
-                for item in keys
-                    .range((database_id, tenant_id, collection, "")..)
-                    .map_err(|e| catalog_err("range index_registry_by_collection", e))?
-                {
-                    let (key, _) = item.map_err(|e| catalog_err("read index collection key", e))?;
-                    let (db, tenant, owner, name) = key.value();
-                    if db != database_id || tenant != tenant_id || owner != collection {
-                        break;
-                    }
-                    to_remove.push(name.to_owned());
-                }
-            }
+                collection_index_names(&keys, database_id, tenant_id, collection)?
+            };
             let mut records = write_txn
                 .open_table(INDEX_REGISTRY)
                 .map_err(|e| catalog_err("open index_registry", e))?;
-            let mut count = 0usize;
             for name in &to_remove {
                 let record_key = index_key(database_id, tenant_id, name);
                 let prior = records
                     .remove(record_key.as_str())
                     .map_err(|e| catalog_err("remove index record", e))?
                     .map(|prior| decode_index_record(prior.value()))
-                    .transpose()?;
-                if let Some(prior) = &prior {
-                    remove_collection_key(&write_txn, prior)?;
-                    count += 1;
-                }
+                    .transpose()?
+                    .ok_or_else(|| {
+                        missing_index_record(database_id, tenant_id, collection, name)
+                    })?;
+                remove_collection_key(&write_txn, &prior)?;
             }
-            count
+            to_remove.len()
         };
         write_txn.commit().map_err(|e| catalog_err("commit", e))?;
         if removed > 0 {
