@@ -158,10 +158,11 @@ pub async fn clone_database(
             (lsn, *ms)
         }
     };
+    crate::fail_point!("database::clone::before_batch");
 
     // ── Serialized plan + allocate + atomic batch propose ─────────────────────
     //
-    // Re-check source existence, mirror status, clone depth, and target name
+    // Re-check source identity, mirror status, clone depth, and target name
     // uniqueness under the DDL preparation lock and cluster lease, then
     // allocate target_db_id and commit the CloneDatabase entry.
     let mut deferred_err: Option<DdlError> = None;
@@ -175,6 +176,20 @@ pub async fn clone_database(
             ));
             return Ok(Vec::new());
         };
+        // The clone point and the AS OF checks above read the source before
+        // the lock. A database dropped and created again under the source
+        // name since then is another database, so those reads do not hold.
+        if live_source_id != source_db_id {
+            deferred_err = Some(ddl_err(
+                "40001",
+                format!(
+                    "transient: source database '{}' was dropped and created again during \
+                     CLONE DATABASE, retry",
+                    params.source_name
+                ),
+            ));
+            return Ok(Vec::new());
+        }
         let Some(live_source_desc) = catalog.get_database(live_source_id)? else {
             deferred_err = Some(ddl_err(
                 "42P01",
