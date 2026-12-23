@@ -208,6 +208,7 @@ fn literal_sql(literal: &Literal) -> Result<String, SqlError> {
     Ok(match literal {
         Literal::Value(value) => value_to_sql_literal(value)?,
         Literal::Param(n) => format!("${n}"),
+        Literal::Expr(raw) => raw.clone(),
         Literal::Array(items) => {
             let items = items
                 .iter()

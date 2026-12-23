@@ -47,6 +47,7 @@ pub async fn dispatch_sync_bytes(
         return Ok(SyncDispatchOutcome {
             payload: outcome.payload,
             trimmed_ops: outcome.trimmed_ops,
+            wal_lsn: outcome.wal_lsn,
         });
     }
     // The Raft entry's apply owns durability.

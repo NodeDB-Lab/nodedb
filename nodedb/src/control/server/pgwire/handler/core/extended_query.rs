@@ -296,6 +296,10 @@ impl ExtendedQueryHandler for NodeDbPgHandler {
             &self.sessions,
             session_id,
         );
+        if let Ok(identity) = self.resolve_identity(client, &session_id) {
+            self.flush_pending_notifications(client, &identity, session_id)
+                .await;
+        }
         result
     }
 

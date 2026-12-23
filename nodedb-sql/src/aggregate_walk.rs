@@ -416,22 +416,38 @@ fn filtered_args(args: Vec<SqlExpr>, predicate: SqlExpr) -> Vec<SqlExpr> {
         .collect()
 }
 
-/// Lowercase source text of the first argument when it is computed. A
-/// column or wildcard argument is named by the column itself.
+/// Lowercase source text of the arguments when the first argument is computed
+/// or the aggregate takes more than one argument (e.g.
+/// `approx_percentile(ms, 0.95)`). A single column or wildcard argument is
+/// named by the column itself.
 fn computed_arg_text(f: &ast::Function, args: &[SqlExpr]) -> Option<String> {
-    match args.first() {
-        None | Some(SqlExpr::Column { .. }) | Some(SqlExpr::Wildcard) => return None,
-        Some(_) => {}
+    let is_single_simple = args.len() <= 1
+        && matches!(
+            args.first(),
+            None | Some(SqlExpr::Column { .. }) | Some(SqlExpr::Wildcard)
+        );
+    if is_single_simple {
+        return None;
     }
     let ast::FunctionArguments::List(list) = &f.args else {
         return None;
     };
-    list.args.iter().find_map(|a| match a {
-        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
-            Some(format!("{e}").to_lowercase())
-        }
-        _ => None,
-    })
+    let parts: Vec<String> = list
+        .args
+        .iter()
+        .filter_map(|a| match a {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
+                Some(format!("{e}").to_lowercase())
+            }
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => Some("*".to_string()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -801,5 +817,25 @@ mod tests {
             matches!(err, SqlError::FeatureNotSupported { .. }),
             "expected SqlError::FeatureNotSupported for FunctionArguments::Subquery, got {err:?}"
         );
+    }
+
+    #[test]
+    fn multi_arg_aggregates_record_all_args_in_arg_text() {
+        let aggs_50 = extract_aggregates(
+            &first_expr("SELECT approx_percentile(ms, 0.5) FROM t"),
+            "p50",
+            &functions(),
+            &open_scope(),
+        )
+        .expect("extract p50");
+        let aggs_95 = extract_aggregates(
+            &first_expr("SELECT approx_percentile(ms, 0.95) FROM t"),
+            "p95",
+            &functions(),
+            &open_scope(),
+        )
+        .expect("extract p95");
+        assert_eq!(aggs_50[0].arg_text.as_deref(), Some("ms, 0.5"));
+        assert_eq!(aggs_95[0].arg_text.as_deref(), Some("ms, 0.95"));
     }
 }

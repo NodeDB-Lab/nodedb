@@ -179,3 +179,57 @@ async fn join_aggregate_reads_flushed_partitions() {
         "join groups every flushed row"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn now_minus_interval_filters_and_deletes_timeseries_rows() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE COLLECTION ts_interval_657 (id TEXT PRIMARY KEY, ts TIMESTAMPTZ, v INT) WITH (engine='timeseries')")
+        .await
+        .unwrap_or_else(|e| panic!("create collection: {e}"));
+    server
+        .exec("INSERT INTO ts_interval_657 (id, ts, v) VALUES ('recent', now(), 1)")
+        .await
+        .unwrap_or_else(|e| panic!("insert recent: {e}"));
+    server
+        .exec(
+            "INSERT INTO ts_interval_657 (id, ts, v) VALUES ('old', now() - INTERVAL '2 hour', 2)",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("insert old: {e}"));
+
+    let rows = server
+        .query_rows("SELECT id FROM ts_interval_657 WHERE ts > now() - INTERVAL '1 hour'")
+        .await
+        .unwrap_or_else(|e| panic!("select recent: {e}"));
+    assert_eq!(rows, vec![vec!["recent".to_string()]]);
+
+    let cast_rows = server
+        .query_rows("SELECT id FROM ts_interval_657 WHERE ts > now() - '1 hour'::interval")
+        .await
+        .unwrap_or_else(|e| panic!("select cast interval: {e}"));
+    assert_eq!(cast_rows, vec![vec!["recent".to_string()]]);
+
+    // Timeseries is append-only; verify DELETE ... WHERE ts < now() - INTERVAL on document_strict.
+    server
+        .exec("CREATE COLLECTION doc_interval_657 (id TEXT PRIMARY KEY, ts TIMESTAMPTZ) WITH (engine='document_strict')")
+        .await
+        .unwrap_or_else(|e| panic!("create doc collection: {e}"));
+    server
+        .exec("INSERT INTO doc_interval_657 (id, ts) VALUES ('recent', now())")
+        .await
+        .unwrap_or_else(|e| panic!("insert doc recent: {e}"));
+    server
+        .exec("INSERT INTO doc_interval_657 (id, ts) VALUES ('old', now() - INTERVAL '2 hour')")
+        .await
+        .unwrap_or_else(|e| panic!("insert doc old: {e}"));
+    server
+        .exec("DELETE FROM doc_interval_657 WHERE ts < now() - INTERVAL '1 hour'")
+        .await
+        .unwrap_or_else(|e| panic!("delete old: {e}"));
+    let remaining = server
+        .query_rows("SELECT id FROM doc_interval_657")
+        .await
+        .unwrap_or_else(|e| panic!("select remaining: {e}"));
+    assert_eq!(remaining, vec![vec!["recent".to_string()]]);
+}

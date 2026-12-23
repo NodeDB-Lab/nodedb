@@ -111,25 +111,15 @@ pub async fn commit_offset(
         let _group_guard = lifecycle_lock.lock().await;
 
         let def = registered_group(state, database_id, tenant_id, &stream_name, &group_name)?;
-        let current = state.offset_store.get_offset(
+        validate_commit_offset(
+            state,
             database_id,
             tenant_id,
             &stream_name,
             &group_name,
             partition_id,
-        );
-        if offset < current {
-            let regression = crate::Error::OffsetRegression {
-                stream: stream_name,
-                group: group_name,
-                partition_id,
-                offsets: Box::new(crate::error::RegressedOffsets {
-                    current,
-                    attempted: offset,
-                }),
-            };
-            return Err(DdlError::new("22023", regression.to_string()));
-        }
+            offset,
+        )?;
         propose_commit_offsets(
             state,
             &def,
@@ -238,3 +228,62 @@ pub async fn commit_group_offsets(
     let def = registered_group(state, database_id, tenant_id, stream_name, group_name)?;
     propose_commit_offsets(state, &def, offsets).await
 }
+
+/// Validate a single-partition `COMMIT OFFSET` before proposing or enqueueing it.
+///
+/// Rejects offsets below the group's current committed position (regression),
+/// partitions that have no events on `stream_name`, and offsets past the
+/// partition's current tail.
+pub(crate) fn validate_commit_offset(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    stream_name: &str,
+    group_name: &str,
+    partition_id: u32,
+    offset: CdcOffset,
+) -> Result<(), DdlError> {
+    let current = state.offset_store.get_offset(
+        database_id,
+        tenant_id,
+        stream_name,
+        group_name,
+        partition_id,
+    );
+    if offset < current {
+        let regression = crate::Error::OffsetRegression {
+            stream: stream_name.to_owned(),
+            group: group_name.to_owned(),
+            partition_id,
+            offsets: Box::new(crate::error::RegressedOffsets {
+                current,
+                attempted: offset,
+            }),
+        };
+        return Err(DdlError::new("22023", regression.to_string()));
+    }
+    let tails = state
+        .cdc_router
+        .get_buffer(database_id, tenant_id, stream_name)
+        .map(|b| b.partition_tails())
+        .unwrap_or_default();
+    let Some(&tail) = tails.get(&partition_id) else {
+        return Err(DdlError::new(
+            "22023",
+            format!("partition {partition_id} has no events on stream '{stream_name}'"),
+        ));
+    };
+    if offset > tail {
+        return Err(DdlError::new(
+            "22023",
+            format!(
+                "offset {offset} is past partition {partition_id} tail {tail} on stream '{stream_name}'"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "commit_tests.rs"]
+mod tests;

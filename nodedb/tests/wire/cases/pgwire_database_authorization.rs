@@ -262,6 +262,29 @@ async fn pgwire_custom_role_denies_system_audit_log() {
 }
 
 #[tokio::test]
+async fn pgwire_monitor_role_denies_all_audit_read_paths() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE USER pgwire_audit_monitor WITH PASSWORD 'x' ROLE monitor")
+        .await
+        .expect("create monitor user");
+
+    let (client, _connection) = server
+        .connect_as("pgwire_audit_monitor", "x")
+        .await
+        .expect("authenticate monitor user");
+
+    for sql in [
+        "SELECT * FROM _system.audit_log",
+        "SHOW AUDIT LOG",
+        "VERIFY AUDIT CHAIN",
+        "SELECT VERIFY_AUDIT_CHAIN(1, 2)",
+    ] {
+        assert_insufficient_privilege(client.simple_query(sql).await);
+    }
+}
+
+#[tokio::test]
 async fn pgwire_ungranted_collection_write_is_denied_without_mutation() {
     let server = TestServer::start().await;
     server

@@ -337,6 +337,7 @@ pub(super) async fn collect_classify_and_finish(
     Ok(SubmitOutcome {
         response,
         change_lsn: change_marker.map(|marker| marker.lsn),
+        wal_lsn,
     })
 }
 

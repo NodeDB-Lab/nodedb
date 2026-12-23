@@ -136,7 +136,7 @@ pub(crate) async fn propose_sync_write(
     for (attempt, backoff_ms) in BACKOFF_MS.iter().enumerate() {
         match proposer(vshard_id, idempotency_key, data.clone(), deadline).await {
             Ok(p) => {
-                payload = Some(p);
+                payload = Some(p.payload);
                 break;
             }
             Err(crate::Error::RetryableLeaderChange {

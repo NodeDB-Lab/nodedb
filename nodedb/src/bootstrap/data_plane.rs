@@ -368,6 +368,7 @@ pub fn spawn_data_plane_cores(
         graph: config.tuning.graph.clone(),
         timeseries: config.tuning.timeseries.clone(),
         vector: config.tuning.vector.clone(),
+        kv: config.tuning.kv.clone(),
         checkpoint_interval: std::time::Duration::from_secs(config.checkpoint.interval_secs),
         commit_snapshot_window: config.tuning.network.snapshot_max_hold(),
         redo_stream_batch_bytes: config.tuning.calvin.redo_stream_batch_bytes,

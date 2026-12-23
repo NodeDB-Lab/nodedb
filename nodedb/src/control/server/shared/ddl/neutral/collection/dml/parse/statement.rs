@@ -85,16 +85,6 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
         coll_type = Some(coll.collection_type.clone());
     }
 
-    // Parse { } and [{ }] object literals directly without filling missing keys
-    // with NULL so heterogeneous rows keep omitted DEFAULTs and UPSERTs preserve
-    // unmentioned stored fields.
-    if is_object_literal {
-        return with_returning(
-            parse_object_literal_form(after_coll_name, &coll_name, coll_type, tenant_id),
-            returning_clause,
-        );
-    }
-
     let current_database = catalog
         .get_database_name_by_id(database_id)
         .ok()
@@ -107,6 +97,24 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
         .with_client_encoding(client_encoding);
 
     let crs = crate::control::crs_context::crs_context_for(state);
+
+    // Parse { } and [{ }] object literals directly without filling missing keys
+    // with NULL so heterogeneous rows keep omitted DEFAULTs and UPSERTs preserve
+    // unmentioned stored fields.
+    if is_object_literal {
+        return with_returning(
+            parse_object_literal_form(
+                after_coll_name,
+                &coll_name,
+                coll_type,
+                &crs,
+                &session,
+                tenant_id,
+            ),
+            returning_clause,
+        );
+    }
+
     with_returning(
         parse_values_body_with_session(
             after_coll_name,
@@ -209,36 +217,80 @@ fn split_collection_token(after_into: &str) -> Option<(&str, &str)> {
     Some((head, tail))
 }
 
+/// Recursively evaluate an object-literal template value, evaluating
+/// `Literal::Expr` through the same constant-expression path as `VALUES`.
+fn eval_object_literal_value(
+    lit: nodedb_sql::parser::object_literal::Literal,
+    crs: &nodedb_crs::CrsContext<'_>,
+    session: &nodedb_sql::SessionEvalContext,
+    tenant_id: crate::types::TenantId,
+) -> Result<nodedb_types::Value, DdlError> {
+    use nodedb_sql::parser::object_literal::Literal;
+    match lit {
+        Literal::Value(v) => Ok(v),
+        Literal::Param(n) => Literal::Param(n)
+            .into_value()
+            .map_err(|e| DdlError::from_sql_error(e, tenant_id)),
+        Literal::Expr(raw) => {
+            crate::control::server::shared::ddl::sql_parse::parse_constant_sql_value_with_session(
+                &raw, crs, session,
+            )
+            .map_err(|e| DdlError::from_sql_error(e, tenant_id))
+        }
+        Literal::Array(items) => items
+            .into_iter()
+            .map(|item| eval_object_literal_value(item, crs, session, tenant_id))
+            .collect::<Result<Vec<_>, _>>()
+            .map(nodedb_types::Value::Array),
+        Literal::Object(fields) => fields
+            .into_iter()
+            .map(|(k, v)| eval_object_literal_value(v, crs, session, tenant_id).map(|ev| (k, ev)))
+            .collect::<Result<HashMap<_, _>, _>>()
+            .map(nodedb_types::Value::Object),
+    }
+}
+
 /// Parse `{ ... }` or `[{ ... }, ...]` strictly without padding omitted keys.
 fn parse_object_literal_form(
     literal: &str,
     coll_name: &str,
     coll_type: Option<nodedb_types::CollectionType>,
+    crs: &nodedb_crs::CrsContext<'_>,
+    session: &nodedb_sql::SessionEvalContext,
     tenant_id: crate::types::TenantId,
 ) -> Option<Result<ParsedInsert, DdlError>> {
     let parsed = if literal.starts_with('[') {
-        nodedb_sql::parser::object_literal::parse_object_literal_array_complete(literal)?
+        nodedb_sql::parser::object_literal::parse_object_template_array_complete(literal)?
     } else {
-        nodedb_sql::parser::object_literal::parse_object_literal_complete(literal)?
+        nodedb_sql::parser::object_literal::parse_object_template_complete(literal)?
             .map(|fields| vec![fields])
     };
-    let objects = match parsed {
-        Ok(objects) => objects,
+    let templates = match parsed {
+        Ok(templates) => templates,
         Err(error) => return Some(Err(DdlError::from_sql_error(error, tenant_id))),
     };
-    if objects.is_empty() || objects.iter().any(HashMap::is_empty) {
+    if templates.is_empty() || templates.iter().any(HashMap::is_empty) {
         return Some(Err(ddl_err(
             "42601",
             "failed to parse object literal in INSERT/UPSERT statement",
         )));
     }
-    let rows = objects
-        .into_iter()
-        .map(|fields| ParsedRow {
+    let mut rows = Vec::with_capacity(templates.len());
+    for tpl in templates {
+        let mut fields = HashMap::with_capacity(tpl.len());
+        for (k, v) in tpl {
+            match eval_object_literal_value(v, crs, session, tenant_id) {
+                Ok(val) => {
+                    fields.insert(k, val);
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        rows.push(ParsedRow {
             doc_id: extract_doc_id(&fields),
             fields,
-        })
-        .collect();
+        });
+    }
     Some(Ok(ParsedInsert {
         coll_name: coll_name.to_string(),
         rows,
@@ -525,9 +577,18 @@ mod tests {
         let after = after_verb_into(sql, "INSERT").expect("matches INSERT INTO");
         let (coll, lit) = split_collection_token(after).expect("collection token");
         assert_eq!(coll, "c");
-        let parsed = parse_object_literal_form(lit, coll, None, crate::types::TenantId::new(1))
-            .expect("recognized")
-            .expect("parses");
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        let session = nodedb_sql::SessionEvalContext::default();
+        let parsed = parse_object_literal_form(
+            lit,
+            coll,
+            None,
+            &crs,
+            &session,
+            crate::types::TenantId::new(1),
+        )
+        .expect("recognized")
+        .expect("parses");
         assert_eq!(parsed.rows[0].doc_id, "a");
         assert!(parsed.rows[0].fields.contains_key("tag"));
         assert_eq!(parsed.rows[1].doc_id, "b");
@@ -548,10 +609,19 @@ mod tests {
             assert!(ret.is_none(), "{sql}");
             let after = after_verb_into(body, "INSERT").expect("matches");
             let (coll, lit) = split_collection_token(after).expect("coll");
+            let crs = nodedb_crs::CrsContext::builtin_only();
+            let session = nodedb_sql::SessionEvalContext::default();
             assert!(
-                parse_object_literal_form(lit, coll, None, crate::types::TenantId::new(1))
-                    .expect("recognized")
-                    .is_err(),
+                parse_object_literal_form(
+                    lit,
+                    coll,
+                    None,
+                    &crs,
+                    &session,
+                    crate::types::TenantId::new(1),
+                )
+                .expect("recognized")
+                .is_err(),
                 "{sql} must fail"
             );
         }

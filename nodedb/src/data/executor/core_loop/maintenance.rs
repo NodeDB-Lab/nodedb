@@ -143,6 +143,12 @@ impl CoreLoop {
         self.ts_tuning = tuning;
     }
 
+    /// Apply KV engine tuning. Must land before checkpoint restore and WAL
+    /// replay so restored and replayed KV tables honor `default_capacity`.
+    pub fn set_kv_tuning(&mut self, tuning: nodedb_types::config::tuning::KvTuning) {
+        self.kv_engine.set_tuning(&tuning);
+    }
+
     /// Apply the secondary-index SET diff within an already-open write txn.
     ///
     /// The diff covers the paths this core maintains for the collection,

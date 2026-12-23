@@ -19,17 +19,42 @@ use super::super::super::result::DdlError;
 
 /// Map SQL type name to Arrow DataType.
 pub(super) fn sql_type_to_arrow(sql_type: &str) -> Option<DataType> {
-    match sql_type.to_uppercase().as_str() {
+    let upper = sql_type.trim().to_uppercase();
+    match upper.as_str() {
         "TEXT" | "VARCHAR" | "STRING" => Some(DataType::Utf8),
         "INT" | "INT4" | "INTEGER" => Some(DataType::Int32),
         "INT2" | "SMALLINT" => Some(DataType::Int16),
         "INT8" | "BIGINT" => Some(DataType::Int64),
         "FLOAT" | "FLOAT4" | "REAL" => Some(DataType::Float32),
         "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" => Some(DataType::Float64),
+        "DECIMAL" | "NUMERIC" => Some(DataType::Decimal128(38, 10)),
         "BOOL" | "BOOLEAN" => Some(DataType::Boolean),
         "BYTEA" | "BINARY" => Some(DataType::Binary),
-        _ => None,
+        _ => parse_parameterized_decimal(&upper),
     }
+}
+
+fn parse_parameterized_decimal(upper: &str) -> Option<DataType> {
+    let rest = upper
+        .strip_prefix("DECIMAL")
+        .or_else(|| upper.strip_prefix("NUMERIC"))?
+        .trim();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let mut parts = inner.split(',');
+    let precision: u8 = parts.next()?.trim().parse().ok()?;
+    let scale: i8 = match parts.next() {
+        Some(s) => s.trim().parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some()
+        || precision == 0
+        || precision > 38
+        || scale < 0
+        || scale as u8 > precision
+    {
+        return None;
+    }
+    Some(DataType::Decimal128(precision, scale))
 }
 
 // ─── Identifier & parameter parsing ──────────────────────────────────────────
@@ -62,7 +87,7 @@ pub(super) fn parse_parameters(params_str: &str) -> Result<Vec<FunctionParam>, D
     }
 
     let mut params = Vec::new();
-    for part in trimmed.split(',') {
+    for part in split_top_level_commas(trimmed) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -90,6 +115,25 @@ pub(super) fn parse_parameters(params_str: &str) -> Result<Vec<FunctionParam>, D
         });
     }
     Ok(params)
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
 }
 
 /// Find the matching closing paren for the open paren at `start`.

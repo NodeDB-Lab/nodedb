@@ -204,3 +204,28 @@ fn upsert_sql_plans_mixed_case_keyword_and_space_collection_names() {
         "{refusal:?}"
     );
 }
+
+#[test]
+fn object_literal_upsert_evaluates_constant_expressions() {
+    let (_dir, state) = test_state();
+    let identity = test_identity();
+    let parsed = super::parse_write_statement(
+        &state,
+        &identity,
+        DatabaseId::DEFAULT,
+        "UPSERT INTO docs { id: 'u1', n: 2 + 3, up: upper('ok'), ts: now() }",
+        "UPSERT INTO ",
+    )
+    .expect("recognized")
+    .expect("parses");
+    let fields = &parsed.rows[0].fields;
+    assert_eq!(fields.get("n"), Some(&nodedb_types::Value::Integer(5)));
+    assert_eq!(
+        fields.get("up"),
+        Some(&nodedb_types::Value::String("OK".to_string()))
+    );
+    assert!(matches!(
+        fields.get("ts"),
+        Some(nodedb_types::Value::DateTime(_))
+    ));
+}

@@ -20,7 +20,7 @@ use crate::types::DatabaseId;
 use super::super::super::wire::{CompensationHint, DeltaPushMsg, SyncFrame};
 use super::authorize::{authorize_delta_write, permission_denied_delta_reject};
 use super::compensation::compensation_hint_for_dispatch_error;
-use super::outcome::frame_for_dispatch;
+use super::outcome::{frame_for_dispatch, frame_for_dispatch_with_lsn};
 use super::peer_identity::{
     PeerIdentity, PeerIdentityRequest, admit_peer_identity, peer_collision_reason,
 };
@@ -36,6 +36,7 @@ use super::signature::delta_signature_valid;
 pub(crate) struct DeltaDispatchOutcome {
     pub(crate) frame: Option<SyncFrame>,
     pub(crate) trimmed_ops: u64,
+    pub(crate) wal_lsn: Option<u64>,
 }
 
 impl DeltaDispatchOutcome {
@@ -44,6 +45,7 @@ impl DeltaDispatchOutcome {
         Self {
             frame,
             trimmed_ops: 0,
+            wal_lsn: None,
         }
     }
 }
@@ -453,13 +455,15 @@ pub(crate) async fn apply_delta_and_finalize(
         meter_dispatch(shared, request.scope(), info, Some(trimmed_ops));
     }
 
+    let (dispatch_payload, wal_lsn) = match dispatch_result {
+        Ok(outcome) => (Ok(outcome.payload), outcome.wal_lsn),
+        Err(error) => (Err(error), None),
+    };
+
     DeltaDispatchOutcome {
-        frame: frame_for_dispatch(
-            delta_msg,
-            &ack_frame,
-            dispatch_result.map(|outcome| outcome.payload),
-        ),
+        frame: frame_for_dispatch_with_lsn(delta_msg, &ack_frame, dispatch_payload, wal_lsn),
         trimmed_ops,
+        wal_lsn,
     }
 }
 

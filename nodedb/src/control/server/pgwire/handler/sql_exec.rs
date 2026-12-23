@@ -324,6 +324,13 @@ impl NodeDbPgHandler {
                 .await;
         }
 
+        if upper.starts_with("CANCEL ")
+            && nodedb_sql::parser::preprocess::lex::second_sql_word(sql_trimmed)
+                .is_some_and(|w| w.eq_ignore_ascii_case("LIVE"))
+        {
+            return self.handle_cancel_live_select(session_id, sql_trimmed);
+        }
+
         // ── LISTEN / NOTIFY / UNLISTEN ────────────────────────────────
 
         if upper.starts_with("LISTEN ") {

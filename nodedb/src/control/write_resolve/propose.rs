@@ -59,7 +59,9 @@ pub(super) async fn propose_resolved(
         .tokio_instant();
     outcome_of(
         state,
-        propose_replicated_entry(state, proposer, entry, deadline).await,
+        propose_replicated_entry(state, proposer, entry, deadline)
+            .await
+            .map(|applied| applied.payload),
     )
 }
 

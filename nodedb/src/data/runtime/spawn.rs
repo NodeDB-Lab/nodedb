@@ -132,6 +132,10 @@ pub fn spawn_core(
             // restored collections take its seal threshold.
             core.set_vector_tuning(compaction_config.vector);
 
+            // 2f2. Apply KV tuning before checkpoint restore and WAL replay so
+            // newly allocated KV tables honor configured default_capacity.
+            core.set_kv_tuning(compaction_config.kv);
+
             // 2g. The commit snapshot window, before any apply: every replica
             // refuses a commit whose snapshot trails its ordinal past it.
             core.set_commit_snapshot_window(compaction_config.commit_snapshot_window);

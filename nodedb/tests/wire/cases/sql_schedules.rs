@@ -41,3 +41,28 @@ async fn create_alter_drop_schedule() {
         .expect_error("DROP SCHEDULE cleanup", "does not exist")
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn schedule_validates_inner_dml_and_accepts_object_literal_now() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE COLLECTION sched_logs_656 TYPE DOCUMENT SCHEMALESS")
+        .await
+        .unwrap();
+
+    server
+        .exec(
+            "CREATE SCHEDULE valid_obj_656 CRON '0 * * * *' AS \
+             BEGIN INSERT INTO sched_logs_656 { kind: 'tick', ts: now() }; END",
+        )
+        .await
+        .expect("object literal with now() must be accepted in schedule");
+
+    server
+        .expect_error(
+            "CREATE SCHEDULE bad_obj_656 CRON '0 * * * *' AS \
+             BEGIN INSERT INTO sched_logs_656 { bad: not_a_valid_bareword }; END",
+            "SQLSTATE 42601",
+        )
+        .await;
+}

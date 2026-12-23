@@ -74,3 +74,88 @@ async fn execute_expire_returns_error_for_invalid_and_overflowing_ttls() {
         );
     }
 }
+
+#[tokio::test]
+async fn select_validates_kv_collection_existence_and_engine() {
+    use crate::control::security::catalog::StoredCollection;
+    use crate::control::security::identity::{
+        AuthMethod, AuthenticatedIdentity, DatabaseSet, Role,
+    };
+    use nodedb_types::{ColumnDef, ColumnType, StrictSchema};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = std::sync::Arc::new(
+        WalManager::open_for_testing(&dir.path().join("test.wal")).expect("wal"),
+    );
+    let (dispatcher, _data_sides) = Dispatcher::new(1, 16);
+    let state = SharedState::new(dispatcher, wal).expect("shared state");
+    let tenant = nodedb_types::TenantId::from(1u64);
+    let mut session = RespSession {
+        tenant_id: tenant,
+        collection: "initial_kv".into(),
+        identity: Some(AuthenticatedIdentity::new_regular(
+            1,
+            "resp-user",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::ReadWrite],
+            None,
+            DatabaseSet::All,
+        )),
+        ..RespSession::default()
+    };
+
+    let kv_schema = StrictSchema::new(vec![
+        ColumnDef::required("key", ColumnType::String).with_primary_key(),
+        ColumnDef::nullable("value", ColumnType::String),
+    ])
+    .expect("valid kv schema");
+    let mut kv_coll = StoredCollection::stamped_for_test(tenant.as_u64(), "sessions", "owner");
+    kv_coll.collection_type = CollectionType::kv(kv_schema.clone());
+    state
+        .credentials
+        .catalog()
+        .put_collection(DatabaseId::DEFAULT, &kv_coll)
+        .expect("store kv");
+
+    let doc_coll = StoredCollection::stamped_for_test(tenant.as_u64(), "orders", "owner");
+    state
+        .credentials
+        .catalog()
+        .put_collection(DatabaseId::DEFAULT, &doc_coll)
+        .expect("store doc");
+
+    let mut dropped_kv = StoredCollection::stamped_for_test(tenant.as_u64(), "old_kv", "owner");
+    dropped_kv.collection_type = CollectionType::kv(kv_schema);
+    dropped_kv.is_active = false;
+    state
+        .credentials
+        .catalog()
+        .put_collection(DatabaseId::DEFAULT, &dropped_kv)
+        .expect("store dropped kv");
+
+    // Unknown collection fails and leaves session.collection unchanged.
+    let resp = execute(&make_cmd(&["SELECT", "sesions"]), &mut session, &state).await;
+    assert!(matches!(resp, RespValue::Error(_)));
+    assert_eq!(session.collection, "initial_kv");
+
+    // Non-KV collection fails and leaves session.collection unchanged.
+    let resp = execute(&make_cmd(&["SELECT", "orders"]), &mut session, &state).await;
+    assert!(matches!(resp, RespValue::Error(_)));
+    assert_eq!(session.collection, "initial_kv");
+
+    // Soft-dropped KV collection fails and leaves session.collection unchanged.
+    let resp = execute(&make_cmd(&["SELECT", "old_kv"]), &mut session, &state).await;
+    assert!(matches!(resp, RespValue::Error(_)));
+    assert_eq!(session.collection, "initial_kv");
+
+    // Valid active KV collection succeeds and updates session.collection.
+    let resp = execute(&make_cmd(&["SELECT", "sessions"]), &mut session, &state).await;
+    assert!(matches!(&resp, RespValue::SimpleString(s) if s == "OK"));
+    assert_eq!(session.collection, "sessions");
+
+    // Implicit unregistered "default" remains selectable.
+    let resp = execute(&make_cmd(&["SELECT", "default"]), &mut session, &state).await;
+    assert!(matches!(&resp, RespValue::SimpleString(s) if s == "OK"));
+    assert_eq!(session.collection, "default");
+}

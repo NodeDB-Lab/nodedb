@@ -83,3 +83,24 @@ async fn create_procedural_udf() {
 
     server.exec("DROP FUNCTION classify").await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn procedural_udf_without_as_is_callable_in_select() {
+    let server = TestServer::start().await;
+
+    server
+        .exec(
+            "CREATE FUNCTION udf_double(x INT) RETURNS INT \
+             BEGIN RETURN x * 2; END",
+        )
+        .await
+        .expect("CREATE FUNCTION udf_double");
+
+    let rows = server
+        .query_text("SELECT udf_double(3)")
+        .await
+        .expect("SELECT udf_double(3)");
+    assert_eq!(rows, vec!["6".to_string()]);
+
+    server.exec("DROP FUNCTION udf_double").await.unwrap();
+}

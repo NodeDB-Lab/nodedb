@@ -78,7 +78,7 @@ impl CastType {
             }
             "BOOL" | "BOOLEAN" => Self::Bool,
             "UUID" => Self::Uuid,
-            "DURATION" => Self::Duration,
+            "DURATION" | "INTERVAL" => Self::Duration,
             "NUMERIC" | "DECIMAL" | "DEC" => Self::Decimal(match args {
                 None => None,
                 Some(args) => Some(decimal_typmod(args)?),

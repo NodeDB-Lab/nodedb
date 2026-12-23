@@ -186,3 +186,142 @@ async fn live_select_halts_and_drops_buffered_events_on_revocation() {
     assert_eq!(halted, vec!["live_orders".to_string()]);
     assert!(!handler.sessions.has_live_subscriptions(session_id));
 }
+
+#[test]
+fn parse_cancel_live_select_validates_syntax_and_id() {
+    assert_eq!(
+        parse_cancel_live_select("CANCEL LIVE SELECT 42").unwrap(),
+        42
+    );
+    assert_eq!(
+        parse_cancel_live_select("  cancel   live\tselect  7 ; ").unwrap(),
+        7
+    );
+    for bad in [
+        "CANCEL LIVE SELECT",
+        "CANCEL LIVE SELECT abc",
+        "CANCEL LIVE SELECT -1",
+        "CANCEL LIVE SELECT 1 2",
+        "CANCEL OTHER 1",
+    ] {
+        let err = parse_cancel_live_select(bad).expect_err("bad syntax must fail");
+        assert_eq!(err.sqlstate, "42601", "case: {bad}");
+    }
+}
+
+#[tokio::test]
+async fn handle_cancel_live_select_cancels_one_subscription_and_returns_42704_for_missing() {
+    let (_dir, handler, identity) = test_handler_with_user();
+    let addr: std::net::SocketAddr = "127.0.0.1:5520".parse().expect("addr");
+    let session_id = SessionId::from(addr);
+    handler.sessions.ensure_session(addr);
+
+    let sub1 = handler.state.change_stream.subscribe_in_database(
+        Some("orders".into()),
+        Some(identity.tenant_id),
+        DatabaseId::DEFAULT,
+    );
+    let id1 = sub1.id;
+    let sub2 = handler.state.change_stream.subscribe_in_database(
+        Some("orders".into()),
+        Some(identity.tenant_id),
+        DatabaseId::DEFAULT,
+    );
+    handler
+        .sessions
+        .add_live_subscription(session_id, "live_orders_1".into(), sub1);
+    handler
+        .sessions
+        .add_live_subscription(session_id, "live_orders_2".into(), sub2);
+
+    let ok = handler
+        .handle_cancel_live_select(session_id, &format!("CANCEL LIVE SELECT {id1}"))
+        .expect("cancel existing subscription");
+    assert!(matches!(ok.as_slice(), [Response::Execution(_)]));
+    assert!(handler.sessions.has_live_subscriptions(session_id));
+
+    let missing = handler
+        .handle_cancel_live_select(session_id, &format!("CANCEL LIVE SELECT {id1}"))
+        .expect_err("cancelling twice must return 42704");
+    match missing {
+        PgWireError::UserError(info) => assert_eq!(info.code, "42704"),
+        other => panic!("expected UserError(42704), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn flush_pending_notifications_delivers_live_and_listen_messages() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct VecSink(Vec<PgWireBackendMessage>);
+    impl Sink<PgWireBackendMessage> for VecSink {
+        type Error = std::convert::Infallible;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(
+            mut self: Pin<&mut Self>,
+            item: PgWireBackendMessage,
+        ) -> Result<(), Self::Error> {
+            self.0.push(item);
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let (_dir, handler, identity) = test_handler_with_user();
+    let owner_id = identity.user_id.to_string();
+    install_owner_rls_policy(&handler, identity.tenant_id.as_u64(), "id");
+    let addr: std::net::SocketAddr = "127.0.0.1:5521".parse().expect("addr");
+    let session_id = SessionId::LegacySocket(addr);
+    handler.sessions.ensure_session(addr);
+
+    let responses = handler
+        .handle_live_select(&identity, session_id, "LIVE SELECT * FROM orders")
+        .await
+        .expect("LIVE SELECT admitted");
+    assert!(matches!(responses.as_slice(), [Response::Query(_)]));
+    publish_order(
+        &handler,
+        1,
+        "o_ext",
+        Some(serde_json::json!({ "owner_id": owner_id })),
+    );
+
+    handler.sessions.listen_channel(
+        session_id,
+        DatabaseId::DEFAULT,
+        identity.tenant_id,
+        "ext_ch",
+        &handler.state.notify_bus,
+    );
+    handler
+        .state
+        .notify_bus
+        .notify(DatabaseId::DEFAULT, identity.tenant_id, "ext_ch", "hello");
+
+    let mut sink = VecSink(Vec::new());
+    handler
+        .flush_pending_notifications(&mut sink, &identity, session_id)
+        .await;
+
+    let channels: Vec<String> = sink
+        .0
+        .into_iter()
+        .filter_map(|m| match m {
+            PgWireBackendMessage::NotificationResponse(n) => Some(n.channel),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        channels.contains(&"live_orders".to_string()),
+        "got {channels:?}"
+    );
+    assert!(channels.contains(&"ext_ch".to_string()), "got {channels:?}");
+}

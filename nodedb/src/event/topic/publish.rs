@@ -108,7 +108,8 @@ async fn publish_replicated(
             .tokio_instant(),
     )
     .await
-    .map_err(|error| propose_error(error, topic_name))?;
+    .map_err(|error| propose_error(error, topic_name))?
+    .payload;
     zerompk::from_msgpack::<u64>(&payload)
         .map_err(|error| PublishError::Persistence(format!("publish result: {error}")))
 }

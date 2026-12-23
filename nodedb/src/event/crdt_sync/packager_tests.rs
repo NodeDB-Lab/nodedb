@@ -33,11 +33,32 @@ fn skips_non_user_sources() {
     let packager = DeltaPackager::new();
     let delivery = CrdtSyncDelivery::new();
 
-    let crdt_event = make_event(EventSource::CrdtSync, WriteOp::Insert);
-    assert!(!packager.package_and_enqueue(&crdt_event, None, None, &delivery));
+    for source in [
+        EventSource::Trigger,
+        EventSource::RaftFollower,
+        EventSource::Deferred,
+        EventSource::InternalSink,
+    ] {
+        let event = make_event(source, WriteOp::Insert);
+        assert!(!packager.package_and_enqueue(&event, None, None, &delivery));
+    }
+    assert_eq!(packager.deltas_skipped.load(Ordering::Relaxed), 0);
+}
 
-    let trigger_event = make_event(EventSource::Trigger, WriteOp::Insert);
-    assert!(!packager.package_and_enqueue(&trigger_event, None, None, &delivery));
+#[test]
+fn crdt_sync_event_is_packaged_with_record_lsn() {
+    let packager = DeltaPackager::new();
+    let (delivery, mut rx, _crx) = subscribed_delivery();
+
+    let mut crdt_event = make_event(EventSource::CrdtSync, WriteOp::Insert);
+    crdt_event.record = Some(crate::event::types::RecordPosition::first(Lsn::new(42)));
+    assert!(packager.package_and_enqueue(&crdt_event, None, None, &delivery));
+
+    let delta = rx
+        .try_recv()
+        .expect("subscribed session receives crdt delta");
+    assert_eq!(delta.collection, "orders");
+    assert_eq!(delta.record_lsn, Some(42));
 }
 
 #[test]

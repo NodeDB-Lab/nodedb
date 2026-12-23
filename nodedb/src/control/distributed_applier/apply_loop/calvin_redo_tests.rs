@@ -100,6 +100,7 @@ fn ok() -> crate::Result<SubmitOutcome> {
             write_set: Vec::new(),
         },
         change_lsn: None,
+        wal_lsn: None,
     })
 }
 

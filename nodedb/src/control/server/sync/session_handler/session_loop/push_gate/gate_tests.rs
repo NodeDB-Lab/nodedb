@@ -27,6 +27,7 @@ fn delta(op: DeltaOp, payload: Vec<u8>, prior: Option<Vec<u8>>) -> OutboundDelta
         op,
         valid_interval: (i64::MIN, i64::MAX),
         lsn: 1,
+        record_lsn: None,
         tenant_id: 1,
         peer_id: 0,
         sequence: 1,

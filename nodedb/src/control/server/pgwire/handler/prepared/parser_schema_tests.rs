@@ -127,6 +127,7 @@ fn router_text_ddl_and_session_statements_classify_as_dsl() {
         "FETCH NEXT FROM c",
         "CLOSE ALL",
         "LIVE SELECT * FROM items",
+        "CANCEL LIVE SELECT 1",
         "KILL 7",
     ] {
         assert!(
@@ -134,6 +135,8 @@ fn router_text_ddl_and_session_statements_classify_as_dsl() {
             "{sql} must be classified as session control"
         );
     }
+    assert!(!is_session_control_statement("CANCEL TRANSACTION"));
+    assert!(!is_session_control_statement("CANCEL 42"));
 
     for sql in [
         "SELECT 1",

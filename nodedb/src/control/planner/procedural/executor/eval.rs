@@ -9,10 +9,16 @@
 //! Uses sqlparser for expression parsing and a simple tree-walk evaluator
 //! for constant expressions.
 
-use nodedb_query::{Edge, Truth};
+use std::collections::HashMap;
+
+use nodedb_query::{Edge, EvalError, Truth};
 
 use crate::control::state::SharedState;
-use crate::types::TenantId;
+use crate::types::{DatabaseId, TenantId};
+
+const MAX_UDF_EVAL_DEPTH: usize = 8;
+
+type EvalCtx<'a> = (&'a SharedState, DatabaseId, TenantId);
 
 /// Signal from constant-expression evaluation that a `/` or `%` reached a
 /// zero divisor.
@@ -25,16 +31,24 @@ use crate::types::TenantId;
 /// identifiers, unsupported operators, overflow, non-finite float results)
 /// is unaffected and keeps folding to `Ok(None)` — see `try_eval_constant`,
 /// `evaluate_to_value`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 enum ConstEvalError {
     #[error("division by zero")]
     DivisionByZero,
+    #[error("function {0}() does not exist")]
+    UndefinedFunction(String),
+    #[error("{0}")]
+    FunctionEval(String),
 }
 
 impl From<ConstEvalError> for crate::Error {
     fn from(e: ConstEvalError) -> Self {
         match e {
             ConstEvalError::DivisionByZero => Self::DivisionByZero,
+            ConstEvalError::UndefinedFunction(name) => Self::PlanError {
+                detail: format!("function {name}() does not exist"),
+            },
+            ConstEvalError::FunctionEval(detail) => Self::PlanError { detail },
         }
     }
 }
@@ -44,15 +58,17 @@ impl From<ConstEvalError> for crate::Error {
 /// Fast path for constant TRUE/FALSE/1/0/NULL. Falls back to constant
 /// expression evaluation for arithmetic/comparison.
 pub async fn evaluate_condition(
-    _state: &SharedState,
-    _tenant_id: TenantId,
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
     condition_sql: &str,
 ) -> crate::Result<bool> {
     if let Some(result) = crate::control::trigger::try_eval_simple_condition(condition_sql) {
         return Ok(result);
     }
 
-    let truth = match try_eval_constant(condition_sql)? {
+    let ctx = Some((state, database_id, tenant_id));
+    let truth = match try_eval_constant_with_ctx(condition_sql, ctx, &HashMap::new(), 0)? {
         Some(nodedb_types::Value::Bool(b)) => Truth::from_bool(b),
         Some(nodedb_types::Value::Null) => Truth::Unknown,
         Some(nodedb_types::Value::Integer(i)) => Truth::from_bool(i != 0),
@@ -71,15 +87,17 @@ pub async fn evaluate_condition(
 ///
 /// Fast path for literal integers. Falls back to constant evaluation.
 pub async fn evaluate_int(
-    _state: &SharedState,
-    _tenant_id: TenantId,
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
     sql: &str,
 ) -> crate::Result<i64> {
     if let Ok(v) = sql.trim().parse::<i64>() {
         return Ok(v);
     }
 
-    match try_eval_constant(sql)? {
+    let ctx = Some((state, database_id, tenant_id));
+    match try_eval_constant_with_ctx(sql, ctx, &HashMap::new(), 0)? {
         Some(nodedb_types::Value::Integer(i)) => Ok(i),
         Some(nodedb_types::Value::Float(f)) => Ok(f as i64),
         _ => Err(crate::Error::PlanError {
@@ -93,8 +111,9 @@ pub async fn evaluate_int(
 /// Fast path for literal values (NULL, TRUE, FALSE, integers, floats, strings).
 /// Falls back to constant expression evaluation.
 pub async fn evaluate_to_value(
-    _state: &SharedState,
-    _tenant_id: TenantId,
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
     expr: &str,
 ) -> crate::Result<nodedb_types::Value> {
     let trimmed = expr.trim();
@@ -117,7 +136,8 @@ pub async fn evaluate_to_value(
         return Ok(nodedb_types::Value::String(literal));
     }
 
-    match try_eval_constant(trimmed)? {
+    let ctx = Some((state, database_id, tenant_id));
+    match try_eval_constant_with_ctx(trimmed, ctx, &HashMap::new(), 0)? {
         Some(val) => Ok(val),
         None => Ok(nodedb_types::Value::Null),
     }
@@ -153,7 +173,17 @@ fn parse_single_quoted_literal(trimmed: &str) -> Option<String> {
 /// (unparseable input, unknown identifiers, unsupported operators,
 /// overflow) — callers fold that to `Value::Null`. Returns `Err(ConstEvalError::DivisionByZero)` only when
 /// evaluation reaches a `/` or `%` with a zero divisor.
+#[cfg(test)]
 fn try_eval_constant(sql: &str) -> Result<Option<nodedb_types::Value>, ConstEvalError> {
+    try_eval_constant_with_ctx(sql, None, &HashMap::new(), 0)
+}
+
+fn try_eval_constant_with_ctx(
+    sql: &str,
+    ctx: Option<EvalCtx<'_>>,
+    params: &HashMap<String, nodedb_types::Value>,
+    depth: usize,
+) -> Result<Option<nodedb_types::Value>, ConstEvalError> {
     let trimmed = sql.trim();
     // An expression keeps its source spelling, so any whitespace can follow
     // a leading `SELECT`.
@@ -180,16 +210,22 @@ fn try_eval_constant(sql: &str) -> Result<Option<nodedb_types::Value>, ConstEval
         && let sqlparser::ast::SetExpr::Select(select) = &*query.body
         && let Some(sqlparser::ast::SelectItem::UnnamedExpr(expr)) = select.projection.first()
     {
-        return eval_expr(expr);
+        return eval_expr(expr, ctx, params, depth);
     }
     Ok(None)
 }
 
 /// Recursively evaluate a sqlparser expression tree.
-fn eval_expr(expr: &sqlparser::ast::Expr) -> Result<Option<nodedb_types::Value>, ConstEvalError> {
+fn eval_expr(
+    expr: &sqlparser::ast::Expr,
+    ctx: Option<EvalCtx<'_>>,
+    params: &HashMap<String, nodedb_types::Value>,
+    depth: usize,
+) -> Result<Option<nodedb_types::Value>, ConstEvalError> {
     use sqlparser::ast::{Expr, UnaryOperator, Value};
 
     match expr {
+        Expr::Identifier(ident) => Ok(params.get(&ident.value.to_ascii_lowercase()).cloned()),
         Expr::Value(v) => Ok(match &v.value {
             Value::Number(n, _) => {
                 if let Ok(i) = n.parse::<i64>() {
@@ -208,7 +244,7 @@ fn eval_expr(expr: &sqlparser::ast::Expr) -> Result<Option<nodedb_types::Value>,
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr: inner,
-        } => Ok(match eval_expr(inner)? {
+        } => Ok(match eval_expr(inner, ctx, params, depth)? {
             Some(nodedb_types::Value::Integer(i)) => Some(nodedb_types::Value::Integer(-i)),
             Some(nodedb_types::Value::Float(f)) => Some(nodedb_types::Value::Float(-f)),
             _ => None,
@@ -216,22 +252,117 @@ fn eval_expr(expr: &sqlparser::ast::Expr) -> Result<Option<nodedb_types::Value>,
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr: inner,
-        } => Ok(eval_expr(inner)?
+        } => Ok(eval_expr(inner, ctx, params, depth)?
             .and_then(|v| Truth::from_value(&v))
             .map(|t| t.not().to_value())),
         Expr::IsNull(inner) => {
-            Ok(eval_expr(inner)?.map(|v| nodedb_types::Value::Bool(v.is_null())))
+            Ok(eval_expr(inner, ctx, params, depth)?
+                .map(|v| nodedb_types::Value::Bool(v.is_null())))
         }
         Expr::IsNotNull(inner) => {
-            Ok(eval_expr(inner)?.map(|v| nodedb_types::Value::Bool(!v.is_null())))
+            Ok(eval_expr(inner, ctx, params, depth)?
+                .map(|v| nodedb_types::Value::Bool(!v.is_null())))
         }
-        Expr::BinaryOp { left, op, right } => match (eval_expr(left)?, eval_expr(right)?) {
-            (Some(l), Some(r)) => eval_binary_op(&l, op, &r),
-            _ => Ok(None),
-        },
-        Expr::Nested(inner) => eval_expr(inner),
+        Expr::BinaryOp { left, op, right } => {
+            match (
+                eval_expr(left, ctx, params, depth)?,
+                eval_expr(right, ctx, params, depth)?,
+            ) {
+                (Some(l), Some(r)) => eval_binary_op(&l, op, &r),
+                _ => Ok(None),
+            }
+        }
+        Expr::Function(func) => eval_function_call(func, ctx, params, depth),
+        Expr::Nested(inner) => eval_expr(inner, ctx, params, depth),
         _ => Ok(None),
     }
+}
+
+fn eval_function_call(
+    func: &sqlparser::ast::Function,
+    ctx: Option<EvalCtx<'_>>,
+    params: &HashMap<String, nodedb_types::Value>,
+    depth: usize,
+) -> Result<Option<nodedb_types::Value>, ConstEvalError> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+
+    let name = func
+        .name
+        .0
+        .iter()
+        .filter_map(|p| match p {
+            sqlparser::ast::ObjectNamePart::Identifier(ident) => {
+                Some(ident.value.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(".");
+
+    let mut arg_vals = Vec::new();
+    if let FunctionArguments::List(list) = &func.args {
+        for arg in &list.args {
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
+                return Err(ConstEvalError::FunctionEval(format!(
+                    "unsupported argument form in call to {name}()"
+                )));
+            };
+            let Some(val) = eval_expr(e, ctx, params, depth)? else {
+                return Ok(None);
+            };
+            arg_vals.push(val);
+        }
+    }
+
+    let crs = match ctx {
+        Some((state, _, _)) => crate::control::crs_context::crs_context_for(state),
+        None => nodedb_crs::CrsContext::builtin_only(),
+    };
+    match nodedb_query::functions::eval_function(&name, &arg_vals, &crs) {
+        Ok(val) => return Ok(Some(val)),
+        Err(EvalError::UnknownFunction { .. }) => {}
+        Err(e) => return Err(ConstEvalError::FunctionEval(e.to_string())),
+    }
+
+    let Some((state, database_id, tenant_id)) = ctx else {
+        return Err(ConstEvalError::UndefinedFunction(name));
+    };
+    let stored = state
+        .credentials
+        .catalog()
+        .get_function_in_database(database_id, tenant_id.as_u64(), &name)
+        .map_err(|e| ConstEvalError::FunctionEval(e.to_string()))?;
+    let Some(udf) = stored else {
+        return Err(ConstEvalError::UndefinedFunction(name));
+    };
+    if !matches!(
+        udf.language,
+        crate::control::security::catalog::FunctionLanguage::Sql
+    ) {
+        return Err(ConstEvalError::FunctionEval(format!(
+            "function {name}() is not a SQL function"
+        )));
+    }
+    if arg_vals.len() != udf.parameters.len() {
+        return Err(ConstEvalError::FunctionEval(format!(
+            "function {name}() expects {} argument(s), got {}",
+            udf.parameters.len(),
+            arg_vals.len()
+        )));
+    }
+    if depth >= MAX_UDF_EVAL_DEPTH {
+        return Err(ConstEvalError::FunctionEval(format!(
+            "UDF recursion depth exceeded maximum of {MAX_UDF_EVAL_DEPTH} calling '{name}'"
+        )));
+    }
+    let body = udf.compiled_body_sql.as_deref().unwrap_or(&udf.body_sql);
+    let inner_params: HashMap<String, nodedb_types::Value> = udf
+        .parameters
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .zip(arg_vals)
+        .collect();
+    try_eval_constant_with_ctx(body, ctx, &inner_params, depth + 1)
 }
 
 fn eval_binary_op(
@@ -318,6 +449,74 @@ fn eval_binary_op(
             NotEq => Some(Value::Bool(a != b)),
             _ => None,
         }),
+        (Value::DateTime(dt), Value::Integer(m)) => Ok(match op {
+            Plus => dt
+                .micros
+                .checked_add(*m)
+                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))),
+            Minus => dt
+                .micros
+                .checked_sub(*m)
+                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))),
+            _ => None,
+        }),
+        (Value::NaiveDateTime(dt), Value::Integer(m)) => {
+            Ok(match op {
+                Plus => dt.micros.checked_add(*m).map(|r| {
+                    Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))
+                }),
+                Minus => dt.micros.checked_sub(*m).map(|r| {
+                    Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))
+                }),
+                _ => None,
+            })
+        }
+        (Value::DateTime(dt), Value::Duration(d)) => Ok(match op {
+            Plus => dt
+                .micros
+                .checked_add(d.micros)
+                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))),
+            Minus => dt
+                .micros
+                .checked_sub(d.micros)
+                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))),
+            _ => None,
+        }),
+        (Value::NaiveDateTime(dt), Value::Duration(d)) => {
+            Ok(match op {
+                Plus => dt.micros.checked_add(d.micros).map(|r| {
+                    Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))
+                }),
+                Minus => dt.micros.checked_sub(d.micros).map(|r| {
+                    Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))
+                }),
+                _ => None,
+            })
+        }
+        (Value::Integer(m), Value::DateTime(dt)) if matches!(op, Plus) => Ok(dt
+            .micros
+            .checked_add(*m)
+            .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))),
+        (Value::Integer(m), Value::NaiveDateTime(dt)) if matches!(op, Plus) => Ok(dt
+            .micros
+            .checked_add(*m)
+            .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))),
+        (Value::Duration(d), Value::DateTime(dt)) if matches!(op, Plus) => Ok(dt
+            .micros
+            .checked_add(d.micros)
+            .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))),
+        (Value::Duration(d), Value::NaiveDateTime(dt)) if matches!(op, Plus) => Ok(dt
+            .micros
+            .checked_add(d.micros)
+            .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))),
+        (Value::DateTime(a), Value::DateTime(b))
+        | (Value::NaiveDateTime(a), Value::NaiveDateTime(b))
+            if matches!(op, Minus) =>
+        {
+            Ok(a.micros
+                .checked_sub(b.micros)
+                .map(|d| Value::Duration(nodedb_types::NdbDuration::from_micros(d))))
+        }
         _ => Ok(None),
     }
 }

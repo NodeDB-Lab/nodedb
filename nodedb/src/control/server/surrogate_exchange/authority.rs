@@ -135,7 +135,9 @@ async fn mint_entry(
             binds,
         },
     );
-    let payload = propose_replicated_entry(state, proposer, entry, deadline).await?;
+    let payload = propose_replicated_entry(state, proposer, entry, deadline)
+        .await?
+        .payload;
     // The apply answers the winner of every identity, in entry order.
     let winners: Vec<u32> =
         zerompk::from_msgpack(&payload).map_err(|e| crate::Error::Serialization {

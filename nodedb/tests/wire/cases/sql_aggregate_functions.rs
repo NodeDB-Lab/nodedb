@@ -396,3 +396,66 @@ async fn order_by_expression_over_aliased_aggregate_sorts_groups() {
         "the aliased total must still be projected; got {rows:?}"
     );
 }
+
+/// Two `approx_percentile` calls on the same column with different fractions
+/// must each keep their own canonical key and return their own percentile, in
+/// either order, across columnar, strict, and schemaless collections.
+#[tokio::test]
+async fn paired_approx_percentile_returns_distinct_values() {
+    let srv = TestServer::start().await;
+    for (name, ddl) in [
+        (
+            "views_col_643",
+            "CREATE COLLECTION views_col_643 (id TEXT PRIMARY KEY, ms FLOAT) WITH (engine='columnar')",
+        ),
+        (
+            "views_strict_643",
+            "CREATE COLLECTION views_strict_643 (id TEXT PRIMARY KEY, ms FLOAT) WITH (engine='document_strict')",
+        ),
+        (
+            "views_doc_643",
+            "CREATE COLLECTION views_doc_643 TYPE DOCUMENT SCHEMALESS",
+        ),
+    ] {
+        srv.exec(ddl).await.expect("create collection");
+        srv.exec(&format!(
+            "INSERT INTO {name} (id, ms) VALUES ('a', 100), ('b', 200), ('c', 300), ('d', 400), ('e', 1000)"
+        ))
+        .await
+        .expect("seed rows");
+
+        let rows = srv
+            .query_rows(&format!(
+                "SELECT approx_percentile(ms, 0.5) AS p50, approx_percentile(ms, 0.95) AS p95 FROM {name}"
+            ))
+            .await
+            .expect("paired asc");
+        let p50: f64 = rows[0][0].parse().expect("p50 float");
+        let p95: f64 = rows[0][1].parse().expect("p95 float");
+        assert!(p50 < p95, "{name}: expected p50 < p95, got {p50} and {p95}");
+
+        let rev = srv
+            .query_rows(&format!(
+                "SELECT approx_percentile(ms, 0.95) AS p95, approx_percentile(ms, 0.5) AS p50 FROM {name}"
+            ))
+            .await
+            .expect("paired desc");
+        let rp95: f64 = rev[0][0].parse().expect("rev p95 float");
+        let rp50: f64 = rev[0][1].parse().expect("rev p50 float");
+        assert!(
+            rp50 < rp95,
+            "{name}: expected rev p50 < p95, got {rp50} and {rp95}"
+        );
+    }
+
+    let having = srv
+        .query_rows(
+            "SELECT approx_percentile(ms, 0.5) AS p50 FROM views_col_643 \
+             HAVING approx_percentile(ms, 0.95) > 500",
+        )
+        .await
+        .expect("having with different quantile");
+    assert_eq!(having.len(), 1);
+    let hp50: f64 = having[0][0].parse().expect("having p50 float");
+    assert!(hp50 < 500.0, "expected having p50 < 500, got {hp50}");
+}

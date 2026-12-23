@@ -15,7 +15,7 @@ CREATE ROLE data_engineer;
 | --------------- | --------------------------------- |
 | `readonly`      | SELECT on all collections         |
 | `readwrite`     | SELECT, INSERT, UPDATE, DELETE    |
-| `monitor`       | Read metrics, health, audit logs  |
+| `monitor`       | Read metrics and health (audit logs are superuser-only because the audit chain is node-wide across tenants) |
 | `tenant_admin`  | Admin within a tenant             |
 | `cluster_admin` | Cluster-wide DDL (no data bypass) |
 | `superuser`     | Unrestricted (cross-tenant)       |

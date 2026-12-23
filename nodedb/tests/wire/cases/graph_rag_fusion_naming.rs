@@ -368,3 +368,70 @@ async fn decimal_key_stays_apart_from_an_equal_surrogate() {
         "the decimal-keyed node never takes x's vector rank: {results:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rag_fusion_binds_query_embedding_param_and_ties_hop_ranks() {
+    let server = TestServer::start().await;
+    server
+        .exec(
+            "CREATE COLLECTION ragn_tied \
+             (id TEXT PRIMARY KEY, embedding VECTOR(2)) \
+             WITH (engine='document_strict')",
+        )
+        .await
+        .unwrap();
+    server
+        .exec("INSERT INTO ragn_tied (id, embedding) VALUES ('seed', ARRAY[1.0, 0.0])")
+        .await
+        .unwrap();
+    for (id, vec) in [
+        ("h1_a", "ARRAY[-1.0, 0.0]"),
+        ("h1_b", "ARRAY[-1.0, 0.0]"),
+        ("h1_c", "ARRAY[-1.0, 0.0]"),
+    ] {
+        server
+            .exec(&format!(
+                "INSERT INTO ragn_tied (id, embedding) VALUES ('{id}', {vec})"
+            ))
+            .await
+            .unwrap();
+        server
+            .exec(&format!(
+                "GRAPH INSERT EDGE IN 'ragn_tied' FROM 'seed' TO '{id}' TYPE 'hop'"
+            ))
+            .await
+            .unwrap();
+    }
+
+    let bound_sql = "GRAPH RAG FUSION ON ragn_tied QUERY $1 VECTOR_FIELD 'embedding' \
+                     VECTOR_TOP_K 1 EXPANSION_DEPTH 1 EDGE_LABEL 'hop' FINAL_TOP_K 10";
+    let rows = server
+        .client
+        .query(bound_sql, &[&"[1.0, 0.0]"])
+        .await
+        .expect("GRAPH RAG FUSION with bound $1 embedding must succeed");
+    assert_eq!(rows.len(), 4, "seed + 3 hop-1 neighbors expected");
+
+    let results = fusion_results(
+        &server,
+        "GRAPH RAG FUSION ON ragn_tied QUERY ARRAY[1.0, 0.0] VECTOR_FIELD 'embedding' \
+         VECTOR_TOP_K 1 EXPANSION_DEPTH 1 EDGE_LABEL 'hop' FINAL_TOP_K 10",
+    )
+    .await;
+    let hop1_scores: Vec<f64> = results
+        .iter()
+        .filter(|r| r.get("hop_distance").and_then(serde_json::Value::as_u64) == Some(1))
+        .map(|r| {
+            r.get("rrf_score")
+                .and_then(serde_json::Value::as_f64)
+                .expect("hop-1 node has rrf_score")
+        })
+        .collect();
+    assert_eq!(hop1_scores.len(), 3, "expected 3 hop-1 nodes: {results:?}");
+    for s in &hop1_scores[1..] {
+        assert!(
+            (*s - hop1_scores[0]).abs() < 1e-6,
+            "hop-1 nodes must share identical RRF score; got {hop1_scores:?}"
+        );
+    }
+}

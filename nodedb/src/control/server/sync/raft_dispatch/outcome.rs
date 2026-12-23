@@ -16,6 +16,8 @@ pub struct SyncDispatchOutcome {
     /// the CRDT merge therefore discarded. Zero for non-CRDT sync writes, which
     /// have no merge step to trim anything.
     pub trimmed_ops: u64,
+    /// WAL LSN of the forward write record, matching `WriteEvent.record`.
+    pub wal_lsn: Option<u64>,
 }
 
 impl SyncDispatchOutcome {
@@ -24,6 +26,7 @@ impl SyncDispatchOutcome {
         Self {
             payload,
             trimmed_ops: 0,
+            wal_lsn: None,
         }
     }
 }

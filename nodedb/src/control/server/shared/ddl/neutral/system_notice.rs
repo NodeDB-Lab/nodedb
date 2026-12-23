@@ -58,6 +58,7 @@ impl SystemNotice<'_> {
             // A definition row has no valid interval: it holds for all time.
             valid_interval: (i64::MIN, i64::MAX),
             lsn: 0,
+            record_lsn: None,
             tenant_id: self.tenant_id,
             peer_id: self.state.node_id,
             sequence: 0,

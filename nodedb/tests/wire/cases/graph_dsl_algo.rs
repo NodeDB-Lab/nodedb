@@ -78,10 +78,29 @@ async fn graph_algo_community_returns_unscoped_node_ids() {
         .unwrap();
 
     let rows = server
-        .query_text("GRAPH ALGO COMMUNITY ON memories ITERATIONS 5 RESOLUTION 1.0")
+        .query_text("GRAPH ALGO COMMUNITY ON memories ITERATIONS 5")
         .await
         .expect("COMMUNITY must succeed");
     assert_first_col_unscoped(&rows, "COMMUNITY");
+
+    let comm_res = server
+        .query_text("GRAPH ALGO COMMUNITY ON memories ITERATIONS 5 RESOLUTION 1.0")
+        .await
+        .expect_err("COMMUNITY must reject RESOLUTION");
+    assert!(
+        comm_res.contains("LOUVAIN"),
+        "expected LOUVAIN-only error, got: {comm_res}"
+    );
+    for bad in ["0", "-1"] {
+        let err = server
+            .query_text(&format!("GRAPH ALGO LOUVAIN ON memories RESOLUTION {bad}"))
+            .await
+            .expect_err("non-positive RESOLUTION must fail");
+        assert!(
+            err.contains("positive finite"),
+            "expected positive-finite error for {bad}, got: {err}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -319,9 +338,7 @@ async fn graph_algo_on_collection_excludes_nodes_from_other_collections() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn graph_algo_on_nonexistent_collection_returns_empty_not_tenant_wide() {
-    // A query scoped to a collection that has no graph edges must return an
-    // empty result — not fall through to tenant-wide data.
+async fn graph_reads_on_nonexistent_collection_return_not_found() {
     let server = TestServer::start().await;
     server.exec("CREATE COLLECTION real_graph").await.unwrap();
     server
@@ -329,17 +346,23 @@ async fn graph_algo_on_nonexistent_collection_returns_empty_not_tenant_wide() {
         .await
         .unwrap();
 
-    let rows = server
-        .query_text(
-            "GRAPH ALGO PAGERANK ON ghost_collection DAMPING 0.85 ITERATIONS 5 TOLERANCE 0.001",
-        )
-        .await
-        .expect("PAGERANK ON unknown collection must not error — empty result expected");
-
-    assert!(
-        rows.is_empty(),
-        "PAGERANK ON nonexistent collection must return empty; got {rows:?}"
-    );
+    for sql in [
+        "GRAPH ALGO PAGERANK ON ghost_collection DAMPING 0.85 ITERATIONS 5 TOLERANCE 0.001",
+        "GRAPH ALGO WCC ON ghost_collection",
+        "GRAPH ALGO LOUVAIN ON ghost_collection",
+        "GRAPH NEIGHBORS IN 'ghost_collection' OF 'x'",
+        "GRAPH TRAVERSE IN 'ghost_collection' FROM 'x' DEPTH 1",
+        "GRAPH PATH IN 'ghost_collection' FROM 'x' TO 'y' MAX_DEPTH 2",
+    ] {
+        let err = server
+            .query_text(sql)
+            .await
+            .expect_err(&format!("{sql} must fail on nonexistent collection"));
+        assert!(
+            err.contains("not found"),
+            "expected not-found error for {sql}, got: {err}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

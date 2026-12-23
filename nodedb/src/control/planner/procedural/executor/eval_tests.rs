@@ -41,3 +41,15 @@ fn integer_division_by_nonzero_still_computes() {
 fn unknown_identifier_still_folds_to_none() {
     assert_eq!(try_eval_constant("some_unbound_identifier"), Ok(None));
 }
+
+#[test]
+fn builtin_function_evaluates_and_unknown_function_errors() {
+    assert_eq!(
+        try_eval_constant("upper('ada')"),
+        Ok(Some(nodedb_types::Value::String("ADA".to_string())))
+    );
+    assert!(matches!(
+        try_eval_constant("no_such_udf_652(1)"),
+        Err(ConstEvalError::UndefinedFunction(name)) if name == "no_such_udf_652"
+    ));
+}

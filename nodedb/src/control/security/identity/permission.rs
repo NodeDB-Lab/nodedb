@@ -91,9 +91,10 @@ pub fn role_grants_permission(role: &Role, permission: Permission) -> bool {
             Permission::Read | Permission::Write | Permission::Execute
         ),
         Role::ReadOnly => matches!(permission, Permission::Read | Permission::Execute),
-        // Monitor is metrics/health/audit only. It previously also conferred
-        // `Permission::Read`, which contradicted its own definition and let a
-        // monitoring principal read collection data.
+        // Monitor is metrics/health only; audit logs are superuser-only because
+        // the audit chain is node-wide across tenants. It previously also
+        // conferred `Permission::Read`, which contradicted its own definition
+        // and let a monitoring principal read collection data.
         Role::Monitor => matches!(permission, Permission::Monitor),
         // Database-scoped roles grant non-backup permissions within their database.
         // Prefer `role_grants_permission_in_database` when evaluating database or

@@ -331,12 +331,23 @@ fn plan_statements(
     plan_statements_with_eligibility(statements, is_upsert, temporal, catalog).map(|b| b.plans)
 }
 
+/// Clears thread-local active user-defined SQL functions on exit so stale
+/// definitions never leak to another catalog on the same thread.
+struct ClearActiveUdfsGuard;
+
+impl Drop for ClearActiveUdfsGuard {
+    fn drop(&mut self) {
+        resolver::udf::set_active_user_functions(Vec::new());
+    }
+}
+
 fn plan_statements_with_eligibility(
     statements: &[sqlparser::ast::Statement],
     is_upsert: bool,
     temporal: TemporalScope,
     catalog: &dyn SqlCatalog,
 ) -> Result<PlannedBatch> {
+    let _udf_guard = ClearActiveUdfsGuard;
     let tracking = SessionTrackingCatalog::new(catalog);
     let session = tracking.session_context();
     let crs = tracking.crs_context();

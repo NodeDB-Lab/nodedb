@@ -230,44 +230,8 @@ impl SimpleQueryHandler for NodeDbPgHandler {
             session_id,
         );
 
-        // Re-check identity/policy/redaction gates and drain pending LIVE SELECT
-        // notifications as pgwire async NotificationResponse messages.
-        if self.sessions.has_live_subscriptions(session_id) {
-            let (notifications, halted_channels) = self
-                .drain_authorized_live_notifications(&identity, session_id)
-                .await;
-            for channel in halted_channels {
-                let notice = super::super::super::types::notice_warning(&format!(
-                    "LIVE SELECT subscription on channel '{channel}' halted: authorization or policy changed"
-                ));
-                let _ = client
-                    .send(PgWireBackendMessage::NoticeResponse(notice))
-                    .await;
-            }
-            for (channel, payload) in notifications {
-                let notification = pgwire::messages::response::NotificationResponse::new(
-                    0, // backend PID (not meaningful for NodeDB)
-                    channel, payload,
-                );
-                let _ = client
-                    .send(PgWireBackendMessage::NotificationResponse(notification))
-                    .await;
-            }
-        }
-
-        // Drain pending LISTEN/NOTIFY notifications and deliver as pgwire
-        // NotificationResponse messages (between queries, per PG semantics).
-        if self.sessions.has_listen_subscriptions(session_id) {
-            let notifications = self.sessions.drain_listen_notifications(session_id);
-            for n in notifications {
-                let notification = pgwire::messages::response::NotificationResponse::new(
-                    n.pid, n.channel, n.payload,
-                );
-                let _ = client
-                    .send(PgWireBackendMessage::NotificationResponse(notification))
-                    .await;
-            }
-        }
+        self.flush_pending_notifications(client, &identity, session_id)
+            .await;
 
         result
     }

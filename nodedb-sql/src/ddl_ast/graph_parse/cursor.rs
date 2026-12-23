@@ -92,6 +92,16 @@ impl<'t, 'a> Cursor<'t, 'a> {
         hit
     }
 
+    /// Consume the next token when it is a single-quoted string literal.
+    pub(super) fn eat_quoted(&mut self) -> Option<String> {
+        let text = match self.peek() {
+            Some(Tok::Quoted(text)) => text.clone().into_owned(),
+            _ => return None,
+        };
+        self.advance();
+        Some(text)
+    }
+
     /// A node, collection or label: a quoted string, a quoted identifier, or
     /// a bare word.
     pub(super) fn value(&mut self, clause: &str) -> Result<String, SqlError> {

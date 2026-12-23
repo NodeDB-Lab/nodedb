@@ -54,14 +54,29 @@ pub fn aggregate_field_name(a: &AggregateExpr) -> String {
 /// appended, so `SUM(a * 2)`, `SUM(b * 3)` and `COUNT(*) FILTER (WHERE ...)`
 /// each land under their own key.
 pub fn aggregate_output_key(a: &AggregateExpr) -> String {
-    let arg = a
-        .arg_text
-        .clone()
-        .unwrap_or_else(|| aggregate_field_name(a));
+    let arg = a.arg_text.clone().unwrap_or_else(|| {
+        if a.args.len() > 1 {
+            a.args
+                .iter()
+                .map(format_agg_arg_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            aggregate_field_name(a)
+        }
+    });
     let base = nodedb_query::agg_key::canonical_agg_key(&aggregate_function_name(a), &arg);
     match &a.filter_text {
         None => base,
         Some(text) => format!("{base} filter (where {text})"),
+    }
+}
+
+fn format_agg_arg_expr(expr: &SqlExpr) -> String {
+    match expr {
+        SqlExpr::Column { name, .. } => name.to_lowercase(),
+        SqlExpr::Wildcard => "*".to_string(),
+        other => format!("{other:?}").to_lowercase(),
     }
 }
 

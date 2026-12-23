@@ -381,3 +381,48 @@ fn database_switch_drops_live_subscriptions_from_previous_database() {
     assert_eq!(stream.subscriber_count(), 0);
     assert!(sessions.drain_live_notifications(session).is_empty());
 }
+
+#[test]
+fn cancel_live_subscription_removes_only_matching_id() {
+    let sessions = SessionStore::new();
+    let stream = ChangeStream::new(8);
+    let address: std::net::SocketAddr =
+        "127.0.0.1:5009".parse().expect("valid test socket address");
+    let session = SessionId::from(address);
+    sessions.ensure_session(address);
+    let db = DatabaseId::DEFAULT;
+
+    let sub1 = stream.subscribe_in_database(Some("orders".into()), Some(TenantId::new(1)), db);
+    let id1 = sub1.id;
+    let sub2 = stream.subscribe_in_database(Some("orders".into()), Some(TenantId::new(1)), db);
+    let id2 = sub2.id;
+    assert_ne!(id1, id2);
+
+    sessions.add_live_subscription(session, "live_orders_1".into(), sub1);
+    sessions.add_live_subscription(session, "live_orders_2".into(), sub2);
+    assert_eq!(stream.subscriber_count(), 2);
+
+    assert!(sessions.cancel_live_subscription(session, id1));
+    assert!(!sessions.cancel_live_subscription(session, id1));
+    assert!(!sessions.cancel_live_subscription(session, 999_999));
+    assert_eq!(stream.subscriber_count(), 1);
+
+    stream.settle_entry(
+        1,
+        1,
+        db,
+        vec![ChangeEvent {
+            lsn: Lsn::new(1),
+            tenant_id: TenantId::new(1),
+            collection: "orders".into(),
+            document_id: RowIdentity::from_user_key("o1"),
+            operation: ChangeOperation::Insert,
+            timestamp_ms: 1,
+            after: None,
+        }],
+    );
+
+    let drained = sessions.drain_live_notifications(session);
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].0, "live_orders_2");
+}

@@ -307,7 +307,7 @@ impl LocalPlanExecutor {
                         // Replicated writes carry no read watermark → 0: it floors a
                         // session's later reads, and this RPC seam has no session.
                         // A write reads no vShard.
-                        Ok(payload) => ExecuteResponse::ok(vec![payload], 0, Vec::new()),
+                        Ok(applied) => ExecuteResponse::ok(vec![applied.payload], 0, Vec::new()),
                         // A replicated write's apply verdict is a Data-Plane
                         // verdict: carry its code, never flatten to internal.
                         Err(e) => ExecuteResponse::err(execution_error_to_typed(e)),

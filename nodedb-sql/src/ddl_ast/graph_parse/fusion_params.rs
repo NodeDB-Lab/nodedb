@@ -115,12 +115,15 @@ impl FusionParams {
         while let Some(clause) = c.next_clause()? {
             let k = clause.as_str();
             if k == kw.query_anchor {
-                if kw.query_anchor != "ARRAY" && !c.eat_keyword("ARRAY") {
+                let vector = if kw.query_anchor == "ARRAY" || c.eat_keyword("ARRAY") {
+                    parse_vector(c.list(k)?, k)?
+                } else if let Some(lit) = c.eat_quoted() {
+                    parse_vector_literal(&lit, k)?
+                } else {
                     return Err(SqlError::Parse {
                         detail: format!("{k} needs ARRAY[...] in {stmt}"),
                     });
-                }
-                let vector = parse_vector(c.list(k)?, k)?;
+                };
                 set_once(&mut p.query_vector, vector, k, stmt)?;
             } else if k == kw.vector_top_k {
                 set_once(&mut p.vector_top_k, c.usize(k)?, k, stmt)?;
@@ -173,6 +176,22 @@ impl FusionParams {
     }
 }
 
+/// Read a single-quoted float array literal (`'[0.9, 0.1]'` or `'{0.9, 0.1}'`).
+///
+/// Extended-protocol and native parameter binding substitute `$N` before
+/// `FusionParams::parse` runs, rendering array parameters as quoted strings.
+fn parse_vector_literal(text: &str, clause: &str) -> Result<Vec<f32>, SqlError> {
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+        .ok_or_else(|| SqlError::Parse {
+            detail: format!("{clause} string literal must be a float array '[...]' or '{{...}}'"),
+        })?;
+    parse_vector(inner, clause)
+}
+
 /// Read the comma-separated numbers of an `ARRAY[...]` literal.
 fn parse_vector(inner: &str, clause: &str) -> Result<Vec<f32>, SqlError> {
     if inner.trim().is_empty() {
@@ -184,9 +203,15 @@ fn parse_vector(inner: &str, clause: &str) -> Result<Vec<f32>, SqlError> {
         .split(',')
         .map(|part| {
             let text = part.trim();
-            text.parse::<f32>().map_err(|_| SqlError::Parse {
+            let value = text.parse::<f32>().map_err(|_| SqlError::Parse {
                 detail: format!("{clause} ARRAY element must be a number — found '{text}'"),
-            })
+            })?;
+            if !value.is_finite() {
+                return Err(SqlError::Parse {
+                    detail: format!("{clause} ARRAY element must be finite — found '{text}'"),
+                });
+            }
+            Ok(value)
         })
         .collect()
 }
@@ -328,5 +353,37 @@ mod tests {
             error.contains("RRF_K needs two or three numbers"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn rag_fusion_query_accepts_quoted_json_and_pg_array_literals() {
+        let json_toks = tokenize("GRAPH RAG FUSION ON c QUERY '[0.9, 0.1, 0.2]'");
+        let mut cursor = Cursor::new(&json_toks, "GRAPH RAG FUSION", 5);
+        let p = FusionParams::parse(&mut cursor, &RAG_FUSION_KEYWORDS)
+            .expect("quoted JSON array literal must parse");
+        assert_eq!(p.query_vector, Some(vec![0.9, 0.1, 0.2]));
+
+        let pg_toks = tokenize("GRAPH RAG FUSION ON c QUERY '{0.5, -0.25}'");
+        let mut cursor = Cursor::new(&pg_toks, "GRAPH RAG FUSION", 5);
+        let p = FusionParams::parse(&mut cursor, &RAG_FUSION_KEYWORDS)
+            .expect("quoted PG array literal must parse");
+        assert_eq!(p.query_vector, Some(vec![0.5, -0.25]));
+    }
+
+    #[test]
+    fn rag_fusion_query_rejects_invalid_or_non_finite_literals() {
+        for bad in [
+            "GRAPH RAG FUSION ON c QUERY 'not-an-array'",
+            "GRAPH RAG FUSION ON c QUERY '[]'",
+            "GRAPH RAG FUSION ON c QUERY '[0.1, NaN]'",
+            "GRAPH RAG FUSION ON c QUERY '{0.1, inf}'",
+        ] {
+            let toks = tokenize(bad);
+            let mut cursor = Cursor::new(&toks, "GRAPH RAG FUSION", 5);
+            assert!(
+                FusionParams::parse(&mut cursor, &RAG_FUSION_KEYWORDS).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 }

@@ -229,6 +229,7 @@ pub(crate) async fn enqueue_write(
                 response: routed
                     .unwrap_or_else(|| bare_ok_response(crate::types::RequestId::new(0))),
                 change_lsn: None,
+                wal_lsn: None,
             }));
         }
     };

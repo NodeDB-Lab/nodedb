@@ -308,6 +308,14 @@ pub trait SqlCatalog {
     fn mark_session_dependent(&self) {}
 }
 
+/// Metadata for a user-defined SQL function visible during planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserFunctionDef {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body_sql: String,
+}
+
 /// The error a catalog with no sequence state returns for every accessor.
 fn sequence_access_unavailable() -> crate::SqlError {
     crate::SqlError::ObjectNotInPrerequisiteState {

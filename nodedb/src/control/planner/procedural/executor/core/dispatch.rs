@@ -36,7 +36,9 @@ impl<'a> StatementExecutor<'a> {
         if let Some(field_name) = target_upper.strip_prefix("NEW.") {
             let effective = self.effective_bindings(bindings);
             let bound_expr = effective.substitute(&expr.sql);
-            let value = eval::evaluate_to_value(self.state, self.tenant_id, &bound_expr).await?;
+            let value =
+                eval::evaluate_to_value(self.state, self.database_id, self.tenant_id, &bound_expr)
+                    .await?;
             let mut guard = self.new_mutations.lock().unwrap_or_else(|p| p.into_inner());
             guard.insert(field_name.to_lowercase(), value);
             return Ok(());
@@ -53,7 +55,9 @@ impl<'a> StatementExecutor<'a> {
     ) -> crate::Result<()> {
         let effective = self.effective_bindings(bindings);
         let bound_expr = effective.substitute(&expr.sql);
-        let value = eval::evaluate_to_value(self.state, self.tenant_id, &bound_expr).await?;
+        let value =
+            eval::evaluate_to_value(self.state, self.database_id, self.tenant_id, &bound_expr)
+                .await?;
         let mut guard = self.out_values.lock().unwrap_or_else(|p| p.into_inner());
         guard.insert("__return".to_string(), value);
         Ok(())

@@ -299,7 +299,12 @@ fn install_async_proposer(
                             e
                         }
                     })
-                    .map(|applied| applied.payload);
+                    .map(|applied| {
+                        crate::control::wal_replication::AppliedOutput {
+                            payload: applied.payload,
+                            wal_lsn: applied.wal_lsn,
+                        }
+                    });
                     let applied = applied?;
                     // A write to a vShard homing a permission-tree source is
                     // acknowledged only once every lease holder covers it, or its

@@ -163,7 +163,7 @@ pub(crate) async fn propose_replicated_entry(
     if let Some(response) =
         crate::control::planner::calvin::sequence_replicated_graph_write(state, &entry).await?
     {
-        return Ok(response.payload.to_vec());
+        return Ok(super::types::AppliedOutput::new(response.payload.to_vec()));
     }
     // The write's commit instant. Stamped once, before the first propose, so
     // every re-proposal and every replica's apply carries the same value.
