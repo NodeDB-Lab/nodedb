@@ -537,6 +537,15 @@ CREATE COLLECTION locations (
 ALTER TABLE orders ADD COLUMN priority INT;
 ```
 
+`DROP COLUMN` and `RENAME COLUMN` apply to strict document collections. Both answer SQLSTATE `2BP01` while a stored rule names the column, and the error names the rule. Stored rules are:
+
+- indexes, constraints, generated columns, field definitions, type guards and events
+- `BALANCED` and period lock declarations, and materialized sums
+- redaction policies, row-level security policies and permission trees
+- materialized views, change stream compaction keys and triggers
+
+No statement removes a `BALANCED` declaration or a materialized sum, so a column either one names stays. Dropping a `SERIAL` column also drops its sequence.
+
 ### Constraints
 
 Add and remove `CHECK` constraints with `ALTER COLLECTION`:

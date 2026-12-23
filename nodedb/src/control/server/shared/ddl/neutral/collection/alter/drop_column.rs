@@ -5,8 +5,8 @@
 //!
 //! The result type is the protocol-neutral [`DdlResult`] / [`DdlError`]. The
 //! dropped-column bookkeeping (`dropped_columns` push + version bump),
-//! primary-key guard, persist, and audit run here, and the command tag is
-//! `ALTER COLLECTION`.
+//! primary-key guard, dependent guard, persist, and audit run here, and the
+//! command tag is `ALTER COLLECTION`.
 
 use nodedb_types::DatabaseId;
 
@@ -15,6 +15,9 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
 
+use super::column_dependents::{
+    ColumnChange, ColumnOperation, owned_sequence_drop_entries, refuse_if_column_has_dependents,
+};
 use super::strict_schema::{
     load_strict_collection, persist_schema_change_with, remove_field, write_schema_back,
 };
@@ -52,6 +55,18 @@ pub(super) async fn alter_collection_drop_column(
         ));
     }
 
+    let change = ColumnChange {
+        database_id,
+        tenant_id: tenant_id.as_u64(),
+        coll: &coll,
+        schema: &schema,
+        column: column_name,
+        operation: ColumnOperation::Drop,
+    };
+    refuse_if_column_has_dependents(state, &change)?;
+    // A `SERIAL` column takes its sequence with it.
+    let sequence_drops = owned_sequence_drop_entries(state, &change)?;
+
     let dropped_def = schema.columns.remove(idx);
     let new_version = schema.version.saturating_add(1);
     schema
@@ -69,8 +84,9 @@ pub(super) async fn alter_collection_drop_column(
     // The embedding-model row is keyed by column name and outlives the column
     // otherwise. A re-added column then inherits the old dimensions and
     // `strict_dimensions`.
-    let companions =
+    let mut companions =
         vector_model_drop_entries(state, database_id, tenant_id.as_u64(), name, column_name)?;
+    companions.extend(sequence_drops);
     persist_schema_change_with(state, &updated, companions).await?;
 
     state.audit_record(

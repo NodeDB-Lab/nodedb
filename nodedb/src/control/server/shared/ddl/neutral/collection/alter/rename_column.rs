@@ -4,8 +4,8 @@
 //! column in a strict-document collection's schema.
 //!
 //! The result type is the protocol-neutral [`DdlResult`] / [`DdlError`]. The
-//! duplicate-name guard, positional rename + version bump, persist, and
-//! audit run here, and the command tag is `ALTER COLLECTION`.
+//! duplicate-name guard, dependent guard, positional rename + version bump,
+//! persist, and audit run here, and the command tag is `ALTER COLLECTION`.
 
 use nodedb_types::DatabaseId;
 
@@ -14,6 +14,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
 
+use super::column_dependents::{ColumnChange, ColumnOperation, refuse_if_column_has_dependents};
 use super::strict_schema::{
     load_strict_collection, persist_schema_change_with, rename_field, write_schema_back,
 };
@@ -84,16 +85,17 @@ pub(super) async fn alter_collection_rename_column(
         .iter()
         .filter(|c| c.primary_key)
         .position(|c| c.name.eq_ignore_ascii_case(old_name));
-    let col = schema
+    let index = schema
         .columns
-        .iter_mut()
-        .find(|c| c.name.eq_ignore_ascii_case(old_name))
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(old_name))
         .ok_or_else(|| {
             err(
                 "42703",
                 format!("column '{old_name}' does not exist on '{name}'"),
             )
         })?;
+    let col = &schema.columns[index];
     // Writes, point reads and the stored row keys bind the declared key name
     // (or, with no declared key, the fixed `_rowid` name), which a column
     // rename does not carry along. Renaming the key column back to that
@@ -118,12 +120,27 @@ pub(super) async fn alter_collection_rename_column(
             format!("column name '{new_name}' is reserved for the primary key of '{name}'"),
         ));
     }
+    // A repair rename gives the key column back the name its writes and rules
+    // bind, so it detaches nothing. Every other rename is guarded.
+    if restored.is_none() {
+        refuse_if_column_has_dependents(
+            state,
+            &ColumnChange {
+                database_id,
+                tenant_id: tenant_id.as_u64(),
+                coll: &coll,
+                schema: &schema,
+                column: old_name,
+                operation: ColumnOperation::Rename,
+            },
+        )?;
+    }
     // A repair rename matches case-insensitively, but the duplicate-name
     // guard above and every later lookup compare by the canonical spelling.
     // Store that spelling, not whatever case the caller typed, so a second
     // repair rename does not fail the duplicate check against itself.
-    col.name = restored.unwrap_or_else(|| new_name.to_string());
-    let canonical = col.name.clone();
+    let canonical = restored.unwrap_or_else(|| new_name.to_string());
+    schema.columns[index].name = canonical.clone();
     schema.version = schema.version.saturating_add(1);
 
     let mut updated = coll;
