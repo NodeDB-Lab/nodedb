@@ -38,6 +38,24 @@ fn marker(wal: &WalManager, key: u64, log_index: u64, changes: &MarkerChanges) -
         .expect("append marker")
 }
 
+/// An encoded redo record that names `row_changes`.
+fn redo_naming(row_changes: Vec<RedoRowChange>) -> Vec<u8> {
+    crate::wal::RedoRecord {
+        version: 1,
+        ops: Vec::new(),
+        calvin_stamp: None,
+        cross_shard_applied: None,
+        row_sources: Vec::new(),
+        publishes: Vec::new(),
+        row_changes,
+        user_roles: Vec::new(),
+        sum_targets: Vec::new(),
+        pins: Default::default(),
+    }
+    .to_bytes()
+    .expect("encode redo")
+}
+
 fn forward(wal: &WalManager, key: u64) -> Lsn {
     wal.appender(key)
         .with_event_source(crate::event::EventSource::User)
@@ -110,20 +128,7 @@ fn boot_keeps_a_cancelled_forward_with_parts_and_reads_redo_rows() {
         .expect("abort");
 
     let redo_marker = marker(&wal, 0xF, 21, &MarkerChanges::OfRedo);
-    let redo = crate::wal::RedoRecord {
-        version: 1,
-        ops: Vec::new(),
-        calvin_stamp: None,
-        cross_shard_applied: None,
-        row_sources: Vec::new(),
-        publishes: Vec::new(),
-        row_changes: vec![row("r1"), row("r2")],
-        user_roles: Vec::new(),
-        sum_targets: Vec::new(),
-        pins: Default::default(),
-    }
-    .to_bytes()
-    .expect("encode redo");
+    let redo = redo_naming(vec![row("r1"), row("r2")]);
     wal.appender(0xF)
         .with_event_source(crate::event::EventSource::User)
         .append_transaction_redo_bytes(TENANT, VSHARD, DB, &redo)
@@ -143,13 +148,44 @@ fn boot_keeps_a_cancelled_forward_with_parts_and_reads_redo_rows() {
     assert_eq!(redo_changes.rows, vec![row("r1"), row("r2")]);
 }
 
+/// Append a redo of proposal `key` and one group record that continues it.
+/// Returns the redo's LSN.
+fn redo_with_continuation(wal: &WalManager, key: u64) -> Lsn {
+    let appender = wal
+        .appender(key)
+        .with_event_source(crate::event::EventSource::User);
+    let origin = appender
+        .append_transaction_redo_bytes(TENANT, VSHARD, DB, &redo_naming(vec![row("r")]))
+        .expect("append redo");
+    appender
+        .append_write_group(
+            TENANT,
+            VSHARD,
+            DB,
+            &WriteGroupRecord {
+                schemas: Vec::new(),
+                group: crate::wal::WriteGroup::continuing(origin.as_u64(), 1),
+                ops: Vec::new(),
+                redo: None,
+            },
+        )
+        .expect("append continuation");
+    origin
+}
+
+/// A crash between the two cancels of a refusal leaves the group record of a
+/// cancelled redo. Boot starts, publishes nothing for it, and keeps the
+/// entries around it.
 #[test]
-fn boot_skips_of_redo_marker_when_redo_record_is_missing() {
+fn boot_skips_a_redo_whose_refusal_a_crash_cut() {
     let dir = tempfile::tempdir().expect("tempdir");
     let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("wal");
 
     marker(&wal, 0x10, 30, &MarkerChanges::OfRedo);
-    forward(&wal, 0x10);
+    let refused = redo_with_continuation(&wal, 0x10);
+    wal.appender(0x10)
+        .append_write_aborted(TENANT, VSHARD, DB, refused)
+        .expect("abort");
     marker(&wal, 0x11, 31, &MarkerChanges::Rows(vec![row("kept")]));
     forward(&wal, 0x11);
     wal.sync().expect("sync");
@@ -157,11 +193,34 @@ fn boot_skips_of_redo_marker_when_redo_record_is_missing() {
     let entries = UnjournaledEntries::new();
     let kept = entries
         .recover(&wal.replay().expect("replay"), wal.floor_holds())
-        .expect("missing redo must not abort boot recovery");
+        .expect("a cut refusal does not stop boot");
     assert_eq!(kept, 1);
     assert_eq!(entries.take_recovered(4, 30), None);
     assert_eq!(
         entries.take_recovered(4, 31).expect("valid entry").rows,
         vec![row("kept")]
     );
+}
+
+/// A redo record that is absent with no cancel of it is a damaged WAL. Boot
+/// stops, also when the WAL cancels another write.
+#[test]
+fn boot_refuses_a_marker_whose_redo_record_the_wal_lost() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("wal");
+
+    marker(&wal, 0x10, 30, &MarkerChanges::OfRedo);
+    let lost = redo_with_continuation(&wal, 0x10);
+    let other = forward(&wal, 0x12);
+    wal.appender(0x12)
+        .append_write_aborted(TENANT, VSHARD, DB, other)
+        .expect("abort");
+    wal.sync().expect("sync");
+
+    let mut records = wal.replay().expect("replay");
+    records.retain(|record| record.header.lsn != lost.as_u64());
+    let error = UnjournaledEntries::new()
+        .recover(&records, wal.floor_holds())
+        .expect_err("a lost redo record stops boot");
+    assert!(error.to_string().contains("0x10"), "{error}");
 }
