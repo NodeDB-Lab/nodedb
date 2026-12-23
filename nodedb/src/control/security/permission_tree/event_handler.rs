@@ -102,6 +102,8 @@ fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
             }
         }
         crate::event::types::WriteOp::Delete => {
+            let [resource_column, grantee_column, ..] = GRANT_ROW_COLUMNS;
+            let [child_column, _] = EDGE_ROW_COLUMNS;
             let old_val = event.old_value.as_ref().and_then(|b| {
                 crate::data::executor::response_codec::decode_body_plain_json(b).ok()
             });
@@ -109,15 +111,15 @@ fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
             if is_permission_table
                 && let Some(ref val) = old_val
                 && let (Some(resource_id), Some(grantee)) = (
-                    val.get("resource_id").and_then(|v| v.as_str()),
-                    val.get("grantee").and_then(|v| v.as_str()),
+                    val.get(resource_column).and_then(|v| v.as_str()),
+                    val.get(grantee_column).and_then(|v| v.as_str()),
                 )
             {
                 invalidation::on_grant_delete(cache, scope, resource_id, grantee);
             }
             if is_resource_graph
                 && let Some(ref val) = old_val
-                && let Some(child_id) = val.get("id").and_then(|v| v.as_str())
+                && let Some(child_id) = val.get(child_column).and_then(|v| v.as_str())
             {
                 invalidation::on_edge_delete(cache, scope, child_id);
             }
@@ -136,19 +138,37 @@ fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
     );
 }
 
+/// The columns a governed collection's row holds its edge in: the resource,
+/// then its parent.
+pub const EDGE_ROW_COLUMNS: [&str; 2] = ["id", "parent_id"];
+
+/// The columns a permission table's row holds a grant in: the resource, the
+/// grantee, the level and the inheritance flag.
+pub const GRANT_ROW_COLUMNS: [&str; 4] = ["resource_id", "grantee", "level", "inherited"];
+
 /// Extract a `(child_id, parent_id)` edge from a governed collection's row.
 pub(super) fn extract_edge(val: &serde_json::Value) -> Option<(&str, &str)> {
-    Some((val.get("id")?.as_str()?, val.get("parent_id")?.as_str()?))
+    let [child_column, parent_column] = EDGE_ROW_COLUMNS;
+    Some((
+        val.get(child_column)?.as_str()?,
+        val.get(parent_column)?.as_str()?,
+    ))
 }
 
 /// Extract a PermissionGrant from a JSON value (permission table row).
 pub(super) fn extract_grant(val: &serde_json::Value) -> Option<PermissionGrant> {
+    let [
+        resource_column,
+        grantee_column,
+        level_column,
+        inherited_column,
+    ] = GRANT_ROW_COLUMNS;
     Some(PermissionGrant {
-        resource_id: val.get("resource_id")?.as_str()?.to_owned(),
-        grantee: val.get("grantee")?.as_str()?.to_owned(),
-        level: val.get("level")?.as_str()?.to_owned(),
+        resource_id: val.get(resource_column)?.as_str()?.to_owned(),
+        grantee: val.get(grantee_column)?.as_str()?.to_owned(),
+        level: val.get(level_column)?.as_str()?.to_owned(),
         inherited: val
-            .get("inherited")
+            .get(inherited_column)
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
     })
