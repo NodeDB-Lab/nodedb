@@ -16,6 +16,10 @@
 //!   group parts that carry its rows, so it counts as applied;
 //! - no marker of the key withholds its events: a refusal that kept its
 //!   records publishes nothing;
+//! - for a marker whose redo record names its rows, a record of the key other
+//!   than `ProposalApplied` survives. A snapshot install appends that record
+//!   for each entry it covers, a refused one too, and the snapshot carries the
+//!   entry's effect;
 //! - its `TransactionRedo` record was not cancelled. A crash in the middle of
 //!   a refusal leaves group records of a cancelled redo, and that write
 //!   publishes nothing.
@@ -62,6 +66,9 @@ struct WalScan {
     marked: HashMap<u64, MarkedRows>,
     withheld: HashSet<u64>,
     applied: HashSet<u64>,
+    /// The keys a `ProposalApplied` record names. A write that journals no
+    /// row of its own and a snapshot install both append one.
+    named_applied: HashSet<u64>,
     chunk_lsns: HashSet<u64>,
     /// The position in the records of each key's last `TransactionRedo`
     /// record.
@@ -77,6 +84,9 @@ impl WalScan {
                 Some(RecordType::ChangePosition) => scan.note_marker(record)?,
                 // An abort marker is no effect of its write.
                 Some(RecordType::WriteAborted) => {}
+                Some(RecordType::ProposalApplied) if key != 0 => {
+                    scan.named_applied.insert(key);
+                }
                 Some(RecordType::RedoChunk) => {
                     scan.chunk_lsns.insert(record.header.lsn);
                     if key != 0 {
@@ -151,7 +161,9 @@ impl UnjournaledEntries {
         }
         let mut kept = 0usize;
         for (key, marked) in scan.marked {
-            if !scan.applied.contains(&key) || scan.withheld.contains(&key) {
+            let applied = scan.applied.contains(&key)
+                || matches!(marked.tail, MarkedTail::Rows(_)) && scan.named_applied.contains(&key);
+            if !applied || scan.withheld.contains(&key) {
                 continue;
             }
             let rows = match marked.tail {
@@ -159,7 +171,14 @@ impl UnjournaledEntries {
                 MarkedTail::OfRedo => {
                     match redo_rows(records, &scan.redo_records, key, marked.lsn)? {
                         Some(rows) => rows,
-                        None => continue,
+                        None => {
+                            tracing::info!(
+                                proposal_key = key,
+                                marker_lsn = marked.lsn,
+                                "a crash cut the refusal of this redo; its change events are not staged"
+                            );
+                            continue;
+                        }
                     }
                 }
             };
