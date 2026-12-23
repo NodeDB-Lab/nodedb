@@ -140,6 +140,7 @@ pub async fn dispatch_alter_collection(
             target_column_type,
             source_collection,
             join_column,
+            target_join_column,
             value_expr,
         } => {
             super::materialized_sum::add_materialized_sum(
@@ -152,6 +153,7 @@ pub async fn dispatch_alter_collection(
                     target_column_type,
                     source_collection,
                     join_column,
+                    target_join_column,
                     value_expr,
                 },
             )

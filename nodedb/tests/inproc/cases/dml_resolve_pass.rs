@@ -171,14 +171,14 @@ async fn autocommit_update_from_join_on_a_sum_source_folds_the_balance() {
     server
         .exec(&format!(
             "CREATE COLLECTION {SUM_SOURCE} (\
-                id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+                id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')"
         ))
         .await
         .unwrap();
     server
         .exec(&format!(
-            "ALTER COLLECTION {SUM_TARGET} ADD COLUMN balance TEXT \
+            "ALTER COLLECTION {SUM_TARGET} ADD COLUMN balance DECIMAL \
              MATERIALIZED_SUM SOURCE {SUM_SOURCE} \
              ON {SUM_SOURCE}.account_id = {SUM_TARGET}.id \
              VALUE {SUM_SOURCE}.amount"
@@ -189,7 +189,7 @@ async fn autocommit_update_from_join_on_a_sum_source_folds_the_balance() {
     server
         .exec(&format!(
             "CREATE COLLECTION {JOIN_SOURCE} (\
-                id TEXT PRIMARY KEY, entry_id TEXT, new_amount TEXT) \
+                id TEXT PRIMARY KEY, entry_id TEXT, new_amount DECIMAL) \
              WITH (engine='document_strict')"
         ))
         .await

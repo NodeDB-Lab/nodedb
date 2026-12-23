@@ -193,11 +193,11 @@ async fn a_spent_hard_quota_refuses_a_pgwire_calvin_write() {
              WITH (engine='document_strict')"
         ),
         format!(
-            "CREATE COLLECTION {POSTINGS} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+            "CREATE COLLECTION {POSTINGS} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')"
         ),
         format!(
-            "ALTER COLLECTION {ACCOUNTS} ADD COLUMN balance TEXT \
+            "ALTER COLLECTION {ACCOUNTS} ADD COLUMN balance DECIMAL \
              MATERIALIZED_SUM SOURCE {POSTINGS} \
              ON {POSTINGS}.account_id = {ACCOUNTS}.id VALUE {POSTINGS}.amount"
         ),

@@ -498,6 +498,7 @@ mod tests {
                         target_column_type,
                         source_collection,
                         join_column,
+                        target_join_column,
                         value_expr,
                     } => {
                         assert_eq!(target_collection, "accounts");
@@ -505,6 +506,7 @@ mod tests {
                         assert_eq!(target_column_type, "DECIMAL");
                         assert_eq!(source_collection, "orders");
                         assert_eq!(join_column, "account_id");
+                        assert_eq!(target_join_column, "id");
                         assert_eq!(value_expr, "amount");
                     }
                     other => panic!("expected AddMaterializedSum, got {other:?}"),

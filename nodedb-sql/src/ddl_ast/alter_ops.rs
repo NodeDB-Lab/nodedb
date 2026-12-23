@@ -54,6 +54,8 @@ pub enum AlterCollectionOp {
         source_collection: String,
         /// Join column on the source side (lowercased).
         join_column: String,
+        /// Column the `ON` clause names on the target side (lowercased).
+        target_join_column: String,
         /// Value expression (column name or qualified `source.column`, lowercased).
         value_expr: String,
     },

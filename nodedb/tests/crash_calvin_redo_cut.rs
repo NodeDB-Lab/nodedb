@@ -114,13 +114,13 @@ async fn a_calvin_install_cut_after_its_write_set_is_stored_applies_once() {
         .await;
     }
     h.exec(&format!(
-        "CREATE COLLECTION {source} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+        "CREATE COLLECTION {source} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
          WITH (engine='document_strict')"
     ))
     .await;
     for target in [&local, &remote] {
         h.exec(&format!(
-            "ALTER COLLECTION {target} ADD COLUMN balance TEXT \
+            "ALTER COLLECTION {target} ADD COLUMN balance DECIMAL \
              MATERIALIZED_SUM SOURCE {source} \
              ON {source}.account_id = {target}.id VALUE {source}.amount"
         ))

@@ -69,14 +69,14 @@ pub(super) async fn declare_binding(cluster: &TestCluster) {
         .expect("create the target collection");
     cluster
         .exec_ddl_on_any_leader(&format!(
-            "CREATE COLLECTION {SOURCE} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+            "CREATE COLLECTION {SOURCE} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')"
         ))
         .await
         .expect("create the source collection");
     cluster
         .exec_ddl_on_any_leader(&format!(
-            "ALTER COLLECTION {TARGET} ADD COLUMN balance TEXT \
+            "ALTER COLLECTION {TARGET} ADD COLUMN balance DECIMAL \
              MATERIALIZED_SUM SOURCE {SOURCE} \
              ON {SOURCE}.account_id = {TARGET}.id VALUE {SOURCE}.amount"
         ))

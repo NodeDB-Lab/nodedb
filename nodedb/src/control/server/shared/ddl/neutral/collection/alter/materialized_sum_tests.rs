@@ -100,7 +100,6 @@ fn longer_chain_is_rejected_at_every_extension_point() {
 
 #[test]
 fn validate_sum_collection_allows_documents_and_refuses_other_engines() {
-    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
     use nodedb_types::{PrimaryEngine, VectorPrimaryConfig};
 
     for role in ["source", "target"] {
@@ -162,4 +161,139 @@ fn validate_sum_collection_allows_documents_and_refuses_other_engines() {
             "0A000"
         );
     }
+}
+
+fn strict(name: &str, columns: Vec<ColumnDef>) -> StoredCollection {
+    let mut coll = StoredCollection::new(1, name, "owner");
+    coll.collection_type = CollectionType::strict(StrictSchema::new(columns).expect("schema"));
+    coll
+}
+
+fn keyed_accounts() -> StoredCollection {
+    strict(
+        "accounts",
+        vec![
+            ColumnDef::required("code", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("acct", ColumnType::String),
+        ],
+    )
+}
+
+fn schemaless(name: &str, key: Option<&str>, fields: &[(&str, &str)]) -> StoredCollection {
+    let mut coll = StoredCollection::new(1, name, "owner");
+    coll.declared_primary_key = key.into_iter().map(str::to_string).collect();
+    coll.fields = fields
+        .iter()
+        .map(|(name, declared)| (name.to_string(), declared.to_string()))
+        .collect();
+    coll
+}
+
+#[test]
+fn join_target_must_be_the_row_key() {
+    for (target, key, other) in [
+        (keyed_accounts(), "code", "acct"),
+        (schemaless("accounts", Some("code"), &[]), "code", "id"),
+        (schemaless("accounts", None, &[]), "id", "name"),
+    ] {
+        assert!(validate_join_target(&target, "entries", key).is_ok());
+        let error = validate_join_target(&target, "entries", other).expect_err("not the key");
+        assert_eq!(error.sqlstate, "0A000");
+        assert!(
+            error.message.contains(&format!("accounts.{other}"))
+                && error.message.contains(&format!("the row key is '{key}'")),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn join_target_of_a_strict_collection_with_no_declared_key_is_refused() {
+    let target = strict(
+        "accounts",
+        vec![
+            ColumnDef::required("_rowid", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("id", ColumnType::String),
+        ],
+    );
+    for column in ["id", "_rowid"] {
+        let error = validate_join_target(&target, "entries", column).expect_err(column);
+        assert_eq!(error.sqlstate, "0A000");
+        assert!(
+            error.message.contains("has no declared PRIMARY KEY"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn strict_total_column_must_be_decimal() {
+    let target = keyed_accounts();
+    for declared in ["DECIMAL", "NUMERIC(18,2)", "DECIMAL DEFAULT 0"] {
+        assert!(
+            validate_total_column_type(&target, "balance", declared).is_ok(),
+            "{declared}"
+        );
+    }
+    for declared in ["BOOL", "TEXT", "INT", "BIGINT", "FLOAT"] {
+        let error = validate_total_column_type(&target, "balance", declared).expect_err(declared);
+        assert_eq!(error.sqlstate, "42804", "{declared}");
+    }
+    let untyped_target = schemaless("accounts", None, &[]);
+    assert!(validate_total_column_type(&untyped_target, "balance", "TEXT").is_ok());
+}
+
+#[test]
+fn strict_source_declares_the_join_column_and_a_numeric_value() {
+    let source = strict(
+        "entries",
+        vec![
+            ColumnDef::required("id", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("acct", ColumnType::String),
+            ColumnDef::nullable("amount", ColumnType::Decimal(None)),
+            ColumnDef::nullable("qty", ColumnType::Int64),
+            ColumnDef::nullable("rate", ColumnType::Float64),
+            ColumnDef::nullable("memo", ColumnType::String),
+            ColumnDef::nullable("flag", ColumnType::Bool),
+        ],
+    );
+    let check = |join: &str, value: &str| {
+        validate_source_columns(&source, join, &SqlExpr::Column(value.to_string()))
+    };
+    for value in ["amount", "qty", "rate"] {
+        assert!(check("acct", value).is_ok(), "{value}");
+    }
+    for (join, value) in [("acctx", "amount"), ("acct", "amuont")] {
+        let error = check(join, value).expect_err("an undeclared column");
+        assert_eq!(error.sqlstate, "42703", "{join} {value}");
+    }
+    for value in ["memo", "flag", "id"] {
+        let error = check("acct", value).expect_err(value);
+        assert_eq!(error.sqlstate, "42804", "{value}");
+    }
+}
+
+#[test]
+fn schemaless_source_checks_the_value_columns_it_declares() {
+    let source = schemaless(
+        "entries",
+        None,
+        &[
+            ("amount", "DECIMAL(18,2) NOT NULL"),
+            ("memo", "TEXT"),
+            ("loose", "any"),
+            ("rate", "FLOAT(10)"),
+            ("qty", "int"),
+        ],
+    );
+    let check =
+        |value: &str| validate_source_columns(&source, "acct", &SqlExpr::Column(value.to_string()));
+    // `amuont` is undeclared: a schemaless row can carry it.
+    for value in ["amount", "loose", "rate", "qty", "amuont"] {
+        assert!(check(value).is_ok(), "{value}");
+    }
+    let error = check("memo").expect_err("a TEXT value column");
+    assert_eq!(error.sqlstate, "42804");
 }
