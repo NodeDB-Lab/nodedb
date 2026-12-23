@@ -188,26 +188,36 @@ async fn concurrent_create_user_same_name_serializes_without_wasting_ids() {
     cluster.shutdown().await;
 }
 
-/// DROP TENANT can commit between the start of CREATE USER and its plan.
+/// A real `DROP TENANT` commits between the start of CREATE USER and its
+/// plan. The plan sees the tenant gone and refuses, so no user is left in a
+/// dropped tenant.
 #[cfg(feature = "failpoints")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn create_user_refuses_a_tenant_dropped_after_the_statement_started() {
-    use crate::control::security::catalog::StoredTenant;
+    use crate::control::server::shared::ddl::neutral::tenant::{create_tenant, drop_tenant};
     use crate::fail_point::{FailAction, FailGuard};
     use std::time::Duration;
 
     let cluster = crate::control::cluster::test_one_node::boot().await;
     let state = Arc::clone(&cluster.state);
+    let superuser = AuthenticatedIdentity::new_internal_service(
+        1,
+        "nodedb",
+        TenantId::new(1),
+        vec![Role::Superuser],
+        true,
+        None,
+        DatabaseSet::All,
+    );
+    create_tenant(&state, &superuser, &["CREATE", "TENANT", "acme"])
+        .await
+        .expect("create tenant");
     let catalog = state.credentials.catalog();
-    catalog
-        .put_tenant(&StoredTenant {
-            tenant_id: 7,
-            name: "acme".into(),
-            created_at: 0,
-            is_active: true,
-            admin_username: "acme_admin".into(),
-        })
-        .expect("seed tenant");
+    let tid = catalog
+        .find_tenant_by_name("acme")
+        .expect("read tenant")
+        .expect("tenant exists")
+        .tenant_id;
 
     let _pause = FailGuard::install(
         "user::create::before_batch",
@@ -217,11 +227,14 @@ async fn create_user_refuses_a_tenant_dropped_after_the_statement_started() {
         let state = Arc::clone(&state);
         let pw = test_password(2);
         tokio::spawn(async move {
-            create_user(&state, &tenant_admin(7), "late_u", &pw, None, None, false).await
+            create_user(&state, &tenant_admin(tid), "late_u", &pw, None, None, false).await
         })
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
-    catalog.delete_tenant(7).expect("drop tenant");
+    drop_tenant(&state, &superuser, &["DROP", "TENANT", "acme"])
+        .await
+        .expect("drop tenant");
+    assert!(!creator.is_finished(), "the drop committed before the plan");
 
     let err = creator
         .await
@@ -230,4 +243,51 @@ async fn create_user_refuses_a_tenant_dropped_after_the_statement_started() {
     assert_eq!(err.sqlstate, "42704");
     assert!(catalog.get_user("late_u").expect("read user").is_none());
     cluster.shutdown().await;
+}
+
+/// CREATE USER hashes its password before it asks for the DDL preparation
+/// lock, so no other DDL waits for the hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_user_hashes_before_the_ddl_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::control::metadata_proposer::ddl_prepare::LOCK_REQUESTS;
+    use crate::control::metadata_proposer::lock_ddl_preparation_async;
+    use crate::control::security::credential::ARGON2_HASHES;
+
+    let cluster = crate::control::cluster::test_one_node::boot().await;
+    let state = Arc::clone(&cluster.state);
+    let superuser = AuthenticatedIdentity::new_internal_service(
+        1,
+        "nodedb",
+        TenantId::new(1),
+        vec![Role::Superuser],
+        true,
+        None,
+        DatabaseSet::All,
+    );
+    let before = ARGON2_HASHES.load(Ordering::SeqCst);
+    let requests = Arc::new(AtomicUsize::new(0));
+
+    let guard = lock_ddl_preparation_async(&state).await;
+    let creator = {
+        let state = Arc::clone(&state);
+        let pw = test_password(3);
+        tokio::spawn(LOCK_REQUESTS.scope(Arc::clone(&requests), async move {
+            create_user(&state, &superuser, "hash_u", &pw, None, None, false).await
+        }))
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while requests.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let asked = requests.load(Ordering::SeqCst);
+    let hashed_before_the_lock = ARGON2_HASHES.load(Ordering::SeqCst) - before;
+    drop(guard);
+    creator.await.expect("creator task").expect("create user");
+    cluster.shutdown().await;
+
+    assert_eq!(asked, 1, "the statement asked for the lock");
+    assert_eq!(hashed_before_the_lock, 1, "the hash ran before the lock");
 }

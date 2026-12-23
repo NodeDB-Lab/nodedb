@@ -3,8 +3,10 @@
 //! Protocol-neutral `CREATE USER` DDL handler.
 //!
 //! The tenant-admin gate, IF NOT EXISTS short-circuit, tenant-selector
-//! resolution, `prepare_user`, catalog propose, the post-apply role check,
+//! resolution, the password hash, catalog propose, the post-apply role check,
 //! and `audit_record` run here. The result is [`DdlResult`] / [`DdlError`].
+
+use std::sync::Arc;
 
 use nodedb_sql::ddl_ast::TenantSelector;
 
@@ -90,6 +92,23 @@ pub async fn create_user(
     let tenant_recorded =
         super::super::role_checks::tenant_recorded(state.credentials.catalog(), pre_tenant_id)
             .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?;
+
+    // Build the `StoredUser` locally (hash + salt). Followers cannot
+    // reproduce the random salt, so this step MUST happen on the proposer
+    // node. Argon2 is CPU-bound: it runs off the async worker and before the
+    // DDL preparation lock, so no other DDL waits for it. The plan only
+    // allocates the user id.
+    let credentials = Arc::clone(&state.credentials);
+    let (name, secret, roles) = (
+        username.to_string(),
+        password.to_string(),
+        vec![role.clone()],
+    );
+    let hashed =
+        tokio::task::spawn_blocking(move || credentials.hash_new_user(&name, &secret, roles))
+            .await
+            .map_err(|e| DdlError::internal(format!("password hashing task failed: {e}")))?
+            .map_err(|e| DdlError::new("42710", e.to_string()))?;
     crate::fail_point!("user::create::before_batch");
 
     let mut deferred_err: Option<DdlError> = None;
@@ -98,9 +117,9 @@ pub async fn create_user(
     let mut observed: Option<CreateGuard> = None;
 
     // Re-check tenant resolution, username uniqueness, and role validity, then
-    // allocate/hash via `prepare_new_user` and propose `PutUser` under the
-    // serialized DDL preparation lock and cluster lease so concurrent CREATE
-    // USER or DROP TENANT requests cannot collide or waste user IDs.
+    // allocate the user id and propose `PutUser` under the serialized DDL
+    // preparation lock and cluster lease so concurrent CREATE USER or DROP
+    // TENANT requests cannot collide or waste user IDs.
     let batch = propose_catalog_batch_async(state, |catalog| {
         let tenant_id = if let Some(selector) = tenant {
             match resolve_tenant_selector_in(catalog, selector) {
@@ -150,15 +169,7 @@ pub async fn create_user(
             }
         }
 
-        // Build the full `StoredUser` locally (hash + salt + user_id).
-        // Followers cannot reproduce the random salt, so this step MUST happen
-        // on the proposer node.
-        let stored = match state.credentials.prepare_new_user(
-            username,
-            password,
-            tenant_id,
-            vec![role.clone()],
-        ) {
+        let stored = match state.credentials.allocate_new_user(hashed, tenant_id) {
             Ok(stored) => stored,
             Err(err) => {
                 deferred_err = Some(DdlError::new("42710", err.to_string()));

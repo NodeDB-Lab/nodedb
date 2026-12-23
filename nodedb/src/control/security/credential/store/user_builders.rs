@@ -20,6 +20,11 @@ use super::super::hash::{
 use super::super::record::superuser_since_after;
 use super::core::{CredentialStore, PasswordPrincipal, read_lock, validate_password_assignment};
 
+/// A new password user whose password is hashed and who has no user id or
+/// tenant yet. Only [`CredentialStore::allocate_new_user`] turns it into a
+/// record, so a record with user id 0 never reaches a catalog entry.
+pub struct HashedNewUser(StoredUser);
+
 impl CredentialStore {
     /// The committed record of active user `username`.
     pub fn stored_user(&self, username: &str) -> Option<StoredUser> {
@@ -39,19 +44,32 @@ impl CredentialStore {
         tenant_id: TenantId,
         roles: Vec<Role>,
     ) -> crate::Result<StoredUser> {
+        let hashed = self.hash_new_user(username, password, roles)?;
+        self.allocate_new_user(hashed, tenant_id)
+    }
+
+    /// The first half of [`Self::prepare_new_user`]: hash the password
+    /// (Argon2 + SCRAM salt) and build the record, with no user id and no
+    /// tenant. Argon2 is CPU-bound, so a caller runs this before it takes
+    /// the DDL preparation lock.
+    pub fn hash_new_user(
+        &self,
+        username: &str,
+        password: &str,
+        roles: Vec<Role>,
+    ) -> crate::Result<HashedNewUser> {
         validate_password_assignment(password, PasswordPrincipal::New)?;
 
         let salt = generate_scram_salt()?;
         let scram_salted_password = compute_scram_salted_password(password, &salt);
         let password_hash = hash_password_argon2(password, &self.argon2_config)?;
-        let user_id = self.alloc_user_id()?;
         let is_superuser = roles.contains(&Role::Superuser);
         let now = now_secs();
 
-        Ok(StoredUser {
-            user_id,
+        Ok(HashedNewUser(StoredUser {
+            user_id: 0,
             username: username.to_string(),
-            tenant_id: tenant_id.as_u64(),
+            tenant_id: 0,
             password_hash,
             scram_salt: salt,
             scram_salted_password,
@@ -67,7 +85,21 @@ impl CredentialStore {
             default_database_id: 0,
             accessible_databases: vec![],
             superuser_since: superuser_since_after(false, is_superuser, 0, now),
-        })
+        }))
+    }
+
+    /// The second half of [`Self::prepare_new_user`]: the record of `hashed`
+    /// in tenant `tenant_id`, with a newly allocated user id. The caller has
+    /// checked the name is free.
+    pub fn allocate_new_user(
+        &self,
+        hashed: HashedNewUser,
+        tenant_id: TenantId,
+    ) -> crate::Result<StoredUser> {
+        let HashedNewUser(mut stored) = hashed;
+        stored.user_id = self.alloc_user_id()?;
+        stored.tenant_id = tenant_id.as_u64();
+        Ok(stored)
     }
 
     /// Build a new service account. It authenticates by API key only, so it
