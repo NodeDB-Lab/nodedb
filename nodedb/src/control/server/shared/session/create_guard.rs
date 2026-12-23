@@ -4,8 +4,7 @@
 //!
 //! A create inside `BEGIN` checks its name against the committed catalog and
 //! the transaction's own buffer, then buffers a `Put*` entry. Another session
-//! can commit the same name before this COMMIT, and the applier stores the
-//! entry as given. The create carries a [`CreateGuard`] that COMMIT runs
+//! can commit that name first, and the applier stores the entry as given. The create carries a [`CreateGuard`] that COMMIT runs
 //! under the preparation lease, so the second COMMIT of a name refuses.
 //!
 //! The guard reads committed rows only at COMMIT, because the buffer is
