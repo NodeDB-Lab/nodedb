@@ -66,6 +66,8 @@ mod calvin_txn_predicate_writes;
 mod calvin_txn_returning;
 mod change_stream_sink_read_policy;
 mod check_every_transport;
+mod check_resp_raw_body;
+mod check_subquery_post_image;
 mod clone_alter_materialize;
 mod clone_as_of_past_time;
 mod clone_carries_collection_metadata;

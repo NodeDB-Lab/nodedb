@@ -98,20 +98,16 @@ pub async fn plan_authorize_and_admit_in_txn(
     request: PlanAdmissionRequest<'_>,
     read_txn: Option<crate::types::TxnId>,
 ) -> crate::Result<PlanAdmission> {
-    // CHECK constraints and enum labels of every statement, before planning.
-    // pgwire checks per statement in its own route and does not come here.
+    // Enum labels of every statement, before planning. pgwire checks per
+    // statement in its own route and does not come here.
     enforce_request_checks(
         &RequestChecks {
             state: request.state,
             identity: request.scope.identity(),
-            tenant_id: request.scope.tenant_id(),
             database_id: request.scope.database_id(),
-            auth: request.scope.auth(),
-            txn_id: read_txn,
         },
         request.sql,
-    )
-    .await?;
+    )?;
     let request = &request;
     retry_on_schema_change(DrainWait::of_statement(request.state), move || {
         plan_authorize_and_admit_once(request, read_txn)

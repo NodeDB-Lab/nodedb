@@ -18,7 +18,6 @@ use crate::data::executor::handlers::kv::atomic::KvAtomicCtx;
 use crate::data::executor::handlers::kv::conflict_merge::merge_kv_conflict_body;
 use crate::data::executor::handlers::kv::crud::{KvDeleteParams, KvInsertOnConflictUpdateParams};
 use crate::data::executor::handlers::kv::field::KvFieldSetArgs;
-use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::handlers::kv::ttl::KvTtlTarget;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
@@ -56,14 +55,7 @@ impl CoreLoop {
         let existing_bytes = self.kv_resolve_read(did, tid, collection, key, now_ms);
 
         if let Some(existing) = existing_bytes.as_deref() {
-            admit_kv_row(
-                rls_write_check,
-                existing,
-                key,
-                tid,
-                collection,
-                &self.crs_context(),
-            )?;
+            self.admit_kv_image(rls_write_check, existing, key, did, tid, collection)?;
         }
 
         let stored_bytes = merge_kv_conflict_body(
@@ -74,14 +66,7 @@ impl CoreLoop {
             &self.crs_context(),
         )?;
 
-        admit_kv_row(
-            rls_write_check,
-            &stored_bytes,
-            key,
-            tid,
-            collection,
-            &self.crs_context(),
-        )?;
+        self.admit_kv_image(rls_write_check, &stored_bytes, key, did, tid, collection)?;
         self.check_kv_constraints(did, tid, collection, &stored_bytes, key)?;
 
         let response_payload = match returning {
@@ -141,14 +126,7 @@ impl CoreLoop {
             let Some(body) = self.kv_resolve_read(did, tid, collection, key, now_ms) else {
                 continue;
             };
-            admit_kv_row(
-                rls_write_check,
-                &body,
-                key,
-                tid,
-                collection,
-                &self.crs_context(),
-            )?;
+            self.admit_kv_image(rls_write_check, &body, key, did, tid, collection)?;
             pre_images.push((key.as_slice(), body));
         }
 
@@ -226,14 +204,7 @@ impl CoreLoop {
         } = *target;
         let body = self.kv_resolve_read(did, tid, collection, key, now_ms);
         if let Some(bytes) = &body {
-            admit_kv_row(
-                rls_write_check,
-                bytes,
-                key,
-                tid,
-                collection,
-                &self.crs_context(),
-            )?;
+            self.admit_kv_image(rls_write_check, bytes, key, did, tid, collection)?;
         }
         Ok(body)
     }
@@ -282,14 +253,7 @@ impl CoreLoop {
         }
 
         if let Some(existing) = current.as_deref() {
-            admit_kv_row(
-                rls_write_check,
-                existing,
-                key,
-                tid,
-                collection,
-                &self.crs_context(),
-            )?;
+            self.admit_kv_image(rls_write_check, existing, key, did, tid, collection)?;
         }
 
         let computed = crate::data::executor::handlers::kv::field_compute::merge_field_updates(
@@ -301,13 +265,13 @@ impl CoreLoop {
             if_present,
             &self.crs_context(),
         )?;
-        admit_kv_row(
+        self.admit_kv_image(
             rls_write_check,
             &computed.new_value,
             key,
+            did,
             tid,
             collection,
-            &self.crs_context(),
         )?;
         self.check_kv_constraints(did, tid, collection, &computed.new_value, key)?;
 

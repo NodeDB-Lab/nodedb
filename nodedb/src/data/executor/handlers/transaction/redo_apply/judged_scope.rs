@@ -131,6 +131,7 @@ pub(in crate::data::executor) fn same_pin_set(a: Option<&RedoPins>, b: Option<&R
 pub(in crate::data::executor) struct HeldJudging {
     judged: Option<JudgedConfigs>,
     judging: bool,
+    installs_judged_record: bool,
 }
 
 impl CoreLoop {
@@ -138,11 +139,15 @@ impl CoreLoop {
     /// validate under it. A record with no pins opens no view, and its
     /// validate reads the current configs. `Err` when the CRS pin does not
     /// decode.
+    ///
+    /// The record holds images its statements' stages judged, so its apply
+    /// judges no subquery `CHECK` until [`Self::restore_judging`].
     pub(in crate::data::executor) fn begin_judging(
         &mut self,
         pins: &RedoPins,
     ) -> Result<(), ConfigPinError> {
         self.apply_scope.judging = false;
+        self.apply_scope.installs_judged_record = true;
         self.apply_scope.judged = JudgedConfigs::open(pins, &self.crs_set, self.crs_digest)?;
         self.apply_scope.judging = true;
         Ok(())
@@ -224,6 +229,10 @@ impl CoreLoop {
         HeldJudging {
             judged: self.apply_scope.judged.take(),
             judging: std::mem::replace(&mut self.apply_scope.judging, false),
+            installs_judged_record: std::mem::replace(
+                &mut self.apply_scope.installs_judged_record,
+                false,
+            ),
         }
     }
 
@@ -231,6 +240,7 @@ impl CoreLoop {
     pub(in crate::data::executor) fn restore_judging(&mut self, held: HeldJudging) {
         self.apply_scope.judged = held.judged;
         self.apply_scope.judging = held.judging;
+        self.apply_scope.installs_judged_record = held.installs_judged_record;
     }
 
     /// The config a check reads for `key`: the judged view's while a

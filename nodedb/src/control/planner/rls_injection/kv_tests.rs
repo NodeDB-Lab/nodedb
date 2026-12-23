@@ -1,10 +1,12 @@
 use nodedb_physical::physical_plan::KvOp;
 
+use super::super::plan::inject_rls_for_single_plan;
 use super::super::plan::test_support::{
-    assert_refused, assert_write_refused, inject, inject_without_policy, store_with_predicate,
-    store_with_read_policy, store_with_write_policy,
+    TENANT, assert_refused, assert_write_refused, inject, inject_without_policy, regular_auth,
+    store_with_predicate, store_with_read_policy, store_with_write_policy,
 };
 use crate::bridge::envelope::PhysicalPlan;
+use crate::control::security::catalog::{StoredCollection, SystemCatalog};
 use crate::control::security::predicate::{CompareOp, PredicateValue, RlsPredicate};
 use crate::control::security::rls::PolicyType;
 
@@ -140,8 +142,8 @@ fn kv_insert_and_batch_put_carry_write_predicate() {
     assert!(write_check(&batch_plan).has_predicate());
 }
 
-/// A single-column `value` write stores one opaque scalar: it carries no
-/// field the predicate can name, so it fails closed rather than being
+/// A bare scalar of an undeclared collection reads as the field `value`. The
+/// predicate names another field, so the write fails closed rather than being
 /// waved through as "not a document".
 #[test]
 fn an_opaque_scalar_value_is_rejected_under_a_write_policy() {
@@ -565,4 +567,44 @@ fn sorted_index_read_without_a_policy_is_untouched() {
     let before = plan.clone();
     assert!(inject_without_policy(&mut plan).is_ok());
     assert_eq!(plan, before);
+}
+
+/// A bare value is judged under the one value column the collection declares.
+///
+/// Wrong value: a refusal of `42`, whose row satisfies the policy. Mutation
+/// that turns it red: judge the raw bytes, or name them `value`.
+#[test]
+fn a_bare_value_is_judged_under_its_declared_column() {
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+    let store = store_with_write_policy("sessions");
+    let catalog = SystemCatalog::open_in_memory().expect("in-memory catalog");
+    let mut stored = StoredCollection::stamped_for_test(TENANT, "sessions", "owner");
+    stored.collection_type = nodedb_types::CollectionType::kv(
+        StrictSchema::new(vec![
+            ColumnDef::required("key", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("owner_id", ColumnType::String),
+        ])
+        .expect("schema"),
+    );
+    catalog
+        .put_collection(nodedb_types::DatabaseId::DEFAULT, &stored)
+        .expect("put collection");
+
+    for (value, admitted) in [("42", true), ("7", false)] {
+        let mut plan = kv_put_row("sessions", "42");
+        let PhysicalPlan::Kv(KvOp::Put { value: body, .. }) = &mut plan else {
+            panic!("a KV put");
+        };
+        *body = value.as_bytes().to_vec();
+        let result = inject_rls_for_single_plan(
+            TENANT,
+            nodedb_types::DatabaseId::DEFAULT,
+            &mut plan,
+            &store,
+            &catalog,
+            &regular_auth(),
+        );
+        assert_eq!(result.is_ok(), admitted, "{value}: {result:?}");
+    }
 }

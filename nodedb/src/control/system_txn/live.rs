@@ -225,9 +225,14 @@ impl<'s> OpenSystemTxn<'s> {
         {
             Ok(ExpanderOutcome::Handled(route)) => Ok(route),
             Ok(ExpanderOutcome::Passthrough(task)) => {
-                route_in_tx_write(state, sessions, session_id, *task, |staged| {
-                    dispatch_staged(state, staged, event_source)
-                })
+                route_in_tx_write(
+                    state,
+                    &self.identity,
+                    sessions,
+                    session_id,
+                    *task,
+                    |staged| dispatch_staged(state, staged, event_source),
+                )
                 .await
             }
             Err(error) => Err(error),

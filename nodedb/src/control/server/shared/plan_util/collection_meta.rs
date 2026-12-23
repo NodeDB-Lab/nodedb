@@ -74,7 +74,7 @@ pub(super) fn meta_collection(op: &MetaOp) -> Option<&str> {
         // A sync refusal moves the stream mark of the named collection.
         MetaOp::SyncRefuse { collection, .. } => Some(collection.as_str()),
         // The staged plan is the write verbatim.
-        MetaOp::StageWrite { plan } => extract_collection(plan),
+        MetaOp::StageWrite { plan, .. } => extract_collection(plan),
         MetaOp::ClassifyStagedWrite { op, .. } => super::collection_rows::document_collection(op),
         MetaOp::StageSourcePage { .. } => None,
         // Node-wide maintenance names no collection.

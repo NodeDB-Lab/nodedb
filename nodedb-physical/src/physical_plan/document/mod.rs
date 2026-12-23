@@ -2,6 +2,7 @@
 
 //! Document / sparse engine operations dispatched to the Data Plane.
 
+pub mod check_facts;
 pub mod declared_column;
 pub mod enforcement_types;
 pub mod index_owner;
@@ -20,6 +21,7 @@ pub mod types;
 pub mod update_value;
 pub mod valid_time;
 
+pub use check_facts::{CheckFacts, CheckMembershipWire};
 pub use declared_column::DeclaredColumn;
 pub use enforcement_types::{
     RetentionDuration, RetentionUnit, StateTransitionDef, TransitionCheckDef, TransitionRule,

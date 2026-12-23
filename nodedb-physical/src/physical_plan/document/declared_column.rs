@@ -30,6 +30,9 @@ pub struct DeclaredColumn {
     pub int_width: Option<IntWidth>,
     /// The declared float width. `REAL` refuses a finite value past `f32`.
     pub float_width: Option<FloatWidth>,
+    /// Whether a raw KV body holds this column. A raw body is one value with
+    /// no field name. `false` outside a KV collection.
+    pub raw_body: bool,
 }
 
 impl DeclaredColumn {
@@ -49,6 +52,7 @@ impl DeclaredColumn {
             column_type,
             int_width: IntWidth::from_declared_type(declared),
             float_width: FloatWidth::from_declared_type(declared),
+            raw_body: false,
         })
     }
 
@@ -62,6 +66,7 @@ impl DeclaredColumn {
             column_type: column.column_type,
             int_width: column.int_width,
             float_width: column.float_width,
+            raw_body: false,
         })
     }
 }

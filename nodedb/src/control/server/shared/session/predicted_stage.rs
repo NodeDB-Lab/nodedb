@@ -19,6 +19,8 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::control::planner::calvin::node_delete_txn::txn_node_delete_tasks;
 use crate::control::planner::calvin::retry_budget::OllpRetryBudget;
 use crate::control::planner::calvin::txn_predict::predict_txn_bulk_write;
+use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::check_constraint::refuse_unjudged_write;
 use crate::control::server::shared::sql::staging_predicates::{
     is_stageable_write, records_predicate_read_before_stage,
 };
@@ -38,6 +40,7 @@ use super::txn_expand::expand_for_buffering;
 /// and the edge tasks it derives.
 pub(super) async fn stage_predicted_write<F, Fut>(
     state: &SharedState,
+    identity: &AuthenticatedIdentity,
     sessions: &SessionStore,
     session_id: SessionId,
     task: PhysicalTask,
@@ -91,7 +94,7 @@ where
             predicate_class = Some(class);
         }
         let route = if is_stageable_write(&task.plan) {
-            let staged = stage_write(state, sessions, session_id, task, dispatch).await;
+            let staged = stage_write(state, identity, sessions, session_id, task, dispatch).await;
             match (staged, predicate_class) {
                 (Ok(outcome), _) => InTxnRoute::Staged(outcome),
                 (
@@ -123,6 +126,10 @@ where
                 (Err(error), _) => return Err(error),
             }
         } else {
+            // COMMIT replays a buffered write without a stage, so nothing
+            // carries it the values of a subquery `CHECK`.
+            refuse_unjudged_write(state, &task, "a write its transaction only buffers")
+                .map_err(StagingGateError::Dispatch)?;
             for shard_task in expand_for_buffering(task).map_err(StagingGateError::Dispatch)? {
                 sessions.buffer_write(session_id, shard_task);
             }
@@ -142,7 +149,7 @@ where
             )
             .await;
         }
-        stage_node_delete_tasks(state, sessions, session_id, derived, dispatch).await?;
+        stage_node_delete_tasks(state, identity, sessions, session_id, derived, dispatch).await?;
         return Ok(route);
     }
 }

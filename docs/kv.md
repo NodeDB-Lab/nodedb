@@ -128,6 +128,8 @@ SUBSCRIBE sessions
 
 **Supported commands:** `GET`, `SET` (with `EX`/`PX`/`NX`/`XX`), `DEL`, `EXISTS`, `MGET`, `MSET`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `PERSIST`, `SCAN`, `KEYS`, `HGET`, `HMGET`, `HSET`, `FLUSHDB`, `DBSIZE`, `SUBSCRIBE`, `PUBLISH`, `PING`, `ECHO`, `SELECT`, `INFO`, `QUIT`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`, `GETSET`, `ZADD`, `ZREM`, `ZRANK`, `ZRANGE`, `ZCARD`, `ZSCORE`.
 
+A `SET`, `MSET` or `SET ... NX` value is a bare value. It holds the collection's one value column, and its type, row policies and `CHECK` constraints are judged under that column's name. A column named `value` holds it when the collection declares several. A collection with several value columns and none named `value` refuses a bare value: write the row with `HSET` or a SQL `INSERT` that names its columns.
+
 ## Atomic Operations
 
 Atomic increment, decrement, compare-and-swap, and get-and-set without full-value read-modify-write cycles. Each operation is atomic within a single TPC core — no cross-core coordination needed.

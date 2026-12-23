@@ -43,6 +43,7 @@ use crate::control::planner::calvin::{
     submit_calvin_routed,
 };
 use crate::control::planner::period_lock::{JudgedReads, judge_period_references};
+use crate::control::server::shared::check_constraint::refuse_unjudged_write;
 use crate::control::server::shared::returning::plan_carries_returning_contract;
 use crate::control::state::SharedState;
 use crate::event::EventSource;
@@ -121,6 +122,9 @@ pub fn route_write_to_calvin<'a>(
             post_set_op: PostSetOp::None,
             txn_id: None,
         };
+
+        // The Data Plane takes a sequenced write as one its stage judged.
+        refuse_unjudged_write(shared, &task, "an autocommit write")?;
 
         // Predicate writes have no statically-known write set: discover it via the
         // dependent reconnaissance path, which builds a valid dependent TxClass.

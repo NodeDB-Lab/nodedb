@@ -392,7 +392,7 @@ impl SqlExpr {
 
 /// Evaluate `lhs <op> ANY(rhs)` (`all = false`) or `lhs <op> ALL(rhs)`
 /// (`all = true`) with exact PostgreSQL three-valued NULL semantics.
-fn eval_quantified_compare(
+pub fn eval_quantified_compare(
     lhs: &Value,
     op: super::types::BinaryOp,
     all: bool,

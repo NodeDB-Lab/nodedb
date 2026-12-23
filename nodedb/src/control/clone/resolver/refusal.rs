@@ -271,7 +271,7 @@ fn collect_into<'a>(plan: &'a PhysicalPlan, out: &mut Vec<&'a str>) {
             push_unique(out, left.name.as_str());
             push_unique(out, right.name.as_str());
         }
-        PhysicalPlan::Meta(MetaOp::StageWrite { plan: inner }) => collect_into(inner, out),
+        PhysicalPlan::Meta(MetaOp::StageWrite { plan: inner, .. }) => collect_into(inner, out),
         _ => {
             if let Some(c) = extract_collection(plan) {
                 push_unique(out, c);

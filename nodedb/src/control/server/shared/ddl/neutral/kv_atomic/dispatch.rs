@@ -10,12 +10,21 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value as JsonValue};
 
-use crate::bridge::envelope::Status;
+use crate::bridge::envelope::{Response, Status};
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
+use crate::control::server::shared::check_constraint::writes_subquery_checked_row;
+use crate::control::server::shared::clone_write::{
+    CloneCheckedOutcome, InterceptAndAuthorizeParams, intercept_and_authorize,
+};
 use crate::control::server::shared::session::DmlTxnCtx;
+use crate::control::server::shared::session::staging_gate::{
+    InTxnRoute, StagingGateError, route_in_tx_write,
+};
+use crate::control::server::shared::txn_route::commit_single_write;
 use crate::control::state::SharedState;
+use crate::control::trigger::statement_txn::in_block;
 use crate::types::{DatabaseId, TraceId, VShardId};
 use nodedb_physical::physical_plan::PhysicalPlan;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
@@ -64,10 +73,6 @@ pub(crate) async fn dispatch_and_respond(
     op: KvAtomicDispatch<'_>,
     txn_ctx: &DmlTxnCtx<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    use crate::control::server::shared::session::staging_gate::{
-        InTxnRoute, StagingGateError, route_in_tx_write,
-    };
-
     let KvAtomicDispatch {
         vshard,
         mut plan,
@@ -108,6 +113,21 @@ pub(crate) async fn dispatch_and_respond(
         txn_id: None,
     };
 
+    // Only a single-collection reply carries a stored value to redact.
+    let redact = |text: String| match collections {
+        [collection] => redact_atomic_reply_json(state, &gate, collection, func_name, text),
+        _ => text,
+    };
+    // An op on a collection with a subquery `CHECK` commits in an implicit
+    // transaction, which reads the subquery.
+    if !in_block(txn_ctx)
+        && writes_subquery_checked_row(state, database_id, tenant_id, &task.plan)
+            .map_err(|e| DdlError::from_error(&e))?
+    {
+        let payload = commit_implicit(state, identity, task).await?;
+        return Ok(vec![shape_atomic_result(func_name, &payload, redact)?]);
+    }
+
     // COMMIT refuses a written row whose newest version is above the block's
     // snapshot. A planned statement takes the snapshot before it plans. These
     // functions reach the gate without a plan, so they take it here.
@@ -118,6 +138,7 @@ pub(crate) async fn dispatch_and_respond(
 
     let routed = route_in_tx_write(
         state,
+        identity,
         txn_ctx.sessions,
         txn_ctx.session_id,
         task,
@@ -157,12 +178,26 @@ pub(crate) async fn dispatch_and_respond(
         Err(StagingGateError::Rejected { code }) => return Err(refusal_to_ddl(code.as_ref())),
     };
 
-    // Only a single-collection reply carries a stored value to redact.
-    let redact = |text: String| match collections {
-        [collection] => redact_atomic_reply_json(state, &gate, collection, func_name, text),
-        _ => text,
-    };
     Ok(vec![shape_atomic_result(func_name, &payload, redact)?])
+}
+
+/// Commit one op outside a transaction block in an implicit transaction,
+/// behind the clone gate and the descriptor lease of the direct route.
+async fn commit_implicit(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    task: PhysicalTask,
+) -> Result<Vec<u8>, DdlError> {
+    let (authorized, _lease) = match clone_checked(state, identity, task).await? {
+        CloneCheckedOutcome::Handled(response) => return refused_or_payload(&response),
+        CloneCheckedOutcome::Proceed(checked) => checked.into_parts(),
+    };
+    commit_single_write(state, identity, &authorized.into_physical_task())
+        .await
+        .map_err(|error| match error {
+            StagingGateError::Dispatch(e) => DdlError::from_error(&e),
+            StagingGateError::Rejected { code } => refusal_to_ddl(code.as_ref()),
+        })
 }
 
 fn shape_atomic_result(
@@ -248,21 +283,15 @@ fn redact_atomic_reply_json(
     payload_text
 }
 
-/// Apply one autocommit op on the durable route and return its payload.
-///
-/// The task passes the same clone-write gate and authorization every
-/// transport runs before a write dispatches.
-async fn dispatch_autocommit(
+/// Run the clone-write gate and the authorization every transport runs before
+/// a write dispatches.
+async fn clone_checked(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     task: PhysicalTask,
-) -> Result<Vec<u8>, DdlError> {
-    use crate::control::server::shared::clone_write::{
-        CloneCheckedOutcome, InterceptAndAuthorizeParams, intercept_and_authorize,
-    };
-
+) -> Result<CloneCheckedOutcome, DdlError> {
     let emitter = ArcAuditEmitter(Arc::clone(&state.audit));
-    let outcome = intercept_and_authorize(InterceptAndAuthorizeParams {
+    intercept_and_authorize(InterceptAndAuthorizeParams {
         state,
         task,
         identity,
@@ -272,8 +301,16 @@ async fn dispatch_autocommit(
         emitter: &emitter,
     })
     .await
-    .map_err(|e| error_to_ddl(&e))?;
-    let response = match outcome {
+    .map_err(|e| error_to_ddl(&e))
+}
+
+/// Apply one autocommit op on the durable route and return its payload.
+async fn dispatch_autocommit(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    task: PhysicalTask,
+) -> Result<Vec<u8>, DdlError> {
+    let response = match clone_checked(state, identity, task).await? {
         CloneCheckedOutcome::Handled(resp) => resp,
         CloneCheckedOutcome::Proceed(checked) => {
             crate::control::server::dispatch_utils::dispatch_authorized_durable_write(
@@ -285,13 +322,19 @@ async fn dispatch_autocommit(
             .map_err(|e| error_to_ddl(&e))?
         }
     };
-    // A refused write comes back as `Ok(Response)` carrying `Status::Error`:
-    // the funnel reports the dispatch as successful and puts the verdict in the
-    // response. Its payload is empty, so an unchecked forward answers
-    // `SELECT KV_INCR(...)` with one blank column. Every terminal outcome these
-    // functions can produce arrives this way on the local route — a policy
-    // refusal, a type mismatch, an overflow, an insufficient balance, a
-    // missing key — so the status decides, never the payload's emptiness.
+    refused_or_payload(&response)
+}
+
+/// The payload of an applied op, or its refusal.
+///
+/// A refused write comes back as `Ok(Response)` carrying `Status::Error`: the
+/// funnel reports the dispatch as successful and puts the verdict in the
+/// response. Its payload is empty, so an unchecked forward answers
+/// `SELECT KV_INCR(...)` with one blank column. Every terminal outcome these
+/// functions can produce arrives this way on the local route: a policy
+/// refusal, a type mismatch, an overflow, an insufficient balance, a missing
+/// key. The status decides, never the payload's emptiness.
+fn refused_or_payload(response: &Response) -> Result<Vec<u8>, DdlError> {
     if response.status == Status::Error {
         return Err(refusal_to_ddl(response.error_code.as_deref()));
     }
@@ -337,138 +380,6 @@ pub(crate) fn single_text_col(col: &str, text: String) -> DdlResult {
     let mut row = Map::new();
     row.insert(col.to_string(), JsonValue::String(text));
     DdlResult::Rows(ShapedRows::text_rows(vec![col.to_string()], vec![row]))
-}
-
-/// Parse function arguments from `SELECT FUNC_NAME(arg1, arg2, ...)`.
-///
-/// Handles quoted strings with commas inside them.
-pub(crate) fn parse_function_args(sql: &str, _func_name: &str) -> Result<Vec<String>, DdlError> {
-    let start = sql
-        .find('(')
-        .ok_or_else(|| ddl_err("42601", "expected '(' in function call"))?;
-    let end = sql
-        .rfind(')')
-        .ok_or_else(|| ddl_err("42601", "expected ')' in function call"))?;
-    if start >= end {
-        return Ok(Vec::new());
-    }
-
-    let inner = &sql[start + 1..end];
-    Ok(split_args(inner))
-}
-
-/// Split comma-separated arguments, respecting single-quoted strings.
-///
-/// Handles SQL-standard escaped quotes: `''` inside a quoted string becomes `'`.
-/// Example: `'O''Reilly'` → `O'Reilly`.
-pub(crate) fn split_args(s: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quote = false;
-    let mut chars = s.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' if !in_quote => {
-                in_quote = true;
-                current.push(ch);
-            }
-            '\'' if in_quote => {
-                // Check if next char is also ' (escaped quote).
-                if chars.peek() == Some(&'\'') {
-                    chars.next(); // Consume the second '.
-                    current.push('\''); // Keep one ' in the output.
-                } else {
-                    in_quote = false;
-                    current.push(ch);
-                }
-            }
-            ',' if !in_quote => {
-                args.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    let trimmed = current.trim().to_string();
-    if !trimmed.is_empty() {
-        args.push(trimmed);
-    }
-    args
-}
-
-/// The object name a function argument names, such as a collection or an
-/// index.
-///
-/// A single-quoted literal names the object verbatim, as every query
-/// function's literal argument does. A bare or double-quoted name follows
-/// the SQL identifier rule: a bare name lowercases, a double-quoted name
-/// keeps its case.
-pub(crate) fn name_arg(s: &str) -> Result<String, DdlError> {
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-        return Ok(t[1..t.len() - 1].to_string());
-    }
-    crate::control::server::shared::ddl::sql_parse::parse_ident_token(t)
-}
-
-/// Remove surrounding single quotes from a string argument.
-pub(crate) fn unquote(s: &str) -> String {
-    let t = s.trim();
-    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-        t[1..t.len() - 1].to_string()
-    } else {
-        t.to_string()
-    }
-}
-
-/// Parse an i64 from a string argument.
-pub(crate) fn parse_i64(s: &str, func_name: &str) -> Result<i64, DdlError> {
-    s.trim().parse().map_err(|_| {
-        ddl_err(
-            "42601",
-            format!("{func_name}: delta must be an integer, got '{}'", s.trim()),
-        )
-    })
-}
-
-/// Parse the optional expiry that follows the delta: `TTL => seconds`, or the
-/// seconds alone. No argument means no expiry. Any other argument is refused,
-/// so a misspelled option never writes a counter that does not expire.
-pub(crate) fn parse_optional_ttl(args: &[String]) -> Result<u64, DdlError> {
-    let text = args.join(" ");
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(0);
-    }
-    let seconds = match text.get(..3) {
-        Some(name) if name.eq_ignore_ascii_case("TTL") => {
-            let value = text[3..].trim_start();
-            value
-                .strip_prefix("=>")
-                .or_else(|| value.strip_prefix('='))
-                .unwrap_or(value)
-                .trim()
-        }
-        _ => text,
-    };
-    parse_ttl_seconds(seconds)
-}
-
-/// Parse TTL seconds → milliseconds.
-fn parse_ttl_seconds(s: &str) -> Result<u64, DdlError> {
-    let secs: u64 = s.parse().map_err(|_| {
-        ddl_err(
-            "42601",
-            format!("TTL must be a positive integer (seconds), got '{s}'"),
-        )
-    })?;
-    secs.checked_mul(1000).ok_or_else(|| {
-        ddl_err(
-            "22003",
-            format!("TTL seconds value '{s}' overflows millisecond range"),
-        )
-    })
 }
 
 /// Build a [`DdlError`] from an ANSI SQLSTATE code and a message.

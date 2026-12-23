@@ -12,7 +12,6 @@ use super::context::{ResolveResult, ResolvedPut, delete_mutation, put_mutation};
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::declared_body::fit_kv_image;
-use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::handlers::kv::transfer::{TransferItemParams, TransferParams};
 use crate::data::executor::handlers::kv::transfer_compute::{TransferError, compute_transfer};
 use crate::data::executor::response_codec;
@@ -67,21 +66,21 @@ impl CoreLoop {
             },
         })?;
 
-        admit_kv_row(
+        self.admit_kv_image(
             rls_write_check,
             &computed.new_source,
             source_key,
+            did,
             tid,
             collection,
-            &self.crs_context(),
         )?;
-        admit_kv_row(
+        self.admit_kv_image(
             rls_write_check,
             &computed.new_dest,
             dest_key,
+            did,
             tid,
             collection,
-            &self.crs_context(),
         )?;
         self.check_kv_constraints(did, tid, collection, &computed.new_source, source_key)?;
         self.check_kv_constraints(did, tid, collection, &computed.new_dest, dest_key)?;
@@ -166,21 +165,21 @@ impl CoreLoop {
         // The row arriving at the destination meets the destination's
         // declared numeric columns.
         let dest_data = fit_kv_image(&item_data, declared)?.unwrap_or_else(|| item_data.clone());
-        admit_kv_row(
+        self.admit_kv_image(
             source_rls_write_check,
             &item_data,
             item_key,
+            did,
             tid,
             source_collection,
-            &self.crs_context(),
         )?;
-        admit_kv_row(
+        self.admit_kv_image(
             dest_rls_write_check,
             &dest_data,
             dest_key,
+            did,
             tid,
             dest_collection,
-            &self.crs_context(),
         )?;
         self.check_kv_constraints(did, tid, dest_collection, &dest_data, dest_key)?;
 

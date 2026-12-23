@@ -69,3 +69,30 @@ fn out_of_range_body_is_refused() {
         "{err:?}"
     );
 }
+
+/// Wrong value: `-4.005`, the bytes of a column no rule read. Mutation that
+/// turns it red: look the slot up by the column's own name for a raw body.
+#[test]
+fn raw_body_is_retyped_under_the_value_column() {
+    let mut columns = declared("DECIMAL(5,2)");
+    columns[0].raw_body = true;
+    let coerced = coerce_kv_body(b"-4.005", &columns).expect("fits");
+    assert_eq!(coerced.as_ref(), b"-4.01");
+    assert!(coerce_kv_body(b"abc", &columns).is_err());
+
+    // A map body names its own fields.
+    let map = map_body(Value::String("1.005".into()));
+    let row = nodedb_types::value_from_msgpack(&coerce_kv_body(&map, &columns).expect("fits"))
+        .expect("map body");
+    assert!(matches!(row.get("v"), Some(Value::Decimal(d)) if d.to_string() == "1.01"));
+}
+
+/// A column the raw body does not hold leaves it alone: `value` is declared
+/// beside it.
+#[test]
+fn raw_body_ignores_a_column_it_does_not_hold() {
+    assert!(matches!(
+        coerce_kv_body(b"abc", &declared("INT")).expect("untouched"),
+        Cow::Borrowed(_)
+    ));
+}

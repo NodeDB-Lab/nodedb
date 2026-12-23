@@ -141,6 +141,7 @@ impl CoreLoop {
             rls_write_check,
             intent,
             &rows,
+            &self.kv_raw_column(did, tid, collection),
             tid,
             collection,
             &self.crs_context(),

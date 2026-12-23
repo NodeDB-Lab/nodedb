@@ -191,15 +191,7 @@ pub async fn add_check_constraint(
 
     let check_sql = super::parse::extract_check_body(sql, "CHECK")?;
 
-    let has_subquery = {
-        let upper = check_sql.to_uppercase();
-        upper.contains("SELECT ") || upper.contains("SELECT\n") || upper.contains("SELECT\t")
-    };
-
-    if has_subquery {
-        super::validate::validate_subquery_pattern(&check_sql)?;
-    }
-
+    let has_subquery = super::validate::holds_subquery(&check_sql)?;
     if !has_subquery {
         let bare = super::validate::strip_new_prefix_for_validation(&check_sql);
         if let Err(e) = nodedb_query::expr_parse::parse_generated_expr(&bare) {

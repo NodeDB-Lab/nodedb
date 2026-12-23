@@ -85,6 +85,7 @@ fn document_write_is_not_held_to_the_barrier() {
 fn staged_transaction_write_is_not_held_to_the_barrier() {
     let plan = PhysicalPlan::Meta(MetaOp::StageWrite {
         plan: Box::new(kv_put()),
+        check_facts: Vec::new(),
     });
     assert_eq!(funnel_minted_redo_engine(&plan), None);
 }
@@ -96,6 +97,7 @@ fn the_read_route_refuses_a_write_it_cannot_log() {
     assert!(refuse_unlogged_write(&kv_put()).is_err());
     let staged = PhysicalPlan::Meta(MetaOp::StageWrite {
         plan: Box::new(kv_put()),
+        check_facts: Vec::new(),
     });
     assert!(refuse_unlogged_write(&staged).is_ok());
     let read = PhysicalPlan::Kv(KvOp::Get {

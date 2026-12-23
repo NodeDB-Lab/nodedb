@@ -1099,6 +1099,7 @@ fn kv_check_constraint_refuses_and_ranks_like_whole_record() {
         config.check_constraints = CompiledCheckConstraint::compile_all(&[CheckConstraintWire {
             name: "qty_pos".into(),
             check_sql: "NEW.qty > 0".into(),
+            membership: None,
         }]);
         core.doc_configs.insert(
             (DatabaseId::DEFAULT, TenantId::new(TID), KV_COLL.to_string()),

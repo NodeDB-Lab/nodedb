@@ -26,6 +26,7 @@ use crate::control::planner::calvin::{
 };
 use crate::control::planner::period_lock::{JudgedReads, judge_period_references};
 use crate::control::server::shared::authorization::AuthorizedTaskSet;
+use crate::control::server::shared::check_constraint::refuse_unjudged_write;
 use crate::control::server::shared::session::read_set::{ReadSetEntry, read_snapshot_ordinal};
 use crate::control::state::SharedState;
 use crate::event::EventSource;
@@ -123,6 +124,13 @@ pub(crate) async fn dispatch_strict_atomic_tasks_to_calvin(
     lock_owner: Option<nodedb_cluster::calvin::types::TxnIdWire>,
     provenance: TxnProvenance,
 ) -> crate::Result<Option<Response>> {
+    // The Data Plane takes a sequenced write as one its stage judged. A COMMIT
+    // flush holds staged writes only.
+    if position != TxnDispatchPosition::CommitFlush {
+        for task in tasks {
+            refuse_unjudged_write(state, task, "an autocommit write across shards")?;
+        }
+    }
     let resolved = crate::control::write_resolve::resolve_tasks_for_log(state, tasks).await?;
     let tasks = resolved.as_deref().unwrap_or(tasks);
     let judged = judge_period_references(state, tasks, reads).await?;

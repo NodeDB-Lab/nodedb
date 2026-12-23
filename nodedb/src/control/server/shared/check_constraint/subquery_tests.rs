@@ -1,123 +1,104 @@
 use super::*;
 
-fn constraint() -> CheckConstraintDef {
-    CheckConstraintDef {
-        name: "c".into(),
-        check_sql: "unused".into(),
-        has_subquery: true,
+fn lowered(check_sql: &str) -> CheckSubquery {
+    lower_subquery_check(check_sql)
+        .expect("supported")
+        .expect("holds a subquery")
+}
+
+fn refusal(check_sql: &str) -> String {
+    match lower_subquery_check(check_sql) {
+        Err(detail) => detail,
+        Ok(found) => panic!("accepted {check_sql}: {found:?}"),
     }
 }
 
 #[test]
-fn match_query_uses_ast_serialization_for_quoted_identifiers_and_literals() {
-    let statements = parse_check_wrapper(
-        "'x' IN (SELECT \"value\" FROM \"odd FROM WHERE\" WHERE \"note\" = 'WHERE FROM')",
-        &constraint(),
-    )
-    .expect("wrapper");
-    let parsed = parse_in_subquery_check(&statements, &constraint()).expect("valid IN subquery");
-    assert!(parsed.match_sql.contains("\"odd FROM WHERE\""));
-    assert!(parsed.match_sql.contains("'WHERE FROM'"));
-    assert!(!parsed.negated);
+fn a_membership_check_splits_into_operand_and_query() {
+    let check = lowered("NEW.Code IN (SELECT code FROM refs WHERE live = true)");
+    assert_eq!(check.membership.operand_sql, "code");
+    assert!(!check.membership.negated);
+    assert_eq!(check.values_sql, "SELECT code FROM refs WHERE live = true");
+    assert_eq!(check.value_columns, vec!["code".to_string()]);
 }
 
 #[test]
-fn rejects_non_top_level_and_unsupported_subquery_shapes() {
-    for expression in [
-        "'x' IN (SELECT value FROM roles) OR true",
-        "'x' IN (SELECT value FROM roles JOIN other ON true)",
-        "'x' IN (SELECT value, other FROM roles)",
-        "'x' IN (SELECT value FROM roles GROUP BY value)",
-        "NULLIF(NEW.role, NEW.role) IN (SELECT value FROM roles)",
-        "\"NEW\".role IN (SELECT value FROM roles)",
-        "\"NEW\".\"role\" IN (SELECT value FROM roles)",
-        "$1 IN (SELECT value FROM roles)",
-        "? IN (SELECT value FROM roles)",
+fn not_in_parentheses_and_a_literal_operand_are_supported() {
+    assert!(
+        lowered("(NEW.code NOT IN (SELECT r.code FROM refs r))")
+            .membership
+            .negated
+    );
+    let literal = lowered("'on' IN (SELECT state FROM switches)");
+    assert_eq!(literal.membership.operand_sql, "'on'");
+}
+
+#[test]
+fn an_expression_the_subquery_selects_names_every_column_it_reads() {
+    let check = lowered("NEW.code IN (SELECT upper(\"Name\") || r.suffix FROM refs AS r)");
+    assert_eq!(
+        check.value_columns,
+        vec!["Name".to_string(), "suffix".to_string()]
+    );
+}
+
+#[test]
+fn a_check_without_a_subquery_is_none() {
+    for check_sql in [
+        "qty > 0",
+        "NEW.note <> 'IN (SELECT 1 FROM t)'",
+        "code IN ('a', 'b')",
     ] {
-        assert!(
-            validate_in_subquery_check(expression).is_err(),
-            "{expression}"
-        );
+        assert_eq!(lower_subquery_check(check_sql), Ok(None), "{check_sql}");
     }
 }
 
+/// Each form needs a second evaluator, or a run per row, so DDL refuses it.
 #[test]
-fn preserves_not_in_and_null_left_operand_semantics() {
-    let not_in = parse_check_wrapper("'x' NOT IN (SELECT value FROM roles)", &constraint())
-        .and_then(|statements| parse_in_subquery_check(&statements, &constraint()))
-        .expect("NOT IN");
-    assert!(not_in.negated);
-    let null_lhs = parse_check_wrapper("NULL IN (SELECT value FROM roles)", &constraint())
-        .and_then(|statements| parse_in_subquery_check(&statements, &constraint()))
-        .expect("NULL IN");
-    assert!(is_sql_null(&null_lhs.lhs));
-}
-
-#[test]
-fn ast_binding_replaces_only_new_compound_identifiers() {
-    let mut fields = HashMap::new();
-    fields.insert(
-        "name".to_string(),
-        nodedb_types::Value::String("admin".into()),
-    );
-    let mut statements = parse_check_wrapper(
-        "NEW.name IN (SELECT name FROM roles WHERE note = 'NEW.name') -- NEW.name\n",
-        &constraint(),
-    )
-    .expect("wrapper");
-    let expression = check_wrapper_expression_mut(&mut statements, &constraint()).expect("expr");
-    bind_new_references(expression, &fields, &constraint()).expect("bind");
-    let rendered = statements[0].to_string();
-    assert!(rendered.contains("'admin' IN"));
-    assert!(rendered.contains("'NEW.name'"));
-}
-
-#[test]
-fn ast_binding_rejects_non_scalar_values_instead_of_binding_null() {
-    let mut fields = HashMap::new();
-    fields.insert(
-        "role".to_string(),
-        nodedb_types::Value::Array(vec![nodedb_types::Value::String("admin".into())]),
-    );
-    let mut statements = parse_check_wrapper("NEW.role IN (SELECT name FROM roles)", &constraint())
-        .expect("wrapper");
-    let expression = check_wrapper_expression_mut(&mut statements, &constraint()).expect("expr");
-    assert!(bind_new_references(expression, &fields, &constraint()).is_err());
-}
-
-#[test]
-fn response_payload_limit_is_small_and_explicit() {
-    assert_eq!(MAX_CHECK_RESPONSE_PAYLOAD_BYTES, 64 * 1024);
-}
-
-fn count_of(json: &str) -> Result<u64, &'static str> {
-    decode_match_count(
-        crate::data::executor::response_codec::decode_payload_value(json.as_bytes())
-            .expect("json payload"),
-    )
-}
-
-#[test]
-fn count_decoder_requires_one_nonnegative_integer_count() {
-    assert_eq!(count_of("{\"cnt\":0}"), Ok(0));
-    assert_eq!(count_of("[{\"cnt\":2}]"), Ok(2));
-    for malformed in ["[]", "{\"cnt\":-1}", "{\"cnt\":1.0}", "{\"other\":1}"] {
-        assert!(count_of(malformed).is_err(), "{malformed}");
+fn a_form_no_write_can_judge_is_refused_with_its_reason() {
+    for (check_sql, reason) in [
+        ("EXISTS (SELECT 1 FROM refs)", "EXISTS"),
+        ("NEW.qty < (SELECT cap FROM caps)", "top-level IN"),
+        (
+            "NEW.code IN (SELECT code FROM refs) OR NEW.qty = 0",
+            "AND or OR",
+        ),
+        (
+            "NEW.a IN (SELECT a FROM r) AND NEW.b IN (SELECT b FROM r)",
+            "at most one subquery",
+        ),
+        (
+            "NEW.code IN (SELECT code FROM refs WHERE kind = NEW.kind)",
+            "reads the new row",
+        ),
+        (
+            "NEW.code IN (SELECT code FROM refs WHERE kind = other.kind)",
+            "not a column of the relation",
+        ),
+        ("upper(NEW.code) IN (SELECT code FROM refs)", "operand"),
+        ("NEW.\"Code\" IN (SELECT code FROM refs)", "operand"),
+        ("code IN (SELECT code FROM refs)", "NEW.field"),
+        ("NEW.n IN (SELECT max(n) FROM refs)", "folds its rows"),
+        ("NEW.n IN (SELECT a, b FROM refs)", "exactly one expression"),
+        ("NEW.n IN (SELECT * FROM refs)", "exactly one expression"),
+        ("NEW.n IN (SELECT n FROM refs GROUP BY n)", "GROUP BY"),
+        ("NEW.n IN (SELECT DISTINCT n FROM refs)", "DISTINCT"),
+        ("NEW.n IN (SELECT n FROM refs LIMIT 1)", "clause other than"),
+        (
+            "NEW.n IN (SELECT n FROM refs ORDER BY n)",
+            "clause other than",
+        ),
+        (
+            "NEW.n IN (SELECT a.n FROM a JOIN b ON a.id = b.id)",
+            "must not join",
+        ),
+        ("NEW.n IN (SELECT n FROM a, b)", "exactly one relation"),
+        (
+            "NEW.n IN (SELECT n FROM a UNION SELECT n FROM b)",
+            "one SELECT",
+        ),
+    ] {
+        let detail = refusal(check_sql);
+        assert!(detail.contains(reason), "{check_sql}: {detail}");
     }
-}
-
-/// A native count row decodes to the count its plain form holds.
-#[test]
-fn a_native_count_row_decodes() {
-    use nodedb_types::Value;
-
-    let row = Value::Object([("cnt".to_string(), Value::Integer(3))].into());
-    let native = zerompk::to_msgpack_vec(&row).expect("encode native");
-    let payload = crate::data::executor::response_codec::encode_binary_rows(&[native]);
-    let decoded = crate::data::executor::response_codec::decode_row_payload_value(
-        &payload,
-        crate::data::executor::response_codec::RowContext::Flat,
-    )
-    .expect("native count row decodes");
-    assert_eq!(decode_match_count(decoded), Ok(3));
 }

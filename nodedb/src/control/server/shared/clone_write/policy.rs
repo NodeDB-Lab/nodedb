@@ -63,7 +63,7 @@ pub(super) fn target_write_predicate(
 /// Evaluate `predicate` against one KV stored or incoming value.
 ///
 /// Non-object or undecodable bodies fail closed rather than admitting by
-/// omission, matching the Data Plane's `admit_kv_row` gate.
+/// omission, matching the Data Plane's `admit_kv_image` gate.
 pub(super) fn admit_kv_stored_body(
     predicate: &[u8],
     body: &[u8],

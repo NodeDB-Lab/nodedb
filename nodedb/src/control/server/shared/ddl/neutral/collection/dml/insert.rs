@@ -122,8 +122,8 @@ struct PreparedRow<'a> {
     fields: HashMap<String, nodedb_types::Value>,
 }
 
-/// Each row runs its INSTEAD OF and BEFORE bodies, sequence defaults, CHECK
-/// constraints and enum labels in row order. Consecutive rows with matching
+/// Each row runs its INSTEAD OF and BEFORE bodies, sequence defaults and enum
+/// labels in row order. Consecutive rows with matching
 /// keys go out as one INSERT batch; heterogeneous batches outside a transaction
 /// block run in an implicit transaction so every batch commits or rolls back
 /// together. Each written row then fires its SYNC AFTER bodies and writes its

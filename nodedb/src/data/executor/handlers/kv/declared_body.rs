@@ -2,18 +2,21 @@
 
 //! Re-typing a KV row body to its collection's declared numeric columns.
 //!
-//! A body keeps its shape: a map stays a map, and a raw `value` body stays
-//! raw. The rule per value is `strict_format::coerce_declared`, the one the
-//! schemaless document path runs.
+//! A body keeps its shape: a map stays a map, and a raw body stays raw. A raw
+//! body holds the collection's value column. The rule per value is
+//! `strict_format::coerce_declared`, the one the schemaless document path runs.
 
 use std::borrow::Cow;
 
 use nodedb_physical::physical_plan::{DeclaredColumn, KvDeclaredColumns, KvOp};
-use nodedb_query::msgpack_scan::{KvBodyError, kv_body_to_row, row_to_kv_body};
+use nodedb_query::msgpack_scan::{
+    KvBodyError, KvBodyShape, RAW_BODY_FIELD, kv_body_to_row, row_to_kv_body,
+};
 use nodedb_types::Value;
 
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::enforcement::check_constraint::check::{CheckScope, KvRowNames};
 use crate::data::executor::strict_format::{coerce_declared, stores_as};
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::kv::AtomicError;
@@ -33,7 +36,13 @@ pub(crate) fn coerce_kv_body<'a>(
     };
     let mut changed = false;
     for column in declared {
-        let Some(slot) = map.get_mut(&column.name) else {
+        // A raw body holds its column under the one field name it decodes to.
+        let field = if shape == KvBodyShape::Raw && column.raw_body {
+            RAW_BODY_FIELD
+        } else {
+            column.name.as_str()
+        };
+        let Some(slot) = map.get_mut(field) else {
             continue;
         };
         let coerced = coerce_declared(slot, column)?;
@@ -80,23 +89,31 @@ pub(in crate::data::executor) fn fit_and_admit_kv_image(
     declared: &[DeclaredColumn],
     rls_write_check: &nodedb_types::RlsWriteCheck,
     check_constraints: &[crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint],
-    identity_column: &str,
+    names: KvRowNames<'_>,
     key: &[u8],
     tid: u64,
     collection: &str,
-    crs: &nodedb_crs::CrsContext<'_>,
+    scope: CheckScope<'_>,
 ) -> Result<Option<Vec<u8>>, AtomicError> {
     let fitted =
         fit_kv_image(image, declared).map_err(|error| AtomicError::Declared(Box::new(error)))?;
     let final_image = fitted.as_deref().unwrap_or(image);
-    super::rls::admit_kv_row(rls_write_check, final_image, key, tid, collection, crs)
-        .map_err(|error| AtomicError::Rejected(Box::new(error)))?;
-    crate::data::executor::enforcement::check_constraint::check::check_kv_constraints_with(
-        check_constraints,
-        identity_column,
+    super::rls::admit_named_kv_row(
+        rls_write_check,
+        names.raw,
         final_image,
         key,
-        crs,
+        tid,
+        collection,
+        scope.crs,
+    )
+    .map_err(|error| AtomicError::Rejected(Box::new(error)))?;
+    crate::data::executor::enforcement::check_constraint::check::check_kv_constraints_with(
+        check_constraints,
+        names,
+        final_image,
+        key,
+        scope,
     )
     .map_err(|code| AtomicError::Rejected(Box::new(crate::Error::DataPlane(code))))?;
     Ok(fitted)

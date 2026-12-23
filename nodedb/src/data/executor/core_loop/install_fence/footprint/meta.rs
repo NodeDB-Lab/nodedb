@@ -100,7 +100,7 @@ pub(super) fn meta_footprint(op: &MetaOp, scope: &Scope) -> Footprint {
         MetaOp::VerifyHashChain { collection }
         | MetaOp::QueryLastValues { collection, .. }
         | MetaOp::QueryLastValue { collection, .. } => read_of(collection, scope),
-        MetaOp::StageWrite { plan } => stage_write_footprint(plan, scope),
+        MetaOp::StageWrite { plan, .. } => stage_write_footprint(plan, scope),
         MetaOp::StageSourcePage { txn_id, .. } => KeySet::new(scope).txn_overlay(*txn_id).write(),
         MetaOp::ClassifyStagedWrite {
             txn_id,

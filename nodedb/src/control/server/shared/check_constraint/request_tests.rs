@@ -1,61 +1,16 @@
-use super::filters_one_key;
+use super::preprocessed;
 
 #[test]
-fn filters_one_key_matches_point_literal_shapes() {
-    for sql in [
-        "UPDATE t SET lo = 5 WHERE id = 'x1'",
-        "UPDATE t SET lo = 5 WHERE id = 'x1';",
-        "UPDATE t SET lo = 5 WHERE 'x1' = id",
-        "UPDATE t SET lo = 5 WHERE id = -42",
-        "UPDATE t SET lo = 5 WHERE id IN ('x1')",
-        "UPDATE t SET lo = 5 WHERE id = 'it''s; -- /* */'",
-        "UPDATE t SET lo = 5 WHERE \"id\" = 'x1'",
-        "UPDATE t SET lo = 5 WHERE ID = 'x1'",
-        "UPDATE t SET lo = 5 WHERE t.id = 'x1'",
-        "UPDATE t AS r SET lo = 5 WHERE r.id = 'x1'",
-        "UPDATE t r SET lo = 5 WHERE r.id = 'x1'",
-        "UPDATE t SET lo = 5 WHERE id = 'x1' RETURNING lo",
-        "UPDATE t SET lo = 5 WHERE (id = 'x1')",
-        "/* lead */ UPDATE t SET note = 'héllo 😀' WHERE /* mid */ id = 'x1'",
-        "UPDATE t SET note = ' WHERE id = ''fake''' WHERE id = 'x1'",
-        "UPDATE t SET lo = 5\nWHERE\tid = 'x1'",
+fn an_upsert_and_an_object_literal_read_as_an_insert() {
+    for statement in [
+        "UPSERT INTO t (id, kind) VALUES ('a', 'x')",
+        "INSERT INTO t { id: 'a', kind: 'x' }",
     ] {
-        assert!(filters_one_key(sql, "id"), "expected match for: {sql}");
+        let text = preprocessed(statement);
+        assert!(text.starts_with("INSERT INTO"), "{text}");
+        assert!(text.contains("VALUES"), "{text}");
     }
-}
-
-#[test]
-fn filters_one_key_handles_unicode_and_quoted_identifiers() {
-    assert!(filters_one_key(
-        "UPDATE \"MyTable\" AS \"M\" SET lo = 5 WHERE \"M\".\"é\" = 'café'",
-        "é"
-    ));
-    assert!(!filters_one_key(
-        "UPDATE t SET lo = 5 WHERE \"ID\" = 'x1'",
-        "id"
-    ));
-}
-
-#[test]
-fn filters_one_key_rejects_non_point_and_foreign_filters() {
-    for sql in [
-        "UPDATE t SET lo = 5",
-        "UPDATE t SET note = ' WHERE id = ''fake'''",
-        "UPDATE t SET lo = 5 WHERE id = 'x1' AND hi > 0",
-        "UPDATE t SET lo = 5 WHERE id = 'x1' OR id = 'x2'",
-        "UPDATE t SET lo = 5 WHERE id IN ('x1', 'x2')",
-        "UPDATE t SET lo = 5 WHERE NOT (id = 'x1')",
-        "UPDATE t SET lo = 5 WHERE id = NULL",
-        "UPDATE t SET lo = 5 WHERE id = other_col",
-        "UPDATE t SET lo = 5 WHERE id = $1",
-        "UPDATE t SET lo = 5 WHERE id = (SELECT 'x1')",
-        "UPDATE t SET lo = 5 WHERE userid = 'x1'",
-        "UPDATE t SET lo = 5 WHERE other.id = 'x1'",
-        "UPDATE t AS r SET lo = 5 WHERE t.id = 'x1'",
-        "UPDATE t SET lo = 5 FROM other WHERE id = 'x1'",
-        "UPDATE t SET lo = 5 WHERE id = 'x1' LIMIT 1",
-        "SELECT * FROM t WHERE id = 'x1'",
-    ] {
-        assert!(!filters_one_key(sql, "id"), "expected reject for: {sql}");
+    for statement in ["UPDATE t SET kind = 'x'", "SELECT 1"] {
+        assert_eq!(preprocessed(statement), statement);
     }
 }

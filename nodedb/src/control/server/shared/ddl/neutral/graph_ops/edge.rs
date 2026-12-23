@@ -97,8 +97,7 @@ pub async fn set_node_labels(
     // Inside a block the write stages with the transaction, so ROLLBACK drops it.
     if in_transaction_block(txn_ctx) {
         let affected =
-            stage_edge_write_in_txn(state, tenant_id, database_id, vshard_id, plan, txn_ctx)
-                .await?;
+            stage_edge_write_in_txn(state, identity, database_id, vshard_id, plan, txn_ctx).await?;
         return Ok(vec![DdlResult::Status {
             command: tag.to_string(),
             rows_affected: Some(affected),

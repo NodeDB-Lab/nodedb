@@ -59,12 +59,13 @@ fn a_staged_write_resolves_and_a_resolve_part_is_left_alone() {
     let (state, _dir) = state();
     let mut staged = PhysicalPlan::Meta(MetaOp::StageWrite {
         plan: Box::new(put(KvDeclaredColumns::pending())),
+        check_facts: Vec::new(),
     });
     assert!(
         resolve_kv_declared_columns(&state, TenantId::new(1), &mut staged).expect("resolve"),
         "the staged write resolves"
     );
-    let PhysicalPlan::Meta(MetaOp::StageWrite { plan }) = &staged else {
+    let PhysicalPlan::Meta(MetaOp::StageWrite { plan, .. }) = &staged else {
         panic!("a staged write");
     };
     assert_eq!(columns_of(plan), KvDeclaredColumns::none());

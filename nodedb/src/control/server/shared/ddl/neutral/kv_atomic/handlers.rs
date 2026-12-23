@@ -15,10 +15,8 @@ use nodedb_physical::physical_plan::{KvCounterShape, KvOp, PhysicalPlan};
 use nodedb_sql::planner::dml_helpers::KvCounterKind;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::dispatch::{
-    KvAtomicDispatch, ddl_err, dispatch_and_respond, name_arg, parse_function_args, parse_i64,
-    parse_optional_ttl, unquote,
-};
+use super::args::{name_arg, parse_function_args, parse_i64, parse_optional_ttl, unquote};
+use super::dispatch::{KvAtomicDispatch, ddl_err, dispatch_and_respond};
 
 /// Handle `SELECT KV_INCR(collection, key, delta [, TTL => seconds])`
 ///

@@ -7,10 +7,6 @@
 //! with the NEW row a BEFORE body left. After it staged and changed a row:
 //! fire the SYNC AFTER ROW bodies. Every body joins the transaction.
 //!
-//! A point UPDATE of a collection with CHECK constraints and no row body
-//! still derives its NEW row from the OLD row the transaction holds, and
-//! checks it.
-//!
 //! A row write that finds no row to update or delete changes nothing, so no
 //! row trigger fires for it.
 
@@ -91,19 +87,7 @@ pub(super) async fn fire_before(
     {
         info.event = DmlEvent::Update;
     }
-    let fires_body = fires_row_body(ctx, scope, &info);
-    let checks_only = !fires_body
-        && matches!(
-            task.plan,
-            PhysicalPlan::Document(DocumentOp::PointUpdate { .. })
-        )
-        && has_subquery_check_constraints(
-            ctx.state,
-            task.database_id,
-            task.tenant_id,
-            &info.collection,
-        )?;
-    if !fires_body && !checks_only {
+    if !fires_row_body(ctx, scope, &info) {
         return Ok(BeforeOutcome::Proceed(None));
     }
 
@@ -147,11 +131,6 @@ pub(super) async fn fire_before(
         return Ok(BeforeOutcome::Proceed(None));
     };
     info.new_fields = new_fields;
-    if checks_only {
-        enforce_checks(ctx, task.database_id, task.tenant_id, &info).await?;
-        return Ok(BeforeOutcome::Proceed(None));
-    }
-
     let fired = fire_pre_dispatch_triggers(DispatchTriggerParams {
         state: ctx.state,
         identity: ctx.identity,
@@ -176,7 +155,6 @@ pub(super) async fn fire_before(
             mutated_fields: None,
         } => {}
     }
-    enforce_checks(ctx, task.database_id, task.tenant_id, &info).await?;
     Ok(BeforeOutcome::Proceed(Some(RowWrite { info, old_row })))
 }
 
@@ -194,61 +172,6 @@ pub(super) fn has_check_constraints(
             .catalog()
             .get_collection(database_id, tenant_id.as_u64(), bare)?;
     Ok(entry.is_some_and(|stored| !stored.check_constraints.is_empty()))
-}
-
-/// Whether `collection` has any subquery CHECK constraint that must evaluate on
-/// the Control Plane.
-fn has_subquery_check_constraints(
-    state: &SharedState,
-    database_id: crate::types::DatabaseId,
-    tenant_id: crate::types::TenantId,
-    collection: &str,
-) -> crate::Result<bool> {
-    let bare = nodedb_types::CollectionKey::from_qualified_str(database_id, collection)?.name();
-    let entry =
-        state
-            .credentials
-            .catalog()
-            .get_collection(database_id, tenant_id.as_u64(), bare)?;
-    Ok(entry.is_some_and(|stored| stored.check_constraints.iter().any(|c| c.has_subquery)))
-}
-
-/// Check the NEW row an INSERT or UPDATE writes, as its BEFORE bodies left
-/// it, against the collection's subquery CHECK constraints.
-async fn enforce_checks(
-    ctx: &TxnTaskContext<'_>,
-    database_id: crate::types::DatabaseId,
-    tenant_id: crate::types::TenantId,
-    info: &DmlWriteInfo,
-) -> crate::Result<()> {
-    if !matches!(info.event, DmlEvent::Insert | DmlEvent::Update) {
-        return Ok(());
-    }
-    let Some(new_row) = info.new_fields.as_ref() else {
-        return Ok(());
-    };
-    let collection =
-        nodedb_types::CollectionKey::from_qualified_str(database_id, &info.collection)?.name();
-    let Some(entry) = ctx.state.credentials.catalog().get_collection(
-        database_id,
-        tenant_id.as_u64(),
-        collection,
-    )?
-    else {
-        return Ok(());
-    };
-    if !entry.check_constraints.iter().any(|c| c.has_subquery) {
-        return Ok(());
-    }
-    crate::control::server::shared::check_constraint::enforce_check_constraints(
-        ctx.state,
-        ctx.identity,
-        database_id,
-        &entry.check_constraints,
-        new_row,
-    )
-    .await
-    .map_err(crate::Error::from)
 }
 
 /// Fire the SYNC AFTER ROW bodies of a row write that staged.

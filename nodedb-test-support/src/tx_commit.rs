@@ -89,6 +89,7 @@ pub fn commit_plans(
             rx,
             in_txn(PhysicalPlan::Meta(MetaOp::StageWrite {
                 plan: Box::new(plan.clone()),
+                check_facts: Vec::new(),
             })),
         );
         if staged.status != Status::Ok {

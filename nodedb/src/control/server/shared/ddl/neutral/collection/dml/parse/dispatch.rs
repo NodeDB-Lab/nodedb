@@ -10,6 +10,7 @@ use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::server::pgwire::types::error_to_sqlstate;
 use crate::control::server::response_shape::types::returning_command_verb_for_plans;
 use crate::control::server::shared::authorization::{AuthorizedTaskSet, authorize_task_set};
+use crate::control::server::shared::check_constraint::tasks_write_subquery_checked_row;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::server::shared::quota_admission::admit_quota_for_tasks;
 use crate::control::server::shared::session::DmlTxnCtx;
@@ -245,7 +246,14 @@ async fn dispatch_planned(
                 )
             )
         });
-    if several_writes == Some(SeveralWrites::ImplicitTxn) || has_orchestrated_write {
+    // A row a subquery `CHECK` judges stages too: its values are read in the
+    // transaction, and COMMIT refuses the write when they changed.
+    let has_subquery_check =
+        !in_txn_block && tasks_write_subquery_checked_row(state, &statement.tasks)?;
+    if several_writes == Some(SeveralWrites::ImplicitTxn)
+        || has_orchestrated_write
+        || has_subquery_check
+    {
         drop(authorized_tasks);
         let results = run_implicit_task_loop(&statement).await?;
         return Ok(tag_returning_results(results, returning_verb));

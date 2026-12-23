@@ -3,8 +3,36 @@
 //! RLS resolution for key-value engine operations.
 
 use nodedb_physical::physical_plan::{KvBatchIntent, KvOp};
+use nodedb_query::msgpack_scan::{KvBodyShape, kv_body_shape};
+use nodedb_types::{CollectionKey, QualifiedCollection};
 
 use super::context::RlsCtx;
+use super::filters::get_rls_write;
+use crate::data::executor::handlers::kv::raw_body::KvRawColumn;
+
+/// Admit one body a write supplies whole. A raw body is judged under the
+/// collection's value column, as the row a read shows.
+fn admit_kv_body(
+    ctx: &RlsCtx<'_>,
+    collection: &QualifiedCollection,
+    body: &[u8],
+) -> crate::Result<()> {
+    if kv_body_shape(body) != KvBodyShape::Raw
+        || get_rls_write(ctx.store, ctx.tenant_id, collection.as_str(), ctx.auth)?.is_empty()
+    {
+        return ctx.admit_write_image(collection, body);
+    }
+    let database_id = QualifiedCollection::database_of_stored(collection.as_str())?;
+    let key = CollectionKey::from_qualified_str(database_id, collection.as_str())?;
+    let stored = ctx
+        .catalog
+        .get_collection(database_id, ctx.tenant_id, key.name())?;
+    let column = stored
+        .as_ref()
+        .map(KvRawColumn::of_stored)
+        .unwrap_or_default();
+    ctx.admit_write_image(collection, &column.named_body(body)?)
+}
 
 /// Exhaustive over [`KvOp`] so a new key-value operation forces a decision
 /// between injecting, refusing, and no-op.
@@ -88,7 +116,7 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
             rls_write_check,
             ..
         } => {
-            ctx.admit_write_image(collection, value)?;
+            admit_kv_body(ctx, collection, value)?;
             ctx.set_write_check(collection, rls_write_check)?;
             ctx.set_post_filters(collection, rls_filters)
         }
@@ -99,7 +127,7 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
             rls_filters,
             ..
         } => {
-            ctx.admit_write_image(collection, value)?;
+            admit_kv_body(ctx, collection, value)?;
             ctx.set_post_filters(collection, rls_filters)
         }
 
@@ -137,7 +165,7 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
             ..
         } => {
             for (_, value) in entries.iter() {
-                ctx.admit_write_image(collection, value)?;
+                admit_kv_body(ctx, collection, value)?;
             }
             ctx.set_write_check(collection, rls_write_check)?;
             ctx.set_post_filters(collection, rls_filters)

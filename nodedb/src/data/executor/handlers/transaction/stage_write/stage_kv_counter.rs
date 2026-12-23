@@ -149,6 +149,39 @@ impl CoreLoop {
         )
     }
 
+    /// Decide one staged KV row body against the compiled RLS write policy.
+    /// KV values are always MessagePack/raw bytes, never Binary Tuple, even when
+    /// the collection has a declared strict schema for its named primary key.
+    pub(in crate::data::executor) fn stage_admit_kv_write(
+        &self,
+        rls_write_check: &nodedb_types::RlsWriteCheck,
+        body: &[u8],
+        identity: &crate::engine::document::store::RowIdentity,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+    ) -> crate::Result<()> {
+        if matches!(
+            rls_write_check.decision(),
+            nodedb_types::WriteGateDecision::AdmitAll
+        ) {
+            return Ok(());
+        }
+        let raw = self.kv_raw_column(database_id, tid, collection);
+        crate::data::executor::handlers::rls_write_gate::admit_stored_row(
+            rls_write_check,
+            crate::data::executor::handlers::rls_write_gate::GatedRow {
+                body: &raw.named_body(body)?,
+                identity,
+                strict_schema: None,
+                identity_column: &self.identity_column(database_id, tid, collection),
+            },
+            tid,
+            collection,
+            &self.crs_context(),
+        )
+    }
+
     /// Admit and `CHECK`-validate a staged KV post-image.
     pub(super) fn stage_admit_and_check_kv_image(
         &self,

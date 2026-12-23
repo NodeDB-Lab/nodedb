@@ -17,7 +17,6 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::handlers::kv::search_index::{KvSearchTarget, kv_reap_ordinal};
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::task::ExecutionTask;
@@ -116,14 +115,9 @@ impl CoreLoop {
                 ..
             } = mutation
             {
-                if let Err(error) = admit_kv_row(
-                    rls_write_check,
-                    value,
-                    key,
-                    tid,
-                    collection.as_str(),
-                    &self.crs_context(),
-                ) {
+                if let Err(error) =
+                    self.admit_kv_image(rls_write_check, value, key, did, tid, collection.as_str())
+                {
                     return self.response_error(task, error);
                 }
                 if let Err(error) =

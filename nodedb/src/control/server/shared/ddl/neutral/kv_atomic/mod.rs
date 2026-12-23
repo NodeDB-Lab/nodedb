@@ -11,20 +11,19 @@
 //!
 //! [`handlers`] holds the four public `SELECT KV_*(...)` entry points.
 //! [`dispatch`] holds the shared in-transaction dispatch path
-//! (`dispatch_and_respond`, reused by the sibling `transfer` module) plus the
-//! argument-parsing and response-shaping helpers every KV DDL family in this
-//! directory reuses (`kv_sorted_index`, `weighted_pick`, `rate_gate`,
+//! (`dispatch_and_respond`, reused by the sibling `transfer` module) and the
+//! response shaping. [`args`] holds the argument parsing every KV DDL family
+//! reuses (`kv_sorted_index`, `weighted_pick`, `rate_gate`,
 //! `transfer`).
 
+mod args;
 pub mod dispatch;
 pub mod handlers;
 
+pub(crate) use args::{name_arg, parse_function_args, split_args, unquote};
 pub(crate) use dispatch::{
     KV_CAS_COLUMNS, KV_DECR_COLUMNS, KV_GETSET_COLUMNS, KV_INCR_COLUMNS, KV_INCR_FLOAT_COLUMNS,
     TRANSFER_COLUMNS,
 };
-pub(crate) use dispatch::{
-    KvAtomicDispatch, dispatch_and_respond, error_to_ddl, name_arg, parse_function_args,
-    single_text_col, split_args, unquote,
-};
+pub(crate) use dispatch::{KvAtomicDispatch, dispatch_and_respond, error_to_ddl, single_text_col};
 pub use handlers::{kv_cas, kv_getset, kv_incr, kv_incr_float};

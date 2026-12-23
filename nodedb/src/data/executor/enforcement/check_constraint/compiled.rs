@@ -5,37 +5,57 @@
 
 use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::CheckConstraintWire;
-use nodedb_query::expr::{RowLookup, SqlExpr};
+use nodedb_query::expr::{BinaryOp, RowLookup, SqlExpr, eval_quantified_compare};
 use nodedb_query::{Edge, Truth};
 use nodedb_types::Value;
 
+use super::subquery::CheckSubqueries;
 use crate::bridge::envelope::ErrorCode;
 
-/// One simple (non-subquery) table `CHECK` constraint parsed once at
-/// registration.
+/// What a `CHECK` evaluates against the post-image.
+#[derive(Debug, Clone, PartialEq)]
+enum CheckBody {
+    /// The whole expression reads the row alone.
+    Row(SqlExpr),
+    /// `operand [NOT] IN (subquery)`: `operand` reads the row, and the write
+    /// carries the subquery's values.
+    Membership { operand: SqlExpr, negated: bool },
+}
+
+/// One table `CHECK` constraint parsed once at registration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledCheckConstraint {
     /// Constraint name, reported verbatim on failure.
     pub name: String,
     /// Original SQL check text, reported verbatim on failure.
     pub check_sql: String,
-    expr: Result<SqlExpr, ErrorCode>,
+    body: Result<CheckBody, ErrorCode>,
 }
 
 impl CompiledCheckConstraint {
     /// Compile one wire constraint into a Data Plane evaluator.
     pub fn compile(def: &CheckConstraintWire) -> Self {
-        let bare = strip_new_prefix(&def.check_sql);
-        let expr = nodedb_query::expr_parse::parse_generated_expr(&bare)
-            .map(|(expr, _deps)| expr)
-            .map_err(|e| ErrorCode::RejectedConstraint {
-                constraint: "check".into(),
-                detail: format!("CHECK constraint '{}' failed to parse: {e}", def.name),
-            });
+        let parsed = match &def.membership {
+            None => {
+                nodedb_query::expr_parse::parse_generated_expr(&strip_new_prefix(&def.check_sql))
+                    .map(|(expr, _deps)| CheckBody::Row(expr))
+            }
+            Some(membership) => nodedb_query::expr_parse::parse_generated_expr(
+                &membership.operand_sql,
+            )
+            .map(|(operand, _deps)| CheckBody::Membership {
+                operand,
+                negated: membership.negated,
+            }),
+        };
+        let body = parsed.map_err(|e| ErrorCode::RejectedConstraint {
+            constraint: "check".into(),
+            detail: format!("CHECK constraint '{}' failed to parse: {e}", def.name),
+        });
         Self {
             name: def.name.clone(),
             check_sql: def.check_sql.clone(),
-            expr,
+            body,
         }
     }
 
@@ -50,13 +70,30 @@ impl CompiledCheckConstraint {
     /// non-zero values pass; `FALSE` (or zero/other falsey scalar) rejects
     /// with SQLSTATE `23514` (`check_violation`). Evaluation errors keep their
     /// own SQLSTATE (e.g. `22012` for division by zero).
+    ///
+    /// `IN` is `= ANY` and `NOT IN` is `<> ALL` over the values in
+    /// `subqueries`, so a NULL value makes an unmatched operand `UNKNOWN`.
     pub fn evaluate<R: RowLookup + ?Sized>(
         &self,
         row: &R,
         crs: &CrsContext<'_>,
+        subqueries: &CheckSubqueries,
     ) -> Result<(), ErrorCode> {
-        let expr = self.expr.as_ref().map_err(Clone::clone)?;
-        let result = expr.eval_borrowed(row, crs).map_err(ErrorCode::from)?;
+        let result = match self.body.as_ref().map_err(Clone::clone)? {
+            CheckBody::Row(expr) => expr.eval_borrowed(row, crs).map_err(ErrorCode::from)?,
+            CheckBody::Membership { operand, negated } => {
+                let Some(values) = subqueries.values_of(self)? else {
+                    return Ok(());
+                };
+                let operand = operand.eval_borrowed(row, crs).map_err(ErrorCode::from)?;
+                let op = if *negated {
+                    BinaryOp::NotEq
+                } else {
+                    BinaryOp::Eq
+                };
+                eval_quantified_compare(&operand, op, *negated, values).map_err(ErrorCode::from)?
+            }
+        };
         let truth = match result {
             Value::Integer(n) => Truth::from_bool(n != 0),
             ref other => Truth::from_value(other).unwrap_or(Truth::False),
@@ -123,6 +160,10 @@ pub fn strip_new_prefix(sql: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "subquery_tests.rs"]
+mod subquery_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
@@ -132,6 +173,7 @@ mod tests {
         CompiledCheckConstraint::compile(&CheckConstraintWire {
             name: "c_range".into(),
             check_sql: sql.into(),
+            membership: None,
         })
     }
 
@@ -163,7 +205,8 @@ mod tests {
             check
                 .evaluate(
                     &row(&[("lo", Value::Integer(1)), ("hi", Value::Integer(5))]),
-                    &crs
+                    &crs,
+                    &CheckSubqueries::Unresolved,
                 )
                 .is_ok()
         );
@@ -172,13 +215,18 @@ mod tests {
                 .evaluate(
                     &row(&[("lo", Value::Null), ("hi", Value::Integer(0))]),
                     &crs,
+                    &CheckSubqueries::Unresolved,
                 )
                 .is_ok(),
             "NULL comparison yields UNKNOWN, which passes CHECK"
         );
         assert!(
             check
-                .evaluate(&row(&[("hi", Value::Integer(0))]), &crs)
+                .evaluate(
+                    &row(&[("hi", Value::Integer(0))]),
+                    &crs,
+                    &CheckSubqueries::Unresolved
+                )
                 .is_ok(),
             "absent column evaluates as NULL/UNKNOWN and passes"
         );
@@ -187,6 +235,7 @@ mod tests {
             .evaluate(
                 &row(&[("lo", Value::Integer(10)), ("hi", Value::Integer(5))]),
                 &crs,
+                &CheckSubqueries::Unresolved,
             )
             .expect_err("10 <= 5 must fail CHECK");
         assert!(matches!(
@@ -203,6 +252,7 @@ mod tests {
             .evaluate(
                 &row(&[("a", Value::Integer(10)), ("b", Value::Integer(0))]),
                 &crs,
+                &CheckSubqueries::Unresolved,
             )
             .expect_err("division by zero must surface eval error");
         assert_eq!(err, ErrorCode::DivisionByZero);

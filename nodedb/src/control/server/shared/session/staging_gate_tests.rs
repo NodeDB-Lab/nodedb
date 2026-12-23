@@ -16,6 +16,18 @@ fn shared_state(dir: &tempfile::TempDir) -> std::sync::Arc<SharedState> {
     SharedState::new(dispatcher, wal).expect("state")
 }
 
+fn identity() -> AuthenticatedIdentity {
+    AuthenticatedIdentity::new_internal_service(
+        0,
+        "_staging_gate_test",
+        TenantId::new(1),
+        vec![crate::control::security::identity::Role::Superuser],
+        true,
+        None,
+        crate::control::security::identity::DatabaseSet::All,
+    )
+}
+
 fn unbufferable_write() -> PhysicalTask {
     PhysicalTask {
         tenant_id: TenantId::new(1),
@@ -91,6 +103,7 @@ async fn an_unbufferable_write_is_refused_inside_a_block() {
 
     let routed = route_in_tx_write(
         &state,
+        &identity(),
         &sessions,
         SessionId::from(&addr),
         task,
@@ -122,6 +135,7 @@ async fn an_unbufferable_write_applies_outside_a_block() {
 
     let routed = route_in_tx_write(
         &state,
+        &identity(),
         &sessions,
         SessionId::from(&addr),
         unbufferable_write(),

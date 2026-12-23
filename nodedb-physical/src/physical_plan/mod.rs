@@ -64,13 +64,14 @@ pub use crdt::{CrdtDeleteTarget, CrdtOp, CrdtWriteVerb, decode_fields_body, enco
 pub use doc_config_canon::CanonError;
 pub use doc_config_wire::{DocConfigWire, DocConfigWireError};
 pub use document::{
-    BalancedDef, CheckConstraintWire, DeclaredColumn, DocIndexFence, DocIndexOwner, DocumentOp,
-    DocumentPageSource, DocumentRegisterSpec, DocumentResolveOutcome, DocumentResolvedMutation,
-    EmptyValidTime, EnforcementOptions, GeneratedColumnSpec, IndexProbe, MaterializedSumBinding,
-    OllpPredictedEdge, PendingColumns, PeriodLockConfig, QuerySource, RedoSumTargets,
-    RegisteredIndex, RegisteredIndexState, ResolvedSumTarget, ReturningColumns, ReturningItem,
-    ReturningSpec, RowSource, StorageConversion, StorageMode, SumTargetKey, TOP_LEVEL_BUILD_PATH,
-    TextFieldSet, TimeseriesSchema, UpdateValue, UpsertValidTime, ValidTimeBounds, ValidTimeChange,
+    BalancedDef, CheckConstraintWire, CheckFacts, CheckMembershipWire, DeclaredColumn,
+    DocIndexFence, DocIndexOwner, DocumentOp, DocumentPageSource, DocumentRegisterSpec,
+    DocumentResolveOutcome, DocumentResolvedMutation, EmptyValidTime, EnforcementOptions,
+    GeneratedColumnSpec, IndexProbe, MaterializedSumBinding, OllpPredictedEdge, PendingColumns,
+    PeriodLockConfig, QuerySource, RedoSumTargets, RegisteredIndex, RegisteredIndexState,
+    ResolvedSumTarget, ReturningColumns, ReturningItem, ReturningSpec, RowSource,
+    StorageConversion, StorageMode, SumTargetKey, TOP_LEVEL_BUILD_PATH, TextFieldSet,
+    TimeseriesSchema, UpdateValue, UpsertValidTime, ValidTimeBounds, ValidTimeChange,
     ValidTimeRowMissing, resolved_sum_surrogate, row_valid_time,
 };
 pub use document_pin_needs::{DocumentPinNeeds, document_pin_needs};

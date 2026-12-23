@@ -179,20 +179,8 @@ impl NodeDbPgHandler {
         // Authoritative for both `PhysicalTask::database_id` and `$auth.database_id`.
         let database_id = scope.database_id();
 
-        // Enforce general CHECK constraints for INSERT/UPDATE before planning.
-        self.enforce_check_constraints_if_needed(
-            clean_sql,
-            identity,
-            tenant_id,
-            database_id,
-            scope.auth(),
-            self.sessions.tx_id(session_id),
-        )
-        .await
-        .map_err(StatementSetupError::from)?;
-
         // Validate enum-typed column values for INSERT/UPDATE before planning.
-        self.enforce_enum_labels_if_needed(clean_sql, tenant_id, database_id)
+        self.enforce_enum_labels_if_needed(clean_sql, identity, database_id)
             .map_err(StatementSetupError::from)?;
 
         // Cache key isn't session-knob-scoped, so bypass entirely under a strategy

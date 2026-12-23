@@ -65,7 +65,7 @@ pub(super) fn inject_meta(ctx: &RlsCtx<'_>, op: &mut MetaOp) -> crate::Result<()
             Ok(())
         }
 
-        MetaOp::StageWrite { plan } => walk(ctx, plan),
+        MetaOp::StageWrite { plan, .. } => walk(ctx, plan),
         MetaOp::ClassifyStagedWrite { op, .. } => super::document::inject_document(ctx, op),
         MetaOp::StageSourcePage { .. } => Ok(()),
 

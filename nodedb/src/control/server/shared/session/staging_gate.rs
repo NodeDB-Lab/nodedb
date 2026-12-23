@@ -27,6 +27,7 @@ use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response, Status};
 use crate::control::gateway::RouteDecision;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
+use crate::control::server::shared::check_constraint::resolve_check_facts;
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_staged_write};
 use crate::control::server::shared::quota_admission::admit_quota_for_dispatch;
 use crate::control::server::shared::session::StatementDeadline;
@@ -36,7 +37,7 @@ use crate::control::server::shared::sql::staging_predicates::{
 use crate::control::server::shared::write_admission::{plan_is_write, plan_requires_txn_buffering};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TxnId, VShardId};
-use nodedb_physical::physical_plan::{ClusterArrayOp, CrdtOp, DocumentOp, MetaOp};
+use nodedb_physical::physical_plan::{CheckFacts, ClusterArrayOp, CrdtOp, DocumentOp, MetaOp};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::array_fanout_stage::stage_cluster_array_write;
@@ -127,8 +128,12 @@ pub enum StagingGateError {
 /// protocol-specific error-to-wire mapping is applied). It is `Fn` because a
 /// `ClusterArrayOp::{Put, Delete}` fans out into one staging dispatch per
 /// owning vShard.
+///
+/// `identity` runs the statement: the subqueries of the target's `CHECK`s
+/// read with its rights.
 pub async fn route_in_tx_write<F, Fut>(
     state: &SharedState,
+    identity: &AuthenticatedIdentity,
     sessions: &SessionStore,
     session_id: SessionId,
     mut task: PhysicalTask,
@@ -194,14 +199,12 @@ where
     // reshaped first into the per-shard plans COMMIT can replay. A predicate
     // write stages with its prediction, and every write with the edge tasks
     // it derives.
-    super::predicted_stage::stage_predicted_write(state, sessions, session_id, task, &dispatch)
-        .await
+    super::predicted_stage::stage_predicted_write(
+        state, identity, sessions, session_id, task, &dispatch,
+    )
+    .await
 }
 
-/// Wrap `plan` in a `MetaOp::StageWrite` task addressed to `vshard_id`,
-/// carrying the transaction id. Shared by every staging-overlay dispatch: a
-/// plain in-transaction write below, and `array_fanout_stage`'s per-shard
-/// fan-out of a `ClusterArrayOp::{Put, Delete}`.
 /// The collection and rejected line count of a staged timeseries ingest
 /// whose stage-time preview rejected a line. `None` for every other write.
 fn staged_ts_rejections(plan: &PhysicalPlan, payload: &[u8]) -> Option<(String, u64)> {
@@ -217,12 +220,20 @@ fn staged_ts_rejections(plan: &PhysicalPlan, payload: &[u8]) -> Option<(String, 
     (rejected > 0).then(|| (collection.as_str().to_owned(), rejected))
 }
 
+/// Wrap `plan` in a `MetaOp::StageWrite` task addressed to `vshard_id`,
+/// carrying the transaction id. Shared by every staging-overlay dispatch: a
+/// plain in-transaction write below, and `array_fanout_stage`'s per-shard
+/// fan-out of a `ClusterArrayOp::{Put, Delete}`.
+///
+/// `check_facts` holds the values of the subquery `CHECK`s that judge the
+/// rows of `plan`.
 pub(super) fn wrap_stage_write(
     tenant_id: TenantId,
     vshard_id: VShardId,
     database_id: DatabaseId,
     txn_id: Option<TxnId>,
     plan: PhysicalPlan,
+    check_facts: Vec<CheckFacts>,
 ) -> PhysicalTask {
     PhysicalTask {
         tenant_id,
@@ -230,6 +241,7 @@ pub(super) fn wrap_stage_write(
         database_id,
         plan: PhysicalPlan::Meta(MetaOp::StageWrite {
             plan: Box::new(plan),
+            check_facts,
         }),
         post_set_op: PostSetOp::None,
         txn_id,
@@ -348,6 +360,8 @@ where
         task.database_id,
         sessions.tx_id(session_id),
         task.plan.clone(),
+        // A page stages only into a collection with no subquery `CHECK`.
+        Vec::new(),
     );
     let identity = sessions.identity(session_id);
     let scope = auth_scope(state, identity.as_ref(), task.database_id)?;
@@ -389,6 +403,7 @@ where
 /// in-transaction point write uses — no separate staging code to drift.
 pub(super) async fn stage_write<F, Fut>(
     state: &SharedState,
+    identity: &AuthenticatedIdentity,
     sessions: &SessionStore,
     session_id: SessionId,
     task: PhysicalTask,
@@ -405,16 +420,20 @@ where
         }));
     };
 
+    let check_facts = resolve_check_facts(state, identity, sessions, session_id, &task)
+        .await
+        .map_err(StagingGateError::Dispatch)?;
     let stage_task = wrap_stage_write(
         task.tenant_id,
         task.vshard_id,
         task.database_id,
         sessions.tx_id(session_id),
         task.plan.clone(),
+        check_facts,
     );
 
-    let identity = sessions.identity(session_id);
-    let scope = auth_scope(state, identity.as_ref(), task.database_id)?;
+    let metered = sessions.identity(session_id);
+    let scope = auth_scope(state, metered.as_ref(), task.database_id)?;
     admit_staging_quota(state, scope.as_ref(), &task.plan)?;
 
     let resp = match resolve_leader(&stage_task, state) {

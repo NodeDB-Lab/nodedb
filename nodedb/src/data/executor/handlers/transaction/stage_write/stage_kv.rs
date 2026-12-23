@@ -13,7 +13,6 @@ use super::context::StageCtx;
 use super::stage_kv_predicate::{StageKvPredicateDeleteParams, StageKvPredicateUpdateParams};
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::handlers::write_match_cut::write_match_cut;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TxnId;
@@ -51,6 +50,10 @@ impl CoreLoop {
             crate::data::executor::handlers::kv::unbound::refuse_unbound_kv_write(op)
         {
             return self.response_error(task, refusal);
+        }
+        if let Err(code) = self.refuse_unnamed_raw_body(task.request.database_id.as_u64(), tid, op)
+        {
+            return self.response_error(task, code);
         }
         // A staged row body holds its declared numeric columns' values, as an
         // autocommit write does.
@@ -306,13 +309,13 @@ impl CoreLoop {
         ttl_ms: u64,
         rls_write_check: &nodedb_types::RlsWriteCheck,
     ) -> Response {
-        if let Err(e) = admit_kv_row(
+        if let Err(e) = self.admit_kv_image(
             rls_write_check,
             value,
             key,
+            ctx.database_id,
             ctx.tid,
             ctx.collection,
-            &self.crs_context(),
         ) {
             return self.response_error(ctx.task, e);
         }
@@ -322,13 +325,13 @@ impl CoreLoop {
         ) {
             match self.resolve_kv_current(ctx, key) {
                 Ok(Some(existing)) => {
-                    if let Err(e) = admit_kv_row(
+                    if let Err(e) = self.admit_kv_image(
                         rls_write_check,
                         &existing,
                         key,
+                        ctx.database_id,
                         ctx.tid,
                         ctx.collection,
-                        &self.crs_context(),
                     ) {
                         return self.response_error(ctx.task, e);
                     }
@@ -365,13 +368,13 @@ impl CoreLoop {
         ttl_ms: u64,
         rls_write_check: &nodedb_types::RlsWriteCheck,
     ) -> Response {
-        if let Err(e) = admit_kv_row(
+        if let Err(e) = self.admit_kv_image(
             rls_write_check,
             value,
             key,
+            ctx.database_id,
             ctx.tid,
             ctx.collection,
-            &self.crs_context(),
         ) {
             return self.response_error(ctx.task, e);
         }

@@ -34,6 +34,7 @@ fn class(op: MetaOp, txn: Option<TxnId>) -> Footprint {
 fn a_staged_write_keys_its_collection_and_its_overlay() {
     let stage = MetaOp::StageWrite {
         plan: Box::new(put("a")),
+        check_facts: Vec::new(),
     };
     assert_eq!(
         class(stage, Some(TxnId::new(2))),
@@ -48,6 +49,7 @@ fn a_staged_label_set_keys_the_graph() {
             node_id: "n".into(),
             labels: vec!["Person".into()],
         })),
+        check_facts: Vec::new(),
     };
     assert_eq!(
         class(stage, Some(TxnId::new(2))),

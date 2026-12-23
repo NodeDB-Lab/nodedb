@@ -13,7 +13,7 @@
 //! silently diverged: one of them appended raw bytes verbatim into a msgpack
 //! map, and every scan path served `value: 118` for a stored `"v1"`.
 
-use crate::msgpack_scan::kv_body::{ClassifiedBody, classify_body};
+use crate::msgpack_scan::kv_body::{ClassifiedBody, RAW_BODY_FIELD, classify_body};
 use crate::msgpack_scan::{KvBodyError, inject_str_field, write_map_header, write_str};
 
 /// Declared primary-key and single-value column names for shaping a KV row.
@@ -136,7 +136,7 @@ pub fn kv_row_msgpack_with_shape(
                 .map_err(KvBodyError::Encode)
         }
         ClassifiedBody::Raw => {
-            let value_field = shape.single_value_col.unwrap_or("value");
+            let value_field = shape.single_value_col.unwrap_or(RAW_BODY_FIELD);
             let emit_pk = declared_pk.filter(|pk| *pk != value_field);
             let extra = usize::from(emit_pk.is_some());
             let mut buf = Vec::with_capacity(value.len() + key.len() * (1 + extra) + 32);
@@ -368,8 +368,6 @@ mod tests {
     fn declared_shape_aliases_raw_map_and_native_rows() {
         use super::{KvRowShape, kv_row_msgpack_with_shape, kv_row_shape_from_schema};
         use nodedb_types::Value;
-        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
-
         let schema = StrictSchema::new(vec![
             ColumnDef::required("k", ColumnType::String).with_primary_key(),
             ColumnDef::nullable("v", ColumnType::String),
