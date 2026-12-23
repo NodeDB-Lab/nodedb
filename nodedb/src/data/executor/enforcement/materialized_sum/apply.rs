@@ -154,7 +154,7 @@ impl CoreLoop {
             {
                 continue;
             }
-            for (join_value, delta) in coalesce(fold_sum_deltas(binding, images, &crs)?) {
+            for (join_value, delta) in coalesce(fold_sum_deltas(binding, images, &crs)?)? {
                 // A zero net delta leaves the stored total unchanged, so the
                 // read-modify-write would rewrite the row byte-for-byte. An
                 // UPDATE that touched no amount produces exactly this.
@@ -273,18 +273,24 @@ fn resolved_target(
 /// question moot for deltas produced by a single fold.
 pub(in crate::data::executor) fn coalesce(
     deltas: Vec<super::delta::SumDelta>,
-) -> Vec<(String, Decimal)> {
+) -> crate::Result<Vec<(String, Decimal)>> {
     let mut totals: Vec<(String, Decimal)> = Vec::with_capacity(deltas.len());
     for delta in deltas {
         match totals
             .iter()
             .position(|(join_value, _)| join_value.as_str() == delta.join_value.as_str())
         {
-            Some(index) => totals[index].1 += delta.delta,
+            Some(index) => {
+                totals[index].1 = crate::query::checked_decimal_add(
+                    totals[index].1,
+                    delta.delta,
+                    &delta.join_value,
+                )?;
+            }
             None => totals.push((delta.join_value, delta.delta)),
         }
     }
-    totals
+    Ok(totals)
 }
 
 #[cfg(test)]

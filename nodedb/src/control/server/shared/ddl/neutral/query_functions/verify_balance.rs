@@ -174,7 +174,8 @@ pub async fn verify_balance(
                     )
                 })?;
             if let Some(d) = value_to_decimal(&delta) {
-                computed += d;
+                computed = crate::query::checked_decimal_add(computed, d, &collection)
+                    .map_err(|e| DdlError::from_error(&e))?;
             }
         }
 

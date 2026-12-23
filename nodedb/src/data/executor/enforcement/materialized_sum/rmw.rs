@@ -144,7 +144,11 @@ impl CoreLoop {
             .get(params.target_column)
             .and_then(json_to_decimal)
             .unwrap_or(Decimal::ZERO);
-        let new_balance = current + params.delta;
+        let new_balance = crate::query::checked_decimal_add(
+            current,
+            params.delta,
+            &format!("{}.{}", params.target_collection, params.target_column),
+        )?;
 
         // Always stored as a string: `f64` is lossy past 15 significant digits,
         // and a balance is exactly the column where that shows up.

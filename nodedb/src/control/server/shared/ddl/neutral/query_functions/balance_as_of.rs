@@ -191,10 +191,12 @@ pub async fn balance_as_of(
                 )
             })?;
         if let Some(d) = value_to_decimal(&delta_val) {
-            recent_sum += d;
+            recent_sum = crate::query::checked_decimal_add(recent_sum, d, &collection)
+                .map_err(|e| DdlError::from_error(&e))?;
         }
     }
 
-    let as_of_balance = current_balance - recent_sum;
+    let as_of_balance = crate::query::checked_decimal_sub(current_balance, recent_sum, &collection)
+        .map_err(|e| DdlError::from_error(&e))?;
     Ok(single_result(&as_of_balance.to_string()))
 }

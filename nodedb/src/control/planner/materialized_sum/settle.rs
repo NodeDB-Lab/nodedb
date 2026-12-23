@@ -164,7 +164,7 @@ pub(super) fn settle_cross_shard_images(
                 input.crs,
             )?);
         }
-        for (join_value, delta) in crate::query::coalesce_binding_deltas(folded) {
+        for (join_value, delta) in crate::query::coalesce_binding_deltas(folded)? {
             // A zero net delta leaves the stored total unchanged, so the
             // read-modify-write on the target will rewrite the row
             // byte-for-byte. Shipping a task for it will also make an

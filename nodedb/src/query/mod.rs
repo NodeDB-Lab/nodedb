@@ -16,7 +16,8 @@ pub use fusion::{
     reciprocal_rank_fusion_weighted,
 };
 pub use materialized_sum_delta::{
-    binding_amount, binding_insert_deltas, binding_join_value, json_to_decimal,
+    binding_amount, binding_insert_deltas, binding_join_value, checked_decimal_add,
+    checked_decimal_sub, json_to_decimal,
 };
 pub use materialized_sum_homing::{sum_target_is_co_resident, sum_target_vshard};
 pub use materialized_sum_images::{

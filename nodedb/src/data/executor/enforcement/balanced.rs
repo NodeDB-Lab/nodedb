@@ -106,9 +106,9 @@ pub fn check_balanced(
     for entry in entries {
         let (debit_sum, credit_sum) = groups.entry(&entry.group_key).or_default();
         if entry.entry_type == def.debit_value {
-            *debit_sum += entry.amount;
+            add_to_group_sum(collection, &entry.group_key, debit_sum, entry.amount)?;
         } else if entry.entry_type == def.credit_value {
-            *credit_sum += entry.amount;
+            add_to_group_sum(collection, &entry.group_key, credit_sum, entry.amount)?;
         }
         // Unknown entry_type values are ignored (not debits or credits).
     }
@@ -119,6 +119,24 @@ pub fn check_balanced(
         }
     }
 
+    Ok(())
+}
+
+/// Add `amount` to one side of group `group_key`. A sum outside the DECIMAL
+/// range is refused, because no comparison of the two sides holds for it.
+pub(in crate::data::executor) fn add_to_group_sum(
+    collection: &str,
+    group_key: &str,
+    sum: &mut Decimal,
+    amount: Decimal,
+) -> crate::Result<()> {
+    *sum = sum
+        .checked_add(amount)
+        .ok_or_else(|| crate::Error::NumericValueOutOfRange {
+            detail: format!(
+                "BALANCED sum of group '{group_key}' in '{collection}' is out of the DECIMAL range"
+            ),
+        })?;
     Ok(())
 }
 

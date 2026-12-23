@@ -267,3 +267,17 @@ fn update_that_preserves_amount_is_allowed() {
     );
     assert!(check_balanced("ledger", &def, &entries).is_ok());
 }
+
+#[test]
+fn a_group_sum_out_of_range_is_refused() {
+    let leg = |entry_type: &str| BalancedEntry {
+        group_key: "j-1".into(),
+        entry_type: entry_type.into(),
+        amount: Decimal::MAX,
+    };
+    for side in ["DEBIT", "CREDIT"] {
+        let error = check_balanced("ledger", &test_def(), &[leg(side), leg(side)])
+            .expect_err("the sum is out of range");
+        assert!(matches!(error, crate::Error::NumericValueOutOfRange { .. }));
+    }
+}

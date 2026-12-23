@@ -25,7 +25,9 @@ use rust_decimal::Decimal;
 
 use nodedb_physical::physical_plan::{MaterializedSumBinding, UpdateValue};
 
-use super::materialized_sum_delta::{binding_amount, binding_join_value};
+use super::materialized_sum_delta::{
+    binding_amount, binding_join_value, checked_decimal_add, checked_decimal_sub,
+};
 
 /// One signed contribution a write makes to one target row's running total.
 ///
@@ -79,8 +81,11 @@ pub fn binding_image_deltas(
                 // Same target: only the DIFFERENCE moves. Re-adding the new
                 // value in full would double-count the row's old contribution.
                 (Some(old_target), Some(new_target)) if old_target == new_target => {
-                    let delta = binding_amount(binding, new_doc, crs)?
-                        - binding_amount(binding, old_doc, crs)?;
+                    let delta = checked_decimal_sub(
+                        binding_amount(binding, new_doc, crs)?,
+                        binding_amount(binding, old_doc, crs)?,
+                        &binding.target_collection,
+                    )?;
                     Ok(vec![BindingDelta {
                         join_value: new_target,
                         delta,
@@ -118,18 +123,21 @@ pub fn binding_image_deltas(
 ///
 /// Two rows moving value onto the same target settle as ONE balance write: the
 /// target row is read and written once, whichever plane performs the write.
-pub fn coalesce_binding_deltas(deltas: Vec<BindingDelta>) -> Vec<(String, Decimal)> {
+pub fn coalesce_binding_deltas(deltas: Vec<BindingDelta>) -> crate::Result<Vec<(String, Decimal)>> {
     let mut totals: Vec<(String, Decimal)> = Vec::with_capacity(deltas.len());
     for entry in deltas {
         match totals
             .iter()
             .position(|(join_value, _)| *join_value == entry.join_value)
         {
-            Some(index) => totals[index].1 += entry.delta,
+            Some(index) => {
+                totals[index].1 =
+                    checked_decimal_add(totals[index].1, entry.delta, &entry.join_value)?;
+            }
             None => totals.push((entry.join_value, entry.delta)),
         }
     }
-    totals
+    Ok(totals)
 }
 
 /// The document a statement's `SET` assignments produce from one pre-image.
