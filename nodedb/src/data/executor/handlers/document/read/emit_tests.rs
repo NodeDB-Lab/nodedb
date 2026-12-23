@@ -102,3 +102,18 @@ fn a_refused_chunk_ends_the_stream_in_a_terminal_error() {
         Some(&ErrorCode::ResourcesExhausted)
     );
 }
+
+/// An inline plan's caller reads one response: every row, and no partial
+/// frame on the ring.
+#[test]
+fn an_inline_plan_answers_in_one_response() {
+    let mut h = harness(8);
+    h.core.run_mode.inline = true;
+    let answer = h.core.send_document_rows_raw(&task(), &rows(4), 1);
+    assert!(!answer.partial);
+    assert_eq!(answer.status, Status::Ok, "{:?}", answer.error_code);
+    let (count, _) =
+        nodedb_query::msgpack_scan::array_header(answer.payload.as_ref(), 0).expect("a row array");
+    assert_eq!(count, 4);
+    assert!(h.responses.try_pop().is_err());
+}

@@ -263,6 +263,7 @@ mod http_result_projection;
 mod in_subquery_expr_lhs_555;
 mod in_subquery_limit_536;
 mod ingest_valid_time;
+mod inline_plan_rows;
 mod insert_page_conflicts;
 mod insert_select_autocommit_txn;
 mod insert_select_cross_engine;

@@ -30,6 +30,13 @@ impl GroupedAggResult {
         }
     }
 
+    /// Create the one group of an aggregate with no GROUP BY and no time
+    /// bucket, if absent. That aggregate answers one row even when it reads
+    /// none: COUNT is 0 and every other aggregate is NULL.
+    pub fn ensure_scalar_group(&mut self) {
+        self.merge_group(GroupKey::default(), &[]);
+    }
+
     /// Merge one group's accumulators into this result, creating the group's
     /// entry if it is not already present.
     pub(super) fn merge_group(&mut self, key: GroupKey, accums: &[AggAccum]) {
@@ -203,3 +210,7 @@ pub(super) fn for_each_set_bit(mask: &[u64], row_count: usize, mut f: impl FnMut
         }
     }
 }
+
+#[cfg(test)]
+#[path = "types_tests.rs"]
+mod tests;

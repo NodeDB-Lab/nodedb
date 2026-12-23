@@ -75,14 +75,14 @@ impl CoreLoop {
     /// the install applied.
     pub(in crate::data::executor) fn end_parked_execution(&mut self, task: &ExecutionTask) {
         self.apply_scope = Default::default();
-        self.unbudgeted_scan = false;
+        self.run_mode = Default::default();
         self.recharge_written_tenant(task);
     }
 
     /// Active per-query scan byte budget (`0` when running inside `QueryOp::UnbudgetedScan`).
     #[inline]
     pub(in crate::data::executor) fn effective_scan_budget_bytes(&self) -> usize {
-        if self.unbudgeted_scan {
+        if self.run_mode.unbudgeted_scan {
             0
         } else {
             self.query_tuning.max_scan_result_bytes
@@ -97,7 +97,23 @@ impl CoreLoop {
         }
     }
 
-    /// Execute an arbitrary physical plan (used for inline sub-plans in multi-way joins).
+    /// Run an inline plan: a sub-plan whose rows the calling handler reads.
+    /// An inline plan answers its caller and nothing else: the response holds
+    /// every row, and no partial chunk leaves the core.
+    pub(in crate::data::executor) fn run_inline_plan(
+        &mut self,
+        task: &ExecutionTask,
+        plan: &PhysicalPlan,
+    ) -> Response {
+        let previous = std::mem::replace(&mut self.run_mode.inline, true);
+        let response = self.execute_plan(task, plan);
+        self.run_mode.inline = previous;
+        response
+    }
+
+    /// Execute a physical plan whose response is the response of the plan
+    /// around it. A handler that reads the rows itself calls
+    /// [`CoreLoop::run_inline_plan`].
     pub(in crate::data::executor) fn execute_plan(
         &mut self,
         task: &ExecutionTask,

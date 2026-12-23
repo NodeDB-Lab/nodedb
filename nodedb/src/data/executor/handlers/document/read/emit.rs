@@ -3,7 +3,8 @@
 //! Response emission helpers for document scans.
 //!
 //! Rows go out as msgpack passthrough via `encode_raw_document_rows`, in
-//! chunks when the row count exceeds `stream_chunk_size`.
+//! chunks when the row count exceeds `stream_chunk_size`. An inline plan
+//! answers its caller, so its rows go out in one response.
 //!
 //! A chunk boundary is a deadline safe point. A statement that goes over
 //! mid-stream returns a terminal `DeadlineExceeded` frame instead of its last
@@ -31,7 +32,8 @@ impl CoreLoop {
         rows: &[(String, Vec<u8>)],
         chunk_size: usize,
     ) -> Response {
-        if rows.len() <= chunk_size {
+        // An inline plan's caller reads one response.
+        if self.run_mode.inline || rows.len() <= chunk_size {
             match response_codec::encode_raw_document_rows(rows) {
                 Ok(payload) => self.response_with_payload(task, payload),
                 Err(e) => self.response_error(task, ErrorCode::from(e)),

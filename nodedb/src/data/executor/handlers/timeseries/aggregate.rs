@@ -211,6 +211,12 @@ impl CoreLoop {
             merged.merge(tiers);
         }
 
+        // Phase 2d: A scalar aggregate has its one row. Seeded after every
+        // source merged.
+        if group_by.is_empty() && bucket_interval_ms == 0 {
+            merged.ensure_scalar_group();
+        }
+
         // The column each aggregate reads, so an extreme over an instant
         // column renders as an instant and a gap fills with the type its AVG
         // has. `*` names no column and reads Text.

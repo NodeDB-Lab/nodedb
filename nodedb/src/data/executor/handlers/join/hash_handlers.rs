@@ -190,7 +190,7 @@ impl CoreLoop {
         // prefix. We strip the prefix with suffix matching so the probe-side
         // hash lookup finds the right field regardless of qualification.
         let (left_docs, left_key_strs) = if let Some(sub_plan) = left_input {
-            let sub_response = self.execute_plan(join.task, sub_plan);
+            let sub_response = self.run_inline_plan(join.task, sub_plan);
             let docs =
                 match crate::data::executor::response_codec::decode_response_to_docs(&sub_response)
                 {
@@ -225,7 +225,7 @@ impl CoreLoop {
                     Ok(plan) => plan,
                     Err(e) => return self.response_error(join.task, ErrorCode::from(e)),
                 };
-            let resp = self.execute_plan(join.task, &scan_plan);
+            let resp = self.run_inline_plan(join.task, &scan_plan);
             // Forward a failing sub-plan response (e.g. ResourcesExhausted
             // from the bitmap scan) instead of swallowing it to an empty
             // Vec, which would silently return a zero-row join.
@@ -279,7 +279,7 @@ impl CoreLoop {
 
         // Resolve the right side.
         let right_docs = if let Some(sub_plan) = right_input {
-            let sub_response = self.execute_plan(join.task, sub_plan);
+            let sub_response = self.run_inline_plan(join.task, sub_plan);
             match crate::data::executor::response_codec::decode_response_to_docs(&sub_response) {
                 Some(docs) => docs,
                 None => return sub_response,
@@ -295,7 +295,7 @@ impl CoreLoop {
                     Ok(plan) => plan,
                     Err(e) => return self.response_error(join.task, ErrorCode::from(e)),
                 };
-            let resp = self.execute_plan(join.task, &scan_plan);
+            let resp = self.run_inline_plan(join.task, &scan_plan);
             // Forward a failing sub-plan response (e.g. ResourcesExhausted
             // from the bitmap scan) instead of swallowing it to an empty
             // Vec, which would silently return a zero-row join.

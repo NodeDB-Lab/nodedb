@@ -61,7 +61,7 @@ impl CoreLoop {
         let inner_docs = match &row.inner_plan {
             None => Vec::new(),
             Some(plan) => {
-                let resp = self.execute_plan(task, plan);
+                let resp = self.run_inline_plan(task, plan);
                 if matches!(resp.status, Status::Error) {
                     return Err(resp);
                 }
