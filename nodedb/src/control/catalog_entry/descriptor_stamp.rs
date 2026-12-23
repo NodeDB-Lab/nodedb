@@ -335,6 +335,12 @@ pub fn stamp_batch(
 ) -> crate::Result<Vec<CatalogEntry>> {
     let mut stamped_entries = Vec::with_capacity(entries.len());
     for entry in entries {
+        if super::incarnation::stamp::deleted_in_batch(&stamped_entries, &entry) {
+            stamped_entries.push(super::incarnation::stamp::stamp_recreate(
+                entry, clock, catalog,
+            )?);
+            continue;
+        }
         let mut stamped = stamp(entry, clock, catalog)?;
         if let Some(prior) = stamped_entries
             .iter()

@@ -407,3 +407,28 @@ pub fn written_row(entry: &CatalogEntry) -> Option<(RowKey<'_>, Incarnation)> {
         _ => return None,
     })
 }
+
+/// What the last of a run of entries did to one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChange {
+    /// The row exists, at this incarnation.
+    Written(Incarnation),
+    /// The row is absent.
+    Deleted,
+}
+
+/// The last change `entries` make to `key`'s row, `None` when they leave it
+/// alone.
+pub fn last_change<'a>(
+    entries: impl IntoIterator<Item = &'a CatalogEntry, IntoIter: DoubleEndedIterator>,
+    key: &RowKey<'_>,
+) -> Option<RowChange> {
+    entries.into_iter().rev().find_map(|entry| {
+        if let Some((written, incarnation)) = written_row(entry)
+            && written == *key
+        {
+            return Some(RowChange::Written(incarnation));
+        }
+        (delete_key(entry).as_ref() == Some(key)).then_some(RowChange::Deleted)
+    })
+}

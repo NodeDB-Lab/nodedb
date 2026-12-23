@@ -34,11 +34,18 @@ pub async fn create_synonym_group(
     let tenant_id_u64 = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    // Duplicate check via in-memory registry, scoped to this database.
-    if state
-        .synonym_registry
-        .exists(database_id_u64, tenant_id_u64, name)
-    {
+    // Duplicate check via in-memory registry, scoped to this database, with
+    // this block's own CREATE and DROP counted.
+    if crate::control::catalog_overlay::exists_in_block(
+        &crate::control::catalog_entry::incarnation::RowKey::SynonymGroup(
+            database_id_u64,
+            tenant_id_u64,
+            name,
+        ),
+        state
+            .synonym_registry
+            .exists(database_id_u64, tenant_id_u64, name),
+    ) {
         return Err(err(
             "42710",
             format!("synonym group '{name}' already exists"),

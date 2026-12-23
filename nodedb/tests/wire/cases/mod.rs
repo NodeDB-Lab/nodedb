@@ -42,6 +42,7 @@ mod bitemporal_index_convert;
 mod bitemporal_predicate_writes;
 mod bitemporal_statement_cut;
 mod bitemporal_valid_time_range;
+mod block_drop_create_same_name;
 mod budget_emergency_recovery_457;
 mod bulk_dml_event_emission;
 mod bytea_hex_literals;

@@ -24,6 +24,7 @@ mod function;
 mod index_record;
 mod materialized_view;
 mod owner;
+mod presence;
 mod procedure;
 mod retention_policy;
 mod sequence;
@@ -35,6 +36,7 @@ pub use self::function::resolve_function;
 pub use self::index_record::{resolve_index_record, resolve_index_records};
 pub use self::materialized_view::resolve_materialized_view;
 pub use self::owner::resolve_owner;
+pub use self::presence::exists_in_block;
 pub use self::procedure::resolve_procedure;
 pub use self::retention_policy::{
     resolve_retention_policies, resolve_retention_policy, resolve_retention_policy_for_collection,
