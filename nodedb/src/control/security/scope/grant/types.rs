@@ -63,7 +63,7 @@ impl ScopeGrant {
         let now = now_secs();
         if now < self.expires_at {
             ScopeStatus::Active
-        } else if now < self.expires_at + self.grace_period_secs {
+        } else if now < self.expires_at.saturating_add(self.grace_period_secs) {
             ScopeStatus::Grace
         } else {
             ScopeStatus::Expired
