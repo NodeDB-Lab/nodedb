@@ -96,7 +96,7 @@ pub(super) async fn sum_fixture_on(server: TestServer) -> TestServer {
     exec(
         &server,
         &format!(
-            "CREATE COLLECTION {POSTINGS} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+            "CREATE COLLECTION {POSTINGS} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')"
         ),
     )
@@ -104,7 +104,7 @@ pub(super) async fn sum_fixture_on(server: TestServer) -> TestServer {
     exec(
         &server,
         &format!(
-            "ALTER COLLECTION {ACCOUNTS} ADD COLUMN balance TEXT \
+            "ALTER COLLECTION {ACCOUNTS} ADD COLUMN balance DECIMAL \
              MATERIALIZED_SUM SOURCE {POSTINGS} \
              ON {POSTINGS}.account_id = {ACCOUNTS}.id VALUE {POSTINGS}.amount"
         ),
@@ -113,7 +113,7 @@ pub(super) async fn sum_fixture_on(server: TestServer) -> TestServer {
     exec(
         &server,
         &format!(
-            "CREATE COLLECTION {FEED} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+            "CREATE COLLECTION {FEED} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')"
         ),
     )

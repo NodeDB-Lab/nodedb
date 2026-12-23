@@ -16,6 +16,7 @@ mod column_list;
 mod dispatcher;
 mod engine_suffix;
 mod flags;
+mod materialized_sum;
 mod type_clause;
 mod with_clause;
 

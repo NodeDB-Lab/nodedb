@@ -39,7 +39,7 @@ async fn two_column_fixture() -> TestServer {
         &server,
         &format!(
             "CREATE COLLECTION {POSTINGS} \
-             (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT, fee TEXT) \
+             (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL, fee DECIMAL) \
              WITH (engine='document_strict')"
         ),
     )
@@ -48,7 +48,7 @@ async fn two_column_fixture() -> TestServer {
         exec(
             &server,
             &format!(
-                "ALTER COLLECTION {ACCOUNTS} ADD COLUMN {column} TEXT \
+                "ALTER COLLECTION {ACCOUNTS} ADD COLUMN {column} DECIMAL \
                  MATERIALIZED_SUM SOURCE {POSTINGS} \
                  ON {POSTINGS}.account_id = {ACCOUNTS}.id VALUE {POSTINGS}.{value}"
             ),

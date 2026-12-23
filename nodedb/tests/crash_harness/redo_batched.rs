@@ -93,14 +93,14 @@ pub async fn create(h: &CrashHarness, names: &Names) {
     ))
     .await;
     h.exec(&format!(
-        "CREATE COLLECTION {} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT, pad TEXT) \
+        "CREATE COLLECTION {} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL, pad TEXT) \
          WITH (engine='document_strict')",
         names.source
     ))
     .await;
     let (source, target) = (&names.source, &names.target);
     h.exec(&format!(
-        "ALTER COLLECTION {target} ADD COLUMN balance TEXT \
+        "ALTER COLLECTION {target} ADD COLUMN balance DECIMAL \
          MATERIALIZED_SUM SOURCE {source} \
          ON {source}.account_id = {target}.id VALUE {source}.amount"
     ))

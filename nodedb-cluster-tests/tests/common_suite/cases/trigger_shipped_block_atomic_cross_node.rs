@@ -109,14 +109,14 @@ async fn a_shipped_write_commits_with_its_derived_writes_or_not_at_all() {
         .expect("create accounts");
     cluster
         .exec_ddl_on_any_leader(&format!(
-            "CREATE COLLECTION {entries} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+            "CREATE COLLECTION {entries} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')"
         ))
         .await
         .expect("create entries");
     cluster
         .exec_ddl_on_any_leader(&format!(
-            "ALTER COLLECTION {accounts} ADD COLUMN balance TEXT \
+            "ALTER COLLECTION {accounts} ADD COLUMN balance DECIMAL \
              MATERIALIZED_SUM SOURCE {entries} \
              ON {entries}.account_id = {accounts}.id VALUE {entries}.amount"
         ))

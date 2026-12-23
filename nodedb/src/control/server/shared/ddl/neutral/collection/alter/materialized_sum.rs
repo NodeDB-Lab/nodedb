@@ -29,6 +29,10 @@ use crate::control::server::shared::ddl::neutral::collection::helpers::parse_ori
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
 
+use super::materialized_sum_validate::{
+    ensure_not_array, validate_binding_depth, validate_join_target, validate_source_columns,
+    validate_sum_collection, validate_target, validate_total_column_type,
+};
 use super::support::{err, load_active_collection, status};
 
 /// The fully parsed `ADD COLUMN ... MATERIALIZED_SUM ...` statement.
@@ -43,6 +47,8 @@ pub(super) struct MaterializedSumRequest<'a> {
     pub source_collection: &'a str,
     /// Column on the source side that names the target row.
     pub join_column: &'a str,
+    /// Column the `ON` clause names on the target side: its row key.
+    pub target_join_column: &'a str,
     /// Source column whose value each row contributes.
     pub value_expr: &'a str,
 }
@@ -67,6 +73,7 @@ pub(super) async fn add_materialized_sum(
         target_column_type,
         source_collection,
         join_column,
+        target_join_column,
         value_expr,
     } = *req;
 
@@ -109,6 +116,7 @@ pub(super) async fn add_materialized_sum(
         database_id,
         &def,
         target_column_type,
+        target_join_column,
     )
     .await?;
 
@@ -124,26 +132,6 @@ pub(super) async fn add_materialized_sum(
     Ok(status("ALTER COLLECTION"))
 }
 
-/// Refuse a target that cannot hold the running total `column`.
-fn validate_target(target: &StoredCollection, column: &str) -> Result<(), DdlError> {
-    crate::control::server::shared::ddl::neutral::collection::enforcement::validate_sum_target(
-        target,
-    )
-    .map_err(|e| err(e.sqlstate(), e.to_string()))?;
-    validate_sum_collection(target, "target")?;
-    if target
-        .materialized_sums
-        .iter()
-        .any(|m| m.target_column == column)
-    {
-        return Err(err(
-            "42710",
-            format!("materialized sum already defined for column '{column}'"),
-        ));
-    }
-    Ok(())
-}
-
 /// The target and source rows that bind `def`, each built from the committed
 /// catalog as it stands now. The source row is unchanged: it is in the batch
 /// so its descriptor drains with the target's.
@@ -156,9 +144,12 @@ pub(super) fn bound_collections(
     database_id: DatabaseId,
     def: &MaterializedSumDef,
     target_column_type: &str,
+    target_join_column: &str,
 ) -> Result<[StoredCollection; 2], DdlError> {
     let mut target = load_active_collection(state, database_id, tenant_id, &def.target_collection)?;
     validate_target(&target, &def.target_column)?;
+    validate_join_target(&target, &def.source_collection, target_join_column)?;
+    validate_total_column_type(&target, &def.target_column, target_column_type)?;
     let existing: Vec<MaterializedSumDef> = state
         .credentials
         .catalog()
@@ -170,6 +161,7 @@ pub(super) fn bound_collections(
     validate_binding_depth(&existing, &def.target_collection, &def.source_collection)?;
     let source = load_active_collection(state, database_id, tenant_id, &def.source_collection)?;
     validate_sum_collection(&source, "source")?;
+    validate_source_columns(&source, &def.join_column, &def.value_expr)?;
     declare_target_column(&mut target, &def.target_column, target_column_type)?;
     target.materialized_sums.push(def.clone());
     Ok([target, source])
@@ -222,64 +214,6 @@ fn declare_target_column(
     coll.collection_type = CollectionType::strict(schema.clone());
     coll.timeseries_config = sonic_rs::to_string(&schema).ok();
     super::strict_schema::add_field(coll, column, declared_type);
-    Ok(())
-}
-
-/// Refuse a binding that will make some collection both a materialized-sum
-/// source and a materialized-sum target.
-///
-/// Maintenance of a materialized sum writes the target row through a plain
-/// document write that deliberately does not re-enter enforcement — that is
-/// what makes the recursion floor structural rather than depth-limited. The
-/// consequence is that propagation stops after exactly one hop: in a chain
-/// `A -> B -> C`, a write to `A` updates `B` but never reaches `C`, and the
-/// sum on `C` silently drifts. A cycle is the same defect closed on itself.
-///
-/// Every stored binding is an edge `source -> target`. Requiring that no
-/// collection carries both an inbound and an outbound edge bounds every path
-/// at length one, which rules out chains and cycles of any length alike.
-fn validate_binding_depth(
-    existing: &[MaterializedSumDef],
-    target_collection: &str,
-    source_collection: &str,
-) -> Result<(), DdlError> {
-    let chain_error = |downstream: &str, upstream: &str| {
-        err(
-            "0A000",
-            format!(
-                "materialized sum from '{source_collection}' into '{target_collection}' would \
-                 chain through '{upstream}' -> '{downstream}': a materialized-sum target cannot \
-                 also be a source for another materialized sum, because maintenance writes do \
-                 not propagate past the first hop"
-            ),
-        )
-    };
-
-    if target_collection.eq_ignore_ascii_case(source_collection) {
-        return Err(chain_error(target_collection, source_collection));
-    }
-
-    // The new target already feeds another collection: it will become both a
-    // sink (of this binding) and a source (of that one).
-    if let Some(downstream) = existing
-        .iter()
-        .find(|m| m.source_collection.eq_ignore_ascii_case(target_collection))
-    {
-        return Err(chain_error(
-            &downstream.target_collection,
-            target_collection,
-        ));
-    }
-
-    // The new source is already fed by another collection: same defect, one
-    // hop upstream.
-    if let Some(upstream) = existing
-        .iter()
-        .find(|m| m.target_collection.eq_ignore_ascii_case(source_collection))
-    {
-        return Err(chain_error(source_collection, &upstream.source_collection));
-    }
-
     Ok(())
 }
 
@@ -365,69 +299,3 @@ async fn authorize_and_validate_sum_source(
 
     Ok(())
 }
-
-fn ensure_not_array(
-    state: &SharedState,
-    tenant_id: nodedb_types::TenantId,
-    database_id: DatabaseId,
-    collection: &str,
-    role: &str,
-) -> Result<(), DdlError> {
-    let is_array = {
-        let guard = state
-            .array_catalog
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .lookup_by_name_in_database(tenant_id, database_id, collection)
-            .is_some()
-    };
-    if is_array {
-        return Err(err(
-            "0A000",
-            format!(
-                "collection '{collection}' cannot be a materialized-sum {role}: array \
-                 collections do not support materialized-sum triggers"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Refuse `ADD MATERIALIZED_SUM` when `coll` is not an active document collection
-/// (`CRDT`, `vector-primary`, `columnar`, `timeseries`, `spatial`, or `kv`).
-fn validate_sum_collection(coll: &StoredCollection, role: &str) -> Result<(), DdlError> {
-    let unsupported = |reason: &str| {
-        err(
-            "0A000",
-            format!(
-                "collection '{}' cannot be a materialized-sum {role}: {reason}",
-                coll.name
-            ),
-        )
-    };
-    if coll.crdt {
-        return Err(unsupported(
-            "CRDT collections reconcile writes outside the atomic materialized-sum path",
-        ));
-    }
-    if coll.primary == nodedb_types::PrimaryEngine::Vector || coll.vector_primary.is_some() {
-        return Err(unsupported(
-            "vector-primary collections do not support materialized-sum triggers",
-        ));
-    }
-    match &coll.collection_type {
-        CollectionType::Document(_) => Ok(()),
-        CollectionType::Columnar(profile) => Err(unsupported(&format!(
-            "{} collections do not support materialized-sum triggers",
-            profile.as_str()
-        ))),
-        CollectionType::KeyValue(_) => Err(unsupported(
-            "key-value collections do not support materialized-sum triggers",
-        )),
-    }
-}
-
-#[cfg(test)]
-#[path = "materialized_sum_tests.rs"]
-mod tests;

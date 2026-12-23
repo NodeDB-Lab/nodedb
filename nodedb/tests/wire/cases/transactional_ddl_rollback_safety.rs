@@ -214,7 +214,7 @@ async fn add_materialized_sum_fails_closed_in_transaction_with_25001() {
         .unwrap();
     server
         .exec(
-            "CREATE COLLECTION ms_guard_post (id TEXT PRIMARY KEY, acct_id TEXT, amount TEXT) \
+            "CREATE COLLECTION ms_guard_post (id TEXT PRIMARY KEY, acct_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')",
         )
         .await
@@ -231,7 +231,7 @@ async fn add_materialized_sum_fails_closed_in_transaction_with_25001() {
     server.exec("BEGIN").await.unwrap();
     assert_fails_25001(
         &server,
-        "ALTER COLLECTION ms_guard_acct ADD COLUMN balance TEXT \
+        "ALTER COLLECTION ms_guard_acct ADD COLUMN balance DECIMAL \
          MATERIALIZED_SUM SOURCE ms_guard_post \
          ON ms_guard_post.acct_id = ms_guard_acct.id VALUE ms_guard_post.amount",
     )

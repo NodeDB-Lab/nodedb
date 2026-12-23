@@ -22,13 +22,15 @@ use super::materialized_sum::bound_collections;
 use super::support::{err, load_active_collection};
 
 /// Commit the binding `def` and its target column of type
-/// `target_column_type`.
+/// `target_column_type`. `target_join_column` is the column `ON` names on the
+/// target.
 pub(super) async fn commit_binding(
     state: &SharedState,
     tenant_id: TenantId,
     database_id: DatabaseId,
     def: &MaterializedSumDef,
     target_column_type: &str,
+    target_join_column: &str,
 ) -> Result<(), DdlError> {
     // The proposer carries `crate::Error`. A refusal keeps its own SQLSTATE
     // here and is returned in place of the proposer's error.
@@ -45,6 +47,7 @@ pub(super) async fn commit_binding(
             database_id,
             def,
             target_column_type,
+            target_join_column,
         )
         .map_err(refuse)?;
         Ok(rows

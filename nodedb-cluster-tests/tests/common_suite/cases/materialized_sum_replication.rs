@@ -92,14 +92,14 @@ async fn declare_fixture(cluster: &TestCluster, source: &str, target: &str) {
         .expect("create the target collection");
     cluster
         .exec_ddl_on_any_leader(&format!(
-            "CREATE COLLECTION {source} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+            "CREATE COLLECTION {source} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')"
         ))
         .await
         .expect("create the source collection");
     cluster
         .exec_ddl_on_any_leader(&format!(
-            "ALTER COLLECTION {target} ADD COLUMN balance TEXT \
+            "ALTER COLLECTION {target} ADD COLUMN balance DECIMAL \
              MATERIALIZED_SUM SOURCE {source} \
              ON {source}.account_id = {target}.id VALUE {source}.amount"
         ))

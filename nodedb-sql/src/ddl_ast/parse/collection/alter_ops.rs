@@ -7,13 +7,9 @@
 //! column name, or a value — never selects or changes the operation.
 
 use super::super::clause::{ClauseCursor, Tok};
+use super::materialized_sum::parse_materialized_sum;
 use crate::ddl_ast::statement::AlterCollectionOp;
 use crate::error::SqlError;
-
-/// Grammar quoted back to the client whenever a `MATERIALIZED_SUM` clause is
-/// present but malformed.
-const MATERIALIZED_SUM_SYNTAX: &str = "syntax: ALTER COLLECTION <target> ADD COLUMN <col> <type> \
-     MATERIALIZED_SUM SOURCE <source> ON <source>.<col> = <target>.<col> VALUE <source>.<col>";
 
 /// Column-definition clauses that end a column type.
 const COLUMN_CLAUSES: &[&[&str]] = &[&["NOT", "NULL"], &["NULL"], &["DEFAULT"]];
@@ -176,118 +172,6 @@ fn parse_add_column(c: &mut ClauseCursor<'_, '_>) -> Result<AlterCollectionOp, S
     })
 }
 
-/// Build a `MATERIALIZED_SUM` parse error naming the clause that failed.
-fn materialized_sum_error(what: &str) -> SqlError {
-    SqlError::Parse {
-        detail: format!("MATERIALIZED_SUM: {what}. {MATERIALIZED_SUM_SYNTAX}"),
-    }
-}
-
-/// Parse `ADD [COLUMN] <col> <type> [AS] MATERIALIZED_SUM SOURCE <src>
-/// ON <src>.<col> = <target>.<col> VALUE <src>.<col>` into a typed
-/// [`AlterCollectionOp::AddMaterializedSum`].
-///
-/// Returns a typed parse error if any required keyword is absent, rather than
-/// declining the statement: no other route handles `MATERIALIZED_SUM`, so
-/// declining would surface an error about the `COLLECTION` keyword instead of
-/// about the clause the user actually got wrong.
-fn parse_materialized_sum(
-    c: &mut ClauseCursor<'_, '_>,
-    collection_name: &str,
-) -> Result<AlterCollectionOp, SqlError> {
-    let fail = |what: &str| materialized_sum_error(what);
-    c.expect_keyword("ADD")
-        .map_err(|_| fail("missing ADD [COLUMN] clause"))?;
-    c.eat_keyword("COLUMN");
-    let target_column = c
-        .name("column")
-        .map_err(|_| fail("missing target column name"))?;
-
-    // The column is real — it is read back with a plain SELECT and written by
-    // every maintenance write — so a type is required.
-    if c.peek_keyword("MATERIALIZED_SUM") || c.peek_keyword("AS") || c.peek_keyword("DEFAULT") {
-        return Err(fail("missing target column type"));
-    }
-    let target_column_type = c
-        .raw_until(
-            "column type",
-            &[&["AS", "MATERIALIZED_SUM"], &["MATERIALIZED_SUM"]],
-        )
-        .map_err(|_| fail("missing target column type"))?
-        .to_string();
-    c.eat_keyword("AS");
-    c.expect_keyword("MATERIALIZED_SUM")
-        .map_err(|_| fail("MATERIALIZED_SUM must follow the column type"))?;
-    if !c.eat_keyword("SOURCE") {
-        return Err(fail("missing SOURCE keyword"));
-    }
-    let source_collection = c
-        .name("source collection")
-        .map_err(|_| fail("missing source collection name"))?;
-    if !c.eat_keyword("ON") {
-        return Err(fail("missing ON clause"));
-    }
-    let on_clause = c
-        .raw_until("ON", &[&["VALUE"]])
-        .map_err(|_| fail("missing ON clause"))?;
-    let join_column = extract_join_column(on_clause, &source_collection).ok_or_else(|| {
-        fail("the ON clause must be an equality between a source column and a target column")
-    })?;
-    if !c.eat_keyword("VALUE") {
-        return Err(fail("missing VALUE keyword"));
-    }
-    let value_raw = c.rest();
-    let value_expr = extract_value_expr(value_raw, &source_collection).ok_or_else(|| {
-        fail("VALUE must be a single column reference; use a pre-computed column for expressions")
-    })?;
-
-    Ok(AlterCollectionOp::AddMaterializedSum {
-        target_collection: collection_name.to_lowercase(),
-        target_column,
-        target_column_type,
-        source_collection,
-        join_column,
-        value_expr,
-    })
-}
-
-/// Extract the join column from `source.col = target.id` — returns the
-/// source-side column. `None` unless the clause is one equality between two
-/// single column references.
-fn extract_join_column(join_clause: &str, source_coll: &str) -> Option<String> {
-    let (left, right) = join_clause.split_once('=')?;
-    let left = left.trim().to_lowercase();
-    let right = right.trim().to_lowercase();
-    let is_column_ref = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
-    };
-    if !is_column_ref(&left) || !is_column_ref(&right) {
-        return None;
-    }
-    let prefix = format!("{source_coll}.");
-    let col = if let Some(col) = left.strip_prefix(&prefix) {
-        col.to_string()
-    } else if let Some(col) = right.strip_prefix(&prefix) {
-        col.to_string()
-    } else {
-        left.rsplit('.').next().unwrap_or(&left).to_string()
-    };
-    (!col.is_empty()).then_some(col)
-}
-
-/// Extract the value column — a simple column reference or qualified
-/// `source.column`. Returns `None` for an expression, which requires a
-/// pre-computed column.
-fn extract_value_expr(expr_str: &str, source_coll: &str) -> Option<String> {
-    let lower = expr_str.trim().to_lowercase();
-    let prefix = format!("{source_coll}.");
-    let col_name = lower.strip_prefix(&prefix).unwrap_or(&lower).to_string();
-    (!col_name.is_empty() && col_name.chars().all(|c| c.is_alphanumeric() || c == '_'))
-        .then_some(col_name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::super::clause::tokenize;
@@ -315,11 +199,13 @@ mod tests {
                 target_collection,
                 source_collection,
                 join_column,
+                target_join_column,
                 value_expr,
                 ..
             } if target_collection == "totalsﬀﬀ"
                 && source_collection == "orders"
                 && join_column == "customer_id"
+                && target_join_column == "id"
                 && value_expr == "amount"
         ));
     }

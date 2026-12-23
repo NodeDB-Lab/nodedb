@@ -154,14 +154,14 @@ async fn body_insert_credits_a_materialized_sum() {
             .unwrap();
         server
             .exec(&format!(
-                "CREATE COLLECTION {source} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+                "CREATE COLLECTION {source} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
                  WITH (engine='document_strict')"
             ))
             .await
             .unwrap();
         server
             .exec(&format!(
-                "ALTER COLLECTION {target} ADD COLUMN balance TEXT \
+                "ALTER COLLECTION {target} ADD COLUMN balance DECIMAL \
                  MATERIALIZED_SUM SOURCE {source} \
                  ON {source}.account_id = {target}.id VALUE {source}.amount"
             ))

@@ -55,14 +55,14 @@ async fn start_with_binding() -> TestServer {
         .expect("create the target collection");
     server
         .exec(&format!(
-            "CREATE COLLECTION {SOURCE} (id TEXT PRIMARY KEY, account_id TEXT, amount TEXT) \
+            "CREATE COLLECTION {SOURCE} (id TEXT PRIMARY KEY, account_id TEXT, amount DECIMAL) \
              WITH (engine='document_strict')"
         ))
         .await
         .expect("create the source collection");
     server
         .exec(&format!(
-            "ALTER COLLECTION {TARGET} ADD COLUMN balance TEXT \
+            "ALTER COLLECTION {TARGET} ADD COLUMN balance DECIMAL \
              MATERIALIZED_SUM SOURCE {SOURCE} \
              ON {SOURCE}.account_id = {TARGET}.id VALUE {SOURCE}.amount"
         ))

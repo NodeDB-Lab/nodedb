@@ -559,6 +559,21 @@ ALTER COLLECTION orders DROP CONSTRAINT positive_total;
 - **Enforcement:** Non-subquery `CHECK` constraints compile once and execute on the Data Plane against the coerced post-image across `INSERT`, `UPSERT`, `UPDATE`, and `MERGE` (subquery `CHECK` constraints execute on the Control Plane).
 - **3VL semantics:** A row passes when the expression evaluates to `TRUE` or `UNKNOWN` (`NULL`); `FALSE` rejects the write with SQLSTATE `23514`. `NOT NULL` columns reject `NULL` or missing values with SQLSTATE `23502`.
 
+### Materialized Sums
+
+A materialized sum keeps a running total on a target row. Each `INSERT`, `UPDATE` and `DELETE` on the source moves it.
+
+```sql
+ALTER COLLECTION accounts ADD COLUMN balance DECIMAL MATERIALIZED_SUM
+    SOURCE entries ON entries.account_id = accounts.id VALUE entries.amount;
+```
+
+- **`ON`:** one column of each collection, written `<collection>.<column>`, in either order. The target column is the row key of the target. A strict target needs a declared `PRIMARY KEY`. A schemaless target with no declared key has the key `id`.
+- **Source columns:** a strict source declares the join and `VALUE` columns. A declared `VALUE` column is numeric.
+- **Schemaless source limit:** a column name the source does not declare is accepted. A misspelled name adds nothing to the total.
+- **Total column:** `DECIMAL` on a strict target.
+- **Collections:** both are document collections. The source holds no rows when the sum is added.
+
 ### Storage Conversion
 
 ```sql
