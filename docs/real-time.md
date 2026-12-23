@@ -306,6 +306,8 @@ JSON-RPC over WebSocket for SQL execution, live query delivery, and session mana
 - Session reconnect with event replay
 - Auth token refresh during long-lived connections
 
+A `query` answers `{"id": 1, "result": [...]}`. `result` holds the same row objects as `rows` of `POST /v1/query`, for every engine. It is always an array: empty for no row, one element for one row. A write answers its count as one element, such as `[{"affected": 1}]`.
+
 ## Sync to Embedded Clients
 
 Columnar, Vector, FTS, and Spatial collections participate in **inbound sync** to NodeDB-Lite and NodeDB-WASM over the Sync protocol (WebSocket). DDL schema changes broadcast to connected embedded sessions after the Origin catalog commit, enabling automatic schema discovery. This allows offline-first applications to stay synchronized with production schema evolution.

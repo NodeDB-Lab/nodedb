@@ -14,7 +14,7 @@ use crate::types::{DatabaseId, TenantId};
 
 use super::super::super::super::auth::{ApiError, AppState};
 use super::super::super::result_shape::{
-    HttpShaped, passthrough_json_row, shape_error_to_api, shape_http_payload,
+    HttpShaped, adds_no_row, passthrough_json_row, shape_error_to_api, shape_http_payload,
 };
 use super::encode::response_error;
 
@@ -83,17 +83,7 @@ pub(super) async fn append_payload_with_found(
     append: &ShapedAppend<'_>,
     found: bool,
 ) -> Result<(), ApiError> {
-    let is_kv_get = matches!(
-        append.plan,
-        crate::bridge::envelope::PhysicalPlan::Kv(nodedb_physical::physical_plan::KvOp::Get { .. })
-    );
-    if payload.is_empty()
-        && matches!(
-            append.plan_kind,
-            PlanKind::Execution | PlanKind::DmlResult(_) | PlanKind::DmlResultByOp
-        )
-        && !(is_kv_get && found)
-    {
+    if adds_no_row(payload, append.plan_kind) {
         return Ok(());
     }
     // HTTP carries no session: `nextval` advances the registry, `currval`

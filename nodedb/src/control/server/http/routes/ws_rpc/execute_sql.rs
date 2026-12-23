@@ -10,7 +10,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::jwks::registry::VerifiedJwtClaims;
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::sequence::SessionSequenceAccess;
-use crate::control::server::response_shape::redaction::{QueryRedaction, redact_decoded_value};
+use crate::control::server::response_shape::redaction::QueryRedaction;
 use crate::control::server::shared::authorization::authorize_database;
 use crate::control::server::shared::cluster_array_dispatch::{is_cluster_array, run_cluster_array};
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_dispatch};
@@ -27,6 +27,7 @@ use crate::types::{DatabaseId, TraceId};
 
 use super::super::atomic_statement::{RoutedStatement, route_http_statement};
 use super::super::neutral_ddl::try_neutral_ddl_rows;
+use super::sql_rows::StatementRows;
 
 use crate::control::server::shared::request_runner::{
     RunnerError, RunnerRequest, render_request_rows_json, run_stateless,
@@ -60,7 +61,7 @@ impl WsSqlError {
 /// A statement whose tasks commit together takes the shared atomic routes.
 /// A Control-Plane orchestrated task (array DDL, a cluster array op,
 /// `MERGE`, `UPDATE ... FROM`) runs here. Every other task routes through the
-/// gateway.
+/// gateway. A task's payload answers the rows HTTP answers for it.
 pub async fn execute_sql(
     shared: &Arc<SharedState>,
     query_ctx: &crate::control::planner::context::QueryContext,
@@ -140,12 +141,12 @@ pub(super) async fn execute_sql_rpc(
         })
         .await
         .map_err(WsSqlError::Runner)?;
-        return Ok(rows_result(render_request_rows_json(&output)));
+        return Ok(serde_json::Value::Array(render_request_rows_json(&output)));
     }
 
     if let Some(done) = try_neutral_ddl_rows(shared, identity, sql, database_id).await {
         return done
-            .map(rows_result)
+            .map(serde_json::Value::Array)
             .map_err(|e| WsSqlError::Engine(crate::Error::from(e)));
     }
 
@@ -200,7 +201,7 @@ pub(super) async fn execute_sql_rpc(
     let AtomicStatement {
         tasks, lease_scope, ..
     } = match routed {
-        RoutedStatement::Answered(answered) => return Ok(rows_result(answered.rows)),
+        RoutedStatement::Answered(answered) => return Ok(serde_json::Value::Array(answered.rows)),
         RoutedStatement::PerTask(statement) => statement,
     };
 
@@ -211,13 +212,21 @@ pub(super) async fn execute_sql_rpc(
     let body = async {
         let _request = shared.tenant_request_guard(tenant_id);
 
-        // Resolved once and reused at every decode site — orchestrated rows and plain
-        // dispatch rows must be redacted by the same policy snapshot.
+        // Resolved once and reused at every shaping site — orchestrated rows and
+        // plain dispatch rows must be redacted by the same policy snapshot.
         let redaction = QueryRedaction::for_plans(
             tenant_id,
             scope.auth(),
             tasks.iter().map(|t| (&t.plan, t.database_id)),
         );
+        let shaping = StatementRows {
+            shared,
+            output_schema: &output_schema,
+            database_id,
+            tenant_id,
+            redaction: &redaction,
+            sequences: &sequences,
+        };
 
         let mut results = Vec::new();
         // Checked once, not per task: keeps per-task extraction a no-op when metering
@@ -234,8 +243,6 @@ pub(super) async fn execute_sql_rpc(
                 admit_quota_for_dispatch(shared, &scope, info)?;
             }
             let rows_before = results.len();
-            // The row shape of this task's payloads, from its plan.
-            let row_context = crate::bridge::envelope::describe_row_context(&task.plan);
 
             // Array DDL proposes a replicated catalog entry, never a core task.
             if crate::control::array_catalog::ddl::is_array_ddl(&task.plan) {
@@ -245,14 +252,9 @@ pub(super) async fn execute_sql_rpc(
                     authorized_task,
                 )
                 .await?;
-                let json = crate::data::executor::response_codec::decode_row_payload_to_json(
-                    &resp.payload,
-                    row_context,
-                )?;
-                match sonic_rs::from_str::<serde_json::Value>(&json) {
-                    Ok(value) => results.push(value),
-                    Err(_) => results.push(serde_json::Value::String(json)),
-                }
+                shaping
+                    .append_response(&mut results, &task.plan, &resp)
+                    .await?;
                 continue;
             }
 
@@ -261,24 +263,10 @@ pub(super) async fn execute_sql_rpc(
             if is_cluster_array(&task.plan) {
                 let authorized_task = authorize_one_task(shared, identity, &task)?;
                 let payload = run_cluster_array(shared, authorized_task).await?;
-                if !payload.is_empty() {
-                    let json = crate::data::executor::response_codec::decode_row_payload_to_json(
-                        &payload,
-                        row_context,
-                    )?;
-                    match sonic_rs::from_str::<serde_json::Value>(&json) {
-                        Ok(mut v) => {
-                            redact_decoded_value(
-                                Some(&redaction),
-                                &shared.redaction,
-                                row_context,
-                                &mut v,
-                            );
-                            results.push(v);
-                        }
-                        Err(_) => results.push(serde_json::Value::String(json)),
-                    }
-                }
+                let found = !payload.is_empty();
+                shaping
+                    .append_payload(&mut results, &task.plan, &payload, found)
+                    .await?;
                 meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
                 continue;
             }
@@ -311,6 +299,8 @@ pub(super) async fn execute_sql_rpc(
                 shared, identity, task,
             )
             .await?;
+            // Captured before the gate consumes the task.
+            let plan_for_shape = task.plan.clone();
             // Clone CoW write-path interception, then authorization, run once per
             // task before dispatch or predicate write resolution.
             let emitter =
@@ -332,13 +322,9 @@ pub(super) async fn execute_sql_rpc(
                     crate::control::server::shared::clone_write::CloneCheckedOutcome::Handled(
                         resp,
                     ) => {
-                        push_decoded_payload(
-                            &resp.payload,
-                            row_context,
-                            &redaction,
-                            &shared.redaction,
-                            &mut results,
-                        )?;
+                        shaping
+                            .append_response(&mut results, &plan_for_shape, &resp)
+                            .await?;
                         meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
                         continue;
                     }
@@ -355,13 +341,9 @@ pub(super) async fn execute_sql_rpc(
                     shared, checked, resolver, trace_id,
                 )
                 .await?;
-                push_decoded_payload(
-                    &resp.payload,
-                    row_context,
-                    &redaction,
-                    &shared.redaction,
-                    &mut results,
-                )?;
+                shaping
+                    .append_response(&mut results, &plan_for_shape, &resp)
+                    .await?;
                 meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
                 continue;
             }
@@ -379,37 +361,25 @@ pub(super) async fn execute_sql_rpc(
                 txn_id: None,
                 linearizable: crate::control::server::shared::session::read_scope::linearizable(),
             };
-            let payloads: crate::Result<Vec<Vec<u8>>> = match shared.installed_gateway() {
-                Ok(gateway) => gateway.execute(&gw_ctx, checked).await,
-                Err(error) => Err(error),
-            };
-
-            match payloads {
-                Ok(vecs) => {
-                    if let Some(collection) = &restart_collection {
-                        restart_collection_identity(
-                            shared,
-                            gw_ctx.database_id,
-                            gw_ctx.tenant_id,
-                            collection,
-                        )?;
-                    }
-                    for payload in vecs {
-                        push_decoded_payload(
-                            &payload,
-                            row_context,
-                            &redaction,
-                            &shared.redaction,
-                            &mut results,
-                        )?;
-                    }
-                }
-                Err(e) => return Err(e),
+            let resp = shared
+                .installed_gateway()?
+                .execute_response(&gw_ctx, checked)
+                .await?;
+            if let Some(collection) = &restart_collection {
+                restart_collection_identity(
+                    shared,
+                    gw_ctx.database_id,
+                    gw_ctx.tenant_id,
+                    collection,
+                )?;
             }
+            shaping
+                .append_response(&mut results, &plan_for_shape, &resp)
+                .await?;
             meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
         }
 
-        Ok(rows_result(results))
+        Ok(serde_json::Value::Array(results))
     };
     if read_only {
         lease_scope
@@ -425,38 +395,6 @@ pub(super) async fn execute_sql_rpc(
                 .map_err(WsSqlError::Engine)?;
         }
         Ok(answer)
-    }
-}
-
-fn push_decoded_payload(
-    payload: &[u8],
-    row_context: crate::data::executor::response_codec::RowContext,
-    redaction: &QueryRedaction,
-    store: &crate::control::security::redaction::RedactionStore,
-    results: &mut Vec<serde_json::Value>,
-) -> crate::Result<()> {
-    if payload.is_empty() {
-        return Ok(());
-    }
-    let json =
-        crate::data::executor::response_codec::decode_row_payload_to_json(payload, row_context)?;
-    match sonic_rs::from_str::<serde_json::Value>(&json) {
-        Ok(mut v) => {
-            redact_decoded_value(Some(redaction), store, row_context, &mut v);
-            results.push(v);
-        }
-        Err(_) => results.push(serde_json::Value::String(json)),
-    }
-    Ok(())
-}
-
-/// The RPC result for a statement's JSON rows: `null` for none, the row
-/// itself for one, an array for more.
-fn rows_result(mut rows: Vec<serde_json::Value>) -> serde_json::Value {
-    match rows.len() {
-        0 => serde_json::Value::Null,
-        1 => rows.pop().unwrap_or(serde_json::Value::Null),
-        _ => serde_json::Value::Array(rows),
     }
 }
 
