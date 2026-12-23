@@ -8,6 +8,7 @@ fn test_event(user: &str, op: &str, tokens: u64) -> UsageEvent {
         collection: "orders".into(),
         engine: "document_schemaless".into(),
         operation: op.into(),
+        access: UsageAccess::Read,
         tokens,
         timestamp_secs: 0,
     }
@@ -123,4 +124,52 @@ fn interval_high_watermark_routes_overflow_without_losing_billing() {
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].auth_user_id, "u3");
     assert_eq!(next[0].tokens, 50);
+}
+
+/// The access is part of the bucket key: a read and a write that share every
+/// other dimension stay two events.
+#[test]
+fn a_read_and_a_write_of_one_operation_keep_separate_buckets() {
+    let counter = UsageCounter::new();
+    let write = UsageEvent {
+        access: UsageAccess::Write,
+        ..test_event("u1", "document_scan", 7)
+    };
+    counter.record(&test_event("u1", "document_scan", 2));
+    counter.record(&write);
+    counter.record(&write);
+
+    let mut drained: Vec<_> = counter
+        .drain()
+        .into_iter()
+        .map(|e| (e.access.as_str(), e.tokens))
+        .collect();
+    drained.sort_unstable();
+    assert_eq!(drained, vec![("read", 2), ("write", 14)]);
+}
+
+/// Overflowed reads and writes fold into one sentinel each.
+#[test]
+fn overflow_keeps_reads_and_writes_apart() {
+    let counter = UsageCounter::with_max_buckets(0);
+    let write = UsageEvent {
+        access: UsageAccess::Write,
+        ..test_event("u2", "document_scan", 7)
+    };
+    counter.record(&test_event("u1", "document_scan", 2));
+    counter.record(&write);
+
+    let mut drained: Vec<_> = counter
+        .drain()
+        .into_iter()
+        .map(|e| (e.operation, e.access.as_str(), e.tokens))
+        .collect();
+    drained.sort_unstable();
+    assert_eq!(
+        drained,
+        vec![
+            ("overflow".to_string(), "read", 2),
+            ("overflow".to_string(), "write", 7)
+        ]
+    );
 }

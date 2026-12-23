@@ -26,6 +26,7 @@ fn surfaces_dropped_entries_reachable_through_the_prometheus_surface() {
         collection: "orders".into(),
         engine: "document_schemaless".into(),
         operation: "point_get".into(),
+        access: super::super::access::UsageAccess::Read,
         tokens: 1,
         timestamp_secs: 0,
     }]);
@@ -37,6 +38,7 @@ fn surfaces_dropped_entries_reachable_through_the_prometheus_surface() {
         collection: "orders".into(),
         engine: "document_schemaless".into(),
         operation: "point_get".into(),
+        access: super::super::access::UsageAccess::Read,
         tokens: 1,
         timestamp_secs: 0,
     }]);
