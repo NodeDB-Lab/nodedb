@@ -162,6 +162,24 @@ async fn propose_record(state: &SharedState, record: StoredIndexRecord) -> Resul
     Ok(())
 }
 
+/// Build a [`CatalogEntry::DeleteIndexRecord`] without proposing it, so
+/// callers can combine it with other entries in a batch.
+pub fn index_record_delete_entry(
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    name: &str,
+    collection: &str,
+    kind: IndexKind,
+) -> CatalogEntry {
+    CatalogEntry::DeleteIndexRecord {
+        database_id: database_id.as_u64(),
+        tenant_id: tenant_id.as_u64(),
+        name: name.to_string(),
+        collection: collection.to_string(),
+        kind,
+    }
+}
+
 /// Remove an index's identity record.
 pub async fn propose_delete_index_record(
     state: &SharedState,
@@ -171,13 +189,7 @@ pub async fn propose_delete_index_record(
     collection: &str,
     kind: IndexKind,
 ) -> Result<(), DdlError> {
-    let entry = CatalogEntry::DeleteIndexRecord {
-        database_id: database_id.as_u64(),
-        tenant_id: tenant_id.as_u64(),
-        name: name.to_string(),
-        collection: collection.to_string(),
-        kind,
-    };
+    let entry = index_record_delete_entry(database_id, tenant_id, name, collection, kind);
     propose_catalog_entry_async(state, &entry)
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;

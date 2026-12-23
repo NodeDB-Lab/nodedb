@@ -47,6 +47,22 @@ pub fn owner_entry(
     CatalogEntry::PutOwner(Box::new(stored))
 }
 
+/// Build a [`CatalogEntry::DeleteOwner`] without proposing it, so callers
+/// can combine it with other entries in a batch.
+pub fn owner_delete_entry(
+    object_type: &str,
+    database_id: u64,
+    tenant_id: TenantId,
+    object_name: &str,
+) -> CatalogEntry {
+    CatalogEntry::DeleteOwner {
+        object_type: object_type.to_string(),
+        database_id,
+        tenant_id: tenant_id.as_u64(),
+        object_name: object_name.to_string(),
+    }
+}
+
 /// Propose `PutOwner`.
 ///
 /// `database_id` must name the database the object lives in. The owner row is
@@ -82,12 +98,7 @@ pub async fn propose_delete_owner(
     tenant_id: TenantId,
     object_name: &str,
 ) -> Result<(), DdlError> {
-    let entry = CatalogEntry::DeleteOwner {
-        object_type: object_type.to_string(),
-        database_id,
-        tenant_id: tenant_id.as_u64(),
-        object_name: object_name.to_string(),
-    };
+    let entry = owner_delete_entry(object_type, database_id, tenant_id, object_name);
     propose_catalog_entry_async(state, &entry)
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;

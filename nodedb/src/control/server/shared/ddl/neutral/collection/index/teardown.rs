@@ -22,7 +22,7 @@
 //! and Data Plane drop run on every node from the post-apply lane, which
 //! cannot propagate and files a `Capture` instead.
 
-use crate::control::security::catalog::{IndexKind, StoredIndexRecord};
+use crate::control::security::catalog::{IndexKind, StoredCollection, StoredIndexRecord};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
@@ -116,41 +116,74 @@ async fn secondary(
     let Some(field) = dropped_field.or_else(|| record.fields.first().cloned()) else {
         return Ok(());
     };
+    purge_secondary_entries(
+        state,
+        &SecondaryEntries {
+            tenant_id,
+            database_id,
+            coll: &coll,
+            index_name: &record.name,
+            field: &field,
+        },
+    )
+    .await
+}
+
+/// The engine state of one secondary index.
+pub(super) struct SecondaryEntries<'a> {
+    pub tenant_id: TenantId,
+    pub database_id: DatabaseId,
+    /// The collection that declares, or declared, the index.
+    pub coll: &'a StoredCollection,
+    pub index_name: &'a str,
+    /// The indexed path as the catalog holds it, with any `[]` suffix.
+    pub field: &'a str,
+}
+
+/// Purge the engine entries of one secondary index: from the sparse engine,
+/// or from the KV engine on a key-value collection. `DROP INDEX` and the
+/// removal of a failed build both purge through here. Inside an explicit
+/// transaction the purge waits for COMMIT.
+pub(super) async fn purge_secondary_entries(
+    state: &SharedState,
+    entries: &SecondaryEntries<'_>,
+) -> Result<(), DdlError> {
+    let SecondaryEntries {
+        tenant_id,
+        database_id,
+        coll,
+        index_name,
+        field,
+    } = *entries;
     // A key-value collection's index lives in the KV engine.
     if coll.collection_type.is_kv() {
-        let field = field.strip_prefix("$.").unwrap_or(&field).to_string();
+        let field = field.strip_prefix("$.").unwrap_or(field).to_string();
         let deferred = ddl_buffer::defer_effect(DeferredDdlEffect::KvIndexDrop {
             tenant_id,
             database_id,
-            collection: record.collection.clone(),
+            collection: coll.name.clone(),
             field: field.clone(),
         });
         if deferred {
             return Ok(());
         }
-        return super::kv_index::drop_kv_index(
-            state,
-            tenant_id,
-            database_id,
-            &record.collection,
-            &field,
-        )
-        .await;
+        return super::kv_index::drop_kv_index(state, tenant_id, database_id, &coll.name, &field)
+            .await;
     }
     // The entries are keyed by the extraction path, which drops an array
     // path's `[]` suffix.
-    let field = field.strip_suffix("[]").unwrap_or(&field).to_string();
+    let field = field.strip_suffix("[]").unwrap_or(field).to_string();
     let plan = crate::bridge::envelope::PhysicalPlan::Document(
         nodedb_physical::physical_plan::DocumentOp::DropIndex {
-            collection: nodedb_types::QualifiedCollection::new(database_id, &record.collection),
+            collection: nodedb_types::QualifiedCollection::new(database_id, &coll.name),
             field,
-            owner: nodedb_physical::physical_plan::DocIndexOwner::Named(record.name.clone()),
-            // `dispatch` stamps the fence of the committed descriptor that
-            // dropped the index, at once or at COMMIT.
+            owner: nodedb_physical::physical_plan::DocIndexOwner::Named(index_name.to_string()),
+            // `dispatch` stamps the fence of the committed descriptor, at
+            // once or at COMMIT.
             fence: nodedb_physical::physical_plan::DocIndexFence::default(),
         },
     );
-    teardown_now_or_at_commit(state, tenant_id, database_id, &record.collection, plan).await
+    teardown_now_or_at_commit(state, tenant_id, database_id, &coll.name, plan).await
 }
 
 /// Remove the vector index's durable build parameters and its Data Plane
@@ -201,10 +234,12 @@ async fn teardown_now_or_at_commit(
 /// Each replica purges the entries at the plan's log position and appends
 /// its WAL record, so a re-created index on any node starts from none.
 ///
-/// A document index retire carries the fence of the committed descriptor
-/// that dropped the index. That descriptor is committed here, so its fence
-/// is above every descriptor that still held the index, and a build derived
-/// from one of those changes nothing after this retire.
+/// A document index retire carries the fence of the committed descriptor.
+/// `DROP INDEX` commits the descriptor without the index first, so that fence
+/// is above every descriptor that held the index, and a build derived from
+/// one of those changes nothing after this retire. The removal of a failed
+/// build retires first, at a fence no lower than the build's own. The retire
+/// follows the build on the collection's data log.
 pub(crate) async fn dispatch(
     state: &SharedState,
     tenant_id: TenantId,

@@ -207,6 +207,7 @@ mod expr_predicate_like_array;
 mod extended_insert_returning_533;
 mod extended_schemaless_star_552_554;
 mod facet_read_controls;
+mod failed_index_build;
 mod fts_declared_fields;
 mod fts_query_semantics;
 mod fts_read_body_format;

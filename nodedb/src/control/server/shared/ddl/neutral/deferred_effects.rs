@@ -20,19 +20,31 @@ use super::kv_sorted_index::SortedIndexTarget;
 use super::kv_sorted_index::dispatch::register_in_engine;
 use super::kv_sorted_index::drop_in_engine;
 
-/// Run every effect in order. The first failure stops the run and returns
-/// its error: the effects before it applied, and the ones after it did not.
+/// Run every effect in order. A failed effect does not stop the ones after
+/// it: the catalog committed them all, and each owes its own engine state.
+/// Returns the first error and logs the later ones.
 pub(crate) async fn run_deferred_effects(
     state: &SharedState,
     effects: Vec<DeferredDdlEffect>,
 ) -> crate::Result<()> {
+    let mut first_error = None;
     for effect in effects {
         let collection = effect_collection(&effect).to_string();
-        run_one(state, effect)
-            .await
-            .map_err(|error| effect_error(&collection, error))?;
+        let Err(error) = run_one(state, effect).await else {
+            continue;
+        };
+        let error = effect_error(&collection, error);
+        if first_error.is_none() {
+            first_error = Some(error);
+        } else {
+            tracing::error!(
+                %collection,
+                %error,
+                "a later index DDL engine step of this COMMIT failed too"
+            );
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 /// The collection an effect changes.

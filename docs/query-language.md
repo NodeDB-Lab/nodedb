@@ -816,6 +816,8 @@ CREATE SPARSE INDEX idx_terms ON docs(terms);
 DROP SPARSE INDEX idx_terms;
 ```
 
+A failed `CREATE INDEX` leaves no index. If its removal fails or the server stops first, the index stays `Building` and `DROP INDEX` removes it. `IF NOT EXISTS` refuses a `Building` index with SQLSTATE `55000`.
+
 Every index kind shares one namespace per database, so a name identifies
 exactly one index and `DROP INDEX <name>` drops it whatever kind it is. The
 kind-qualified spellings (`DROP VECTOR INDEX`, …) additionally assert the kind
