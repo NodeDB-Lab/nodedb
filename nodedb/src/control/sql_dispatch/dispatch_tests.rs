@@ -52,7 +52,9 @@ fn publish_prefix_matches_body_allowlist_comments_and_whitespace() {
     assert!(!super::is_sql_extension("PUBLISH alerts 'no TO'"));
     assert!(!super::is_sql_extension("PUBLISH TO_TOPIC alerts 'bad'"));
     assert_eq!(
-        super::strip_publish_to_prefix("/* c */ publish /* m */ to alerts 'ok';"),
+        crate::control::sql_dispatch::leading::strip_publish_to_prefix(
+            "/* c */ publish /* m */ to alerts 'ok';"
+        ),
         Some("alerts 'ok'")
     );
 }
