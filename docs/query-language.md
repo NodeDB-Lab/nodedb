@@ -595,6 +595,10 @@ SHOW TRIGGERS;
 | `SYNC`            | Data Plane           | Same transaction (ACID)   | Trigger time added   | Yes                           |
 | `DEFERRED`        | Data Plane at COMMIT | Same transaction, batched | At COMMIT time       | Yes                           |
 
+`WITH (EXECUTION = SYNC | DEFERRED | ASYNC)` also names the mode: `CREATE TRIGGER ... FOR EACH ROW WITH (EXECUTION = SYNC)` equals `CREATE SYNC TRIGGER ... FOR EACH ROW`. `WHEN`, `PRIORITY`, `SECURITY` and `WITH` follow `FOR EACH` in any order, each at most once. NodeDB refuses a prefix and an option that name different modes.
+
+`BEFORE`, `INSTEAD OF` and `SYNC` triggers fire on `document_schemaless` and `document_strict` collections. On the other engines, `UPDATE`, `DELETE` and `INSERT ... VALUES` fire none of them, although `CREATE TRIGGER` accepts the statement.
+
 ### Stored Procedures
 
 ```sql

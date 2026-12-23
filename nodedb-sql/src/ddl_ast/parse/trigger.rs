@@ -7,6 +7,12 @@ use super::helpers::if_exists_name;
 use crate::ddl_ast::statement::{AutomationStmt, NodedbStatement};
 use crate::error::SqlError;
 
+/// The trigger execution modes, as `WITH (EXECUTION = ...)` names them.
+const EXECUTION_MODES: [&str; 3] = ["SYNC", "DEFERRED", "ASYNC"];
+
+/// The words that open a header clause after `FOR EACH`.
+const HEADER_CLAUSES: [&str; 4] = ["WHEN", "PRIORITY", "SECURITY", "WITH"];
+
 pub(super) fn try_parse(
     upper: &str,
     _parts: &[&str],
@@ -80,20 +86,24 @@ fn parse_other<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<AutomationStmt, S
 }
 
 /// Read `CREATE [OR REPLACE] [SYNC|DEFERRED] TRIGGER <name> [timing] <events>
-/// ON <collection> [FOR EACH ROW|STATEMENT] [WHEN (<cond>)] [PRIORITY <n>]
-/// [SECURITY <mode>]` followed by a `BEGIN ... END` or `$$ ... $$` body.
+/// ON <collection> [FOR EACH ROW|STATEMENT]`, then `WHEN (<cond>)`,
+/// `PRIORITY <n>`, `SECURITY <mode>` and `WITH (EXECUTION = <mode>)` in any
+/// order, each at most once, then a `BEGIN ... END` or `$$ ... $$` body.
+///
+/// The prefix or the `WITH` option names the execution mode, `ASYNC` when
+/// neither does. A statement that writes both must name one mode.
 fn parse_create_trigger<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<AutomationStmt, SqlError> {
     let (header_end, body_sql) = split_body(sql, toks)?;
     let header_toks = &toks[..header_end];
     let mut c = ClauseCursor::new(sql, header_toks, "CREATE TRIGGER");
     c.expect_keyword("CREATE")?;
     let or_replace = c.eat_keywords(&["OR", "REPLACE"]);
-    let execution_mode = if c.eat_keyword("SYNC") {
-        "SYNC"
+    let prefix_execution = if c.eat_keyword("SYNC") {
+        Some("SYNC")
     } else if c.eat_keyword("DEFERRED") {
-        "DEFERRED"
+        Some("DEFERRED")
     } else {
-        "ASYNC"
+        None
     };
     c.expect_keyword("TRIGGER")?;
     let name = c.name("trigger name")?;
@@ -128,33 +138,40 @@ fn parse_create_trigger<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<Automati
         "ROW"
     };
 
-    let when_condition = if c.eat_keyword("WHEN") {
-        Some(c.raw_paren("WHEN")?.to_string())
-    } else {
-        None
-    };
-
-    let priority = if c.eat_keyword("PRIORITY") {
-        let value = c.i64("PRIORITY")?;
-        i32::try_from(value).map_err(|_| c.error(format!("PRIORITY {value} is out of range")))?
-    } else {
-        0
-    };
-
-    // A SECURITY keyword with no mode yields `Some("")`: the clause was
-    // written, so the DDL layer rejects it rather than the parser hiding it.
-    let security = if c.eat_keyword("SECURITY") {
-        match c.peek_word_upper() {
-            Some(mode) => {
-                c.word("SECURITY")?;
-                Some(mode)
-            }
-            None => Some(String::new()),
+    let mut when_condition = None;
+    let mut priority = 0;
+    let mut security = None;
+    let mut option_execution = None;
+    loop {
+        if c.eat_keyword("WHEN") {
+            c.clause("WHEN")?;
+            when_condition = Some(c.raw_paren("WHEN")?.to_string());
+        } else if c.eat_keyword("PRIORITY") {
+            c.clause("PRIORITY")?;
+            let value = c.i64("PRIORITY")?;
+            priority = i32::try_from(value)
+                .map_err(|_| c.error(format!("PRIORITY {value} is out of range")))?;
+        } else if c.eat_keyword("SECURITY") {
+            c.clause("SECURITY")?;
+            security = Some(security_mode(&mut c)?);
+        } else if c.eat_keyword("WITH") {
+            c.clause("WITH")?;
+            option_execution = Some(execution_option(&mut c)?);
+        } else {
+            break;
         }
-    } else {
-        None
-    };
+    }
     c.finish()?;
+
+    let execution_mode = match (prefix_execution, option_execution) {
+        (Some(prefix), Some(option)) if prefix != option => {
+            return Err(c.error(format!(
+                "the {prefix} prefix and WITH (EXECUTION = {option}) name different modes — \
+                 write one of them"
+            )));
+        }
+        (prefix, option) => prefix.or(option).unwrap_or("ASYNC"),
+    };
 
     Ok(AutomationStmt::CreateTrigger {
         or_replace,
@@ -171,6 +188,51 @@ fn parse_create_trigger<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<Automati
         security,
         body_sql,
     })
+}
+
+/// Read the mode after `SECURITY`. A `SECURITY` with no mode yields an empty
+/// string: the clause was written, so the DDL layer rejects it rather than the
+/// parser hiding it.
+fn security_mode(c: &mut ClauseCursor<'_, '_>) -> Result<String, SqlError> {
+    match c.peek_word_upper() {
+        Some(mode) if !HEADER_CLAUSES.contains(&mode.as_str()) => {
+            c.word("SECURITY")?;
+            Ok(mode)
+        }
+        _ => Ok(String::new()),
+    }
+}
+
+/// Read `(EXECUTION = SYNC|DEFERRED|ASYNC)` after `WITH`. The value is a bare
+/// word or a quoted string.
+fn execution_option(c: &mut ClauseCursor<'_, '_>) -> Result<&'static str, SqlError> {
+    let modes = c.paren_list("WITH", |c| {
+        let key = c.word("WITH option name")?;
+        if !key.eq_ignore_ascii_case("EXECUTION") {
+            return Err(c.error(format!(
+                "unknown WITH option '{key}' — the only option is EXECUTION"
+            )));
+        }
+        c.clause("EXECUTION")?;
+        c.expect_punct('=')?;
+        let written = if c.peek_word_upper().is_some() {
+            c.word("EXECUTION")?.to_string()
+        } else {
+            c.string("EXECUTION")?
+        };
+        EXECUTION_MODES
+            .into_iter()
+            .find(|mode| mode.eq_ignore_ascii_case(&written))
+            .ok_or_else(|| {
+                c.error(format!(
+                    "EXECUTION must be SYNC, DEFERRED or ASYNC — found '{written}'"
+                ))
+            })
+    })?;
+    modes
+        .first()
+        .copied()
+        .ok_or_else(|| c.error("WITH needs EXECUTION = SYNC, DEFERRED or ASYNC"))
 }
 
 /// Find where the trigger header ends and return `(header_token_count,
@@ -205,6 +267,10 @@ fn split_body<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<(usize, String), S
     }
     Ok((toks.len(), String::new()))
 }
+
+#[cfg(test)]
+#[path = "trigger_clause_tests.rs"]
+mod clause_tests;
 
 #[cfg(test)]
 mod tests {
