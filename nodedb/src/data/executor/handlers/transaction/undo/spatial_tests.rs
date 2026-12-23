@@ -109,3 +109,44 @@ fn spatial_delete_undo_reinserts_entry_with_bbox() {
         "reverse map record must be restored"
     );
 }
+
+/// The undo of the write that fixed an index's SRID releases it, so a
+/// rolled-back first write leaves no SRID.
+#[test]
+fn undoing_the_first_write_releases_the_srid() {
+    use crate::data::executor::core_loop::tests::make_default_task;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ColumnDef::nullable("geom", ColumnType::Geometry),
+    ])
+    .expect("valid");
+    let row = nodedb_types::Value::Object(
+        [
+            ("id".to_string(), nodedb_types::Value::String("a".into())),
+            (
+                "geom".to_string(),
+                nodedb_types::Value::String(r#"{"type":"Point","coordinates":[1.0,2.0]}"#.into()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let task = make_default_task();
+
+    let delta = core
+        .index_columnar_geometry_columns(&task, &schema, "c", &[row])
+        .expect("index");
+    let fixed = |core: &CoreLoop| core.spatial_indexes.values().any(|t| t.srid_fixed());
+    assert!(fixed(&core));
+
+    let mut undo = Vec::new();
+    CoreLoop::push_geometry_index_undo(&mut undo, delta);
+    for (index, entry) in undo.into_iter().enumerate().rev() {
+        core.apply_undo_spatial(index, entry).unwrap();
+    }
+    assert!(!fixed(&core));
+}

@@ -134,6 +134,9 @@ pub(in crate::data::executor) enum SpilledUndo {
         key: SpatialIndexKey,
         entry_id: u64,
     },
+    SpatialSridFix {
+        key: SpatialIndexKey,
+    },
     SpatialDelete {
         key: SpatialIndexKey,
         entry_id: u64,

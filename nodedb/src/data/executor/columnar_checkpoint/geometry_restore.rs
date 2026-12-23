@@ -99,8 +99,15 @@ impl CoreLoop {
         // entry a restored spatial checkpoint holds for a row this generation
         // no longer has (deleted or truncated after that checkpoint) must not
         // survive, so the collection's entries are dropped before the rebuild.
-        self.spatial_indexes
-            .retain(|(d, t, c, _), _| !(d == db_id && t == tenant_id && c == collection));
+        // A fixed SRID outlives its rows: each such index stays, emptied.
+        for ((d, t, c, _), rtree) in &mut self.spatial_indexes {
+            if d == db_id && t == tenant_id && c == collection {
+                *rtree = rtree.emptied();
+            }
+        }
+        self.spatial_indexes.retain(|(d, t, c, _), rtree| {
+            rtree.srid_fixed() || !(d == db_id && t == tenant_id && c == collection)
+        });
         self.spatial_doc_map
             .retain(|(d, t, c, _, _), _| !(d == db_id && t == tenant_id && c == collection));
 

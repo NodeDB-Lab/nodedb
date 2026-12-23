@@ -290,6 +290,13 @@ impl CoreLoop {
             }
         }
 
+        // A column `ALTER ... DROP COLUMN` removed frees its spatial index
+        // and the SRID the index holds.
+        if let Err(e) = self.free_dropped_spatial_columns(&config_key) {
+            self.undo_register(config_key, previous_config, replaced_policy);
+            return self.response_error(task, ErrorCode::from(e));
+        }
+
         self.response_ok(task)
     }
 

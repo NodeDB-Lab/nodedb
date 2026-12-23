@@ -156,6 +156,7 @@ fn plain_entries(frames: crate::engine::sparse::inverted::SyncedTextMark) -> Vec
             key: spatial_key(),
             entry_id: 77,
         },
+        UndoEntry::SpatialSridFix { key: spatial_key() },
         UndoEntry::SpatialDelete {
             key: spatial_key(),
             entry_id: 78,

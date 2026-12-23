@@ -117,7 +117,7 @@ impl CoreLoop {
                             let committed = self
                                 .spatial_indexes
                                 .get(&(database_id, tenant_id, coll_key.2.clone(), field.clone()))
-                                .filter(|tree| !tree.holds_nothing())
+                                .filter(|tree| tree.srid_fixed())
                                 .map(|tree| tree.srid());
                             let expected = match committed {
                                 Some(committed) => committed,

@@ -128,6 +128,7 @@ pub(super) async fn reissue_database(
     let vector_params_snapshots = std::mem::take(&mut snap.vector_params);
     let index_config_snapshots = std::mem::take(&mut snap.index_configs);
     let array_cells = std::mem::take(&mut snap.arrays);
+    let spatial_srids = std::mem::take(&mut snap.spatial_srids);
 
     // The PK→surrogate identity map. It is bound on this node before any
     // re-issue, so a re-issued row keeps the surrogate the backup stored it
@@ -183,6 +184,11 @@ pub(super) async fn reissue_database(
         index_config_snapshots,
     )
     .await?;
+
+    // Each spatial index's SRID, before any row: a row in another SRID is
+    // then refused, and an index with no row left keeps its SRID.
+    super::super::redo_reissue::reissue_spatial_srids(state, tenant_id, target, spatial_srids)
+        .await?;
 
     // Document rows, their versions and graph edges re-issue as committed
     // redo records through each collection's apply log: every replica binds

@@ -47,10 +47,9 @@ mod test_support;
 mod write;
 
 pub(crate) use manifest::read_spatial_manifest_at;
-#[cfg(test)]
-pub(crate) use paths::spatial_ckpt_key;
 pub(crate) use paths::{
-    SPATIAL_CKPT_MANIFEST, spatial_ckpt_dir, spatial_ckpt_gen_dir, spatial_map_key,
+    SPATIAL_CKPT_MANIFEST, spatial_ckpt_dir, spatial_ckpt_gen_dir, spatial_ckpt_key,
+    spatial_map_key,
 };
 
 #[cfg(test)]

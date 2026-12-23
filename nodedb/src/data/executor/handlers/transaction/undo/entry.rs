@@ -202,6 +202,10 @@ pub(in crate::data::executor) enum UndoEntry {
     /// `entry_id` is the FNV-1a hash of the substrate row key used as the
     /// R-tree entry id.
     SpatialInsert { key: SpatialIndexKey, entry_id: u64 },
+    /// Undo the write that fixed an R-tree's SRID. It is pushed ahead of that
+    /// write's entries, so the reverse-order undo releases the SRID after the
+    /// entry that fixed it is gone.
+    SpatialSridFix { key: SpatialIndexKey },
     /// Undo a spatial R-tree removal by re-inserting the entry (with its
     /// captured bounding box) into the per-field R-tree and re-populating the
     /// reverse `spatial_doc_map` record.

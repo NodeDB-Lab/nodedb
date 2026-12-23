@@ -62,3 +62,20 @@ impl FieldIndexImage {
         )
     }
 }
+
+/// The fixed SRID of one spatial index, carried by a backup.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub struct SpatialIndexSrid {
+    pub field: String,
+    /// The SRID code.
+    pub srid: u32,
+}

@@ -89,6 +89,7 @@ pub mod sort_utils;
 pub mod sparse_vector_backfill;
 pub mod spatial;
 pub mod spatial_refine;
+pub mod spatial_srid_install;
 pub mod spatial_sync;
 pub mod spill;
 pub(super) mod staged_source;

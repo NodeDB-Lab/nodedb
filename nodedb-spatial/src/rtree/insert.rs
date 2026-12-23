@@ -9,8 +9,9 @@ use super::split::split_node;
 use super::tree::RTree;
 
 impl RTree {
-    /// Insert an entry into the R-tree.
+    /// Insert an entry into the R-tree. It fixes the tree's SRID.
     pub fn insert(&mut self, entry: RTreeEntry) {
+        self.srid_fixed = true;
         let mut reinserted_levels = Vec::new();
         insert_entry(self, entry, 0, &mut reinserted_levels);
         self.len += 1;

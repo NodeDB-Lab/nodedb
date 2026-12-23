@@ -141,6 +141,9 @@ struct RTreeSnapshotRkyv {
     /// Whether the tree's bbox space is planar. A restore reads the space
     /// from here, so it never resolves the SRID against a CRS registry.
     planar: bool,
+    /// Whether the SRID is fixed. An index with no entry keeps it across a
+    /// restore through this.
+    srid_fixed: bool,
     entries: Vec<RTreeEntry>,
     /// The start ordinal of each live entry indexed at a versioned ordinal.
     live_starts: Vec<LiveStart>,
@@ -201,6 +204,7 @@ impl RTree {
         let snapshot = RTreeSnapshotRkyv {
             srid: self.srid().code(),
             planar: self.space() == BboxSpace::Planar,
+            srid_fixed: self.srid_fixed(),
             entries: self.entries().into_iter().cloned().collect(),
             live_starts: history.live,
             ended: history.ended,
@@ -292,6 +296,9 @@ impl RTree {
             live: snapshot.live_starts,
             ended: snapshot.ended,
         });
+        if snapshot.srid_fixed {
+            tree.fix_srid();
+        }
         Ok(tree)
     }
 }

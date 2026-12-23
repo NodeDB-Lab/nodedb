@@ -15,6 +15,7 @@ mod prepared;
 mod reissue;
 mod row_keys;
 mod sidecars;
+mod spatial_srid;
 mod sub_record;
 mod synced_text;
 mod timeseries;
@@ -28,6 +29,7 @@ pub(in crate::control::backup::restore) use documents::{
 };
 pub(in crate::control::backup::restore) use kv::reissue_kv_tables;
 pub(in crate::control::backup::restore) use reissue::{RestoredRows, reissue_rows_and_edges};
+pub(in crate::control::backup::restore) use spatial_srid::reissue_spatial_srids;
 pub(in crate::control::backup::restore) use synced_text::reissue_synced_text;
 pub(in crate::control::backup::restore) use timeseries::{
     BackedUpTimeseries, reissue_timeseries_rows,

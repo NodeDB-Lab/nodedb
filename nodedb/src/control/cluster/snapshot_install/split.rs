@@ -221,6 +221,8 @@ pub fn split_by_core(
         vector_versions,
         sparse_vectors,
         spatial_indexes,
+        // Each R-tree image carries its SRID.
+        spatial_srids: _,
         arrays,
         // The install waits on the floor before it splits; no core reads it.
         metadata_floor: _,

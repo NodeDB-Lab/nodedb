@@ -348,13 +348,14 @@ fn decompose_redo_to_events(
         {
             continue;
         }
-        // A RESTORE's columnar key, ended timeseries partition and series
-        // catalog emit no row event, as their installs emit none: a columnar
-        // key publishes through the record's change entries.
+        // A RESTORE's columnar key, ended timeseries partition, series
+        // catalog and spatial SRID emit no row event, as their installs emit
+        // none: a columnar key publishes through the record's change entries.
         if record_type == RecordType::TimeseriesBatch
             && (crate::wal::ColumnarRestoreRedo::decode(&sub.payload).is_some()
                 || crate::wal::TimeseriesEndedPartitionRedo::decode(&sub.payload).is_some()
-                || crate::wal::TimeseriesSeriesCatalogRedo::decode(&sub.payload).is_some())
+                || crate::wal::TimeseriesSeriesCatalogRedo::decode(&sub.payload).is_some()
+                || crate::wal::SpatialSridRedo::decode(&sub.payload).is_some())
         {
             continue;
         }

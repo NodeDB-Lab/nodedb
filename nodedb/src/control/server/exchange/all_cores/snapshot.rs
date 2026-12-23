@@ -135,6 +135,7 @@ pub(super) fn merge_core_snapshots(
             vector_versions,
             sparse_vectors,
             spatial_indexes,
+            spatial_srids,
             arrays,
             metadata_floor,
             group_cut_index,
@@ -158,6 +159,7 @@ pub(super) fn merge_core_snapshots(
         merged.vector_versions.extend(vector_versions);
         merged.sparse_vectors.extend(sparse_vectors);
         merged.spatial_indexes.extend(spatial_indexes);
+        merged.spatial_srids.extend(spatial_srids);
         merged.edges.extend(edges);
         merged.vectors.extend(vectors);
         merged.kv_tables.extend(kv_tables);

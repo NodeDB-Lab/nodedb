@@ -190,9 +190,10 @@ pub struct RestoredRedo {
     /// Every row whose stored sync-frame text `rows_redo` writes. Each
     /// carries every frame version of the row at its backed-up ordinal.
     pub synced_text: Vec<RestoredSyncedText>,
-    /// Every timeseries collection `rows_redo` writes: its series catalog,
-    /// its ended partitions and its restored rows. A timeseries row has no
-    /// key, so its writers lock the collection.
+    /// Every collection `rows_redo` writes whole: a timeseries collection's
+    /// series catalog, ended partitions and restored rows, or a collection's
+    /// spatial SRIDs. A timeseries row has no key, so its writers lock the
+    /// collection.
     pub timeseries: Vec<String>,
     /// Every user collection the batch writes, as the Data Plane stores it.
     /// A restored array is no collection: `arrays` names it by its

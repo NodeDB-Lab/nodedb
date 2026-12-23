@@ -190,3 +190,34 @@ fn a_sparse_documents_entry_survives_the_rebuild() {
     kept.sort();
     assert_eq!(kept, expected);
 }
+
+/// An index whose SRID is fixed keeps it through the rebuild, though the
+/// spatial checkpoint holds no entry for it. A restored row in another SRID
+/// refuses the restore.
+#[test]
+fn a_fixed_srid_survives_the_rebuild() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let (engine, blob) = flushed_engine(&core);
+    let (db, tenant, collection) = key();
+    let memory = nodedb_mem::ScopedMemory::new(
+        core.governor.clone(),
+        db,
+        tenant,
+        nodedb_mem::EngineId::Spatial,
+    );
+    let srid = nodedb_types::geometry::Srid::new(3857).expect("srid");
+    let tree_srid = crate::engine::spatial::TreeSrid::resolve(srid, &core.crs_context())
+        .expect("a defined SRID");
+    let mut tree = crate::engine::spatial::RTree::new(memory, tree_srid);
+    tree.fix_srid();
+    core.spatial_indexes
+        .insert((db, tenant, collection, "loc".to_string()), tree);
+
+    let result = core.restore_columnar_geometry_indexes(&key(), &engine, &[blob]);
+
+    assert!(
+        matches!(result, Err(crate::Error::MixedSrid { .. })),
+        "{result:?}"
+    );
+}

@@ -352,6 +352,7 @@ impl CoreLoop {
                 )?;
                 state.geometry_delta.removed.extend(delta.removed);
                 state.geometry_delta.inserted.extend(delta.inserted);
+                state.geometry_delta.fixed.extend(delta.fixed);
             }
         }
         Ok(())
@@ -450,8 +451,8 @@ pub(super) fn engine_missing(collection: &str) -> crate::Error {
 }
 
 /// Record removed R-tree entries so a rollback re-inserts them. Shares
-/// `CoreLoop::push_geometry_index_undo`'s removed-entry push with an empty
-/// inserted half.
+/// `CoreLoop::push_geometry_index_undo`'s removed-entry push; a removal
+/// inserts nothing and fixes no SRID.
 pub(super) fn push_removed_spatial_undo(
     undo_log: &mut Vec<UndoEntry>,
     removed: Vec<RemovedSpatialEntry>,
@@ -460,7 +461,7 @@ pub(super) fn push_removed_spatial_undo(
         undo_log,
         GeometryIndexDelta {
             removed,
-            inserted: Vec::new(),
+            ..Default::default()
         },
     );
 }

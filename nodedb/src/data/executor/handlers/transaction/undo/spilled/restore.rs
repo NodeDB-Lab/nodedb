@@ -108,6 +108,7 @@ impl From<SpilledUndo> for UndoEntry {
                 ended,
             },
             SpilledUndo::SpatialInsert { key, entry_id } => Self::SpatialInsert { key, entry_id },
+            SpilledUndo::SpatialSridFix { key } => Self::SpatialSridFix { key },
             SpilledUndo::SpatialDelete {
                 key,
                 entry_id,

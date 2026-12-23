@@ -24,6 +24,7 @@ mod replay_continued;
 pub(crate) mod replay_origin;
 pub mod row_changes;
 pub mod row_sources;
+pub mod spatial_srid;
 pub mod stamp_floor;
 pub mod stored_verdict;
 pub mod stream_expand;
@@ -61,6 +62,7 @@ pub use record::{
 };
 pub use row_changes::{EVERY_ROW, RedoRowChange, RedoRowKind};
 pub use row_sources::{RedoRowSource, RowSourceIndex};
+pub use spatial_srid::{SPATIAL_SRID, SpatialSridRedo};
 pub use stored_verdict::{StoredVerdict, decode_stored_verdicts};
 pub use stream_expand::{ChunkFetch, StreamContents, markers_in};
 pub use stream_keys::{DeclaredStreamKeys, RedoStreamKeys, RedoSyncStream, StreamKeysWalk};
