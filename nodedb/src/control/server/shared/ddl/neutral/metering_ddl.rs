@@ -67,6 +67,7 @@ pub(crate) const SHOW_USAGE_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::new("org_id", DdlColType::Text),
     ColumnSpec::new("collection", DdlColType::Text),
     ColumnSpec::new("operation", DdlColType::Text),
+    ColumnSpec::new("access", DdlColType::Text),
     ColumnSpec::new("tokens", DdlColType::Text),
     ColumnSpec::new("timestamp", DdlColType::Text),
 ];
@@ -119,6 +120,7 @@ pub fn show_usage(
                 "operation".to_string(),
                 JsonValue::String(e.operation.clone()),
             );
+            row.insert("access".to_string(), JsonValue::from(e.access.as_str()));
             row.insert(
                 "tokens".to_string(),
                 JsonValue::String(e.tokens.to_string()),

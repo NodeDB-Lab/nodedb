@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::access::UsageAccess;
 use super::counter::UsageEvent;
 
 /// Default ring-buffer capacity for raw usage events.
@@ -233,6 +234,7 @@ impl UsageStore {
                     "collection": e.collection,
                     "engine": e.engine,
                     "operation": e.operation,
+                    "access": e.access.as_str(),
                     "tokens": e.tokens,
                     "timestamp": e.timestamp_secs,
                 })
@@ -336,39 +338,24 @@ where
 fn accumulate_event(summary: &mut TenantUsageSummary, e: &UsageEvent) {
     summary.total_tokens += e.tokens;
     summary.total_events += 1;
-    if is_read_operation(&e.operation) {
-        summary.reads_count += 1;
-        summary.reads_tokens += e.tokens;
-    } else {
-        summary.writes_count += 1;
-        summary.writes_tokens += e.tokens;
+    match e.access {
+        UsageAccess::Read => {
+            summary.reads_count += 1;
+            summary.reads_tokens += e.tokens;
+            // An insert shares the search's operation name and the
+            // traversal's engine. Only the read is a search or a traversal.
+            if e.operation == "vector_search" {
+                summary.vector_searches += 1;
+            }
+            if e.engine == "graph" {
+                summary.graph_traversals += 1;
+            }
+        }
+        UsageAccess::Write => {
+            summary.writes_count += 1;
+            summary.writes_tokens += e.tokens;
+        }
     }
-    if e.operation == "vector_search" {
-        summary.vector_searches += 1;
-    }
-    if e.engine == "graph" {
-        summary.graph_traversals += 1;
-    }
-}
-
-/// Whether an operation is a read (vs. write) based on the operation name.
-fn is_read_operation(operation: &str) -> bool {
-    matches!(
-        operation,
-        "point_get"
-            | "range_scan"
-            | "document_scan"
-            | "kv_get"
-            | "kv_scan"
-            | "text_search"
-            | "vector_search"
-            | "hybrid_search"
-            | "graph_hop"
-            | "graph_path"
-            | "aggregate"
-            | "timeseries_scan"
-            | "columnar_scan"
-    )
 }
 
 /// Aggregated usage summary for a single tenant.
