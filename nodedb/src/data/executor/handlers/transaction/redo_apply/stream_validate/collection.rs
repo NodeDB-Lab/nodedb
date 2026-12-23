@@ -118,7 +118,13 @@ impl CoreLoop {
                         && verdict.admits_collection(collection, Phase::Balanced, 0)
                         && let Err(error) = post.add_balanced(collection, def, &entries)
                     {
-                        verdict.offer(Rank::Local, post_state_failed(error));
+                        match error {
+                            crate::Error::NumericValueOutOfRange { .. } => verdict.offer(
+                                Rank::Collection(collection.to_string(), Phase::Balanced, 0),
+                                ErrorCode::from(error),
+                            ),
+                            error => verdict.offer(Rank::Local, post_state_failed(error)),
+                        }
                     }
                 }
             }

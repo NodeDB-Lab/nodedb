@@ -93,3 +93,19 @@ fn integer_and_bool_join_keys_fold_deltas() {
         ]
     );
 }
+
+#[test]
+fn overflow_returns_out_of_range_instead_of_panicking() {
+    let big = "79000000000000000000000000000";
+    let docs = vec![
+        serde_json::json!({"account_id": "a1", "amount": big}),
+        serde_json::json!({"account_id": "a1", "amount": big}),
+    ];
+    let err = binding_insert_deltas(&binding(), &docs, &nodedb_crs::CrsContext::builtin_only())
+        .expect_err("overflow must return error");
+    assert!(matches!(err, crate::Error::NumericValueOutOfRange { .. }));
+    assert!(matches!(
+        checked_decimal_sub(Decimal::MIN, Decimal::ONE, "test"),
+        Err(crate::Error::NumericValueOutOfRange { .. })
+    ));
+}

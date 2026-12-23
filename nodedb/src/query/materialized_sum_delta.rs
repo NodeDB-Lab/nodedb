@@ -81,6 +81,24 @@ pub fn json_to_decimal(v: &serde_json::Value) -> Option<Decimal> {
     }
 }
 
+/// Add two `Decimal` values, returning [`crate::Error::NumericValueOutOfRange`]
+/// on overflow instead of panicking.
+pub fn checked_decimal_add(lhs: Decimal, rhs: Decimal, context: &str) -> crate::Result<Decimal> {
+    lhs.checked_add(rhs)
+        .ok_or_else(|| crate::Error::NumericValueOutOfRange {
+            detail: format!("materialized sum overflow in {context}"),
+        })
+}
+
+/// Subtract two `Decimal` values, returning [`crate::Error::NumericValueOutOfRange`]
+/// on overflow instead of panicking.
+pub fn checked_decimal_sub(lhs: Decimal, rhs: Decimal, context: &str) -> crate::Result<Decimal> {
+    lhs.checked_sub(rhs)
+        .ok_or_else(|| crate::Error::NumericValueOutOfRange {
+            detail: format!("materialized sum overflow in {context}"),
+        })
+}
+
 /// Sum the amounts a set of INSERT-shaped row images contributes, per join
 /// value, preserving first-seen order.
 ///
@@ -101,7 +119,10 @@ pub fn binding_insert_deltas(
         };
         let amount = binding_amount(binding, doc, crs)?;
         match totals.iter().position(|(value, _)| *value == join_value) {
-            Some(index) => totals[index].1 += amount,
+            Some(index) => {
+                totals[index].1 =
+                    checked_decimal_add(totals[index].1, amount, &binding.target_collection)?;
+            }
             None => totals.push((join_value, amount)),
         }
     }

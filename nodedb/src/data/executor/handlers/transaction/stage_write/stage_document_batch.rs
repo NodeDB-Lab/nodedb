@@ -247,11 +247,16 @@ impl CoreLoop {
 
         let storage_key = StorageKey::for_surrogate(params.surrogate);
         let mut target_doc = decode_scanned_document(&current, format.as_format_ref())?;
-        let balance = target_doc
+        let current_balance = target_doc
             .get(params.column)
             .and_then(json_to_decimal)
-            .unwrap_or(Decimal::ZERO)
-            + delta;
+            .unwrap_or(Decimal::ZERO);
+        let balance = crate::query::checked_decimal_add(
+            current_balance,
+            delta,
+            &format!("{}.{}", params.collection, params.column),
+        )
+        .map_err(ErrorCode::from)?;
         let Some(object) = target_doc.as_object_mut() else {
             return Err(crate::Error::Storage {
                 engine: "materialized_sum".into(),

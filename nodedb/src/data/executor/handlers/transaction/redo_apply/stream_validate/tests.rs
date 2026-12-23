@@ -748,6 +748,32 @@ fn balanced_sums_accumulate_across_batches() {
     assert!(refusal_text(&verdict).contains("g1"), "{verdict:?}");
 }
 
+/// A group whose sum leaves the DECIMAL range is a verdict on the record, the
+/// same one the whole-record check gives.
+#[test]
+fn a_balanced_sum_out_of_range_is_a_verdict() {
+    let mut held = hold(ledger_core);
+    let huge = |surrogate: u32| {
+        let body = doc_format::encode_to_msgpack(&serde_json::json!({
+            "j": "g1",
+            "t": "D",
+            "a": rust_decimal::Decimal::MAX.to_string(),
+        }));
+        doc_put_sub_record(LEDGER, &format!("l{surrogate}"), &body, surrogate)
+    };
+    let ops = vec![huge(70), huge(71)];
+    let verdict = parity(
+        &mut held.core,
+        &mut held.wal,
+        &framed_ops(ops),
+        &Run::commit(),
+    );
+    assert!(
+        matches!(verdict, Err(ErrorCode::NumericValueOutOfRange { .. })),
+        "{verdict:?}"
+    );
+}
+
 // ── Materialized-sum folds ───────────────────────────────────────────────
 
 pub(in crate::data::executor::handlers::transaction::redo_apply) const CHARGES: &str = "charges";

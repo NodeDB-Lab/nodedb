@@ -204,7 +204,11 @@ pub async fn tree_sum(
             let doc = crate::data::executor::response_codec::decode_row_body(&resp.payload)
                 .map_err(|e| DdlError::from_error_in_context("point get does not decode", &e))?;
             if let Some(val) = doc.get(&sum_column) {
-                total += value_to_decimal(val);
+                total = total.checked_add(value_to_decimal(val)).ok_or_else(|| {
+                    DdlError::from_error(&crate::Error::NumericValueOutOfRange {
+                        detail: format!("TREE_SUM of '{sum_column}' is out of the DECIMAL range"),
+                    })
+                })?;
                 break; // Found in this collection, skip others.
             }
         }

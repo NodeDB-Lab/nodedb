@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use rust_decimal::Decimal;
 
-use crate::data::executor::enforcement::balanced::BalancedEntry;
+use crate::data::executor::enforcement::balanced::{BalancedEntry, add_to_group_sum};
 use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_dir};
 use crate::data::executor::handlers::spill::run::BlockReader;
@@ -102,7 +102,9 @@ impl PostState {
 
     /// Add `entries` of `collection` to its group sums under `def`. An
     /// entry whose type is neither the debit nor the credit value adds
-    /// nothing, as `balanced::check_balanced` ignores it.
+    /// nothing, as `balanced::check_balanced` ignores it. A sum outside the
+    /// DECIMAL range answers `NumericValueOutOfRange`, a verdict on the
+    /// record. Every other error is a failure of this node.
     pub(super) fn add_balanced(
         &mut self,
         collection: &str,
@@ -120,9 +122,9 @@ impl PostState {
                 None => (Decimal::default(), Decimal::default()),
             };
             if is_debit {
-                debit += entry.amount;
+                add_to_group_sum(collection, &entry.group_key, &mut debit, entry.amount)?;
             } else {
-                credit += entry.amount;
+                add_to_group_sum(collection, &entry.group_key, &mut credit, entry.amount)?;
             }
             let seq = self.next_seq();
             self.balanced.insert(key, encode_sums(debit, credit), seq);

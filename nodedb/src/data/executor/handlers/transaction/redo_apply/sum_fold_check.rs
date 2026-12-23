@@ -106,7 +106,7 @@ impl CoreLoop {
         for binding in bindings {
             let co_resident =
                 crate::query::sum_target_is_co_resident(source, &binding.target_collection);
-            for (join_value, delta) in coalesce(fold_sum_deltas(binding, &images, &crs)?) {
+            for (join_value, delta) in coalesce(fold_sum_deltas(binding, &images, &crs)?)? {
                 if delta == Decimal::ZERO {
                     continue;
                 }
@@ -208,9 +208,14 @@ impl CoreLoop {
                 ),
             });
         };
+        let updated = crate::query::checked_decimal_add(
+            current,
+            step.delta,
+            &format!("{}.{}", step.target_collection, step.target_column),
+        )?;
         object.insert(
             step.target_column.to_string(),
-            serde_json::Value::String((current + step.delta).to_string()),
+            serde_json::Value::String(updated.to_string()),
         );
         let outer_layout = self.set_row_layout(layout);
         let stored = self.check_folded_image_size(scope, &step, &target_doc, &prior_stored);

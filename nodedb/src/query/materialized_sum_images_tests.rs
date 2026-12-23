@@ -133,7 +133,8 @@ fn deltas_against_one_target_coalesce() {
             join_value: "a2".to_string(),
             delta: d("7"),
         },
-    ]);
+    ])
+    .expect("coalesce");
     assert_eq!(
         totals,
         vec![("a1".to_string(), d("20")), ("a2".to_string(), d("7"))]
