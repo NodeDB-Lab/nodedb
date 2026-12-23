@@ -181,6 +181,7 @@ fn stage_delete(ctx: &mut TestCtx, txn: TxnId, collection: &str, surrogate: u32)
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
         })),
+        check_facts: Vec::new(),
     });
     let resp = send(ctx, Some(txn), plan);
     assert_eq!(
@@ -324,6 +325,7 @@ fn ranged_scan_in_txn_resolves_every_staged_write() {
     for (doc_id, score, surrogate) in staged_moves {
         let plan = PhysicalPlan::Meta(MetaOp::StageWrite {
             plan: Box::new(put_plan("scores", doc_id, score, surrogate)),
+            check_facts: Vec::new(),
         });
         let resp = send(&mut ctx, Some(txn), plan);
         assert_eq!(resp.status, Status::Ok, "stage put: {:?}", resp.error_code);

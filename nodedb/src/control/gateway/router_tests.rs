@@ -189,6 +189,7 @@ fn transaction_meta_ops_are_rejected() {
                 surrogate_ceiling: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
             })),
+            check_facts: Vec::new(),
         }),
         PhysicalPlan::Meta(MetaOp::MarkSavepoint {
             txn_id,

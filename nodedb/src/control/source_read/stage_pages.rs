@@ -19,6 +19,7 @@ use crate::control::security::catalog::trigger_types::{
     StoredTrigger, TriggerExecutionMode, TriggerGranularity, TriggerTiming,
 };
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::check_constraint::tasks_write_subquery_checked_row;
 use crate::control::server::shared::session::StatementDeadline;
 use crate::control::server::shared::session::leader_forward::{forward_to_leader, resolve_leader};
 use crate::control::server::shared::session::staging_gate::{
@@ -245,6 +246,11 @@ pub(crate) fn can_stage_collection_dml_dp(
     if !ctx.single_statement_implicit {
         return Ok(false);
     }
+    // A page carries no values for a subquery `CHECK`. Each point write does.
+    if tasks_write_subquery_checked_row(ctx.state, std::slice::from_ref(task))? {
+        return Ok(false);
+    }
+
     let target_key = CollectionKey::from_qualified(task.database_id, target_collection)?;
     let target_vshard = target_key.vshard();
     if !matches!(

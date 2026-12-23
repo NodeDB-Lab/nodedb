@@ -75,6 +75,7 @@ pub(super) fn stage_edge_put_with(
             valid_from_ms: None,
             valid_until_ms: None,
         })),
+        check_facts: Vec::new(),
     })
 }
 
@@ -98,6 +99,7 @@ pub(super) fn stage_edge_delete(
             dst_surrogate: doc_surrogate(dst),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         })),
+        check_facts: Vec::new(),
     })
 }
 
@@ -308,6 +310,7 @@ fn one_savepoint_reverts_value_and_graph_overlays_together() {
                 ttl_ms: 60_000,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             })),
+            check_facts: Vec::new(),
         }),
     );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
@@ -339,6 +342,7 @@ fn one_savepoint_reverts_value_and_graph_overlays_together() {
                 key: b"k".to_vec(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             })),
+            check_facts: Vec::new(),
         }),
     );
 

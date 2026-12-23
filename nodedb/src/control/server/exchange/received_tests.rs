@@ -21,6 +21,7 @@ fn kv_put() -> PhysicalPlan {
 fn a_scoped_request_reaches_exactly_its_owning_core() {
     let stage = PhysicalPlan::Meta(MetaOp::StageWrite {
         plan: Box::new(kv_put()),
+        check_facts: Vec::new(),
     });
     assert_eq!(
         route_received_plan(&stage, Some(VShardId::new(41))).unwrap(),

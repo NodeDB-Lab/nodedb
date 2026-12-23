@@ -17,7 +17,7 @@ pub mod out_of_range;
 pub mod types;
 pub mod unary;
 
-pub use eval::{EvalError, RowLookup};
+pub use eval::{EvalError, RowLookup, eval_quantified_compare};
 pub use math_domain::{MathDomain, MathDomainClass};
 pub use out_of_range::OutOfRange;
 pub use types::{

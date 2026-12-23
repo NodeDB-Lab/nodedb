@@ -24,13 +24,14 @@
 //! vShard set records both homes so ROLLBACK tears down both.
 
 use crate::bridge::envelope::PhysicalPlan;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::pgwire::types::error_to_sqlstate;
 use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::server::shared::session::staging_gate::{
     InTxnRoute, StagingGateError, route_in_tx_write,
 };
 use crate::control::state::SharedState;
-use crate::types::{DatabaseId, TenantId, TraceId, VShardId};
+use crate::types::{DatabaseId, TraceId, VShardId};
 use nodedb_physical::physical_plan::GraphOp;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
@@ -60,7 +61,7 @@ use super::support::ddl_err;
 /// edge cardinality (mirrors `owns_logical_edge_stats` in the Data Plane).
 pub(super) async fn stage_edge_dual_home(
     state: &SharedState,
-    tenant_id: TenantId,
+    identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     homes: EdgeHomes,
     op: GraphOp,
@@ -75,7 +76,7 @@ pub(super) async fn stage_edge_dual_home(
     if single_home {
         return stage_edge_write_in_txn(
             state,
-            tenant_id,
+            identity,
             database_id,
             vsrc,
             PhysicalPlan::Graph(op),
@@ -87,7 +88,7 @@ pub(super) async fn stage_edge_dual_home(
     // Dual-home: stage the same edge into both endpoint overlays.
     let affected = stage_edge_write_in_txn(
         state,
-        tenant_id,
+        identity,
         database_id,
         vsrc,
         PhysicalPlan::Graph(op.clone()),
@@ -96,7 +97,7 @@ pub(super) async fn stage_edge_dual_home(
     .await?;
     stage_edge_write_in_txn(
         state,
-        tenant_id,
+        identity,
         database_id,
         vdst,
         PhysicalPlan::Graph(op),
@@ -114,14 +115,14 @@ pub(super) async fn stage_edge_dual_home(
 /// buffered; a staging rejection or dispatch failure maps to a [`DdlError`].
 pub(super) async fn stage_edge_write_in_txn(
     state: &SharedState,
-    tenant_id: TenantId,
+    identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     vshard: VShardId,
     plan: PhysicalPlan,
     txn_ctx: &DmlTxnCtx<'_>,
 ) -> Result<u64, DdlError> {
     let task = PhysicalTask {
-        tenant_id,
+        tenant_id: identity.tenant_id,
         vshard_id: vshard,
         database_id,
         plan,
@@ -138,6 +139,7 @@ pub(super) async fn stage_edge_write_in_txn(
 
     let routed = route_in_tx_write(
         state,
+        identity,
         txn_ctx.sessions,
         txn_ctx.session_id,
         task,

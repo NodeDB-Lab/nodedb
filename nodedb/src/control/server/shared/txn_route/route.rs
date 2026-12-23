@@ -381,7 +381,15 @@ where
     }
 
     let buffer_start = sessions.buffered_task_count(session_id);
-    let routed = route_in_tx_write(ctx.state, sessions, session_id, task, dispatch).await;
+    let routed = route_in_tx_write(
+        ctx.state,
+        ctx.identity,
+        sessions,
+        session_id,
+        task,
+        dispatch,
+    )
+    .await;
     if sessions.buffered_task_count(session_id) > buffer_start
         && !sessions.attach_tx_lease_scope_since(
             session_id,

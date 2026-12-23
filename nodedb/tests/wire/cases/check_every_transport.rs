@@ -455,3 +455,53 @@ async fn http_aliased_utf8_update_after_write_checks_staged_row() {
     assert_http_refused(&bad, server.http_query(&bad).await, 409, RANGE_CHECK);
     assert_absent(&server, RANGE, "x7").await;
 }
+
+/// A `CHECK` with a subquery holds on every SQL transport, and a row that
+/// meets it applies there.
+///
+/// Wrong value: a stored `-1`, or `0A000` for `3`. Mutation that turns it red:
+/// send the write of one transport as an autocommit write with no facts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subquery_check_holds_on_every_transport() {
+    let server = fixture().await;
+    exec(
+        &server,
+        &format!("INSERT INTO {PLAIN} (id, n) VALUES ('known', 3)"),
+    )
+    .await;
+    exec(&server, "CREATE COLLECTION ce_subquery").await;
+    exec(
+        &server,
+        &format!(
+            "ALTER COLLECTION ce_subquery ADD CONSTRAINT {CHECK_NAME} \
+             CHECK (NEW.n IN (SELECT n FROM {PLAIN}))"
+        ),
+    )
+    .await;
+    let insert = |id: &str, n: i64| format!("INSERT INTO ce_subquery (id, n) VALUES ('{id}', {n})");
+
+    let sql = insert("http", -1);
+    assert_http_refused(&sql, server.http_query(&sql).await, 409, CHECK_NAME);
+    let sql = insert("nd", -1);
+    assert_http_refused(&sql, ndjson(&server, &sql).await, 409, CHECK_NAME);
+    assert_ws_refused(&server, &insert("ws", -1), CHECK_NAME).await;
+    let sql = insert("nat", -1);
+    assert_native_refused(&sql, &native(&server, &sql).await, "23514", CHECK_NAME);
+    for id in ["http", "nd", "ws", "nat"] {
+        assert_absent(&server, "ce_subquery", id).await;
+    }
+
+    server.http_exec(&insert("http", 3)).await;
+    let (status, body) = ndjson(&server, &insert("nd", 3)).await;
+    assert_eq!(status, 200, "NDJSON: {body}");
+    let frame = ws_frame(&server, &insert("ws", 3)).await;
+    assert!(frame.get("error").is_none(), "WebSocket: {frame}");
+    let response = native(&server, &insert("nat", 3)).await;
+    assert!(response.error.is_none(), "native: {:?}", response.error);
+    let mut found = server
+        .query_text("SELECT id FROM ce_subquery")
+        .await
+        .unwrap_or_else(|e| panic!("read ce_subquery: {e}"));
+    found.sort();
+    assert_eq!(found, ["http", "nat", "nd", "ws"]);
+}

@@ -144,24 +144,19 @@ impl CoreLoop {
         // Both post-images are decided before either is persisted: a transfer
         // is one write, so a policy that rejects the credit must not leave the
         // debit applied.
-        if let Err(e) = super::rls::admit_kv_row(
+        if let Err(e) = self.admit_kv_image(
             rls_write_check,
             &new_source,
             source_key,
+            did,
             tid,
             collection,
-            &self.crs_context(),
         ) {
             return self.response_error(task, e);
         }
-        if let Err(e) = super::rls::admit_kv_row(
-            rls_write_check,
-            &new_dest,
-            dest_key,
-            tid,
-            collection,
-            &self.crs_context(),
-        ) {
+        if let Err(e) =
+            self.admit_kv_image(rls_write_check, &new_dest, dest_key, did, tid, collection)
+        {
             return self.response_error(task, e);
         }
         for (k, v) in [(source_key, &new_source), (dest_key, &new_dest)] {
@@ -308,23 +303,23 @@ impl CoreLoop {
         // are two images to two different policies. Both are decided before
         // either half runs, so a move a policy rejects cannot delete from the
         // source and then fail to insert at the dest.
-        if let Err(e) = super::rls::admit_kv_row(
+        if let Err(e) = self.admit_kv_image(
             source_rls_write_check,
             &item_data,
             item_key,
+            did,
             tid,
             source_collection,
-            &self.crs_context(),
         ) {
             return self.response_error(task, e);
         }
-        if let Err(e) = super::rls::admit_kv_row(
+        if let Err(e) = self.admit_kv_image(
             dest_rls_write_check,
             dest_data,
             dest_key,
+            did,
             tid,
             dest_collection,
-            &self.crs_context(),
         ) {
             return self.response_error(task, e);
         }

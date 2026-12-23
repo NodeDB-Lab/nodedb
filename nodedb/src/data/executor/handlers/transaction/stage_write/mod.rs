@@ -16,6 +16,7 @@ mod body;
 mod constraint;
 mod context;
 mod dispatch;
+mod judged_stage;
 mod plan_staging;
 mod stage_array;
 mod stage_batch_document;

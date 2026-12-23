@@ -186,6 +186,7 @@ fn overlay_drop(txn: u64) -> Request {
 fn an_overlay_drop_waits_behind_its_transactions_waiting_staged_write() {
     let stage = PhysicalPlan::Meta(MetaOp::StageWrite {
         plan: Box::new(point_put(FILL, Vec::new())),
+        check_facts: Vec::new(),
     });
     let mut ring = parked_install_with(
         |ring| ring.push_fill_install(),
@@ -201,6 +202,7 @@ fn an_overlay_drop_waits_behind_its_transactions_waiting_staged_write() {
 fn an_overlay_drop_of_another_transaction_runs() {
     let stage = PhysicalPlan::Meta(MetaOp::StageWrite {
         plan: Box::new(point_put(FILL, Vec::new())),
+        check_facts: Vec::new(),
     });
     let mut ring = parked_install_with(
         |ring| ring.push_fill_install(),

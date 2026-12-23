@@ -10,7 +10,6 @@ use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::field_compute::merge_field_updates;
 use crate::data::executor::handlers::kv::predicate::KvPredicateCtx;
-use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::response_codec;
 use crate::engine::kv::current_ms;
 use nodedb_physical::physical_plan::{DeclaredColumn, KvResolveOutcome, UpdateValue};
@@ -41,7 +40,7 @@ impl CoreLoop {
 
         let mut writes: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(matched.len());
         for (key, body) in matched {
-            admit_kv_row(rls_write_check, &body, &key, tid, collection, &crs)?;
+            self.admit_kv_image(rls_write_check, &body, &key, did, tid, collection)?;
             let computed = merge_field_updates(
                 collection,
                 &key,
@@ -51,13 +50,13 @@ impl CoreLoop {
                 true,
                 &crs,
             )?;
-            admit_kv_row(
+            self.admit_kv_image(
                 rls_write_check,
                 &computed.new_value,
                 &key,
+                did,
                 tid,
                 collection,
-                &crs,
             )?;
             self.check_kv_constraints(did, tid, collection, &computed.new_value, &key)?;
             writes.push((key, body, computed.new_value));
@@ -121,14 +120,7 @@ impl CoreLoop {
         }
 
         for (key, body) in &matched {
-            admit_kv_row(
-                rls_write_check,
-                body,
-                key,
-                tid,
-                collection,
-                &self.crs_context(),
-            )?;
+            self.admit_kv_image(rls_write_check, body, key, did, tid, collection)?;
         }
 
         let response_payload = match returning {

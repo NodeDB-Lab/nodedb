@@ -372,6 +372,8 @@ impl SharedState {
             ),
             materialized_sum_index:
                 crate::control::planner::materialized_sum::MaterializedSumIndex::default(),
+            subquery_check_index:
+                crate::control::server::shared::check_constraint::SubqueryCheckIndex::default(),
             sequence_registry,
             dml_counter:
                 crate::control::server::shared::ddl::neutral::maintenance::auto_analyze::DmlCounter::new(),

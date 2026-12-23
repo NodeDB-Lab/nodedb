@@ -3,6 +3,7 @@
 //! KV engine operation handlers for the Data Plane executor.
 
 pub(in crate::data::executor) mod atomic;
+mod atomic_spec;
 pub(in crate::data::executor) mod batch;
 pub(in crate::data::executor) mod batch_plan;
 pub(in crate::data::executor) mod batch_put;
@@ -19,6 +20,7 @@ pub(in crate::data::executor) mod field;
 pub(in crate::data::executor) mod index;
 mod materialize_scan;
 pub(in crate::data::executor) mod predicate;
+pub(crate) mod raw_body;
 pub(in crate::data::executor) mod resolve;
 pub(in crate::data::executor) mod rls;
 mod scan;

@@ -51,14 +51,8 @@ impl CoreLoop {
         // If a live row already exists at `key`, the write policy must also
         // admit that replaced row before an upsert/merge can claim it.
         if let Some(existing) = existing_bytes.as_deref()
-            && let Err(e) = super::super::rls::admit_kv_row(
-                rls_write_check,
-                existing,
-                key,
-                tid,
-                collection,
-                &self.crs_context(),
-            )
+            && let Err(e) =
+                self.admit_kv_image(rls_write_check, existing, key, did, tid, collection)
         {
             return self.response_error(task, e);
         }
@@ -78,14 +72,9 @@ impl CoreLoop {
         // incoming row when the key was absent, the merge when it was present.
         // Deciding the merge is the point: admitting only the incoming row
         // would clear a write whose real post-image the policy never saw.
-        if let Err(e) = super::super::rls::admit_kv_row(
-            rls_write_check,
-            &stored_bytes,
-            key,
-            tid,
-            collection,
-            &self.crs_context(),
-        ) {
+        if let Err(e) =
+            self.admit_kv_image(rls_write_check, &stored_bytes, key, did, tid, collection)
+        {
             return self.response_error(task, e);
         }
         if let Err(e) = self.check_kv_constraints(did, tid, collection, &stored_bytes, key) {

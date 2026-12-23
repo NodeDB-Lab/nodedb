@@ -59,7 +59,7 @@ fn visit_kv_ops(
         }
         // A staged write's overlay value re-types under these columns, and
         // COMMIT logs that value.
-        PhysicalPlan::Meta(MetaOp::StageWrite { plan }) => visit_kv_ops(plan, visit),
+        PhysicalPlan::Meta(MetaOp::StageWrite { plan, .. }) => visit_kv_ops(plan, visit),
         // A resolve part's plans only name the collections the transaction
         // wrote. The core reads no columns from them.
         // No other plan holds a KV write the core re-types.

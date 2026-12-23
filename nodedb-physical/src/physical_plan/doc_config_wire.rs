@@ -236,6 +236,20 @@ mod tests {
             .push(crate::physical_plan::CheckConstraintWire {
                 name: "chk_pos".into(),
                 check_sql: "NEW.x > 0".into(),
+                membership: None,
+            });
+        variants.push(w);
+
+        let mut w = base();
+        w.enforcement
+            .check_constraints
+            .push(crate::physical_plan::CheckConstraintWire {
+                name: "chk_pos".into(),
+                check_sql: "NEW.x > 0".into(),
+                membership: Some(crate::physical_plan::CheckMembershipWire {
+                    operand_sql: "x".into(),
+                    negated: true,
+                }),
             });
         variants.push(w);
 
@@ -251,10 +265,12 @@ mod tests {
             crate::physical_plan::CheckConstraintWire {
                 name: "a".into(),
                 check_sql: "x > 0".into(),
+                membership: None,
             },
             crate::physical_plan::CheckConstraintWire {
                 name: "b".into(),
                 check_sql: "y > 0".into(),
+                membership: None,
             },
         ];
         let mut reordered = ordered.clone();

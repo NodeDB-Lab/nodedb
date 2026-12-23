@@ -40,6 +40,7 @@ use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::server::shared::authorization::authorize_task_set;
+use crate::control::server::shared::check_constraint::refuse_unjudged_write;
 use crate::control::server::shared::session::StatementDeadline;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
@@ -121,6 +122,8 @@ pub async fn move_item_across_shards(
         post_set_op: PostSetOp::None,
         txn_id: None,
     };
+    // The Data Plane takes a sequenced write as one its stage judged.
+    refuse_unjudged_write(state, &put_task(Vec::new()), "TRANSFER_ITEM across shards")?;
     let passive_keys = BTreeMap::from([(
         source_vshard.as_u32(),
         vec![EngineKeySet::Kv {

@@ -16,7 +16,6 @@ use crate::data::executor::handlers::kv::atomic::{
     KvAtomicCtx, atomic_error_code, incr_float_reply,
 };
 use crate::data::executor::handlers::kv::declared_body::fit_kv_image;
-use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::response_codec;
 use crate::engine::kv::fitted_counter_f64;
 
@@ -61,14 +60,7 @@ impl CoreLoop {
         // The declared column rule fits the computed row, as the live engine
         // gate does. It never changes an integer it accepts.
         let new_bytes = fit_kv_image(&computed, declared)?.unwrap_or(computed);
-        admit_kv_row(
-            rls_write_check,
-            &new_bytes,
-            key,
-            tid,
-            collection,
-            &self.crs_context(),
-        )?;
+        self.admit_kv_image(rls_write_check, &new_bytes, key, did, tid, collection)?;
         self.check_kv_constraints(did, tid, collection, &new_bytes, key)?;
 
         let expire_at_ms = if ttl_ms > 0 {
@@ -131,14 +123,7 @@ impl CoreLoop {
                 fitted,
             ),
         };
-        admit_kv_row(
-            rls_write_check,
-            &new_bytes,
-            key,
-            tid,
-            collection,
-            &self.crs_context(),
-        )?;
+        self.admit_kv_image(rls_write_check, &new_bytes, key, did, tid, collection)?;
         self.check_kv_constraints(did, tid, collection, &new_bytes, key)?;
 
         let response_payload =
@@ -197,14 +182,7 @@ impl CoreLoop {
         // `new_value` itself.
         let write_bytes = if matches {
             let fitted = fit_kv_image(&computed, declared)?.unwrap_or(computed);
-            admit_kv_row(
-                rls_write_check,
-                &fitted,
-                key,
-                tid,
-                collection,
-                &self.crs_context(),
-            )?;
+            self.admit_kv_image(rls_write_check, &fitted, key, did, tid, collection)?;
             self.check_kv_constraints(did, tid, collection, &fitted, key)?;
             fitted
         } else {
@@ -268,14 +246,7 @@ impl CoreLoop {
         // Fitted and decided on the image the write stores, same as
         // `execute_kv_getset`.
         let write_bytes = fit_kv_image(&computed, declared)?.unwrap_or(computed);
-        admit_kv_row(
-            rls_write_check,
-            &write_bytes,
-            key,
-            tid,
-            collection,
-            &self.crs_context(),
-        )?;
+        self.admit_kv_image(rls_write_check, &write_bytes, key, did, tid, collection)?;
         self.check_kv_constraints(did, tid, collection, &write_bytes, key)?;
 
         let disclosable_old = match &old {

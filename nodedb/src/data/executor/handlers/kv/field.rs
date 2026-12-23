@@ -182,14 +182,8 @@ impl CoreLoop {
         // If updating an existing row, the stored pre-image must also satisfy
         // the write policy so a caller cannot take over another owner's key.
         if let Some(existing) = current.as_deref()
-            && let Err(e) = super::rls::admit_kv_row(
-                rls_write_check,
-                existing,
-                key,
-                tid,
-                collection,
-                &self.crs_context(),
-            )
+            && let Err(e) =
+                self.admit_kv_image(rls_write_check, existing, key, did, tid, collection)
         {
             return self.response_error(task, e);
         }
@@ -213,13 +207,13 @@ impl CoreLoop {
         // The merged body is the row that will exist afterwards, and it exists
         // only now — decided before it is persisted, so a rejected merge leaves
         // the stored row untouched.
-        if let Err(e) = super::rls::admit_kv_row(
+        if let Err(e) = self.admit_kv_image(
             rls_write_check,
             &computed.new_value,
             key,
+            did,
             tid,
             collection,
-            &self.crs_context(),
         ) {
             return self.response_error(task, e);
         }

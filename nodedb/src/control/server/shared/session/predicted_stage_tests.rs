@@ -20,6 +20,18 @@ fn test_state() -> (Arc<SharedState>, tempfile::TempDir) {
     (state, dir)
 }
 
+fn identity() -> AuthenticatedIdentity {
+    AuthenticatedIdentity::new_internal_service(
+        0,
+        "_predicted_stage_test",
+        TenantId::new(1),
+        vec![crate::control::security::identity::Role::Superuser],
+        true,
+        None,
+        crate::control::security::identity::DatabaseSet::All,
+    )
+}
+
 #[tokio::test]
 async fn unkeyed_dml_stages_and_records_predicate_read_under_snapshot() {
     let (state, _dir) = test_state();
@@ -104,9 +116,10 @@ async fn unkeyed_dml_stages_and_records_predicate_read_under_snapshot() {
         txn_id: None,
     };
     for task in [col_update, kv_del, sp_del] {
-        let route = stage_predicted_write(&state, &sessions, session_id, task, &dispatch)
-            .await
-            .expect("stage unkeyed DML");
+        let route =
+            stage_predicted_write(&state, &identity(), &sessions, session_id, task, &dispatch)
+                .await
+                .expect("stage unkeyed DML");
         assert!(matches!(route, InTxnRoute::Staged(_)));
     }
 
@@ -144,7 +157,7 @@ async fn unkeyed_dml_stages_and_records_predicate_read_under_snapshot() {
         post_set_op: PostSetOp::None,
         txn_id: None,
     };
-    let route = stage_predicted_write(&state, &sessions, session_id, keyed, &dispatch)
+    let route = stage_predicted_write(&state, &identity(), &sessions, session_id, keyed, &dispatch)
         .await
         .expect("stage keyed insert");
     assert!(matches!(route, InTxnRoute::Staged(_)));
@@ -162,9 +175,16 @@ async fn unkeyed_dml_stages_and_records_predicate_read_under_snapshot() {
         post_set_op: PostSetOp::None,
         txn_id: None,
     };
-    let route = stage_predicted_write(&state, &sessions, session_id, sp_insert, &dispatch)
-        .await
-        .expect("stage keyed spatial insert");
+    let route = stage_predicted_write(
+        &state,
+        &identity(),
+        &sessions,
+        session_id,
+        sp_insert,
+        &dispatch,
+    )
+    .await
+    .expect("stage keyed spatial insert");
     assert!(matches!(route, InTxnRoute::Staged(_)));
     assert!(
         sessions.take_read_set(addr).is_empty(),

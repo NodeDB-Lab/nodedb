@@ -199,6 +199,7 @@ fn meta_row_ops_name_their_collection() {
             }),
             PhysicalPlan::Meta(MetaOp::StageWrite {
                 plan: Box::new(estimate("docs")),
+                check_facts: Vec::new(),
             }),
         ],
         docs().as_str(),

@@ -8,6 +8,7 @@ use nodedb_types::calvin::{PassiveReadKey, VersionedReadEntry};
 use nodedb_types::timeseries::continuous_agg::ContinuousAggregateDef;
 use nodedb_types::{QualifiedCollection, TenantId, Value};
 
+use super::document::CheckFacts;
 pub use super::meta_calvin::{PassiveKey, PassiveReadKeyId};
 
 /// Meta / maintenance physical operations.
@@ -563,7 +564,14 @@ pub enum MetaOp {
     /// NOT make the write durable — COMMIT resolves the overlay into the
     /// transaction's redo record, and the redo install remains the sole
     /// durable apply. Keyed by the request's `txn_id`.
-    StageWrite { plan: Box<super::PhysicalPlan> },
+    ///
+    /// `check_facts` holds the subquery values of every subquery `CHECK` on
+    /// the written collections. The stage is the one place such a constraint
+    /// is judged: COMMIT, replicas and WAL replay store the judged image.
+    StageWrite {
+        plan: Box<super::PhysicalPlan>,
+        check_facts: Vec<CheckFacts>,
+    },
 
     /// Drop the per-transaction staging overlay for a completed (committed
     /// or rolled-back) transaction on this core.

@@ -7,6 +7,7 @@ use nodedb_physical::physical_task::PhysicalTask;
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::planner::calvin::{is_dependent_predicate, is_write_plan};
+use crate::control::server::shared::check_constraint::tasks_write_subquery_checked_row;
 use crate::control::server::shared::statement_exec::fallible_returning::orchestrated_returning_can_fail;
 use crate::control::state::SharedState;
 use crate::control::trigger::dml_hook::classify_dml_write;
@@ -48,7 +49,7 @@ pub fn statement_fires_joined_body(state: &SharedState, tasks: &[PhysicalTask]) 
 }
 
 /// Whether a statement outside a transaction block runs in an implicit
-/// transaction. It does in five cases:
+/// transaction. It does in six cases:
 ///
 /// - It holds a predicate write that follows another write. A request of
 ///   several statements plans as one task set, and each later statement must
@@ -61,6 +62,9 @@ pub fn statement_fires_joined_body(state: &SharedState, tasks: &[PhysicalTask]) 
 /// - It is an `INSERT ... SELECT`, `MERGE`, or `UPDATE ... FROM`, whose writes
 ///   stage into an implicit transaction and commit or roll back atomically.
 /// - An orchestrated write's `RETURNING` list can fail.
+/// - It stores a row in a collection with a subquery `CHECK`. The subquery's
+///   values are read at the transaction's snapshot, and COMMIT refuses the
+///   write when they changed.
 pub fn statement_needs_implicit_txn(
     state: &SharedState,
     tasks: &[PhysicalTask],
@@ -78,7 +82,8 @@ pub fn statement_needs_implicit_txn(
         })
         || statement_fires_joined_body(state, tasks)
         || orchestrated_returning_can_fail(state, tasks)
-        || updates_checked_row_after_write(state, tasks)?)
+        || updates_checked_row_after_write(state, tasks)?
+        || tasks_write_subquery_checked_row(state, tasks)?)
 }
 
 /// Whether a point UPDATE of `tasks` writes a collection with CHECK

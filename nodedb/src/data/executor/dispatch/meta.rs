@@ -491,7 +491,9 @@ impl CoreLoop {
                 },
             ),
 
-            MetaOp::StageWrite { plan } => self.execute_stage_write(task, tid, plan),
+            MetaOp::StageWrite { plan, check_facts } => {
+                self.execute_judged_stage_write(task, tid, plan, check_facts)
+            }
             MetaOp::StageSourcePage {
                 txn_id,
                 stage_id,

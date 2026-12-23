@@ -20,7 +20,6 @@ use super::context::StageCtx;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::conflict_merge::merge_kv_conflict_body;
-use crate::data::executor::handlers::kv::rls::admit_kv_row;
 
 impl CoreLoop {
     // ── InsertOnConflictUpdate: resolve current, merge, tag by outcome ──────
@@ -39,13 +38,13 @@ impl CoreLoop {
             Err(e) => return self.response_error(ctx.task, e),
         };
         if let Some(prior) = existing.as_deref()
-            && let Err(e) = admit_kv_row(
+            && let Err(e) = self.admit_kv_image(
                 rls_write_check,
                 prior,
                 key,
+                ctx.database_id,
                 ctx.tid,
                 ctx.collection,
-                &self.crs_context(),
             )
         {
             return self.response_error(ctx.task, e);
@@ -68,13 +67,13 @@ impl CoreLoop {
 
         // Staging decides both the replaced row above and the merged image
         // COMMIT installs.
-        if let Err(e) = admit_kv_row(
+        if let Err(e) = self.admit_kv_image(
             rls_write_check,
             &stored_bytes,
             key,
+            ctx.database_id,
             ctx.tid,
             ctx.collection,
-            &self.crs_context(),
         ) {
             return self.response_error(ctx.task, e);
         }

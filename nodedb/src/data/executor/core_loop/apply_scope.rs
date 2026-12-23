@@ -4,6 +4,7 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
+use crate::data::executor::enforcement::check_constraint::CheckSubqueries;
 use crate::data::executor::handlers::transaction::overlay::BitemporalStamp;
 use crate::data::executor::handlers::transaction::redo_apply::{JudgedConfigs, RowLayout};
 
@@ -61,6 +62,12 @@ pub(in crate::data::executor) struct ApplyScope {
     /// The record's validate runs: its rule checks read `judged`. Row bodies
     /// derive under `judged` whether or not it is set.
     pub(in crate::data::executor) judging: bool,
+    /// The subquery values the write being staged carries for its `CHECK`s,
+    /// set for the length of its `StageWrite`.
+    pub(in crate::data::executor) check_subqueries: CheckSubqueries,
+    /// The current apply validates and installs a committed redo record. Its
+    /// statements' stages judged every subquery `CHECK`.
+    pub(in crate::data::executor) installs_judged_record: bool,
     /// The layout of the folded target row a fold is writing, when its
     /// stored layout is newer than the install config's schema.
     pub(in crate::data::executor) row_layout: RefCell<Option<Rc<RowLayout>>>,
@@ -72,6 +79,14 @@ impl ApplyScope {
     /// a governed write's resolve, is not one.
     pub(in crate::data::executor) fn applies_logged_record(&self) -> bool {
         self.journaled || self.calvin_txn_ordinal.is_some()
+    }
+
+    /// Whether the statement's stage judged every subquery `CHECK` of the
+    /// rows the current apply writes: a committed record's validate and
+    /// install, or a Calvin stage or resolve. The Control Plane sends no
+    /// autocommit write of such a collection to Calvin.
+    pub(in crate::data::executor) fn applies_judged_checks(&self) -> bool {
+        self.installs_judged_record || self.calvin_txn_ordinal.is_some()
     }
 
     /// The judged view a validate check reads. `None` outside a pinned

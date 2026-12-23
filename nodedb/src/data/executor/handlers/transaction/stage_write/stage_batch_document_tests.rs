@@ -56,6 +56,7 @@ fn batch_plan(
 fn stage_batch(core: &mut CoreLoop, plan: PhysicalPlan, txn_id: TxnId) -> Response {
     let wrapped = PhysicalPlan::Meta(MetaOp::StageWrite {
         plan: Box::new(plan.clone()),
+        check_facts: Vec::new(),
     });
     let task = stage_task(wrapped, txn_id);
     core.execute_stage_write(&task, TID, &plan)

@@ -147,7 +147,7 @@ pub(super) fn in_transaction_block(txn_ctx: &DmlTxnCtx<'_>) -> bool {
 /// each of its homes. Returns the staged count.
 pub(super) async fn stage_edges(
     state: &SharedState,
-    tenant_id: TenantId,
+    identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     prepared: Vec<PreparedEdge>,
     txn_ctx: &DmlTxnCtx<'_>,
@@ -156,7 +156,7 @@ pub(super) async fn stage_edges(
     for PreparedEdge { op, homes } in prepared {
         staged += super::edge_stage::stage_edge_dual_home(
             state,
-            tenant_id,
+            identity,
             database_id,
             EdgeHomes {
                 vsrc: homes.owner(),

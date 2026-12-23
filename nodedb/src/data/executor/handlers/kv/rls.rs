@@ -14,11 +14,13 @@
 //!   so the stored body is always MessagePack and the shared gate is always
 //!   called with no strict schema. Spelling that out once stops a caller from
 //!   guessing.
-//! - **An opaque scalar fails closed.** A single-column `value` write stores a
-//!   bare scalar with no field for the predicate to name, so the shared gate
-//!   rejects it — the same evaluation that decides a field-addressed row, not a
-//!   carve-out.
+//! - **A raw body is judged under its column's name.** A bare scalar has no
+//!   field for the predicate to name, so [`admit_named_kv_row`] gives it the
+//!   name a read of the row shows. The shared gate refuses a body with no
+//!   field names.
 
+use super::raw_body::KvRawColumn;
+use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::rls_write_gate;
 
 /// Decide one KV row body against the compiled write policy.
@@ -26,7 +28,7 @@ use crate::data::executor::handlers::rls_write_gate;
 /// [`nodedb_types::WriteGateDecision::AdmitAll`] means no write policy
 /// restricts this identity here, and the row is admitted without decoding
 /// anything.
-pub(in crate::data::executor) fn admit_kv_row(
+fn admit_kv_row(
     rls_write_check: &nodedb_types::RlsWriteCheck,
     body: &[u8],
     key: &[u8],
@@ -62,6 +64,57 @@ pub(in crate::data::executor) fn admit_kv_row(
     )
 }
 
+/// [`admit_kv_row`] for a stored body in any shape: a raw body is judged as
+/// the row a read shows, under the column `raw` names.
+pub(in crate::data::executor) fn admit_named_kv_row(
+    rls_write_check: &nodedb_types::RlsWriteCheck,
+    raw: &KvRawColumn,
+    body: &[u8],
+    key: &[u8],
+    tid: u64,
+    collection: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<()> {
+    if matches!(
+        rls_write_check.decision(),
+        nodedb_types::WriteGateDecision::AdmitAll
+    ) {
+        return Ok(());
+    }
+    let named = raw.named_body(body)?;
+    admit_kv_row(rls_write_check, &named, key, tid, collection, crs)
+}
+
+impl CoreLoop {
+    /// Decide one stored body of `collection` against the write policy, as
+    /// [`admit_named_kv_row`] does.
+    pub(in crate::data::executor) fn admit_kv_image(
+        &self,
+        rls_write_check: &nodedb_types::RlsWriteCheck,
+        body: &[u8],
+        key: &[u8],
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+    ) -> crate::Result<()> {
+        if matches!(
+            rls_write_check.decision(),
+            nodedb_types::WriteGateDecision::AdmitAll
+        ) {
+            return Ok(());
+        }
+        admit_named_kv_row(
+            rls_write_check,
+            &self.kv_raw_column(database_id, tid, collection),
+            body,
+            key,
+            tid,
+            collection,
+            &self.crs_context(),
+        )
+    }
+}
+
 /// Reject a write whose `rls_write_check` never ran through planner injection.
 pub(in crate::data::executor) fn require_kv_injected(
     rls_write_check: &nodedb_types::RlsWriteCheck,
@@ -89,6 +142,7 @@ pub(in crate::data::executor) fn admit_kv_batch_rows(
     rls_write_check: &nodedb_types::RlsWriteCheck,
     intent: &nodedb_physical::physical_plan::KvBatchIntent,
     rows: &[super::batch_plan::PlannedKvRow<'_>],
+    raw: &KvRawColumn,
     tid: u64,
     collection: &str,
     crs: &nodedb_crs::CrsContext<'_>,
@@ -117,14 +171,22 @@ pub(in crate::data::executor) fn admit_kv_batch_rows(
     );
     for row in rows {
         if check_prior && let Some(prior) = row.prior.as_deref() {
-            admit_kv_row(rls_write_check, prior, row.key, tid, collection, crs)?;
+            admit_named_kv_row(rls_write_check, raw, prior, row.key, tid, collection, crs)?;
             if let Some(mc) = merge_check {
-                admit_kv_row(mc, prior, row.key, tid, collection, crs)?;
+                admit_named_kv_row(mc, raw, prior, row.key, tid, collection, crs)?;
             }
         }
-        admit_kv_row(rls_write_check, &row.stored, row.key, tid, collection, crs)?;
+        admit_named_kv_row(
+            rls_write_check,
+            raw,
+            &row.stored,
+            row.key,
+            tid,
+            collection,
+            crs,
+        )?;
         if let Some(mc) = merge_check {
-            admit_kv_row(mc, &row.stored, row.key, tid, collection, crs)?;
+            admit_named_kv_row(mc, raw, &row.stored, row.key, tid, collection, crs)?;
         }
     }
     Ok(())

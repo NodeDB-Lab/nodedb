@@ -9,28 +9,46 @@ use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
 use nodedb_query::expr::RowLookup;
-use nodedb_query::msgpack_scan::kv_body_to_row;
 use nodedb_types::columnar::{ColumnarSchema, StrictSchema};
 use nodedb_types::{DEFAULT_IDENTITY_COLUMN, RowIdentity, Value};
 
 use super::compiled::CompiledCheckConstraint;
+use super::subquery::CheckSubqueries;
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
+use crate::data::executor::handlers::kv::raw_body::KvRawColumn;
 use crate::data::executor::handlers::returning_doc::attach_row_id;
 use crate::engine::timeseries::ilp::{FieldValue, IlpLine};
 use crate::types::{DatabaseId, TenantId};
 
 const NANOS_PER_MILLI: i64 = 1_000_000;
 
+/// What a `CHECK` reads beside the row: the CRS set and the subquery values.
+#[derive(Clone, Copy)]
+pub struct CheckScope<'a> {
+    pub crs: &'a CrsContext<'a>,
+    pub subqueries: &'a CheckSubqueries,
+}
+
+/// The column names a KV entry's row takes.
+#[derive(Clone, Copy)]
+pub(in crate::data::executor) struct KvRowNames<'a> {
+    /// The column that holds the entry's key.
+    pub(in crate::data::executor) identity_column: &'a str,
+    /// The column a raw body holds.
+    pub(in crate::data::executor) raw: &'a KvRawColumn,
+}
+
 /// Evaluate every compiled `CHECK` constraint against `row`.
 pub fn check_constraints_on_row<R: RowLookup + ?Sized>(
     checks: &[CompiledCheckConstraint],
     row: &R,
     crs: &CrsContext<'_>,
+    subqueries: &CheckSubqueries,
 ) -> Result<(), ErrorCode> {
     for check in checks {
-        check.evaluate(row, crs)?;
+        check.evaluate(row, crs, subqueries)?;
     }
     Ok(())
 }
@@ -163,6 +181,17 @@ fn ilp_field_value(value: &FieldValue<'_>) -> Value {
 }
 
 impl CoreLoop {
+    /// The subquery values the current write's `CHECK`s are judged against.
+    ///
+    /// A committed record's validate and install, a Calvin stage and a WAL
+    /// replay all apply a row that its statement's stage judged.
+    pub(in crate::data::executor) fn check_subqueries(&self) -> CheckSubqueries {
+        if self.replaying_wal || self.apply_scope.applies_judged_checks() {
+            return CheckSubqueries::Judged;
+        }
+        self.apply_scope.check_subqueries.clone()
+    }
+
     /// Evaluate table `CHECK` constraints against any [`RowLookup`] row
     /// (already materialized `Value::Object`, `HashMap<String, Value>`, etc.).
     pub(in crate::data::executor) fn check_row_constraints<R: RowLookup + ?Sized>(
@@ -176,7 +205,12 @@ impl CoreLoop {
         if config.check_constraints.is_empty() {
             return Ok(());
         }
-        check_constraints_on_row(&config.check_constraints, row, &self.crs_context())
+        check_constraints_on_row(
+            &config.check_constraints,
+            row,
+            &self.crs_context(),
+            &self.check_subqueries(),
+        )
     }
 
     /// Evaluate table `CHECK` constraints against a vector-primary sidecar map
@@ -203,7 +237,12 @@ impl CoreLoop {
             identity_column: id_col,
             identity,
         };
-        check_constraints_on_row(&config.check_constraints, &view, &self.crs_context())
+        check_constraints_on_row(
+            &config.check_constraints,
+            &view,
+            &self.crs_context(),
+            &self.check_subqueries(),
+        )
     }
 
     /// Evaluate table `CHECK` constraints against a MessagePack (or JSON)
@@ -229,7 +268,12 @@ impl CoreLoop {
                 .unwrap_or(DEFAULT_IDENTITY_COLUMN);
             attach_row_id(&mut doc, id, id_col);
         }
-        check_constraints_on_row(&config.check_constraints, &doc, &self.crs_context())
+        check_constraints_on_row(
+            &config.check_constraints,
+            &doc,
+            &self.crs_context(),
+            &self.check_subqueries(),
+        )
     }
 
     /// Evaluate table `CHECK` constraints against a stored row body
@@ -257,7 +301,12 @@ impl CoreLoop {
         if let Some(id) = identity {
             attach_row_id(&mut doc, id, identity_column);
         }
-        check_constraints_on_row(&config.check_constraints, &doc, &self.crs_context())
+        check_constraints_on_row(
+            &config.check_constraints,
+            &doc,
+            &self.crs_context(),
+            &self.check_subqueries(),
+        )
     }
 
     /// Evaluate table `CHECK` constraints against one KV row body.
@@ -282,13 +331,19 @@ impl CoreLoop {
         }
         check_kv_constraints_with(
             &config.check_constraints,
-            config
-                .declared_key
-                .as_deref()
-                .unwrap_or(DEFAULT_IDENTITY_COLUMN),
+            KvRowNames {
+                identity_column: config
+                    .declared_key
+                    .as_deref()
+                    .unwrap_or(DEFAULT_IDENTITY_COLUMN),
+                raw: &KvRawColumn::of(Some(config)),
+            },
             body,
             key,
-            &self.crs_context(),
+            CheckScope {
+                crs: &self.crs_context(),
+                subqueries: &self.check_subqueries(),
+            },
         )
     }
 
@@ -314,7 +369,12 @@ impl CoreLoop {
             return Ok(());
         }
         let view = ColumnarRowView { schema, row };
-        check_constraints_on_row(&config.check_constraints, &view, &self.crs_context())
+        check_constraints_on_row(
+            &config.check_constraints,
+            &view,
+            &self.crs_context(),
+            &self.check_subqueries(),
+        )
     }
 
     /// Evaluate table `CHECK` constraints against every parsed ILP timeseries line.
@@ -339,6 +399,7 @@ impl CoreLoop {
             return Ok(());
         }
         let crs = self.crs_context();
+        let subqueries = self.check_subqueries();
         for line in lines {
             let ts_ms = line
                 .timestamp_ns
@@ -349,7 +410,7 @@ impl CoreLoop {
                 time_key,
                 ts_ms,
             };
-            check_constraints_on_row(&config.check_constraints, &view, &crs)?;
+            check_constraints_on_row(&config.check_constraints, &view, &crs, &subqueries)?;
         }
         Ok(())
     }
@@ -361,21 +422,24 @@ impl CoreLoop {
 /// `checks` before mutably borrowing `kv_engine`.
 pub(in crate::data::executor) fn check_kv_constraints_with(
     checks: &[CompiledCheckConstraint],
-    identity_column: &str,
+    names: KvRowNames<'_>,
     body: &[u8],
     key: &[u8],
-    crs: &CrsContext<'_>,
+    scope: CheckScope<'_>,
 ) -> Result<(), ErrorCode> {
     if checks.is_empty() {
         return Ok(());
     }
-    let (mut row, _) = kv_body_to_row(body).map_err(|e| ErrorCode::DataException {
-        detail: e.to_string(),
-    })?;
+    let mut row = names
+        .raw
+        .row_of(body)
+        .map_err(|e| ErrorCode::DataException {
+            detail: e.to_string(),
+        })?;
     let key_display = String::from_utf8_lossy(key);
     let identity = RowIdentity::from_user_key(key_display.as_ref());
-    attach_row_id(&mut row, &identity, identity_column);
-    check_constraints_on_row(checks, &row, crs)
+    attach_row_id(&mut row, &identity, names.identity_column);
+    check_constraints_on_row(checks, &row, scope.crs, scope.subqueries)
 }
 
 #[cfg(test)]

@@ -54,6 +54,7 @@ fn stage_expire(collection: &str, key: &[u8], ttl_ms: u64) -> PhysicalPlan {
             ttl_ms,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         })),
+        check_facts: Vec::new(),
     })
 }
 
@@ -67,6 +68,7 @@ fn stage_persist(collection: &str, key: &[u8]) -> PhysicalPlan {
             key: key.to_vec(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         })),
+        check_facts: Vec::new(),
     })
 }
 
@@ -389,6 +391,7 @@ fn staged_incr_with_ttl_is_observed_by_in_tx_get_ttl() {
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
         })),
+        check_facts: Vec::new(),
     });
     let resp = send_txn(&mut core, &mut tx, &mut rx, txn_id, stage_incr);
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);

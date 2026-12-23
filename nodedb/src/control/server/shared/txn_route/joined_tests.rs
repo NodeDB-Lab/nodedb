@@ -101,3 +101,42 @@ fn plain_point_insert_without_triggers_or_sums_stays_direct() {
     }));
     assert!(!statement_needs_implicit_txn(&state, &[point]).expect("classify"));
 }
+
+/// Wrong value: `false`, an autocommit write with no subquery values. Mutation
+/// that turns it red: drop `tasks_write_subquery_checked_row` from the route
+/// choice.
+#[test]
+fn a_write_a_subquery_check_judges_needs_implicit_txn() {
+    use crate::control::security::catalog::StoredCollection;
+    use crate::control::security::catalog::types::CheckConstraintDef;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = shared_state(&dir);
+    let mut stored = StoredCollection::stamped_for_test(1, "dst", "owner");
+    stored.check_constraints = vec![CheckConstraintDef {
+        name: "known".into(),
+        check_sql: "NEW.code IN (SELECT code FROM refs)".into(),
+        has_subquery: true,
+    }];
+    state
+        .credentials
+        .catalog()
+        .put_collection(DatabaseId::DEFAULT, &stored)
+        .expect("put dst");
+    let insert = |collection: &str| {
+        task(PhysicalPlan::Document(DocumentOp::BatchInsert {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
+            documents: vec![("a".into(), Vec::new())],
+            if_absent: false,
+            surrogates: vec![Surrogate::new(1)],
+            returning: None,
+            rls_filters: Vec::new(),
+            resolved_sum_targets: Vec::new(),
+            deferred_sum_targets: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![Default::default()],
+        }))
+    };
+    assert!(statement_needs_implicit_txn(&state, &[insert("dst")]).expect("checked"));
+    assert!(!statement_needs_implicit_txn(&state, &[insert("other")]).expect("plain"));
+}

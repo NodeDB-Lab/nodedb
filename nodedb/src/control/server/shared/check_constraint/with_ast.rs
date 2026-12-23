@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! AST extraction helpers for `WITH ... INSERT/UPDATE` statement checks.
+//! AST extraction helpers for the enum labels of `WITH ... INSERT/UPDATE`.
 
 use std::collections::HashMap;
 
@@ -96,77 +96,4 @@ pub(super) fn extract_with_update_fields(
         }
     }
     Some(fields)
-}
-
-pub(super) fn extract_with_where_id(sql: &str) -> Option<Option<String>> {
-    let ast::SetExpr::Update(inner) = parse_with_dml_body(sql)? else {
-        return None;
-    };
-    let ast::Statement::Update(update) = inner else {
-        return None;
-    };
-    let target_ref = table_name_from_factor(&update.table.relation)
-        .ok()
-        .flatten()
-        .map(|(name, alias)| alias.unwrap_or(name));
-    Some(
-        update
-            .selection
-            .as_ref()
-            .and_then(|expr| extract_where_id_from_expr(expr, target_ref.as_deref())),
-    )
-}
-
-fn expr_is_id_ref(expr: &ast::Expr, target_ref: Option<&str>) -> bool {
-    match expr {
-        ast::Expr::Identifier(ident) => ident.value.eq_ignore_ascii_case("id"),
-        ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-            target_ref.is_some_and(|r| parts[0].value.eq_ignore_ascii_case(r))
-                && parts[1].value.eq_ignore_ascii_case("id")
-        }
-        _ => false,
-    }
-}
-
-fn expr_scalar_id_literal(expr: &ast::Expr) -> Option<String> {
-    match expr {
-        ast::Expr::Value(val) => match &val.value {
-            ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s) => {
-                Some(s.clone())
-            }
-            ast::Value::Number(n, _) => Some(n.clone()),
-            _ => None,
-        },
-        ast::Expr::UnaryOp {
-            op: ast::UnaryOperator::Minus,
-            expr: inner,
-        } => expr_scalar_id_literal(inner).map(|n| format!("-{n}")),
-        _ => None,
-    }
-}
-
-fn extract_where_id_from_expr(expr: &ast::Expr, target_ref: Option<&str>) -> Option<String> {
-    match expr {
-        ast::Expr::Nested(inner) => extract_where_id_from_expr(inner, target_ref),
-        ast::Expr::BinaryOp {
-            left,
-            op: ast::BinaryOperator::And,
-            right,
-        } => extract_where_id_from_expr(left, target_ref)
-            .or_else(|| extract_where_id_from_expr(right, target_ref)),
-        ast::Expr::BinaryOp {
-            left,
-            op: ast::BinaryOperator::Eq,
-            right,
-        } => {
-            if expr_is_id_ref(left, target_ref) {
-                expr_scalar_id_literal(right)
-            } else if expr_is_id_ref(right, target_ref) {
-                expr_scalar_id_literal(left)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
 }

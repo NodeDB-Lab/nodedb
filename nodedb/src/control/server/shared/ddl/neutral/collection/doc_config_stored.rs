@@ -12,6 +12,8 @@ use nodedb_physical::physical_plan::{
 
 use crate::bootstrap::constraint_reconcile::CollectionSource;
 use crate::control::security::catalog::StoredCollection;
+use crate::control::security::catalog::types::CheckConstraintDef;
+use crate::control::server::shared::check_constraint::lower_subquery_check;
 
 use super::enforcement::{build_generated_column_specs, find_materialized_sum_bindings};
 
@@ -88,13 +90,25 @@ fn enforcement<S: CollectionSource + ?Sized>(
         check_constraints: coll
             .check_constraints
             .iter()
-            .filter(|c| !c.has_subquery)
-            .map(|c| CheckConstraintWire {
-                name: c.name.clone(),
-                check_sql: c.check_sql.clone(),
-            })
+            .map(check_constraint_wire)
             .collect(),
         storage_conversion: coll.storage_conversion.clone(),
+    }
+}
+
+/// The wire form of one `CHECK`. A subquery travels as the comparison the Data
+/// Plane makes with its values. A subquery that does not lower travels as
+/// text alone, which the Data Plane does not parse, so it refuses every write.
+fn check_constraint_wire(def: &CheckConstraintDef) -> CheckConstraintWire {
+    let membership = def
+        .has_subquery
+        .then(|| lower_subquery_check(&def.check_sql).ok().flatten())
+        .flatten()
+        .map(|lowered| lowered.membership);
+    CheckConstraintWire {
+        name: def.name.clone(),
+        check_sql: def.check_sql.clone(),
+        membership,
     }
 }
 
@@ -143,13 +157,20 @@ pub(crate) fn declared_columns(coll: &StoredCollection) -> Vec<DeclaredColumn> {
                 .filter_map(|(name, declared)| DeclaredColumn::from_declared(name, declared))
                 .collect()
         }
-        nodedb_types::CollectionType::KeyValue(config) => config
-            .schema
-            .columns
-            .iter()
-            .filter(|column| !column.primary_key)
-            .filter_map(DeclaredColumn::from_column_def)
-            .collect(),
+        nodedb_types::CollectionType::KeyValue(config) => {
+            let raw = nodedb_query::msgpack_scan::raw_body_column(&config.schema);
+            config
+                .schema
+                .columns
+                .iter()
+                .filter(|column| !column.primary_key)
+                .filter_map(DeclaredColumn::from_column_def)
+                .map(|column| DeclaredColumn {
+                    raw_body: raw == Some(column.name.as_str()),
+                    ..column
+                })
+                .collect()
+        }
         nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Strict(_))
         | nodedb_types::CollectionType::Columnar(_) => Vec::new(),
     }

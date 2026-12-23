@@ -71,44 +71,7 @@ pub(in crate::data::executor) fn incr_float_reply(value: f64, written: &[u8]) ->
     }
 }
 
-/// Collection-scoped enforcement metadata captured before mutably borrowing `kv_engine`.
-struct KvAtomicSpec {
-    check_constraints:
-        Vec<crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint>,
-    id_col: String,
-    pk_column: Option<String>,
-}
-
 impl CoreLoop {
-    /// Snapshot a KV collection's compiled `CHECK` constraints, identity
-    /// column, and declared PK column before mutably borrowing `self.kv_engine`.
-    fn kv_check_spec(&self, did: u64, tid: u64, collection: &str) -> KvAtomicSpec {
-        let config_key = (
-            crate::types::DatabaseId::new(did),
-            crate::types::TenantId::new(tid),
-            collection.to_string(),
-        );
-        let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
-        let (check_constraints, id_col) = match self.judged_doc_config(&config_key) {
-            Some(config) if !config.check_constraints.is_empty() => (
-                config.check_constraints.clone(),
-                config
-                    .declared_key
-                    .clone()
-                    .unwrap_or_else(|| nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string()),
-            ),
-            _ => (
-                Vec::new(),
-                nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string(),
-            ),
-        };
-        KvAtomicSpec {
-            check_constraints,
-            id_col,
-            pk_column,
-        }
-    }
-
     /// Sync search indexes, record metrics, emit the write event, and track the
     /// write on the core after a successful KV atomic mutation.
     fn finish_kv_atomic_write(
@@ -193,11 +156,11 @@ impl CoreLoop {
                 declared,
                 rls_write_check,
                 &spec.check_constraints,
-                &spec.id_col,
+                spec.names(),
                 key,
                 tid,
                 collection,
-                &crs,
+                spec.scope(&crs),
             )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
@@ -269,11 +232,11 @@ impl CoreLoop {
                 declared,
                 rls_write_check,
                 &spec.check_constraints,
-                &spec.id_col,
+                spec.names(),
                 key,
                 tid,
                 collection,
-                &crs,
+                spec.scope(&crs),
             )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
@@ -343,11 +306,11 @@ impl CoreLoop {
                 declared,
                 rls_write_check,
                 &spec.check_constraints,
-                &spec.id_col,
+                spec.names(),
                 key,
                 tid,
                 collection,
-                &crs,
+                spec.scope(&crs),
             )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
@@ -431,11 +394,11 @@ impl CoreLoop {
                 declared,
                 rls_write_check,
                 &spec.check_constraints,
-                &spec.id_col,
+                spec.names(),
                 key,
                 tid,
                 collection,
-                &crs,
+                spec.scope(&crs),
             )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);

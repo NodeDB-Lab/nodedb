@@ -1781,6 +1781,7 @@ fn meta_variants_match_oracle() {
         }),
         PhysicalPlan::Meta(MetaOp::StageWrite {
             plan: Box::new(trivial_read_plan()),
+            check_facts: Vec::new(),
         }),
         PhysicalPlan::Meta(MetaOp::DropTxnOverlay {
             txn_id: TxnId::new(1),

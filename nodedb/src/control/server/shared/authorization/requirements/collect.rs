@@ -131,7 +131,7 @@ fn collect_requirements(plan: &PhysicalPlan, out: &mut Vec<AuthorizationRequirem
                     pending.push(nested);
                 }
             }
-            PhysicalPlan::Meta(MetaOp::StageWrite { plan: nested }) => {
+            PhysicalPlan::Meta(MetaOp::StageWrite { plan: nested, .. }) => {
                 pending.push(nested);
             }
             PhysicalPlan::Meta(MetaOp::StageSourcePage { .. }) => {}

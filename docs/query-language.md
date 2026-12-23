@@ -556,8 +556,21 @@ ALTER COLLECTION orders DROP CONSTRAINT positive_total;
 ```
 
 - **Post-image reference:** `CHECK` expressions reference incoming or updated fields via `NEW.<field>`.
-- **Enforcement:** Non-subquery `CHECK` constraints compile once and execute on the Data Plane against the coerced post-image across `INSERT`, `UPSERT`, `UPDATE`, and `MERGE` (subquery `CHECK` constraints execute on the Control Plane).
+- **Enforcement:** Every `CHECK` compiles once and runs on the Data Plane. It judges the stored post-image of `INSERT`, `UPSERT`, `UPDATE`, `MERGE` and `COPY`, and of the KV commands.
 - **3VL semantics:** A row passes when the expression evaluates to `TRUE` or `UNKNOWN` (`NULL`); `FALSE` rejects the write with SQLSTATE `23514`. `NOT NULL` columns reject `NULL` or missing values with SQLSTATE `23502`.
+
+A `CHECK` can compare a field with the rows of another collection:
+
+```sql
+ALTER COLLECTION orders ADD CONSTRAINT known_code
+  CHECK (NEW.code IN (SELECT code FROM codes WHERE live = true));
+```
+
+- **Supported form:** `NEW.<field>` or a literal, then `IN` or `NOT IN`, then one `SELECT` of one expression from one collection with an optional `WHERE`. Any other subquery answers SQLSTATE `0A000` at `ADD CONSTRAINT`: `EXISTS`, a scalar subquery, a subquery that reads `NEW`, two subqueries, an aggregate, a join, or `AND` and `OR` around the subquery.
+- **Evaluation:** The subquery runs with the rights and row policies of the user who writes. It reads the transaction's snapshot and the rows the transaction wrote. Its values travel with the write, and the Data Plane compares the stored field with them. The values of one `CHECK` hold at most 4 MiB. A larger set answers SQLSTATE `54000`.
+- **`NULL`:** The comparison has three values. A `NULL` field passes. `NOT IN` over a set that holds a `NULL` is never `TRUE`, so it passes every field the set does not hold. An empty set fails `IN` and passes `NOT IN`.
+- **Isolation:** The subquery's reads join the transaction's read set. If another transaction changes the rows it read, `COMMIT` answers SQLSTATE `40001`. An autocommit statement runs again instead.
+- **Later changes:** A `CHECK` judges a row when the row is written. A later change of the referenced collection does not judge stored rows again, so it can leave a row whose value the subquery no longer returns.
 
 ### Materialized Sums
 

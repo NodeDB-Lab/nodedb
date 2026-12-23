@@ -86,9 +86,8 @@ pub async fn upsert_document(
 ///
 /// The write takes the shared transaction route with its triggers: the route
 /// reads the row the upsert finds, fires the INSERT or the UPDATE family's
-/// INSTEAD OF and BEFORE bodies to match, checks the NEW row the BEFORE
-/// bodies left against the CHECK constraints, and fires the matching SYNC
-/// AFTER bodies once the write staged.
+/// INSTEAD OF and BEFORE bodies to match, and fires the matching SYNC AFTER
+/// bodies once the write staged.
 async fn upsert_parsed(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -97,39 +96,16 @@ async fn upsert_parsed(
     txn_ctx: &DmlTxnCtx<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id;
-    let scope = TriggerScope {
-        database_id,
-        tenant_id,
-    };
-    let fires_row_body = [DmlEvent::Insert, DmlEvent::Update]
-        .into_iter()
-        .any(|event| fires_joined_body(state, scope, &parsed.coll_name, event));
     let rows: Vec<HashMap<String, nodedb_types::Value>> =
         parsed.rows.iter().map(|row| row.fields.clone()).collect();
 
-    // Enforce CHECK constraints on every row. The route checks a write that
-    // fires a row body, after its BEFORE bodies. Typeguards are enforced on
-    // the Data Plane, on the body every write form stores.
+    // Enum labels are checked here. Typeguards and CHECK constraints are
+    // enforced on the Data Plane, on the body every write form stores.
     let catalog = state.credentials.catalog();
     if let Some(coll_def) = catalog
         .get_collection(database_id, tenant_id.as_u64(), &parsed.coll_name)
         .map_err(|e| DdlError::from_error_in_context("read collection metadata", &e))?
     {
-        // Subquery CHECK constraints (Control Plane enforcement). Simple
-        // CHECKs run on the Data Plane against the actual post-image.
-        if !fires_row_body && coll_def.check_constraints.iter().any(|c| c.has_subquery) {
-            for fields in &rows {
-                crate::control::server::shared::check_constraint::enforce_check_constraints(
-                    state,
-                    identity,
-                    database_id,
-                    &coll_def.check_constraints,
-                    fields,
-                )
-                .await?;
-            }
-        }
-
         // Validate enum-typed columns against the custom type registry.
         for fields in &rows {
             for (field_name, type_name) in &coll_def.fields {

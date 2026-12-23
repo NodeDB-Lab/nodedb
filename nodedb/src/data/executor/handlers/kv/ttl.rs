@@ -158,14 +158,7 @@ impl CoreLoop {
         let Some(body) = self.kv_engine.get(did, tid, collection, key, now_ms) else {
             return Ok(());
         };
-        super::rls::admit_kv_row(
-            rls_write_check,
-            &body,
-            key,
-            tid,
-            collection,
-            &self.crs_context(),
-        )
+        self.admit_kv_image(rls_write_check, &body, key, did, tid, collection)
     }
 
     pub(in crate::data::executor) fn execute_kv_get_ttl(

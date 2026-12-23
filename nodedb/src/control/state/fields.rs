@@ -427,11 +427,11 @@ pub struct SharedState {
     pub _test_state_dir: Option<tempfile::TempDir>,
     /// Schema version counter — bumped on CREATE/DROP/ALTER DDL.
     pub schema_version: crate::control::server::shared::session::plan_cache::SchemaVersion,
-    /// Materialized-sum bindings indexed by SOURCE collection, cached per
-    /// schema version. Keeps the plan-time target resolution off the catalog
-    /// scan that deriving it from the target-side declarations otherwise
-    /// needs on every write.
+    /// Materialized-sum bindings by SOURCE collection, cached per schema
+    /// version. Keeps plan-time target resolution off a catalog scan per write.
     pub materialized_sum_index: crate::control::planner::materialized_sum::MaterializedSumIndex,
+    /// The subquery `CHECK`s of every collection, cached per schema version.
+    pub subquery_check_index: crate::control::server::shared::check_constraint::SubqueryCheckIndex,
     /// In-memory sequence registry (nextval/currval/setval).
     pub sequence_registry: Arc<crate::control::sequence::SequenceRegistry>,
     /// Per-collection DML counter for auto-ANALYZE triggering.

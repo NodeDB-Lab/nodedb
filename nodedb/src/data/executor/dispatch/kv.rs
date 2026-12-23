@@ -95,6 +95,9 @@ impl CoreLoop {
         {
             return self.kv_pre_exec_error(task, refusal, sync_target);
         }
+        if let Err(code) = self.refuse_unnamed_raw_body(did, tid, op) {
+            return self.kv_pre_exec_error(task, code, sync_target);
+        }
         // Every row body the op supplies whole holds its declared numeric
         // columns' values before any handler sees it. The op carries the
         // columns its write re-types under.

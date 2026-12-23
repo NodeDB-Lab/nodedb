@@ -154,7 +154,7 @@ pub async fn insert_edges(
     // In a transaction, an insert stages into `GraphTxnOverlay` instead of applying now
     // (COMMIT replays, ROLLBACK discards); a cross-shard edge stages into both endpoints.
     let affected = if in_transaction_block(txn_ctx) {
-        stage_edges(state, tenant_id, database_id, prepared, txn_ctx).await?
+        stage_edges(state, identity, database_id, prepared, txn_ctx).await?
     } else {
         write_edge_unit(
             state,

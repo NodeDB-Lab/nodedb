@@ -56,7 +56,7 @@ where
 {
     match expand_in_tx(state, identity, sessions, session_id, &mut task).await? {
         Some((ops, kind)) => Ok(ExpanderOutcome::Handled(
-            stage_and_aggregate(state, sessions, session_id, ops, kind, dispatch).await?,
+            stage_and_aggregate(state, identity, sessions, session_id, ops, kind, dispatch).await?,
         )),
         None => Ok(ExpanderOutcome::Passthrough(Box::new(task))),
     }
@@ -244,6 +244,7 @@ fn expand_batch_insert(task: &PhysicalTask) -> crate::Result<Vec<PhysicalTask>> 
 /// [`route_in_tx_expander`]'s resolve arms.
 async fn stage_and_aggregate<F, Fut>(
     state: &SharedState,
+    identity: &AuthenticatedIdentity,
     sessions: &SessionStore,
     session_id: SessionId,
     ops: Vec<PhysicalTask>,
@@ -276,13 +277,14 @@ where
             )
             .await
             .map_err(StagingGateError::Dispatch)?;
-        let outcome = stage_write(state, sessions, session_id, op, &dispatch).await?;
+        let outcome = stage_write(state, identity, sessions, session_id, op, &dispatch).await?;
         if counts {
             affected += outcome.affected;
             tag.note(outcome.kind);
         }
         super::node_delete_stage::stage_node_delete_tasks(
             state,
+            identity,
             sessions,
             session_id,
             node_delete_tasks,

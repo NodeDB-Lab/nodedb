@@ -16,6 +16,9 @@ use nodedb_types::{MsgpackError, NotScalar, Value, scalar_to_raw_bytes};
 
 use crate::msgpack_scan::{map_header, write_map_header, write_str};
 
+/// The field name a raw body takes when no declared column names it.
+pub const RAW_BODY_FIELD: &str = "value";
+
 /// The on-disk shape of a KV row body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvBodyShape {
@@ -128,7 +131,7 @@ pub fn kv_body_to_row(body: &[u8]) -> Result<(Value, KvBodyShape), MsgpackError>
     }
     let mut row = std::collections::HashMap::with_capacity(1);
     row.insert(
-        "value".to_string(),
+        RAW_BODY_FIELD.to_string(),
         Value::String(String::from_utf8_lossy(body).into_owned()),
     );
     Ok((Value::Object(row), KvBodyShape::Raw))
@@ -168,7 +171,7 @@ pub fn row_to_kv_body(row: &Value, shape: KvBodyShape) -> Result<Vec<u8>, KvBody
             let mut extra: Vec<&str> = map
                 .keys()
                 .map(String::as_str)
-                .filter(|k| *k != "value")
+                .filter(|k| *k != RAW_BODY_FIELD)
                 .collect();
             if !extra.is_empty() {
                 extra.sort_unstable();
@@ -176,7 +179,9 @@ pub fn row_to_kv_body(row: &Value, shape: KvBodyShape) -> Result<Vec<u8>, KvBody
                     keys: extra.join(", "),
                 });
             }
-            let value = map.get("value").ok_or(KvBodyError::RawMissingValue)?;
+            let value = map
+                .get(RAW_BODY_FIELD)
+                .ok_or(KvBodyError::RawMissingValue)?;
             Ok(scalar_to_raw_bytes(value)?)
         }
     }

@@ -2,6 +2,7 @@
 
 //! Unit tests of `dispatch.rs`.
 
+use super::super::args::{name_arg, parse_optional_ttl};
 use super::*;
 
 #[test]

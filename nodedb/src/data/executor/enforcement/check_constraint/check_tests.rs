@@ -7,10 +7,12 @@ fn vector_map_view_matches_mixed_case_and_identity() {
         CheckConstraintWire {
             name: "score_pos".into(),
             check_sql: "NEW.Score > 0".into(),
+            membership: None,
         },
         CheckConstraintWire {
             name: "id_present".into(),
             check_sql: "NEW.id <> ''".into(),
+            membership: None,
         },
     ]);
     let mut fields = HashMap::new();
@@ -21,7 +23,15 @@ fn vector_map_view_matches_mixed_case_and_identity() {
         identity_column: DEFAULT_IDENTITY_COLUMN,
         identity: Some(&identity),
     };
-    assert!(check_constraints_on_row(&checks, &view, &CrsContext::builtin_only()).is_ok());
+    assert!(
+        check_constraints_on_row(
+            &checks,
+            &view,
+            &CrsContext::builtin_only(),
+            &CheckSubqueries::Unresolved
+        )
+        .is_ok()
+    );
 
     fields.insert("score".to_string(), Value::Integer(0));
     let view_bad = VectorMapView {
@@ -29,5 +39,13 @@ fn vector_map_view_matches_mixed_case_and_identity() {
         identity_column: DEFAULT_IDENTITY_COLUMN,
         identity: Some(&identity),
     };
-    assert!(check_constraints_on_row(&checks, &view_bad, &CrsContext::builtin_only()).is_err());
+    assert!(
+        check_constraints_on_row(
+            &checks,
+            &view_bad,
+            &CrsContext::builtin_only(),
+            &CheckSubqueries::Unresolved
+        )
+        .is_err()
+    );
 }

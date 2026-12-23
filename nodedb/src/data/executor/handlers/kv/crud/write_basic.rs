@@ -5,7 +5,6 @@
 
 use tracing::debug;
 
-use super::super::rls::admit_kv_row;
 use super::super::search_index::KvSearchTarget;
 use super::types::KvWriteParams;
 use crate::bridge::envelope::Response;
@@ -42,13 +41,13 @@ impl CoreLoop {
 
         // See `CoreLoop::kv_ttl_now_ms` for the precedence this resolves.
         let now_ms: u64 = self.kv_ttl_now_ms(task);
-        if let Err(e) = admit_kv_row(
+        if let Err(e) = self.admit_kv_image(
             params.rls_write_check,
             params.value,
             params.key,
+            params.did,
             params.tid,
             params.collection,
-            &self.crs_context(),
         ) {
             return Err(self.response_error(task, e));
         }
@@ -61,13 +60,13 @@ impl CoreLoop {
             params.collection,
             params.key,
             now_ms,
-        ) && let Err(e) = admit_kv_row(
+        ) && let Err(e) = self.admit_kv_image(
             params.rls_write_check,
             &existing,
             params.key,
+            params.did,
             params.tid,
             params.collection,
-            &self.crs_context(),
         ) {
             return Err(self.response_error(task, e));
         }
@@ -192,14 +191,7 @@ impl CoreLoop {
             );
         }
 
-        if let Err(e) = admit_kv_row(
-            rls_write_check,
-            value,
-            key,
-            tid,
-            collection,
-            &self.crs_context(),
-        ) {
+        if let Err(e) = self.admit_kv_image(rls_write_check, value, key, did, tid, collection) {
             return self.response_error(task, e);
         }
 
@@ -292,14 +284,7 @@ impl CoreLoop {
             );
         }
 
-        if let Err(e) = admit_kv_row(
-            rls_write_check,
-            value,
-            key,
-            tid,
-            collection,
-            &self.crs_context(),
-        ) {
+        if let Err(e) = self.admit_kv_image(rls_write_check, value, key, did, tid, collection) {
             return self.response_error(task, e);
         }
 

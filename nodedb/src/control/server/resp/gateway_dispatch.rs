@@ -10,16 +10,20 @@
 
 use std::sync::Arc;
 
-use crate::bridge::envelope::{PhysicalPlan, Response};
+use crate::bridge::envelope::{Payload, PhysicalPlan, Response, Status};
 use crate::control::gateway::GatewayErrorMap;
 use crate::control::gateway::core::QueryContext;
 use crate::control::local_dispatch::reject_data_plane_error;
 use crate::control::mirror::source::sync::await_database_sync;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::ClientRequestScope;
-use crate::control::server::shared::clone_write::CloneCheckedOutcome;
+use crate::control::server::shared::check_constraint::writes_subquery_checked_row;
+use crate::control::server::shared::clone_write::{CloneCheckedOutcome, CloneCheckedTask};
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_dispatch};
 use crate::control::server::shared::quota_admission::admit_quota_for_dispatch;
+use crate::control::server::shared::session::staging_gate::StagingGateError;
+use crate::control::server::shared::txn_route::commit_single_write;
+use crate::control::server::shared::write_admission::bare_ok_response;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TraceId, VShardId};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
@@ -106,7 +110,7 @@ pub(super) async fn dispatch_kv_write(
         CloneCheckedOutcome::Handled(resp) => return Ok(resp),
         CloneCheckedOutcome::Proceed(checked) => checked,
     };
-    let result = execute_through_gateway(state, session, checked).await;
+    let result = execute_write(state, session, checked).await;
     if result.is_ok()
         && let (Some(info), Some(scope)) = (&plan_metering_info, &metering_scope)
     {
@@ -121,6 +125,37 @@ pub(super) async fn dispatch_kv_write(
     Ok(response)
 }
 
+/// Run one checked RESP write: in an implicit transaction when a subquery
+/// `CHECK` judges its row, else through the gateway.
+async fn execute_write(
+    state: &SharedState,
+    session: &RespSession,
+    checked: CloneCheckedTask,
+) -> crate::Result<Response> {
+    let (Some(identity), true) = (
+        session.identity.as_ref(),
+        writes_subquery_checked_row(
+            state,
+            checked.database_id(),
+            session.tenant_id,
+            checked.plan(),
+        )?,
+    ) else {
+        return execute_through_gateway(state, session, checked).await;
+    };
+    let (authorized, _lease) = checked.into_parts();
+    let mut response = bare_ok_response();
+    match commit_single_write(state, identity, &authorized.into_physical_task()).await {
+        Ok(payload) => response.payload = Payload::from_vec(payload),
+        Err(StagingGateError::Dispatch(error)) => return Err(error),
+        Err(StagingGateError::Rejected { code }) => {
+            response.status = Status::Error;
+            response.error_code = code.map(Box::new);
+        }
+    }
+    Ok(response)
+}
+
 /// Run one checked RESP task through the gateway.
 ///
 /// A gateway error reaches the client as `Error::Bridge` carrying its RESP
@@ -128,7 +163,7 @@ pub(super) async fn dispatch_kv_write(
 async fn execute_through_gateway(
     state: &SharedState,
     session: &RespSession,
-    checked: crate::control::server::shared::clone_write::CloneCheckedTask,
+    checked: CloneCheckedTask,
 ) -> crate::Result<Response> {
     let gateway = state.installed_gateway()?;
     let gw_ctx = QueryContext {

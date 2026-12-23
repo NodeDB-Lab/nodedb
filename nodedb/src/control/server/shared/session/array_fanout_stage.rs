@@ -119,7 +119,8 @@ where
                 inner,
             } = stage;
             let wrap = |plan: PhysicalPlan| {
-                wrap_stage_write(tenant_id, vshard_id, database_id, txn_id, plan)
+                // An array cell is no row, so no `CHECK` judges it.
+                wrap_stage_write(tenant_id, vshard_id, database_id, txn_id, plan, Vec::new())
             };
             match decision {
                 RouteDecision::Local => dispatch(wrap(inner)).await,

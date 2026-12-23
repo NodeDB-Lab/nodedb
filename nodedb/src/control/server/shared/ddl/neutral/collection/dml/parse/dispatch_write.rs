@@ -60,7 +60,7 @@ pub(in crate::control::server::shared::ddl::neutral::collection) async fn dispat
             Err(error) => return Some(Err(error_to_ddl(&error))),
         };
         let buffer_start = sessions.buffered_task_count(session_id);
-        let routed = route_in_tx_write(state, sessions, session_id, task, |staged| {
+        let routed = route_in_tx_write(state, identity, sessions, session_id, task, |staged| {
             dispatch_staged(state, identity, staged)
         })
         .await;
