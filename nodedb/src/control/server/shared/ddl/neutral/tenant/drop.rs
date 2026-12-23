@@ -9,8 +9,9 @@
 //! `DropUser`, and `DeleteTenant` are planned and committed in one
 //! `propose_catalog_batch_async` batch under the DDL preparation lock and
 //! cluster lease so concurrent user creation or a partial teardown cannot
-//! leave ghost tenants or admin-less tenants. The two-party approval runs
-//! in the same plan, after every refusal and before any entry commits.
+//! leave ghost tenants or admin-less tenants. The two-party check runs in
+//! the same plan, after every refusal the plan makes. The approval is spent
+//! only after the batch commits, so a refusal at propose keeps it.
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_batch_async;
@@ -22,7 +23,7 @@ use crate::types::TenantId;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{is_own_account, is_stored_superuser, strip_if_exists};
-use super::super::emergency_ddl::two_party_gate;
+use super::super::emergency_ddl::{TwoPartyGate, two_party_check};
 use super::super::role_checks::ensure_another_active_superuser_in;
 use super::super::user::plan_owned_purge_for_tenant_teardown;
 use super::support::{ddl_err, resolve_tenant_ref_in, status, tenant_exists_in};
@@ -31,8 +32,9 @@ use super::support::{ddl_err, resolve_tenant_ref_in, status, tenant_exists_in};
 struct PlannedTenantDrop {
     tenant_id: TenantId,
     dropped_admin: Option<(String, usize)>,
-    /// The approvers the two-party gate cleared, for the audit record.
-    approvers: String,
+    /// The two-party gate the drop cleared. [`drop_tenant`] spends its
+    /// approval after the batch commits.
+    gate: TwoPartyGate,
 }
 
 pub async fn drop_tenant(
@@ -110,6 +112,9 @@ pub async fn drop_tenant(
             "DROP TENANT planned no catalog entry without an error",
         ));
     };
+    // The batch committed. A refused batch returned at the propose above
+    // and kept its approval.
+    audit.gate.spend(state);
 
     if let Some((admin_name, purged)) = audit.dropped_admin {
         state.audit_record(
@@ -127,7 +132,8 @@ pub async fn drop_tenant(
         &identity.username,
         &format!(
             "dropped tenant {} (approved by {})",
-            audit.tenant_id, audit.approvers
+            audit.tenant_id,
+            audit.gate.approvers(identity)
         ),
     );
 
@@ -155,9 +161,10 @@ enum TenantDropPlan {
 /// Any other user is operator-owned: the drop is refused with `42501` and
 /// those users are named, so no real account is silently hard-deleted.
 ///
-/// A drop a refusal stops keeps its approval: every refusal runs before the
-/// gate consumes one. The gate is keyed by the resolved tenant id, so a name
-/// and a numeric id approve the same drop.
+/// A drop a refusal stops keeps its approval. The plan's refusals run before
+/// the check, and the check spends nothing: the caller spends the approval
+/// after the batch commits. The gate is keyed by the resolved tenant id, so a
+/// name and a numeric id approve the same drop.
 fn plan_tenant_drop(
     state: &SharedState,
     catalog: &SystemCatalog,
@@ -271,7 +278,7 @@ fn plan_tenant_drop(
     }
 
     let op_key = format!("DROP TENANT {tid}");
-    let gate = match two_party_gate(state, identity, "DROP TENANT", &op_key) {
+    let gate = match two_party_check(state, identity, "DROP TENANT", &op_key) {
         Ok(gate) => gate,
         Err(err) => return Ok(TenantDropPlan::Refused(err)),
     };
@@ -282,145 +289,11 @@ fn plan_tenant_drop(
         audit: PlannedTenantDrop {
             tenant_id,
             dropped_admin,
-            approvers: gate.approvers(identity),
+            gate,
         },
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use nodedb_sql::ddl_ast::TenantSelector;
-
-    use super::*;
-    use crate::control::cluster::test_one_node::boot;
-    use crate::control::security::identity::{DatabaseSet, Role};
-    use crate::control::server::shared::ddl::neutral::tenant::create_tenant;
-    use crate::control::server::shared::ddl::neutral::user::create_user;
-
-    fn superuser() -> AuthenticatedIdentity {
-        AuthenticatedIdentity::new_internal_service(
-            1,
-            "nodedb",
-            TenantId::new(1),
-            vec![Role::Superuser],
-            true,
-            None,
-            DatabaseSet::All,
-        )
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn drop_tenant_atomic_batch_plans_admin_drop_before_tenant_delete() {
-        let cluster = boot().await;
-        let state = Arc::clone(&cluster.state);
-        let su = superuser();
-        create_tenant(&state, &su, &["CREATE", "TENANT", "acme"])
-            .await
-            .expect("create tenant");
-        let catalog = state.credentials.catalog();
-        let tenant = catalog
-            .find_tenant_by_name("acme")
-            .unwrap()
-            .expect("tenant exists");
-
-        let plan = plan_tenant_drop(&state, catalog, &su, "acme", false).expect("plan");
-        match plan {
-            TenantDropPlan::Commit { entries, audit } => {
-                assert_eq!(audit.tenant_id, TenantId::new(tenant.tenant_id));
-                assert_eq!(audit.dropped_admin, Some(("acme_admin".to_string(), 0)));
-                assert!(matches!(
-                    entries.as_slice(),
-                    [
-                        CatalogEntry::DropUser { username },
-                        CatalogEntry::DeleteTenant { tenant_id },
-                    ] if username == "acme_admin" && *tenant_id == tenant.tenant_id
-                ));
-            }
-            _ => panic!("expected Commit plan"),
-        }
-
-        // Adding a non-admin user blocks the drop inside the planner.
-        create_user(
-            &state,
-            &su,
-            "acme_member",
-            "strong-secret-pw-123",
-            None,
-            Some(&TenantSelector::Name("acme".into())),
-            false,
-        )
-        .await
-        .expect("create member");
-        let err = drop_tenant(&state, &su, &["DROP", "TENANT", "acme"])
-            .await
-            .expect_err("non-admin user must block DROP TENANT");
-        assert_eq!(err.sqlstate, "42501");
-        assert!(catalog.find_tenant_by_name("acme").unwrap().is_some());
-        assert!(catalog.get_user("acme_admin").unwrap().is_some());
-
-        cluster.shutdown().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_drop_tenant_and_create_user_never_leaves_ghost_tenant() {
-        let cluster = boot().await;
-        let state = Arc::clone(&cluster.state);
-        let su = superuser();
-        create_tenant(&state, &su, &["CREATE", "TENANT", "race_t"])
-            .await
-            .expect("create tenant");
-        let tid = state
-            .credentials
-            .catalog()
-            .find_tenant_by_name("race_t")
-            .unwrap()
-            .unwrap()
-            .tenant_id;
-
-        let s_drop = Arc::clone(&state);
-        let s_user = Arc::clone(&state);
-        let id_drop = superuser();
-        let id_user = superuser();
-        let selector = TenantSelector::Name("race_t".into());
-
-        let (drop_res, user_res) = tokio::join!(
-            drop_tenant(&s_drop, &id_drop, &["DROP", "TENANT", "race_t"]),
-            create_user(
-                &s_user,
-                &id_user,
-                "race_member",
-                "strong-secret-pw-123",
-                None,
-                Some(&selector),
-                false,
-            ),
-        );
-
-        let catalog = state.credentials.catalog();
-        let tenant_present = catalog
-            .load_all_tenants()
-            .unwrap()
-            .iter()
-            .any(|t| t.tenant_id == tid);
-        let member_present = catalog.get_user("race_member").unwrap().is_some();
-        let admin_present = catalog.get_user("race_t_admin").unwrap().is_some();
-
-        // Exactly one of the two orders must hold:
-        // 1. DROP won: tenant, admin, and member are all absent; CREATE USER failed 42704.
-        // 2. CREATE USER won: tenant, admin, and member all exist; DROP TENANT failed 42501.
-        if drop_res.is_ok() {
-            let err = user_res.expect_err("CREATE USER must fail after DROP TENANT");
-            assert_eq!(err.sqlstate, "42704");
-            assert!(!tenant_present && !admin_present && !member_present);
-        } else {
-            let err = drop_res.expect_err("DROP TENANT must fail after CREATE USER");
-            assert_eq!(err.sqlstate, "42501");
-            user_res.expect("CREATE USER won");
-            assert!(tenant_present && admin_present && member_present);
-        }
-
-        cluster.shutdown().await;
-    }
-}
+#[path = "drop_tests.rs"]
+mod tests;

@@ -130,6 +130,8 @@ pub(super) struct TwoPartyGate {
     applied: bool,
     /// The approver who started the approval, when one applied.
     first_approver: Option<String>,
+    /// The approval key a completed check left pending, for [`Self::spend`].
+    unspent: Option<String>,
 }
 
 impl TwoPartyGate {
@@ -141,23 +143,58 @@ impl TwoPartyGate {
             None => identity.username.clone(),
         }
     }
+
+    /// Spend the completed approval [`two_party_check`] left pending. Call it
+    /// once the action committed. A gate that needed no approval, or spent it
+    /// already, spends nothing.
+    pub(super) fn spend(&self, state: &SharedState) {
+        if let (Some(approval), Some(first)) = (&self.unspent, &self.first_approver) {
+            state.emergency.spend_two_party_approval(approval, first);
+        }
+    }
 }
 
 /// Two-party approval for `operation`, keyed by `approval`: the operation with
 /// the parameters both approvers confirm. It applies when `operation` is listed
 /// in `two_party_require_for` and two eligible superusers exist. With fewer,
 /// the operation runs with one. A first approval returns `42000` and waits.
+/// A completed approval is spent at once.
 pub(super) fn two_party_gate(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     operation: &str,
     approval: &str,
 ) -> Result<TwoPartyGate, DdlError> {
+    run_gate(state, identity, operation, approval, true)
+}
+
+/// [`two_party_gate`] for an action that can still be refused after the
+/// gate. A completed approval stays pending until [`TwoPartyGate::spend`]
+/// runs after the commit. A refusal before it keeps the first approval, and
+/// the second approver can retry.
+pub(super) fn two_party_check(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    operation: &str,
+    approval: &str,
+) -> Result<TwoPartyGate, DdlError> {
+    run_gate(state, identity, operation, approval, false)
+}
+
+/// [`two_party_gate`] when `spend` is true, else [`two_party_check`].
+fn run_gate(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    operation: &str,
+    approval: &str,
+    spend: bool,
+) -> Result<TwoPartyGate, DdlError> {
     let census = census(state);
     if !(state.emergency.requires_two_party(operation) && two_party_applies(&census)) {
         return Ok(TwoPartyGate {
             applied: false,
             first_approver: None,
+            unspent: None,
         });
     }
     if state.emergency.two_person_enrolled() && !census.is_eligible(&identity.username) {
@@ -166,10 +203,16 @@ pub(super) fn two_party_gate(
             format!("this superuser is still pending and cannot approve {operation} yet"),
         ));
     }
-    match state
-        .emergency
-        .submit_two_party_approval(approval, &identity.username)
-    {
+    let outcome = if spend {
+        state
+            .emergency
+            .submit_two_party_approval(approval, &identity.username)
+    } else {
+        state
+            .emergency
+            .check_two_party_approval(approval, &identity.username)
+    };
+    match outcome {
         TwoPartyApproval::Pending => Err(err(
             "42000",
             "two-party authorization required: waiting for second admin approval",
@@ -177,6 +220,7 @@ pub(super) fn two_party_gate(
         TwoPartyApproval::Satisfied { first_approver } => Ok(TwoPartyGate {
             applied: true,
             first_approver: Some(first_approver),
+            unspent: (!spend).then(|| approval.to_string()),
         }),
     }
 }
