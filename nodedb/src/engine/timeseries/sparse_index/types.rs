@@ -33,8 +33,9 @@ pub struct BlockEntry {
     pub min_ts: i64,
     /// Maximum timestamp in this block.
     pub max_ts: i64,
-    /// Per-column min/max statistics. Indexed by column position.
-    /// For non-numeric columns (Symbol), values are NaN.
+    /// Per-column min/max statistics over the block's non-NULL cells.
+    /// Indexed by column position. A column with no usable bound (Symbol, or
+    /// a float block that holds a NaN) has NaN bounds.
     pub column_stats: Vec<BlockColumnStats>,
 }
 
@@ -46,12 +47,27 @@ pub struct BlockColumnStats {
 }
 
 impl BlockColumnStats {
-    /// No-data sentinel (for symbol columns or empty blocks).
+    /// No usable bound: a reader keeps the block.
     pub fn none() -> Self {
         Self {
             min: f64::NAN,
             max: f64::NAN,
         }
+    }
+
+    /// Every cell of the block is NULL. The empty interval matches no
+    /// comparison, and a comparison with NULL is never true, so a comparison
+    /// skips the block. `IS NULL` is no [`BlockPredicate`] and never skips.
+    pub fn all_null() -> Self {
+        Self {
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+        }
+    }
+
+    /// Whether every cell of the block is NULL.
+    pub fn is_all_null(&self) -> bool {
+        self.min > self.max
     }
 
     /// Whether this stat has valid numeric data (not NaN).
@@ -91,6 +107,9 @@ impl BlockPredicate {
     pub fn might_match(&self, stats: &BlockColumnStats) -> bool {
         if !stats.is_valid() {
             return true; // Can't skip blocks with no stats.
+        }
+        if stats.is_all_null() {
+            return false;
         }
         match self {
             Self::GreaterThan { threshold, .. } => stats.max > *threshold,

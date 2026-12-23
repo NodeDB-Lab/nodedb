@@ -8,8 +8,7 @@
 //!
 //! - **Schema.** The union of the source schemas: the first source's columns
 //!   in its order, then every column a later source adds. A cell a source
-//!   has no column for takes the null its type stores in a memtable (NaN,
-//!   the null symbol, 0), the way a column added by schema evolution
+//!   has no column for is NULL, the way a column added by schema evolution
 //!   backfills older rows.
 //! - **Symbols.** One dictionary per symbol column, the union of the
 //!   sources' dictionaries, with no cardinality cap: the tag cap bounds one
@@ -30,7 +29,7 @@ use nodedb_types::timeseries::{PartitionMeta, SymbolDictionary};
 
 use super::incompatibility::MergeIncompatibility;
 use crate::engine::timeseries::columnar_memtable::{
-    ColumnData, ColumnType, ColumnarDrainResult, ColumnarSchema, NULL_SYMBOL_ID,
+    Cells, ColumnData, ColumnType, ColumnarDrainResult, ColumnarSchema, NULL_SYMBOL_ID,
 };
 
 /// One source partition, read whole.
@@ -116,7 +115,8 @@ pub fn merge_sources(sources: Vec<MergeSource>) -> crate::Result<MergeOutcome> {
         }
         for (j, (name, ty)) in schema.columns.iter().enumerate() {
             let Some(src_idx) = source.schema.columns.iter().position(|(n, _)| n == name) else {
-                push_nulls(&mut columns[j], rows);
+                let absent = ColumnData::absent(name, *ty, rows);
+                append(&mut columns[j], &absent, name)?;
                 continue;
             };
             let data = &source.columns[src_idx];
@@ -220,28 +220,12 @@ fn empty_column(ty: ColumnType) -> ColumnData {
     ColumnData::nulls(ty, 0)
 }
 
-/// Append `rows` nulls, as a memtable backfills a column it gains.
-fn push_nulls(column: &mut ColumnData, rows: usize) {
-    match column {
-        ColumnData::Timestamp(v) | ColumnData::Int64(v) => v.extend(std::iter::repeat_n(0, rows)),
-        ColumnData::Float64(v) => v.extend(std::iter::repeat_n(f64::NAN, rows)),
-        ColumnData::Symbol(v) => v.extend(std::iter::repeat_n(NULL_SYMBOL_ID, rows)),
-        ColumnData::DictEncoded { ids, valid, .. } => {
-            ids.extend(std::iter::repeat_n(NULL_SYMBOL_ID, rows));
-            valid.extend(std::iter::repeat_n(false, rows));
-        }
-        ColumnData::Decimal(v) => v.extend(std::iter::repeat_n(None, rows)),
-        ColumnData::Uuid(v) => v.extend(std::iter::repeat_n(None, rows)),
-        ColumnData::Bool(v) => v.extend(std::iter::repeat_n(None, rows)),
-    }
-}
-
 /// Append `data` to `column`. The two must hold the same type.
 fn append(column: &mut ColumnData, data: &ColumnData, name: &str) -> crate::Result<()> {
     match (column, data) {
         (ColumnData::Timestamp(a), ColumnData::Timestamp(b))
-        | (ColumnData::Int64(a), ColumnData::Int64(b)) => a.extend_from_slice(b),
-        (ColumnData::Float64(a), ColumnData::Float64(b)) => a.extend_from_slice(b),
+        | (ColumnData::Int64(a), ColumnData::Int64(b)) => a.append(b),
+        (ColumnData::Float64(a), ColumnData::Float64(b)) => a.append(b),
         (ColumnData::Symbol(a), ColumnData::Symbol(b)) => a.extend_from_slice(b),
         (ColumnData::Decimal(a), ColumnData::Decimal(b)) => a.extend_from_slice(b),
         (ColumnData::Uuid(a), ColumnData::Uuid(b)) => a.extend_from_slice(b),
@@ -300,23 +284,30 @@ fn sort_by_time(columns: &mut [ColumnData], time_idx: usize) -> crate::Result<()
         let Some(ColumnData::Timestamp(times)) = columns.get(time_idx) else {
             return Err(corrupt("the time column read back as no time column"));
         };
+        let times = times.values();
         let mut order: Vec<usize> = (0..times.len()).collect();
         order.sort_by_key(|&i| times[i]);
         order
     };
     for column in columns.iter_mut() {
-        permute(column, &order);
+        permute(column, &order)?;
     }
     Ok(())
 }
 
-fn permute(column: &mut ColumnData, order: &[usize]) {
+fn permute(column: &mut ColumnData, order: &[usize]) -> crate::Result<()> {
     fn apply<T: Copy>(values: &mut Vec<T>, order: &[usize]) {
         *values = order.iter().map(|&i| values[i]).collect();
     }
+    fn apply_cells<T: Copy + Default>(cells: &mut Cells<T>, order: &[usize]) -> crate::Result<()> {
+        *cells = cells
+            .pick(order)
+            .ok_or_else(|| corrupt("a column holds fewer rows than the time column"))?;
+        Ok(())
+    }
     match column {
-        ColumnData::Timestamp(v) | ColumnData::Int64(v) => apply(v, order),
-        ColumnData::Float64(v) => apply(v, order),
+        ColumnData::Timestamp(v) | ColumnData::Int64(v) => apply_cells(v, order)?,
+        ColumnData::Float64(v) => apply_cells(v, order)?,
         ColumnData::Symbol(v) => apply(v, order),
         ColumnData::DictEncoded { ids, valid, .. } => {
             apply(ids, order);
@@ -326,6 +317,7 @@ fn permute(column: &mut ColumnData, order: &[usize]) {
         ColumnData::Uuid(v) => apply(v, order),
         ColumnData::Bool(v) => apply(v, order),
     }
+    Ok(())
 }
 
 fn corrupt(detail: impl std::fmt::Display) -> crate::Error {

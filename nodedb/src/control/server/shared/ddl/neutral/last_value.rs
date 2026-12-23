@@ -54,6 +54,14 @@ pub(crate) const LAST_VALUE_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::new("value", DdlColType::Text),
 ];
 
+/// The `value` cell of one series. NULL when its newest row holds no float
+/// value.
+fn value_cell(value: Option<f64>) -> JsonValue {
+    value.map_or(JsonValue::Null, |value| {
+        JsonValue::String(format!("{value:.6}"))
+    })
+}
+
 /// `SELECT LAST_VALUES('<collection>')` — returns all cached last values.
 pub async fn query_last_values(
     state: &SharedState,
@@ -96,7 +104,7 @@ pub async fn query_last_values(
     // bytes fails on the first one, and defaulting that failure away reports
     // "this collection caches no last values" for every collection that has
     // them.
-    let entries: Vec<(u64, i64, f64)> =
+    let entries: Vec<(u64, i64, Option<f64>)> =
         crate::data::executor::response_codec::decode_payload(&payload)
             .map_err(|e| DdlError::from_error_in_context("LAST_VALUES reply", &e))?;
 
@@ -111,10 +119,7 @@ pub async fn query_last_values(
             "timestamp_ms".to_string(),
             JsonValue::String(ts.to_string()),
         );
-        row.insert(
-            "value".to_string(),
-            JsonValue::String(format!("{value:.6}")),
-        );
+        row.insert("value".to_string(), value_cell(*value));
         rows.push(row);
     }
 
@@ -167,8 +172,9 @@ pub async fn query_last_value(
     // MessagePack, as in `query_last_values` above — an absent series is
     // encoded as a null (decoding to `None`), which is a different fact from a
     // payload that cannot be read at all.
-    let entry: Option<(i64, f64)> = crate::data::executor::response_codec::decode_payload(&payload)
-        .map_err(|e| DdlError::from_error_in_context("LAST_VALUE reply", &e))?;
+    let entry: Option<(i64, Option<f64>)> =
+        crate::data::executor::response_codec::decode_payload(&payload)
+            .map_err(|e| DdlError::from_error_in_context("LAST_VALUE reply", &e))?;
 
     let mut rows = Vec::new();
     if let Some((ts, value)) = entry {
@@ -177,10 +183,7 @@ pub async fn query_last_value(
             "timestamp_ms".to_string(),
             JsonValue::String(ts.to_string()),
         );
-        row.insert(
-            "value".to_string(),
-            JsonValue::String(format!("{value:.6}")),
-        );
+        row.insert("value".to_string(), value_cell(value));
         rows.push(row);
     }
 

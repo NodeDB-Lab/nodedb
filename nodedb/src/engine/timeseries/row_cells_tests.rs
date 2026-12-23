@@ -9,9 +9,9 @@ const MILLIS: ColumnType = ColumnType::Timestamp(TimeKind::Millis);
 fn a_row_past_the_column_is_an_error() {
     let dicts = HashMap::new();
     let short = [
-        (ColumnData::Timestamp(vec![1]), MILLIS),
-        (ColumnData::Int64(vec![1]), ColumnType::Int64),
-        (ColumnData::Float64(vec![1.0]), ColumnType::Float64),
+        (ColumnData::Timestamp(vec![1].into()), MILLIS),
+        (ColumnData::Int64(vec![1].into()), ColumnType::Int64),
+        (ColumnData::Float64(vec![1.0].into()), ColumnType::Float64),
         (ColumnData::Symbol(vec![0]), ColumnType::Symbol),
         (ColumnData::Decimal(vec![None]), ColumnType::Decimal(None)),
         (ColumnData::Uuid(vec![None]), ColumnType::Uuid),
@@ -30,7 +30,7 @@ fn a_row_past_the_column_is_an_error() {
 #[test]
 fn a_column_of_the_wrong_type_is_an_error() {
     let dicts = HashMap::new();
-    let floats = ColumnData::Float64(vec![1.0]);
+    let floats = ColumnData::Float64(vec![1.0].into());
     for ty in [
         MILLIS,
         ColumnType::Int64,
@@ -47,28 +47,38 @@ fn a_column_of_the_wrong_type_is_an_error() {
     }
 }
 
-/// A healthy column decodes to its typed value. A NaN float and a symbol
-/// the dictionary does not hold read as NULL.
+/// A healthy column decodes to its typed value. A symbol the
+/// dictionary does not hold and a NULL cell read as NULL. A NaN reads as NaN.
 #[test]
 fn a_healthy_column_decodes_to_its_value() {
     let dicts = HashMap::new();
     let cases = [
-        (ColumnData::Timestamp(vec![7]), MILLIS, Value::Integer(7)),
         (
-            ColumnData::Int64(vec![7]),
+            ColumnData::Timestamp(vec![7].into()),
+            MILLIS,
+            Value::Integer(7),
+        ),
+        (
+            ColumnData::Int64(vec![7].into()),
             ColumnType::Int64,
             Value::Integer(7),
         ),
         (
-            ColumnData::Float64(vec![1.5]),
+            ColumnData::Float64(vec![1.5].into()),
             ColumnType::Float64,
             Value::Float(1.5),
         ),
         (
-            ColumnData::Float64(vec![f64::NAN]),
+            ColumnData::nulls(ColumnType::Float64, 1),
             ColumnType::Float64,
             Value::Null,
         ),
+        (
+            ColumnData::nulls(ColumnType::Int64, 1),
+            ColumnType::Int64,
+            Value::Null,
+        ),
+        (ColumnData::nulls(MILLIS, 1), MILLIS, Value::Null),
         (ColumnData::Symbol(vec![9]), ColumnType::Symbol, Value::Null),
         (
             ColumnData::Decimal(vec![Some("12345678901234567.89".parse().expect("decimal"))]),
@@ -101,6 +111,13 @@ fn a_healthy_column_decodes_to_its_value() {
             expected
         );
     }
+}
+
+#[test]
+fn a_stored_nan_reads_as_nan() {
+    let data = ColumnData::Float64(vec![f64::NAN].into());
+    let cell = read_partition_cell(&data, ColumnType::Float64, 0, &HashMap::new(), 0);
+    assert!(matches!(cell, Ok(Value::Float(f)) if f.is_nan()));
 }
 
 /// The identity ignores field order and absent cells.

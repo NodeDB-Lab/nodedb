@@ -105,8 +105,8 @@ fn unequal_columns_name_the_short_column() {
         codecs: Vec::new(),
     };
     let columns = vec![
-        Some(ColumnData::Timestamp(vec![1, 2])),
-        Some(ColumnData::Float64(vec![1.0])),
+        Some(ColumnData::Timestamp(vec![1, 2].into())),
+        Some(ColumnData::Float64(vec![1.0].into())),
     ];
     let detail = partition_shape_error(&schema, &columns).expect("unequal");
     assert!(detail.contains("'v'"), "{detail}");

@@ -75,7 +75,7 @@ pub fn aggregate_memtable(
 
     let has_time_range = time_range.0 > 0 || time_range.1 < i64::MAX;
     if has_time_range {
-        let timestamps = mt.column(resolved.ts_idx).as_timestamps();
+        let timestamps = mt.column(resolved.ts_idx).as_timestamps().values();
         let rt = simd_filter::filter_runtime();
         let ts_mask = (rt.range_i64)(timestamps, time_range.0, time_range.1);
         mask = simd_filter::bitmask_and(&mask, &ts_mask);
@@ -86,7 +86,7 @@ pub fn aggregate_memtable(
     }
 
     let timestamps = if bucket_interval_ms > 0 {
-        Some(mt.column(resolved.ts_idx).as_timestamps())
+        Some(mt.column(resolved.ts_idx).as_timestamps().values())
     } else {
         None
     };
@@ -347,7 +347,7 @@ fn time_cells<'a>(
     ts_idx: usize,
 ) -> crate::Result<&'a [i64]> {
     match col_data.get(ts_idx).and_then(Option::as_ref) {
-        Some(ColumnData::Timestamp(v)) => Ok(v),
+        Some(ColumnData::Timestamp(v)) => Ok(v.values()),
         Some(_) => Err(partition_corrupt(
             dir,
             "column",

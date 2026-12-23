@@ -113,7 +113,7 @@ impl CoreLoop {
         if let Some(mt) = self.columnar_memtables.get(&key) {
             let schema = mt.schema();
             let systems: &[i64] = match schema.ts_system_idx().map(|idx| mt.column(idx)) {
-                Some(ColumnData::Int64(systems)) => systems,
+                Some(ColumnData::Int64(systems)) => systems.values(),
                 _ => &[],
             };
             for (idx, system) in systems.iter().enumerate() {
@@ -169,7 +169,7 @@ impl CoreLoop {
                 .and_then(Option::as_ref);
             for idx in 0..row_count {
                 let system = match system_column {
-                    Some(ColumnData::Int64(systems)) => systems.get(idx).copied(),
+                    Some(ColumnData::Int64(systems)) => systems.get(idx).flatten(),
                     _ => Some(entry.meta.max_system_ts),
                 };
                 if !system.is_some_and(|system| ordinals.contains(&system)) {

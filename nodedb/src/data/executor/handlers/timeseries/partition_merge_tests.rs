@@ -113,7 +113,7 @@ fn late_rows_for_an_hour_merge_into_one_partition() {
     };
     assert_eq!(times.len(), 5);
     assert!(
-        times.windows(2).all(|w| w[0] <= w[1]),
+        times.values().windows(2).all(|w| w[0] <= w[1]),
         "rows sorted by time"
     );
     let stamp = read_ts_stamp(&merged_dir).expect("stamp").expect("present");

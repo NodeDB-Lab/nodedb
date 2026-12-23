@@ -20,7 +20,7 @@ fn memtable(kind: TimeKind) -> ColumnarMemtable {
 
 fn emit(kind: TimeKind, millis: i64) -> crate::Result<Vec<u8>> {
     let mt = memtable(kind);
-    let data = ColumnData::Timestamp(vec![millis]);
+    let data = ColumnData::Timestamp(vec![millis].into());
     let mut buf = Vec::new();
     emit_column_value(&mut buf, &mt, 0, &ColumnType::Timestamp(kind), &data, 0)?;
     Ok(buf)

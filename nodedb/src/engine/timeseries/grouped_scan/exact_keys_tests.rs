@@ -132,3 +132,88 @@ fn grouped_decimal_aggregates_are_exact() {
         .expect("1.5 group");
     assert_eq!(one_and_a_half, 2);
 }
+
+/// GROUP BY over an integer, a time or a float column keeps NULL apart from a
+/// stored `0`, and an aggregate skips the NULL cells. Rejects one group of 3
+/// rows under key `0`, `count(n) = 4` and `min(n) = 0`.
+///
+/// Mutation: drop the `cells.valid().is_some()` arms in
+/// `intern_exact_group_columns`, or read `v.values()` in `accumulate_row`.
+#[test]
+fn a_null_number_groups_apart_from_zero_and_feeds_no_aggregate() {
+    use super::super::super::columnar_memtable::{
+        ColumnType, ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, ColumnarSchema, TimeKind,
+    };
+    use super::super::{GroupCell, aggregate_memtable};
+    use nodedb_types::Value;
+
+    let millis = ColumnType::Timestamp(TimeKind::Millis);
+    let schema = ColumnarSchema {
+        columns: vec![
+            ("ts".into(), millis),
+            ("n".into(), ColumnType::Int64),
+            ("at".into(), millis),
+            ("f".into(), ColumnType::Float64),
+            ("m".into(), ColumnType::Int64),
+        ],
+        timestamp_idx: 0,
+        codecs: vec![nodedb_codec::ColumnCodec::Auto; 5],
+    };
+    let mut mt = ColumnarMemtable::new(schema, ColumnarMemtableConfig::default());
+    let null = || ColumnValue::Null;
+    let rows = [
+        [null(), null(), null(), ColumnValue::Int64(3)],
+        [
+            ColumnValue::Int64(0),
+            ColumnValue::Timestamp(0),
+            ColumnValue::Float64(0.0),
+            null(),
+        ],
+        [null(), null(), null(), ColumnValue::Int64(5)],
+    ];
+    for (i, [n, at, f, m]) in rows.into_iter().enumerate() {
+        mt.ingest_row(1, &[ColumnValue::Timestamp(1_000 + i as i64), n, at, f, m])
+            .expect("ingest");
+    }
+    let run = |group_by: &[String], bucket_ms: i64| {
+        aggregate_memtable(
+            &mt,
+            group_by,
+            &[
+                ("count".to_string(), "*".to_string()),
+                ("count".to_string(), "m".to_string()),
+                ("min".to_string(), "m".to_string()),
+            ],
+            &[],
+            &[],
+            (0, i64::MAX),
+            bucket_ms,
+        )
+        .expect("aggregate")
+        .expect("columns resolve")
+    };
+    for (column, zero) in [
+        ("n", GroupCell::Int(0)),
+        ("at", GroupCell::Int(0)),
+        ("f", GroupCell::float(0.0)),
+    ] {
+        for bucket_ms in [0, 60_000] {
+            let result = run(&[column.to_string()], bucket_ms);
+            assert_eq!(result.groups.len(), 2, "GROUP BY {column}, {bucket_ms} ms");
+            let group = |cell: GroupCell| {
+                result
+                    .groups
+                    .iter()
+                    .find(|(key, _)| key.cells == [cell.clone()])
+                    .map(|(_, accums)| accums)
+                    .expect("group")
+            };
+            let nulls = group(GroupCell::Null);
+            assert_eq!((nulls[0].count, nulls[1].count), (2, 2));
+            assert_eq!(nulls[2].min(), Some(&Value::Integer(3)));
+            let zeros = group(zero.clone());
+            assert_eq!((zeros[0].count, zeros[1].count), (1, 0));
+            assert_eq!(zeros[2].min(), None, "min over only NULL is NULL");
+        }
+    }
+}

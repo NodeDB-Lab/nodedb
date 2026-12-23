@@ -11,7 +11,9 @@ use super::declared_cell::{DeclaredCellError, declared_cell, field_kind};
 use super::ilp::{FieldValue, IlpLine};
 use super::ilp_fields::{
     find_field_f64, find_field_i64, find_field_ms, find_field_str, find_field_timestamp_ms,
+    timestamp_ms,
 };
+use super::resolved_ingest::absent_value;
 use nodedb_types::DatabaseId;
 use nodedb_types::columnar::schema::{TS_SYSTEM, TS_VALID_FROM, TS_VALID_UNTIL};
 use nodedb_types::timeseries::{IngestResult, SeriesCatalog};
@@ -131,8 +133,7 @@ pub fn ingest_batch_with_lvc(args: IngestBatchArgs<'_, '_>) -> IngestBatchOutcom
 
     for (line_index, line) in lines.iter().enumerate() {
         // A value of another type than its column is refused whole: storing
-        // it coerces a string to NaN or 0, or a number to an empty
-        // symbol.
+        // it loses the value.
         if let Some(conflict) = line_type_conflict(&schema, line) {
             rejected += 1;
             first_rejection.get_or_insert(conflict);
@@ -206,7 +207,9 @@ pub fn ingest_batch_with_lvc(args: IngestBatchArgs<'_, '_>) -> IngestBatchOutcom
 ///   A string field or a tag conflicts.
 /// - A `Symbol` or `Text` column takes a tag or a string field, stored as
 ///   the column's type. A numeric or boolean field conflicts.
-/// - A `Timestamp` column takes a numeric field or a datetime string.
+/// - A `Timestamp` column takes a numeric field or a datetime string. A
+///   boolean field, a tag, or a string that is no datetime, conflicts. A tag
+///   that shares the time key's name is not read as the time.
 /// - An `Int64` or `Timestamp` column refuses an unsigned field past
 ///   `i64::MAX`.
 pub fn line_type_conflict(
@@ -229,9 +232,13 @@ pub fn line_type_conflict(
             | ColumnType::Bool),
         ) = column_type(key.as_ref())
         {
-            return Some(format!(
-                "type conflict on '{key}': a tag cannot be stored in a {column_type:?} column"
-            ));
+            return Some(tag_conflict(key, column_type));
+        }
+        let time_key = schema.columns.get(schema.timestamp_idx);
+        if let Some(column_type @ ColumnType::Timestamp(_)) = column_type(key.as_ref())
+            && time_key.is_none_or(|(name, _)| name != key.as_ref())
+        {
+            return Some(tag_conflict(key, column_type));
         }
     }
     for (key, value) in &line.fields {
@@ -256,10 +263,8 @@ pub fn line_type_conflict(
         let fits = match column_type {
             ColumnType::Float64 | ColumnType::Int64 => !matches!(value, FieldValue::Str(_)),
             ColumnType::Symbol | ColumnType::Text => matches!(value, FieldValue::Str(_)),
-            ColumnType::Timestamp(_)
-            | ColumnType::Decimal(_)
-            | ColumnType::Uuid
-            | ColumnType::Bool => true,
+            ColumnType::Timestamp(_) => timestamp_ms(value).is_some(),
+            ColumnType::Decimal(_) | ColumnType::Uuid | ColumnType::Bool => true,
         };
         if !fits {
             return Some(format!(
@@ -272,11 +277,14 @@ pub fn line_type_conflict(
     None
 }
 
-/// Record a stored row in the last-value cache: its first Float64 value
-/// that is not NaN (`0.0` when none), at the system-time ordinal its
-/// `_ts_system` cell holds (`0` without one). A float column stores SQL
-/// NULL as NaN, so a stored row reads back the same value
-/// ([`super::last_value_cache::row_last_value`]).
+fn tag_conflict(key: &str, column_type: ColumnType) -> String {
+    format!("type conflict on '{key}': a tag cannot be stored in a {column_type:?} column")
+}
+
+/// Record a stored row in the last-value cache: its first Float64 cell that
+/// is not NULL (NULL when none), at the system-time ordinal its `_ts_system`
+/// cell holds (`0` without one). A rebuild reads the same value from the
+/// stored row ([`super::last_value_rebuild`]).
 pub fn update_last_value(
     cache: &mut super::last_value_cache::LastValueCache,
     schema: &super::columnar_memtable::ColumnarSchema,
@@ -284,13 +292,10 @@ pub fn update_last_value(
     ts_ms: i64,
     values: &[ColumnValue],
 ) {
-    let value = values
-        .iter()
-        .find_map(|v| match v {
-            ColumnValue::Float64(f) if !f.is_nan() => Some(*f),
-            _ => None,
-        })
-        .unwrap_or(0.0);
+    let value = values.iter().find_map(|v| match v {
+        ColumnValue::Float64(f) => Some(*f),
+        _ => None,
+    });
     let ordinal = match schema.ts_system_idx().and_then(|idx| values.get(idx)) {
         Some(ColumnValue::Int64(ordinal)) => *ordinal,
         _ => 0,
@@ -303,7 +308,8 @@ pub fn update_last_value(
 ///
 /// A DECIMAL, UUID or BOOLEAN field that its column does not take is an
 /// error, never a coerced cell. [`line_type_conflict`] refuses such a line
-/// first, so an admitted line always has a row.
+/// first, so an admitted line always has a row. A column the line does not
+/// name is NULL, whatever its type.
 pub fn line_row(
     schema: &super::columnar_memtable::ColumnarSchema,
     line: &IlpLine<'_>,
@@ -325,10 +331,10 @@ pub fn line_row(
                     values.push(ColumnValue::Timestamp(ts_ms));
                 }
                 ColumnType::Timestamp(_) => {
-                    values.push(ColumnValue::Timestamp(find_field_timestamp_ms(
-                        &line.fields,
-                        col_name,
-                    )));
+                    values.push(
+                        find_field_timestamp_ms(&line.fields, col_name)
+                            .map_or(ColumnValue::Null, ColumnValue::Timestamp),
+                    );
                 }
                 ColumnType::Symbol | ColumnType::Text => {
                     // Look up tag value first (tags are borrowed &str), then
@@ -344,21 +350,25 @@ pub fn line_row(
                     values.push(val.map_or(ColumnValue::Null, ColumnValue::Symbol));
                 }
                 ColumnType::Float64 => {
-                    let val = find_field_f64(&line.fields, col_name);
-                    values.push(ColumnValue::Float64(val));
+                    values.push(
+                        find_field_f64(&line.fields, col_name)
+                            .map_or(ColumnValue::Null, ColumnValue::Float64),
+                    );
                 }
                 ColumnType::Int64 => {
                     let val = match (stamp, col_name.as_str()) {
-                        (Some(s), TS_SYSTEM) => s.system_ordinal,
+                        (Some(s), TS_SYSTEM) => Some(s.system_ordinal),
                         (Some(s), TS_VALID_FROM) if s.bitemporal => {
-                            find_field_ms(&line.fields, col_name).unwrap_or(i64::MIN)
+                            Some(find_field_ms(&line.fields, col_name).unwrap_or(i64::MIN))
                         }
                         (Some(s), TS_VALID_UNTIL) if s.bitemporal => {
-                            find_field_ms(&line.fields, col_name).unwrap_or(i64::MAX)
+                            Some(find_field_ms(&line.fields, col_name).unwrap_or(i64::MAX))
                         }
                         _ => find_field_i64(&line.fields, col_name),
                     };
-                    values.push(ColumnValue::Int64(val));
+                    values.push(
+                        val.map_or_else(|| absent_value(col_name, *col_type), ColumnValue::Int64),
+                    );
                 }
                 ColumnType::Decimal(_) | ColumnType::Uuid | ColumnType::Bool => {
                     let field = line

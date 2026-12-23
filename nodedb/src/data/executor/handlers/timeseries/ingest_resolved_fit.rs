@@ -12,7 +12,7 @@
 use crate::data::executor::core_loop::CoreLoop;
 use crate::engine::timeseries::columnar_memtable::{ColumnType, ColumnValue, ColumnarSchema};
 use crate::engine::timeseries::resolved_ingest::{
-    ResolvedTsBatch, ResolvedTsRow, empty_value, value_fits,
+    ResolvedTsBatch, ResolvedTsRow, absent_value, value_fits,
 };
 use crate::types::{DatabaseId, TenantId};
 
@@ -110,7 +110,7 @@ pub(super) fn landing_values(
 }
 
 /// `row`'s values rearranged into `schema`'s column order by name. A column
-/// the row does not name takes its empty value in `schema`. `None` when a
+/// the row does not name takes [`absent_value`], NULL in a client's column. `None` when a
 /// value the row names does not fit its column's type.
 fn values_by_name(
     schema: &ColumnarSchema,
@@ -132,7 +132,7 @@ fn values_by_name(
             Some(value) if value_fits(value, *column_type) => value.clone(),
             Some(_) => return None,
             None if idx == schema.timestamp_idx => ColumnValue::Timestamp(row.timestamp_ms),
-            None => empty_value(*column_type),
+            None => absent_value(name, *column_type),
         };
         values.push(value);
     }
@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_column_takes_the_live_empty_value() {
+    fn an_absent_column_is_null() {
         let values = values_by_name(&live(), &batch_columns(), &row("", vec![2]))
             .expect("an absent column never conflicts");
         assert_eq!(values.get(2), Some(&ColumnValue::Null));

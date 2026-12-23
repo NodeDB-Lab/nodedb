@@ -99,7 +99,7 @@ impl CoreLoop {
             && !mt.is_empty()
         {
             let schema = mt.schema();
-            let timestamps = mt.column(schema.timestamp_idx).as_timestamps();
+            let timestamps = mt.column(schema.timestamp_idx).as_timestamps().values();
             let indices = timestamp_range_filter(timestamps, time_range.0, time_range.1);
 
             let (filtered_indices, need_row_filter) = if has_filters {

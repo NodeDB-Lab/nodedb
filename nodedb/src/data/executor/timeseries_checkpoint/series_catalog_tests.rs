@@ -84,7 +84,9 @@ fn a_snapshot_install_keeps_the_leader_series_ids() {
     let memtable = follower.columnar_memtables.get(&key).expect("memtable");
     let idx = memtable.schema().ts_series_idx().expect("series column");
     let stored = match memtable.column(idx) {
-        crate::engine::timeseries::columnar_memtable::ColumnData::Int64(ids) => ids.clone(),
+        crate::engine::timeseries::columnar_memtable::ColumnData::Int64(ids) => {
+            ids.values().to_vec()
+        }
         other => panic!("series column holds {other:?}"),
     };
     assert_eq!(

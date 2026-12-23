@@ -44,8 +44,8 @@ pub(super) fn aggregate_with_bucket<'a>(
         key.push(bucket as u64);
 
         // Pack group-by columns as integers.
-        for &(col_idx, ty) in &resolved.group_cols {
-            key.push(key_part(ty, columns[col_idx], row_idx));
+        for &(col_idx, _) in &resolved.group_cols {
+            key.push(key_part(columns[col_idx], row_idx));
         }
 
         let accums = groups

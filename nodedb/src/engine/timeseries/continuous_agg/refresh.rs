@@ -75,7 +75,7 @@ impl<'a> RefreshSource<'a> {
             .ts_system_idx()
             .and_then(|idx| self.columns.get(idx))
         {
-            Some(ColumnData::Int64(v)) => &v[..v.len().min(self.row_count)],
+            Some(ColumnData::Int64(v)) => &v.values()[..v.len().min(self.row_count)],
             _ => &[],
         }
     }
@@ -83,7 +83,7 @@ impl<'a> RefreshSource<'a> {
     /// The designated time column's cells, bounded by `row_count`.
     fn timestamps(&self) -> &'a [i64] {
         match self.columns.get(self.schema.timestamp_idx) {
-            Some(ColumnData::Timestamp(v)) => &v[..v.len().min(self.row_count)],
+            Some(ColumnData::Timestamp(v)) => &v.values()[..v.len().min(self.row_count)],
             _ => &[],
         }
     }
@@ -206,13 +206,13 @@ fn refresh_rows_where(
             };
             match column {
                 Some(ColumnData::Float64(v)) => {
-                    if let Some(x) = v.get(row) {
-                        state.add_float(ts, *x);
+                    if let Some(x) = v.get(row).flatten() {
+                        state.add_float(ts, x);
                     }
                 }
                 Some(ColumnData::Int64(v)) | Some(ColumnData::Timestamp(v)) => {
-                    if let Some(x) = v.get(row) {
-                        state.add_int(ts, *x);
+                    if let Some(x) = v.get(row).flatten() {
+                        state.add_int(ts, x);
                     }
                 }
                 Some(ColumnData::Decimal(v)) => {

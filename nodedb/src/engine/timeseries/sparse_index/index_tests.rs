@@ -1,4 +1,6 @@
-use super::super::super::columnar_memtable::{ColumnData, ColumnType, ColumnarSchema, TimeKind};
+use super::super::super::columnar_memtable::{
+    Cells, ColumnData, ColumnType, ColumnarSchema, TimeKind,
+};
 use super::*;
 
 const MILLIS: ColumnType = ColumnType::Timestamp(TimeKind::Millis);
@@ -10,8 +12,8 @@ fn make_test_columns(row_count: usize) -> (Vec<ColumnData>, ColumnarSchema) {
     let values: Vec<f64> = (0..row_count).map(|i| (i % 100) as f64).collect();
 
     let columns = vec![
-        ColumnData::Timestamp(timestamps),
-        ColumnData::Float64(values),
+        ColumnData::Timestamp(timestamps.into()),
+        ColumnData::Float64(values.into()),
     ];
     let schema = ColumnarSchema {
         columns: vec![
@@ -48,7 +50,10 @@ fn from_bytes_rejects_huge_block_count_with_tiny_input() {
 
 #[test]
 fn build_empty() {
-    let columns = vec![ColumnData::Timestamp(vec![]), ColumnData::Float64(vec![])];
+    let columns = vec![
+        ColumnData::Timestamp(vec![].into()),
+        ColumnData::Float64(vec![].into()),
+    ];
     let schema = ColumnarSchema {
         columns: vec![
             ("timestamp".into(), MILLIS),
@@ -141,8 +146,8 @@ fn predicate_pushdown() {
         })
         .collect();
     let columns = vec![
-        ColumnData::Timestamp(timestamps),
-        ColumnData::Float64(values),
+        ColumnData::Timestamp(timestamps.into()),
+        ColumnData::Float64(values.into()),
     ];
     let schema = ColumnarSchema {
         columns: vec![
@@ -287,4 +292,36 @@ fn column_index_lookup() {
     assert_eq!(idx.column_index("timestamp"), Some(0));
     assert_eq!(idx.column_index("cpu"), Some(1));
     assert_eq!(idx.column_index("nonexistent"), None);
+}
+
+/// A block with a stored NaN keeps no bound, so no comparison skips it, and a
+/// NULL cell never widens a bound. Rejects a minimum of 0 from a NULL cell.
+///
+/// Mutation: fold `cells.values()` in `i64_bounds`.
+#[test]
+fn block_bounds_leave_null_cells_out_and_a_nan_drops_them() {
+    let mut ints = Cells::from(vec![7, 9]);
+    ints.push(None);
+    let columns = vec![
+        ColumnData::Timestamp(vec![1, 2, 3].into()),
+        ColumnData::Int64(ints),
+        ColumnData::Float64(vec![1.0, f64::NAN, 2.0].into()),
+    ];
+    let schema = ColumnarSchema {
+        columns: vec![
+            ("timestamp".into(), MILLIS),
+            ("n".into(), ColumnType::Int64),
+            ("f".into(), ColumnType::Float64),
+        ],
+        timestamp_idx: 0,
+        codecs: vec![nodedb_codec::ColumnCodec::Auto; 3],
+    };
+    let idx = SparseIndex::build(&columns, &schema, 3, 1024);
+    let stats = &idx.blocks[0].column_stats;
+    assert_eq!((stats[1].min, stats[1].max), (7.0, 9.0));
+    let above = BlockPredicate::GreaterThan {
+        column_idx: 2,
+        threshold: 100.0,
+    };
+    assert_eq!(idx.filter_blocks(i64::MIN, i64::MAX, &[above]).len(), 1);
 }

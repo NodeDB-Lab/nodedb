@@ -83,7 +83,7 @@ fn drain_front_keeps_the_later_rows() {
     assert_eq!(ids, vec![2, 3]);
     let rest = mt.drain();
     assert_eq!(rest.columns[0].len(), 6);
-    assert_eq!(rest.columns[0].as_timestamps()[0], 1004);
+    assert_eq!(rest.columns[0].as_timestamps().values()[0], 1004);
     assert_eq!(rest.series_row_counts.get(&2), Some(&2));
     assert_eq!(rest.series_row_counts.get(&3), Some(&4));
 

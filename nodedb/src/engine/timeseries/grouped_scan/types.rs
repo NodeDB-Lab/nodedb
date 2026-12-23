@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use super::super::columnar_agg::AggAccum;
-use super::super::columnar_memtable::{ColumnData, ColumnType, NULL_SYMBOL_ID};
+use super::super::columnar_memtable::{ColumnData, ColumnType};
 use super::group_key::GroupKey;
 
 /// Result of a grouped aggregation across one or more sources.
@@ -57,8 +57,8 @@ pub(super) struct ResolvedSchema {
     pub group_cols: Vec<(usize, ColumnType)>,
     pub agg_cols: Vec<AggColInfo>,
     pub ts_idx: usize,
-    /// The representative value of each code of an interned DECIMAL or UUID
-    /// GROUP BY column, keyed by GROUP BY position
+    /// The representative value of each code of an interned GROUP BY column,
+    /// keyed by GROUP BY position
     /// ([`super::exact_keys`]).
     pub group_reps: HashMap<usize, ColumnData>,
 }
@@ -69,24 +69,6 @@ pub(super) enum AggColInfo {
     CountField(usize),
     Numeric(usize),
     Skip,
-}
-
-/// Whether row `row_idx` of `column` holds SQL NULL: NaN for a float, the
-/// NULL symbol id for a symbol, the empty cell of a decimal, UUID or
-/// boolean. Integer and time cells are never NULL.
-#[inline]
-fn cell_is_null(column: Option<&ColumnData>, row_idx: usize) -> bool {
-    match column {
-        Some(ColumnData::Float64(v)) => v.get(row_idx).is_none_or(|f| f.is_nan()),
-        Some(ColumnData::Symbol(ids)) | Some(ColumnData::DictEncoded { ids, .. }) => {
-            ids.get(row_idx).is_none_or(|id| *id == NULL_SYMBOL_ID)
-        }
-        Some(ColumnData::Int64(_)) | Some(ColumnData::Timestamp(_)) => false,
-        Some(ColumnData::Decimal(v)) => v.get(row_idx).is_none_or(Option::is_none),
-        Some(ColumnData::Uuid(v)) => v.get(row_idx).is_none_or(Option::is_none),
-        Some(ColumnData::Bool(v)) => v.get(row_idx).is_none_or(Option::is_none),
-        None => true,
-    }
 }
 
 /// Resolve the column indices an aggregate pass needs.
@@ -166,22 +148,25 @@ pub(super) fn accumulate_row(
         match info {
             AggColInfo::CountStar => accums[agg_idx].feed_count_only(),
             AggColInfo::CountField(col_idx) => {
-                if !cell_is_null(columns[*col_idx], row_idx) {
+                if columns[*col_idx].is_some_and(|column| !column.is_null(row_idx)) {
                     accums[agg_idx].feed_count_only();
                 }
             }
             AggColInfo::Numeric(col_idx) => {
-                // An integer cell feeds exactly: no rounding through `f64`.
-                // A NULL float (NaN) feeds nothing, as SQL aggregates skip
-                // NULL inputs.
+                // An integer or decimal cell feeds exactly: no rounding
+                // through `f64`. A NULL cell feeds nothing, as SQL aggregates
+                // skip NULL inputs. A stored NaN is a value and feeds.
                 match columns[*col_idx] {
-                    Some(ColumnData::Float64(v)) if !v[row_idx].is_nan() => {
-                        accums[agg_idx].feed(v[row_idx])
+                    Some(ColumnData::Float64(v)) => {
+                        if let Some(x) = v.get(row_idx).flatten() {
+                            accums[agg_idx].feed(x);
+                        }
                     }
                     Some(ColumnData::Int64(v)) | Some(ColumnData::Timestamp(v)) => {
-                        accums[agg_idx].feed_int(v[row_idx])
+                        if let Some(x) = v.get(row_idx).flatten() {
+                            accums[agg_idx].feed_int(x);
+                        }
                     }
-                    // A decimal cell feeds exactly. A NULL cell feeds nothing.
                     Some(ColumnData::Decimal(v)) => {
                         if let Some(d) = v[row_idx] {
                             accums[agg_idx].feed_decimal(d);

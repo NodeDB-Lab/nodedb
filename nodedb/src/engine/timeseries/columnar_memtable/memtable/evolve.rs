@@ -9,17 +9,16 @@ use super::table::ColumnarMemtable;
 
 impl ColumnarMemtable {
     /// Add a new column to the memtable schema, backfilling existing rows
-    /// with NULL-equivalent values.
+    /// with NULL.
     ///
     /// Used for ILP schema evolution: when a new field appears in a later
     /// batch, the column is added and old rows get its NULL cell
-    /// ([`ColumnData::nulls`]).
+    /// ([`ColumnData::absent`]).
     pub fn add_column(&mut self, name: String, col_type: ColumnType) {
+        let col = ColumnData::absent(&name, col_type, self.row_count as usize);
         if !self.schema.evolve(name, col_type) {
             return;
         }
-        let existing_rows = self.row_count as usize;
-        let col = ColumnData::nulls(col_type, existing_rows);
         let idx = self.columns.len();
         self.columns.push(col);
         if col_type.is_dictionary() {

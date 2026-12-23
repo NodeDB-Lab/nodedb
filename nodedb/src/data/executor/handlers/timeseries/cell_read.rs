@@ -4,9 +4,8 @@
 //!
 //! A column whose stored data does not match its declared type, a row past
 //! the end of its column, and a symbol id its dictionary does not hold are
-//! all errors. None of them reads as NULL. A NULL float is stored as NaN, a
-//! NULL symbol as [`NULL_SYMBOL_ID`], and a NULL decimal, UUID or boolean as
-//! its empty cell.
+//! all errors. None of them reads as NULL. Only a cell stored NULL does: a
+//! stored `0`, 1970-01-01 or NaN reads as that value.
 
 use nodedb_types::timeseries::SymbolDictionary;
 
@@ -67,20 +66,17 @@ pub(in crate::data::executor) fn read_ts_cell<'a>(
     };
     match (declared, data) {
         (ColumnType::Timestamp(kind), ColumnData::Timestamp(v)) => {
-            let millis = *v.get(row).ok_or_else(out_of_range)?;
-            Ok(TsCell::Time(kind, millis))
+            let cell = v.get(row).ok_or_else(out_of_range)?;
+            Ok(cell.map_or(TsCell::Null, |millis| TsCell::Time(kind, millis)))
         }
-        (ColumnType::Float64, ColumnData::Float64(v)) => {
-            let f = *v.get(row).ok_or_else(out_of_range)?;
-            Ok(if f.is_nan() {
-                TsCell::Null
-            } else {
-                TsCell::Float(f)
-            })
-        }
-        (ColumnType::Int64, ColumnData::Int64(v)) => {
-            Ok(TsCell::Int(*v.get(row).ok_or_else(out_of_range)?))
-        }
+        (ColumnType::Float64, ColumnData::Float64(v)) => Ok(v
+            .get(row)
+            .ok_or_else(out_of_range)?
+            .map_or(TsCell::Null, TsCell::Float)),
+        (ColumnType::Int64, ColumnData::Int64(v)) => Ok(v
+            .get(row)
+            .ok_or_else(out_of_range)?
+            .map_or(TsCell::Null, TsCell::Int)),
         (ColumnType::Symbol | ColumnType::Text, ColumnData::Symbol(ids)) => {
             let id = *ids.get(row).ok_or_else(out_of_range)?;
             if id == NULL_SYMBOL_ID {

@@ -27,14 +27,14 @@ fn null_and_empty_symbols_differ() {
 }
 
 #[test]
-fn an_absent_column_and_a_nan_are_null() {
+fn an_absent_column_is_null_and_a_stored_nan_is_a_key() {
     assert_eq!(
         key_cell(ColumnType::Int64, 0, false, None, None),
         GroupCell::Null
     );
     assert_eq!(
         key_cell(ColumnType::Float64, f64::NAN.to_bits(), true, None, None),
-        GroupCell::Null
+        GroupCell::Float(f64::NAN.to_bits())
     );
     assert_eq!(
         key_cell(ColumnType::Int64, (-1i64) as u64, true, None, None),

@@ -22,9 +22,7 @@ use crate::data::executor::handlers::timeseries::partition_read::partition_corru
 use crate::engine::timeseries::columnar_memtable::{ColumnData, ColumnType, ColumnarMemtable};
 use crate::engine::timeseries::row_cells::uuid_value;
 
-use super::row_emit::{
-    emit_memtable_row, emit_partition_row, extract_timestamp, render_system_time, row_admitted,
-};
+use super::row_emit::{emit_memtable_row, emit_partition_row, render_system_time, row_admitted};
 
 /// The read path the corruption report names.
 const SITE: &str = "timeseries_raw_scan";
@@ -65,10 +63,6 @@ pub(in crate::data::executor) trait TsRowForm: Sized {
     /// `_ts_series` ([`render_system_time`]).
     fn render_system_time(&mut self);
 
-    /// The key rows of several partitions merge on: the first time-shaped
-    /// field ([`extract_timestamp`]).
-    fn sort_timestamp(&self) -> i64;
-
     /// The bytes the row charges to the scan byte budget: its encoded size.
     fn budget_bytes(&self) -> crate::Result<usize>;
 }
@@ -103,10 +97,6 @@ impl TsRowForm for rmpv::Value {
 
     fn render_system_time(&mut self) {
         render_system_time(self);
-    }
-
-    fn sort_timestamp(&self) -> i64 {
-        extract_timestamp(self)
     }
 
     fn budget_bytes(&self) -> crate::Result<usize> {
@@ -146,8 +136,8 @@ impl TypedTsRow {
 
 /// The typed value of one timeseries cell of column `column`.
 ///
-/// A NaN float is stored NULL and reads [`TsCell::Null`]. A time cell takes
-/// its column's kind: an instant column reads a typed instant, a `Millis`
+/// Only a cell stored NULL reads NULL; a NaN float is a value. A time cell
+/// takes its column's kind: an instant column reads a typed instant, a `Millis`
 /// column the integer stored.
 fn typed_cell(cell: TsCell<'_>, column: &str) -> crate::Result<Value> {
     Ok(match cell {
@@ -243,17 +233,6 @@ impl TsRowForm for TypedTsRow {
                 *value = Value::Integer(nodedb_types::ordinal_to_ms(*ordinal));
             }
         }
-    }
-
-    fn sort_timestamp(&self) -> i64 {
-        self.0
-            .iter()
-            .find_map(|(_, value)| match value {
-                Value::Integer(n) => Some(*n),
-                Value::DateTime(dt) | Value::NaiveDateTime(dt) => Some(dt.micros),
-                _ => None,
-            })
-            .unwrap_or(0)
     }
 
     fn budget_bytes(&self) -> crate::Result<usize> {

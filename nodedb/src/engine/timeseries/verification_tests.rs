@@ -238,7 +238,7 @@ fn schema_add_drop_column_cross_partition() {
         .unwrap();
 
     // A V1 partition read after "mem" was added holds it as the added
-    // column's fill: NaN, the float NULL, without a DEFAULT.
+    // column's fill: NULL, without a DEFAULT.
     let mut v1_schema =
         ColumnarSegmentReader::read_schema(&tmp.path().join("ts-v1"), None).unwrap();
     let mut v1_data = vec![
@@ -278,7 +278,7 @@ fn schema_add_drop_column_cross_partition() {
     assert_eq!(v1_schema.columns.len(), schema_v2.columns.len());
     let mem_vals = v1_data[2].as_ref().unwrap().as_f64();
     assert_eq!(mem_vals.len(), 10);
-    assert!(mem_vals[0].is_nan());
+    assert!(mem_vals.iter().all(|cell| cell.is_none()));
 
     // V2 partition has real "mem" values.
     let v2_mem = ColumnarSegmentReader::read_column(
@@ -288,7 +288,7 @@ fn schema_add_drop_column_cross_partition() {
         None,
     )
     .unwrap();
-    assert!((v2_mem.as_f64()[0] - 1024.0).abs() < f64::EPSILON);
+    assert!((v2_mem.as_f64().values()[0] - 1024.0).abs() < f64::EPSILON);
 }
 
 // ── Symbol dictionary cardinality breaker ────────────────────────

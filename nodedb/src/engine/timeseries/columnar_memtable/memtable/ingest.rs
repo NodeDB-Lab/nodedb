@@ -49,7 +49,7 @@ impl ColumnarMemtable {
             match (val, col_type) {
                 (ColumnValue::Timestamp(t), ColumnType::Timestamp(_)) => {
                     if let ColumnData::Timestamp(ref mut v) = self.columns[i] {
-                        v.push(*t);
+                        v.push(Some(*t));
                     }
                     // Partition bounds follow the designated time column only.
                     if i == self.schema.timestamp_idx {
@@ -59,7 +59,7 @@ impl ColumnarMemtable {
                 }
                 (ColumnValue::Float64(f), ColumnType::Float64) => {
                     if let ColumnData::Float64(ref mut v) = self.columns[i] {
-                        v.push(*f);
+                        v.push(Some(*f));
                     }
                     row_bytes += 8;
                 }
@@ -69,13 +69,13 @@ impl ColumnarMemtable {
                     if col_name.as_str() == nodedb_types::columnar::schema::TS_SERIES =>
                 {
                     if let ColumnData::Int64(ref mut v) = self.columns[i] {
-                        v.push(i64::from_ne_bytes(series_id.to_ne_bytes()));
+                        v.push(Some(i64::from_ne_bytes(series_id.to_ne_bytes())));
                     }
                     row_bytes += 8;
                 }
                 (ColumnValue::Int64(n), ColumnType::Int64) => {
                     if let ColumnData::Int64(ref mut v) = self.columns[i] {
-                        v.push(*n);
+                        v.push(Some(*n));
                     }
                     row_bytes += 8;
                 }
@@ -130,11 +130,30 @@ impl ColumnarMemtable {
                     }
                     row_bytes += 4;
                 }
+                // Every row has a time: only the designated time column
+                // refuses NULL.
+                (ColumnValue::Null, ColumnType::Timestamp(_)) if i == self.schema.timestamp_idx => {
+                    self.rollback_partial_row(i);
+                    return Err(crate::Error::BadRequest {
+                        detail: format!(
+                            "time column '{col_name}' got NULL; give the row a time value"
+                        ),
+                    });
+                }
+                // A NULL number cell holds its value slot and a NULL flag.
+                (ColumnValue::Null, ColumnType::Timestamp(_) | ColumnType::Int64) => {
+                    if let ColumnData::Timestamp(ref mut v) | ColumnData::Int64(ref mut v) =
+                        self.columns[i]
+                    {
+                        v.push(None);
+                    }
+                    row_bytes += 9;
+                }
                 (ColumnValue::Null, ColumnType::Float64) => {
                     if let ColumnData::Float64(ref mut v) = self.columns[i] {
-                        v.push(f64::NAN);
+                        v.push(None);
                     }
-                    row_bytes += 8;
+                    row_bytes += 9;
                 }
                 (ColumnValue::Decimal(bytes), ColumnType::Decimal(_)) => {
                     if let ColumnData::Decimal(ref mut v) = self.columns[i] {

@@ -81,12 +81,11 @@ impl ColumnPartial {
         );
     }
 
-    /// Add one float cell at timestamp `ts`. A NaN cell is how a timeseries
-    /// column stores NULL, so it feeds no part of the state.
+    /// Add one non-null float cell at timestamp `ts`. A NaN is a value: SUM
+    /// and AVG over it are NaN, it sorts above every number, and every NaN
+    /// hashes as one value.
     pub fn add_float(&mut self, ts: i64, v: f64) {
-        if v.is_nan() {
-            return;
-        }
+        let v = if v.is_nan() { f64::NAN } else { v };
         self.sum.add_f64(v);
         self.add_cell(
             ts,

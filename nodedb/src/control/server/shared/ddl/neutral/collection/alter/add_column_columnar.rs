@@ -14,8 +14,7 @@
 //! node.
 //!
 //! Every check the register on each core runs on the added column runs here
-//! first, before the catalog entry commits: the backfill fits the stored
-//! type, and a timeseries type with no NULL cell takes a DEFAULT.
+//! first, before the catalog entry commits: the backfill fits the stored type.
 
 use nodedb_types::ColumnarProfile;
 use nodedb_types::columnar::ColumnDef;
@@ -29,7 +28,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
 use crate::engine::timeseries::declared_type::declares_symbol;
-use crate::engine::timeseries::schema_evolution::{added_ts_column, holds_null};
+use crate::engine::timeseries::schema_evolution::added_ts_column;
 
 use super::added_backfill::{encode_backfill, evaluate_backfill};
 use super::strict_schema::add_field;
@@ -113,37 +112,25 @@ fn refuse_backfilled(
 
 /// Check the added timeseries column `name` the way each core's register
 /// types it: by its declared type, with `backfill` as every older row's cell.
-///
-/// - A type whose storage has no NULL cell, an integer or a time column,
-///   reads 0 in every older row without a DEFAULT. That is a wrong value, so
-///   the column must take a DEFAULT: SQLSTATE `0A000`.
-/// - A backfill the storage type does not hold: SQLSTATE `42804`.
+/// Without one, every older row reads NULL. A backfill the storage type does
+/// not hold is SQLSTATE `42804`.
 fn check_timeseries_column(
     name: &str,
     declared_type: &str,
     backfill: Option<&nodedb_types::Value>,
 ) -> Result<(), DdlError> {
     let null = nodedb_types::Value::Null;
-    let added = added_ts_column(name, declared_type, backfill.unwrap_or(&null)).map_err(|e| {
-        err(
-            "42804",
-            format!(
-                "ALTER ADD COLUMN '{name}': the DEFAULT does not fit the timeseries storage of \
-                 type {declared_type}: {e}"
-            ),
-        )
-    })?;
-    if backfill.is_none() && !holds_null(added.col_type) {
-        return Err(err(
-            "0A000",
-            format!(
-                "ALTER ADD COLUMN '{name}': a timeseries column of type {declared_type} stores \
-                 no NULL, so the rows stored before it need a value; add the column with a \
-                 DEFAULT"
-            ),
-        ));
-    }
-    Ok(())
+    added_ts_column(name, declared_type, backfill.unwrap_or(&null))
+        .map(|_| ())
+        .map_err(|e| {
+            err(
+                "42804",
+                format!(
+                    "ALTER ADD COLUMN '{name}': the DEFAULT does not fit the timeseries storage \
+                     of type {declared_type}: {e}"
+                ),
+            )
+        })
 }
 
 /// Refuse a column no ALTER can add to `coll`, with the SQLSTATE each case

@@ -9,12 +9,14 @@ use nodedb_types::timeseries::{PartitionMeta, SymbolDictionary};
 use nodedb_wal::crypto::WalEncryptionKey;
 
 use super::super::columnar_memtable::{ColumnData, ColumnType, ColumnarSchema};
-use super::codec::decode_column;
+use super::super::sparse_index::DEFAULT_BLOCK_SIZE;
+use super::codec::{cells, decode_column};
 use super::encrypt::{decrypt_file, is_encrypted};
 use super::error::SegmentError;
 use super::file_names::{column_file_name, symbol_file_name};
 use super::mmap::{BackingStore, ColumnMmap, advise_sequential};
 use super::schema::{SchemaJson, schema_from_parsed};
+use super::validity;
 
 /// Reads columnar data from a partition directory.
 pub struct ColumnarSegmentReader;
@@ -206,7 +208,9 @@ impl ColumnarSegmentReader {
         decrypt_segment_file(kek, &raw)
     }
 
-    /// Decode specific FastLanes blocks from a column.
+    /// Decode specific FastLanes blocks from a column, with the NULL flags of
+    /// their rows. A FastLanes block and a sparse index block hold the same
+    /// [`DEFAULT_BLOCK_SIZE`] rows.
     pub fn read_column_blocks(
         partition_dir: &Path,
         col_name: &str,
@@ -235,14 +239,18 @@ impl ColumnarSegmentReader {
             return Ok((data, vec![(0, total)]));
         }
 
-        let fastlanes_bytes = if codec == ResolvedColumnCodec::FastLanesLz4 {
-            nodedb_codec::decode_bytes_pipeline(&raw, ColumnCodec::Lz4)
-                .map_err(|e| SegmentError::Io(format!("lz4 decode: {e}")))?
+        // A number or time file carries its NULL flags in front of its blocks.
+        let (flags, body) = if col_type.is_dictionary() {
+            (None, raw.as_slice())
         } else {
-            raw
+            let (flags, body) = validity::split(&raw)?;
+            (Some(flags), body)
         };
+        let fastlanes_bytes = nodedb_codec::decode_bytes_pipeline(body, ColumnCodec::Lz4)
+            .map_err(|e| SegmentError::Io(format!("lz4 decode: {e}")))?;
 
         let mut all_values = Vec::new();
+        let mut valid: Option<Vec<bool>> = None;
         let mut ranges = Vec::new();
         let mut iter = nodedb_codec::fastlanes::BlockIterator::new(&fastlanes_bytes)
             .map_err(|e| SegmentError::Io(format!("block iter: {e}")))?;
@@ -274,20 +282,26 @@ impl ColumnarSegmentReader {
                 }
                 None => break,
             }
+            let first_row = target * DEFAULT_BLOCK_SIZE;
+            let rows = first_row..first_row + (all_values.len() - start);
+            if let Some(block_flags) = flags.as_ref().map(|f| f.flags(rows)).transpose()?.flatten()
+            {
+                valid.get_or_insert_default().extend(block_flags);
+            }
             ranges.push((start, all_values.len()));
             current_block += 1;
             bi_pos += 1;
         }
 
         let data = match col_type {
-            ColumnType::Timestamp(_) => ColumnData::Timestamp(all_values),
-            ColumnType::Int64 => ColumnData::Int64(all_values),
+            ColumnType::Timestamp(_) => ColumnData::Timestamp(cells(all_values, valid)?),
+            ColumnType::Int64 => ColumnData::Int64(cells(all_values, valid)?),
             ColumnType::Float64 => {
                 let f64_vals: Vec<f64> = all_values
                     .iter()
                     .map(|&v| f64::from_bits(v as u64))
                     .collect();
-                ColumnData::Float64(f64_vals)
+                ColumnData::Float64(cells(f64_vals, valid)?)
             }
             ColumnType::Symbol | ColumnType::Text => {
                 let u32_vals: Vec<u32> = all_values.iter().map(|&v| v as u32).collect();
@@ -429,6 +443,8 @@ impl ColumnarSegmentReader {
     ) -> Result<bool, SegmentError> {
         let meta = Self::read_meta(partition_dir, kek)?;
         match meta.column_stats.get(col_name) {
+            // Every cell is NULL: no comparison is true.
+            Some(stats) if stats.count == 0 => Ok(false),
             Some(stats) => {
                 let block_stats = super::super::sparse_index::BlockColumnStats {
                     min: stats.min.unwrap_or(f64::NEG_INFINITY),

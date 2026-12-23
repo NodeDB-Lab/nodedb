@@ -123,7 +123,10 @@ fn a_dictionary_encoded_column_for_a_symbol_schema_type_is_refused() {
         ],
         timestamp_idx: 0,
         columns: vec![
-            ColumnSnapshot::Timestamp(vec![1000, 2000, 3000]),
+            ColumnSnapshot::Timestamp {
+                values: vec![1000, 2000, 3000],
+                valid: None,
+            },
             ColumnSnapshot::DictEncoded {
                 ids: vec![0, 1, 0],
                 dictionary: vec!["alpha".to_string(), "beta".to_string()],
@@ -154,9 +157,15 @@ fn a_column_whose_encoding_matches_its_schema_type_is_accepted() {
         ],
         timestamp_idx: 0,
         columns: vec![
-            ColumnSnapshot::Timestamp(vec![1000, 2000]),
+            ColumnSnapshot::Timestamp {
+                values: vec![1000, 2000],
+                valid: None,
+            },
             ColumnSnapshot::Symbol(vec![0, 1]),
-            ColumnSnapshot::Float64(vec![1.0, 2.0]),
+            ColumnSnapshot::Float64 {
+                values: vec![1.0, 2.0],
+                valid: None,
+            },
         ],
         symbol_dicts: vec![],
         series_row_counts: vec![],
@@ -180,8 +189,14 @@ fn snapshot_from_invalid_column_lengths_returns_error() {
         ],
         timestamp_idx: 0,
         columns: vec![
-            ColumnSnapshot::Timestamp(vec![1000, 2000]),  // 2 rows
-            ColumnSnapshot::Float64(vec![1.0, 2.0, 3.0]), // 3 rows — mismatch
+            ColumnSnapshot::Timestamp {
+                values: vec![1000, 2000],
+                valid: None,
+            }, // 2 rows
+            ColumnSnapshot::Float64 {
+                values: vec![1.0, 2.0, 3.0],
+                valid: None,
+            }, // 3 rows — mismatch
         ],
         symbol_dicts: vec![],
         series_row_counts: vec![],
@@ -194,4 +209,47 @@ fn snapshot_from_invalid_column_lengths_returns_error() {
         matches!(result, Err(crate::Error::BadRequest { .. })),
         "expected BadRequest error on length mismatch"
     );
+}
+
+/// A NULL number and a NULL time cell stay NULL through a snapshot, and a
+/// stored `0` stays a value. Rejects `Some(0)` for the NULL cells.
+///
+/// Mutation: export `valid: None` from `ColumnData::Int64`.
+#[test]
+fn null_number_cells_survive_a_snapshot() {
+    let kind = TimeKind::Millis;
+    let schema = ColumnarSchema {
+        columns: vec![
+            ("ts".into(), ColumnType::Timestamp(kind)),
+            ("n".into(), ColumnType::Int64),
+            ("at".into(), ColumnType::Timestamp(kind)),
+            ("f".into(), ColumnType::Float64),
+        ],
+        timestamp_idx: 0,
+        codecs: vec![nodedb_codec::ColumnCodec::Auto; 4],
+    };
+    let mut mt = ColumnarMemtable::new(schema, default_config());
+    let null = ColumnValue::Null;
+    mt.ingest_row(
+        1,
+        &[ColumnValue::Timestamp(1), null.clone(), null.clone(), null],
+    )
+    .expect("a row of NULL cells");
+    mt.ingest_row(
+        1,
+        &[
+            ColumnValue::Timestamp(2),
+            ColumnValue::Int64(0),
+            ColumnValue::Timestamp(0),
+            ColumnValue::Float64(0.0),
+        ],
+    )
+    .expect("a row of zeros");
+    let bytes = zerompk::to_msgpack_vec(&mt.export_snapshot()).expect("serialize");
+    let snap: MemtableSnapshot = zerompk::from_msgpack(&bytes).expect("deserialize");
+    let back = ColumnarMemtable::from_snapshot(snap, default_config()).expect("from_snapshot");
+    for column in 1..4 {
+        assert!(back.column(column).is_null(0), "column {column} row 0");
+        assert!(!back.column(column).is_null(1), "column {column} row 1");
+    }
 }

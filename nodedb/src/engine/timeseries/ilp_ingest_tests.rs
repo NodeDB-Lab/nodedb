@@ -159,7 +159,7 @@ fn bitemporal_ingest_stamps_reserved_columns() {
                 .map(|&c| {
                     let col = mt.column(c);
                     if let ColumnData::Int64(vals) = col {
-                        vals[r]
+                        vals.values()[r]
                     } else {
                         panic!("expected Int64 column at idx {c}")
                     }
@@ -223,7 +223,7 @@ fn timestamp_ns_to_ms_conversion() {
     let mut catalog = SeriesCatalog::new();
     ingest_batch(&mut mt, DatabaseId::DEFAULT, &lines, &mut catalog, 0);
 
-    let ts = mt.column(0).as_timestamps()[0];
+    let ts = mt.column(0).as_timestamps().values()[0];
     assert_eq!(ts, 1_704_067_200_000); // ms
 }
 
@@ -244,7 +244,7 @@ fn missing_timestamp_uses_default() {
         default_ts,
     );
 
-    let ts = mt.column(0).as_timestamps()[0];
+    let ts = mt.column(0).as_timestamps().values()[0];
     assert_eq!(ts, 9999);
 }
 
@@ -405,4 +405,73 @@ fn an_unnamed_symbol_is_null_and_an_empty_one_is_a_value() {
         ColumnValue::Symbol(String::new()),
         "'' is a value"
     );
+}
+
+fn typed_schema() -> super::super::columnar_memtable::ColumnarSchema {
+    let millis = ColumnType::Timestamp(TimeKind::Millis);
+    super::super::columnar_memtable::ColumnarSchema {
+        columns: vec![
+            ("timestamp".into(), millis),
+            ("n".into(), ColumnType::Int64),
+            ("f".into(), ColumnType::Float64),
+            ("at".into(), millis),
+            ("_ts_system".into(), ColumnType::Int64),
+        ],
+        timestamp_idx: 0,
+        codecs: Vec::new(),
+    }
+}
+
+/// A number or time column the line does not name is NULL, and a `0` the line
+/// names is a value. Rejects `Int64(0)`, `Float64(NaN)` and `Timestamp(0)` for
+/// the unnamed columns. An engine column with no stamp holds `0`.
+///
+/// Mutation: end `find_field_i64` with `.unwrap_or(0)` in `line_row`.
+#[test]
+fn an_unnamed_number_column_is_null_and_a_named_zero_is_a_value() {
+    let schema = typed_schema();
+    let parsed = parse_batch("cpu other=1i 1000000000\ncpu n=0i,f=0,at=0i 2000000000")
+        .expect("parse")
+        .into_lines();
+    let (_, unnamed) = line_row(&schema, &parsed[0], 0, None).expect("row");
+    assert_eq!(
+        unnamed[1..],
+        [
+            ColumnValue::Null,
+            ColumnValue::Null,
+            ColumnValue::Null,
+            ColumnValue::Int64(0)
+        ]
+    );
+    let (_, zeros) = line_row(&schema, &parsed[1], 0, None).expect("row");
+    assert_eq!(
+        zeros[1..4],
+        [
+            ColumnValue::Int64(0),
+            ColumnValue::Float64(0.0),
+            ColumnValue::Timestamp(0)
+        ]
+    );
+}
+
+/// A time column refuses a boolean, a tag, and a string that is no datetime.
+/// Rejects a stored cell: neither NULL nor 1970-01-01 is what the line says.
+///
+/// Mutation: answer `true` for `ColumnType::Timestamp` in
+/// `line_type_conflict`.
+#[test]
+fn a_field_that_is_no_time_conflicts_with_a_time_column() {
+    let schema = typed_schema();
+    let parsed = parse_batch(
+        "cpu at=t 1000000000\ncpu at=\"soon\" 1000000000\ncpu at=\"2026-01-02T03:04:05Z\" 1000000000",
+    )
+    .expect("parse")
+    .into_lines();
+    assert!(line_type_conflict(&schema, &parsed[0]).is_some());
+    assert!(line_type_conflict(&schema, &parsed[1]).is_some());
+    let tagged = parse_batch("cpu,at=5 n=1i 1000000000")
+        .expect("parse")
+        .into_lines();
+    assert!(line_type_conflict(&schema, &tagged[0]).is_some());
+    assert_eq!(line_type_conflict(&schema, &parsed[2]), None);
 }

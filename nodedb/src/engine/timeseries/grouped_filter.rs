@@ -11,7 +11,8 @@ use nodedb_query::scan_filter::FilterOp;
 use nodedb_query::simd_filter::{self, FilterSimdRuntime};
 use nodedb_types::Value;
 
-use super::columnar_memtable::{ColumnData, ColumnType, NULL_SYMBOL_ID};
+use super::columnar_memtable::{ColumnData, ColumnType};
+use super::known_mask::known_mask;
 use super::row_cells::{bool_value, decimal_value, uuid_value};
 use crate::bridge::scan_filter::ScanFilter;
 
@@ -320,7 +321,7 @@ fn eval_single_truth_mask<'a>(
                 .value
                 .as_f64()
                 .ok_or(UnsupportedPredicate::new(f, "literal is not a float"))?;
-            let vals = col_data.as_f64();
+            let vals = col_data.as_f64().values();
             let slice = &vals[..row_count.min(vals.len())];
             match f.op {
                 FilterOp::Gt => (rt.gt_f64)(slice, fv),
@@ -346,13 +347,13 @@ fn eval_single_truth_mask<'a>(
                 .value
                 .as_i64()
                 .ok_or(UnsupportedPredicate::new(f, "literal is not an integer"))?;
-            i64_column_mask(rt, f, col_data.as_i64(), fv, row_count)?
+            i64_column_mask(rt, f, col_data.as_i64().values(), fv, row_count)?
         }
         ColumnType::Timestamp(kind) => {
             let fv = kind
                 .literal_ms(&f.value)
                 .ok_or(UnsupportedPredicate::new(f, "literal is not an instant"))?;
-            i64_column_mask(rt, f, col_data.as_timestamps(), fv, row_count)?
+            i64_column_mask(rt, f, col_data.as_timestamps().values(), fv, row_count)?
         }
         ColumnType::Symbol | ColumnType::Text => {
             let filter_str = f
@@ -419,43 +420,6 @@ pub fn apply_sparse_skip(
             }
         }
     }
-}
-
-/// Bitmask of rows whose cell in `col_data` is non-NULL (`known`), shared
-/// across columnar and timeseries vectorized filter paths.
-pub(crate) fn known_mask(
-    rt: &FilterSimdRuntime,
-    col_data: &ColumnData,
-    row_count: usize,
-) -> Vec<u64> {
-    match col_data {
-        ColumnData::Symbol(ids) => (rt.ne_u32)(&ids[..row_count.min(ids.len())], NULL_SYMBOL_ID),
-        ColumnData::Float64(vals) => {
-            (rt.gte_f64)(&vals[..row_count.min(vals.len())], f64::NEG_INFINITY)
-        }
-        ColumnData::DictEncoded { valid, .. } => dict_valid_mask(valid, row_count),
-        ColumnData::Int64(_) | ColumnData::Timestamp(_) => simd_filter::bitmask_all(row_count),
-        ColumnData::Decimal(_) | ColumnData::Uuid(_) | ColumnData::Bool(_) => {
-            let mut known = vec![0u64; simd_filter::words_for(row_count)];
-            for row in 0..row_count.min(col_data.len()) {
-                if !matches!(typed_cell(col_data, row), Value::Null) {
-                    known[row / 64] |= 1u64 << (row % 64);
-                }
-            }
-            known
-        }
-    }
-}
-
-/// Pack a `&[bool]` dictionary validity slice into a `u64` bitmask.
-pub(crate) fn dict_valid_mask(valid: &[bool], row_count: usize) -> Vec<u64> {
-    let mut known = vec![0u64; simd_filter::words_for(row_count)];
-    for (row, &ok) in valid.iter().take(row_count).enumerate() {
-        if ok {
-            known[row / 64] |= 1u64 << (row % 64);
-        }
-    }
-    known
 }
 
 fn typed_cell(col_data: &ColumnData, row: usize) -> Value {

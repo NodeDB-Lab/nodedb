@@ -2,8 +2,9 @@ use nodedb_types::timeseries::{PartitionMeta, PartitionState};
 use tempfile::TempDir;
 
 use super::super::super::columnar_memtable::{
-    ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, TimeKind,
+    ColumnValue, ColumnarDrainResult, ColumnarMemtable, ColumnarMemtableConfig, TimeKind,
 };
+use super::super::super::sparse_index::BlockPredicate;
 use super::super::test_partition::write_ramp_partition;
 use super::super::writer::ColumnarSegmentWriter;
 use super::*;
@@ -453,4 +454,123 @@ fn mmap_integer_parsers_accept_unaligned_little_endian_subslices() {
 fn mmap_integer_parsers_reject_partial_little_endian_words() {
     assert!(ColumnarSegmentReader::mmap_as_i64(&[0; 7]).is_err());
     assert!(ColumnarSegmentReader::mmap_as_u32(&[0; 3]).is_err());
+}
+
+/// A column of 3 blocks: row `i` holds `i`, and every third row is NULL.
+fn drain_with_nulls(rows: i64) -> ColumnarDrainResult {
+    let schema = ColumnarSchema {
+        columns: vec![
+            ("timestamp".into(), MILLIS),
+            ("n".into(), ColumnType::Int64),
+            ("f".into(), ColumnType::Float64),
+            ("at".into(), MILLIS),
+            ("all_null".into(), ColumnType::Int64),
+        ],
+        timestamp_idx: 0,
+        codecs: vec![ColumnCodec::Auto; 5],
+    };
+    let mut mt = ColumnarMemtable::new(schema, test_config());
+    for i in 0..rows {
+        let or_null = |value: ColumnValue| if i % 3 == 0 { ColumnValue::Null } else { value };
+        mt.ingest_row(
+            1,
+            &[
+                ColumnValue::Timestamp(1_000 + i),
+                or_null(ColumnValue::Int64(i)),
+                or_null(ColumnValue::Float64(i as f64)),
+                or_null(ColumnValue::Timestamp(i)),
+                ColumnValue::Null,
+            ],
+        )
+        .expect("row");
+    }
+    mt.drain()
+}
+
+/// A flushed number, float and time column reads each NULL cell back NULL,
+/// whole and block by block, with and without the segment key. Rejects
+/// `Some(0)`, the raw value under a NULL cell.
+///
+/// Mutation: write `validity::frame(None, ..)` in `encode_column`.
+#[test]
+fn null_cells_survive_a_partition_file() {
+    const ROWS: i64 = 2_500;
+    for kek in [None, Some(test_kek())] {
+        let tmp = TempDir::new().unwrap();
+        ColumnarSegmentWriter::new(tmp.path())
+            .write_partition("nulls", &drain_with_nulls(ROWS).view(), 0, 1, kek.as_ref())
+            .unwrap();
+        let part = tmp.path().join("nulls");
+        for (name, ty) in [
+            ("n", ColumnType::Int64),
+            ("f", ColumnType::Float64),
+            ("at", MILLIS),
+        ] {
+            let whole = ColumnarSegmentReader::read_column(&part, name, ty, kek.as_ref()).unwrap();
+            assert_eq!(whole.len(), ROWS as usize);
+            for row in 0..whole.len() {
+                assert_eq!(whole.is_null(row), row % 3 == 0, "column {name} row {row}");
+            }
+        }
+    }
+}
+
+/// A read of chosen FastLanes blocks takes the NULL flags of those blocks.
+/// Rejects the flags of block 0 on the rows of block 1: row 1024 is present,
+/// since `1024 % 3 == 1`, and row 0 is NULL.
+///
+/// Mutation: read `flags` from row 0 for every block.
+#[test]
+fn a_block_read_takes_the_null_flags_of_its_rows() {
+    let tmp = TempDir::new().unwrap();
+    let mut drain = drain_with_nulls(2_500);
+    drain.schema.codecs[1] = ColumnCodec::FastLanesLz4;
+    ColumnarSegmentWriter::new(tmp.path())
+        .write_partition("blocks", &drain.view(), 0, 1, None)
+        .unwrap();
+    let (cells, ranges) = ColumnarSegmentReader::read_column_blocks(
+        &tmp.path().join("blocks"),
+        "n",
+        ColumnType::Int64,
+        None,
+        &[1],
+        None,
+    )
+    .unwrap();
+    assert_eq!(ranges, vec![(0, DEFAULT_BLOCK_SIZE)]);
+    for row in 0..cells.len() {
+        let stored = row + DEFAULT_BLOCK_SIZE;
+        let expected = (stored % 3 != 0).then_some(stored as i64);
+        assert_eq!(cells.as_i64().get(row), Some(expected), "row {stored}");
+    }
+}
+
+/// Partition statistics cover present cells alone. A column of only NULL has
+/// count 0 and matches no comparison. Rejects a minimum of 0, and a skipped
+/// count of 2500.
+///
+/// Mutation: build the statistics from `cells.values()`.
+#[test]
+fn partition_statistics_leave_null_cells_out() {
+    let tmp = TempDir::new().unwrap();
+    ColumnarSegmentWriter::new(tmp.path())
+        .write_partition("stats", &drain_with_nulls(2_500).view(), 0, 1, None)
+        .unwrap();
+    let part = tmp.path().join("stats");
+    let stats = |name: &str| {
+        ColumnarSegmentReader::metadata_column_stats(&part, name, None)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(stats("n").count, 1_666);
+    assert_eq!(stats("n").min, Some(1.0));
+    assert_eq!(stats("all_null").count, 0);
+    let above = BlockPredicate::GreaterThan {
+        column_idx: 4,
+        threshold: -1.0,
+    };
+    assert!(!ColumnarSegmentReader::metadata_might_match(&part, "all_null", &above, None).unwrap());
+    let index = ColumnarSegmentReader::read_sparse_index(&part, None).unwrap();
+    assert!(index.filter_blocks(i64::MIN, i64::MAX, &[above]).is_empty());
+    assert_eq!(index.filter_blocks(i64::MIN, i64::MAX, &[]).len(), 3);
 }

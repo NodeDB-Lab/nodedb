@@ -17,6 +17,10 @@
 //! ├── schema.json         # Column names, types, and codecs
 //! └── partition.meta      # PartitionMeta + per-column statistics (JSON)
 //! ```
+//!
+//! Every column keeps SQL NULL apart from every value: an integer, float or
+//! time file carries NULL flags (see `validity`), a `fixed_cells` file a
+//! presence byte per cell, and a dictionary file the NULL symbol id.
 
 pub mod encrypt;
 pub mod mmap;
@@ -30,6 +34,7 @@ mod schema;
 #[cfg(test)]
 pub(crate) mod test_partition;
 mod util;
+mod validity;
 mod writer;
 
 pub use error::SegmentError;

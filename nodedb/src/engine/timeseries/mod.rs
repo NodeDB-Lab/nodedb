@@ -24,6 +24,7 @@ pub mod ilp_schema;
 pub mod install_counts;
 pub mod install_outcome;
 pub mod interval_split;
+pub(crate) mod known_mask;
 pub mod last_value_cache;
 pub mod last_value_rebuild;
 pub mod merge;

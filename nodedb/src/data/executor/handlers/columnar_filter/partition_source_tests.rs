@@ -241,8 +241,8 @@ fn partition_columns_adapter() {
     let sym_ids: Vec<u32> = (0..10).map(|i| (i % 2) as u32).collect(); // alternating 0, 1
 
     let columns: Vec<Option<ColumnData>> = vec![
-        Some(ColumnData::Timestamp(ts)),
-        Some(ColumnData::Float64(vals)),
+        Some(ColumnData::Timestamp(ts.into())),
+        Some(ColumnData::Float64(vals.into())),
         Some(ColumnData::Symbol(sym_ids)),
     ];
 
@@ -292,10 +292,10 @@ fn a_row_past_a_short_integer_column_matches_no_row() {
     use crate::engine::timeseries::columnar_memtable::TimeKind;
 
     for (ty, data) in [
-        (ColumnType::Int64, ColumnData::Int64(vec![1, 2, 9])),
+        (ColumnType::Int64, ColumnData::Int64(vec![1, 2, 9].into())),
         (
             ColumnType::Timestamp(TimeKind::Millis),
-            ColumnData::Timestamp(vec![1, 2, 9]),
+            ColumnData::Timestamp(vec![1, 2, 9].into()),
         ),
     ] {
         let schema = vec![("n".into(), ty)];
@@ -315,5 +315,64 @@ fn a_row_past_a_short_integer_column_matches_no_row() {
         let bm = eval_filters_bitmask(&src, &[f], 100).unwrap();
         let indices = nodedb_query::simd_filter::bitmask_to_indices(&bm);
         assert_eq!(indices, vec![0u32, 1], "{ty:?}");
+    }
+}
+
+/// A NULL number or time cell passes no comparison in either evaluator, and a
+/// stored `0` does. Rows are `5`, NULL, `0`. Rejects row 1 under `= 0`,
+/// `<> 5` and `< 5`, where the raw `0` under the NULL cell passes.
+///
+/// Mutation: test `cells.values()` in `mask_cells`, or drop the `known_mask`
+/// term in the bitmask path.
+#[test]
+fn a_null_number_cell_passes_no_comparison() {
+    use crate::engine::timeseries::columnar_memtable::{Cells, TimeKind};
+
+    fn cells<T: Copy + Default>(rows: [Option<T>; 3]) -> Cells<T> {
+        let mut cells = Cells::default();
+        for cell in rows {
+            cells.push(cell);
+        }
+        cells
+    }
+    let ints = || cells([Some(5), None, Some(0)]);
+    for (ty, data) in [
+        (ColumnType::Int64, ColumnData::Int64(ints())),
+        (
+            ColumnType::Timestamp(TimeKind::Millis),
+            ColumnData::Timestamp(ints()),
+        ),
+        (
+            ColumnType::Float64,
+            ColumnData::Float64(cells([Some(5.0), None, Some(0.0)])),
+        ),
+    ] {
+        let schema = vec![("n".into(), ty)];
+        let columns = vec![Some(data)];
+        let src = PartitionColumns {
+            schema: &schema,
+            columns: &columns,
+            sym_dicts: &std::collections::HashMap::new(),
+        };
+        for (op, value) in [(FilterOp::Eq, 0), (FilterOp::Ne, 5), (FilterOp::Lt, 5)] {
+            let f = ScanFilter {
+                field: "n".into(),
+                op,
+                value: match ty {
+                    ColumnType::Float64 => nodedb_types::Value::Float(value as f64),
+                    _ => nodedb_types::Value::Integer(value),
+                },
+                clauses: vec![],
+                expr: None,
+            };
+            let filters = [f];
+            assert_eq!(
+                eval_filters_sparse(&src, &filters, &[0, 1, 2]).unwrap(),
+                vec![false, false, true],
+                "sparse {ty:?} {op:?}"
+            );
+            let mask = eval_filters_bitmask(&src, &filters, 3).unwrap();
+            assert_eq!(mask[0] & 0b111, 0b100, "bitmask {ty:?} {op:?}");
+        }
     }
 }

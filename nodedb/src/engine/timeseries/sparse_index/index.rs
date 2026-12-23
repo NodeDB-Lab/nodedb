@@ -19,7 +19,7 @@
 //!   [column_count × 16 bytes] per-column stats (min: f64 LE, max: f64 LE)
 //! ```
 
-use super::super::columnar_memtable::{ColumnData, ColumnType, ColumnarSchema};
+use super::super::columnar_memtable::{Cells, ColumnData, ColumnType, ColumnarSchema};
 use super::types::{BlockColumnStats, BlockEntry, BlockPredicate, SparseIndex, SparseIndexError};
 
 /// Current file format version.
@@ -328,26 +328,24 @@ impl SparseIndex {
 fn compute_ts_range(col: &ColumnData, row_start: usize, row_end: usize) -> (i64, i64) {
     match col {
         ColumnData::Timestamp(v) => {
-            let slice = &v[row_start..row_end];
-            if slice.is_empty() {
-                return (i64::MAX, i64::MIN);
-            }
-            let mut min = slice[0];
-            let mut max = slice[0];
-            for &ts in &slice[1..] {
-                if ts < min {
-                    min = ts;
-                }
-                if ts > max {
-                    max = ts;
-                }
-            }
-            (min, max)
+            i64_bounds(v, row_start, row_end).unwrap_or((i64::MAX, i64::MIN))
         }
         _ => (i64::MIN, i64::MAX),
     }
 }
 
+/// The least and greatest non-NULL cell of `cells` in `row_start..row_end`.
+/// `None` when every cell there is NULL.
+fn i64_bounds(cells: &Cells<i64>, row_start: usize, row_end: usize) -> Option<(i64, i64)> {
+    (row_start..row_end)
+        .filter_map(|row| cells.get(row).flatten())
+        .fold(None, |bounds, v| match bounds {
+            None => Some((v, v)),
+            Some((min, max)) => Some((v.min(min), v.max(max))),
+        })
+}
+
+/// The statistics of one block, over its non-NULL cells.
 fn compute_block_stats(
     col: &ColumnData,
     col_type: ColumnType,
@@ -355,64 +353,27 @@ fn compute_block_stats(
     row_end: usize,
 ) -> BlockColumnStats {
     match (col, col_type) {
-        (ColumnData::Timestamp(v), ColumnType::Timestamp(_)) => {
-            let slice = &v[row_start..row_end];
-            if slice.is_empty() {
-                return BlockColumnStats::none();
-            }
-            let mut min = slice[0];
-            let mut max = slice[0];
-            for &val in &slice[1..] {
-                if val < min {
-                    min = val;
+        (ColumnData::Timestamp(v), ColumnType::Timestamp(_))
+        | (ColumnData::Int64(v), ColumnType::Int64) => {
+            i64_bounds(v, row_start, row_end).map_or(BlockColumnStats::all_null(), |(min, max)| {
+                BlockColumnStats {
+                    min: min as f64,
+                    max: max as f64,
                 }
-                if val > max {
-                    max = val;
-                }
-            }
-            BlockColumnStats {
-                min: min as f64,
-                max: max as f64,
-            }
+            })
         }
         (ColumnData::Float64(v), ColumnType::Float64) => {
-            let slice = &v[row_start..row_end];
-            if slice.is_empty() {
-                return BlockColumnStats::none();
-            }
-            let mut min = slice[0];
-            let mut max = slice[0];
-            for &val in &slice[1..] {
-                if val < min {
-                    min = val;
+            let mut stats = BlockColumnStats::all_null();
+            for value in (row_start..row_end).filter_map(|row| v.get(row).flatten()) {
+                // A NaN lies outside every interval: the block has no bound.
+                if value.is_nan() {
+                    return BlockColumnStats::none();
                 }
-                if val > max {
-                    max = val;
-                }
+                stats.min = stats.min.min(value);
+                stats.max = stats.max.max(value);
             }
-            BlockColumnStats { min, max }
+            stats
         }
-        (ColumnData::Int64(v), ColumnType::Int64) => {
-            let slice = &v[row_start..row_end];
-            if slice.is_empty() {
-                return BlockColumnStats::none();
-            }
-            let mut min = slice[0];
-            let mut max = slice[0];
-            for &val in &slice[1..] {
-                if val < min {
-                    min = val;
-                }
-                if val > max {
-                    max = val;
-                }
-            }
-            BlockColumnStats {
-                min: min as f64,
-                max: max as f64,
-            }
-        }
-        (ColumnData::Symbol(_), ColumnType::Symbol) => BlockColumnStats::none(),
         _ => BlockColumnStats::none(),
     }
 }

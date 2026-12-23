@@ -20,7 +20,7 @@ use nodedb_types::InstantKind;
 use nodedb_types::columnar::{ColumnDef, ColumnType as SharedColumnType, ColumnarSchema};
 
 use super::columnar_memtable::{
-    ColumnData as TsColumnData, ColumnType as TsColumnType, ColumnarDrainResult, TimeKind,
+    Cells, ColumnData as TsColumnData, ColumnType as TsColumnType, ColumnarDrainResult, TimeKind,
 };
 
 /// Convert a timeseries ColumnarSchema to a shared ColumnarSchema.
@@ -32,16 +32,16 @@ pub fn ts_schema_to_shared(ts_schema: &super::columnar_memtable::ColumnarSchema)
     let columns: Vec<ColumnDef> = ts_schema
         .columns
         .iter()
-        .map(|(name, ts_type)| {
+        .enumerate()
+        .map(|(idx, (name, ts_type))| {
             let shared_type = ts_column_type_to_shared(*ts_type);
-            // A decimal, UUID or boolean field holds NULL cells. Every other
-            // timeseries column is non-nullable: a float NULL is NaN and a
-            // symbol NULL is the NULL symbol id.
-            match ts_type {
-                TsColumnType::Decimal(_) | TsColumnType::Uuid | TsColumnType::Bool => {
-                    ColumnDef::nullable(name.clone(), shared_type)
-                }
-                _ => ColumnDef::required(name.clone(), shared_type),
+            // Every column but the designated time column holds NULL cells. A
+            // symbol NULL is the NULL symbol id, an integer.
+            let is_symbol = matches!(ts_type, TsColumnType::Symbol | TsColumnType::Text);
+            if idx == ts_schema.timestamp_idx || is_symbol {
+                ColumnDef::required(name.clone(), shared_type)
+            } else {
+                ColumnDef::nullable(name.clone(), shared_type)
             }
         })
         .collect();
@@ -94,7 +94,13 @@ pub fn ts_drain_to_shared_columns(drain: &ColumnarDrainResult) -> (Vec<SharedCol
     (shared_columns, row_count)
 }
 
-/// Convert a single timeseries ColumnData to a shared ColumnData.
+/// The shared validity flags of `cells`: `None` when no cell is NULL.
+fn validity<T: Copy + Default>(cells: &Cells<T>) -> Option<Vec<bool>> {
+    cells.valid().map(<[bool]>::to_vec)
+}
+
+/// Convert a single timeseries ColumnData to a shared ColumnData. A NULL
+/// number or time cell stays NULL.
 fn ts_column_to_shared(
     ts_col: &TsColumnData,
     ts_type: TsColumnType,
@@ -103,23 +109,23 @@ fn ts_column_to_shared(
     match (ts_col, ts_type) {
         (TsColumnData::Timestamp(values), TsColumnType::Timestamp(TimeKind::Instant(_))) => {
             SharedColumnData::Timestamp {
-                values: values.clone(),
-                valid: None, // Timeseries columns are non-nullable.
+                values: values.values().to_vec(),
+                valid: validity(values),
             }
         }
         (TsColumnData::Timestamp(values), TsColumnType::Timestamp(TimeKind::Millis)) => {
             SharedColumnData::Int64 {
-                values: values.clone(),
-                valid: None,
+                values: values.values().to_vec(),
+                valid: validity(values),
             }
         }
         (TsColumnData::Float64(values), TsColumnType::Float64) => SharedColumnData::Float64 {
-            values: values.clone(),
-            valid: None,
+            values: values.values().to_vec(),
+            valid: validity(values),
         },
         (TsColumnData::Int64(values), TsColumnType::Int64) => SharedColumnData::Int64 {
-            values: values.clone(),
-            valid: None,
+            values: values.values().to_vec(),
+            valid: validity(values),
         },
         (TsColumnData::Symbol(sym_ids), TsColumnType::Symbol | TsColumnType::Text) => {
             // Convert u32 symbol IDs to i64 for the shared Int64 column.

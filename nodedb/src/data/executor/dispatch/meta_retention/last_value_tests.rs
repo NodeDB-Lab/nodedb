@@ -11,7 +11,7 @@ use crate::types::{DatabaseId, TenantId};
 const ROW_1: &str = "metrics,host=a value=1.5 1700000000000000000\n";
 const ROW_2: &str = "metrics,host=a value=2.5 1700000001000000000\n";
 
-fn decode(resp: &crate::bridge::envelope::Response) -> Vec<(u64, i64, f64)> {
+fn decode(resp: &crate::bridge::envelope::Response) -> Vec<(u64, i64, Option<f64>)> {
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
     crate::data::executor::response_codec::decode_payload(resp.payload.as_ref()).expect("decode")
 }
@@ -43,9 +43,13 @@ fn a_snapshot_read_sees_the_value_current_at_the_snapshot() {
     let task = task_at(20);
     let snapshot = decode(&core.meta_query_last_values(&task, COLLECTION, at(first)));
     assert_eq!(snapshot.len(), 1);
-    assert_eq!(snapshot[0].2, 1.5, "the value current at the snapshot");
+    assert_eq!(
+        snapshot[0].2,
+        Some(1.5),
+        "the value current at the snapshot"
+    );
     let current = decode(&core.meta_query_last_values(&task, COLLECTION, SystemTimeScope::Current));
-    assert_eq!(current[0].2, 2.5);
+    assert_eq!(current[0].2, Some(2.5));
     let before = decode(&core.meta_query_last_values(&task, COLLECTION, at(first - 1)));
     assert!(before.is_empty(), "no value before the first write");
 }

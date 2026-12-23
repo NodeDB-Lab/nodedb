@@ -20,8 +20,8 @@ fn schema() -> ColumnarSchema {
 fn rows_split_at_each_interval_boundary() {
     let schema = schema();
     let columns = vec![
-        ColumnData::Timestamp(vec![10, 3_600_005, 20, 7_200_000]),
-        ColumnData::Float64(vec![1.0, 2.0, 3.0, 4.0]),
+        ColumnData::Timestamp(vec![10, 3_600_005, 20, 7_200_000].into()),
+        ColumnData::Float64(vec![1.0, 2.0, 3.0, 4.0].into()),
     ];
     let dicts = HashMap::new();
     let view = ColumnarFlushView {
@@ -45,7 +45,7 @@ fn rows_split_at_each_interval_boundary() {
     assert_eq!(first.row_count, 2);
     assert_eq!((first.min_ts, first.max_ts), (10, 20));
     match &first.columns[1] {
-        ColumnData::Float64(values) => assert_eq!(values, &vec![1.0, 3.0]),
+        ColumnData::Float64(values) => assert_eq!(values.values(), [1.0, 3.0]),
         other => panic!("expected Float64, got {other:?}"),
     }
 }
@@ -80,8 +80,8 @@ fn an_aggregate_over_a_split_flush_equals_the_ad_hoc_result() {
 fn an_unbounded_interval_keeps_every_row_together() {
     let schema = schema();
     let columns = vec![
-        ColumnData::Timestamp(vec![10, 99_999_999]),
-        ColumnData::Float64(vec![1.0, 2.0]),
+        ColumnData::Timestamp(vec![10, 99_999_999].into()),
+        ColumnData::Float64(vec![1.0, 2.0].into()),
     ];
     let dicts = HashMap::new();
     let view = ColumnarFlushView {

@@ -14,8 +14,8 @@ fn backed_up(kek: Option<&WalEncryptionKey>) -> (TsFlushedPartitionBlob, Partiti
         codecs: Vec::new(),
     };
     let columns = vec![
-        ColumnData::Timestamp(vec![1_000, 2_000]),
-        ColumnData::Float64(vec![1.5, 2.5]),
+        ColumnData::Timestamp(vec![1_000, 2_000].into()),
+        ColumnData::Float64(vec![1.5, 2.5].into()),
     ];
     let dicts = HashMap::new();
     let view = ColumnarFlushView {
@@ -74,7 +74,7 @@ fn an_encrypted_partition_re_encodes_as_plaintext() {
     let ColumnData::Float64(values) = &read.columns[1] else {
         panic!("the value column reads as floats");
     };
-    assert_eq!(values, &[1.5, 2.5]);
+    assert_eq!(values.values(), [1.5, 2.5]);
 }
 
 /// A plaintext partition reads with no key, whatever key this server

@@ -130,7 +130,7 @@ pub(super) fn eval_dict_filter_bitmask(
 
 /// Build a packed `Vec<u64>` bitmask from a `&[bool]` validity slice.
 pub(super) fn build_validity_bitmask(valid: &[bool], row_count: usize) -> Vec<u64> {
-    crate::engine::timeseries::grouped_filter::dict_valid_mask(valid, row_count)
+    crate::engine::timeseries::known_mask::valid_mask(valid, row_count)
 }
 
 #[cfg(test)]

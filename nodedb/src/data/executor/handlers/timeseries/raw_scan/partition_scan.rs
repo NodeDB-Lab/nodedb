@@ -106,7 +106,7 @@ pub(super) fn scan_partitions<R: TsRowForm>(
     crs: &CrsContext<'_>,
 ) -> crate::Result<Vec<R>> {
     let limit = scan.limit;
-    let mut results = Vec::new();
+    let mut results: Vec<(i64, R)> = Vec::new();
     for dir in partition_dirs {
         if results.len() >= limit {
             break;
@@ -129,12 +129,13 @@ pub(super) fn scan_partitions<R: TsRowForm>(
         results.extend(rows);
     }
     if partition_dirs.len() > 1 {
-        results.sort_by_key(R::sort_timestamp);
+        results.sort_by_key(|(time, _)| *time);
     }
-    Ok(results)
+    Ok(results.into_iter().map(|(_, row)| row).collect())
 }
 
-/// Scan a single disk partition, returning its rows in form `R`.
+/// Scan a single disk partition, returning its rows in form `R`, each with
+/// the millisecond of its designated time column.
 ///
 /// The WHERE predicates run on the typed columns when the evaluator can
 /// lower them and per row otherwise. The read policy runs per row after
@@ -145,7 +146,7 @@ fn scan_one_partition<R: TsRowForm>(
     part_dir: &std::path::Path,
     scan: &PartitionScan<'_>,
     crs: &CrsContext<'_>,
-) -> crate::Result<Vec<R>> {
+) -> crate::Result<Vec<(i64, R)>> {
     let PartitionScan {
         time_range,
         limit,
@@ -183,6 +184,7 @@ fn scan_one_partition<R: TsRowForm>(
             ),
         ));
     };
+    let timestamps = timestamps.values();
     let indices = timestamp_range_filter(timestamps, time_range.0, time_range.1);
 
     let schema_vec: Vec<(String, ColumnType)> = schema.columns.clone();
@@ -224,6 +226,9 @@ fn scan_one_partition<R: TsRowForm>(
 
     let mut rows = Vec::with_capacity(filtered_indices.len().min(limit));
     for &idx in &filtered_indices {
+        let Some(&time) = timestamps.get(idx as usize) else {
+            break;
+        };
         if rows.len() >= limit {
             break;
         }
@@ -238,7 +243,7 @@ fn scan_one_partition<R: TsRowForm>(
             continue;
         }
         charge_ts_row(budget, &row)?;
-        rows.push(row);
+        rows.push((time, row));
     }
 
     // Release page cache for this partition.

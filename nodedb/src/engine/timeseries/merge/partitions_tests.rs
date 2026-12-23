@@ -51,20 +51,24 @@ fn merged(outcome: MergeOutcome) -> MergedPartition {
 fn the_schema_is_the_union_of_the_sources() {
     let a = source(
         vec![
-            ("ts", MILLIS, ColumnData::Timestamp(vec![1, 3])),
+            ("ts", MILLIS, ColumnData::Timestamp(vec![1, 3].into())),
             (
                 "v",
                 ColumnType::Float64,
-                ColumnData::Float64(vec![1.0, 3.0]),
+                ColumnData::Float64(vec![1.0, 3.0].into()),
             ),
         ],
         meta(1, 3, 2, 10),
     );
     let b = source(
         vec![
-            ("ts", MILLIS, ColumnData::Timestamp(vec![2])),
-            ("v", ColumnType::Float64, ColumnData::Float64(vec![2.0])),
-            ("n", ColumnType::Int64, ColumnData::Int64(vec![7])),
+            ("ts", MILLIS, ColumnData::Timestamp(vec![2].into())),
+            (
+                "v",
+                ColumnType::Float64,
+                ColumnData::Float64(vec![2.0].into()),
+            ),
+            ("n", ColumnType::Int64, ColumnData::Int64(vec![7].into())),
         ],
         meta(2, 2, 1, 20),
     );
@@ -77,8 +81,15 @@ fn the_schema_is_the_union_of_the_sources() {
         .map(|(n, _)| n.as_str())
         .collect();
     assert_eq!(names, vec!["ts", "v", "n"]);
-    assert!(matches!(&m.drain.columns[0], ColumnData::Timestamp(v) if v == &[1, 2, 3]));
-    assert!(matches!(&m.drain.columns[2], ColumnData::Int64(v) if v == &[0, 7, 0]));
+    assert!(matches!(&m.drain.columns[0], ColumnData::Timestamp(v) if v.values() == [1, 2, 3]));
+    let ColumnData::Int64(added) = &m.drain.columns[2] else {
+        panic!("integer column");
+    };
+    assert_eq!(
+        added.iter().collect::<Vec<_>>(),
+        vec![None, Some(7), None],
+        "a row stored before the column reads NULL, not 0"
+    );
     assert_eq!(m.drain.row_count, 3);
     assert_eq!((m.drain.min_ts, m.drain.max_ts), (1, 3));
     assert_eq!(m.last_flushed_wal_lsn, 20);
@@ -90,20 +101,28 @@ fn the_schema_is_the_union_of_the_sources() {
 fn equal_timestamps_keep_source_order() {
     let a = source(
         vec![
-            ("ts", MILLIS, ColumnData::Timestamp(vec![5])),
-            ("v", ColumnType::Float64, ColumnData::Float64(vec![1.0])),
+            ("ts", MILLIS, ColumnData::Timestamp(vec![5].into())),
+            (
+                "v",
+                ColumnType::Float64,
+                ColumnData::Float64(vec![1.0].into()),
+            ),
         ],
         meta(5, 5, 1, 1),
     );
     let b = source(
         vec![
-            ("ts", MILLIS, ColumnData::Timestamp(vec![5])),
-            ("v", ColumnType::Float64, ColumnData::Float64(vec![2.0])),
+            ("ts", MILLIS, ColumnData::Timestamp(vec![5].into())),
+            (
+                "v",
+                ColumnType::Float64,
+                ColumnData::Float64(vec![2.0].into()),
+            ),
         ],
         meta(5, 5, 1, 2),
     );
     let m = merged(merge_sources(vec![a, b]).expect("merges"));
-    assert!(matches!(&m.drain.columns[1], ColumnData::Float64(v) if v == &[1.0, 2.0]));
+    assert!(matches!(&m.drain.columns[1], ColumnData::Float64(v) if v.values() == [1.0, 2.0]));
 }
 
 /// A merged dictionary larger than one memtable generation's tag cap
@@ -125,7 +144,7 @@ fn symbols_merge_without_a_cardinality_cap() {
                 (
                     "ts",
                     MILLIS,
-                    ColumnData::Timestamp((0..i64::from(PER_SOURCE)).collect()),
+                    ColumnData::Timestamp((0..i64::from(PER_SOURCE)).collect::<Vec<_>>().into()),
                 ),
                 ("host", ColumnType::Symbol, ColumnData::Symbol(ids)),
             ],
@@ -151,7 +170,7 @@ fn symbols_keep_their_strings_and_nulls() {
         let id = dict.resolve(host, u32::MAX).expect("resolves");
         let mut s = source(
             vec![
-                ("ts", MILLIS, ColumnData::Timestamp(vec![ts, ts + 1])),
+                ("ts", MILLIS, ColumnData::Timestamp(vec![ts, ts + 1].into())),
                 (
                     "host",
                     ColumnType::Symbol,
@@ -182,8 +201,12 @@ fn incompatible_sources_are_refused() {
     let base = || {
         source(
             vec![
-                ("ts", MILLIS, ColumnData::Timestamp(vec![1])),
-                ("v", ColumnType::Float64, ColumnData::Float64(vec![1.0])),
+                ("ts", MILLIS, ColumnData::Timestamp(vec![1].into())),
+                (
+                    "v",
+                    ColumnType::Float64,
+                    ColumnData::Float64(vec![1.0].into()),
+                ),
             ],
             meta(1, 1, 1, 1),
         )
@@ -196,8 +219,8 @@ fn incompatible_sources_are_refused() {
     ));
     let other_type = source(
         vec![
-            ("ts", MILLIS, ColumnData::Timestamp(vec![1])),
-            ("v", ColumnType::Int64, ColumnData::Int64(vec![1])),
+            ("ts", MILLIS, ColumnData::Timestamp(vec![1].into())),
+            ("v", ColumnType::Int64, ColumnData::Int64(vec![1].into())),
         ],
         meta(1, 1, 1, 1),
     );
@@ -206,7 +229,7 @@ fn incompatible_sources_are_refused() {
         Ok(MergeOutcome::Incompatible(_))
     ));
     let other_time = source(
-        vec![("t2", MILLIS, ColumnData::Timestamp(vec![1]))],
+        vec![("t2", MILLIS, ColumnData::Timestamp(vec![1].into()))],
         meta(1, 1, 1, 1),
     );
     assert!(matches!(
@@ -219,7 +242,7 @@ fn incompatible_sources_are_refused() {
 #[test]
 fn a_short_column_is_corruption() {
     let bad = source(
-        vec![("ts", MILLIS, ColumnData::Timestamp(vec![1]))],
+        vec![("ts", MILLIS, ColumnData::Timestamp(vec![1].into()))],
         meta(1, 1, 2, 1),
     );
     assert!(matches!(

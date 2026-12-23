@@ -24,10 +24,11 @@ use crate::engine::timeseries::columnar_memtable::ColumnData;
     zerompk::FromMessagePack,
 )]
 pub enum GroupCell {
-    /// No value: an absent column, a null symbol, or a null dictionary cell.
+    /// No value: an absent column or a NULL cell.
     Null,
     Int(i64),
-    /// `f64::to_bits` of the cell. `-0.0` and `0.0` group apart.
+    /// `f64::to_bits` of the cell. `-0.0` and `0.0` group apart. Every NaN is
+    /// one key, apart from NULL.
     Float(u64),
     Text(String),
     /// A decimal. `1.5` and `1.50` are one key, shown as the first seen.
@@ -61,11 +62,9 @@ impl GroupCell {
                 }
             }
             Some(ColumnData::Int64(v)) | Some(ColumnData::Timestamp(v)) => {
-                v.get(row).map_or(Self::Null, |x| Self::Int(*x))
+                v.get(row).flatten().map_or(Self::Null, Self::Int)
             }
-            Some(ColumnData::Float64(v)) => {
-                v.get(row).map_or(Self::Null, |x| Self::Float(x.to_bits()))
-            }
+            Some(ColumnData::Float64(v)) => v.get(row).flatten().map_or(Self::Null, Self::float),
             Some(ColumnData::Decimal(v)) => v
                 .get(row)
                 .copied()
@@ -79,6 +78,11 @@ impl GroupCell {
             }
             None => Self::Null,
         }
+    }
+
+    /// The key cell of a float.
+    pub fn float(x: f64) -> Self {
+        Self::Float(if x.is_nan() { f64::NAN } else { x }.to_bits())
     }
 
     /// The key cell of a decimal. Equal decimals of different scales share

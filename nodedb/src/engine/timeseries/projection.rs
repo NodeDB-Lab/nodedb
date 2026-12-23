@@ -9,7 +9,7 @@
 //! The secondary projection is stored as an additional set of column files
 //! per partition, with a `.proj` suffix. Read-only — built at flush time.
 
-use super::columnar_memtable::{ColumnData, ColumnarDrainResult, ColumnarSchema};
+use super::columnar_memtable::{Cells, ColumnData, ColumnarDrainResult, ColumnarSchema};
 
 /// A projection definition: column order for sorting.
 #[derive(Debug, Clone)]
@@ -52,9 +52,9 @@ pub fn compute_sort_order(
 /// Apply a permutation to reorder column data.
 pub fn apply_permutation(data: &ColumnData, perm: &[usize]) -> ColumnData {
     match data {
-        ColumnData::Timestamp(v) => ColumnData::Timestamp(perm.iter().map(|&i| v[i]).collect()),
-        ColumnData::Float64(v) => ColumnData::Float64(perm.iter().map(|&i| v[i]).collect()),
-        ColumnData::Int64(v) => ColumnData::Int64(perm.iter().map(|&i| v[i]).collect()),
+        ColumnData::Timestamp(v) => ColumnData::Timestamp(permute_cells(v, perm)),
+        ColumnData::Float64(v) => ColumnData::Float64(permute_cells(v, perm)),
+        ColumnData::Int64(v) => ColumnData::Int64(permute_cells(v, perm)),
         ColumnData::Symbol(v) => ColumnData::Symbol(perm.iter().map(|&i| v[i]).collect()),
         ColumnData::DictEncoded {
             ids,
@@ -73,16 +73,32 @@ pub fn apply_permutation(data: &ColumnData, perm: &[usize]) -> ColumnData {
     }
 }
 
-/// Compare two rows by a single column's values.
+/// The cells of `v` in the order `perm` names. `perm` is a permutation of the
+/// column's rows; a row past its end reads as NULL.
+fn permute_cells<T: Copy + Default>(v: &Cells<T>, perm: &[usize]) -> Cells<T> {
+    let mut out = Cells::with_capacity(perm.len());
+    for &row in perm {
+        out.push(v.get(row).flatten());
+    }
+    out
+}
+
+/// Compare two rows by a single column's values. A NULL number, decimal, UUID
+/// or boolean orders before every value.
 fn compare_column_values(col: &ColumnData, a: usize, b: usize) -> std::cmp::Ordering {
     match col {
-        ColumnData::Timestamp(v) => v[a].cmp(&v[b]),
-        ColumnData::Float64(v) => v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal),
-        ColumnData::Int64(v) => v[a].cmp(&v[b]),
+        ColumnData::Timestamp(v) | ColumnData::Int64(v) => {
+            v.get(a).flatten().cmp(&v.get(b).flatten())
+        }
+        ColumnData::Float64(v) => match (v.get(a).flatten(), v.get(b).flatten()) {
+            (Some(x), Some(y)) => x
+                .partial_cmp(&y)
+                .unwrap_or_else(|| x.is_nan().cmp(&y.is_nan())),
+            (x, y) => x.is_some().cmp(&y.is_some()),
+        },
         ColumnData::Symbol(v) => v[a].cmp(&v[b]),
         // Compare dict-encoded rows by their string IDs (lexicographic by ID, not string value).
         ColumnData::DictEncoded { ids, .. } => ids[a].cmp(&ids[b]),
-        // `None` (NULL) orders first, as `Option` orders.
         ColumnData::Decimal(v) => v[a].cmp(&v[b]),
         ColumnData::Uuid(v) => v[a].cmp(&v[b]),
         ColumnData::Bool(v) => v[a].cmp(&v[b]),

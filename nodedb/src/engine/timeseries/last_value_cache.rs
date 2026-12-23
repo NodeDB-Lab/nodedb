@@ -44,8 +44,9 @@ pub struct LastValueCache {
 pub struct LastValueEntry {
     /// Timestamp of the most recent value (milliseconds).
     pub ts: i64,
-    /// The most recent metric value.
-    pub value: f64,
+    /// The most recent metric value. `None` is SQL NULL: the newest row holds
+    /// no float value.
+    pub value: Option<f64>,
     /// System-time ordinal of the write that set this value.
     pub ordinal: i64,
 }
@@ -108,7 +109,13 @@ impl LastValueCache {
     /// timestamps the later write.
     ///
     /// Returns `true` if the entry was updated (new or newer timestamp).
-    pub fn update(&mut self, series_id: SeriesId, ts: i64, value: f64, ordinal: i64) -> bool {
+    pub fn update(
+        &mut self,
+        series_id: SeriesId,
+        ts: i64,
+        value: Option<f64>,
+        ordinal: i64,
+    ) -> bool {
         let next = LastValueEntry { ts, value, ordinal };
         match self.entries.get_mut(&series_id) {
             Some(entry) if ts >= entry.ts => {

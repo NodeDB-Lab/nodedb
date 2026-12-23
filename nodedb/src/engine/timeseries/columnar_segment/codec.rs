@@ -4,9 +4,10 @@
 
 use nodedb_codec::{ColumnCodec, ColumnStatistics, ColumnTypeHint, ResolvedColumnCodec};
 
-use super::super::columnar_memtable::{ColumnData, ColumnType, NULL_SYMBOL_ID};
+use super::super::columnar_memtable::{Cells, ColumnData, ColumnType, NULL_SYMBOL_ID};
 use super::error::SegmentError;
 use super::fixed_cells;
+use super::validity;
 
 /// Encode a single column using the appropriate codec pipeline.
 ///
@@ -20,7 +21,8 @@ pub(super) fn encode_column(
 ) -> Result<(Vec<u8>, ResolvedColumnCodec, ColumnStatistics), SegmentError> {
     match col_type {
         ColumnType::Timestamp(_) => {
-            let values = col_data.as_timestamps();
+            let cells = col_data.as_timestamps();
+            let values = cells.values();
             let codec = if requested_codec == ColumnCodec::Auto {
                 nodedb_codec::detect::detect_i64_codec(values)
             } else {
@@ -30,11 +32,13 @@ pub(super) fn encode_column(
             .map_err(|e| SegmentError::Io(format!("codec resolve ts: {e}")))?;
             let encoded = nodedb_codec::encode_i64_pipeline(values, codec.into_column_codec())
                 .map_err(|e| SegmentError::Io(format!("encode ts: {e}")))?;
-            let stats = ColumnStatistics::from_i64(values, codec, encoded.len() as u64);
+            let encoded = validity::frame(cells.valid(), &encoded)?;
+            let stats = i64_statistics(cells, codec, encoded.len() as u64);
             Ok((encoded, codec, stats))
         }
         ColumnType::Float64 => {
-            let values = col_data.as_f64();
+            let cells = col_data.as_f64();
+            let values = cells.values();
             let codec = if requested_codec == ColumnCodec::Auto {
                 nodedb_codec::detect::detect_f64_codec(values)
             } else {
@@ -44,11 +48,13 @@ pub(super) fn encode_column(
             .map_err(|e| SegmentError::Io(format!("codec resolve f64: {e}")))?;
             let encoded = nodedb_codec::encode_f64_pipeline(values, codec.into_column_codec())
                 .map_err(|e| SegmentError::Io(format!("encode f64: {e}")))?;
-            let stats = ColumnStatistics::from_f64(values, codec, encoded.len() as u64);
+            let encoded = validity::frame(cells.valid(), &encoded)?;
+            let stats = f64_statistics(cells, codec, encoded.len() as u64);
             Ok((encoded, codec, stats))
         }
         ColumnType::Int64 => {
-            let values = col_data.as_i64();
+            let cells = col_data.as_i64();
+            let values = cells.values();
             let codec = if requested_codec == ColumnCodec::Auto {
                 nodedb_codec::detect::detect_i64_codec(values)
             } else {
@@ -58,7 +64,8 @@ pub(super) fn encode_column(
             .map_err(|e| SegmentError::Io(format!("codec resolve i64: {e}")))?;
             let encoded = nodedb_codec::encode_i64_pipeline(values, codec.into_column_codec())
                 .map_err(|e| SegmentError::Io(format!("encode i64: {e}")))?;
-            let stats = ColumnStatistics::from_i64(values, codec, encoded.len() as u64);
+            let encoded = validity::frame(cells.valid(), &encoded)?;
+            let stats = i64_statistics(cells, codec, encoded.len() as u64);
             Ok((encoded, codec, stats))
         }
         // A text column stores dictionary ids exactly as a symbol column does.
@@ -116,6 +123,42 @@ pub(super) fn encode_column(
     }
 }
 
+/// Statistics of an integer or time column over its present cells. A column
+/// of only NULL has count 0 and no bound.
+fn i64_statistics(cells: &Cells<i64>, codec: ResolvedColumnCodec, bytes: u64) -> ColumnStatistics {
+    let mut stats = match cells.valid() {
+        None => ColumnStatistics::from_i64(cells.values(), codec, bytes),
+        Some(_) => {
+            let present: Vec<i64> = cells.iter().flatten().collect();
+            ColumnStatistics::from_i64(&present, codec, bytes)
+        }
+    };
+    stats.compressed_bytes = bytes;
+    stats.uncompressed_bytes = (cells.len() * 8) as u64;
+    stats
+}
+
+/// Statistics of a float column over its present cells. A stored NaN has no
+/// place between a minimum and a maximum, so a column that holds one has no
+/// bound and no reader prunes on it.
+fn f64_statistics(cells: &Cells<f64>, codec: ResolvedColumnCodec, bytes: u64) -> ColumnStatistics {
+    let mut stats = match cells.valid() {
+        None => ColumnStatistics::from_f64(cells.values(), codec, bytes),
+        Some(_) => {
+            let present: Vec<f64> = cells.iter().flatten().collect();
+            ColumnStatistics::from_f64(&present, codec, bytes)
+        }
+    };
+    if cells.iter().flatten().any(f64::is_nan) {
+        stats.min = None;
+        stats.max = None;
+        stats.sum = None;
+    }
+    stats.compressed_bytes = bytes;
+    stats.uncompressed_bytes = (cells.len() * 8) as u64;
+    stats
+}
+
 /// Encode the raw fixed-width cells of a decimal, UUID or boolean column
 /// ([`fixed_cells`]). `Auto` resolves to LZ4. The statistics carry the
 /// non-NULL count and no min or max: a float bound of an exact decimal is
@@ -141,6 +184,19 @@ fn encode_fixed_cells(
     Ok((encoded, codec, stats))
 }
 
+/// The cells of decoded `values` and their NULL `flags`.
+pub(super) fn cells<T: Copy + Default>(
+    values: Vec<T>,
+    flags: Option<Vec<bool>>,
+) -> Result<Cells<T>, SegmentError> {
+    let rows = values.len();
+    Cells::from_parts(values, flags).ok_or_else(|| {
+        SegmentError::Corrupt(format!(
+            "the NULL flags do not cover the column's {rows} rows"
+        ))
+    })
+}
+
 /// Decode a column file using the codec pipeline.
 pub(super) fn decode_column(
     data: &[u8],
@@ -151,19 +207,25 @@ pub(super) fn decode_column(
 
     match col_type {
         ColumnType::Timestamp(_) => {
-            let values = nodedb_codec::decode_i64_pipeline(data, codec.into_column_codec())
+            let (flags, body) = validity::split(data)?;
+            let values = nodedb_codec::decode_i64_pipeline(body, codec.into_column_codec())
                 .map_err(map_err)?;
-            Ok(ColumnData::Timestamp(values))
+            let flags = flags.flags(0..values.len())?;
+            Ok(ColumnData::Timestamp(cells(values, flags)?))
         }
         ColumnType::Float64 => {
-            let values = nodedb_codec::decode_f64_pipeline(data, codec.into_column_codec())
+            let (flags, body) = validity::split(data)?;
+            let values = nodedb_codec::decode_f64_pipeline(body, codec.into_column_codec())
                 .map_err(map_err)?;
-            Ok(ColumnData::Float64(values))
+            let flags = flags.flags(0..values.len())?;
+            Ok(ColumnData::Float64(cells(values, flags)?))
         }
         ColumnType::Int64 => {
-            let values = nodedb_codec::decode_i64_pipeline(data, codec.into_column_codec())
+            let (flags, body) = validity::split(data)?;
+            let values = nodedb_codec::decode_i64_pipeline(body, codec.into_column_codec())
                 .map_err(map_err)?;
-            Ok(ColumnData::Int64(values))
+            let flags = flags.flags(0..values.len())?;
+            Ok(ColumnData::Int64(cells(values, flags)?))
         }
         ColumnType::Symbol | ColumnType::Text => {
             let raw = nodedb_codec::decode_bytes_pipeline(data, codec.into_column_codec())

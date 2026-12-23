@@ -138,7 +138,9 @@ fn ts_ordinals(core: &CoreLoop) -> Vec<i64> {
     let memtable = core.columnar_memtables.get(&key).expect("memtable");
     let idx = memtable.schema().ts_system_idx().expect("system column");
     match memtable.column(idx) {
-        crate::engine::timeseries::columnar_memtable::ColumnData::Int64(values) => values.clone(),
+        crate::engine::timeseries::columnar_memtable::ColumnData::Int64(values) => {
+            values.values().to_vec()
+        }
         other => panic!("_ts_system is not an Int64 column: {other:?}"),
     }
 }

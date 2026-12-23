@@ -248,9 +248,8 @@ pub enum ColumnValue {
     /// A UUID as its 16 bytes.
     Uuid([u8; 16]),
     Bool(bool),
-    /// SQL NULL. A symbol column stores [`NULL_SYMBOL_ID`], a float column
-    /// stores NaN, and a decimal, UUID or boolean column stores its NULL
-    /// cell. Integer and time columns have no NULL and refuse it.
+    /// SQL NULL. A column of any type stores it apart from every value. Only
+    /// the designated time column refuses it: every row has a time.
     Null,
 }
 
@@ -329,7 +328,7 @@ pub fn max_system_ts_of(schema: &ColumnarSchema, columns: &[ColumnData]) -> i64 
         .ts_system_idx()
         .and_then(|idx| columns.get(idx))
         .and_then(|col| match col {
-            ColumnData::Timestamp(v) | ColumnData::Int64(v) => v.iter().copied().max(),
+            ColumnData::Timestamp(v) | ColumnData::Int64(v) => v.iter().flatten().max(),
             _ => None,
         })
         .unwrap_or(0)

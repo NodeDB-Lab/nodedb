@@ -32,9 +32,9 @@ fn ingest_simple_metric() {
     assert_eq!(mt.min_ts(), 1000);
     assert_eq!(mt.max_ts(), 1000);
 
-    let ts_col = mt.column(0).as_timestamps();
+    let ts_col = mt.column(0).as_timestamps().values();
     assert_eq!(ts_col, &[1000]);
-    let val_col = mt.column(1).as_f64();
+    let val_col = mt.column(1).as_f64().values();
     assert!((val_col[0] - 42.5).abs() < f64::EPSILON);
 }
 
