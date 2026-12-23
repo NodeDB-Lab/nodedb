@@ -2,7 +2,8 @@
 
 //! The catalog objects whose definitions name a user-defined SRID.
 
+pub mod block;
+pub mod objects;
 pub mod scan;
 pub mod text;
-
-pub use text::text_names_srid;
+pub mod usage;

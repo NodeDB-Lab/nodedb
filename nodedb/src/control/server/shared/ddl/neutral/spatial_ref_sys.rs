@@ -87,8 +87,10 @@ pub async fn create_spatial_ref_sys(
 ///
 /// A code that a catalog definition names as an SRID stays live: an SRID
 /// argument or geometry literal in a generated column, CHECK, type guard or
-/// other evaluated expression, a geometry type, or an array GEOREF. The
-/// same number in another role, such as `amount < 910001`, names nothing.
+/// other evaluated expression, a statement of a stored body or query, a
+/// geometry type, or an array GEOREF. The same number in another role, such
+/// as `amount < 910001`, names nothing. A definition the scan cannot read
+/// holds the drop too.
 /// The handler refuses it before proposing, and the apply refuses it again
 /// when such a definition committed in between. Once the drop commits, no
 /// definition names the code, so a write or a replayed record never
@@ -146,8 +148,8 @@ fn refuse_if_named(
 /// The message of a drop refused for the definitions in `referrers`.
 fn dependents_message(srid: Srid, referrers: &[String]) -> String {
     format!(
-        "cannot drop SRID {srid}: {} catalog definition(s) name it: {}; \
-         alter or drop them first",
+        "cannot drop SRID {srid}: {} catalog definition(s) name it or cannot be read: {}; \
+         alter, recreate or drop them first",
         referrers.len(),
         referrers.join("; ")
     )

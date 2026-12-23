@@ -6,9 +6,13 @@
 //! Every definition the write path evaluates counts: field and type-guard
 //! types, DEFAULT / VALUE / ASSERT expressions, generated columns, type
 //! guards, CHECK constraints, transition checks, materialized sums, partial
-//! index predicates, events, and an array GEOREF. A number counts only in
-//! an SRID role, as `nodedb_query::geo_functions::srid_refs` defines it, so
-//! `CHECK (amount < 910001)` does not hold SRID 910001.
+//! index predicates, events, and an array GEOREF, plus the parameter types
+//! and every statement of a trigger, function or procedure body. A number
+//! counts only in an SRID role, as `nodedb_query::geo_functions::srid_refs`
+//! defines it, so `CHECK (amount < 910001)` does not hold SRID 910001.
+//!
+//! A part the scan cannot read counts as a reference, never as text that
+//! names nothing. See [`super::usage::SridUse`].
 //!
 //! Stored rows are data, not definitions. A geometry a row stores keeps its
 //! code after the drop, and a read of it reports the code as dropped, as
@@ -23,7 +27,10 @@ use nodedb_query::geo_functions::{expr_names_srid, type_names_srid};
 use nodedb_types::columnar::ColumnDef;
 use nodedb_types::{CollectionType, DocumentMode};
 
-use super::text::text_names_srid;
+use super::block::body_srid_use;
+use super::text::text_srid_use;
+use super::usage::SridUse;
+use crate::control::planner::procedural::BodyKind;
 use crate::control::security::catalog::function_types::StoredFunction;
 use crate::control::security::catalog::procedure_types::StoredProcedure;
 use crate::control::security::catalog::trigger_types::StoredTrigger;
@@ -31,7 +38,8 @@ use crate::control::security::catalog::types::{StoredCollection, SystemCatalog, 
 
 impl SystemCatalog {
     /// Every catalog object whose definition names `srid`, one line each,
-    /// sorted: collections, arrays, triggers, functions, and procedures.
+    /// sorted: collections, arrays, triggers, functions, procedures, and the
+    /// objects [`super::objects`] reads.
     pub fn srid_referrers(&self, srid: Srid) -> crate::Result<Vec<String>> {
         let code = srid.code();
         let mut referrers = Vec::new();
@@ -87,25 +95,20 @@ impl SystemCatalog {
                 ));
             }
         }
+        self.stored_object_referrers(code, &mut referrers)?;
         referrers.sort();
         referrers.dedup();
         Ok(referrers)
     }
 }
 
-fn trigger_parts_naming(trigger: &StoredTrigger, code: u32) -> Vec<&'static str> {
-    let mut parts = Vec::new();
-    if trigger
+fn trigger_parts_naming(trigger: &StoredTrigger, code: u32) -> Vec<String> {
+    let when = trigger
         .when_condition
         .as_deref()
-        .is_some_and(|cond| text_names_srid(cond, code))
-    {
-        parts.push("WHEN");
-    }
-    if text_names_srid(&trigger.body_sql, code) {
-        parts.push("body");
-    }
-    parts
+        .and_then(|condition| text_srid_use(condition, code).describe("WHEN"));
+    let body = body_srid_use(&trigger.body_sql, code).describe("body");
+    when.into_iter().chain(body).collect()
 }
 
 fn function_parts_naming(func: &StoredFunction, code: u32) -> Vec<String> {
@@ -118,15 +121,14 @@ fn function_parts_naming(func: &StoredFunction, code: u32) -> Vec<String> {
     if type_names_srid(&func.return_type, code) {
         parts.push("return type".into());
     }
-    if text_names_srid(&func.body_sql, code) {
-        parts.push("body".into());
-    }
-    if func
-        .compiled_body_sql
-        .as_deref()
-        .is_some_and(|sql| text_names_srid(sql, code))
-    {
-        parts.push("compiled body".into());
+    // A WASM function holds no SQL: its body text is empty.
+    let body = match BodyKind::detect(&func.body_sql) {
+        BodyKind::Procedural => body_srid_use(&func.body_sql, code),
+        BodyKind::Expression => text_srid_use(&func.body_sql, code),
+    };
+    parts.extend(body.describe("body"));
+    if let Some(sql) = &func.compiled_body_sql {
+        parts.extend(text_srid_use(sql, code).describe("compiled body"));
     }
     parts
 }
@@ -138,9 +140,7 @@ fn procedure_parts_naming(proc: &StoredProcedure, code: u32) -> Vec<String> {
             parts.push(format!("parameter '{}' type", param.name));
         }
     }
-    if text_names_srid(&proc.body_sql, code) {
-        parts.push("body".into());
-    }
+    parts.extend(body_srid_use(&proc.body_sql, code).describe("body"));
     parts
 }
 
@@ -155,11 +155,11 @@ enum Part<'a> {
 }
 
 impl Part<'_> {
-    fn names(&self, code: u32) -> bool {
+    fn srid_use(&self, code: u32) -> SridUse {
         match self {
-            Part::Type(text) => type_names_srid(text, code),
-            Part::Text(text) => text_names_srid(text, code),
-            Part::Expr(expr) => expr_names_srid(expr, code),
+            Part::Type(text) => SridUse::from_names(type_names_srid(text, code)),
+            Part::Text(text) => text_srid_use(text, code),
+            Part::Expr(expr) => SridUse::from_names(expr_names_srid(expr, code)),
         }
     }
 }
@@ -168,8 +168,7 @@ impl Part<'_> {
 fn collection_parts_naming(coll: &StoredCollection, code: u32) -> Vec<String> {
     definition_parts(coll)
         .into_iter()
-        .filter(|(_, part)| part.names(code))
-        .map(|(label, _)| label)
+        .filter_map(|(label, part)| part.srid_use(code).describe(&label))
         .collect()
 }
 
@@ -202,7 +201,10 @@ fn definition_parts(coll: &StoredCollection) -> Vec<(String, Part<'_>)> {
             Part::Text(&def.assert_expr),
         ));
     }
-    for column in strict_columns(&coll.collection_type) {
+    for column in strict_columns(&coll.collection_type)
+        .iter()
+        .chain(&coll.added_columns)
+    {
         let name = &column.name;
         if let Some(default) = &column.default {
             parts.push((format!("column '{name}' DEFAULT"), Part::Text(default)));
