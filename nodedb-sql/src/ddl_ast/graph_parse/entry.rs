@@ -1048,4 +1048,22 @@ mod tests {
             other => panic!("expected GraphDeleteEdge, got {other:?}"),
         }
     }
+
+    #[test]
+    fn a_delete_of_a_generated_edge_id_is_refused() {
+        let sql = "GRAPH DELETE EDGE IN 'orders' FROM 'a' TO 'b' TYPE 'BUYS' ID AUTO";
+        let error = try_parse(sql)
+            .expect("a graph statement")
+            .expect_err("AUTO names no stored edge");
+        assert!(
+            error.to_string().contains("ID AUTO names no edge"),
+            "{error}"
+        );
+        match parsed("GRAPH DELETE EDGE IN 'orders' FROM 'a' TO 'b' TYPE 'BUYS' ID 'auto'") {
+            NodedbStatement::Graph(GraphStmt::GraphDeleteEdge { edges, .. }) => {
+                assert_eq!(edges[0].edge_id.as_deref(), Some("auto"));
+            }
+            other => panic!("expected GraphDeleteEdge, got {other:?}"),
+        }
+    }
 }

@@ -46,7 +46,7 @@ struct SliceArgs<'a> {
     array_id: &'a nodedb_array::types::ArrayId,
     slice_msgpack: &'a [u8],
     attr_projection: &'a [u32],
-    limit: u32,
+    limit: Option<u32>,
     slice_tile_keys: &'a [u64],
     prefix_bits: u8,
     system_time: nodedb_types::SystemTimeScope,

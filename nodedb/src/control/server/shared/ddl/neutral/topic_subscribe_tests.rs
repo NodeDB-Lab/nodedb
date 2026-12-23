@@ -76,7 +76,6 @@ async fn since_uses_durable_topic_backlog_without_creating_a_receiver() {
         &state,
         &identity,
         DatabaseId::DEFAULT,
-        "SUBSCRIBE TO orders SINCE 1",
         &["SUBSCRIBE", "TO", "orders", "SINCE", "1"],
     )
     .expect("subscribe metadata");
@@ -88,4 +87,33 @@ async fn since_uses_durable_topic_backlog_without_creating_a_receiver() {
         nodedb_types::Value::String("1".into())
     );
     assert_eq!(state.ep_topic_registry.receiver_count(), 0);
+}
+
+#[test]
+fn options_read_a_group_and_a_sequence_in_either_order() {
+    let read = |words: &[&str]| subscribe_options(words).expect("valid options");
+    assert_eq!(read(&[]), (None, 0));
+    assert_eq!(read(&["SINCE", "7;"]), (None, 7));
+    assert_eq!(read(&["group", "Readers"]), (Some("readers".into()), 0));
+    assert_eq!(
+        read(&["SINCE", "7", "GROUP", "readers"]),
+        (Some("readers".into()), 7)
+    );
+}
+
+#[test]
+fn an_option_the_statement_does_not_understand_is_refused() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["SINCE", "'x'"], "22023"),
+        (&["SINCE", "-1"], "22023"),
+        (&["SINCE"], "42601"),
+        (&["GROUP"], "42601"),
+        (&["FROM", "7"], "42601"),
+        (&["SINCE", "7", "SINCE", "8"], "42601"),
+        (&["SINCE", "7", "extra"], "42601"),
+    ];
+    for (words, sqlstate) in cases {
+        let error = subscribe_options(words).expect_err("a bad option is refused");
+        assert_eq!(&error.sqlstate, sqlstate, "{words:?}: {}", error.message);
+    }
 }

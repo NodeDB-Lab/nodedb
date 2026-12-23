@@ -7,7 +7,7 @@
 //! narrows what the Data Plane reads:
 //!
 //! - An outer `LIMIT n` caps the slice when nothing else in the outer query
-//!   reads past the cut. The cap becomes the smaller nonzero of the two.
+//!   reads past the cut. The cap becomes the smaller of the two.
 //! - A top-level `AND` conjunct that bounds a dim narrows that dim's range.
 //!   This runs only when the slice has no row cap of its own: under a cap, a
 //!   narrower range changes which cells the cap keeps.
@@ -26,7 +26,7 @@ pub fn push_down_into_slice(
     outer: &SqlPlan,
     relation: &str,
 ) {
-    if slice.limit == 0
+    if slice.limit.is_none()
         && let Some(filters) = relation_scan_filters(outer, relation)
     {
         for filter in filters {
@@ -92,17 +92,17 @@ fn foldable_limit(plan: &SqlPlan, relation: &str) -> Option<usize> {
     (collection == relation
         && filters.is_empty()
         && sort_keys.is_empty()
-        && window_functions.is_empty()
-        && *limit > 0)
-        .then_some(*limit)
+        && window_functions.is_empty())
+    .then_some(*limit)
 }
 
-/// The smaller nonzero of the slice cap and the outer limit. A limit past
-/// the `u32` cap range leaves an uncapped slice uncapped.
-fn folded_cap(cap: u32, limit: usize) -> u32 {
-    match u32::try_from(limit) {
-        Ok(limit) if cap == 0 || limit < cap => limit,
-        Ok(_) | Err(_) => cap,
+/// The smaller of the slice cap and the outer limit. A limit past the
+/// `u32` cap range leaves an uncapped slice uncapped.
+fn folded_cap(cap: Option<u32>, limit: usize) -> Option<u32> {
+    match (cap, u32::try_from(limit)) {
+        (Some(cap), Ok(limit)) => Some(cap.min(limit)),
+        (None, Ok(limit)) => Some(limit),
+        (cap, Err(_)) => cap,
     }
 }
 
@@ -357,7 +357,7 @@ mod tests {
         }
     }
 
-    fn slice(limit: u32) -> ArraySlicePlan {
+    fn slice(limit: Option<u32>) -> ArraySlicePlan {
         ArraySlicePlan {
             name: "img".into(),
             slice: ArraySliceAst::default(),
@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn dim_conjuncts_narrow_an_uncapped_slice() {
-        let mut s = slice(0);
+        let mut s = slice(None);
         let filters = vec![and(cmp("x", BinaryOp::Gt, 0), cmp("y", BinaryOp::Le, 1))];
         push_down_into_slice(&mut s, &view(), &outer(filters, None), "rel");
         assert_eq!(
@@ -431,18 +431,18 @@ mod tests {
 
     #[test]
     fn a_capped_slice_keeps_its_ranges() {
-        let mut s = slice(2);
+        let mut s = slice(Some(2));
         let filters = vec![Filter {
             expr: FilterExpr::Expr(cmp("x", BinaryOp::Eq, 3)),
         }];
         push_down_into_slice(&mut s, &view(), &outer(filters, None), "rel");
         assert!(s.slice.dim_ranges.is_empty());
-        assert_eq!(s.limit, 2);
+        assert_eq!(s.limit, Some(2));
     }
 
     #[test]
     fn an_attr_conjunct_and_an_or_leave_the_ranges() {
-        let mut s = slice(0);
+        let mut s = slice(None);
         let or = Filter {
             expr: FilterExpr::Expr(SqlExpr::BinaryOp {
                 left: Box::new(cmp("x", BinaryOp::Eq, 1)),
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn an_empty_intersection_leaves_the_range() {
-        let mut s = slice(0);
+        let mut s = slice(None);
         let filters = vec![and(cmp("x", BinaryOp::Ge, 2), cmp("x", BinaryOp::Lt, 1))];
         push_down_into_slice(&mut s, &view(), &outer(filters, None), "rel");
         assert_eq!(
@@ -470,29 +470,29 @@ mod tests {
 
     #[test]
     fn a_plain_limit_folds_to_the_smaller_cap() {
-        let mut s = slice(0);
+        let mut s = slice(None);
         push_down_into_slice(&mut s, &view(), &outer(Vec::new(), Some(5)), "rel");
-        assert_eq!(s.limit, 5);
+        assert_eq!(s.limit, Some(5));
 
-        let mut s = slice(2);
+        let mut s = slice(Some(2));
         push_down_into_slice(&mut s, &view(), &outer(Vec::new(), Some(100)), "rel");
-        assert_eq!(s.limit, 2);
+        assert_eq!(s.limit, Some(2));
     }
 
     #[test]
     fn a_limit_under_a_filter_does_not_fold() {
-        let mut s = slice(0);
+        let mut s = slice(None);
         let filters = vec![Filter {
             expr: FilterExpr::Expr(cmp("nir", BinaryOp::Gt, 0)),
         }];
         push_down_into_slice(&mut s, &view(), &outer(filters, Some(5)), "rel");
-        assert_eq!(s.limit, 0);
+        assert_eq!(s.limit, None);
     }
 
     #[test]
-    fn limit_zero_does_not_fold() {
-        let mut s = slice(0);
+    fn outer_limit_zero_caps_slice_to_zero() {
+        let mut s = slice(None);
         push_down_into_slice(&mut s, &view(), &outer(Vec::new(), Some(0)), "rel");
-        assert_eq!(s.limit, 0);
+        assert_eq!(s.limit, Some(0));
     }
 }

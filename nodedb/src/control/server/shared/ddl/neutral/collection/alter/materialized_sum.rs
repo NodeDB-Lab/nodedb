@@ -14,8 +14,8 @@
 //! write that the Binary Tuple encoder rejects on a field the schema does not
 //! carry — the balance will never land, and neither will the source row that
 //! caused it. Column and binding are mutated into one `StoredCollection` and
-//! proposed as a single `PutCollection`, so no committed state ever holds a
-//! binding whose column does not exist.
+//! committed in one batch by `materialized_sum_commit`, so no committed state
+//! ever holds a binding whose column does not exist.
 
 use nodedb_types::columnar::StrictSchema;
 use nodedb_types::{CollectionType, DatabaseId};
@@ -80,34 +80,15 @@ pub(super) async fn add_materialized_sum(
         value_expr: expr,
     };
 
-    let catalog = state.credentials.catalog();
-
-    let mut coll = {
-        ensure_not_array(
-            state,
-            identity.tenant_id,
-            database_id,
-            target_collection,
-            "target",
-        )?;
-        load_active_collection(state, database_id, tenant_id, target_collection)?
-    };
-    crate::control::server::shared::ddl::neutral::collection::enforcement::validate_sum_target(
-        &coll,
-    )
-    .map_err(|e| err(e.sqlstate(), e.to_string()))?;
-    validate_sum_collection(&coll, "target")?;
-
-    if coll
-        .materialized_sums
-        .iter()
-        .any(|m| m.target_column == target_column)
-    {
-        return Err(err(
-            "42710",
-            format!("materialized sum already defined for column '{target_column}'"),
-        ));
-    }
+    ensure_not_array(
+        state,
+        identity.tenant_id,
+        database_id,
+        target_collection,
+        "target",
+    )?;
+    let target = load_active_collection(state, database_id, tenant_id, target_collection)?;
+    validate_target(&target, target_column)?;
 
     authorize_and_validate_sum_source(
         state,
@@ -120,40 +101,16 @@ pub(super) async fn add_materialized_sum(
     )
     .await?;
 
-    let existing_bindings: Vec<MaterializedSumDef> = catalog
-        .load_collections_for_tenant(database_id, tenant_id)
-        .map_err(|e| DdlError::from_error(&e))?
-        .into_iter()
-        .flat_map(|c| c.materialized_sums)
-        .collect();
-    validate_binding_depth(&existing_bindings, target_collection, source_collection)?;
-    ensure_source_empty(state, identity, database_id, source_collection).await?;
-
-    declare_target_column(&mut coll, target_column, target_column_type)?;
-    coll.materialized_sums.push(def);
-    let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll.clone()));
-    let outcome = super::support::propose_and_apply_async(state, entry).await?;
-
-    // The Data Plane's in-memory shape is what the Binary Tuple encoder
-    // consults, so it must learn the new column before the first source write
-    // arrives; without this the binding is durable and the very next
-    // maintenance write is still rejected on an unknown field. A durable
-    // apply registered the target and its sources in its post-apply.
-    super::super::register::register_proposed_collection(state, outcome, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
-
-    // The SOURCE has to be re-registered too, and it is the half that decides
-    // whether anything is folded at all: the binding is stored here on the
-    // target, but the Data-Plane config that drives the write-path fold is
-    // derived for the source. Registering only the target leaves the source
-    // asserting it drives no binding, so every co-resident write into it folds
-    // nothing and the total silently stays where it was.
-    if outcome.is_buffered() {
-        super::super::register::dispatch_register_for_sum_sources(state, &coll)
-            .await
-            .map_err(|e| DdlError::from_error(&e))?;
-    }
+    // The Data Plane learns the column and the source's fold in the batch's
+    // post-apply, before this returns.
+    super::materialized_sum_commit::commit_binding(
+        state,
+        identity.tenant_id,
+        database_id,
+        &def,
+        target_column_type,
+    )
+    .await?;
 
     state.schema_version.bump();
 
@@ -165,6 +122,57 @@ pub(super) async fn add_materialized_sum(
     );
 
     Ok(status("ALTER COLLECTION"))
+}
+
+/// Refuse a target that cannot hold the running total `column`.
+fn validate_target(target: &StoredCollection, column: &str) -> Result<(), DdlError> {
+    crate::control::server::shared::ddl::neutral::collection::enforcement::validate_sum_target(
+        target,
+    )
+    .map_err(|e| err(e.sqlstate(), e.to_string()))?;
+    validate_sum_collection(target, "target")?;
+    if target
+        .materialized_sums
+        .iter()
+        .any(|m| m.target_column == column)
+    {
+        return Err(err(
+            "42710",
+            format!("materialized sum already defined for column '{column}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// The target and source rows that bind `def`, each built from the committed
+/// catalog as it stands now. The source row is unchanged: it is in the batch
+/// so its descriptor drains with the target's.
+///
+/// Runs under the DDL preparation lock, so a concurrent `ALTER` of the target
+/// is part of the row this returns.
+pub(super) fn bound_collections(
+    state: &SharedState,
+    tenant_id: u64,
+    database_id: DatabaseId,
+    def: &MaterializedSumDef,
+    target_column_type: &str,
+) -> Result<[StoredCollection; 2], DdlError> {
+    let mut target = load_active_collection(state, database_id, tenant_id, &def.target_collection)?;
+    validate_target(&target, &def.target_column)?;
+    let existing: Vec<MaterializedSumDef> = state
+        .credentials
+        .catalog()
+        .load_collections_for_tenant(database_id, tenant_id)
+        .map_err(|e| DdlError::from_error(&e))?
+        .into_iter()
+        .flat_map(|c| c.materialized_sums)
+        .collect();
+    validate_binding_depth(&existing, &def.target_collection, &def.source_collection)?;
+    let source = load_active_collection(state, database_id, tenant_id, &def.source_collection)?;
+    validate_sum_collection(&source, "source")?;
+    declare_target_column(&mut target, &def.target_column, target_column_type)?;
+    target.materialized_sums.push(def.clone());
+    Ok([target, source])
 }
 
 /// Append the declared total column to a strict target's schema, in place.
@@ -418,77 +426,6 @@ fn validate_sum_collection(coll: &StoredCollection, role: &str) -> Result<(), Dd
             "key-value collections do not support materialized-sum triggers",
         )),
     }
-}
-
-/// Refuse `ADD MATERIALIZED_SUM` when `source_collection` already has live rows,
-/// because initial backfill of existing source rows is not supported.
-async fn ensure_source_empty(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: DatabaseId,
-    source_collection: &str,
-) -> Result<(), DdlError> {
-    let scan_plan = crate::bridge::envelope::PhysicalPlan::Document(
-        nodedb_physical::physical_plan::DocumentOp::Scan {
-            collection: nodedb_types::QualifiedCollection::new(database_id, source_collection),
-            limit: 1,
-            offset: 0,
-            sort_keys: Vec::new(),
-            filters: Vec::new(),
-            rls_filters: Vec::new(),
-            distinct: false,
-            projection: Vec::new(),
-            computed_columns: Vec::new(),
-            window_functions: Vec::new(),
-            system_time: nodedb_types::SystemTimeScope::Current,
-            valid_at_ms: None,
-            prefilter: None,
-        },
-    );
-    let payloads: Vec<Vec<u8>> = if let Ok(gateway) = state.installed_gateway() {
-        let gw_ctx = crate::control::gateway::core::QueryContext {
-            tenant_id: identity.tenant_id,
-            trace_id: crate::types::TraceId::ZERO,
-            database_id,
-            txn_id: None,
-            linearizable: true,
-        };
-        gateway
-            .execute_internal_outcome(&gw_ctx, scan_plan)
-            .await
-            .map_err(|e| DdlError::from_error_in_context("source emptiness scan failed", &e))?
-            .payloads
-    } else {
-        let source_vshard =
-            nodedb_types::CollectionKey::from_bare(database_id, source_collection).vshard();
-        let resp = crate::control::server::dispatch_utils::dispatch_to_data_plane(
-            state,
-            identity.tenant_id,
-            database_id,
-            source_vshard,
-            scan_plan,
-            crate::types::TraceId::ZERO,
-        )
-        .await
-        .map_err(|e| DdlError::from_error_in_context("source emptiness scan failed", &e))?;
-        vec![resp.payload.to_vec()]
-    };
-    for payload in &payloads {
-        let rows =
-            crate::control::server::shared::ddl::neutral::query_functions::helpers::scan_rows(
-                payload,
-            )?;
-        if !rows.is_empty() {
-            return Err(err(
-                "0A000",
-                format!(
-                    "cannot create MATERIALIZED_SUM on non-empty source collection \
-                     '{source_collection}': initial backfill is not supported"
-                ),
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

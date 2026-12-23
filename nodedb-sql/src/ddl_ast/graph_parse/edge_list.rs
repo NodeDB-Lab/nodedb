@@ -176,7 +176,20 @@ impl KeyDraft {
             "FROM" => self.src = Some(c.value("FROM")?),
             "TO" => self.dst = Some(c.value("TO")?),
             "TYPE" => self.label = Some(c.value("TYPE")?),
-            "ID" => self.edge_id = Some(c.value("ID")?),
+            "ID" => {
+                self.edge_id = Some(match c.edge_id_spec()? {
+                    GraphEdgeId::Explicit(key) => key,
+                    GraphEdgeId::Auto | GraphEdgeId::Default => {
+                        return Err(SqlError::Parse {
+                            detail: format!(
+                                "{DELETE}: ID AUTO names no edge, because AUTO only generates an \
+                                 id on insert. Give the edge's id, or write ID 'auto' for an \
+                                 edge with that id"
+                            ),
+                        });
+                    }
+                });
+            }
             _ => return Err(c.unknown_clause()),
         }
         Ok(())

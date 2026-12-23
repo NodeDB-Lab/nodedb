@@ -204,7 +204,7 @@ pub(super) async fn try_string(
         }
         Arm::SubscribeTo => {
             let parts: Vec<&str> = sql.split_whitespace().collect();
-            topic_subscribe::subscribe_to(state, identity, database_id, sql, &parts)
+            topic_subscribe::subscribe_to(state, identity, database_id, &parts)
         }
     })
 }

@@ -15,7 +15,6 @@ use std::sync::atomic::Ordering;
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
-use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::audit::ArcAuditEmitter;
@@ -40,26 +39,54 @@ pub(crate) const SUBSCRIBE_TO_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::new("backlog", DdlColType::Text),
 ];
 
+/// The consumer group and first sequence of `[GROUP <group>] [SINCE <seq>]`,
+/// read from the words after the topic name. A word that is neither clause,
+/// a clause without its value, and a repeated clause are refused.
+fn subscribe_options(words: &[&str]) -> Result<(Option<String>, u64), DdlError> {
+    let syntax = |detail: String| {
+        err(
+            "42601",
+            format!("{detail}. Expected SUBSCRIBE TO <topic> [GROUP <group>] [SINCE <seq>]"),
+        )
+    };
+    let mut words = words
+        .iter()
+        .map(|word| word.trim_end_matches(';'))
+        .filter(|word| !word.is_empty());
+    let mut group = None;
+    let mut since = None;
+    while let Some(word) = words.next() {
+        if word.eq_ignore_ascii_case("GROUP") && group.is_none() {
+            let name = words
+                .next()
+                .ok_or_else(|| syntax("GROUP needs a consumer group name".into()))?;
+            group = Some(parse_ident_token(name)?);
+        } else if word.eq_ignore_ascii_case("SINCE") && since.is_none() {
+            let value = words
+                .next()
+                .ok_or_else(|| syntax("SINCE needs a sequence number".into()))?;
+            since = Some(value.parse::<u64>().map_err(|_| {
+                err(
+                    "22023",
+                    format!("SINCE must be a non-negative integer sequence, got '{value}'"),
+                )
+            })?);
+        } else {
+            return Err(syntax(format!("unexpected '{word}' in SUBSCRIBE TO")));
+        }
+    }
+    Ok((group, since.unwrap_or(0)))
+}
+
 /// SUBSCRIBE TO <topic> [GROUP <group>] [SINCE <seq>]
 pub fn subscribe_to(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
-    sql: &str,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     let topic_name = parse_ident_token(parts.get(2).copied().unwrap_or(""))?;
-    let since_seq: u64 = find_ascii_case_insensitive(sql, " SINCE ")
-        .and_then(|pos| sql[pos + 7..].split_whitespace().next())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-
-    // Check for GROUP clause: SUBSCRIBE TO topic GROUP group_name [SINCE seq]
-    let group_name = find_ascii_case_insensitive(sql, " GROUP ")
-        .map(|pos| sql[pos + 7..].split_whitespace().next().unwrap_or(""))
-        .filter(|g| !g.is_empty())
-        .map(parse_ident_token)
-        .transpose()?;
+    let (group_name, since_seq) = subscribe_options(parts.get(3..).unwrap_or_default())?;
 
     let emitter = ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
     authorize_collection(

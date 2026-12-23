@@ -252,7 +252,7 @@ fn refuse_kv_key_alias_read(
 /// graph check. An array read under a policy is refused whole by
 /// [`array::refuse_array_reads`]. CRDT and maintenance operations carry no
 /// column predicate or expression.
-fn node_reads(plan: &PhysicalPlan, out: &mut NodeReads) -> crate::Result<()> {
+pub(super) fn node_reads(plan: &PhysicalPlan, out: &mut NodeReads) -> crate::Result<()> {
     match plan {
         PhysicalPlan::Query(op) => query::reads(op, out),
         PhysicalPlan::Document(op) => document::reads(op, out),

@@ -287,8 +287,7 @@ fn redact_row_value(
         None => true,
         Some(serde_json::Value::Object(fields)) => {
             let ctx = redaction.ctx(store);
-            ctx.store
-                .apply_flat_row(ctx.tenant_id, ctx.roles, ctx.collections, fields);
+            ctx.mask_json_row(fields);
             true
         }
         Some(_) => false,
@@ -340,8 +339,7 @@ fn redact_diff_side(
     let mut row = serde_json::Map::with_capacity(1);
     row.insert(root.to_string(), value);
     let ctx = redaction.ctx(store);
-    ctx.store
-        .apply_flat_row(ctx.tenant_id, ctx.roles, ctx.collections, &mut row);
+    ctx.mask_json_row(&mut row);
     // A rule rewrites the column's value and never removes the key, so the
     // side is restored; a missing key would mean nothing is left to deliver.
     *side = row.get_mut(root).map(serde_json::Value::take);

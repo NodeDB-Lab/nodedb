@@ -153,7 +153,7 @@ impl Core {
             array_id: id.clone(),
             slice_msgpack: zerompk::to_msgpack_vec(&slice).expect("encode slice"),
             attr_projection: vec![],
-            limit: 0,
+            limit: None,
             cell_filter: None,
             shard_bucket: None,
             system_time: nodedb_types::SystemTimeScope::Current,

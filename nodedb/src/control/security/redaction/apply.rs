@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use nodedb_physical::physical_plan::RenamedColumn;
 use nodedb_types::Value;
 use serde_json::{Map, Value as JsonValue};
 
@@ -177,6 +178,63 @@ impl RedactionStore {
         row: &mut BTreeMap<String, Value>,
     ) {
         self.apply_flat_row_impl(tenant_id, roles, collections, row);
+    }
+
+    /// Redact the cells of a typed row that hold a stored column under
+    /// another name. [`RedactionStore::apply_flat_row_typed`] matches a rule
+    /// by the stored name only.
+    pub fn apply_renamed_typed(
+        &self,
+        tenant_id: u64,
+        roles: &[String],
+        renames: &[RenamedColumn],
+        row: &mut BTreeMap<String, Value>,
+    ) {
+        self.apply_renamed_impl(tenant_id, roles, renames, row);
+    }
+
+    /// [`RedactionStore::apply_renamed_typed`] for a row of JSON cells.
+    pub fn apply_renamed(
+        &self,
+        tenant_id: u64,
+        roles: &[String],
+        renames: &[RenamedColumn],
+        row: &mut Map<String, JsonValue>,
+    ) {
+        self.apply_renamed_impl(tenant_id, roles, renames, row);
+    }
+
+    fn apply_renamed_impl<R: FlatRow>(
+        &self,
+        tenant_id: u64,
+        roles: &[String],
+        renames: &[RenamedColumn],
+        row: &mut R,
+    ) {
+        if roles.is_empty() || renames.is_empty() || row.is_empty() {
+            return;
+        }
+        let policies = self.lock_read();
+        // Each cell is masked once: a second hash would not match the hash
+        // of the same value read under its stored name.
+        let mut masked: BTreeMap<String, RedactionMode> = BTreeMap::new();
+        for renamed in renames {
+            let mode = roles
+                .iter()
+                .filter_map(|role| policies.get(&policy_key(tenant_id, &renamed.collection, role)))
+                .flat_map(|policy| policy.rules.iter())
+                .find(|rule| rule.field == renamed.column)
+                .map(|rule| &rule.mode);
+            let Some(mode) = mode else {
+                continue;
+            };
+            for key in row.keys().filter(|key| renamed.is_under(key)) {
+                masked.entry(key.to_owned()).or_insert_with(|| mode.clone());
+            }
+        }
+        for (key, mode) in &masked {
+            row.redact_key(key, mode);
+        }
     }
 
     fn apply_flat_row_impl<R: FlatRow>(

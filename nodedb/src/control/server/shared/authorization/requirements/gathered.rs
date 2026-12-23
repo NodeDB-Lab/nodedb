@@ -4,6 +4,7 @@ use nodedb_physical::physical_plan::GatheredSource;
 use nodedb_types::{DatabaseId, QualifiedCollection};
 
 use crate::bridge::envelope::PhysicalPlan;
+use crate::control::planner::redaction_refusal::renamed_columns;
 use crate::control::security::identity::Permission;
 
 use super::AuthorizationRequirement;
@@ -20,12 +21,13 @@ use super::collect::plan_requirements;
 /// Each collection is named qualified for `database_id`, the database the
 /// read runs in, the form a plan's own collections take. A plan names a
 /// provider relation bare; it is qualified here too, so the redaction rules
-/// keyed on the qualified name match the gathered rows.
+/// keyed on the qualified name match the gathered rows. A stored column the
+/// child emits under another name is a source too, for the same rules.
 pub fn gathered_sources(
     child: &PhysicalPlan,
     database_id: DatabaseId,
 ) -> crate::Result<Vec<GatheredSource>> {
-    plan_requirements(child)
+    let mut sources: Vec<GatheredSource> = plan_requirements(child)
         .into_iter()
         .map(|requirement| match requirement {
             AuthorizationRequirement::Collection {
@@ -50,7 +52,10 @@ pub fn gathered_sources(
                 ),
             }),
         })
-        .collect()
+        .collect::<crate::Result<_>>()?;
+    let renames = renamed_columns(child, database_id)?;
+    sources.extend(renames.into_iter().map(GatheredSource::Renamed));
+    Ok(sources)
 }
 
 #[cfg(test)]

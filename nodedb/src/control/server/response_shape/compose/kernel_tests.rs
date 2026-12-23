@@ -68,6 +68,7 @@ fn ctx<'a>(
         tenant_id: 1,
         roles,
         collections,
+        renames: &[],
     }
 }
 

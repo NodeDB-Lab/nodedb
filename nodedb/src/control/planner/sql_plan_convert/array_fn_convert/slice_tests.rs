@@ -73,7 +73,7 @@ fn whole_slice(ctx: &ConvertContext) -> Vec<PhysicalTask> {
             name: "test_arr",
             slice: &slice_ast,
             attr_projection: &[],
-            limit: 100,
+            limit: Some(100),
             zone: None,
             temporal: &TemporalScope::default(),
             physical: false,

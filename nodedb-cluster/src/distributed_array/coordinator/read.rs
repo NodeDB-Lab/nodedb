@@ -157,7 +157,7 @@ impl ArrayCoordinator {
     pub async fn coord_slice(
         &self,
         req: ArrayShardSliceReq,
-        coordinator_limit: u32,
+        coordinator_limit: Option<u32>,
         system_time: nodedb_types::SystemTimeScope,
     ) -> std::result::Result<CoordSliceResult, ArrayCoordError> {
         let prefix_bits = self.params.prefix_bits;

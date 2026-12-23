@@ -25,7 +25,7 @@ fn the_walk_refuses_an_array_read_under_a_tail() {
         array_id: nodedb_array::types::ArrayId::new(TenantId::new(1), "grid"),
         slice_msgpack: Vec::new(),
         attr_projection: Vec::new(),
-        limit: 0,
+        limit: None,
         slice_tile_keys: Vec::new(),
         prefix_bits: 8,
         system_time: SystemTimeScope::Current,

@@ -47,8 +47,7 @@ pub fn redact_stored_value_bytes(
             return;
         };
         let mut redacted = fields.clone();
-        ctx.store
-            .apply_flat_row(ctx.tenant_id, ctx.roles, ctx.collections, &mut redacted);
+        ctx.mask_json_row(&mut redacted);
         if redacted == fields {
             return;
         }
@@ -72,8 +71,7 @@ pub fn redact_stored_value_bytes(
         };
         let mut redacted: std::collections::BTreeMap<String, nodedb_types::Value> =
             fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        ctx.store
-            .apply_flat_row_typed(ctx.tenant_id, ctx.roles, ctx.collections, &mut redacted);
+        ctx.mask_row(&mut redacted);
         let unchanged = redacted.len() == fields.len()
             && fields.iter().all(|(k, v)| redacted.get(k) == Some(v));
         if unchanged {
@@ -97,8 +95,7 @@ pub fn redact_stored_value_bytes(
         "value".to_string(),
         serde_json::Value::String(original.clone()),
     );
-    ctx.store
-        .apply_flat_row(ctx.tenant_id, ctx.roles, ctx.collections, &mut row);
+    ctx.mask_json_row(&mut row);
     match row.get("value") {
         // A `Null` rule leaves no value to deliver, so the read presents as a
         // miss rather than as the literal text `null`.
@@ -151,8 +148,7 @@ pub fn redact_document_row_bytes(
         return false;
     };
     let mut redacted = fields.clone();
-    ctx.store
-        .apply_flat_row(ctx.tenant_id, ctx.roles, ctx.collections, &mut redacted);
+    ctx.mask_json_row(&mut redacted);
     if redacted == fields {
         return true;
     }

@@ -194,7 +194,7 @@ fn cluster_array_slice_and_agg_emit_no_change_event() {
         array_id: ArrayId::new(TenantId::new(1), "genome"),
         slice_msgpack: Vec::new(),
         attr_projection: Vec::new(),
-        limit: 0,
+        limit: None,
         slice_tile_keys: Vec::new(),
         prefix_bits: 8,
         system_time: nodedb_types::SystemTimeScope::Current,

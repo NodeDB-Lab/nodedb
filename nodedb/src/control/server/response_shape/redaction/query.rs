@@ -15,11 +15,13 @@
 //! The hooks that consume these inputs live in [`super::shapes`], one per wire
 //! shape a client-facing path can deliver.
 
-use nodedb_physical::physical_plan::{GatheredSource, QueryOp};
+use nodedb_physical::physical_plan::{GatheredSource, QueryOp, RenamedColumn};
 
 use crate::bridge::envelope::PhysicalPlan;
+use crate::control::planner::redaction_refusal::renamed_columns;
 use crate::control::security::auth_context::AuthContext;
 use crate::control::security::redaction::RedactionStore;
+use crate::control::server::response_shape::types::ShapedRow;
 use crate::control::server::shared::plan_util::extract_collection;
 use nodedb_types::{DatabaseId, QualifiedCollection, TenantId};
 
@@ -34,6 +36,29 @@ pub struct RedactionCtx<'a> {
     /// plan, and the join alias (or the collection name when there is no
     /// alias) for each side of a join.
     pub collections: &'a [(String, String)],
+    /// The stored columns the rows carry under another name.
+    pub renames: &'a [RenamedColumn],
+}
+
+impl RedactionCtx<'_> {
+    /// Mask one result row of typed cells, under stored and renamed names.
+    ///
+    /// The renamed cells go first: a rule on the stored name can also match
+    /// an alias, and a mask of an already masked cell reveals nothing.
+    pub fn mask_row(&self, row: &mut ShapedRow) {
+        self.store
+            .apply_renamed_typed(self.tenant_id, self.roles, self.renames, row);
+        self.store
+            .apply_flat_row_typed(self.tenant_id, self.roles, self.collections, row);
+    }
+
+    /// [`Self::mask_row`] for a row of JSON cells.
+    pub fn mask_json_row(&self, row: &mut serde_json::Map<String, serde_json::Value>) {
+        self.store
+            .apply_renamed(self.tenant_id, self.roles, self.renames, row);
+        self.store
+            .apply_flat_row(self.tenant_id, self.roles, self.collections, row);
+    }
 }
 
 /// The per-query redaction inputs, resolved once and owned.
@@ -46,6 +71,7 @@ pub struct QueryRedaction {
     tenant_id: u64,
     roles: Vec<String>,
     collections: Vec<(String, String)>,
+    renames: Vec<RenamedColumn>,
 }
 
 impl QueryRedaction {
@@ -61,7 +87,7 @@ impl QueryRedaction {
         auth: &AuthContext,
         plan: &PhysicalPlan,
     ) -> Self {
-        Self::for_collections(tenant_id, auth, mask_source_collections(plan, database_id))
+        Self::for_plans(tenant_id, auth, [(plan, database_id)])
     }
 
     /// Resolve the redaction inputs for a statement whose rows come from
@@ -78,14 +104,21 @@ impl QueryRedaction {
         I: IntoIterator<Item = (&'p PhysicalPlan, DatabaseId)>,
     {
         let mut collections: Vec<(String, String)> = Vec::new();
+        let mut renames: Vec<RenamedColumn> = Vec::new();
         for (plan, database_id) in plans {
+            if !auth.roles.is_empty() {
+                renames.extend(plan_renames(plan, database_id));
+            }
             for source in mask_source_collections(plan, database_id) {
                 if !collections.contains(&source) {
                     collections.push(source);
                 }
             }
         }
-        Self::for_collections(tenant_id, auth, collections)
+        Self {
+            renames,
+            ..Self::for_collections(tenant_id, auth, collections)
+        }
     }
 
     /// Resolve the redaction inputs from an already-known source list.
@@ -112,6 +145,7 @@ impl QueryRedaction {
             tenant_id: tenant_id.as_u64(),
             roles,
             collections,
+            renames: Vec::new(),
         }
     }
 
@@ -155,8 +189,21 @@ impl QueryRedaction {
             tenant_id: self.tenant_id,
             roles: &self.roles,
             collections: &self.collections,
+            renames: &self.renames,
         }
     }
+}
+
+/// The stored columns `plan` emits under another name.
+///
+/// The names come from the plan's serialized expressions. The refusal check
+/// decodes the same bytes before dispatch and fails the statement when they
+/// do not decode, so no rows exist for a plan that fails here.
+fn plan_renames(plan: &PhysicalPlan, database_id: DatabaseId) -> Vec<RenamedColumn> {
+    renamed_columns(plan, database_id).unwrap_or_else(|error| {
+        tracing::error!(%error, "a dispatched plan holds expressions that do not decode");
+        Vec::new()
+    })
 }
 
 /// The source collections a plan reads, as `(qualifier, collection)`.
@@ -245,8 +292,9 @@ fn collect_sources(
                         GatheredSource::Collection(collection) => {
                             push_source(out, qualifier, collection)
                         }
-                        // Constant rows carry no stored column to mask.
-                        GatheredSource::Tenant => {}
+                        // Constant rows carry no stored column to mask. A
+                        // renamed column is masked by `RenamedColumn`.
+                        GatheredSource::Tenant | GatheredSource::Renamed(_) => {}
                     }
                 }
                 return;

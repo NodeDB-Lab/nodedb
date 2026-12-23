@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+mod alias_keys;
 pub mod build;
 pub mod columns;
 pub mod cte_types;

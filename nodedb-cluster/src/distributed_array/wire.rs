@@ -18,7 +18,8 @@ pub struct ArrayShardSliceReq {
     /// Zerompk encoding of `nodedb_array::query::Slice`.
     pub slice_msgpack: Vec<u8>,
     pub attr_projection: Vec<u32>,
-    pub limit: u32,
+    /// Maximum rows returned. `None` = unlimited.
+    pub limit: Option<u32>,
     /// Optional surrogate pre-filter bitmap bytes (zerompk encoding of `SurrogateBitmap`).
     /// Empty slice means no filter.
     pub cell_filter_msgpack: Vec<u8>,
