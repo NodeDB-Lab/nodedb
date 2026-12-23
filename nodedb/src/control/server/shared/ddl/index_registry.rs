@@ -32,14 +32,6 @@ pub fn index_record_entry(registration: &IndexRegistration<'_>) -> CatalogEntry 
     CatalogEntry::PutIndexRecord(Box::new(record_of(registration)))
 }
 
-/// Register an index so it is listable and droppable by name.
-pub async fn propose_index_record(
-    state: &SharedState,
-    registration: &IndexRegistration<'_>,
-) -> Result<(), DdlError> {
-    propose_record(state, record_of(registration)).await
-}
-
 /// Build the [`CatalogEntry::PutIndexRecord`] of a full-text index with the
 /// analyzer and fuzzy default its statement names, without proposing it.
 pub fn text_index_record_entry(
@@ -51,20 +43,6 @@ pub fn text_index_record_entry(
     record.analyzer = analyzer;
     record.fuzzy_default = fuzzy_default;
     CatalogEntry::PutIndexRecord(Box::new(record))
-}
-
-/// Register a full-text index with the analyzer and fuzzy default its
-/// statement names. `None` means the statement names none.
-pub async fn propose_text_index_record(
-    state: &SharedState,
-    registration: &IndexRegistration<'_>,
-    analyzer: Option<String>,
-    fuzzy_default: Option<bool>,
-) -> Result<(), DdlError> {
-    let mut record = record_of(registration);
-    record.analyzer = analyzer;
-    record.fuzzy_default = fuzzy_default;
-    propose_record(state, record).await
 }
 
 /// The record `registration` declares, with no analyzer and no fuzzy
