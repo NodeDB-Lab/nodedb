@@ -68,8 +68,11 @@ fn masking<'a>(store: &'a RedactionStore, roles: &'a [String]) -> BranchMasking<
     }
 }
 
-fn users() -> Vec<(String, String)> {
-    vec![(String::new(), "users".to_string())]
+fn users() -> BranchSources {
+    BranchSources {
+        collections: vec![(String::new(), "users".to_string())],
+        renames: Vec::new(),
+    }
 }
 
 fn evaluate(

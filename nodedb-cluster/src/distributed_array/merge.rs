@@ -158,26 +158,25 @@ pub fn merge_read_vshards<'a>(legs: impl IntoIterator<Item = &'a [u32]>) -> Vec<
 /// Merge row batches from multiple shards into one result set.
 ///
 /// Rows are concatenated in shard-arrival order (order-independent for
-/// an unsorted slice). If `coordinator_limit > 0` the merged list is
-/// truncated to at most `coordinator_limit` rows after concatenation —
-/// this is the final cut-off after shards have already applied their own
-/// per-shard limit via `ArrayShardSliceReq::limit`.
+/// an unsorted slice). If `coordinator_limit` is `Some(cap)`, the merged list
+/// is truncated to at most `cap` rows after concatenation. This is the final
+/// cut-off after shards apply their own per-shard limit via
+/// `ArrayShardSliceReq::limit`.
 ///
-/// Pass `coordinator_limit = 0` to return all rows without truncation.
+/// Pass `coordinator_limit = None` to return all rows without truncation.
 pub fn merge_slice_rows(
     shard_resps: &[ArrayShardSliceResp],
-    coordinator_limit: u32,
+    coordinator_limit: Option<u32>,
 ) -> Vec<Vec<u8>> {
     let total: usize = shard_resps.iter().map(|r| r.rows_msgpack.len()).sum();
-    let cap = if coordinator_limit > 0 {
-        total.min(coordinator_limit as usize)
-    } else {
-        total
-    };
+    let cap = coordinator_limit.map_or(total, |limit| total.min(limit as usize));
+    if cap == 0 {
+        return Vec::new();
+    }
     let mut merged = Vec::with_capacity(cap);
     'outer: for resp in shard_resps {
         for row in &resp.rows_msgpack {
-            if coordinator_limit > 0 && merged.len() >= coordinator_limit as usize {
+            if merged.len() >= cap {
                 break 'outer;
             }
             merged.push(row.clone());
@@ -201,10 +200,10 @@ pub fn merge_slice_rows(
 /// handler bug), so this function returns an error rather than silently
 /// mis-ordering the result — see the "no silent partial success" rule.
 ///
-/// Pass `coordinator_limit = 0` to return all rows without truncation.
+/// Pass `coordinator_limit = None` to return all rows without truncation.
 pub fn merge_slice_rows_sorted(
     shard_resps: &[ArrayShardSliceResp],
-    coordinator_limit: u32,
+    coordinator_limit: Option<u32>,
 ) -> Result<Vec<Vec<u8>>> {
     // Collect all raw rows from all shards. Each entry is (system_time_ms, raw_bytes).
     let mut tagged: Vec<(i64, Vec<u8>)> = Vec::new();
@@ -219,11 +218,7 @@ pub fn merge_slice_rows_sorted(
         ts_a.cmp(ts_b).then_with(|| bytes_a.cmp(bytes_b))
     });
     let total = tagged.len();
-    let cap = if coordinator_limit > 0 {
-        total.min(coordinator_limit as usize)
-    } else {
-        total
-    };
+    let cap = coordinator_limit.map_or(total, |limit| total.min(limit as usize));
     Ok(tagged.into_iter().take(cap).map(|(_, b)| b).collect())
 }
 
@@ -393,7 +388,7 @@ mod tests {
             truncated_before_horizon: false,
             read_vshards: Vec::new(),
         };
-        let rows = merge_slice_rows(&[r0, r1], 0);
+        let rows = merge_slice_rows(&[r0, r1], None);
         assert_eq!(rows.len(), 3);
     }
 
@@ -406,7 +401,7 @@ mod tests {
             truncated_before_horizon: false,
             read_vshards: Vec::new(),
         };
-        let rows = merge_slice_rows(&[resp], 3);
+        let rows = merge_slice_rows(&[resp], Some(3));
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0], vec![1u8]);
         assert_eq!(rows[2], vec![3u8]);
@@ -617,7 +612,7 @@ mod tests {
             read_vshards: Vec::new(),
         };
         // Total 4 rows, limit 3 → first 3.
-        let rows = merge_slice_rows(&[r0, r1], 3);
+        let rows = merge_slice_rows(&[r0, r1], Some(3));
         assert_eq!(rows.len(), 3);
     }
 
@@ -652,7 +647,7 @@ mod tests {
             truncated_before_horizon: false,
             read_vshards: Vec::new(),
         };
-        let rows = merge_slice_rows_sorted(&[r0, r1], 0).expect("sorted merge");
+        let rows = merge_slice_rows_sorted(&[r0, r1], None).expect("sorted merge");
         let times: Vec<i64> = rows
             .iter()
             .map(|b| decode_system_time(b).unwrap())
@@ -677,7 +672,7 @@ mod tests {
             truncated_before_horizon: false,
             read_vshards: Vec::new(),
         };
-        let rows = merge_slice_rows_sorted(&[r0, r1], 2).expect("sorted merge");
+        let rows = merge_slice_rows_sorted(&[r0, r1], Some(2)).expect("sorted merge");
         let times: Vec<i64> = rows
             .iter()
             .map(|b| decode_system_time(b).unwrap())
@@ -696,7 +691,7 @@ mod tests {
             truncated_before_horizon: false,
             read_vshards: Vec::new(),
         };
-        assert!(merge_slice_rows_sorted(&[resp], 0).is_err());
+        assert!(merge_slice_rows_sorted(&[resp], None).is_err());
     }
 
     #[test]
@@ -730,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_slice_rows_zero_limit_is_unlimited() {
+    fn merge_slice_rows_none_limit_is_unlimited() {
         let resp = ArrayShardSliceResp {
             shard_id: 0,
             rows_msgpack: (0u8..20).map(|i| vec![i]).collect(),
@@ -738,8 +733,28 @@ mod tests {
             truncated_before_horizon: false,
             read_vshards: Vec::new(),
         };
-        let rows = merge_slice_rows(&[resp], 0);
+        let rows = merge_slice_rows(&[resp], None);
         assert_eq!(rows.len(), 20);
+    }
+
+    #[test]
+    fn merge_slice_rows_zero_limit_returns_no_rows() {
+        let resp = |rows_msgpack: Vec<Vec<u8>>| ArrayShardSliceResp {
+            shard_id: 0,
+            rows_msgpack,
+            truncated: false,
+            truncated_before_horizon: false,
+            read_vshards: Vec::new(),
+        };
+        let plain = resp((0u8..5).map(|i| vec![i]).collect());
+        assert!(merge_slice_rows(&[plain], Some(0)).is_empty());
+
+        let audit = resp(vec![audit_row(10, 1), audit_row(20, 2)]);
+        assert!(
+            merge_slice_rows_sorted(&[audit], Some(0))
+                .expect("sorted zero-limit merge")
+                .is_empty()
+        );
     }
 
     /// Every leg's vShard survives the merge once, a leg that matched no row

@@ -23,7 +23,7 @@ pub(in crate::data::executor) struct SliceParams<'a> {
     pub array_id: &'a ArrayId,
     pub slice_msgpack: &'a [u8],
     pub attr_projection: &'a [u32],
-    pub limit: u32,
+    pub limit: Option<u32>,
     pub cell_filter: Option<&'a SurrogateBitmap>,
     /// Optional shard bucket. When set, only tiles whose key routes to this
     /// bucket are included, so vShards that share one Data Plane return no
@@ -127,7 +127,7 @@ impl CoreLoop {
                 attr_projection.iter().map(|&i| i as usize).collect(),
             ))
         };
-        let cap = limit as usize;
+        let cap = limit.map(|n| n as usize);
 
         match system_time {
             SystemTimeScope::AllVersions => {
@@ -143,6 +143,9 @@ impl CoreLoop {
                         );
                     }
                 };
+                if cap == Some(0) {
+                    return encode_slice_rows(self, task, Vec::new(), false);
+                }
                 let mut versions = match store.scan_tiles_all_versions(valid_at_ms, shard_bucket) {
                     Ok(v) => v,
                     Err(e) => {
@@ -213,7 +216,7 @@ impl CoreLoop {
                             );
                         }
                     }
-                    if cap > 0 && rows.len() >= cap {
+                    if cap.is_some_and(|cap| rows.len() >= cap) {
                         break 'av_outer;
                     }
                 }
@@ -254,6 +257,9 @@ impl CoreLoop {
                         );
                     }
                 };
+                if cap == Some(0) {
+                    return encode_slice_rows(self, task, Vec::new(), truncated_before_horizon);
+                }
                 // Read-your-own-writes: a live read and a transaction
                 // snapshot read inside a transaction see that transaction's
                 // staged cells. `AsOf` is a snapshot of committed history and
@@ -355,7 +361,7 @@ impl CoreLoop {
                                 );
                             }
                         }
-                        if cap > 0 && rows.len() >= cap {
+                        if cap.is_some_and(|cap| rows.len() >= cap) {
                             break 'outer;
                         }
                     }

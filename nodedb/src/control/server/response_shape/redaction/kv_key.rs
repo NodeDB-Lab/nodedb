@@ -77,8 +77,7 @@ pub fn redact_kv_key_json(
     let rctx = redaction.ctx(store);
     let mut row = Map::with_capacity(1);
     row.insert(field.clone(), JsonValue::String(key.to_owned()));
-    rctx.store
-        .apply_flat_row(rctx.tenant_id, rctx.roles, rctx.collections, &mut row);
+    rctx.mask_json_row(&mut row);
     row.remove(&field).unwrap_or(JsonValue::Null)
 }
 
@@ -95,7 +94,6 @@ pub fn redact_kv_key_value(
     };
     let rctx = redaction.ctx(store);
     let mut row = BTreeMap::from([(field.clone(), raw)]);
-    rctx.store
-        .apply_flat_row_typed(rctx.tenant_id, rctx.roles, rctx.collections, &mut row);
+    rctx.mask_row(&mut row);
     row.remove(&field).unwrap_or(Value::Null)
 }

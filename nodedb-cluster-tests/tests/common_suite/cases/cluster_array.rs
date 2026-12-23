@@ -137,6 +137,7 @@ async fn cluster_array_slice_spans_multiple_shards() {
     let cluster = spawn_cluster_with_genome().await;
     for (node_idx, node) in cluster.nodes.iter().enumerate() {
         assert_chr1_slice(&node.client, node_idx).await;
+        assert_zero_limit_slice(&node.client, node_idx).await;
     }
     cluster.shutdown().await;
 }
@@ -179,6 +180,17 @@ async fn assert_chr1_slice(client: &tokio_postgres::Client, node_idx: usize) {
         vec![10.0, 20.0, 30.0],
         "node {node_idx}: chr=1 qual values must be [10.0, 20.0, 30.0]; got {quals:?}"
     );
+}
+
+/// A limit of 0 returns no rows from the current read and the audit read.
+async fn assert_zero_limit_slice(client: &tokio_postgres::Client, node_idx: usize) {
+    for scope in ["", " AS OF SYSTEM TIME NULL"] {
+        let sql = format!(
+            "SELECT * FROM ARRAY_SLICE('genome', '{{chr: [0, 2], pos: [0, 99]}}', ['qual'], 0){scope}"
+        );
+        let rows = query_named_rows(client, &sql).await;
+        assert!(rows.is_empty(), "node {node_idx}: {sql}: {rows:?}");
+    }
 }
 
 // ── Test 2: agg sum across all shards ────────────────────────────────────────

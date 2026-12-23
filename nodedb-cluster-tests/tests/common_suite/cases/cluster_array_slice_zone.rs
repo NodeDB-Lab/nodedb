@@ -139,7 +139,7 @@ async fn cluster_array_slice_zone_answers_one_row_set_on_every_node() {
         expected.len()
     );
     let sql = format!(
-        "SELECT * FROM ARRAY_SLICE('czone', '{{row: [0, {}]}}', '*', 0, {}, NULL)",
+        "SELECT * FROM ARRAY_SLICE('czone', '{{row: [0, {}]}}', '*', NULL, {}, NULL)",
         SIZE - 1,
         ewkt()
     );

@@ -179,8 +179,7 @@ pub(in crate::control::server::response_shape) fn redact_rows(
         return;
     };
     for row in rows.iter_mut() {
-        ctx.store
-            .apply_flat_row_typed(ctx.tenant_id, ctx.roles, ctx.collections, row);
+        ctx.mask_row(row);
     }
 }
 

@@ -218,8 +218,8 @@ fn plan_slice(
     }
 
     let limit = match args.get(3) {
-        Some(arg) if !is_null_literal(arg) => expect_u32(arg, "ARRAY_SLICE limit")?,
-        _ => 0,
+        Some(arg) if !is_null_literal(arg) => Some(expect_u32(arg, "ARRAY_SLICE limit")?),
+        _ => None,
     };
     let zone = parse_optional_zone("ARRAY_SLICE", args, 4, &name, &view, &catalog.crs_context())?;
 
@@ -270,7 +270,7 @@ fn plan_project(
         name,
         slice: ArraySliceAst::default(),
         attr_projection,
-        limit: 0,
+        limit: None,
         zone: None,
         temporal,
         physical: false,
@@ -553,9 +553,29 @@ mod tests {
                 assert_eq!(name, "g");
                 assert_eq!(slice.dim_ranges.len(), 2);
                 assert_eq!(attr_projection, vec!["qual".to_string()]);
-                assert_eq!(limit, 50);
+                assert_eq!(limit, Some(50));
             }
             other => panic!("expected ArraySlice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slice_limit_zero_and_null_stay_distinct() {
+        for (sql, want) in [
+            (
+                "SELECT * FROM ARRAY_SLICE('g', '{chrom: [1,1]}', '*', 0)",
+                Some(0),
+            ),
+            (
+                "SELECT * FROM ARRAY_SLICE('g', '{chrom: [1,1]}', '*', NULL)",
+                None,
+            ),
+            ("SELECT * FROM ARRAY_SLICE('g', '{chrom: [1,1]}')", None),
+        ] {
+            match relation_body(plan_one(sql).unwrap()) {
+                SqlPlan::ArraySlice(ArraySlicePlan { limit, .. }) => assert_eq!(limit, want),
+                other => panic!("expected ArraySlice, got {other:?}"),
+            }
         }
     }
 
@@ -584,7 +604,7 @@ mod tests {
                     "a project reads the whole domain"
                 );
                 assert_eq!(attr_projection, vec!["qual".to_string(), "variant".into()]);
-                assert_eq!(limit, 0);
+                assert_eq!(limit, None);
             }
             other => panic!("expected a whole-domain ArraySlice, got {other:?}"),
         }

@@ -75,7 +75,7 @@ pub use document::{
 };
 pub use document_pin_needs::{DocumentPinNeeds, document_pin_needs};
 pub use exchange::{ExchangeMode, ExchangeOp};
-pub use gathered_source::GatheredSource;
+pub use gathered_source::{GatheredSource, RenamedColumn};
 pub use graph::{
     ALL_VERSIONS_REFUSED, AlgoEdge, AlgoStage, BatchEdge, BspSuperstepPlan, BspSuperstepResult,
     GraphOp, GraphReadScope, GraphSystemCut, RagBindingRow, RagLegs, RagStage, RagTextHit,

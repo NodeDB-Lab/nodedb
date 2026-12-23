@@ -16,6 +16,24 @@ fn ttl_arrow_with_spaces_parses_as_seconds() {
 }
 
 #[test]
+fn bare_seconds_are_the_expiry_and_any_other_argument_is_refused() {
+    let a = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    assert_eq!(parse_optional_ttl(&a(&[])).unwrap(), 0);
+    assert_eq!(parse_optional_ttl(&a(&["60"])).unwrap(), 60_000);
+    for refused in [
+        &["TTL"][..],
+        &["TTTL => 5"],
+        &["5", "6"],
+        &["TTL => 5", "9"],
+        &["'x'"],
+        &["-1"],
+    ] {
+        let error = parse_optional_ttl(&a(refused)).expect_err("a bad expiry is refused");
+        assert_eq!(error.sqlstate, "42601", "{refused:?}");
+    }
+}
+
+#[test]
 fn ttl_seconds_overflow_returns_out_of_range_error() {
     let a = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
     assert_eq!(

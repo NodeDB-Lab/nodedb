@@ -363,7 +363,7 @@ fn array_put_and_delete_are_stageable_and_tagged() {
         array_id: ArrayId::new(TenantId::new(1), "a"),
         slice_msgpack: Vec::new(),
         attr_projection: Vec::new(),
-        limit: 0,
+        limit: None,
         cell_filter: None,
         shard_bucket: None,
         system_time: nodedb_types::SystemTimeScope::Current,

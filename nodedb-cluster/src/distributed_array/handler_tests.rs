@@ -92,7 +92,7 @@ fn make_slice_req_bytes() -> Vec<u8> {
         array_id_msgpack: vec![],
         slice_msgpack: vec![],
         attr_projection: vec![],
-        limit: 10,
+        limit: Some(10),
         cell_filter_msgpack: vec![],
         // prefix_bits=0 skips routing validation in the handler.
         prefix_bits: 0,
@@ -348,7 +348,7 @@ fn slice_req_with_keys(slice_tile_keys: Vec<u64>) -> super::super::wire::ArraySh
         array_id_msgpack: vec![],
         slice_msgpack: vec![],
         attr_projection: vec![],
-        limit: 10,
+        limit: Some(10),
         cell_filter_msgpack: vec![],
         prefix_bits: 10,
         slice_tile_keys,
@@ -383,6 +383,28 @@ fn validate_slice_routing_accepts_the_owner_of_a_key() {
     let owner = crate::distributed_array::array_vshard_for_tile(key, 10).unwrap();
     super::validate_slice_routing(&slice_req_with_keys(vec![key]), owner)
         .expect("the owning shard should accept");
+}
+
+#[tokio::test]
+async fn handle_slice_with_a_zero_limit_is_not_truncated() {
+    let executor: Arc<dyn ArrayLocalExecutor> = Arc::new(StubExecutor {
+        rows: vec![],
+        bitmap: vec![],
+        partials: vec![],
+        truncated_before_horizon: false,
+        affected: 0,
+    });
+    let mut req = slice_req_with_keys(vec![]);
+    req.prefix_bits = 0;
+    req.limit = Some(0);
+    let payload = zerompk::to_msgpack_vec(&req).unwrap();
+    let resp_bytes = handle_array_shard_rpc(ARRAY_SHARD_SLICE_REQ, 0, &payload, &executor)
+        .await
+        .expect("slice handler should succeed");
+
+    let resp: ArrayShardSliceResp =
+        zerompk::from_msgpack(&resp_bytes).expect("response should deserialise");
+    assert!(!resp.truncated);
 }
 
 #[tokio::test]

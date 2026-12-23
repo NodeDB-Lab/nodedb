@@ -72,7 +72,9 @@ async fn handle_slice(
 
     let exec = executor.exec_slice(local_vshard_id, &req).await?;
 
-    let truncated = req.limit > 0 && exec.rows.len() >= req.limit as usize;
+    let truncated = req
+        .limit
+        .is_some_and(|cap| cap > 0 && exec.rows.len() >= cap as usize);
     let resp = ArrayShardSliceResp {
         shard_id: local_vshard_id,
         rows_msgpack: exec.rows,

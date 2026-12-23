@@ -64,8 +64,8 @@ pub struct ArraySlicePlan {
     pub slice: types_array::ArraySliceAst,
     /// Attribute names. Empty = all attrs.
     pub attr_projection: Vec<String>,
-    /// 0 = unlimited.
-    pub limit: u32,
+    /// Maximum rows returned. `None` = unlimited.
+    pub limit: Option<u32>,
     /// Polygon zone inside the box. `None` = the whole box.
     pub zone: Option<types_array::ArrayZoneAst>,
     /// Bitemporal qualifier. When both axes are `None` / `Any`, the Data

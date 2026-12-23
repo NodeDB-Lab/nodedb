@@ -38,14 +38,10 @@ async fn weighted_pick_rejects_a_count_out_of_range() {
         )
         .await;
 
-    let http_err = server
+    let (status, body) = server
         .http_query("SELECT * FROM WEIGHTED_PICK('wp_bound', weight => 'w', count => 100000000000, WITH REPLACEMENT)")
-        .await
-        .expect_err("HTTP transport must also reject oversized WEIGHTED_PICK count");
-    assert!(
-        http_err.contains("22023"),
-        "unexpected HTTP error: {http_err}"
-    );
+        .await;
+    assert_eq!(status, 400, "{body}");
 
     let rows = server
         .query_rows(

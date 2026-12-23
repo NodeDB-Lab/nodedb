@@ -59,8 +59,8 @@ pub(super) struct NodeReads {
     /// `(field, clause)` for each read outside the plain projection.
     pub(super) reads: Vec<(String, Clause)>,
     /// `(alias, field)` for each computed column that renames a stored
-    /// column. The output schema masks the stored column, so the rename is
-    /// not refused here. A parent node that reads the alias reads the
+    /// column. The masking pass finds the value under the alias
+    /// (`renamed_columns`), so the rename is not refused here. A parent node that reads the alias reads the
     /// stored value.
     pub(super) renames: Vec<(String, String)>,
     /// Row keys a node passes through to its output. Only a renamed
@@ -90,7 +90,8 @@ impl NodeReads {
     }
 
     /// A `DISTINCT` compares the projected stored values. An empty
-    /// projection compares every column.
+    /// projection compares every column. A renamed column is compared by its
+    /// stored value, so call this after the computed columns are read.
     pub(super) fn distinct(&mut self, distinct: bool, projection: &[String]) {
         if !distinct {
             return;
@@ -100,6 +101,9 @@ impl NodeReads {
         }
         for name in projection {
             self.field(name, Clause::Distinct);
+        }
+        for (_, field) in self.renames.clone() {
+            self.field(&field, Clause::Distinct);
         }
     }
 

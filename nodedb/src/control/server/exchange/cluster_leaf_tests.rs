@@ -19,7 +19,7 @@ fn slice_op() -> ClusterArrayOp {
         array_id: array_id(),
         slice_msgpack: Vec::new(),
         attr_projection: Vec::new(),
-        limit: 0,
+        limit: None,
         slice_tile_keys: Vec::new(),
         prefix_bits: 0,
         system_time: nodedb_types::SystemTimeScope::Current,

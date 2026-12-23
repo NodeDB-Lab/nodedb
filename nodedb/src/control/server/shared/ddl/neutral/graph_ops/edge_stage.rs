@@ -129,6 +129,13 @@ pub(super) async fn stage_edge_write_in_txn(
         txn_id: None,
     };
 
+    // An edge write can be the block's first statement, and it is not planned.
+    // Every later read of the block reads at the snapshot this takes.
+    txn_ctx
+        .txn_snapshot(state)
+        .await
+        .map_err(|e| DdlError::from_error(&e))?;
+
     let routed = route_in_tx_write(
         state,
         txn_ctx.sessions,

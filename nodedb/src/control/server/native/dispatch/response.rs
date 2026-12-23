@@ -166,12 +166,7 @@ pub(crate) fn kv_get_raw_response_to_native(
         if let Value::Object(map) = &mut value {
             let rctx = redaction.ctx(&ctx.state.redaction);
             let mut scratch: BTreeMap<String, Value> = map.drain().collect();
-            rctx.store.apply_flat_row_typed(
-                rctx.tenant_id,
-                rctx.roles,
-                rctx.collections,
-                &mut scratch,
-            );
+            rctx.mask_row(&mut scratch);
             *map = scratch.into_iter().collect();
         } else {
             return crate::control::server::native::sqlstate_code::sqlstate_error(
@@ -238,12 +233,7 @@ fn sync_kv_scan_key_aliases(
             } else if let Some(raw_key) = row.get("key").cloned() {
                 let mut scratch: BTreeMap<String, Value> =
                     BTreeMap::from([(pk.to_string(), raw_key)]);
-                rctx.store.apply_flat_row_typed(
-                    rctx.tenant_id,
-                    rctx.roles,
-                    rctx.collections,
-                    &mut scratch,
-                );
+                rctx.mask_row(&mut scratch);
                 if let Some(masked) = scratch.remove(pk) {
                     row.insert("key".to_string(), masked);
                 }

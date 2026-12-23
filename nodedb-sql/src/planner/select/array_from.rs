@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(collection, &name);
         assert_eq!(filters.len(), 1, "the WHERE stays on the outer read");
         assert_eq!(projected_names(&outer), ["x", "y", "ndvi"]);
-        assert_eq!(slice.limit, 0);
+        assert_eq!(slice.limit, None);
     }
 
     #[test]
@@ -501,10 +501,15 @@ mod tests {
             plan("SELECT * FROM ARRAY_SLICE('img', '{x: [0, 3]}', [], 2) LIMIT 100")
                 .expect("plans"),
         );
-        assert_eq!(slice.limit, 2);
+        assert_eq!(slice.limit, Some(2));
+        let (_, slice, _) = parts(
+            plan("SELECT * FROM ARRAY_SLICE('img', '{x: [0, 3]}', '*', 0) LIMIT 100")
+                .expect("plans"),
+        );
+        assert_eq!(slice.limit, Some(0));
         let (_, slice, outer) =
             parts(plan("SELECT * FROM ARRAY_SLICE('img', '{x: [0, 3]}') LIMIT 3").expect("plans"));
-        assert_eq!(slice.limit, 3);
+        assert_eq!(slice.limit, Some(3));
         assert!(
             matches!(outer, SqlPlan::Scan { limit: Some(3), .. }),
             "the LIMIT stays on the outer read: {outer:?}"
@@ -517,7 +522,7 @@ mod tests {
             plan("SELECT * FROM ARRAY_SLICE('img', '{x: [0, 3]}') ORDER BY nir DESC LIMIT 3")
                 .expect("plans"),
         );
-        assert_eq!(slice.limit, 0);
+        assert_eq!(slice.limit, None);
     }
 
     #[test]

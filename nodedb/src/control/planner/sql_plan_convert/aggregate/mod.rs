@@ -20,7 +20,7 @@ pub(in crate::control::planner::sql_plan_convert) use plan::{
 };
 pub(in crate::control::planner::sql_plan_convert) use projection::{
     collides_output_alias, extract_computed_columns, extract_join_projection_specs,
-    extract_projection_names, serialize_column_map, serialize_join_computed_projection,
+    extract_projection_names, has_star, serialize_column_map, serialize_join_computed_projection,
     serialize_window_functions,
 };
 pub(in crate::control::planner::sql_plan_convert) use spec::{

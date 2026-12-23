@@ -188,7 +188,8 @@ pub enum ArrayOp {
         array_id: ArrayId,
         slice_msgpack: Vec<u8>,
         attr_projection: Vec<u32>,
-        limit: u32,
+        /// Maximum rows returned. `None` = unlimited.
+        limit: Option<u32>,
         /// Optional surrogate prefilter restricting which cells are returned.
         /// Only cells whose surrogate is present in this bitmap are included.
         /// `None` = no restriction.
@@ -388,7 +389,7 @@ mod tests {
             array_id: aid(),
             slice_msgpack: vec![],
             attr_projection: vec![],
-            limit: 0,
+            limit: None,
             cell_filter: None,
             shard_bucket: None,
             system_time: SystemTimeScope::AllVersions,
@@ -418,7 +419,7 @@ mod tests {
             array_id: aid(),
             slice_msgpack: vec![],
             attr_projection: vec![],
-            limit: 10,
+            limit: Some(10),
             cell_filter: None,
             shard_bucket: None,
             system_time: SystemTimeScope::AsOf(1_700_000_000_000),

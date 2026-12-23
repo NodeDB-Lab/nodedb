@@ -318,8 +318,8 @@ pub struct ArraySliceVisitArgs<'a> {
     pub slice: &'a ArraySliceAst,
     /// Attribute names. Empty = all attrs.
     pub attr_projection: &'a [String],
-    /// 0 = unlimited.
-    pub limit: u32,
+    /// Maximum rows returned. `None` = unlimited.
+    pub limit: Option<u32>,
     /// Polygon zone inside the box. `None` = the whole box.
     pub zone: Option<&'a ArrayZoneAst>,
     pub temporal: &'a TemporalScope,

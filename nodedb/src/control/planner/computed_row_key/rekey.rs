@@ -2,6 +2,7 @@
 
 //! Rekey the evaluated entries of one SELECT list beside a star.
 
+use nodedb_sql::types::plan::referenced_columns;
 use nodedb_sql::types::{JoinType, Projection, SortKey, SqlExpr, SqlPlan, WindowSpec};
 
 use super::key::{computed_display_name, computed_row_key};
@@ -9,13 +10,14 @@ use super::key::{computed_display_name, computed_row_key};
 /// Each output name a plan's rows carry under another key, with that key.
 pub(super) type RowKeys = Vec<(String, String)>;
 
-/// Rekey the evaluated entries of `projection` when it holds a star, or
-/// when two of its entries share an output name, and return each alias with
-/// its key.
+/// Rekey the evaluated entries of `projection` when it holds a star, when
+/// two of its entries share an output name, or when an evaluated entry's
+/// alias names a column another entry reads. Return each alias with its key.
 ///
 /// An evaluated value written under its alias meets any field of that name.
 /// A grouped SELECT can list the key `a` and the value `b + 1 AS a`. Its tail
 /// then reads the group row's `a` and writes the value under `a` again.
+/// `SELECT a + b AS a, a AS z` reads the stored `a` beside the value `a`.
 ///
 /// A renamed column (`a AS x`) reads its source column and writes nothing,
 /// so it keeps its alias. A window spec that names a rekeyed alias follows
@@ -32,7 +34,7 @@ pub(super) fn rekey_projection(
     let has_star = projection
         .iter()
         .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
-    if !has_star && !shares_an_output_name(projection) {
+    if !has_star && !shares_an_output_name(projection) && !hides_a_read_column(projection) {
         return RowKeys::new();
     }
     let mut renamed = RowKeys::new();
@@ -104,6 +106,38 @@ fn shares_an_output_name(projection: &[Projection]) -> bool {
                 .iter()
                 .enumerate()
                 .any(|(other, (other_name, _))| other != index && other_name == name)
+    })
+}
+
+/// Whether the alias of an evaluated entry of `projection` names a column
+/// that another entry reads.
+fn hides_a_read_column(projection: &[Projection]) -> bool {
+    projection.iter().enumerate().any(|(index, entry)| {
+        let alias = match entry {
+            Projection::Computed {
+                expr: SqlExpr::Column { .. },
+                ..
+            }
+            | Projection::Column(_)
+            | Projection::Star
+            | Projection::QualifiedStar(_) => return false,
+            Projection::Computed { alias, .. } | Projection::CpComputed { alias, .. } => alias,
+        };
+        projection.iter().enumerate().any(|(other, entry)| {
+            other != index
+                && match entry {
+                    Projection::Computed { expr, .. } | Projection::CpComputed { expr, .. } => {
+                        referenced_columns(expr)
+                            .iter()
+                            .any(|name| name.rsplit('.').next() == Some(alias.as_str()))
+                    }
+                    // A plain column that shares the alias shares the output
+                    // name, and a star rekeys on its own.
+                    Projection::Column(_) | Projection::Star | Projection::QualifiedStar(_) => {
+                        false
+                    }
+                }
+        })
     })
 }
 

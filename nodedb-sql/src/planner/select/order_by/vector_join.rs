@@ -86,7 +86,7 @@ pub(super) fn extract_vector_join_target(plan: &SqlPlan) -> Option<VectorJoinTar
         temporal,
         ..
     } = slice;
-    if zone.is_some() || *limit != 0 || *temporal != TemporalScope::default() {
+    if zone.is_some() || limit.is_some() || *temporal != TemporalScope::default() {
         return None;
     }
 
@@ -322,7 +322,7 @@ mod tests {
             name: "genome".into(),
             slice: Default::default(),
             attr_projection: Vec::new(),
-            limit: 0,
+            limit: None,
             zone: None,
             temporal: TemporalScope::default(),
             physical: false,
@@ -355,5 +355,42 @@ mod tests {
             &target.filters[1].expr,
             FilterExpr::Comparison { field, .. } if field == "tag"
         ));
+    }
+
+    #[test]
+    fn a_zero_cap_slice_does_not_fuse() {
+        let join = |limit: Option<u32>| SqlPlan::Join {
+            left: Box::new(SqlPlan::Scan {
+                collection: "embeddings".into(),
+                alias: None,
+                engine: EngineType::DocumentSchemaless,
+                filters: Vec::new(),
+                projection: Vec::new(),
+                sort_keys: Vec::new(),
+                limit: None,
+                offset: 0,
+                distinct: false,
+                window_functions: Vec::new(),
+                temporal: TemporalScope::default(),
+            }),
+            right: Box::new(SqlPlan::ArraySlice(ArraySlicePlan {
+                name: "genome".into(),
+                slice: Default::default(),
+                attr_projection: Vec::new(),
+                limit,
+                zone: None,
+                temporal: TemporalScope::default(),
+                physical: false,
+            })),
+            on: vec![("id".into(), "qual".into())],
+            join_type: JoinType::Inner,
+            condition: None,
+            limit: Some(5),
+            projection: Vec::new(),
+            filters: Vec::new(),
+        };
+
+        assert!(extract_vector_join_target(&join(None)).is_some());
+        assert!(extract_vector_join_target(&join(Some(0))).is_none());
     }
 }

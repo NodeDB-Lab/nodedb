@@ -121,6 +121,7 @@ pub(super) fn collect_query_requirements<'a>(
             for source in sources {
                 match source {
                     GatheredSource::Collection(collection) => add_read(collection, out),
+                    GatheredSource::Renamed(_) => {}
                     GatheredSource::Tenant => {
                         out.push(AuthorizationRequirement::tenant(Permission::Read))
                     }

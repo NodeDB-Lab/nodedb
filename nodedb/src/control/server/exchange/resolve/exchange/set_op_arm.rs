@@ -3,11 +3,10 @@
 //! `SetOp` exchange resolution: materialize every branch on the coordinator,
 //! merge the rows with the set operation, and lower to a `ProviderScan`.
 
-use nodedb_physical::physical_plan::{PhysicalPlan, SetOpKind};
+use nodedb_physical::physical_plan::{GatheredSource, PhysicalPlan, SetOpKind};
 
 use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
 use crate::control::server::payload_merge::merge_payload_rows;
-use crate::control::server::response_shape::redaction::mask_source_collections;
 use crate::control::server::set_op_merge::{
     SetMergeMode, dedup_union_payloads, merge_set_op_payloads,
 };
@@ -15,7 +14,7 @@ use crate::control::state::SharedState;
 
 use super::entry::Resolved;
 use super::post_process_arm::{ChildRows, materialize_child_rows, provider_scan_of_rows};
-use super::set_op_stamp::{BranchStamper, Positions};
+use super::set_op_stamp::{BranchSources, BranchStamper, Positions};
 use crate::control::server::exchange::read_scope::ReadScope;
 
 /// The fields of one `QueryOp::SetOp` node.
@@ -61,10 +60,11 @@ pub(super) async fn resolve_set_op(
     } = set;
     // Each branch is masked by its own sources, as a plain SELECT of it is.
     // A nested set operation masks its own rows, so it adds no source here.
-    let mask_sources: Vec<Vec<(String, String)>> = inputs
+    let mask_sources: Vec<BranchSources> = inputs
         .iter()
-        .map(|input| mask_source_collections(input, ctx.database_id))
-        .collect();
+        .map(|input| BranchSources::of(input, ctx.database_id))
+        .collect::<crate::Result<_>>()?;
+    let unmasked = BranchSources::default();
     let branches = inputs.into_iter().map(|input| async move {
         let mut branch_captures = Vec::new();
         let ChildRows { rows, sources } =
@@ -83,7 +83,7 @@ pub(super) async fn resolve_set_op(
     for (index, ((rows, branch_sources), branch_captures)) in materialized.into_iter().enumerate() {
         captures.extend(branch_captures);
         let branch_computed = computed.get(index).map_or(&[][..], Vec::as_slice);
-        let branch_mask_sources = mask_sources.get(index).map_or(&[][..], Vec::as_slice);
+        let branch_mask_sources = mask_sources.get(index).unwrap_or(&unmasked);
         let positions = output
             .zip(columns.get(index))
             .map(|(output, branch)| Positions {
@@ -91,7 +91,13 @@ pub(super) async fn resolve_set_op(
                 output,
             });
         payloads.push(stamper.stamp(rows, branch_computed, branch_mask_sources, positions)?);
-        sources.extend(branch_sources);
+        // The branch's renamed cells are masked. A record of them would mask
+        // the merged rows again.
+        sources.extend(
+            branch_sources
+                .into_iter()
+                .filter(|source| !matches!(source, GatheredSource::Renamed(_))),
+        );
     }
 
     // Projected rows all carry the output keys, so every branch compares

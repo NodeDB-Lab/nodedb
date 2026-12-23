@@ -59,7 +59,7 @@ pub(in crate::control::planner::sql_plan_convert) fn extract_projection_names(
 }
 
 /// Whether `proj` holds a star (`*` or `t.*`).
-fn has_star(proj: &[Projection]) -> bool {
+pub(in crate::control::planner::sql_plan_convert) fn has_star(proj: &[Projection]) -> bool {
     proj.iter()
         .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
 }

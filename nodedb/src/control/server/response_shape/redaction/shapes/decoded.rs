@@ -44,8 +44,7 @@ pub fn redact_envelope_row(
         Some(map)
     };
     if let Some(fields) = target {
-        ctx.store
-            .apply_flat_row(ctx.tenant_id, ctx.roles, ctx.collections, fields);
+        ctx.mask_json_row(fields);
     }
 }
 
@@ -168,8 +167,7 @@ pub fn redact_rows_payload(
         for (col, cell) in columns.iter().zip(cells.iter()) {
             scratch.insert(col.clone(), cell.clone());
         }
-        ctx.store
-            .apply_flat_row(ctx.tenant_id, ctx.roles, ctx.collections, &mut scratch);
+        ctx.mask_json_row(&mut scratch);
         for (cell, col) in cells.iter_mut().zip(columns.iter()) {
             if let Some(v) = scratch.get(col) {
                 *cell = v.clone();

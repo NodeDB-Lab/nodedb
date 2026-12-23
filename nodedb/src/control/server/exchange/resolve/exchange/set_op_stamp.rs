@@ -14,15 +14,38 @@
 //! Sequence accessors resolve against the requester's session `currval`
 //! map, the same map the response shaper reads for a plain SELECT.
 
+use crate::bridge::envelope::PhysicalPlan;
+use crate::control::planner::redaction_refusal::renamed_columns;
 use crate::control::security::redaction::RedactionStore;
 use crate::control::sequence::{SequenceAccess, SessionSequenceAccess};
 use crate::control::server::exchange::read_scope::ReadScope;
+use crate::control::server::response_shape::redaction::mask_source_collections;
 use crate::control::server::response_shape::schema::CpComputedColumn;
 use crate::control::server::response_shape::stamp::stamp_rows;
 use crate::control::server::response_shape::types::ShapedRow;
 use crate::control::state::SharedState;
 use crate::types::TenantId;
-use nodedb_types::Value;
+use nodedb_physical::physical_plan::RenamedColumn;
+use nodedb_types::{DatabaseId, Value};
+
+/// What the requester's redaction rules match on one branch's rows.
+#[derive(Default)]
+pub(super) struct BranchSources {
+    /// The branch's mask sources, as `(qualifier, collection)`.
+    collections: Vec<(String, String)>,
+    /// The stored columns the branch emits under another name.
+    renames: Vec<RenamedColumn>,
+}
+
+impl BranchSources {
+    /// The sources of the branch that reads `input`.
+    pub(super) fn of(input: &PhysicalPlan, database_id: DatabaseId) -> crate::Result<Self> {
+        Ok(Self {
+            collections: mask_source_collections(input, database_id),
+            renames: renamed_columns(input, database_id)?,
+        })
+    }
+}
 
 /// Masks and evaluates every branch of one set operation.
 pub(super) struct BranchStamper<'a> {
@@ -54,14 +77,13 @@ impl<'a> BranchStamper<'a> {
     /// `rows`, one branch's msgpack row array, masked by the rules of
     /// `sources` and then stamped with each of `computed_bytes`' columns
     /// under its alias. A column reads the columns stamped before it.
-    /// `sources` are the branch's mask sources, as `(qualifier, collection)`.
     /// With `positions`, each row then holds only the set operation's output
     /// columns, under the output keys.
     pub(super) fn stamp(
         &self,
         rows: Vec<u8>,
         computed_bytes: &[u8],
-        sources: &[(String, String)],
+        sources: &BranchSources,
         positions: Option<Positions<'_>>,
     ) -> crate::Result<Vec<u8>> {
         let masks = self.masking.masks(sources);
@@ -127,9 +149,9 @@ struct BranchMasking<'a> {
 
 impl BranchMasking<'_> {
     /// Whether a rule for the requester's roles covers one of `sources`.
-    fn masks(&self, sources: &[(String, String)]) -> bool {
+    fn masks(&self, sources: &BranchSources) -> bool {
         !self.roles.is_empty()
-            && sources.iter().any(|(_, collection)| {
+            && sources.collections.iter().any(|(_, collection)| {
                 self.store.has_any_rule_for_collection(
                     self.tenant_id.as_u64(),
                     collection,
@@ -139,10 +161,13 @@ impl BranchMasking<'_> {
     }
 
     /// Mask the stored cells of every row by the rules of `sources`.
-    fn mask(&self, rows: &mut [ShapedRow], sources: &[(String, String)]) {
+    fn mask(&self, rows: &mut [ShapedRow], sources: &BranchSources) {
         for row in rows.iter_mut() {
+            let tenant_id = self.tenant_id.as_u64();
             self.store
-                .apply_flat_row_typed(self.tenant_id.as_u64(), self.roles, sources, row);
+                .apply_renamed_typed(tenant_id, self.roles, &sources.renames, row);
+            self.store
+                .apply_flat_row_typed(tenant_id, self.roles, &sources.collections, row);
         }
     }
 
@@ -151,7 +176,7 @@ impl BranchMasking<'_> {
         &self,
         rows: &mut [ShapedRow],
         columns: &[CpComputedColumn],
-        sources: &[(String, String)],
+        sources: &BranchSources,
         sequences: &dyn SequenceAccess,
         crs: &nodedb_crs::CrsContext<'_>,
     ) -> crate::Result<()> {

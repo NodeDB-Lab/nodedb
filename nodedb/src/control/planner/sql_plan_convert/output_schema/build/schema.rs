@@ -26,6 +26,7 @@ use crate::control::server::response_shape::schema::{
 };
 use crate::control::server::response_shape::types::DdlColType;
 
+use super::super::alias_keys::key_by_alias;
 use super::super::columns::schema_from_star_sides;
 use super::super::cte_types::{CatalogRef, CteTypesCatalog};
 use super::super::lateral_star::{LateralInner, lateral_star_sides};
@@ -290,7 +291,16 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             if projection.is_empty() {
                 body
             } else {
-                super::tail_star::tail_schema(projection, body)
+                // The rows of a join body keep their table prefix.
+                let qualified = matches!(
+                    input.as_ref(),
+                    SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_)
+                );
+                key_by_alias(
+                    super::tail_star::tail_schema(projection, body),
+                    projection,
+                    qualified,
+                )
             }
         }
         // No single source collection spans both outer and inner rows, so

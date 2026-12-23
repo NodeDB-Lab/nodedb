@@ -108,6 +108,14 @@ pub(crate) async fn dispatch_and_respond(
         txn_id: None,
     };
 
+    // COMMIT refuses a written row whose newest version is above the block's
+    // snapshot. A planned statement takes the snapshot before it plans. These
+    // functions reach the gate without a plan, so they take it here.
+    txn_ctx
+        .txn_snapshot(state)
+        .await
+        .map_err(|e| DdlError::from_error(&e))?;
+
     let routed = route_in_tx_write(
         state,
         txn_ctx.sessions,
@@ -424,43 +432,27 @@ pub(crate) fn parse_i64(s: &str, func_name: &str) -> Result<i64, DdlError> {
     })
 }
 
-/// Parse optional `TTL => seconds` from remaining args.
-///
-/// Supports: `TTL => 86400` or just a bare number as the 4th arg.
+/// Parse the optional expiry that follows the delta: `TTL => seconds`, or the
+/// seconds alone. No argument means no expiry. Any other argument is refused,
+/// so a misspelled option never writes a counter that does not expire.
 pub(crate) fn parse_optional_ttl(args: &[String]) -> Result<u64, DdlError> {
-    if args.is_empty() {
+    let text = args.join(" ");
+    let text = text.trim();
+    if text.is_empty() {
         return Ok(0);
     }
-
-    // Check for `TTL => value` pattern.
-    for (i, arg) in args.iter().enumerate() {
-        let upper = arg.trim().to_uppercase();
-        if upper.starts_with("TTL") {
-            // Formats: "TTL => 86400" or split across args: "TTL", "=>", "86400"
-            if let Some(val_str) = upper.strip_prefix("TTL").map(|r| {
-                r.trim()
-                    .trim_start_matches("=>")
-                    .trim_start_matches('=')
-                    .trim()
-            }) && !val_str.is_empty()
-            {
-                return parse_ttl_seconds(val_str);
-            }
-            // Look at next arg(s) for the value.
-            for r in &args[i + 1..] {
-                let cleaned = r
-                    .trim()
-                    .trim_start_matches("=>")
-                    .trim_start_matches('=')
-                    .trim();
-                if !cleaned.is_empty() {
-                    return parse_ttl_seconds(cleaned);
-                }
-            }
+    let seconds = match text.get(..3) {
+        Some(name) if name.eq_ignore_ascii_case("TTL") => {
+            let value = text[3..].trim_start();
+            value
+                .strip_prefix("=>")
+                .or_else(|| value.strip_prefix('='))
+                .unwrap_or(value)
+                .trim()
         }
-    }
-
-    Ok(0)
+        _ => text,
+    };
+    parse_ttl_seconds(seconds)
 }
 
 /// Parse TTL seconds → milliseconds.

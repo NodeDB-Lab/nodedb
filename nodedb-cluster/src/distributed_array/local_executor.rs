@@ -68,7 +68,8 @@ pub trait ArrayLocalExecutor: Send + Sync + 'static {
     /// `array_id_msgpack` — zerompk encoding of `nodedb_array::types::ArrayId`.
     /// `slice_msgpack` — zerompk encoding of `nodedb_array::query::Slice`.
     /// `attr_projection` — attribute index list; empty means all attributes.
-    /// `limit` — maximum rows to return per shard (0 = unlimited).
+    /// `limit` — maximum rows to return per shard (`None` = unlimited,
+    /// `Some(0)` = no rows).
     /// `cell_filter_msgpack` — zerompk encoding of `SurrogateBitmap`; empty
     ///   means no filter.
     /// `shard_bucket` — optional bucket filter. When set, only tiles whose

@@ -244,7 +244,7 @@ fn slice_returns_only_cells_in_range() {
         array_id: aid.clone(),
         slice_msgpack: slice_bytes,
         attr_projection: vec![],
-        limit: 0,
+        limit: None,
         cell_filter: None,
         shard_bucket: None,
         system_time: nodedb_types::SystemTimeScope::Current,
@@ -295,7 +295,7 @@ fn slice_all_versions_emits_audit_log_ascending() {
         array_id: aid.clone(),
         slice_msgpack: slice_bytes,
         attr_projection: vec![],
-        limit: 0,
+        limit: None,
         cell_filter: None,
         shard_bucket: None,
         system_time: nodedb_types::SystemTimeScope::AllVersions,
@@ -366,7 +366,7 @@ fn slice_cell_filter_excludes_non_member_surrogates() {
         array_id: aid.clone(),
         slice_msgpack: slice_bytes,
         attr_projection: vec![],
-        limit: 0,
+        limit: None,
         cell_filter: Some(bm),
         shard_bucket: None,
         system_time: nodedb_types::SystemTimeScope::Current,
@@ -403,7 +403,7 @@ fn slice_in_bucket(
         array_id: aid.clone(),
         slice_msgpack: zerompk::to_msgpack_vec(&slice).unwrap(),
         attr_projection: vec![],
-        limit: 0,
+        limit: None,
         cell_filter: None,
         shard_bucket: bucket,
         system_time: nodedb_types::SystemTimeScope::Current,
@@ -484,7 +484,7 @@ fn slice_with_a_zone_returns_only_the_cells_inside_it() {
         array_id: aid.clone(),
         slice_msgpack: zerompk::to_msgpack_vec(&slice).unwrap(),
         attr_projection: vec![],
-        limit: 0,
+        limit: None,
         cell_filter: None,
         shard_bucket: None,
         system_time: nodedb_types::SystemTimeScope::Current,
@@ -521,7 +521,7 @@ fn slice_all_versions_with_a_zone_keeps_only_the_cells_inside_it() {
         array_id: aid.clone(),
         slice_msgpack: zerompk::to_msgpack_vec(&slice).unwrap(),
         attr_projection: vec![],
-        limit: 0,
+        limit: None,
         cell_filter: None,
         shard_bucket: None,
         system_time: nodedb_types::SystemTimeScope::AllVersions,
@@ -628,4 +628,38 @@ fn tiles_that_share_a_key_route_together_and_both_cells_read_back() {
         prefix_bits,
     };
     assert!(slice_in_bucket(&mut h, &aid, Some(other)).is_empty());
+}
+
+#[test]
+fn slice_limit_zero_returns_no_rows_current_and_all_versions() {
+    let mut h = Harness::new();
+    let s = schema_2d_f64("t6_limit0");
+    let aid = ArrayId::new(TenantId::new(1), "t6_limit0");
+    h.open(&aid, &s, 0xD3);
+    h.put(&aid, vec![cell(0, 0, 1.0), cell(1, 1, 2.0)], 1);
+    h.flush(&aid);
+
+    let slice_bytes = zerompk::to_msgpack_vec(&ArraySlice::new(vec![None, None])).unwrap();
+    for scope in [
+        nodedb_types::SystemTimeScope::Current,
+        nodedb_types::SystemTimeScope::AllVersions,
+    ] {
+        let r = h.send(ArrayOp::Slice {
+            array_id: aid.clone(),
+            slice_msgpack: slice_bytes.clone(),
+            attr_projection: vec![],
+            limit: Some(0),
+            cell_filter: None,
+            shard_bucket: None,
+            system_time: scope,
+            valid_at_ms: None,
+            zone_msgpack: Vec::new(),
+            physical: false,
+        });
+        assert_eq!(r.status, Status::Ok, "limit=Some(0) slice failed: {r:?}");
+        assert!(
+            decode_slice_rows(r.payload.as_ref()).is_empty(),
+            "limit=Some(0) must return no rows for {scope:?}"
+        );
+    }
 }

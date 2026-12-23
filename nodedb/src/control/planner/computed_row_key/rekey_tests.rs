@@ -142,3 +142,43 @@ fn a_lateral_rename_maps_its_output_to_its_source() {
         vec![("eid".to_string(), "id".to_string())]
     );
 }
+
+/// An evaluated entry leaves the column another entry reads in place, for a
+/// renamed column and for a second expression.
+#[test]
+fn an_alias_that_hides_a_read_column_is_rekeyed() {
+    for reader in [column("a"), plus_one("a")] {
+        let mut projection = vec![
+            Projection::Computed {
+                expr: plus_one("b"),
+                alias: "a".into(),
+            },
+            Projection::Computed {
+                expr: reader,
+                alias: "z".into(),
+            },
+        ];
+        let keys = rekey_projection(&mut projection, &mut [], &mut []);
+        assert_eq!(
+            keys.first(),
+            Some(&("a".to_string(), computed_row_key(0, "a")))
+        );
+    }
+}
+
+/// An alias that only its own expression reads, or that no entry reads,
+/// keeps its name.
+#[test]
+fn an_alias_that_hides_no_read_column_keeps_its_name() {
+    let mut projection = vec![
+        Projection::Computed {
+            expr: plus_one("a"),
+            alias: "a".into(),
+        },
+        Projection::Computed {
+            expr: column("b"),
+            alias: "z".into(),
+        },
+    ];
+    assert!(rekey_projection(&mut projection, &mut [], &mut []).is_empty());
+}

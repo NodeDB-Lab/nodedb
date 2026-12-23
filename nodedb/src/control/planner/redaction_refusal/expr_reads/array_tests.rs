@@ -78,7 +78,7 @@ fn every_read_of_an_array_under_a_policy_is_refused() {
             array_id: grid(),
             slice_msgpack: Vec::new(),
             attr_projection: Vec::new(),
-            limit: 0,
+            limit: None,
             slice_tile_keys: Vec::new(),
             prefix_bits: 8,
             system_time: SystemTimeScope::Current,

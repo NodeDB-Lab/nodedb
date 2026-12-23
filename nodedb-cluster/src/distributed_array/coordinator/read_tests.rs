@@ -97,7 +97,7 @@ async fn coord_slice_merges_rows_from_all_shards() {
         array_id_msgpack: vec![],
         slice_msgpack: vec![],
         attr_projection: vec![],
-        limit: 100,
+        limit: Some(100),
         cell_filter_msgpack: vec![],
         prefix_bits: 0,
         slice_tile_keys: vec![],
@@ -111,7 +111,7 @@ async fn coord_slice_merges_rows_from_all_shards() {
 
     // 3 shards × 2 rows each = 6 merged rows.
     let result = coord
-        .coord_slice(req, 0, nodedb_types::SystemTimeScope::Current)
+        .coord_slice(req, None, nodedb_types::SystemTimeScope::Current)
         .await
         .expect("coord_slice should succeed");
     assert_eq!(result.rows.len(), 6);
@@ -135,7 +135,7 @@ async fn coord_slice_applies_coordinator_limit() {
         array_id_msgpack: vec![],
         slice_msgpack: vec![],
         attr_projection: vec![],
-        limit: 3,
+        limit: Some(3),
         cell_filter_msgpack: vec![],
         prefix_bits: 0,
         slice_tile_keys: vec![],
@@ -148,7 +148,7 @@ async fn coord_slice_applies_coordinator_limit() {
     };
 
     let result = coord
-        .coord_slice(req, 4, nodedb_types::SystemTimeScope::Current)
+        .coord_slice(req, Some(4), nodedb_types::SystemTimeScope::Current)
         .await
         .expect("coord_slice with limit should succeed");
     assert_eq!(result.rows.len(), 4);
@@ -313,7 +313,7 @@ async fn coord_agg_or_reduces_truncated_before_horizon() {
 }
 
 #[tokio::test]
-async fn coord_slice_zero_limit_returns_all() {
+async fn coord_slice_none_limit_returns_all() {
     let row = zerompk::to_msgpack_vec(&"r").unwrap();
     let dispatch: Arc<dyn ShardRpcDispatch> = Arc::new(SliceEchoDispatch {
         rows: vec![row.clone(); 10],
@@ -323,7 +323,7 @@ async fn coord_slice_zero_limit_returns_all() {
         array_id_msgpack: vec![],
         slice_msgpack: vec![],
         attr_projection: vec![],
-        limit: 0,
+        limit: None,
         cell_filter_msgpack: vec![],
         prefix_bits: 0,
         slice_tile_keys: vec![],
@@ -335,9 +335,9 @@ async fn coord_slice_zero_limit_returns_all() {
         physical: false,
     };
 
-    // coordinator_limit = 0 → no cutoff → 20 rows.
+    // coordinator_limit = None → no cutoff → 20 rows.
     let result = coord
-        .coord_slice(req, 0, nodedb_types::SystemTimeScope::Current)
+        .coord_slice(req, None, nodedb_types::SystemTimeScope::Current)
         .await
         .expect("coord_slice unlimited should succeed");
     assert_eq!(result.rows.len(), 20);
@@ -399,7 +399,7 @@ async fn bucket_filters_partition_every_tile_across_shards() {
             array_id_msgpack: vec![],
             slice_msgpack: vec![],
             attr_projection: vec![],
-            limit: 0,
+            limit: None,
             cell_filter_msgpack: vec![],
             prefix_bits: 0,
             slice_tile_keys: vec![],
@@ -411,7 +411,7 @@ async fn bucket_filters_partition_every_tile_across_shards() {
             physical: false,
         };
         let result = coord
-            .coord_slice(req, 0, nodedb_types::SystemTimeScope::Current)
+            .coord_slice(req, None, nodedb_types::SystemTimeScope::Current)
             .await
             .expect("coord_slice");
         let mut got: Vec<u64> = result

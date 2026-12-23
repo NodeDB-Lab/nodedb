@@ -211,7 +211,7 @@ SELECT * FROM ARRAY_SLICE(
 | `array`   | Yes      | STRING        | Array name, as a string literal                                 |
 | `bounds`  | Yes      | STRING        | Quoted object literal `'{ dim: [lo, hi] }'`. Each range is closed: both ends are included. Omitted dims = full range |
 | `attrs`   | No       | ARRAY[STRING] | Attributes to project, such as `['height']`. `'*'` = all attributes. Omit it to read all attributes |
-| `limit`   | No       | INT         | Max cells returned, as a non-negative integer literal. Omit it for no limit |
+| `limit`   | No       | INT         | Max cells returned, as a non-negative integer literal. `NULL` or omitted means no limit, and `0` returns no cells |
 | `physical => true` | No | BOOL      | Named argument. Read each attribute physically: `raw * scale + offset` as `double precision` for an attribute with a `SCALE` or `OFFSET`, and `NULL` for a nodata cell. Default `false` |
 
 `ARRAY_SLICE` takes one named argument, `physical`. `ARRAY_PROJECT` and `ARRAY_ELEMENTWISE` take none. An unknown named argument, or `=` in place of `=>`, is refused:

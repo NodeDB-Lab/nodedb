@@ -41,8 +41,8 @@ pub enum ClusterArrayOp {
         slice_msgpack: Vec<u8>,
         /// Projected attribute indices (empty = all).
         attr_projection: Vec<u32>,
-        /// Maximum rows returned. 0 = unlimited.
-        limit: u32,
+        /// Maximum rows returned. `None` = unlimited.
+        limit: Option<u32>,
         /// Pre-computed tile keys for shard selection.
         slice_tile_keys: Vec<u64>,
         /// Routing granularity from the array catalog entry.

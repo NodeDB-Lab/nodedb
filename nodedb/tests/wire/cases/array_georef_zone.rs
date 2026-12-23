@@ -209,7 +209,7 @@ async fn slice_with_a_wgs84_zone_returns_the_cells_inside_it() {
     let got = pixel_cells(
         &server,
         &format!(
-            "SELECT * FROM ARRAY_SLICE('zpx', '{{row: [0, 31]}}', '*', 0, {zone}, \
+            "SELECT * FROM ARRAY_SLICE('zpx', '{{row: [0, 31]}}', '*', NULL, {zone}, \
              ARRAY['col', 'row'])"
         ),
     )
@@ -218,7 +218,7 @@ async fn slice_with_a_wgs84_zone_returns_the_cells_inside_it() {
 
     let world_rows = server
         .query_named_rows(&format!(
-            "SELECT * FROM ARRAY_SLICE('zwd', '{{x: [550000, 551000]}}', '*', 0, {zone}, NULL)"
+            "SELECT * FROM ARRAY_SLICE('zwd', '{{x: [550000, 551000]}}', '*', NULL, {zone}, NULL)"
         ))
         .await
         .expect("world slice");
@@ -254,7 +254,7 @@ async fn slice_all_versions_with_a_zone_keeps_both_versions_of_inside_cells() {
         .expect("ARRAY_FLUSH");
     let rows = server
         .query_named_rows(&format!(
-            "SELECT * FROM ARRAY_SLICE('zpx', '{{row: [0, 31]}}', '*', 0, {}, NULL) \
+            "SELECT * FROM ARRAY_SLICE('zpx', '{{row: [0, 31]}}', '*', NULL, {}, NULL) \
              AS OF SYSTEM TIME NULL",
             ewkt(&ring)
         ))
@@ -282,7 +282,7 @@ async fn a_zone_beside_the_box_narrows_to_no_rows() {
     let far = "'SRID=4326;POLYGON((100.5 6, 100.6 6, 100.6 6.1, 100.5 6.1, 100.5 6))'";
     let rows = server
         .query_named_rows(&format!(
-            "SELECT * FROM ARRAY_SLICE('zpx', '{{col: [0, 31]}}', '*', 0, {far}, NULL)"
+            "SELECT * FROM ARRAY_SLICE('zpx', '{{col: [0, 31]}}', '*', NULL, {far}, NULL)"
         ))
         .await
         .expect("an empty narrowed range is not an error");
