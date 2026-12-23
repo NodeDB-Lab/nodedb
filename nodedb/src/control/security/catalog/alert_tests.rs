@@ -53,3 +53,24 @@ fn delete_alert_rule() {
     assert!(!cat.delete_alert_rule(0, 1, "a1").unwrap());
     assert!(cat.load_all_alert_rules().unwrap().is_empty());
 }
+
+/// Rejects a read that ignores the database, the tenant or the name.
+#[test]
+fn get_alert_rule_reads_one_row() {
+    let cat = make_catalog();
+    cat.put_alert_rule(&make_alert("a1")).unwrap();
+    let mut other = make_alert("a1");
+    other.database_id = 4;
+    other.severity = "info".into();
+    cat.put_alert_rule(&other).unwrap();
+
+    let severity = |db, tenant, name: &str| {
+        cat.get_alert_rule(db, tenant, name)
+            .unwrap()
+            .map(|def| def.severity)
+    };
+    assert_eq!(severity(0, 1, "a1").as_deref(), Some("critical"));
+    assert_eq!(severity(4, 1, "a1").as_deref(), Some("info"));
+    assert_eq!(severity(0, 2, "a1"), None);
+    assert_eq!(severity(0, 1, "a"), None);
+}

@@ -12,6 +12,8 @@ use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::planner::sql_plan_convert::convert::db_qualified;
 use crate::control::security::audit::AuditEvent;
@@ -172,11 +174,14 @@ pub async fn create_rls_policy(
     // bare, user-typed name only for display (`SHOW RLS POLICIES`).
     let qualified_collection = db_qualified(database_id, collection);
 
-    if if_not_exists
-        && state
+    // This block's own CREATE and DROP count.
+    let exists = exists_in_block(
+        &RowKey::RlsPolicy(tenant_id, &qualified_collection, name),
+        state
             .rls
-            .policy_exists(tenant_id, &qualified_collection, name)
-    {
+            .policy_exists(tenant_id, &qualified_collection, name),
+    );
+    if exists && if_not_exists {
         return Ok(status("CREATE RLS POLICY"));
     }
 
@@ -211,13 +216,7 @@ pub async fn create_rls_policy(
     // Pre-check duplicate so the proposing node fails fast with a
     // clean SQLSTATE instead of going through raft only to be a
     // silent overwrite.
-    if state
-        .rls
-        .policy_exists(tenant_id, &qualified_collection, name)
-    {
-        if if_not_exists {
-            return Ok(status("CREATE RLS POLICY"));
-        }
+    if exists {
         return Err(DdlError::new(
             "42710",
             format!("RLS policy '{}' already exists on '{}'", name, collection),
@@ -276,10 +275,12 @@ pub async fn drop_rls_policy(
     let tenant_id = authorize_rls_scope(identity, tenant_id_override)?;
     let qualified_collection = db_qualified(database_id, collection);
 
-    if !state
-        .rls
-        .policy_exists(tenant_id, &qualified_collection, name)
-    {
+    if !exists_in_block(
+        &RowKey::RlsPolicy(tenant_id, &qualified_collection, name),
+        state
+            .rls
+            .policy_exists(tenant_id, &qualified_collection, name),
+    ) {
         if if_exists {
             return Ok(status("DROP RLS POLICY"));
         }

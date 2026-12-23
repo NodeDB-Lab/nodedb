@@ -9,6 +9,8 @@
 //!
 //! Syntax: `CREATE CONSUMER GROUP <name> ON <stream>`
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 use crate::event::cdc::consumer_group::ConsumerGroupDef;
@@ -70,11 +72,13 @@ pub async fn create_consumer_group(
             .lifecycle_lock(database_id, tenant_id, &stream_name, &group_name);
     let _group_guard = lifecycle_lock.lock().await;
 
-    if state
-        .group_registry
-        .get(database_id, tenant_id, &stream_name, &group_name)
-        .is_some()
-    {
+    if exists_in_block(
+        &RowKey::ConsumerGroup(database_id.as_u64(), tenant_id, &stream_name, &group_name),
+        state
+            .group_registry
+            .get(database_id, tenant_id, &stream_name, &group_name)
+            .is_some(),
+    ) {
         if if_not_exists {
             return Ok(status("CREATE CONSUMER GROUP"));
         }

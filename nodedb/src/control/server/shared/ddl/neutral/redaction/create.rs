@@ -9,6 +9,8 @@
 use nodedb_sql::ddl_ast::statement::RedactionRuleSpec;
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::planner::sql_plan_convert::convert::db_qualified;
 use crate::control::security::audit::AuditEvent;
@@ -118,10 +120,12 @@ pub async fn create_redaction_policy(
 
     // Pre-check the duplicate so the proposing node fails fast with a clean
     // SQLSTATE instead of going through raft only to be a silent overwrite.
-    if state
-        .redaction
-        .policy_exists(tenant_id, &qualified_collection, for_role)
-    {
+    if exists_in_block(
+        &RowKey::RedactionPolicy(tenant_id, &qualified_collection, for_role),
+        state
+            .redaction
+            .policy_exists(tenant_id, &qualified_collection, for_role),
+    ) {
         if if_not_exists {
             return Ok(status("CREATE REDACTION POLICY"));
         }

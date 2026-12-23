@@ -7,6 +7,8 @@
 //! removes the definition, messages, and the topic's consumer groups on every
 //! node.
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
@@ -41,11 +43,13 @@ pub async fn drop_topic(
         .lifecycle_lock(database_id, tenant_id, &name);
     let _guard = lifecycle_lock.lock().await;
 
-    if state
-        .ep_topic_registry
-        .get(database_id, tenant_id, &name)
-        .is_none()
-    {
+    if !exists_in_block(
+        &RowKey::Topic(database_id.as_u64(), tenant_id, &name),
+        state
+            .ep_topic_registry
+            .get(database_id, tenant_id, &name)
+            .is_some(),
+    ) {
         if if_exists {
             return Ok(status("DROP TOPIC"));
         }

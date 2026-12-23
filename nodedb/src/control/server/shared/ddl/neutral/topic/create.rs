@@ -9,6 +9,8 @@
 //!
 //! Syntax: `CREATE TOPIC <name> [WITH (RETENTION = '1 hour')]`
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
@@ -85,11 +87,13 @@ pub async fn create_topic(
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
 
-    if state
-        .ep_topic_registry
-        .get(database_id, tenant_id, &name)
-        .is_some()
-    {
+    if exists_in_block(
+        &RowKey::Topic(database_id.as_u64(), tenant_id, &name),
+        state
+            .ep_topic_registry
+            .get(database_id, tenant_id, &name)
+            .is_some(),
+    ) {
         return Err(DdlError::new(
             "42710",
             format!("topic '{name}' already exists"),

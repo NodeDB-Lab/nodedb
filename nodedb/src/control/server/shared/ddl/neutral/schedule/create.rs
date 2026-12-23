@@ -13,6 +13,8 @@
 //!   AS <sql_body>
 //! ```
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 use crate::event::scheduler::cron::CronExpr;
@@ -64,12 +66,14 @@ pub async fn create_schedule(
         std::borrow::Cow::Borrowed(s)
     })?;
 
-    // Check for duplicate.
-    if state
-        .schedule_registry
-        .get(database_id, tenant_id, name)
-        .is_some()
-    {
+    // Check for duplicate. This block's own CREATE and DROP count.
+    if exists_in_block(
+        &RowKey::Schedule(database_id.as_u64(), tenant_id, name),
+        state
+            .schedule_registry
+            .get(database_id, tenant_id, name)
+            .is_some(),
+    ) {
         return Err(DdlError::new(
             "42710",
             format!("schedule '{name}' already exists"),

@@ -10,6 +10,8 @@
 
 use nodedb_types::DatabaseId;
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
@@ -39,11 +41,13 @@ pub async fn drop_alert(
 
     let tenant_id = identity.tenant_id.as_u64();
 
-    if state
-        .alert_registry
-        .get(database_id.as_u64(), tenant_id, name)
-        .is_none()
-    {
+    if !exists_in_block(
+        &RowKey::AlertRule(database_id.as_u64(), tenant_id, name),
+        state
+            .alert_registry
+            .get(database_id.as_u64(), tenant_id, name)
+            .is_some(),
+    ) {
         if if_exists {
             return Ok(status("DROP ALERT"));
         }

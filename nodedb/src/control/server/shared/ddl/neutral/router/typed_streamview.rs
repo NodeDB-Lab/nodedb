@@ -90,7 +90,8 @@ pub(super) async fn try_typed(
             // handler runs. The `if_exists: false` case and the existing-group
             // case fall through to `drop_consumer_group`, which re-derives the
             // name / stream from `parts`. The guard checks the in-memory group registry for the
-            // identity tenant using the parsed name / stream verbatim.
+            // identity tenant using the parsed name / stream verbatim, with this
+            // block's own CREATE and DROP counted.
             let tid = identity.tenant_id.as_u64();
             let requested_stream = match parse_stream_ident_token(stream) {
                 Ok(requested_stream) => requested_stream,
@@ -107,10 +108,18 @@ pub(super) async fn try_typed(
                 &requested_stream,
             );
             if *if_exists
-                && state
-                    .group_registry
-                    .get(database_id, tid, &stream, &group)
-                    .is_none()
+                && !crate::control::catalog_overlay::exists_in_block(
+                    &crate::control::catalog_entry::incarnation::RowKey::ConsumerGroup(
+                        database_id.as_u64(),
+                        tid,
+                        &stream,
+                        &group,
+                    ),
+                    state
+                        .group_registry
+                        .get(database_id, tid, &stream, &group)
+                        .is_some(),
+                )
             {
                 return Some(Ok(vec![DdlResult::Status {
                     command: "DROP CONSUMER GROUP".to_string(),
