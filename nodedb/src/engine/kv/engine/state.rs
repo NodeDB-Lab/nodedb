@@ -126,6 +126,18 @@ impl KvEngine {
         )
     }
 
+    /// Apply `KvTuning` config to this engine before any tables are created
+    /// or restored from checkpoints/WAL.
+    pub fn set_tuning(&mut self, tuning: &nodedb_types::config::tuning::KvTuning) {
+        self.default_capacity = tuning.default_capacity;
+        self.load_factor_threshold = tuning.rehash_load_factor;
+        self.rehash_batch_size = tuning.rehash_batch_size;
+        self.inline_threshold = tuning.default_inline_threshold;
+        if self.tables.is_empty() {
+            self.expiry = ExpiryWheel::new(tuning.expiry_tick_ms, tuning.expiry_reap_budget);
+        }
+    }
+
     /// Check that `tkey` is either unclaimed or already bound to
     /// `(database_id, tenant_id, collection)`.
     pub fn check_collection_identity(

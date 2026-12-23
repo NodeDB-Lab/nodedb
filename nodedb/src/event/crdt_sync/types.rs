@@ -39,6 +39,10 @@ pub struct OutboundDelta {
     pub valid_interval: (i64, i64),
     /// WAL LSN on the source node. Used for ordering and dedup.
     pub lsn: u64,
+    /// WAL record LSN from `WriteEvent.record`, used on Origin to suppress
+    /// echoing a Lite-pushed write back to the session that submitted it.
+    /// Not added to the `RowPush` wire payload.
+    pub record_lsn: Option<u64>,
     /// Tenant context.
     pub tenant_id: u64,
     /// Origin node's peer ID for CRDT identity attribution.

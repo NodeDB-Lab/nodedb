@@ -47,7 +47,13 @@ pub(super) fn fixture() -> (Arc<SharedState>, CoreChannelDataSide, tempfile::Tem
 /// A raw proposer that stands in for a data group applying every entry: it
 /// answers each proposal with the payload `applied`.
 pub(super) fn applying_proposer() -> Arc<crate::control::wal_replication::AsyncRaftProposer> {
-    Arc::new(|_vshard, _key, _data, _deadline| Box::pin(async { Ok(b"applied".to_vec()) }))
+    Arc::new(|_vshard, _key, _data, _deadline| {
+        Box::pin(async {
+            Ok(crate::control::wal_replication::AppliedOutput::new(
+                b"applied".to_vec(),
+            ))
+        })
+    })
 }
 
 /// A write-class FTS delete on the test collection, authorized for dispatch.

@@ -74,6 +74,21 @@ impl NodeDbPgHandler {
                     tenant_id,
                     &stream,
                 );
+                if let Err(err) = crate::control::server::shared::ddl::neutral::consumer_group::commit::validate_commit_offset(
+                    &self.state,
+                    database_id,
+                    tenant_id,
+                    &stream,
+                    &group,
+                    partition_id,
+                    offset,
+                ) {
+                    return Some(Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "ERROR".to_owned(),
+                        err.sqlstate,
+                        err.message,
+                    )))));
+                }
                 self.sessions.defer_offset_commit(
                     session_id,
                     PendingOffsetCommit {

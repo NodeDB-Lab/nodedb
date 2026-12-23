@@ -5,7 +5,7 @@
 use crate::bridge::envelope::{PhysicalPlan, Status};
 use crate::control::state::SharedState;
 use nodedb_physical::physical_plan::KvOp;
-use nodedb_types::{DatabaseId, QualifiedCollection};
+use nodedb_types::{CollectionType, DatabaseId, QualifiedCollection};
 
 use super::codec::RespValue;
 use super::command::RespCommand;
@@ -23,7 +23,7 @@ pub async fn execute(
     match cmd.name.as_str() {
         "PING" => handle_ping(cmd),
         "ECHO" => handle_echo(cmd),
-        "SELECT" => handle_select(cmd, session),
+        "SELECT" => handle_select(cmd, session, state),
         "DBSIZE" => handle_dbsize(session, state).await,
         "GET" => super::handler_kv::handle_get(cmd, session, state).await,
         "SET" => super::handler_kv::handle_set(cmd, session, state).await,
@@ -81,7 +81,7 @@ fn handle_echo(cmd: &RespCommand) -> RespValue {
     }
 }
 
-fn handle_select(cmd: &RespCommand, session: &mut RespSession) -> RespValue {
+fn handle_select(cmd: &RespCommand, session: &mut RespSession, state: &SharedState) -> RespValue {
     match cmd.arg_str(0) {
         Some(name) if is_internal_collection(name) => {
             RespValue::err("NOPERM the internal catalog collection cannot be selected")
@@ -90,8 +90,41 @@ fn handle_select(cmd: &RespCommand, session: &mut RespSession) -> RespValue {
         // a database qualifier names no collection it can select.
         Some(name) => match QualifiedCollection::from_request(DatabaseId::DEFAULT, name) {
             Ok(qualified) => {
-                session.collection = qualified.as_str().to_string();
-                RespValue::ok()
+                // Before AUTH, do not probe the catalog (avoids both an
+                // unauthenticated collection-existence oracle and looking up
+                // under the placeholder default tenant before AUTH binds the
+                // caller's tenant). Data operations still fail closed with
+                // NOPERM until AUTH succeeds.
+                if session.identity.is_none() {
+                    session.collection = qualified.as_str().to_string();
+                    return RespValue::ok();
+                }
+                let bare = QualifiedCollection::bare_of_stored(qualified.as_str());
+                match state.credentials.catalog().get_collection(
+                    DatabaseId::DEFAULT,
+                    session.tenant_id.as_u64(),
+                    bare,
+                ) {
+                    Ok(Some(c))
+                        if c.is_active
+                            && matches!(c.collection_type, CollectionType::KeyValue(_)) =>
+                    {
+                        session.collection = qualified.as_str().to_string();
+                        RespValue::ok()
+                    }
+                    Ok(Some(c)) if !c.is_active => {
+                        RespValue::err(format!("ERR no such KV collection '{bare}'"))
+                    }
+                    Ok(Some(_)) => {
+                        RespValue::err(format!("ERR collection '{bare}' is not a KV collection"))
+                    }
+                    Ok(None) if bare == "default" => {
+                        session.collection = qualified.as_str().to_string();
+                        RespValue::ok()
+                    }
+                    Ok(None) => RespValue::err(format!("ERR no such KV collection '{bare}'")),
+                    Err(e) => RespValue::err(format!("ERR {e}")),
+                }
             }
             Err(e) => RespValue::err(format!("ERR invalid collection name: {e}")),
         },

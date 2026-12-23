@@ -264,3 +264,41 @@ fn write_sql_plans_mixed_case_keyword_and_space_collection_names() {
         "{refusal:?}"
     );
 }
+
+#[test]
+fn object_literal_insert_evaluates_constant_expressions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = std::sync::Arc::new(
+        crate::wal::WalManager::open_for_testing(&dir.path().join("test.wal")).expect("open WAL"),
+    );
+    let (dispatcher, _data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+    let state = SharedState::new(dispatcher, wal).expect("construct state");
+    let identity = AuthenticatedIdentity::new_internal_service(
+        1,
+        "insert-test",
+        nodedb_types::TenantId::new(1),
+        Vec::new(),
+        true,
+        None,
+        AuthenticatedIdentity::default_database_set(true),
+    );
+    let parsed = super::parse_write_statement(
+        &state,
+        &identity,
+        DatabaseId::DEFAULT,
+        "INSERT INTO docs { id: 'r1', n: 1 + 2, up: upper('hi'), ts: now() }",
+        "INSERT INTO ",
+    )
+    .expect("recognized")
+    .expect("parses");
+    let fields = &parsed.rows[0].fields;
+    assert_eq!(fields.get("n"), Some(&nodedb_types::Value::Integer(3)));
+    assert_eq!(
+        fields.get("up"),
+        Some(&nodedb_types::Value::String("HI".to_string()))
+    );
+    assert!(matches!(
+        fields.get("ts"),
+        Some(nodedb_types::Value::DateTime(_))
+    ));
+}

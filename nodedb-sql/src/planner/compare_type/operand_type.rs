@@ -293,10 +293,41 @@ fn binary_type(
             if let Some(width) = int_width_of(whole, scope) {
                 return integer(width);
             }
-            let (Some(a), Some(b)) = (
-                numeric_of(operand_type(left, scope)),
-                numeric_of(operand_type(right, scope)),
-            ) else {
+            let lt = operand_type(left, scope);
+            let rt = operand_type(right, scope);
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+                let is_offset = |t: OperandType| {
+                    matches!(
+                        t,
+                        OperandType::Typed(p)
+                            if p.class == CompareClass::Interval
+                                || matches!(p.name, "smallint" | "integer" | "bigint")
+                    )
+                };
+                match (lt, rt) {
+                    (OperandType::Typed(p), r)
+                        if p.class == CompareClass::Instant && is_offset(r) =>
+                    {
+                        return OperandType::Typed(p);
+                    }
+                    (l, OperandType::Typed(p))
+                        if matches!(op, BinaryOp::Add)
+                            && p.class == CompareClass::Instant
+                            && is_offset(l) =>
+                    {
+                        return OperandType::Typed(p);
+                    }
+                    (OperandType::Typed(a), OperandType::Typed(b))
+                        if matches!(op, BinaryOp::Sub)
+                            && a.class == CompareClass::Instant
+                            && b.class == CompareClass::Instant =>
+                    {
+                        return INTERVAL;
+                    }
+                    _ => {}
+                }
+            }
+            let (Some(a), Some(b)) = (numeric_of(lt), numeric_of(rt)) else {
                 return OperandType::Unknown;
             };
             if is_float(a) || is_float(b) {

@@ -37,8 +37,22 @@ pub type AsyncRaftProposer = dyn Fn(
     + Sync;
 
 /// What this node's apply of a proposed write returns: the Data Plane apply
-/// payload.
-pub type AppliedOutput = Vec<u8>;
+/// payload and optional WAL LSN of the forward write record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedOutput {
+    pub payload: Vec<u8>,
+    pub wal_lsn: Option<u64>,
+}
+
+impl AppliedOutput {
+    /// An applied output with no surfaced WAL LSN.
+    pub fn new(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            wal_lsn: None,
+        }
+    }
+}
 
 /// Where a proposed entry landed in its data group's Raft log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

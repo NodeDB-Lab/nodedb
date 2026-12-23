@@ -57,9 +57,12 @@ pub async fn create_schedule(
     CronExpr::parse(cron_expr)
         .map_err(|e| DdlError::new("42601", format!("invalid cron expression: {e}")))?;
 
-    // Validate SQL body parses.
-    crate::control::planner::procedural::parse_block(body_sql)
+    // Validate SQL body parses, including inner DML/object-literal statements.
+    let block = crate::control::planner::procedural::parse_block(body_sql)
         .map_err(|e| DdlError::new("42601", format!("schedule body parse error: {e}")))?;
+    super::super::body_dml_validate::validate_block_dml(&block, "schedule", |s| {
+        std::borrow::Cow::Borrowed(s)
+    })?;
 
     // Check for duplicate.
     if state

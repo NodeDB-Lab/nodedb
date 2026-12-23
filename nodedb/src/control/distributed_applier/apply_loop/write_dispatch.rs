@@ -309,11 +309,14 @@ async fn enqueue_generic_entry<'a>(
     .await;
     let started = match enqueued {
         Ok(pending) => Started::Running(Box::pin(async move {
-            let submitted = pending.finish(state).await.map(|outcome| outcome.response);
+            let (submitted, wal_lsn) = match pending.finish(state).await {
+                Ok(outcome) => (Ok(outcome.response), outcome.wal_lsn.map(|l| l.as_u64())),
+                Err(error) => (Err(error), None),
+            };
             FinishedApply {
                 group_id,
                 log_index,
-                outcome: conclude_generic_entry(tracker, pos, submitted),
+                outcome: conclude_generic_entry_with_lsn(tracker, pos, submitted, wal_lsn),
             }
         })),
         Err(error) => Started::Concluded(conclude_generic_entry(tracker, pos, Err(error))),
@@ -332,6 +335,15 @@ pub(super) fn conclude_generic_entry(
     pos: AppliedPosition,
     submitted: crate::Result<crate::bridge::envelope::Response>,
 ) -> EntryOutcome {
+    conclude_generic_entry_with_lsn(tracker, pos, submitted, None)
+}
+
+fn conclude_generic_entry_with_lsn(
+    tracker: &ProposeTracker,
+    pos: AppliedPosition,
+    submitted: crate::Result<crate::bridge::envelope::Response>,
+    wal_lsn: Option<u64>,
+) -> EntryOutcome {
     let AppliedPosition {
         group_id,
         log_index,
@@ -346,7 +358,9 @@ pub(super) fn conclude_generic_entry(
         // The response carries the versions the write stamped: the
         // entry's log position on the written vShard. The propose waiter
         // hands them back to the proposer.
-        Ok(resp) if resp.status == Status::Ok => Ok(AppliedWrite::from_response(&resp)),
+        Ok(resp) if resp.status == Status::Ok => {
+            Ok(AppliedWrite::from_response(&resp).with_wal_lsn(wal_lsn))
+        }
         Ok(resp) => committed_response_result(&resp),
         Err(e) => {
             tracing::warn!(

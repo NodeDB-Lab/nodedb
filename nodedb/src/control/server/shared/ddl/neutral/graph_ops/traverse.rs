@@ -79,7 +79,7 @@ fn check_tenant_graph_depth(
 ///
 /// A traversal discloses which nodes exist in a collection and how they are
 /// connected, so it carries the same read grant the collection's rows do.
-fn authorize_traversal(
+async fn authorize_traversal(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
@@ -92,6 +92,13 @@ fn authorize_traversal(
     // of rows whose contents are protected is the leak, so a read policy
     // refuses outright.
     let gate = RefusingReadGate::open(state, identity, database_id, collection, TRAVERSAL_WHAT)?;
+    super::support::ensure_graph_collection_exists(
+        state,
+        database_id,
+        gate.tenant_id(),
+        collection,
+    )
+    .await?;
 
     // Column redaction is refused here for the same reason and on the same
     // seam: the traversal returns topology, so there are no stored columns in
@@ -168,7 +175,7 @@ pub async fn traverse(
     if start.is_empty() {
         return Err(ddl_err("42601", "missing FROM '<node_id>'"));
     }
-    authorize_traversal(state, identity, database_id, &collection)?;
+    authorize_traversal(state, identity, database_id, &collection).await?;
     let depth = clamp_depth(depth, "DEPTH")?;
     let tenant_id = identity.tenant_id;
     check_tenant_graph_depth(state, tenant_id, depth, "DEPTH")?;
@@ -257,7 +264,7 @@ pub async fn neighbors(
     if node.is_empty() {
         return Err(ddl_err("42601", "missing OF '<node_id>'"));
     }
-    authorize_traversal(state, identity, database_id, &collection)?;
+    authorize_traversal(state, identity, database_id, &collection).await?;
     let dir = to_engine_direction(direction);
     let tenant_id = identity.tenant_id;
     let scope = read_scope(
@@ -353,7 +360,7 @@ pub async fn shortest_path(
             "GRAPH PATH requires FROM '<src>' TO '<dst>'",
         ));
     }
-    authorize_traversal(state, identity, database_id, &collection)?;
+    authorize_traversal(state, identity, database_id, &collection).await?;
     let max_depth = clamp_depth(max_depth, "MAX_DEPTH")?;
     let tenant_id = identity.tenant_id;
     check_tenant_graph_depth(state, tenant_id, max_depth, "MAX_DEPTH")?;

@@ -122,7 +122,8 @@ pub(super) async fn dispatch_local(
             crate::control::server::shared::session::StatementDeadline::of_statement(shared)
                 .tokio_instant(),
         )
-        .await?;
+        .await?
+        .payload;
         return Ok(DispatchOutcome {
             payloads: vec![payload],
             // A write carries no read watermark (Lsn::ZERO) and scans no

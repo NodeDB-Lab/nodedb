@@ -22,13 +22,50 @@ impl SqlCatalog for OriginCatalog {
     }
 
     fn session_context(&self) -> nodedb_sql::SessionEvalContext {
-        let current_database = self
-            .credentials
-            .catalog()
+        let catalog = self.credentials.catalog();
+        let current_database = catalog
             .get_database_name_by_id(self.database_id)
             .ok()
             .flatten()
             .unwrap_or_else(|| "default".to_owned());
+        let stored_udfs: Vec<_> = catalog
+            .load_functions_for_tenant(self.tenant_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| {
+                f.database_id == self.database_id
+                    && matches!(
+                        f.language,
+                        crate::control::security::catalog::FunctionLanguage::Sql
+                    )
+            })
+            .collect();
+        if !stored_udfs.is_empty() {
+            let mut versions = self
+                .recorded_versions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for f in &stored_udfs {
+                versions.record_unleased(
+                    DescriptorId::new(
+                        self.database_id.as_u64(),
+                        self.tenant_id,
+                        DescriptorKind::Function,
+                        f.name.clone(),
+                    ),
+                    f.descriptor_version.max(1),
+                );
+            }
+        }
+        let udfs = stored_udfs
+            .into_iter()
+            .map(|f| nodedb_sql::catalog::UserFunctionDef {
+                name: f.name,
+                params: f.parameters.into_iter().map(|p| p.name).collect(),
+                body_sql: f.compiled_body_sql.unwrap_or(f.body_sql),
+            })
+            .collect();
+        nodedb_sql::resolver::udf::set_active_user_functions(udfs);
         nodedb_sql::SessionEvalContext::default()
             .with_current_user(&self.current_user)
             .with_session_user(&self.session_user)

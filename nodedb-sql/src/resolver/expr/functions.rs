@@ -83,6 +83,10 @@ pub(super) fn convert_function_depth(
     // runtime (`nodedb_query::functions::eval_function`'s fallback). Reject
     // it here instead, so the whole statement fails at plan time.
     if FUNCTION_REGISTRY.lookup(&name).is_none() {
+        if let Some(udf) = crate::resolver::udf::lookup_user_function(&name) {
+            let args = collect_function_args(&name, func, depth, scope)?;
+            return crate::resolver::udf::resolve_udf_call(&udf, args);
+        }
         return Err(SqlError::UndefinedFunction { name });
     }
 

@@ -5,13 +5,17 @@
 
 use std::sync::Arc;
 
-use pgwire::api::results::{DataRowEncoder, QueryResponse, Response};
-use pgwire::error::PgWireResult;
+use futures::SinkExt;
+use futures::sink::Sink;
+use pgwire::api::results::{DataRowEncoder, QueryResponse, Response, Tag};
+use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::messages::PgWireBackendMessage;
 
 use crate::control::security::auth_context::AuthContext;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::pgwire::ddl_encode::ddl_results_to_pgwire;
 use crate::control::server::pgwire::types::wire_type::TEXT_RESULTS;
+use crate::control::server::shared::ddl::DdlError;
 use crate::control::server::shared::ddl::neutral::change_read_gate::{
     current_delivery_identity, gate_change_collection_allowing_rls, gate_change_wildcard,
 };
@@ -147,6 +151,99 @@ impl NodeDbPgHandler {
         );
         (notifications, halted_channels)
     }
+
+    /// Handle `CANCEL LIVE SELECT <id>`.
+    pub(super) fn handle_cancel_live_select(
+        &self,
+        session_id: SessionId,
+        sql: &str,
+    ) -> PgWireResult<Vec<Response>> {
+        let sub_id = parse_cancel_live_select(sql).map_err(|err| {
+            PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                err.sqlstate,
+                err.message,
+            )))
+        })?;
+        if !self.sessions.cancel_live_subscription(session_id, sub_id) {
+            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                "42704".to_owned(),
+                format!("live subscription {sub_id} not found"),
+            ))));
+        }
+        Ok(vec![Response::Execution(Tag::new("CANCEL LIVE SELECT"))])
+    }
+
+    /// Re-check LIVE SELECT authorization and flush queued LIVE SELECT and
+    /// LISTEN/NOTIFY notifications as pgwire backend messages. Shared by both
+    /// simple-query and extended-query handlers.
+    pub(super) async fn flush_pending_notifications<C>(
+        &self,
+        client: &mut C,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+    ) where
+        C: Sink<PgWireBackendMessage> + Unpin + Send,
+        C::Error: std::fmt::Debug,
+    {
+        if self.sessions.has_live_subscriptions(session_id) {
+            let (notifications, halted_channels) = self
+                .drain_authorized_live_notifications(identity, session_id)
+                .await;
+            for channel in halted_channels {
+                let notice = super::super::types::notice_warning(&format!(
+                    "LIVE SELECT subscription on channel '{channel}' halted: authorization or policy changed"
+                ));
+                let _ = client
+                    .send(PgWireBackendMessage::NoticeResponse(notice))
+                    .await;
+            }
+            for (channel, payload) in notifications {
+                let notification = pgwire::messages::response::NotificationResponse::new(
+                    0, // backend PID (not meaningful for NodeDB)
+                    channel, payload,
+                );
+                let _ = client
+                    .send(PgWireBackendMessage::NotificationResponse(notification))
+                    .await;
+            }
+        }
+
+        if self.sessions.has_listen_subscriptions(session_id) {
+            let notifications = self.sessions.drain_listen_notifications(session_id);
+            for n in notifications {
+                let notification = pgwire::messages::response::NotificationResponse::new(
+                    n.pid, n.channel, n.payload,
+                );
+                let _ = client
+                    .send(PgWireBackendMessage::NotificationResponse(notification))
+                    .await;
+            }
+        }
+    }
+}
+
+/// Parse `CANCEL LIVE SELECT <u64>[;]` (case-insensitive, whitespace-tolerant).
+pub(super) fn parse_cancel_live_select(sql: &str) -> Result<u64, DdlError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() != 4
+        || !parts[0].eq_ignore_ascii_case("CANCEL")
+        || !parts[1].eq_ignore_ascii_case("LIVE")
+        || !parts[2].eq_ignore_ascii_case("SELECT")
+    {
+        return Err(DdlError::new(
+            "42601",
+            "expected CANCEL LIVE SELECT <subscription_id>",
+        ));
+    }
+    parts[3].parse::<u64>().map_err(|_| {
+        DdlError::new(
+            "42601",
+            format!("invalid live subscription id: '{}'", parts[3]),
+        )
+    })
 }
 
 #[cfg(test)]

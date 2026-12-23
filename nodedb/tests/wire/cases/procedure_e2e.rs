@@ -151,3 +151,31 @@ async fn procedure_savepoint_syntax() {
 
     server.exec("DROP PROCEDURE sp_test").await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn procedure_calls_user_defined_sql_function() {
+    let server = TestServer::start().await;
+
+    server
+        .exec("CREATE FUNCTION udf_double_652(x INT) RETURNS INT AS $$x * 2$$")
+        .await
+        .expect("create udf_double_652");
+    server
+        .exec(
+            "CREATE PROCEDURE call_udf_652(x INT, OUT res INT) AS \
+             BEGIN \
+               res := udf_double_652(x); \
+             END",
+        )
+        .await
+        .expect("create call_udf_652");
+
+    let rows = server
+        .query_rows("CALL call_udf_652(21)")
+        .await
+        .expect("CALL call_udf_652");
+    assert_eq!(rows, vec![vec!["42".to_string()]]);
+
+    server.exec("DROP PROCEDURE call_udf_652").await.unwrap();
+    server.exec("DROP FUNCTION udf_double_652").await.unwrap();
+}

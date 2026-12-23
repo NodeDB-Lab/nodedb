@@ -177,3 +177,26 @@ async fn registry_completeness_smoke_types_typeof() {
         .expect("type_of(42) must succeed now that misc.rs registers it");
     assert_eq!(rows, vec!["int".to_string()]);
 }
+
+#[tokio::test]
+async fn user_defined_sql_function_is_callable_and_dropped_function_errors() {
+    let srv = TestServer::start().await;
+    srv.exec(
+        "CREATE FUNCTION full_name(first_name TEXT, last_name TEXT) \
+         RETURNS TEXT LANGUAGE SQL AS $$concat(first_name, ' ', last_name)$$",
+    )
+    .await
+    .expect("CREATE FUNCTION full_name");
+
+    let rows = srv
+        .query_text("SELECT full_name('Ada', 'Lovelace')")
+        .await
+        .expect("call full_name");
+    assert_eq!(rows, vec!["Ada Lovelace".to_string()]);
+
+    srv.exec("DROP FUNCTION full_name")
+        .await
+        .expect("DROP FUNCTION full_name");
+    srv.expect_error("SELECT full_name('Ada', 'Lovelace')", "does not exist")
+        .await;
+}

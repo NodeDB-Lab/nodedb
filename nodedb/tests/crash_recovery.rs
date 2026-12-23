@@ -231,3 +231,23 @@ async fn spatial_index_survives_kill_9() {
         "spatial R-tree not rebuilt after kill -9 (got {recovered:?})"
     );
 }
+
+#[test]
+fn crash_harness_scrubs_inherited_nodedb_env_vars() {
+    let mut cmd = std::process::Command::new("nodedb");
+    let inherited = [
+        std::ffi::OsString::from("NODEDB_CONFIG"),
+        std::ffi::OsString::from("NODEDB_HOST"),
+        std::ffi::OsString::from("PATH"),
+        std::ffi::OsString::from("HOME"),
+    ];
+    CrashHarness::scrub_nodedb_env(&mut cmd, inherited);
+    let removed: Vec<&str> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| v.is_none().then_some(k.to_str()?))
+        .collect();
+    assert!(removed.contains(&"NODEDB_CONFIG"));
+    assert!(removed.contains(&"NODEDB_HOST"));
+    assert!(!removed.contains(&"PATH"));
+    assert!(!removed.contains(&"HOME"));
+}

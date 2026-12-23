@@ -18,6 +18,8 @@ pub struct CoreCompactionConfig {
     pub timeseries: nodedb_types::config::tuning::TimeseriesToning,
     /// Vector engine tuning: seal threshold and PQ / IVF defaults.
     pub vector: nodedb_types::config::tuning::VectorTuning,
+    /// KV engine tuning: initial hash table capacity, rehash thresholds, expiry wheel.
+    pub kv: nodedb_types::config::tuning::KvTuning,
     /// How often this core's event loop flushes vector + sparse-vector
     /// indexes to disk (the per-core backstop checkpoint, distinct from but
     /// sourced from the same `[checkpoint].interval_secs` as the Control
@@ -42,6 +44,7 @@ impl Default for CoreCompactionConfig {
             graph: nodedb_types::config::tuning::GraphTuning::default(),
             timeseries: nodedb_types::config::tuning::TimeseriesToning::default(),
             vector: nodedb_types::config::tuning::VectorTuning::default(),
+            kv: nodedb_types::config::tuning::KvTuning::default(),
             checkpoint_interval: std::time::Duration::from_secs(300),
             commit_snapshot_window: nodedb_types::config::tuning::NetworkTuning::default()
                 .snapshot_max_hold(),

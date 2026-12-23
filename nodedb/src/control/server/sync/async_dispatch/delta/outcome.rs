@@ -44,6 +44,17 @@ pub(super) fn frame_for_dispatch(
     provisional_ack: &SyncFrame,
     dispatch_result: crate::Result<Vec<u8>>,
 ) -> Option<SyncFrame> {
+    frame_for_dispatch_with_lsn(delta_msg, provisional_ack, dispatch_result, None)
+}
+
+/// Build the client frame for a completed dispatch, stamping `wal_lsn` onto
+/// `DeltaAckMsg.lsn` when available.
+pub(super) fn frame_for_dispatch_with_lsn(
+    delta_msg: &DeltaPushMsg,
+    provisional_ack: &SyncFrame,
+    dispatch_result: crate::Result<Vec<u8>>,
+    wal_lsn: Option<u64>,
+) -> Option<SyncFrame> {
     let payload = match dispatch_result {
         Ok(payload) => payload,
         Err(error) => return frame_for_dispatch_error(delta_msg, &error),
@@ -70,9 +81,13 @@ pub(super) fn frame_for_dispatch(
     };
 
     match gate_result.outcome {
-        SyncOutcome::Ack(status) => {
-            ack_frame(delta_msg, provisional_ack, status, gate_result.applied_seq)
-        }
+        SyncOutcome::Ack(status) => ack_frame(
+            delta_msg,
+            provisional_ack,
+            status,
+            gate_result.applied_seq,
+            wal_lsn,
+        ),
         SyncOutcome::Rejected(violation) => reject_frame(delta_msg, &violation),
     }
 }
@@ -83,6 +98,7 @@ fn ack_frame(
     provisional_ack: &SyncFrame,
     status: AckStatus,
     applied_seq: u64,
+    wal_lsn: Option<u64>,
 ) -> Option<SyncFrame> {
     if let AckStatus::Gap { expected } = &status {
         warn!(
@@ -98,7 +114,7 @@ fn ack_frame(
     };
     let ack = DeltaAckMsg {
         mutation_id,
-        lsn: 0, // WAL LSN is not surfaced by dispatch_system_with_source; left as 0.
+        lsn: wal_lsn.unwrap_or(0),
         clock_skew_warning_ms,
         applied_seq,
         status,
@@ -120,6 +136,7 @@ fn retryable_gap_ack(delta_msg: &DeltaPushMsg, provisional_ack: &SyncFrame) -> O
         // The mark is whatever the Data Plane last committed; reporting the
         // delta's own seq would claim an apply that may not have happened.
         delta_msg.seq.saturating_sub(1),
+        None,
     )
 }
 

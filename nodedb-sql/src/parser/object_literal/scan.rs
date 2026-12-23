@@ -306,7 +306,146 @@ fn parse_value(chars: &[char], pos: &mut usize, depth: usize) -> Result<Literal,
         Some(&'[') => return parse_array(chars, pos, depth).map(Literal::Array),
         _ => {}
     }
-    parse_scalar(chars, pos).map(Literal::Value)
+    let start = *pos;
+    match parse_scalar(chars, pos) {
+        Ok(val) => {
+            let mut look = *pos;
+            skip_ws(chars, &mut look);
+            if matches!(chars.get(look), None | Some(',' | '}' | ']')) {
+                Ok(Literal::Value(val))
+            } else {
+                *pos = start;
+                scan_balanced_expr(chars, pos).map(Literal::Expr)
+            }
+        }
+        Err(err) => {
+            if matches!(err, SqlError::InvalidTextRepresentation { .. }) {
+                return Err(err);
+            }
+            *pos = start;
+            let Ok(raw) = scan_balanced_expr(chars, pos) else {
+                *pos = start;
+                return Err(err);
+            };
+            if looks_like_sql_expr(&raw) {
+                Ok(Literal::Expr(raw))
+            } else {
+                *pos = start;
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Returns true when a scanned raw token looks like a SQL expression rather
+/// than an unrecognized bare identifier.
+fn looks_like_sql_expr(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "current_timestamp" | "current_date" | "current_user" | "session_user" | "current_database"
+    ) {
+        return true;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    for ch in raw.chars() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            _ if !in_single && !in_double => {
+                if matches!(ch, '(' | '+' | '-' | '*' | '/' | '%' | '|' | ':' | '.') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Scan a balanced SQL expression up to the next top-level `,`, `}`, or `]`.
+fn scan_balanced_expr(chars: &[char], pos: &mut usize) -> Result<String, SqlError> {
+    let start = *pos;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while *pos < chars.len() {
+        let ch = chars[*pos];
+        if in_single {
+            if ch == '\'' {
+                if chars.get(*pos + 1) == Some(&'\'') {
+                    *pos += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            *pos += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                if chars.get(*pos + 1) == Some(&'"') {
+                    *pos += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            *pos += 1;
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '(' => paren += 1,
+            ')' => {
+                paren = paren.checked_sub(1).ok_or_else(|| SqlError::Parse {
+                    detail: format!("unmatched ')' at position {pos} in object literal"),
+                })?;
+            }
+            '[' => bracket += 1,
+            ']' => {
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    break;
+                }
+                bracket = bracket.checked_sub(1).ok_or_else(|| SqlError::Parse {
+                    detail: format!("unmatched ']' at position {pos} in object literal"),
+                })?;
+            }
+            '{' => brace += 1,
+            '}' => {
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    break;
+                }
+                brace = brace.checked_sub(1).ok_or_else(|| SqlError::Parse {
+                    detail: format!("unmatched '}}' at position {pos} in object literal"),
+                })?;
+            }
+            ',' if paren == 0 && bracket == 0 && brace == 0 => break,
+            _ => {}
+        }
+        *pos += 1;
+    }
+    if in_single || in_double {
+        return Err(SqlError::Parse {
+            detail: "unterminated string literal in object literal expression".to_string(),
+        });
+    }
+    if paren != 0 || bracket != 0 || brace != 0 {
+        return Err(SqlError::Parse {
+            detail: "unbalanced delimiters in object literal expression".to_string(),
+        });
+    }
+    let raw: String = chars.get(start..*pos).unwrap_or_default().iter().collect();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SqlError::Parse {
+            detail: format!("expected expression at position {start}"),
+        });
+    }
+    Ok(trimmed.to_string())
 }
 
 /// A `$N` parameter reference at `pos`: its 1-based index.
@@ -705,5 +844,25 @@ mod tests {
                 .expect("starts with bracket")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn template_parser_scans_sql_expressions() {
+        use crate::parser::object_literal::{Literal, parse_object_template_complete};
+
+        let tpl = parse_object_template_complete(
+            "{ ts: now(), sum: 1 + 2, msg: concat('a,b}', 'c'), ref: NEW.id }",
+        )
+        .expect("starts with brace")
+        .expect("parses");
+
+        assert_eq!(tpl.get("ts"), Some(&Literal::Expr("now()".to_string())));
+        assert_eq!(tpl.get("sum"), Some(&Literal::Expr("1 + 2".to_string())));
+        assert_eq!(
+            tpl.get("msg"),
+            Some(&Literal::Expr("concat('a,b}', 'c')".to_string()))
+        );
+        assert_eq!(tpl.get("ref"), Some(&Literal::Expr("NEW.id".to_string())));
+        assert!(tpl.get("ts").unwrap().clone().into_value().is_err());
     }
 }

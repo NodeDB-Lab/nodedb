@@ -64,7 +64,7 @@ pub fn shape_graph_rag(
 }
 
 /// The columns of a fused hit, in the order a client reads them.
-const HIT_COLUMNS: [(&str, DdlColType); 5] = [
+pub(crate) const HIT_COLUMNS: [(&str, DdlColType); 5] = [
     ("node_id", DdlColType::Text),
     ("rrf_score", DdlColType::Float8),
     ("vector_rank", DdlColType::Int8),

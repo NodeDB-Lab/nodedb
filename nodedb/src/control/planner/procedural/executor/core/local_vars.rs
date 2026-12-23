@@ -98,7 +98,8 @@ impl<'a> StatementExecutor<'a> {
             Some(expr) => {
                 let effective = self.effective_bindings(bindings);
                 let bound = effective.substitute(&expr.sql);
-                eval::evaluate_to_value(self.state, self.tenant_id, &bound).await?
+                eval::evaluate_to_value(self.state, self.database_id, self.tenant_id, &bound)
+                    .await?
             }
             None => nodedb_types::Value::Null,
         };
@@ -115,7 +116,9 @@ impl<'a> StatementExecutor<'a> {
     ) -> crate::Result<()> {
         let effective = self.effective_bindings(bindings);
         let bound_expr = effective.substitute(&expr.sql);
-        let value = eval::evaluate_to_value(self.state, self.tenant_id, &bound_expr).await?;
+        let value =
+            eval::evaluate_to_value(self.state, self.database_id, self.tenant_id, &bound_expr)
+                .await?;
         self.assign_target_value(&target.to_lowercase(), value);
         Ok(())
     }

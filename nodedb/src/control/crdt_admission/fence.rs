@@ -95,7 +95,7 @@ pub(super) async fn apply_fenced(
     // Every replica gives the write the source this node dispatches it
     // with.
     .with_event_source(workflow.event_source);
-    let payload = workflow
+    let applied = workflow
         .propose(crate::control::wal_replication::propose_replicated_entry(
             workflow.state,
             raw,
@@ -105,7 +105,8 @@ pub(super) async fn apply_fenced(
         .await?;
     // This node's apply of the entry recorded its commit HLC.
     Ok(CrdtAdmissionOutcome {
-        payload,
+        payload: applied.payload,
         trimmed_ops: 0,
+        wal_lsn: applied.wal_lsn,
     })
 }

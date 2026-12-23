@@ -234,7 +234,7 @@ async fn wrapped_callback_serializes_the_unchanged_raw_proposer() {
                 entered.notify_one();
                 release.notified().await;
                 active.fetch_sub(1, Ordering::SeqCst);
-                Ok(data)
+                Ok(crate::control::wal_replication::AppliedOutput::new(data))
             })
         })
     };
@@ -254,13 +254,21 @@ async fn wrapped_callback_serializes_the_unchanged_raw_proposer() {
     assert_eq!(maximum.load(Ordering::SeqCst), 1);
     release.notify_one();
     assert_eq!(
-        first.await.expect("first joins").expect("first success"),
+        first
+            .await
+            .expect("first joins")
+            .expect("first success")
+            .payload,
         vec![1]
     );
     entered.notified().await;
     release.notify_one();
     assert_eq!(
-        second.await.expect("second joins").expect("second success"),
+        second
+            .await
+            .expect("second joins")
+            .expect("second success")
+            .payload,
         vec![2]
     );
     assert_eq!(maximum.load(Ordering::SeqCst), 1);
@@ -275,7 +283,7 @@ fn recording_proposer() -> (Arc<AsyncRaftProposer>, Arc<std::sync::Mutex<Vec<u64
             let proposed = Arc::clone(&proposed);
             Box::pin(async move {
                 proposed.lock().expect("proposed log").push(key);
-                Ok(data)
+                Ok(crate::control::wal_replication::AppliedOutput::new(data))
             })
         })
     };
@@ -355,11 +363,16 @@ async fn a_queued_proposal_past_its_deadline_leaves_the_queue_and_never_proposes
         second
             .await
             .expect("second joins")
-            .expect("second proposes"),
+            .expect("second proposes")
+            .payload,
         vec![22]
     );
     assert_eq!(
-        third.await.expect("third joins").expect("third proposes"),
+        third
+            .await
+            .expect("third joins")
+            .expect("third proposes")
+            .payload,
         vec![23]
     );
     assert_eq!(
@@ -394,7 +407,7 @@ fn two_phase_submit(
                             detail: format!("test apply gate closed: {e}"),
                         })?
                         .forget();
-                    Ok(data)
+                    Ok(crate::control::wal_replication::AppliedOutput::new(data))
                 }),
             })
         })
@@ -439,8 +452,16 @@ async fn two_writes_of_one_vshard_wait_for_their_applies_at_once() {
 
     release.add_permits(2);
     let mut results = vec![
-        first.await.expect("first joins").expect("first applies"),
-        second.await.expect("second joins").expect("second applies"),
+        first
+            .await
+            .expect("first joins")
+            .expect("first applies")
+            .payload,
+        second
+            .await
+            .expect("second joins")
+            .expect("second applies")
+            .payload,
     ];
     results.sort();
     assert_eq!(results, vec![vec![1], vec![2]]);

@@ -413,14 +413,54 @@ pub(crate) fn graph_nodes_to_ranked_results(
         .collect();
     sorted.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
 
+    // Standard competition ranking: nodes at the same hop distance share the
+    // same rank (and therefore receive the same graph RRF contribution).
+    let mut prev_dist: Option<usize> = None;
+    let mut current_rank = 0usize;
     sorted
         .into_iter()
         .enumerate()
-        .map(|(rank, (node_id, hop_dist))| RankedResult {
-            document_id: RagKey::Node(node_id.clone()),
-            rank,
-            score: hop_dist as f32,
-            source: "graph",
+        .map(|(idx, (node_id, hop_dist))| {
+            if prev_dist != Some(hop_dist) {
+                current_rank = idx;
+                prev_dist = Some(hop_dist);
+            }
+            RankedResult {
+                document_id: RagKey::Node(node_id.clone()),
+                rank: current_rank,
+                score: hop_dist as f32,
+                source: "graph",
+            }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_nodes_share_rank_within_equal_hop_distance() {
+        let mut hops = HashMap::new();
+        hops.insert("seed".to_string(), 0);
+        hops.insert("b".to_string(), 1);
+        hops.insert("a".to_string(), 1);
+        hops.insert("c".to_string(), 1);
+        hops.insert("far".to_string(), 2);
+
+        let ranked = graph_nodes_to_ranked_results(&hops);
+        let ranks: HashMap<&str, usize> = ranked
+            .iter()
+            .filter_map(|r| match &r.document_id {
+                RagKey::Node(name) => Some((name.as_str(), r.rank)),
+                RagKey::Row(_) | RagKey::Unbound(_) => None,
+            })
+            .collect();
+
+        assert_eq!(ranks.get("seed"), Some(&0));
+        assert_eq!(ranks.get("a"), Some(&1));
+        assert_eq!(ranks.get("b"), Some(&1));
+        assert_eq!(ranks.get("c"), Some(&1));
+        assert_eq!(ranks.get("far"), Some(&4));
+    }
 }

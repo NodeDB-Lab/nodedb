@@ -472,6 +472,60 @@ async fn verify_audit_chain_still_answers_a_superuser() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_audit_chain_rejects_zero_and_inverted_ranges() {
+    let server = TestServer::start().await;
+
+    let zero_err = server
+        .query_text_joined("SELECT VERIFY_AUDIT_CHAIN(0, 5)")
+        .await
+        .expect_err("from_seq = 0 must fail");
+    assert!(
+        zero_err.contains("from_seq must be >= 1"),
+        "unexpected error for from_seq=0: {zero_err}"
+    );
+
+    let inverted_err = server
+        .query_text_joined("SELECT VERIFY_AUDIT_CHAIN(5, 1)")
+        .await
+        .expect_err("from_seq > to_seq must fail");
+    assert!(
+        inverted_err.contains("from_seq (5) > to_seq (1)"),
+        "unexpected error for inverted range: {inverted_err}"
+    );
+
+    let past_tail = server
+        .query_text_joined("SELECT VERIFY_AUDIT_CHAIN(900000, 900010)")
+        .await
+        .expect("past-tail range should return report with valid=false")
+        .join(" ");
+    assert!(
+        past_tail.contains("\"valid\":false") && past_tail.contains("\"entries_checked\":0"),
+        "past-tail range must report valid=false and entries_checked=0, got: {past_tail}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn monitor_role_is_denied_all_audit_read_paths() {
+    let server = TestServer::start().await;
+    server
+        .exec(&format!(
+            "CREATE USER qfn_audit_monitor WITH PASSWORD '{PASSWORD}' ROLE monitor"
+        ))
+        .await
+        .expect("create monitor user");
+
+    for sql in [
+        "SELECT * FROM _system.audit_log",
+        "SHOW AUDIT LOG",
+        "VERIFY AUDIT CHAIN",
+        "SELECT VERIFY_AUDIT_CHAIN(1, 2)",
+    ] {
+        let result = run_as(&server, "qfn_audit_monitor", sql).await;
+        assert_permission_denied(sql, result);
+    }
+}
+
 /// `KV_INCR` reports the value it computed, so it is a read as well as a write
 /// and needs both grants on the collection it names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

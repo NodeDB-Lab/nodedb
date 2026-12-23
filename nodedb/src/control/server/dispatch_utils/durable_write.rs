@@ -236,7 +236,9 @@ async fn propose_if_replicable(
         .with_user_roles(user_roles);
     let deadline = crate::control::server::shared::session::StatementDeadline::of_statement(shared)
         .tokio_instant();
-    let payload = propose_replicated_entry(shared, proposer, entry, deadline).await?;
+    let payload = propose_replicated_entry(shared, proposer, entry, deadline)
+        .await?
+        .payload;
     Ok(Some(replicated_write_response(shared, payload)))
 }
 

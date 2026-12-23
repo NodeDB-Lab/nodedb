@@ -336,3 +336,26 @@ async fn apply_delta_and_finalize_returns_gap_ack_when_surrogate_assign_is_not_l
     );
     assert_eq!(decoded.applied_seq, msg.seq.saturating_sub(1));
 }
+
+#[test]
+fn delta_ack_carries_surfaced_wal_lsn() {
+    let payload = zerompk::to_msgpack_vec(&nodedb_types::sync::wire::SyncAckResult::acked(
+        nodedb_types::sync::wire::AckStatus::Applied,
+        7,
+    ))
+    .expect("encode gate result");
+    let frame = super::super::outcome::frame_for_dispatch_with_lsn(
+        &delta(),
+        &ack(),
+        Ok(payload),
+        Some(999),
+    )
+    .expect("ack frame");
+    assert_eq!(frame.msg_type, SyncMessageType::DeltaAck);
+    let decoded = frame
+        .decode_body::<nodedb_types::sync::wire::DeltaAckMsg>()
+        .expect("decode DeltaAckMsg");
+    assert_eq!(decoded.lsn, 999);
+    assert_eq!(decoded.applied_seq, 7);
+    assert_eq!(decoded.status, nodedb_types::sync::wire::AckStatus::Applied);
+}

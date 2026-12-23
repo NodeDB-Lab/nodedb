@@ -20,9 +20,9 @@ use super::channels::{Flow, SessionChannels};
 use super::shape_reject::{requested_shape_id, send_shape_reject};
 use crate::control::server::sync::inbound_body::decode_inbound;
 use crate::control::server::sync::wire::{
-    DeltaPushMsg, PresenceUpdateMsg, SyncFrame, SyncMessageType,
+    DeltaAckMsg, DeltaPushMsg, PresenceUpdateMsg, SyncFrame, SyncMessageType,
 };
-use nodedb_types::sync::wire::ShapeSnapshotRefusal;
+use nodedb_types::sync::wire::{AckStatus, ShapeSnapshotRefusal};
 
 type Ws = WebSocketStream<tokio::net::TcpStream>;
 
@@ -462,8 +462,20 @@ async fn handle_crdt(
         crate::control::server::sync::async_dispatch::DeltaDispatchOutcome {
             frame: Some(response),
             trimmed_ops: 0,
+            wal_lsn: None,
         }
     };
+
+    if let Some(lsn) = dispatched.wal_lsn
+        && let Some(delta_msg) = delta_msg.as_ref()
+        && let Some(frame) = dispatched.frame.as_ref()
+        && frame.msg_type == SyncMessageType::DeltaAck
+        && frame
+            .decode_body::<DeltaAckMsg>()
+            .is_some_and(|ack| ack.status == AckStatus::Applied)
+    {
+        session.record_applied_write(&delta_msg.collection, &delta_msg.document_id, lsn);
+    }
 
     // What the delta carried is recorded whether or not it produced a frame: a
     // dropped frame is exactly the case where the session would otherwise close

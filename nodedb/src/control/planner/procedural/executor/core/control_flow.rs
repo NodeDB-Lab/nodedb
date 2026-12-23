@@ -41,7 +41,8 @@ impl<'a> StatementExecutor<'a> {
         } = branches;
         let effective = self.effective_bindings(bindings);
         let cond_sql = effective.substitute(&condition.sql);
-        if eval::evaluate_condition(self.state, self.tenant_id, &cond_sql).await? {
+        if eval::evaluate_condition(self.state, self.database_id, self.tenant_id, &cond_sql).await?
+        {
             return self
                 .execute_statements_flow(then_block, bindings, budget)
                 .await;
@@ -49,7 +50,9 @@ impl<'a> StatementExecutor<'a> {
         for branch in elsif_branches {
             let effective = self.effective_bindings(bindings);
             let branch_cond = effective.substitute(&branch.condition.sql);
-            if eval::evaluate_condition(self.state, self.tenant_id, &branch_cond).await? {
+            if eval::evaluate_condition(self.state, self.database_id, self.tenant_id, &branch_cond)
+                .await?
+            {
                 return self
                     .execute_statements_flow(&branch.body, bindings, budget)
                     .await;
@@ -74,7 +77,9 @@ impl<'a> StatementExecutor<'a> {
             budget.consume_iteration()?;
             let effective = self.effective_bindings(bindings);
             let cond_sql = effective.substitute(&condition.sql);
-            if !eval::evaluate_condition(self.state, self.tenant_id, &cond_sql).await? {
+            if !eval::evaluate_condition(self.state, self.database_id, self.tenant_id, &cond_sql)
+                .await?
+            {
                 break;
             }
             match self.execute_statements_flow(body, bindings, budget).await? {
@@ -117,8 +122,10 @@ impl<'a> StatementExecutor<'a> {
         let effective = self.effective_bindings(bindings);
         let start_sql = effective.substitute(&start.sql);
         let end_sql = effective.substitute(&end.sql);
-        let start_val = eval::evaluate_int(self.state, self.tenant_id, &start_sql).await?;
-        let end_val = eval::evaluate_int(self.state, self.tenant_id, &end_sql).await?;
+        let start_val =
+            eval::evaluate_int(self.state, self.database_id, self.tenant_id, &start_sql).await?;
+        let end_val =
+            eval::evaluate_int(self.state, self.database_id, self.tenant_id, &end_sql).await?;
 
         let range: Box<dyn Iterator<Item = i64> + Send> = if reverse {
             Box::new((end_val..=start_val).rev())

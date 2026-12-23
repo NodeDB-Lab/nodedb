@@ -185,6 +185,13 @@ fn before_fence(fences: &HashMap<String, u64>, collection: &str, at: u64) -> boo
     fences.get(collection).is_some_and(|fence| at < *fence)
 }
 
+/// Whether `delta` is an echo of a write applied by `session` itself.
+fn is_session_echo(session: &SyncSession, delta: &OutboundDelta) -> bool {
+    delta
+        .record_lsn
+        .is_some_and(|lsn| session.is_own_echo(&delta.collection, &delta.document_id, lsn))
+}
+
 /// Decide one delta at the gate and send what it allows.
 async fn push_delta(
     ws: &mut Ws,
@@ -193,6 +200,10 @@ async fn push_delta(
     gate: &mut PushGate,
     mut delta: OutboundDelta,
 ) -> Flow {
+    if is_session_echo(session, &delta) {
+        return Flow::Continue;
+    }
+
     let op = match gate.decide(state, &mut delta) {
         PushDecision::Upsert => nodedb_types::sync::wire::RowOp::Upsert,
         PushDecision::Delete => nodedb_types::sync::wire::RowOp::Delete,

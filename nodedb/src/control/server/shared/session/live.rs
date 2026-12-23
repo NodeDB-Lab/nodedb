@@ -13,6 +13,7 @@ const LIVE_RESET_REQUIRED_CONTINUITY: &str = "RESET_REQUIRED:continuity";
 /// Per-session LIVE state. Keeping the cursor beside its subscription makes
 /// the continuity contract explicit and prevents accidental tuple-field swaps.
 pub struct LiveSubscription {
+    pub id: u64,
     pub channel: String,
     pub database_id: crate::types::DatabaseId,
     pub collection: String,
@@ -22,12 +23,14 @@ pub struct LiveSubscription {
 
 impl LiveSubscription {
     fn new(channel: String, subscription: Subscription) -> Self {
+        let id = subscription.id;
         let cursor = subscription.start_cursor().clone();
         let database_id = subscription
             .database_filter()
             .unwrap_or(crate::types::DatabaseId::DEFAULT);
         let collection = subscription.collection_filter.clone().unwrap_or_default();
         Self {
+            id,
             channel,
             database_id,
             collection,
@@ -186,6 +189,23 @@ impl SessionStore {
     pub fn has_live_subscriptions(&self, addr: impl Into<SessionId>) -> bool {
         self.read_session(addr, |s| !s.live_subscriptions.is_empty())
             .unwrap_or(false)
+    }
+
+    /// Cancel a single LIVE SELECT subscription by ID, returning `true` if a
+    /// matching subscription was removed and dropped.
+    pub fn cancel_live_subscription(&self, addr: impl Into<SessionId>, sub_id: u64) -> bool {
+        self.write_session(addr, |session| {
+            let Some(pos) = session
+                .live_subscriptions
+                .iter()
+                .position(|live| live.id == sub_id)
+            else {
+                return false;
+            };
+            session.live_subscriptions.remove(pos);
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// Unique `(database_id, collection)` targets of all active LIVE SELECT

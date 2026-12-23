@@ -47,11 +47,32 @@ pub(super) fn resolve_dsl(
 /// `sql` carries no `$N` placeholder: the caller replaced each one with `NULL`,
 /// because the DSL parsers accept no placeholder and a column list does not
 /// depend on the bound values.
+fn is_graph_rag_fusion_sql(sql: &str) -> bool {
+    let mut words = sql.split_whitespace();
+    words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("GRAPH"))
+        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("RAG"))
+        && words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("FUSION"))
+}
+
 pub(super) fn dsl_result_columns(sql: &str) -> Vec<ResultColumn> {
     // The router recognises an introspection statement by its text.
     if let Some(spec) = crate::control::server::shared::ddl::neutral::router::describe_columns(sql)
     {
         return spec_columns(spec);
+    }
+    if is_graph_rag_fusion_sql(sql) {
+        return crate::control::server::response_shape::compose::graph_rag::HIT_COLUMNS
+            .iter()
+            .map(|(name, ty)| ResultColumn {
+                name: (*name).to_string(),
+                lookup_key: (*name).to_string(),
+                ty: *ty,
+            })
+            .collect();
     }
     let Some(Ok(statement)) = nodedb_sql::ddl_ast::parse(sql) else {
         return Vec::new();

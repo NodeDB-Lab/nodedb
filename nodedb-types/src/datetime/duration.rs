@@ -159,6 +159,10 @@ impl NdbDuration {
             (false, s)
         };
 
+        if let Some(parsed) = parse_sql_words(s, neg) {
+            return Some(parsed);
+        }
+
         // Simple suffix parsing.
         if let Some(n) = s.strip_suffix("us") {
             return Some(Self::from_micros(parse_signed_digits(n, neg)?));
@@ -208,6 +212,38 @@ impl NdbDuration {
         };
         Some(Self::from_micros(signed_micros))
     }
+}
+
+/// Parse SQL-style word-pair intervals such as `"1 hour"`, `"30 minutes"`,
+/// `"2 days 4 hours"`, `"500 ms"`. Returns `None` if `s` has fewer than two
+/// whitespace-separated tokens or any token pair is invalid.
+fn parse_sql_words(s: &str, outer_neg: bool) -> Option<NdbDuration> {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    if tokens.len() < 2 || !tokens.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut total_micros: i64 = 0;
+    for pair in tokens.as_chunks::<2>().0 {
+        let n: i64 = pair[0].parse().ok()?;
+        let unit_micros: i64 = match pair[1].to_ascii_lowercase().as_str() {
+            "us" | "usec" | "usecs" | "microsecond" | "microseconds" => 1,
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1_000,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000_000,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000_000,
+            "d" | "day" | "days" => 86_400_000_000,
+            "w" | "week" | "weeks" => 7 * 86_400_000_000,
+            _ => return None,
+        };
+        let part = n.checked_mul(unit_micros)?;
+        total_micros = total_micros.checked_add(part)?;
+    }
+    let signed = if outer_neg {
+        total_micros.checked_neg()?
+    } else {
+        total_micros
+    };
+    Some(NdbDuration::from_micros(signed))
 }
 
 /// Parse an unsigned ASCII digit sequence and apply an optional outer negation.

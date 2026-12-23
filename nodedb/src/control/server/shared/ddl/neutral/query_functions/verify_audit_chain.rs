@@ -63,13 +63,23 @@ pub async fn verify_audit_chain(
         .map_err(|_| err("22023", "to_seq must be an integer"))?
         .unwrap_or(u64::MAX);
 
+    if from_seq == 0 {
+        return Err(err("22023", "from_seq must be >= 1"));
+    }
+    if from_seq > to_seq {
+        return Err(DdlError::new(
+            "22023",
+            format!("invalid sequence range: from_seq ({from_seq}) > to_seq ({to_seq})"),
+        ));
+    }
+
     let (report, last_in_range) = state
         .verify_audit_chain(from_seq, to_seq)
         .map_err(|e| DdlError::from_error_in_context("audit log read failed", &e))?;
     let last_checked_seq = last_in_range.unwrap_or(from_seq.saturating_sub(1));
 
     let result = serde_json::json!({
-        "valid": report.broken_at.is_none(),
+        "valid": report.broken_at.is_none() && report.checked > 0,
         "entries_checked": report.checked,
         "from_seq": from_seq,
         "to_seq": if to_seq == u64::MAX { last_checked_seq } else { to_seq },

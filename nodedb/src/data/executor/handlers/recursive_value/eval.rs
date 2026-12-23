@@ -312,6 +312,87 @@ fn eval_binary_op(
             LtEq => Ok(Value::Bool(a <= b)),
             _ => Err(unsupported()),
         },
+        (Value::DateTime(dt), Value::Integer(m)) => match op {
+            Plus => dt
+                .micros
+                .checked_add(*m)
+                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+                .ok_or(EvalError::Overflow { op: "addition" }),
+            Minus => dt
+                .micros
+                .checked_sub(*m)
+                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+                .ok_or(EvalError::Overflow { op: "subtraction" }),
+            _ => Err(unsupported()),
+        },
+        (Value::NaiveDateTime(dt), Value::Integer(m)) => match op {
+            Plus => dt
+                .micros
+                .checked_add(*m)
+                .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+                .ok_or(EvalError::Overflow { op: "addition" }),
+            Minus => dt
+                .micros
+                .checked_sub(*m)
+                .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+                .ok_or(EvalError::Overflow { op: "subtraction" }),
+            _ => Err(unsupported()),
+        },
+        (Value::DateTime(dt), Value::Duration(d)) => match op {
+            Plus => dt
+                .micros
+                .checked_add(d.micros)
+                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+                .ok_or(EvalError::Overflow { op: "addition" }),
+            Minus => dt
+                .micros
+                .checked_sub(d.micros)
+                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+                .ok_or(EvalError::Overflow { op: "subtraction" }),
+            _ => Err(unsupported()),
+        },
+        (Value::NaiveDateTime(dt), Value::Duration(d)) => match op {
+            Plus => dt
+                .micros
+                .checked_add(d.micros)
+                .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+                .ok_or(EvalError::Overflow { op: "addition" }),
+            Minus => dt
+                .micros
+                .checked_sub(d.micros)
+                .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+                .ok_or(EvalError::Overflow { op: "subtraction" }),
+            _ => Err(unsupported()),
+        },
+        (Value::Integer(m), Value::DateTime(dt)) if matches!(op, Plus) => dt
+            .micros
+            .checked_add(*m)
+            .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+            .ok_or(EvalError::Overflow { op: "addition" }),
+        (Value::Integer(m), Value::NaiveDateTime(dt)) if matches!(op, Plus) => dt
+            .micros
+            .checked_add(*m)
+            .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+            .ok_or(EvalError::Overflow { op: "addition" }),
+        (Value::Duration(d), Value::DateTime(dt)) if matches!(op, Plus) => dt
+            .micros
+            .checked_add(d.micros)
+            .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+            .ok_or(EvalError::Overflow { op: "addition" }),
+        (Value::Duration(d), Value::NaiveDateTime(dt)) if matches!(op, Plus) => dt
+            .micros
+            .checked_add(d.micros)
+            .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))
+            .ok_or(EvalError::Overflow { op: "addition" }),
+        (Value::DateTime(a), Value::DateTime(b))
+        | (Value::NaiveDateTime(a), Value::NaiveDateTime(b))
+            if matches!(op, Minus) =>
+        {
+            a.micros
+                .checked_sub(b.micros)
+                .map(|d| Value::Duration(nodedb_types::NdbDuration::from_micros(d)))
+                .ok_or(EvalError::Overflow { op: "subtraction" })
+        }
         // A NULL operand makes the whole expression unknown, which is a value,
         // not a failure.
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),

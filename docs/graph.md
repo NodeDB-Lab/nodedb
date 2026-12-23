@@ -326,7 +326,8 @@ GRAPH ALGO PAGERANK ON 'social_graph' DAMPING 0.85 ITERATIONS 20 TOLERANCE 1e-7;
 GRAPH ALGO PAGERANK ON 'social_graph' DAMPING 0.85 PERSONALIZATION {"alice": 1.0, "bob": 0.5};
 GRAPH ALGO WCC ON 'knowledge_graph';
 GRAPH ALGO SSSP ON 'routes' FROM 'city:chicago';
-GRAPH ALGO COMMUNITY ON 'products' ITERATIONS 10 RESOLUTION 1.0;
+GRAPH ALGO LOUVAIN ON 'products' ITERATIONS 10 RESOLUTION 1.0;
+GRAPH ALGO COMMUNITY ON 'products' ITERATIONS 10;
 GRAPH ALGO BETWEENNESS ON 'network' SAMPLE 500;
 GRAPH ALGO KCORE ON 'collaboration';
 GRAPH ALGO TRIANGLES ON 'social' MODE global;
@@ -369,7 +370,7 @@ Query Vector
 [2] Graph Expansion (BFS) -- expand seeds along edges to depth N
     |
     v
-[3] RRF Fusion ------------- merge vector rank + graph hop distance
+[3] RRF Fusion ------------- sum 1/(k + rank + 1) across vector, optional BM25 text, and graph hop ranks
     |
     v
 Final top-N results with (node_id, rrf_score, vector_rank, vector_distance, hop_distance)
@@ -379,30 +380,34 @@ Final top-N results with (node_id, rrf_score, vector_rank, vector_distance, hop_
 
 ```sql
 GRAPH RAG FUSION ON entities
-  QUERY $embedding
+  QUERY ARRAY[0.9, 0.1, 0.1] -- or bound parameter: QUERY $1
   VECTOR_FIELD 'embedding'
   VECTOR_TOP_K 50
   EXPANSION_DEPTH 2
   EDGE_LABEL 'related_to'
   DIRECTION both
+  BM25 'transformer attention' ON 'body'
   FINAL_TOP_K 10
-  RRF_K (60.0, 35.0)
+  RRF_K (60.0, 35.0, 50.0) -- or two-source: RRF_K (60.0, 35.0)
   MAX_VISITED 1000;
 ```
 
 | Parameter         | Description                                                                                                          |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `QUERY`           | Query embedding vector                                                                                               |
+| `QUERY`           | Query embedding vector (`ARRAY[...]` or bound `$1` float array literal)                                              |
 | `VECTOR_FIELD`    | Name of the embedding field on the target collection (optional — defaults to the collection's declared vector field) |
 | `VECTOR_TOP_K`    | Number of seed nodes from vector search                                                                              |
 | `EXPANSION_DEPTH` | BFS hop count from seeds                                                                                             |
 | `EDGE_LABEL`      | Optional edge type filter during expansion                                                                           |
 | `DIRECTION`       | `in`, `out`, or `both` for BFS                                                                                       |
+| `BM25`            | Optional text query leg: `BM25 '<text>' ON '<field>'` for three-source fusion                                        |
 | `FINAL_TOP_K`     | Final result count after fusion                                                                                      |
-| `RRF_K`           | Weighting constants `(vector_k, graph_k)` for RRF scoring                                                            |
+| `RRF_K`           | Weighting constants `(vector_k, graph_k)` or `(vector_k, text_k, graph_k)` for RRF scoring (`1 / (k + rank + 1)`)    |
 | `MAX_VISITED`     | Memory budget cap — BFS stops early if exceeded                                                                      |
 
-The statement returns one row per fused hit, in rank order, with the columns `node_id`, `rrf_score`, `vector_rank`, `vector_distance` and `hop_distance`. `vector_rank` and `vector_distance` are NULL for a node found only by expansion. `hop_distance` is 0 for a seed node.
+Nodes at the same `hop_distance` share the same graph rank (standard competition ranking), so they receive identical graph RRF contributions.
+
+The statement returns one row per fused hit, in rank order, with the columns `node_id`, `rrf_score`, `vector_rank`, `vector_distance` and `hop_distance` (in three-source mode, the BM25 text rank is folded into `rrf_score`). `vector_rank` and `vector_distance` are NULL for a node found only by expansion. `hop_distance` is 0 for a seed node present in the graph, and NULL (with no graph RRF term) for a seed node with no edges.
 
 When the memory budget stops the walk early, or the walk reaches nodes with no identity binding, the server sends a pgwire NOTICE that says so.
 

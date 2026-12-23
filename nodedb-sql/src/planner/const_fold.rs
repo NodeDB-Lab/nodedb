@@ -24,6 +24,8 @@ use std::sync::LazyLock;
 use super::fold_value::{ndb_to_sql_value, sql_to_ndb_value};
 use nodedb_crs::CrsContext;
 use nodedb_query::numeric_div::{numeric_div, numeric_rem};
+use nodedb_types::NdbDuration;
+use nodedb_types::datetime::NdbDateTime;
 
 use crate::error::SqlError;
 use crate::functions::registry::{FunctionCategory, FunctionRegistry};
@@ -395,6 +397,99 @@ fn fold_binary(l: SqlValue, op: BinaryOp, r: SqlValue) -> FoldResult {
             numeric_rem(rust_decimal::Decimal::from(a), b)
                 .ok_or_else(|| overflowed(NUMERIC_OUT_OF_RANGE))?,
         ),
+        // Timestamp / Timestamptz ± microsecond offset (Int or Duration).
+        (SqlValue::Timestamp(dt), BinaryOp::Add, SqlValue::Int(m)) => {
+            SqlValue::Timestamp(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_add(m)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Int(m), BinaryOp::Add, SqlValue::Timestamp(dt)) => {
+            SqlValue::Timestamp(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_add(m)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Timestamp(dt), BinaryOp::Sub, SqlValue::Int(m)) => {
+            SqlValue::Timestamp(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_sub(m)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Timestamptz(dt), BinaryOp::Add, SqlValue::Int(m)) => {
+            SqlValue::Timestamptz(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_add(m)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Int(m), BinaryOp::Add, SqlValue::Timestamptz(dt)) => {
+            SqlValue::Timestamptz(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_add(m)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Timestamptz(dt), BinaryOp::Sub, SqlValue::Int(m)) => {
+            SqlValue::Timestamptz(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_sub(m)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Timestamp(dt), BinaryOp::Add, SqlValue::Duration(d)) => {
+            SqlValue::Timestamp(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_add(d.micros)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Duration(d), BinaryOp::Add, SqlValue::Timestamp(dt)) => {
+            SqlValue::Timestamp(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_add(d.micros)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Timestamp(dt), BinaryOp::Sub, SqlValue::Duration(d)) => {
+            SqlValue::Timestamp(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_sub(d.micros)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Timestamptz(dt), BinaryOp::Add, SqlValue::Duration(d)) => {
+            SqlValue::Timestamptz(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_add(d.micros)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Duration(d), BinaryOp::Add, SqlValue::Timestamptz(dt)) => {
+            SqlValue::Timestamptz(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_add(d.micros)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Timestamptz(dt), BinaryOp::Sub, SqlValue::Duration(d)) => {
+            SqlValue::Timestamptz(NdbDateTime::from_micros(
+                dt.micros
+                    .checked_sub(d.micros)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
+        (SqlValue::Timestamp(a), BinaryOp::Sub, SqlValue::Timestamp(b))
+        | (SqlValue::Timestamptz(a), BinaryOp::Sub, SqlValue::Timestamptz(b)) => {
+            SqlValue::Duration(NdbDuration::from_micros(
+                a.micros
+                    .checked_sub(b.micros)
+                    .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+            ))
+        }
         // String concat.
         (SqlValue::String(a), BinaryOp::Concat, SqlValue::String(b)) => {
             SqlValue::String(format!("{a}{b}"))
@@ -927,5 +1022,49 @@ mod tests {
         assert_eq!(err.to_string(), "smallint out of range");
         let err = cast(SqlValue::Int(1 << 31), "INTEGER").unwrap_err();
         assert_eq!(err.to_string(), "integer out of range");
+    }
+
+    #[test]
+    fn fold_timestamp_interval_arithmetic() {
+        let base = 1_700_000_000_000_000_i64;
+        let one_hour = 3_600_000_000_i64;
+        let ts = SqlValue::Timestamptz(NdbDateTime::from_micros(base));
+        let nts = SqlValue::Timestamp(NdbDateTime::from_micros(base));
+        let dur = SqlValue::Duration(NdbDuration::from_micros(one_hour));
+
+        assert_eq!(
+            fold_binary(ts.clone(), BinaryOp::Sub, SqlValue::Int(one_hour)),
+            Ok(Some(SqlValue::Timestamptz(NdbDateTime::from_micros(
+                base - one_hour
+            ))))
+        );
+        assert_eq!(
+            fold_binary(ts.clone(), BinaryOp::Add, dur.clone()),
+            Ok(Some(SqlValue::Timestamptz(NdbDateTime::from_micros(
+                base + one_hour
+            ))))
+        );
+        assert_eq!(
+            fold_binary(nts.clone(), BinaryOp::Sub, dur.clone()),
+            Ok(Some(SqlValue::Timestamp(NdbDateTime::from_micros(
+                base - one_hour
+            ))))
+        );
+        assert_eq!(
+            fold_binary(
+                SqlValue::Timestamptz(NdbDateTime::from_micros(base + one_hour)),
+                BinaryOp::Sub,
+                ts,
+            ),
+            Ok(Some(dur))
+        );
+        assert!(matches!(
+            fold_binary(
+                SqlValue::Timestamp(NdbDateTime::from_micros(i64::MAX)),
+                BinaryOp::Add,
+                SqlValue::Int(1),
+            ),
+            Err(SqlError::ConstantOverflow { .. })
+        ));
     }
 }

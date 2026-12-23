@@ -87,3 +87,19 @@ fn range_uses_earlier_entries_for_its_first_link() {
     assert_eq!(report.broken_at, None);
     assert_eq!(report.checked, 1);
 }
+
+#[test]
+fn range_past_tail_checks_zero_entries() {
+    let (entries, tail) = chain_of(&["a", "b", "c"]);
+    let report = verify_chain(&entries, 900_000, 900_010, &tail);
+    assert_eq!(report.broken_at, None);
+    assert_eq!(report.checked, 0);
+}
+
+#[test]
+fn inverted_range_checks_zero_entries() {
+    let (entries, tail) = chain_of(&["a", "b", "c"]);
+    let report = verify_chain(&entries, 3, 1, &tail);
+    assert_eq!(report.broken_at, None);
+    assert_eq!(report.checked, 0);
+}

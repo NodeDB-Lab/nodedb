@@ -141,10 +141,15 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
             | BinaryOp::IsDistinctFrom
             | BinaryOp::IsNotDistinctFrom => DdlColType::Bool,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                arithmetic_type(
-                    infer_computed_expr_type_scoped(left, types),
-                    infer_computed_expr_type_scoped(right, types),
-                )
+                let lt = infer_computed_expr_type_scoped(left, types);
+                let rt = infer_computed_expr_type_scoped(right, types);
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                    && let Some(ty) = instant_arithmetic_type(*op, lt, rt, left, right)
+                {
+                    ty
+                } else {
+                    arithmetic_type(lt, rt)
+                }
             }
             // `||` is string concatenation.
             BinaryOp::Concat => DdlColType::Text,
@@ -239,6 +244,42 @@ fn numeric_class(ty: DdlColType) -> Option<NumericClass> {
 ///   cast to that type, so an uncast one is evaluated as `bigint`.
 /// - A numeric with an integer or a numeric is `Numeric`.
 /// - Any other pair is `Text`.
+fn is_instant_col_type(ty: DdlColType) -> bool {
+    matches!(ty, DdlColType::Timestamp | DdlColType::Timestamptz)
+}
+
+fn is_duration_expr(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Literal(SqlValue::Duration(_)) => true,
+        SqlExpr::Cast { to_type, .. } => {
+            matches!(
+                nodedb_query::CastType::from_type_name(to_type),
+                Some(nodedb_query::CastType::Duration)
+            ) || to_type.eq_ignore_ascii_case("INTERVAL")
+        }
+        _ => false,
+    }
+}
+
+fn instant_arithmetic_type(
+    op: BinaryOp,
+    left: DdlColType,
+    right: DdlColType,
+    left_expr: &SqlExpr,
+    right_expr: &SqlExpr,
+) -> Option<DdlColType> {
+    let is_offset = |ty: DdlColType, expr: &SqlExpr| {
+        matches!(numeric_class(ty), Some(NumericClass::Integer)) || is_duration_expr(expr)
+    };
+    if is_instant_col_type(left) && is_offset(right, right_expr) {
+        return Some(left);
+    }
+    if matches!(op, BinaryOp::Add) && is_instant_col_type(right) && is_offset(left, left_expr) {
+        return Some(right);
+    }
+    None
+}
+
 fn arithmetic_type(left: DdlColType, right: DdlColType) -> DdlColType {
     match (numeric_class(left), numeric_class(right)) {
         (Some(NumericClass::Float), _) | (_, Some(NumericClass::Float)) => DdlColType::Float8,
@@ -279,6 +320,7 @@ fn math_function_type(name: &str, args: &[SqlExpr], types: ColumnTypes<'_>) -> O
             None => DdlColType::Text,
         },
         "ceil" | "ceiling" | "floor" | "sign" => exact_or_float(),
+        "now" | "current_timestamp" => DdlColType::Timestamptz,
         "round" => match first() {
             Some(NumericClass::Integer) if args.len() >= 2 => DdlColType::Numeric,
             _ => exact_or_float(),

@@ -56,7 +56,9 @@ async fn stale_restore_regenerates_before_retrying_admission() {
                         actual: [0; 32],
                     }))
                 } else {
-                    Ok(Vec::new())
+                    Ok(crate::control::wal_replication::AppliedOutput::new(
+                        Vec::new(),
+                    ))
                 }
             })
         })

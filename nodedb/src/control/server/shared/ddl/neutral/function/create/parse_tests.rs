@@ -132,3 +132,20 @@ fn a_newline_before_as_does_not_move_the_body() {
     assert_eq!(parsed.return_type, "INT");
     assert_eq!(parsed.body_sql, "SELECT x AS alias");
 }
+
+#[test]
+fn parses_language_sql_dollar_quotes_begin_without_as_and_decimal() {
+    let sql = "CREATE FUNCTION add_tax(price DECIMAL(10,2), rate DECIMAL(4,2)) \
+               RETURNS DECIMAL(10,2) LANGUAGE SQL IMMUTABLE AS $$price * (1 + rate)$$";
+    let parsed = parse_create_function(sql).unwrap();
+    assert_eq!(parsed.return_type, "DECIMAL(10,2)");
+    assert_eq!(parsed.parameters.len(), 2);
+    assert_eq!(parsed.parameters[0].data_type, "DECIMAL(10,2)");
+    assert_eq!(parsed.body_sql, "price * (1 + rate)");
+
+    let no_as = "CREATE FUNCTION udf_double(x INT) RETURNS INT \
+                 BEGIN RETURN x * 2; END";
+    let parsed_no_as = parse_create_function(no_as).unwrap();
+    assert_eq!(parsed_no_as.return_type, "INT");
+    assert_eq!(parsed_no_as.body_sql, "BEGIN RETURN x * 2; END");
+}

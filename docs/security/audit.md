@@ -18,7 +18,7 @@ The `event` column prints the snake_case event name, for example `auth_success`.
 
 A read sees every entry recorded before it starts. There is no flush delay.
 
-`_system.audit_log` has the columns `seq`, `timestamp_us`, `event`, `tenant_id`, `source`, `detail` and `prev_hash`. Its `event` column prints the snake_case name too. It has no `database_id` column. A superuser or a role with `monitor` can read it. It returns at most the newest 100,000 entries.
+`_system.audit_log` has the columns `seq`, `timestamp_us`, `event`, `tenant_id`, `source`, `detail` and `prev_hash`. Its `event` column prints the snake_case name too. It has no `database_id` column. Only a superuser can read it (the audit log is node-wide across all tenants). It returns at most the newest 100,000 entries.
 
 Each stored entry also records `auth_user_id`, `auth_user_name`, and `session_id` for correlation.
 
@@ -122,7 +122,7 @@ SELECT VERIFY_AUDIT_CHAIN(1, 5000);
 
 - Both read the whole log: catalog rows plus the in-memory buffer.
 - `VERIFY AUDIT CHAIN` checks the whole chain. It returns `status = VALID` and the entry count, or the error `XX001` `audit chain broken at sequence N`.
-- `VERIFY_AUDIT_CHAIN(from, to)` checks the entries in that sequence range. Entries before `from` still feed the first link. It returns `valid`, `entries_checked`, `from_seq`, `to_seq`, `broken_at_seq`, and `last_hash`.
+- `VERIFY_AUDIT_CHAIN(from, to)` checks the entries in that sequence range. Entries before `from` still feed the first link. It returns `valid`, `entries_checked`, `from_seq`, `to_seq`, `broken_at_seq`, and `last_hash`. Passing `from_seq = 0` or `from_seq > to_seq` returns SQLSTATE `22023`. A range containing 0 entries (for example, past the newest sequence) returns `valid: false` with `entries_checked: 0`.
 - `broken_at_seq` is the first sequence whose link fails. An altered entry is at that sequence or the one before it.
 - The newest entry is also compared with the live tail hash.
 

@@ -276,8 +276,20 @@ impl CrashHarness {
         std::fs::read_to_string(self.server_log_path()).unwrap_or_default()
     }
 
+    pub fn scrub_nodedb_env(
+        cmd: &mut std::process::Command,
+        keys: impl IntoIterator<Item = std::ffi::OsString>,
+    ) {
+        for key in keys {
+            if key.to_str().is_some_and(|s| s.starts_with("NODEDB_")) {
+                cmd.env_remove(key);
+            }
+        }
+    }
+
     pub fn spawn(&mut self) {
         let mut cmd = std::process::Command::new(self.bin);
+        Self::scrub_nodedb_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }

@@ -208,3 +208,59 @@ fn read_and_delete_paths_do_not_access_or_mutate_colliding_identity() {
     assert!(e.has_collection(0, 1, "victim"));
     assert_eq!(e.index_count(0, 1, "victim"), 1);
 }
+
+#[test]
+fn set_tuning_updates_default_capacity_for_new_tables() {
+    let mut e = KvEngine::from_tuning(NOW, &nodedb_types::config::tuning::KvTuning::default());
+    let tuning = nodedb_types::config::tuning::KvTuning {
+        default_capacity: 1000,
+        rehash_load_factor: 0.65,
+        rehash_batch_size: 16,
+        default_inline_threshold: 128,
+        expiry_tick_ms: 500,
+        expiry_reap_budget: 256,
+    };
+    e.set_tuning(&tuning);
+    assert_eq!(e.default_capacity, 1000);
+    assert!((e.load_factor_threshold - 0.65).abs() < f32::EPSILON);
+    assert_eq!(e.rehash_batch_size, 16);
+    assert_eq!(e.inline_threshold, 128);
+
+    // Non-power-of-two capacity rounds up to 1024 on first write.
+    let doc = nodedb_types::json_to_msgpack(&serde_json::json!({ "v": "1" })).expect("encode");
+    e.put(KvPutParams {
+        database_id: 0,
+        tenant_id: 1,
+        collection: "kv_cap",
+        key: b"k1",
+        value: &doc,
+        ttl_ms: 0,
+        now_ms: NOW,
+        surrogate: Surrogate::new(1),
+    })
+    .expect("put");
+    let tkey = crate::engine::kv::engine_helpers::table_key(0, 1, "kv_cap");
+    assert_eq!(e.tables[&tkey].capacity(), 1024);
+
+    // Zero capacity clamps to minimum 4 slots.
+    let mut e_zero = KvEngine::from_tuning(NOW, &nodedb_types::config::tuning::KvTuning::default());
+    let zero_tuning = nodedb_types::config::tuning::KvTuning {
+        default_capacity: 0,
+        ..Default::default()
+    };
+    e_zero.set_tuning(&zero_tuning);
+    e_zero
+        .put(KvPutParams {
+            database_id: 0,
+            tenant_id: 1,
+            collection: "kv_zero",
+            key: b"k1",
+            value: &doc,
+            ttl_ms: 0,
+            now_ms: NOW,
+            surrogate: Surrogate::new(2),
+        })
+        .expect("put zero");
+    let tkey_zero = crate::engine::kv::engine_helpers::table_key(0, 1, "kv_zero");
+    assert_eq!(e_zero.tables[&tkey_zero].capacity(), 4);
+}

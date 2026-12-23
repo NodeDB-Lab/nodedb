@@ -768,3 +768,49 @@ async fn publish_to_new_field_substitution_delivers_value() {
         "expected substituted value `alice` in published payload, got: {combined:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trigger_accepts_object_literal_now_and_rejects_broken_dml() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE COLLECTION src_656 (id TEXT PRIMARY KEY, val TEXT) WITH (engine='document_strict')")
+        .await
+        .unwrap();
+    server
+        .exec("CREATE COLLECTION audit_656 TYPE DOCUMENT SCHEMALESS")
+        .await
+        .unwrap();
+
+    server
+        .exec(
+            "CREATE TRIGGER audit_trg_656 AFTER INSERT ON src_656 FOR EACH ROW \
+             BEGIN INSERT INTO audit_656 { row_id: NEW.id, ts: now() }; END",
+        )
+        .await
+        .expect("trigger with object literal now() and NEW.id must succeed");
+
+    server
+        .expect_error(
+            "CREATE TRIGGER bad_trg_656 AFTER INSERT ON src_656 FOR EACH ROW \
+             BEGIN INSERT INTO audit_656 { bad: not_a_valid_bareword }; END",
+            "SQLSTATE 42601",
+        )
+        .await;
+
+    server
+        .exec("INSERT INTO src_656 (id, val) VALUES ('r1', 'ok')")
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for _ in 0..40 {
+        rows = server
+            .query_rows("SELECT row_id FROM audit_656")
+            .await
+            .unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rows, vec![vec!["r1".to_string()]]);
+}

@@ -75,9 +75,10 @@ impl DeltaPackager {
 
     /// Package a WriteEvent as an outbound delta and enqueue for delivery.
     ///
-    /// Only packages events from `EventSource::User` (trigger side-effects
-    /// are already captured by the triggering event's delta). Events from
-    /// `CrdtSync` are skipped (prevent echo: Lite → Origin → Lite loop).
+    /// Packages events from `EventSource::User`, `ImplicitClient`, `Restore`,
+    /// and `CrdtSync`. `CrdtSync` writes must fan out to other subscribed Lite
+    /// sessions; each session suppresses its own echo via `record_lsn`.
+    /// Trigger, RaftFollower, Deferred, and InternalSink events are skipped.
     ///
     /// With a `ledger`, the event's `key` and the collection's sequence are
     /// recorded durably before the delta is handed on: an event the ledger
@@ -92,15 +93,18 @@ impl DeltaPackager {
         ledger: Option<&CrdtLedger>,
         delivery: &CrdtSyncDelivery,
     ) -> bool {
-        // User writes and restored rows change the base data Lite peers hold,
-        // so both are packaged. CrdtSync events came FROM Lite and are not
-        // echoed back. Trigger, RaftFollower and Deferred events are derived
-        // from a User event that already carries the data change.
+        // User writes, restored rows, and CrdtSync writes change the base
+        // data Lite peers hold, so all are packaged. Origin's SyncSession
+        // suppresses echoing a CrdtSync write back to its sender using
+        // `record_lsn`. Trigger, RaftFollower, Deferred, and InternalSink
+        // events are derived or internal.
         match event.source {
-            EventSource::User | EventSource::ImplicitClient | EventSource::Restore => {}
+            EventSource::User
+            | EventSource::ImplicitClient
+            | EventSource::Restore
+            | EventSource::CrdtSync => {}
             EventSource::Trigger
             | EventSource::RaftFollower
-            | EventSource::CrdtSync
             | EventSource::Deferred
             | EventSource::InternalSink => return false,
         }
@@ -173,6 +177,7 @@ impl DeltaPackager {
             op,
             valid_interval: outbound_interval(op, event.valid_interval),
             lsn: event.lsn.as_u64(),
+            record_lsn: event.record.map(|r| r.lsn.as_u64()),
             tenant_id: event.tenant_id.as_u64(),
             peer_id: ORIGIN_PEER_ID.load(Ordering::Relaxed),
             sequence,

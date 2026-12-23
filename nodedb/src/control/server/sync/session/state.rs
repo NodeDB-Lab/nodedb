@@ -2,7 +2,7 @@
 
 //! `SyncSession` struct + lifecycle helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -11,6 +11,10 @@ use crate::types::TenantId;
 
 use super::super::dlq::DeviceMetadata;
 use super::super::rate_limit::{RateLimitConfig, SyncRateLimiter};
+
+/// Maximum number of recently applied writes retained per session for
+/// suppressing self-echoes of `CrdtSync` writes.
+const ECHO_CACHE_CAPACITY: usize = 4096;
 
 /// State of a single sync session (one WebSocket connection).
 pub struct SyncSession {
@@ -113,6 +117,11 @@ pub struct SyncSession {
     pub delta_signing_key: Option<[u8; 32]>,
     /// The token expiry the client last got a `TokenRefreshRequired` hint for.
     pub refresh_hinted_expiry_ms: Option<u64>,
+    /// Bounded FIFO cache of `(collection, document_id, wal_lsn)` writes
+    /// applied by this session, used to suppress echoing them back as
+    /// `RowPush` frames.
+    recent_applied_writes: VecDeque<(String, String, u64)>,
+    recent_applied_write_set: HashSet<(String, String, u64)>,
 }
 
 impl SyncSession {
@@ -153,7 +162,36 @@ impl SyncSession {
             accepted_epoch: 0,
             delta_signing_key: None,
             refresh_hinted_expiry_ms: None,
+            recent_applied_writes: VecDeque::new(),
+            recent_applied_write_set: HashSet::new(),
         }
+    }
+
+    /// Record a write applied by this session so its matching `OutboundDelta`
+    /// is not echoed back to the sender.
+    pub fn record_applied_write(&mut self, collection: &str, document_id: &str, wal_lsn: u64) {
+        let key = (collection.to_string(), document_id.to_string(), wal_lsn);
+        if self.recent_applied_write_set.insert(key.clone()) {
+            if self.recent_applied_writes.len() >= ECHO_CACHE_CAPACITY
+                && let Some(evicted) = self.recent_applied_writes.pop_front()
+            {
+                self.recent_applied_write_set.remove(&evicted);
+            }
+            self.recent_applied_writes.push_back(key);
+        }
+    }
+
+    /// Whether `(collection, document_id, record_lsn)` matches a write applied
+    /// by this session.
+    pub fn is_own_echo(&self, collection: &str, document_id: &str, record_lsn: u64) -> bool {
+        if self.recent_applied_write_set.is_empty() {
+            return false;
+        }
+        self.recent_applied_write_set.contains(&(
+            collection.to_string(),
+            document_id.to_string(),
+            record_lsn,
+        ))
     }
 
     /// Database this session is bound to.

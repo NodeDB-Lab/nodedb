@@ -140,6 +140,8 @@ pub(crate) struct SubmitOutcome {
     /// that applies no replicated entry. Every change event of the entry
     /// names it.
     pub change_lsn: Option<crate::types::Lsn>,
+    /// The WAL LSN of the forward write record, matching `WriteEvent.record`.
+    pub wal_lsn: Option<crate::types::Lsn>,
 }
 
 /// Inputs for [`super::submit_write`].

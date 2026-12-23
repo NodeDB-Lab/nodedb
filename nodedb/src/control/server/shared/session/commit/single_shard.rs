@@ -295,7 +295,7 @@ async fn commit_redo(
     // entry limit travels as chunks, then its final entry.
     match propose.await {
         Ok(applied) => Ok(super::ts_rejections::applied_rejected_by_collection(
-            &applied,
+            &applied.payload,
         )),
         // A read or a written key moved past the snapshot: the apply refused
         // the record on every replica.

@@ -35,7 +35,8 @@ impl NodeDbPgHandler {
             crate::control::server::shared::session::StatementDeadline::of_statement(&self.state)
                 .tokio_instant(),
         )
-        .await?;
+        .await?
+        .payload;
 
         let response = Response {
             request_id,

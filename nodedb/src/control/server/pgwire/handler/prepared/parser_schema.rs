@@ -19,6 +19,7 @@ pub(super) fn is_session_control_statement(sql: &str) -> bool {
         "LISTEN" | "NOTIFY" | "UNLISTEN" | "SET" | "RESET" | "PREPARE" | "EXECUTE"
         | "DEALLOCATE" | "EXPLAIN" | "DECLARE" | "FETCH" | "CLOSE" | "KILL" | "LIVE" => true,
         "MOVE" => !second_sql_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("TENANT")),
+        "CANCEL" => second_sql_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("LIVE")),
         "USE" => second_sql_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("DATABASE")),
         "SHOW" => second_sql_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("CONNECTIONS")),
         "CREATE" => {

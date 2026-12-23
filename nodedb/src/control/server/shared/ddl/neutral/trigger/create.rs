@@ -71,9 +71,12 @@ pub async fn create_trigger(
         ));
     }
 
-    // Validate the trigger body parses as procedural SQL.
-    crate::control::planner::procedural::parse_block(body_sql)
+    // Validate the trigger body parses as procedural SQL, including inner DML.
+    let block = crate::control::planner::procedural::parse_block(body_sql)
         .map_err(|e| DdlError::new("42601", format!("trigger body parse error: {e}")))?;
+    super::super::body_dml_validate::validate_block_dml(&block, "trigger", |sql| {
+        std::borrow::Cow::Owned(replace_row_refs(sql))
+    })?;
 
     if let Some(cond) = when_condition {
         crate::control::trigger::parse_when_condition(cond)
@@ -164,6 +167,61 @@ pub async fn create_trigger(
     );
 
     Ok(status("CREATE TRIGGER"))
+}
+
+/// Substitute `NEW.<field>` and `OLD.<field>` outside string literals with a
+/// placeholder literal so inner trigger SQL can be syntax-validated at CREATE.
+fn replace_row_refs(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    let mut in_single = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            out.push(ch);
+            if ch == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let is_boundary = i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+        if is_boundary
+            && i + 4 < chars.len()
+            && chars[i + 3] == '.'
+            && ((chars[i].eq_ignore_ascii_case(&'N')
+                && chars[i + 1].eq_ignore_ascii_case(&'E')
+                && chars[i + 2].eq_ignore_ascii_case(&'W'))
+                || (chars[i].eq_ignore_ascii_case(&'O')
+                    && chars[i + 1].eq_ignore_ascii_case(&'L')
+                    && chars[i + 2].eq_ignore_ascii_case(&'D')))
+        {
+            let mut j = i + 4;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j > i + 4 {
+                out.push_str("'__trigger_ref__'");
+                i = j;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 /// Encode the stored trigger and broadcast a `DefinitionSyncMsg` to all

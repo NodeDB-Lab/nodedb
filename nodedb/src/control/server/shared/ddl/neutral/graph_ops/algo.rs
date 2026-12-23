@@ -79,6 +79,14 @@ pub async fn algo(
     // no row in the payload for a filter to apply to, and the hidden rows have
     // already contributed to the number.
     RefusingReadGate::open(state, identity, database_id, &collection, ALGO_WHAT)?;
+    super::support::ensure_graph_collection_exists(
+        state,
+        database_id,
+        identity.tenant_id,
+        &collection,
+    )
+    .await?;
+    validate_resolution(algorithm, resolution)?;
 
     let max_iterations = clamp_opt(max_iterations, "ITERATIONS", MAX_ITERATIONS_CAP)?;
     let sample_size = clamp_opt(sample_size, "SAMPLE", MAX_SAMPLE_CAP)?;
@@ -188,6 +196,22 @@ fn parse_personalization(
         return Ok(None);
     }
     Ok(Some(map))
+}
+
+fn validate_resolution(algorithm: GraphAlgorithm, resolution: Option<f64>) -> Result<(), DdlError> {
+    let Some(r) = resolution else {
+        return Ok(());
+    };
+    if algorithm != GraphAlgorithm::Louvain {
+        return Err(ddl_err("22023", "RESOLUTION is only supported for LOUVAIN"));
+    }
+    if !r.is_finite() || r <= 0.0 {
+        return Err(ddl_err(
+            "22023",
+            format!("RESOLUTION must be a positive finite number; got {r}"),
+        ));
+    }
+    Ok(())
 }
 
 fn clamp_opt(

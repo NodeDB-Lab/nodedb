@@ -62,7 +62,9 @@ fn applied_result(
     response: &Response,
 ) -> crate::Result<crate::control::wal_replication::AppliedOutput> {
     if response.status == Status::Ok {
-        return Ok(response.payload.to_vec());
+        return Ok(crate::control::wal_replication::AppliedOutput::new(
+            response.payload.to_vec(),
+        ));
     }
     match response.error_code.as_deref() {
         Some(code) => Err(crate::Error::DataPlane(code.clone())),

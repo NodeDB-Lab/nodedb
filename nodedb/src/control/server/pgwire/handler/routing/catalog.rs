@@ -47,6 +47,11 @@ pub(super) fn current_descriptor_version(
                 &id.name,
             )
             .map(|entry| entry.catalog_version()),
+        nodedb_cluster::DescriptorKind::Function => catalog
+            .get_function_in_database(database_id, tenant_id, &id.name)
+            .ok()
+            .flatten()
+            .map(|f| f.descriptor_version.max(1)),
         _ => None,
     }
 }

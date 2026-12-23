@@ -12,6 +12,7 @@ fn outbound_delta_roundtrip() {
         op: DeltaOp::Upsert,
         valid_interval: (100, 200),
         lsn: 1500,
+        record_lsn: Some(1500),
         tenant_id: 1,
         peer_id: 42,
         sequence: 7,
@@ -21,6 +22,7 @@ fn outbound_delta_roundtrip() {
     assert_eq!(decoded.database_id, DatabaseId::new(7));
     assert_eq!(decoded.collection, "orders");
     assert_eq!(decoded.lsn, 1500);
+    assert_eq!(decoded.record_lsn, Some(1500));
     assert_eq!(decoded.op, DeltaOp::Upsert);
     assert_eq!(decoded.prior_payload, Some(vec![5, 6]));
     assert_eq!(decoded.audience, DeltaAudience::Subscribers);

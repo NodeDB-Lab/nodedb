@@ -67,7 +67,9 @@ async fn admitted_apply_previews_exact_post_image_before_fenced_apply() {
                         .expect("fences lock")
                         .push(expected_frontier_digest);
                 }
-                Ok(Vec::new())
+                Ok(crate::control::wal_replication::AppliedOutput::new(
+                    Vec::new(),
+                ))
             })
         });
     crate::control::vshard_admission::install_async_raft_proposer(
@@ -167,7 +169,9 @@ async fn admitted_cluster_apply_uses_raw_proposer_with_fenced_entry() {
                     }
                     other => panic!("unexpected replicated write: {other:?}"),
                 }
-                Ok(Vec::new())
+                Ok(crate::control::wal_replication::AppliedOutput::new(
+                    Vec::new(),
+                ))
             })
         });
     crate::control::vshard_admission::install_async_raft_proposer(
@@ -218,7 +222,9 @@ async fn stale_frontier_retries_preview_and_policy_before_success() {
                         actual: [0; 32],
                     }))
                 } else {
-                    Ok(Vec::new())
+                    Ok(crate::control::wal_replication::AppliedOutput::new(
+                        Vec::new(),
+                    ))
                 }
             })
         });
@@ -416,7 +422,11 @@ async fn a_deadline_before_the_proposal_is_a_definite_refusal() {
     let raw: Arc<crate::control::wal_replication::AsyncRaftProposer> =
         Arc::new(move |_shard, _key, _bytes, _deadline| {
             count.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(Vec::new()) })
+            Box::pin(async {
+                Ok(crate::control::wal_replication::AppliedOutput::new(
+                    Vec::new(),
+                ))
+            })
         });
     crate::control::vshard_admission::install_async_raft_proposer(
         &state,
@@ -456,7 +466,9 @@ async fn a_deadline_during_the_proposal_is_an_unknown_outcome() {
     let raw: Arc<crate::control::wal_replication::AsyncRaftProposer> =
         Arc::new(move |_shard, _key, _bytes, _deadline| {
             count.fetch_add(1, Ordering::SeqCst);
-            Box::pin(std::future::pending::<crate::Result<Vec<u8>>>())
+            Box::pin(std::future::pending::<
+                crate::Result<crate::control::wal_replication::AppliedOutput>,
+            >())
         });
     crate::control::vshard_admission::install_async_raft_proposer(
         &state,

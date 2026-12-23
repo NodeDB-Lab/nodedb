@@ -42,6 +42,8 @@ pub struct CrdtAdmissionOutcome {
     /// client whose writes land from one whose writes are being absorbed —
     /// both otherwise produce the same successful payload.
     pub trimmed_ops: u64,
+    /// WAL LSN of the forward write record, matching `WriteEvent.record`.
+    pub wal_lsn: Option<u64>,
 }
 
 impl CrdtAdmissionOutcome {

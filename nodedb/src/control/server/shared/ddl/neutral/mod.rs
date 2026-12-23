@@ -14,6 +14,7 @@ pub mod auth_key;
 mod auth_support;
 pub mod auth_user;
 pub mod blacklist;
+pub(super) mod body_dml_validate;
 pub mod bulk;
 pub mod change_read_gate;
 pub mod change_stream;

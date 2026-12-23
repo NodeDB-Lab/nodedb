@@ -22,6 +22,8 @@ pub enum Literal {
     Value(Value),
     /// A `$N` parameter reference, 1-based.
     Param(usize),
+    /// A raw SQL expression (e.g. `now()`, `upper('a')`, `1 + 2`).
+    Expr(String),
     /// An array whose elements may hold parameter references.
     Array(Vec<Literal>),
     /// A nested object whose values may hold parameter references.
@@ -29,11 +31,17 @@ pub enum Literal {
 }
 
 impl Literal {
-    /// The plain value, or a refusal naming the first parameter reference.
+    /// The plain value, or a refusal naming the first parameter reference
+    /// or non-constant expression.
     pub fn into_value(self) -> Result<Value, SqlError> {
         match self {
             Self::Value(value) => Ok(value),
             Self::Param(n) => Err(unbound(n)),
+            Self::Expr(raw) => Err(SqlError::Parse {
+                detail: format!(
+                    "expression '{raw}' in an object literal is not a constant value here"
+                ),
+            }),
             Self::Array(items) => items
                 .into_iter()
                 .map(Literal::into_value)
@@ -46,7 +54,7 @@ impl Literal {
     /// The parameter reference this value holds at any depth, if any.
     pub fn first_param(&self) -> Option<usize> {
         match self {
-            Self::Value(_) => None,
+            Self::Value(_) | Self::Expr(_) => None,
             Self::Param(n) => Some(*n),
             Self::Array(items) => items.iter().find_map(Literal::first_param),
             Self::Object(fields) => fields.values().find_map(Literal::first_param),

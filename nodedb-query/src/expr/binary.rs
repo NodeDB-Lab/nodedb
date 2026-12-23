@@ -6,7 +6,8 @@ use std::cmp::Ordering;
 
 use rust_decimal::Decimal;
 
-use nodedb_types::Value;
+use nodedb_types::datetime::NdbDateTime;
+use nodedb_types::{NdbDuration, Value};
 
 use crate::truth::{Truth, sql_cmp};
 use crate::value_ops::{value_to_display_string, value_to_f64};
@@ -158,6 +159,57 @@ fn sql_or(left: &Value, right: &Value) -> Value {
         .to_value()
 }
 
+/// `TIMESTAMP`/`TIMESTAMPTZ` ± microsecond offset (`Integer` or `Duration`),
+/// plus `TIMESTAMP - TIMESTAMP` → `Duration`. Returns `None` for non-temporal pairs.
+fn datetime_arith(left: &Value, op: BinaryOp, right: &Value) -> Option<Result<Value, EvalError>> {
+    let shift = |micros: i64, delta: i64, add: bool| -> Result<i64, EvalError> {
+        let out = if add {
+            micros.checked_add(delta)
+        } else {
+            micros.checked_sub(delta)
+        };
+        out.ok_or(EvalError::OutOfRange(OutOfRange::Bigint))
+    };
+    let is_add = matches!(op, BinaryOp::Add);
+    match (left, op, right) {
+        (Value::DateTime(dt), BinaryOp::Add | BinaryOp::Sub, Value::Integer(m)) => {
+            Some(shift(dt.micros, *m, is_add).map(|r| Value::DateTime(NdbDateTime::from_micros(r))))
+        }
+        (Value::NaiveDateTime(dt), BinaryOp::Add | BinaryOp::Sub, Value::Integer(m)) => Some(
+            shift(dt.micros, *m, is_add).map(|r| Value::NaiveDateTime(NdbDateTime::from_micros(r))),
+        ),
+        (Value::DateTime(dt), BinaryOp::Add | BinaryOp::Sub, Value::Duration(d)) => Some(
+            shift(dt.micros, d.micros, is_add)
+                .map(|r| Value::DateTime(NdbDateTime::from_micros(r))),
+        ),
+        (Value::NaiveDateTime(dt), BinaryOp::Add | BinaryOp::Sub, Value::Duration(d)) => Some(
+            shift(dt.micros, d.micros, is_add)
+                .map(|r| Value::NaiveDateTime(NdbDateTime::from_micros(r))),
+        ),
+        (Value::Integer(m), BinaryOp::Add, Value::DateTime(dt)) => {
+            Some(shift(dt.micros, *m, true).map(|r| Value::DateTime(NdbDateTime::from_micros(r))))
+        }
+        (Value::Integer(m), BinaryOp::Add, Value::NaiveDateTime(dt)) => Some(
+            shift(dt.micros, *m, true).map(|r| Value::NaiveDateTime(NdbDateTime::from_micros(r))),
+        ),
+        (Value::Duration(d), BinaryOp::Add, Value::DateTime(dt)) => Some(
+            shift(dt.micros, d.micros, true).map(|r| Value::DateTime(NdbDateTime::from_micros(r))),
+        ),
+        (Value::Duration(d), BinaryOp::Add, Value::NaiveDateTime(dt)) => Some(
+            shift(dt.micros, d.micros, true)
+                .map(|r| Value::NaiveDateTime(NdbDateTime::from_micros(r))),
+        ),
+        (Value::DateTime(a), BinaryOp::Sub, Value::DateTime(b))
+        | (Value::NaiveDateTime(a), BinaryOp::Sub, Value::NaiveDateTime(b)) => Some(
+            a.micros
+                .checked_sub(b.micros)
+                .map(|d| Value::Duration(NdbDuration::from_micros(d)))
+                .ok_or(EvalError::OutOfRange(OutOfRange::Bigint)),
+        ),
+        _ => None,
+    }
+}
+
 /// `left op right` as the row-scope evaluator computes it. The plan-time
 /// constant folder calls it too, so both give one answer.
 pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value, EvalError> {
@@ -179,6 +231,11 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
             }
             if let (Value::Integer(a), Value::Integer(b)) = (left, right) {
                 return integer_arith(*a, op, *b);
+            }
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                && let Some(res) = datetime_arith(left, op, right)
+            {
+                return res;
             }
             match (value_to_f64(left, true), value_to_f64(right, true)) {
                 (Some(a), Some(b)) => float_arith(a, op, b),
@@ -625,6 +682,65 @@ mod tests {
         assert_eq!(
             binop(s("1.0"), BinaryOp::Eq, Value::Integer(1)),
             Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn datetime_interval_arithmetic() {
+        let one_hour = 3_600_000_000_i64;
+        let base = 1_700_000_000_000_000_i64;
+        let dt = Value::DateTime(NdbDateTime::from_micros(base));
+        let ndt = Value::NaiveDateTime(NdbDateTime::from_micros(base));
+        let dur = Value::Duration(NdbDuration::from_micros(one_hour));
+
+        assert_eq!(
+            eval_binary_op(&dt, BinaryOp::Sub, &Value::Integer(one_hour)).unwrap(),
+            Value::DateTime(NdbDateTime::from_micros(base - one_hour))
+        );
+        assert_eq!(
+            eval_binary_op(&dt, BinaryOp::Add, &dur).unwrap(),
+            Value::DateTime(NdbDateTime::from_micros(base + one_hour))
+        );
+        assert_eq!(
+            eval_binary_op(&dur, BinaryOp::Add, &dt).unwrap(),
+            Value::DateTime(NdbDateTime::from_micros(base + one_hour))
+        );
+        assert_eq!(
+            eval_binary_op(&Value::Integer(one_hour), BinaryOp::Add, &ndt).unwrap(),
+            Value::NaiveDateTime(NdbDateTime::from_micros(base + one_hour))
+        );
+        assert_eq!(
+            eval_binary_op(&ndt, BinaryOp::Sub, &dur).unwrap(),
+            Value::NaiveDateTime(NdbDateTime::from_micros(base - one_hour))
+        );
+        let later = Value::DateTime(NdbDateTime::from_micros(base + one_hour));
+        assert_eq!(
+            eval_binary_op(&later, BinaryOp::Sub, &dt).unwrap(),
+            Value::Duration(NdbDuration::from_micros(one_hour))
+        );
+        assert_eq!(
+            eval_binary_op(&Value::Null, BinaryOp::Sub, &dur).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            eval_binary_op(&dt, BinaryOp::Add, &Value::Null).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            eval_binary_op(
+                &Value::DateTime(NdbDateTime::from_micros(i64::MAX)),
+                BinaryOp::Add,
+                &Value::Integer(1)
+            ),
+            Err(EvalError::OutOfRange(OutOfRange::Bigint))
+        );
+        assert_eq!(
+            eval_binary_op(
+                &Value::DateTime(NdbDateTime::from_micros(i64::MIN)),
+                BinaryOp::Sub,
+                &Value::Integer(1)
+            ),
+            Err(EvalError::OutOfRange(OutOfRange::Bigint))
         );
     }
 }

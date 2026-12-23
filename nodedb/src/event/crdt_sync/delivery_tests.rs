@@ -12,6 +12,7 @@ fn make_delta(collection: &str, lsn: u64) -> OutboundDelta {
         op: DeltaOp::Upsert,
         valid_interval: (i64::MIN, i64::MAX),
         lsn,
+        record_lsn: Some(lsn),
         tenant_id: 1,
         peer_id: 42,
         sequence: lsn,
@@ -223,8 +224,25 @@ fn purge_reaches_only_sessions_that_hold_the_collection() {
 
 fn admin_notice() -> OutboundDelta {
     let mut notice = make_delta("_schedules", 0);
+    notice.record_lsn = None;
     notice.audience = DeltaAudience::TenantAdmins;
     notice
+}
+
+#[tokio::test]
+async fn delta_with_record_lsn_fans_out_to_all_subscribed_sessions() {
+    let delivery = CrdtSyncDelivery::new();
+    let config = DeliveryConfig::default();
+
+    let (mut rx_a, _crx_a) = register(&delivery, "s-a", DatabaseId::new(7), &["orders"], &config);
+    let (mut rx_b, _crx_b) = register(&delivery, "s-b", DatabaseId::new(7), &["orders"], &config);
+
+    delivery.enqueue(make_delta("orders", 77));
+
+    let da = rx_a.try_recv().expect("session A receives delta");
+    let db = rx_b.try_recv().expect("session B receives delta");
+    assert_eq!(da.record_lsn, Some(77));
+    assert_eq!(db.record_lsn, Some(77));
 }
 
 #[test]

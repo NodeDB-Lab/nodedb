@@ -47,11 +47,54 @@ fn has_collection(
 /// deletes the node-local `offset_store` row by stream+group name alone, so
 /// replaying the first incarnation's `DeleteConsumerGroup` must not erase
 /// the second incarnation's already-persisted offset.
+async fn wait_for_partition_tail(
+    node: &TestClusterNode,
+    stream: &str,
+    partition_id: u32,
+    after: Option<CdcOffset>,
+) -> CdcOffset {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(tail) = node
+            .shared
+            .cdc_router
+            .get_buffer(DatabaseId::DEFAULT, TENANT, stream)
+            .and_then(|b| b.partition_tails().get(&partition_id).copied())
+            && after.is_none_or(|prev| tail > prev)
+        {
+            return tail;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for partition {partition_id} event on stream '{stream}'"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_any_partition_tail(node: &TestClusterNode, stream: &str) -> (u32, CdcOffset) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some((partition_id, tail)) = node
+            .shared
+            .cdc_router
+            .get_buffer(DatabaseId::DEFAULT, TENANT, stream)
+            .and_then(|b| b.partition_tails().into_iter().next())
+        {
+            return (partition_id, tail);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for any event on stream '{stream}'"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn replayed_consumer_group_drop_keeps_recreated_group_offsets() {
     const TOPIC: &str = "mrt_cg_topic";
     const GROUP: &str = "mrt_cg_group";
-    const RECREATED_OFFSET: u64 = 42;
 
     let data_dir = tempfile::tempdir().expect("tempdir");
     let data_path = data_dir.path().to_path_buf();
@@ -62,17 +105,24 @@ async fn replayed_consumer_group_drop_keeps_recreated_group_offsets() {
 
     node.client
         .simple_query(&format!(
-            "CREATE TOPIC {TOPIC} WITH (RETENTION = '2 hours')"
+            "CREATE TOPIC {TOPIC} WITH (PARTITIONS = 1, RETENTION = '2 hours')"
         ))
         .await
         .expect("create topic");
+    let stream = format!("topic:{TOPIC}");
+    node.client
+        .simple_query(&format!("PUBLISH TO {TOPIC} {{\"n\":1}}"))
+        .await
+        .expect("publish first event");
+    let first_offset = wait_for_partition_tail(&node, &stream, 0, None).await;
+
     node.client
         .simple_query(&format!("CREATE CONSUMER GROUP {GROUP} ON {TOPIC}"))
         .await
         .expect("create first incarnation of the group");
     node.client
         .simple_query(&format!(
-            "COMMIT OFFSET PARTITION 0 AT 0:5 ON {TOPIC} CONSUMER GROUP {GROUP}"
+            "COMMIT OFFSET PARTITION 0 AT {first_offset} ON {TOPIC} CONSUMER GROUP {GROUP}"
         ))
         .await
         .expect("commit an offset on the first incarnation");
@@ -87,18 +137,22 @@ async fn replayed_consumer_group_drop_keeps_recreated_group_offsets() {
         .await
         .expect("create the second incarnation of the group");
     node.client
+        .simple_query(&format!("PUBLISH TO {TOPIC} {{\"n\":2}}"))
+        .await
+        .expect("publish second event");
+    let recreated_offset = wait_for_partition_tail(&node, &stream, 0, Some(first_offset)).await;
+    node.client
         .simple_query(&format!(
-            "COMMIT OFFSET PARTITION 0 AT 0:{RECREATED_OFFSET} ON {TOPIC} CONSUMER GROUP {GROUP}"
+            "COMMIT OFFSET PARTITION 0 AT {recreated_offset} ON {TOPIC} CONSUMER GROUP {GROUP}"
         ))
         .await
         .expect("commit an offset on the second incarnation");
 
-    let stream = format!("topic:{TOPIC}");
     assert_eq!(
         node.shared
             .offset_store
             .get_offset(DatabaseId::DEFAULT, TENANT, &stream, GROUP, 0),
-        CdcOffset::whole_index(RECREATED_OFFSET),
+        recreated_offset,
         "the second incarnation must hold its committed offset before restart"
     );
 
@@ -112,7 +166,7 @@ async fn replayed_consumer_group_drop_keeps_recreated_group_offsets() {
         node.shared
             .offset_store
             .get_offset(DatabaseId::DEFAULT, TENANT, &stream, GROUP, 0),
-        CdcOffset::whole_index(RECREATED_OFFSET),
+        recreated_offset,
         "replaying the first incarnation's DeleteConsumerGroup must not wipe the second \
          incarnation's committed offset"
     );
@@ -134,7 +188,6 @@ async fn replayed_change_stream_drop_keeps_recreated_stream() {
     const SRC: &str = "mrt_cs_src";
     const STREAM: &str = "mrt_cs_stream";
     const GROUP: &str = "mrt_cs_group";
-    const OFFSET: u64 = 7;
 
     let data_dir = tempfile::tempdir().expect("tempdir");
     let data_path = data_dir.path().to_path_buf();
@@ -167,11 +220,14 @@ async fn replayed_change_stream_drop_keeps_recreated_stream() {
         .simple_query(&format!("CREATE CONSUMER GROUP {GROUP} ON {STREAM}"))
         .await
         .expect("create a group on the second incarnation");
-    // Stands in for consumption progress: the offset a faulty replay wipes lives in
-    // the same node-local store regardless of how it was produced.
+    node.client
+        .simple_query(&format!("INSERT INTO {SRC} (id, val) VALUES ('r1', 1)"))
+        .await
+        .expect("insert a row to produce a change-stream event");
+    let (partition_id, committed_offset) = wait_for_any_partition_tail(&node, STREAM).await;
     node.client
         .simple_query(&format!(
-            "COMMIT OFFSET PARTITION 0 AT 0:{OFFSET} ON {STREAM} CONSUMER GROUP {GROUP}"
+            "COMMIT OFFSET PARTITION {partition_id} AT {committed_offset} ON {STREAM} CONSUMER GROUP {GROUP}"
         ))
         .await
         .expect("commit an offset on the second incarnation's group");
@@ -181,10 +237,14 @@ async fn replayed_change_stream_drop_keeps_recreated_stream() {
         "the second incarnation must be registered before restart"
     );
     assert_eq!(
-        node.shared
-            .offset_store
-            .get_offset(DatabaseId::DEFAULT, TENANT, STREAM, GROUP, 0),
-        CdcOffset::whole_index(OFFSET),
+        node.shared.offset_store.get_offset(
+            DatabaseId::DEFAULT,
+            TENANT,
+            STREAM,
+            GROUP,
+            partition_id
+        ),
+        committed_offset,
         "the second incarnation's group must hold its committed offset before restart"
     );
 
@@ -200,10 +260,14 @@ async fn replayed_change_stream_drop_keeps_recreated_stream() {
          second incarnation's stream"
     );
     assert_eq!(
-        node.shared
-            .offset_store
-            .get_offset(DatabaseId::DEFAULT, TENANT, STREAM, GROUP, 0),
-        CdcOffset::whole_index(OFFSET),
+        node.shared.offset_store.get_offset(
+            DatabaseId::DEFAULT,
+            TENANT,
+            STREAM,
+            GROUP,
+            partition_id
+        ),
+        committed_offset,
         "replaying the first incarnation's DeleteChangeStream must not wipe the second \
          incarnation's group offset"
     );

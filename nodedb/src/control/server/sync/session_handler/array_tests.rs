@@ -513,7 +513,7 @@ mod reject_fixture {
             let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
             Box::pin(async move {
                 if first {
-                    Ok(Vec::new())
+                    Ok(AppliedOutput::new(Vec::new()))
                 } else {
                     Err(capacity_refusal())
                 }
