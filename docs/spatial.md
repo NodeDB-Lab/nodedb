@@ -247,7 +247,11 @@ Geometry functions read the SRID of each operand. They never transform implicitl
 
 Call `ST_Transform` on one operand to bring both into the same SRID.
 
-A spatial index fixes its SRID at its first entry. It refuses geometries in any other SRID.
+A spatial index fixes its SRID at its first entry. It refuses geometries in any other SRID with SQLSTATE `22000`.
+
+- **Kept:** deleting every row, `TRUNCATE`, a history purge, a restart and `BACKUP`/`RESTORE` keep the SRID.
+- **Freed:** `DROP COLLECTION`, and `ALTER COLLECTION ... DROP COLUMN` of the geometry column, free the SRID.
+- **Rollback:** a rolled-back first write leaves no SRID.
 
 ### Measures
 

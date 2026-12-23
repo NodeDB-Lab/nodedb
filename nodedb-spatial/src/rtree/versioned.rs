@@ -111,6 +111,10 @@ impl RTree {
 
     /// Install `rows` as the history of a tree restored from a checkpoint.
     pub fn restore_history(&mut self, rows: HistoryRows) {
+        // An ended entry is in the tree's SRID.
+        if !rows.ended.is_empty() {
+            self.srid_fixed = true;
+        }
         self.history.clear();
         for start in rows.live {
             self.history.record_live(start.entry_id, start.sys_from);
@@ -296,10 +300,10 @@ mod tests {
         assert_eq!(rows_at(&restored, 25), vec!["live:1"]);
     }
 
-    /// A tree holding history keeps its SRID while its live entries are
-    /// gone: the history's bboxes are in it.
+    /// A tree keeps its SRID while its live entries are gone, and after a
+    /// purge removed the history too.
     #[test]
-    fn history_pins_the_tree_srid() {
+    fn a_purge_never_frees_the_tree_srid() {
         let mut tree = RTree::new(test_memory(), TreeSrid::WGS84);
         tree.insert_at(
             RTreeEntry {
@@ -314,7 +318,42 @@ mod tests {
         assert!(!tree.accepts_srid(utm.srid));
         assert!(tree.bind_srid(utm).is_err());
         tree.purge_versions_below(20);
-        assert!(tree.accepts_srid(utm.srid));
+        assert_eq!(tree.ended_len(), 0);
+        assert!(!tree.accepts_srid(utm.srid));
+        assert!(tree.bind_srid(utm).is_err());
+    }
+
+    /// A forgotten or deleted entry leaves no history, and the tree keeps
+    /// its SRID all the same.
+    #[test]
+    fn the_srid_stays_after_every_entry_is_deleted() {
+        let mut tree = RTree::new(test_memory(), TreeSrid::WGS84);
+        assert!(!tree.srid_fixed());
+        tree.insert(RTreeEntry {
+            id: 1,
+            bbox: point(1.0),
+        });
+        assert!(tree.delete(1));
+        let utm = crate::test_support::utm48n();
+        assert!(tree.srid_fixed());
+        assert!(tree.bind_srid(utm).is_err());
+        assert!(!tree.emptied().accepts_srid(utm.srid));
+    }
+
+    #[test]
+    fn a_release_frees_only_a_tree_that_holds_nothing() {
+        let mut tree = RTree::new(test_memory(), TreeSrid::WGS84);
+        tree.insert(RTreeEntry {
+            id: 1,
+            bbox: point(1.0),
+        });
+        let utm = crate::test_support::utm48n();
+        tree.release_srid();
+        assert!(!tree.accepts_srid(utm.srid), "a live entry holds it");
+        assert!(tree.forget(1));
+        tree.release_srid();
+        assert_eq!(tree.bind_srid(utm), Ok(()));
+        assert_eq!(tree.tree_srid(), utm);
     }
 
     /// History raises the resident bytes, and a purge lowers them again.

@@ -122,6 +122,7 @@ impl TryFrom<UndoEntry> for SpilledUndo {
                 ended,
             },
             UndoEntry::SpatialInsert { key, entry_id } => Self::SpatialInsert { key, entry_id },
+            UndoEntry::SpatialSridFix { key } => Self::SpatialSridFix { key },
             UndoEntry::SpatialDelete {
                 key,
                 entry_id,

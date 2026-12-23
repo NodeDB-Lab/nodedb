@@ -11,16 +11,45 @@
 //! a typed `RollbackFailed` response.
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::types::{DatabaseId, TenantId};
 
 use super::{UndoEntry, UndoError};
 
 impl CoreLoop {
+    /// The undo of the SRID fix the next write into `field` makes, or `None`
+    /// when the index already has a fixed SRID.
+    pub(in crate::data::executor) fn spatial_srid_fix_undo(
+        &self,
+        database_id: DatabaseId,
+        tid: u64,
+        collection: &str,
+        field: &str,
+    ) -> Option<UndoEntry> {
+        let key = (
+            database_id,
+            TenantId::new(tid),
+            collection.to_string(),
+            field.to_string(),
+        );
+        let fixed = self
+            .spatial_indexes
+            .get(&key)
+            .is_some_and(|rtree| rtree.srid_fixed());
+        (!fixed).then_some(UndoEntry::SpatialSridFix { key })
+    }
+
     pub(super) fn apply_undo_spatial(
         &mut self,
         entry_index: usize,
         entry: UndoEntry,
     ) -> Result<(), UndoError> {
         match entry {
+            UndoEntry::SpatialSridFix { key } => {
+                if let Some(rtree) = self.spatial_indexes.get_mut(&key) {
+                    rtree.release_srid();
+                }
+                Ok(())
+            }
             UndoEntry::SpatialInsert { key, entry_id } => {
                 // Reverse a forward spatial insert: drop the R-tree entry and
                 // its reverse map record. A missing index means the entry was

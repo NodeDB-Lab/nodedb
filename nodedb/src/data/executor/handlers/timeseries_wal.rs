@@ -185,6 +185,22 @@ impl CoreLoop {
                 }
                 continue;
             }
+            // A RESTORE's spatial SRID installs ahead of the collection's
+            // rows, in log order.
+            if let Some(redo) = crate::wal::SpatialSridRedo::decode(&record.payload) {
+                if self.replay_spatial_srid(
+                    DatabaseId::new(record.header.database_id),
+                    record.header.tenant_id,
+                    record.header.lsn,
+                    redo,
+                    tombstones,
+                ) {
+                    replayed += 1;
+                } else {
+                    skipped += 1;
+                }
+                continue;
+            }
             if let Some(redo) = crate::wal::TimeseriesEndedPartitionRedo::decode(&record.payload) {
                 if self.replay_ts_ended_partition(record, redo, tombstones) {
                     replayed += 1;

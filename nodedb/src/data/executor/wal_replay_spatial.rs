@@ -72,7 +72,15 @@ impl CoreLoop {
         let captured = match surrogate {
             Some(surrogate) => self
                 .capture_spatial_row_undo(database_id, tenant_id, collection, field, surrogate)
-                .map(|row| std::iter::once(row).chain(hwm).collect::<Vec<_>>()),
+                .map(|row| {
+                    // Ahead of the row, so the reverse-order undo releases
+                    // the SRID after the row's entry is gone.
+                    let fix = self.spatial_srid_fix_undo(database_id, tenant_id, collection, field);
+                    fix.into_iter()
+                        .chain(std::iter::once(row))
+                        .chain(hwm)
+                        .collect::<Vec<_>>()
+                }),
             None => Ok(hwm.into_iter().collect()),
         };
         self.record_redo_capture(captured)

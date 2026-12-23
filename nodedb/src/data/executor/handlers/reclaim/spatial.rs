@@ -20,12 +20,14 @@
 
 use std::path::Path;
 
-use super::keyed::reclaim_keyed_matching;
+use super::keyed::{reclaim_keyed_exact, reclaim_keyed_matching};
 use super::{ReclaimError, ReclaimStats, Result};
 use crate::data::executor::checkpoint_key::CheckpointKey;
 use crate::data::executor::spatial_checkpoint::{
-    read_spatial_manifest_at, spatial_ckpt_gen_dir, spatial_map_key,
+    read_spatial_manifest_at, spatial_ckpt_dir, spatial_ckpt_gen_dir, spatial_ckpt_key,
+    spatial_map_key,
 };
+use crate::data::executor::spatial_key::SpatialIndexKey;
 
 /// Extension of the doc_map companion that shares each R-tree's stem.
 const DOCMAP_EXTENSION: &str = "docmap";
@@ -95,6 +97,34 @@ pub fn reclaim_spatial_checkpoints(
             &gen_dir,
             &[DOCMAP_EXTENSION],
             matches,
+            &mut stats,
+        )?;
+    }
+    Ok(stats)
+}
+
+/// Unlink the checkpoint and docmap files of one field index in core
+/// `core_id`'s live generation, for a dropped column. A core unlinks only its
+/// own files, so a DDL that reaches every core never races. Idempotent.
+pub fn reclaim_spatial_field_checkpoint(
+    data_dir: &Path,
+    core_id: usize,
+    index_key: &SpatialIndexKey,
+) -> Result<ReclaimStats> {
+    let (database_id, tenant_id, collection, field) = index_key;
+    let core_dir = spatial_ckpt_dir(data_dir, core_id);
+    let manifest = read_spatial_manifest_at(&core_dir).map_err(|error| ReclaimError::Manifest {
+        engine: "spatial",
+        path: core_dir.join("MANIFEST"),
+        detail: error.to_string(),
+    })?;
+    let mut stats = ReclaimStats::default();
+    if let Some(manifest) = manifest {
+        reclaim_keyed_exact(
+            "spatial",
+            &spatial_ckpt_gen_dir(&core_dir, manifest.generation),
+            &spatial_ckpt_key(database_id.as_u64(), tenant_id.as_u64(), collection, field),
+            &[DOCMAP_EXTENSION],
             &mut stats,
         )?;
     }

@@ -36,6 +36,7 @@ impl RTree {
             len,
             srid: srid.srid,
             space,
+            srid_fixed: true,
             memory,
             history: super::history::SpatialHistory::default(),
         };

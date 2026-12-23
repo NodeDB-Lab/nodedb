@@ -113,6 +113,18 @@ fn checkpoint_preserves_srid() {
 }
 
 #[test]
+fn checkpoint_preserves_the_srid_of_an_emptied_tree() {
+    let mut tree = RTree::new(test_memory(), planar_srid(3376));
+    tree.insert(make_entry(7, 708_697.0, 662_326.0));
+    assert!(tree.delete(7));
+    let bytes = tree.checkpoint_to_bytes(None).unwrap();
+    let restored = RTree::from_checkpoint(&bytes, None, test_memory()).unwrap();
+    assert_eq!(restored.len(), 0);
+    assert!(restored.srid_fixed());
+    assert!(!restored.accepts_srid(Srid::WGS84));
+}
+
+#[test]
 fn storage_key_format() {
     let key = rtree_storage_key("buildings", "geom");
     assert_eq!(key, b"buildings\0geom\0rtree");

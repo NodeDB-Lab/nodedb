@@ -166,6 +166,8 @@ pub(in crate::control::backup) fn append_snapshot(
         // indexes. The source's index images serve Raft installs only.
         sparse_vectors: _,
         spatial_indexes: _,
+        // An index with no row left has no other record of its SRID.
+        spatial_srids,
         arrays,
         metadata_floor,
         // A backup carries no cut: it serves Raft installs only.
@@ -209,6 +211,7 @@ pub(in crate::control::backup) fn append_snapshot(
     into.columnar_engines.extend(columnar_engines);
     into.surrogate_pk.extend(surrogate_pk);
     into.arrays.extend(arrays);
+    into.spatial_srids.extend(spatial_srids);
     into.tenant_edges.extend(tenant_edges);
     // Each node's labels come from the source of its home vShard.
     into.node_labels.extend(node_labels);

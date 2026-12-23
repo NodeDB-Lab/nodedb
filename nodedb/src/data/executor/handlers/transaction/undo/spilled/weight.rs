@@ -77,7 +77,9 @@ impl SpilledUndo {
             Self::VectorCollectionCreated { index_key }
             | Self::DisplacedVector { index_key, .. } => index_key.2.len(),
             Self::EndedMultiVector { members, ended, .. } => 4 * (members.len() + ended.len()),
-            Self::SpatialInsert { key, .. } => key.2.len() + key.3.len(),
+            Self::SpatialInsert { key, .. } | Self::SpatialSridFix { key } => {
+                key.2.len() + key.3.len()
+            }
             Self::SpatialDelete {
                 key, document_id, ..
             } => key.2.len() + key.3.len() + document_id.len(),

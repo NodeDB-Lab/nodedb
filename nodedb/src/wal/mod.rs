@@ -33,12 +33,12 @@ pub use redo::{
     PublishPosition, RedoBoundary, RedoBoundaryPiece, RedoChunkHeader, RedoChunkPiece,
     RedoChunkRecord, RedoChunkRef, RedoJudgeError, RedoPublish, RedoRecord, RedoRowChange,
     RedoRowKind, RedoRowSource, RedoStreamId, RedoStreamKeys, RedoStreamReader, RedoStreamRef,
-    RedoSubRecord, RedoSyncStream, ReplayedCaptures, RowSourceIndex, SplitRedo, StoredBoundary,
-    StreamKeysWalk, TIMESERIES_ENDED_PARTITION, TIMESERIES_RESTORE, TIMESERIES_SERIES_CATALOG,
-    TimeseriesEndedPartitionRedo, TimeseriesRestoreRedo, TimeseriesSeriesCatalogRedo,
-    VECTOR_RESTORE, VectorRestoreIndex, VectorRestoreLive, VectorRestoreNode, VectorRestoreRedo,
-    VectorSidecarVersion, WalReadSource, WriteGroup, WriteGroupRecord, WriteSetCapture,
-    boundaries_in, boundary_of, chunk_crc, split_redo,
+    RedoSubRecord, RedoSyncStream, ReplayedCaptures, RowSourceIndex, SPATIAL_SRID, SpatialSridRedo,
+    SplitRedo, StoredBoundary, StreamKeysWalk, TIMESERIES_ENDED_PARTITION, TIMESERIES_RESTORE,
+    TIMESERIES_SERIES_CATALOG, TimeseriesEndedPartitionRedo, TimeseriesRestoreRedo,
+    TimeseriesSeriesCatalogRedo, VECTOR_RESTORE, VectorRestoreIndex, VectorRestoreLive,
+    VectorRestoreNode, VectorRestoreRedo, VectorSidecarVersion, WalReadSource, WriteGroup,
+    WriteGroupRecord, WriteSetCapture, boundaries_in, boundary_of, chunk_crc, split_redo,
 };
 pub use replay::SyncHwmReplayMaps;
 pub use replay::SyncHwmReplayStats;

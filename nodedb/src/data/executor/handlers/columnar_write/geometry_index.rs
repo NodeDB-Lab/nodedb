@@ -16,12 +16,13 @@ use crate::data::executor::task::ExecutionTask;
 use super::geometry_remove::RemovedSpatialEntry;
 
 /// What one geometry-index pass changed, for a transactional caller to
-/// reverse: the entries it removed (a re-indexed row's prior geometry) and
-/// the entries it inserted.
+/// reverse: the entries it removed (a re-indexed row's prior geometry), the
+/// entries it inserted, and the indexes whose SRID it fixed.
 #[derive(Default)]
 pub(in crate::data::executor) struct GeometryIndexDelta {
     pub removed: Vec<RemovedSpatialEntry>,
     pub inserted: Vec<(SpatialIndexKey, u64)>,
+    pub fixed: Vec<SpatialIndexKey>,
 }
 
 /// The indexable geometry a columnar cell holds, in every form the
@@ -45,10 +46,10 @@ impl CoreLoop {
     /// Check that every geometry cell of `ndb_rows` can join its column's
     /// R-tree. Changes nothing.
     ///
-    /// An index holding a live or an ended entry admits only its own SRID.
-    /// Any other index takes the SRID of the batch's first geometry, and
-    /// every later geometry of the column must match it. The first refusal
-    /// returns `Error::MixedSrid`.
+    /// An index with a fixed SRID admits only that SRID, whether or not it
+    /// holds an entry. Any other index takes the SRID of the batch's first
+    /// geometry, and every later geometry of the column must match it. The
+    /// first refusal returns `Error::MixedSrid`.
     pub(in crate::data::executor) fn check_columnar_geometry_srids(
         &self,
         task: &ExecutionTask,
@@ -68,7 +69,7 @@ impl CoreLoop {
             let mut fixed: Option<Srid> = self
                 .spatial_indexes
                 .get(&index_key)
-                .filter(|rtree| !rtree.holds_nothing())
+                .filter(|rtree| rtree.srid_fixed())
                 .map(|rtree| rtree.srid());
             for row in ndb_rows {
                 let Value::Object(obj) = row else {
@@ -185,8 +186,8 @@ impl CoreLoop {
                     .spatial_indexes
                     .entry(index_key.clone())
                     .or_insert_with(|| crate::engine::spatial::RTree::new(memory, tree_srid));
-                // The batch check above admitted every SRID here; removing a
-                // re-indexed row's prior entry can only empty the tree.
+                // The batch check above admitted every SRID here, and removing
+                // a re-indexed row's prior entry frees no SRID.
                 rtree
                     .bind_srid(tree_srid)
                     .map_err(|m| crate::Error::MixedSrid {
@@ -195,6 +196,9 @@ impl CoreLoop {
                         index_srid: m.index.code(),
                         row_srid: m.entry.code(),
                     })?;
+                if !rtree.srid_fixed() {
+                    delta.fixed.push(index_key.clone());
+                }
                 rtree.insert_at(
                     crate::engine::spatial::RTreeEntry { id: entry_id, bbox },
                     sys_from,
@@ -237,9 +241,10 @@ impl CoreLoop {
     }
 
     /// Record a geometry-index pass on `undo_log` so a rollback reverses
-    /// it: the removed entries re-insert, the inserted entries delete. The
-    /// entries are pushed removed-first, so the reverse-order rollback
-    /// deletes the fresh entries before it re-inserts the prior ones.
+    /// it: the removed entries re-insert, the inserted entries delete, and a
+    /// newly fixed SRID is released. The entries are pushed removed-first,
+    /// then fixed, so the reverse-order rollback deletes the fresh entries,
+    /// releases the SRID, then re-inserts the prior ones.
     pub(in crate::data::executor) fn push_geometry_index_undo(
         undo_log: &mut Vec<crate::data::executor::handlers::transaction::undo::UndoEntry>,
         delta: GeometryIndexDelta,
@@ -247,6 +252,9 @@ impl CoreLoop {
         use crate::data::executor::handlers::transaction::undo::UndoEntry;
         for removed in delta.removed {
             undo_log.push(removed.into_undo());
+        }
+        for key in delta.fixed {
+            undo_log.push(UndoEntry::SpatialSridFix { key });
         }
         for (key, entry_id) in delta.inserted {
             undo_log.push(UndoEntry::SpatialInsert { key, entry_id });

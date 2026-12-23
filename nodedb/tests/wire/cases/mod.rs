@@ -467,6 +467,7 @@ mod spatial_ref_sys_raster;
 mod spatial_row_key_and_srid;
 mod spatial_rows_fixture;
 mod spatial_rows_in_block;
+mod spatial_srid_held;
 mod spatial_zm;
 mod spill_quota_and_metrics;
 mod sql_aggregate_computed_items;

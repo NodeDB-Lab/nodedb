@@ -184,6 +184,8 @@ pub fn extract_db_scoped_collection(key: &str, tenant_id: u64) -> Option<&str> {
 ///   node at its span.
 /// - the index image sections (`sparse_vectors`, `spatial_indexes`) are
 ///   dropped: the restore rebuilds those indexes.
+/// - `spatial_srids` like `spatial_indexes`' keys: the restore installs each
+///   index's SRID.
 pub fn retain_tenant_data_for_vshards(
     snap: &mut TenantDataSnapshot,
     tenant_id: u64,
@@ -245,6 +247,8 @@ pub fn retain_tenant_data_for_vshards(
     // which rebuild the sparse and spatial indexes: their images stay behind.
     snap.sparse_vectors.clear();
     snap.spatial_indexes.clear();
+    snap.spatial_srids
+        .retain(|(k, _)| in_group_db_tenant_scoped(k));
     // A node's labels home by the node, whatever collection its edges live
     // in. The source of that home keeps them.
     let owned_node =

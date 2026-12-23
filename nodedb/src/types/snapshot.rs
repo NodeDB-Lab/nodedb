@@ -212,6 +212,13 @@ pub struct TenantDataSnapshot {
     /// `[("{db}:{tid}:{collection}", msgpack FieldIndexImage), ...]`.
     pub spatial_indexes: Vec<(String, Vec<u8>)>,
 
+    /// The fixed SRID of every spatial index that has one:
+    /// `[("{db}:{tid}:{collection}", msgpack SpatialIndexSrid), ...]`. A
+    /// backup keeps it though it drops `spatial_indexes`: a RESTORE installs
+    /// each SRID ahead of the rows, so an index keeps its SRID when no row
+    /// is left to give it.
+    pub spatial_srids: Vec<(String, Vec<u8>)>,
+
     /// Array cell versions, one blob per `(array, vShard)` on each core.
     /// Every version keeps its system time, tombstones and erasures included.
     /// Only a snapshot requested with `arrays` carries them: a backup and a

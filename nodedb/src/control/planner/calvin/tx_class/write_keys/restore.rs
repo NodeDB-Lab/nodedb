@@ -16,7 +16,8 @@
 //! A restored row's sync-frame text locks the row's surrogate, as every
 //! point writer of the row locks it.
 //! Restored timeseries rows lock their collection whole, as every
-//! timeseries writer locks it: a timeseries row has no key.
+//! timeseries writer locks it: a timeseries row has no key. A restored
+//! spatial SRID locks its collection whole.
 
 use nodedb_physical::physical_plan::RestoredRedo;
 

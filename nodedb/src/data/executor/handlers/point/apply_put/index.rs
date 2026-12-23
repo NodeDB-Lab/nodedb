@@ -170,8 +170,8 @@ impl CoreLoop {
                 .spatial_indexes
                 .entry(spatial_key.clone())
                 .or_insert_with(|| crate::engine::spatial::RTree::new(memory, tree_srid));
-            // The pre-check above admitted this SRID. The prior-entry removal
-            // can only empty the tree, so binding cannot refuse here.
+            // The pre-check above admitted this SRID, and the prior-entry
+            // removal frees no SRID, so binding cannot refuse here.
             rtree
                 .bind_srid(tree_srid)
                 .map_err(|m| crate::Error::MixedSrid {
@@ -180,6 +180,11 @@ impl CoreLoop {
                     index_srid: m.index.code(),
                     row_srid: m.entry.code(),
                 })?;
+            if !rtree.srid_fixed() {
+                undo.push(UndoEntry::SpatialSridFix {
+                    key: spatial_key.clone(),
+                });
+            }
             rtree.insert_at(
                 crate::engine::spatial::RTreeEntry { id: entry_id, bbox },
                 sys_from,

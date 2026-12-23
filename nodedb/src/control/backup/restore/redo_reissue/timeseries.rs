@@ -37,7 +37,7 @@ const ROWS_PER_CHUNK: usize = 1024;
 
 /// The unit one sub-record of the collection `name` re-issues as: it locks
 /// the collection whole.
-fn collection_unit(name: &RestoredName, payload: Vec<u8>) -> RowUnit {
+pub(super) fn collection_unit(name: &RestoredName, payload: Vec<u8>) -> RowUnit {
     let stored = name.stored.as_str().to_string();
     RowUnit {
         ops: vec![RedoSubRecord {

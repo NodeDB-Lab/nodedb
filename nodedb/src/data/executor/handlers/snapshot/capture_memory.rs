@@ -14,7 +14,9 @@
 //! tenant's databases captures each row exactly once.
 
 use crate::data::executor::core_loop::CoreLoop;
-use crate::types::{DatabaseId, FieldIndexImage, TenantDataSnapshot, TenantId, VectorIndexHistory};
+use crate::types::{
+    DatabaseId, FieldIndexImage, SpatialIndexSrid, TenantDataSnapshot, TenantId, VectorIndexHistory,
+};
 
 /// The error for a section that failed to export.
 fn capture_error(section: &str, key: &str, detail: impl std::fmt::Display) -> crate::Error {
@@ -177,6 +179,18 @@ impl CoreLoop {
                 doc_entries,
             };
             push_image(&mut snapshot.spatial_indexes, "spatial index", &image)?;
+            if rtree.srid_fixed() {
+                let srid = SpatialIndexSrid {
+                    field: field.clone(),
+                    srid: rtree.srid().code(),
+                };
+                let bytes =
+                    zerompk::to_msgpack_vec(&srid).map_err(|e| crate::Error::Serialization {
+                        format: "msgpack".into(),
+                        detail: format!("snapshot spatial SRID of '{collection}.{field}': {e}"),
+                    })?;
+                snapshot.spatial_srids.push((image.section_key(), bytes));
+            }
         }
         Ok(())
     }

@@ -33,7 +33,7 @@ pub use snapshot::{
 pub use snapshot_calvin::{
     CoveredCutBarrier, CutBarrierLog, CutFloor, CutFrozenReply, GroupCalvinCut, VShardCalvinState,
 };
-pub use snapshot_index::{FieldIndexImage, VectorIndexHistory};
+pub use snapshot_index::{FieldIndexImage, SpatialIndexSrid, VectorIndexHistory};
 pub use snapshot_synced_text::SyncedTextEntry;
 pub use source_stamp::{CopiedVectorNodes, DocVersionStamp, KvVersionStamp};
 

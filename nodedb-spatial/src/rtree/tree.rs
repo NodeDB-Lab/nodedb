@@ -18,7 +18,9 @@ use nodedb_mem::ScopedMemory;
 /// friendliness.
 ///
 /// Every entry of one tree is in one SRID. The tree takes it from its first
-/// entry, and it fixes the bbox space every union and enlargement uses.
+/// entry, and it fixes the bbox space every union and enlargement uses. The
+/// SRID stays fixed for as long as the tree exists: deleted entries, a
+/// truncate and a history purge never free it.
 ///
 /// References:
 /// - Beckmann et al., "The R*-tree" (1990)
@@ -31,6 +33,9 @@ pub struct RTree {
     pub(crate) srid: Srid,
     /// Bbox space derived from `srid`, cached for the hot insert path.
     pub(crate) space: BboxSpace,
+    /// Whether `srid` is fixed: the tree took a first entry, or a restore
+    /// carried its SRID.
+    pub(crate) srid_fixed: bool,
     /// Enforces database, tenant, and engine memory budgets on large batch
     /// allocations (bulk load, full-scan serialization, range search results).
     pub(crate) memory: ScopedMemory,
@@ -65,6 +70,7 @@ impl RTree {
             len: 0,
             srid: srid.srid,
             space: srid.space,
+            srid_fixed: false,
             memory,
             history: SpatialHistory::default(),
         }
@@ -98,26 +104,45 @@ impl RTree {
         self.space
     }
 
-    /// Whether an entry in `srid` can join this tree. A tree with no live
-    /// entry and no ended entry accepts any SRID, since its first entry
-    /// decides.
+    /// Whether an entry in `srid` can join this tree. A tree with no fixed
+    /// SRID accepts any one, since its first entry decides.
     pub fn accepts_srid(&self, srid: Srid) -> bool {
-        self.holds_nothing() || self.srid == srid
+        !self.srid_fixed || self.srid == srid
     }
 
-    /// Whether the tree holds no live entry and no ended entry: its next
-    /// entry decides its SRID.
-    pub fn holds_nothing(&self) -> bool {
-        self.is_empty() && self.history.has_no_ended()
+    /// Whether the tree's SRID is fixed.
+    pub fn srid_fixed(&self) -> bool {
+        self.srid_fixed
     }
 
-    /// Fix the tree's SRID for an entry about to be inserted.
+    /// Fix the tree's current SRID. A restore of an index with no entry does
+    /// this.
+    pub fn fix_srid(&mut self) {
+        self.srid_fixed = true;
+    }
+
+    /// Reverse the write that fixed the SRID. A tree that still holds a live
+    /// or an ended entry keeps it.
+    pub fn release_srid(&mut self) {
+        if self.is_empty() && self.history.has_no_ended() {
+            self.srid_fixed = false;
+        }
+    }
+
+    /// An empty tree with this tree's SRID and fixed state: what a truncate
+    /// that erases every entry leaves.
+    pub fn emptied(&self) -> Self {
+        let mut tree = Self::new(self.memory.clone(), self.tree_srid());
+        tree.srid_fixed = self.srid_fixed;
+        tree
+    }
+
+    /// Take `srid` for an entry about to be inserted.
     ///
-    /// A tree with no live entry and no ended entry adopts `srid`. Any
-    /// other tree in another SRID refuses with [`SridMismatch`] and is left
-    /// unchanged.
+    /// A tree with no fixed SRID adopts `srid`. A fixed tree in another SRID
+    /// refuses with [`SridMismatch`] and is left unchanged.
     pub fn bind_srid(&mut self, srid: TreeSrid) -> Result<(), SridMismatch> {
-        if self.holds_nothing() {
+        if !self.srid_fixed {
             self.srid = srid.srid;
             self.space = srid.space;
             return Ok(());

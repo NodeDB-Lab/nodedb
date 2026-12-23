@@ -53,7 +53,7 @@ impl CoreLoop {
             if let Some(tree) = self
                 .spatial_indexes
                 .get(&key)
-                .filter(|tree| !tree.holds_nothing())
+                .filter(|tree| tree.srid_fixed())
             {
                 fixed.insert(column.name.as_str(), tree.srid());
             }
@@ -130,10 +130,12 @@ impl CoreLoop {
                     .spatial_indexes
                     .entry(key.clone())
                     .or_insert_with(|| RTree::new(memory.clone(), cell.srid));
-                // Preparation checks every nonempty tree and every batch cell.
-                // Empty trees adopt the prepared SRID without another fallible bind.
-                if tree.holds_nothing() && tree.srid() != cell.srid.srid {
+                // Preparation checks every fixed tree and every batch cell. An
+                // unfixed tree holds no entry, so a new one in the prepared
+                // SRID replaces it without a fallible bind.
+                if !tree.srid_fixed() {
                     *tree = RTree::new(memory, cell.srid);
+                    delta.fixed.push(key.clone());
                 }
                 tree.insert_at(
                     RTreeEntry {

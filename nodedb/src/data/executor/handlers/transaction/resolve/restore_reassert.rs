@@ -35,7 +35,7 @@ use crate::engine::graph::edge_store::temporal::keys::EdgeRef;
 use crate::types::{DatabaseId, TenantId};
 use crate::wal::{
     ColumnarRestoreRedo, DocumentDeleteRedo, DocumentPutRedo, KvRestoreRedo, RedoSubRecord,
-    TimeseriesEndedPartitionRedo, TimeseriesRestoreRedo, VectorRestoreRedo,
+    SpatialSridRedo, TimeseriesEndedPartitionRedo, TimeseriesRestoreRedo, VectorRestoreRedo,
 };
 
 use super::restore::restored_edge;
@@ -147,6 +147,13 @@ impl CoreLoop {
         for op in ops {
             if let Some(kv) = KvRestoreRedo::decode(&op.payload) {
                 out.push(self.reassert_kv_key(scope, op.record_type, kv)?);
+                continue;
+            }
+            // A destination index with another SRID fixed refuses here, before
+            // the record commits.
+            if let Some(srid) = SpatialSridRedo::decode(&op.payload) {
+                self.check_restored_spatial_srid(scope.database_id, scope.tid, &srid)?;
+                out.push(op);
                 continue;
             }
             if let Some(key) = ColumnarRestoreRedo::decode(&op.payload) {

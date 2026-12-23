@@ -103,6 +103,10 @@ impl CoreLoop {
         let mut spatial_indexes = Vec::with_capacity(spatial_keys.len());
         for skey in spatial_keys {
             if let Some(rtree) = self.spatial_indexes.remove(&skey) {
+                // A fixed SRID outlives the erased rows.
+                if rtree.srid_fixed() {
+                    self.spatial_indexes.insert(skey.clone(), rtree.emptied());
+                }
                 spatial_indexes.push((skey, rtree));
             }
         }

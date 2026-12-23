@@ -69,9 +69,9 @@ impl CoreLoop {
                 self.vector_collections.remove(&index_key);
                 Ok(())
             }
-            UndoEntry::SpatialInsert { .. } | UndoEntry::SpatialDelete { .. } => {
-                self.apply_undo_spatial(entry_index, entry)
-            }
+            UndoEntry::SpatialInsert { .. }
+            | UndoEntry::SpatialDelete { .. }
+            | UndoEntry::SpatialSridFix { .. } => self.apply_undo_spatial(entry_index, entry),
             UndoEntry::EdgeWrite(undo) => self.apply_undo_edge_write(entry_index, *undo),
             UndoEntry::EdgeCut(undo) => self.apply_undo_edge_cut(entry_index, *undo),
             UndoEntry::KvPut { .. }
