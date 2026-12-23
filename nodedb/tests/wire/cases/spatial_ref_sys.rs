@@ -217,6 +217,88 @@ async fn a_named_code_is_not_dropped() {
         .expect("`amount < 910151` does not name the code as an SRID");
 }
 
+/// A trigger body and a procedure body name the code inside their
+/// `BEGIN ... END` block. Each holds the drop until it is gone.
+#[tokio::test]
+async fn a_code_a_stored_body_names_is_not_dropped() {
+    let srv = TestServer::start().await;
+    define(&srv, 910_171, &format!("PROJ '{TEST_TM}'")).await;
+    for sql in [
+        "CREATE COLLECTION srs_body_src",
+        "CREATE COLLECTION srs_body_log",
+        "CREATE TRIGGER srs_body_trg AFTER INSERT ON srs_body_src FOR EACH ROW \
+         BEGIN \
+           INSERT INTO srs_body_log (id, loc) \
+           VALUES (NEW.id, ST_SetSRID(ST_Point(1, 1), 910171)); \
+         END",
+        "CREATE PROCEDURE srs_body_proc() AS \
+         BEGIN \
+           INSERT INTO srs_body_log (id, loc) \
+           VALUES ('p', ST_SetSRID(ST_Point(2, 2), 910171)); \
+         END",
+    ] {
+        srv.exec(sql)
+            .await
+            .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"));
+    }
+
+    let drop_srid = "DROP SPATIAL_REF_SYS 910171";
+    for expected in [
+        "2BP01",
+        "trigger 'srs_body_trg'",
+        "procedure 'srs_body_proc'",
+    ] {
+        srv.expect_error(drop_srid, expected).await;
+    }
+    srv.exec("DROP TRIGGER srs_body_trg")
+        .await
+        .expect("drop trigger");
+    srv.expect_error(drop_srid, "procedure 'srs_body_proc'")
+        .await;
+    srv.exec("DROP PROCEDURE srs_body_proc")
+        .await
+        .expect("drop procedure");
+    srv.exec(drop_srid)
+        .await
+        .expect("no definition names the code");
+}
+
+/// A schedule body and a materialized view query hold the drop too.
+#[tokio::test]
+async fn a_code_a_schedule_or_view_names_is_not_dropped() {
+    let srv = TestServer::start().await;
+    define(&srv, 910_172, &format!("PROJ '{TEST_TM}'")).await;
+    for sql in [
+        "CREATE COLLECTION srs_obj_src",
+        "CREATE SCHEDULE srs_obj_job CRON '0 3 1 1 *' AS BEGIN \
+         UPDATE srs_obj_src SET loc = ST_SetSRID(ST_Point(1, 1), 910172) WHERE id = 'a'; END",
+        "CREATE MATERIALIZED VIEW srs_obj_mv ON srs_obj_src AS \
+         SELECT id, ST_X(ST_Transform(loc, 910172)) AS x FROM srs_obj_src",
+    ] {
+        srv.exec(sql)
+            .await
+            .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"));
+    }
+
+    let drop_srid = "DROP SPATIAL_REF_SYS 910172";
+    for expected in [
+        "2BP01",
+        "schedule 'srs_obj_job'",
+        "materialized view 'srs_obj_mv'",
+    ] {
+        srv.expect_error(drop_srid, expected).await;
+    }
+    srv.exec("DROP SCHEDULE srs_obj_job")
+        .await
+        .expect("drop schedule");
+    srv.exec("DROP MATERIALIZED VIEW srs_obj_mv")
+        .await
+        .expect("drop view");
+    srv.exec(drop_srid)
+        .await
+        .expect("no definition names the code");
+}
+
 /// A define returns once every core holds the set: the next statement on
 /// any core resolves the code.
 #[tokio::test]
