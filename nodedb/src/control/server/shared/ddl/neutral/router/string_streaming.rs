@@ -5,6 +5,7 @@
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::session::DmlTxnCtx;
+use crate::control::sql_dispatch::is_sql_extension;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -74,7 +75,7 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("SHOW TOPIC") {
         return Some(Arm::ShowTopic);
     }
-    if upper.starts_with("PUBLISH TO ") {
+    if is_sql_extension(sql) {
         return Some(Arm::PublishTo);
     }
     if is_consumer_group_read(sql, "STREAM") {
