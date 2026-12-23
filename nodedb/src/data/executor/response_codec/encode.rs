@@ -351,12 +351,14 @@ mod tests {
     /// `LAST_VALUES` — `encode` over a tuple list.
     #[test]
     fn decode_payload_reads_back_last_values() {
-        let entries: Vec<(u64, i64, f64)> =
-            vec![(7, 1_700_000_000_000, 21.5), (9, 1_700_000_001_000, 4.0)];
+        let entries: Vec<(u64, i64, Option<f64>)> = vec![
+            (7, 1_700_000_000_000, Some(21.5)),
+            (9, 1_700_000_001_000, None),
+        ];
         let payload = encode(&entries).unwrap();
         assert_not_json(&payload);
 
-        let decoded: Vec<(u64, i64, f64)> = decode_payload(&payload).unwrap();
+        let decoded: Vec<(u64, i64, Option<f64>)> = decode_payload(&payload).unwrap();
         assert_eq!(decoded, entries);
     }
 
@@ -364,13 +366,21 @@ mod tests {
     /// are different facts, and both must survive the round trip.
     #[test]
     fn decode_payload_distinguishes_present_and_absent_last_value() {
-        let present = encode(&Some((1_700_000_000_000i64, 21.5f64))).unwrap();
+        let present = encode(&Some((1_700_000_000_000i64, Some(21.5f64)))).unwrap();
         assert_not_json(&present);
-        let decoded: Option<(i64, f64)> = decode_payload(&present).unwrap();
-        assert_eq!(decoded, Some((1_700_000_000_000, 21.5)));
+        let decoded: Option<(i64, Option<f64>)> = decode_payload(&present).unwrap();
+        assert_eq!(decoded, Some((1_700_000_000_000, Some(21.5))));
 
-        let absent = encode(&Option::<(i64, f64)>::None).unwrap();
-        let decoded: Option<(i64, f64)> = decode_payload(&absent).unwrap();
+        let null = encode(&Some((1_700_000_000_000i64, Option::<f64>::None))).unwrap();
+        let decoded: Option<(i64, Option<f64>)> = decode_payload(&null).unwrap();
+        assert_eq!(
+            decoded,
+            Some((1_700_000_000_000, None)),
+            "a present series whose value is NULL is not an absent series"
+        );
+
+        let absent = encode(&Option::<(i64, Option<f64>)>::None).unwrap();
+        let decoded: Option<(i64, Option<f64>)> = decode_payload(&absent).unwrap();
         assert_eq!(
             decoded, None,
             "an absent series decodes to None, not an error"

@@ -3,7 +3,7 @@
 //! Integer group keys: packing a row's group columns into `u64` parts,
 //! hashing them, and resolving them back to the typed key emission reads.
 
-use super::super::super::columnar_memtable::{ColumnData, ColumnType};
+use super::super::super::columnar_memtable::ColumnData;
 use super::super::group_key::{GroupCell, GroupKey, key_cell};
 use super::super::types::ResolvedSchema;
 
@@ -30,62 +30,29 @@ pub(super) fn fx_hash_key(key: &[u64]) -> u64 {
 /// Pack one group column's cell at `row_idx` into a `u64` key part.
 ///
 /// Symbols and integers pack as their value, floats as their bit pattern,
-/// and a time column as its millisecond count. A DECIMAL or UUID column packs
-/// as its interned code ([`super::super::exact_keys`]), a BOOLEAN as `0`
-/// false, `1` true, `2` NULL. A column whose data is absent or of the wrong
-/// shape packs as `u64::MAX`.
+/// and a time column as its millisecond count. An interned column packs as
+/// its code ([`super::super::exact_keys`]), a BOOLEAN as `0` false, `1` true,
+/// `2` NULL. A column whose data is absent or of the wrong shape packs as
+/// `u64::MAX`.
+///
+/// A number or time column that holds a NULL is interned before a strategy
+/// runs, so its raw values are never packed.
 #[inline]
-pub(super) fn key_part(ty: ColumnType, data: Option<&ColumnData>, row_idx: usize) -> u64 {
-    data.map(|data| match ty {
-        ColumnType::Symbol | ColumnType::Text => {
-            if let ColumnData::Symbol(ids) = data {
-                ids[row_idx] as u64
-            } else {
-                u64::MAX
-            }
+pub(super) fn key_part(data: Option<&ColumnData>, row_idx: usize) -> u64 {
+    match data {
+        Some(ColumnData::Symbol(ids)) => u64::from(ids[row_idx]),
+        Some(ColumnData::Int64(cells)) | Some(ColumnData::Timestamp(cells)) => {
+            cells.values()[row_idx] as u64
         }
-        ColumnType::Int64 => {
-            if let ColumnData::Int64(vals) = data {
-                vals[row_idx] as u64
-            } else {
-                u64::MAX
-            }
-        }
-        ColumnType::Float64 => {
-            if let ColumnData::Float64(vals) = data {
-                vals[row_idx].to_bits()
-            } else {
-                u64::MAX
-            }
-        }
-        ColumnType::Timestamp(_) => {
-            if let ColumnData::Timestamp(vals) = data {
-                vals[row_idx] as u64
-            } else {
-                u64::MAX
-            }
-        }
-        // The interned codes of the column, `-1` (`u64::MAX`) for NULL.
-        ColumnType::Decimal(_) | ColumnType::Uuid => {
-            if let ColumnData::Int64(codes) = data {
-                codes[row_idx] as u64
-            } else {
-                u64::MAX
-            }
-        }
-        ColumnType::Bool => {
-            if let ColumnData::Bool(vals) = data {
-                match vals[row_idx] {
-                    Some(false) => 0,
-                    Some(true) => 1,
-                    None => 2,
-                }
-            } else {
-                u64::MAX
-            }
-        }
-    })
-    .unwrap_or(u64::MAX)
+        Some(ColumnData::Float64(cells)) => cells.values()[row_idx].to_bits(),
+        Some(ColumnData::Bool(cells)) => match cells[row_idx] {
+            Some(false) => 0,
+            Some(true) => 1,
+            None => 2,
+        },
+        Some(ColumnData::Decimal(_) | ColumnData::Uuid(_) | ColumnData::DictEncoded { .. })
+        | None => u64::MAX,
+    }
 }
 
 pub(super) fn build_generic_key(
@@ -96,7 +63,7 @@ pub(super) fn build_generic_key(
     resolved
         .group_cols
         .iter()
-        .map(|&(idx, ty)| key_part(ty, columns[idx], row_idx))
+        .map(|&(idx, _)| key_part(columns[idx], row_idx))
         .collect()
 }
 

@@ -14,9 +14,9 @@ fn partition() -> TsPartitionColumns {
             codecs: Vec::new(),
         },
         columns: vec![
-            Some(ColumnData::Timestamp(vec![1, 2])),
-            Some(ColumnData::Float64(vec![9.0, 9.0])),
-            Some(ColumnData::Float64(vec![1.0, 2.0])),
+            Some(ColumnData::Timestamp(vec![1, 2].into())),
+            Some(ColumnData::Float64(vec![9.0, 9.0].into())),
+            Some(ColumnData::Float64(vec![1.0, 2.0].into())),
         ],
         sym_dicts: HashMap::new(),
     }

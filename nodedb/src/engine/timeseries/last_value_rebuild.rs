@@ -9,7 +9,7 @@
 //! greatest `(timestamp, ordinal)`, and of two equal pairs the later row in
 //! scan order. The caller scans partitions oldest first, then the memtable.
 //!
-//! The value is the row's first Float64 cell that is not NaN, `0.0` when
+//! The value is the row's first Float64 cell that is not NULL, NULL when
 //! none: the value a live update records
 //! ([`super::ilp_ingest::update_last_value`]).
 
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use nodedb_types::timeseries::SeriesId;
 
-use super::columnar_memtable::{ColumnData, ColumnType, ColumnarSchema};
+use super::columnar_memtable::{Cells, ColumnData, ColumnType, ColumnarSchema};
 use super::last_value_cache::LastValueCache;
 
 /// The newest row of one series seen so far.
@@ -25,7 +25,7 @@ use super::last_value_cache::LastValueCache;
 struct Newest {
     ts: i64,
     ordinal: i64,
-    value: f64,
+    value: Option<f64>,
 }
 
 /// The newest row of every series across the batches folded so far.
@@ -61,15 +61,15 @@ impl LastValueScan {
             detail: format!("last-value cache rebuild: {source} has no {what} column"),
         };
         let timestamps = match columns.get(schema.timestamp_idx) {
-            Some(ColumnData::Timestamp(v)) => v.as_slice(),
+            Some(ColumnData::Timestamp(v)) => v.values(),
             _ => return Err(missing("time")),
         };
         let series = match schema.ts_series_idx().and_then(|idx| columns.get(idx)) {
-            Some(ColumnData::Int64(v)) => v.as_slice(),
+            Some(ColumnData::Int64(v)) => v.values(),
             _ => return Err(missing("_ts_series")),
         };
         let ordinals = match schema.ts_system_idx().and_then(|idx| columns.get(idx)) {
-            Some(ColumnData::Int64(v)) => v.as_slice(),
+            Some(ColumnData::Int64(v)) => v.values(),
             _ => return Err(missing("_ts_system")),
         };
         let short = |what: &str| crate::Error::SegmentCorrupted {
@@ -78,13 +78,13 @@ impl LastValueScan {
                  {row_count} rows"
             ),
         };
-        let mut floats: Vec<&[f64]> = Vec::new();
+        let mut floats: Vec<&Cells<f64>> = Vec::new();
         for ((name, ty), column) in schema.columns.iter().zip(columns) {
             if !matches!(ty, ColumnType::Float64) {
                 continue;
             }
             match column {
-                ColumnData::Float64(v) if v.len() >= row_count => floats.push(v.as_slice()),
+                ColumnData::Float64(v) if v.len() >= row_count => floats.push(v),
                 _ => return Err(short(name)),
             }
         }
@@ -105,12 +105,7 @@ impl LastValueScan {
             .enumerate();
         for (row, ((&ts, &id), &ordinal)) in rows {
             let id = SeriesId::from_ne_bytes(id.to_ne_bytes());
-            // A row with no value cell records `0.0`, as a live update does.
-            let value = floats
-                .iter()
-                .map(|column| column[row])
-                .find(|value| !value.is_nan())
-                .unwrap_or(0.0);
+            let value = floats.iter().find_map(|column| column.get(row).flatten());
             let next = Newest { ts, ordinal, value };
             let slot = self.newest.entry(id).or_insert(next);
             if (ts, ordinal) >= (slot.ts, slot.ordinal) {

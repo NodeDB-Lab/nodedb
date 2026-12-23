@@ -47,8 +47,8 @@ fn two_level_matches_generic_multi_column() {
     let col_a: Vec<i64> = (0..n).map(|i| (i % 4) as i64).collect();
     let col_b: Vec<i64> = (0..n).map(|i| (i % 2) as i64).collect();
 
-    let data_a = ColumnData::Int64(col_a);
-    let data_b = ColumnData::Int64(col_b);
+    let data_a = ColumnData::Int64(col_a.into());
+    let data_b = ColumnData::Int64(col_b.into());
     let columns: Vec<Option<&ColumnData>> = vec![Some(&data_a), Some(&data_b)];
 
     let resolved = make_resolved_count(&[(0, ColumnType::Int64), (1, ColumnType::Int64)]);

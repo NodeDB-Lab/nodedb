@@ -16,7 +16,7 @@ use crate::engine::timeseries::columnar_memtable::{
     ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, ColumnarSchema,
 };
 use crate::engine::timeseries::grouped_scan::{GroupedAggResult, aggregate_memtable};
-use crate::engine::timeseries::resolved_ingest::empty_value;
+use crate::engine::timeseries::resolved_ingest::absent_value;
 use crate::engine::timeseries::value_cell::value_cell;
 use crate::types::{DatabaseId, TenantId, TxnId};
 
@@ -95,7 +95,7 @@ impl CoreLoop {
 }
 
 /// A staged row's values in `schema`'s column order. A column the row does
-/// not carry, or carries as NULL, takes the column's empty value, as a
+/// not carry, or carries as NULL, takes [`absent_value`], as a
 /// committed ingest stores it.
 fn row_values(schema: &ColumnarSchema, row: &Value) -> crate::Result<Vec<ColumnValue>> {
     let Value::Object(map) = row else {
@@ -112,7 +112,7 @@ fn row_values(schema: &ColumnarSchema, row: &Value) -> crate::Result<Vec<ColumnV
                 .find(|(column, _)| column.eq_ignore_ascii_case(name))
                 .map(|(_, value)| value);
             match value {
-                None | Some(Value::Null) => Ok(empty_value(*column_type)),
+                None | Some(Value::Null) => Ok(absent_value(name, *column_type)),
                 Some(value) => value_cell(name, *column_type, value),
             }
         })

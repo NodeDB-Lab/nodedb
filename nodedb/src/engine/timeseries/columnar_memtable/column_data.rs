@@ -2,14 +2,22 @@
 
 //! Column storage of the columnar timeseries memtable.
 
+use nodedb_types::columnar::schema::{TS_AUDIT_COLUMNS, TS_SERIES};
+
+use super::cells::Cells;
 use super::types::{ColumnType, NULL_SYMBOL_ID};
 
 /// A single column of data in the memtable.
+///
+/// Every variant holds SQL NULL apart from every value of its type.
+/// [`ColumnData::is_null`] answers whether a cell is NULL.
 #[derive(Debug)]
 pub enum ColumnData {
-    Timestamp(Vec<i64>),
-    Float64(Vec<f64>),
-    Int64(Vec<i64>),
+    /// Milliseconds since the epoch.
+    Timestamp(Cells<i64>),
+    Float64(Cells<f64>),
+    Int64(Cells<i64>),
+    /// Dictionary ids. [`NULL_SYMBOL_ID`] is a NULL cell.
     Symbol(Vec<u32>),
     /// Dictionary-encoded string column for low-cardinality tags.
     ///
@@ -33,12 +41,18 @@ pub enum ColumnData {
     Bool(Vec<Option<bool>>),
 }
 
+/// Whether the engine itself writes column `name` in every row: the audit
+/// time columns and the series id. No client names one.
+pub fn is_engine_column(name: &str) -> bool {
+    TS_AUDIT_COLUMNS.contains(&name) || name == TS_SERIES
+}
+
 impl ColumnData {
     pub(super) fn new(ty: ColumnType) -> Self {
         match ty {
-            ColumnType::Timestamp(_) => Self::Timestamp(Vec::with_capacity(4096)),
-            ColumnType::Float64 => Self::Float64(Vec::with_capacity(4096)),
-            ColumnType::Int64 => Self::Int64(Vec::with_capacity(4096)),
+            ColumnType::Timestamp(_) => Self::Timestamp(Cells::with_capacity(4096)),
+            ColumnType::Float64 => Self::Float64(Cells::with_capacity(4096)),
+            ColumnType::Int64 => Self::Int64(Cells::with_capacity(4096)),
             ColumnType::Symbol | ColumnType::Text => Self::Symbol(Vec::with_capacity(4096)),
             ColumnType::Decimal(_) => Self::Decimal(Vec::with_capacity(4096)),
             ColumnType::Uuid => Self::Uuid(Vec::with_capacity(4096)),
@@ -46,19 +60,27 @@ impl ColumnData {
         }
     }
 
-    /// A column of `ty` holding `rows` NULL cells: NaN for a float, `0` for
-    /// an integer or time column, which have no NULL, and the NULL symbol
-    /// id for a dictionary column.
+    /// A column of `ty` holding `rows` NULL cells.
     pub fn nulls(ty: ColumnType, rows: usize) -> Self {
         match ty {
-            ColumnType::Timestamp(_) => Self::Timestamp(vec![0; rows]),
-            ColumnType::Float64 => Self::Float64(vec![f64::NAN; rows]),
-            ColumnType::Int64 => Self::Int64(vec![0; rows]),
+            ColumnType::Timestamp(_) => Self::Timestamp(Cells::nulls(rows)),
+            ColumnType::Float64 => Self::Float64(Cells::nulls(rows)),
+            ColumnType::Int64 => Self::Int64(Cells::nulls(rows)),
             ColumnType::Symbol | ColumnType::Text => Self::Symbol(vec![NULL_SYMBOL_ID; rows]),
             ColumnType::Decimal(_) => Self::Decimal(vec![None; rows]),
             ColumnType::Uuid => Self::Uuid(vec![None; rows]),
             ColumnType::Bool => Self::Bool(vec![None; rows]),
         }
+    }
+
+    /// The cells of column `name` for `rows` rows written before it existed:
+    /// NULL, or `0` for a column the engine owns. The system-time cut compares
+    /// `_ts_system` of every row, so an engine column never holds NULL.
+    pub fn absent(name: &str, ty: ColumnType, rows: usize) -> Self {
+        if ty == ColumnType::Int64 && is_engine_column(name) {
+            return Self::Int64(vec![0; rows].into());
+        }
+        Self::nulls(ty, rows)
     }
 
     pub fn len(&self) -> usize {
@@ -74,15 +96,24 @@ impl ColumnData {
         }
     }
 
+    /// Whether the cell at `row` is SQL NULL. A row past the end reads as NULL.
+    pub fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Timestamp(v) | Self::Int64(v) => v.get(row).flatten().is_none(),
+            Self::Float64(v) => v.get(row).flatten().is_none(),
+            Self::Symbol(ids) => ids.get(row).is_none_or(|id| *id == NULL_SYMBOL_ID),
+            Self::DictEncoded { valid, .. } => !valid.get(row).copied().unwrap_or(false),
+            Self::Decimal(v) => v.get(row).is_none_or(Option::is_none),
+            Self::Uuid(v) => v.get(row).is_none_or(Option::is_none),
+            Self::Bool(v) => v.get(row).is_none_or(Option::is_none),
+        }
+    }
+
     /// Remove the last row, the rollback of a partly ingested row.
     pub(super) fn pop_row(&mut self) {
         match self {
-            Self::Timestamp(v) | Self::Int64(v) => {
-                v.pop();
-            }
-            Self::Float64(v) => {
-                v.pop();
-            }
+            Self::Timestamp(v) | Self::Int64(v) => v.pop(),
+            Self::Float64(v) => v.pop(),
             Self::Symbol(v) => {
                 v.pop();
             }
@@ -124,8 +155,8 @@ impl ColumnData {
             *v = v.split_off(n.min(v.len()));
         }
         match self {
-            Self::Timestamp(v) | Self::Int64(v) => drop_front(v, n),
-            Self::Float64(v) => drop_front(v, n),
+            Self::Timestamp(v) | Self::Int64(v) => v.drop_front(n),
+            Self::Float64(v) => v.drop_front(n),
             Self::Symbol(v) => drop_front(v, n),
             Self::DictEncoded { ids, valid, .. } => {
                 drop_front(ids, n);
@@ -144,9 +175,8 @@ impl ColumnData {
     /// Approximate memory usage in bytes.
     pub(super) fn memory_bytes(&self) -> usize {
         match self {
-            Self::Timestamp(v) => v.capacity() * 8,
-            Self::Float64(v) => v.capacity() * 8,
-            Self::Int64(v) => v.capacity() * 8,
+            Self::Timestamp(v) | Self::Int64(v) => v.memory_bytes(),
+            Self::Float64(v) => v.memory_bytes(),
             Self::Symbol(v) => v.capacity() * 4,
             Self::DictEncoded {
                 ids,
@@ -189,8 +219,8 @@ impl ColumnData {
         }
     }
 
-    /// Get timestamp column as slice. Type mismatch is unreachable in correct usage.
-    pub(crate) fn as_timestamps(&self) -> &[i64] {
+    /// Get timestamp column cells. Type mismatch is unreachable in correct usage.
+    pub(crate) fn as_timestamps(&self) -> &Cells<i64> {
         match self {
             Self::Timestamp(v) => v,
             _ => unreachable!(
@@ -199,8 +229,8 @@ impl ColumnData {
         }
     }
 
-    /// Get f64 column as slice. Type mismatch is unreachable in correct usage.
-    pub(crate) fn as_f64(&self) -> &[f64] {
+    /// Get f64 column cells. Type mismatch is unreachable in correct usage.
+    pub(crate) fn as_f64(&self) -> &Cells<f64> {
         match self {
             Self::Float64(v) => v,
             _ => unreachable!(
@@ -209,8 +239,8 @@ impl ColumnData {
         }
     }
 
-    /// Get i64 column as slice. Type mismatch is unreachable in correct usage.
-    pub(crate) fn as_i64(&self) -> &[i64] {
+    /// Get i64 column cells. Type mismatch is unreachable in correct usage.
+    pub(crate) fn as_i64(&self) -> &Cells<i64> {
         match self {
             Self::Int64(v) => v,
             _ => unreachable!(

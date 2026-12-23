@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use nodedb_types::timeseries::{SeriesId, SymbolDictionary};
 use serde::{Deserialize, Serialize};
 
+use super::cells::Cells;
 use super::types::{ColumnData, ColumnType};
 
 // ---------------------------------------------------------------------------
@@ -52,9 +53,20 @@ pub struct MemtableSnapshot {
     Debug, PartialEq, Serialize, Deserialize, zerompk::ToMessagePack, zerompk::FromMessagePack,
 )]
 pub enum ColumnSnapshot {
-    Timestamp(Vec<i64>),
-    Float64(Vec<f64>),
-    Int64(Vec<i64>),
+    /// `valid` is `None` when no cell is NULL, else one flag per row, `false`
+    /// for NULL. The same holds for `Float64` and `Int64`.
+    Timestamp {
+        values: Vec<i64>,
+        valid: Option<Vec<bool>>,
+    },
+    Float64 {
+        values: Vec<f64>,
+        valid: Option<Vec<bool>>,
+    },
+    Int64 {
+        values: Vec<i64>,
+        valid: Option<Vec<bool>>,
+    },
     Symbol(Vec<u32>),
     /// Dictionary-encoded column: `ids` are row-level symbol indices into
     /// `dictionary`; `valid` is the per-row null bitmap.
@@ -82,9 +94,18 @@ pub enum ColumnSnapshot {
 /// mechanically rebuilt from `dictionary` by [`rebuild_columns`] on import.
 pub(super) fn column_to_snapshot(col: &ColumnData) -> ColumnSnapshot {
     match col {
-        ColumnData::Timestamp(v) => ColumnSnapshot::Timestamp(v.clone()),
-        ColumnData::Float64(v) => ColumnSnapshot::Float64(v.clone()),
-        ColumnData::Int64(v) => ColumnSnapshot::Int64(v.clone()),
+        ColumnData::Timestamp(v) => ColumnSnapshot::Timestamp {
+            values: v.values().to_vec(),
+            valid: v.valid().map(<[bool]>::to_vec),
+        },
+        ColumnData::Float64(v) => ColumnSnapshot::Float64 {
+            values: v.values().to_vec(),
+            valid: v.valid().map(<[bool]>::to_vec),
+        },
+        ColumnData::Int64(v) => ColumnSnapshot::Int64 {
+            values: v.values().to_vec(),
+            valid: v.valid().map(<[bool]>::to_vec),
+        },
         ColumnData::Symbol(v) => ColumnSnapshot::Symbol(v.clone()),
         // `reverse` is rebuildable from `dictionary`; not serialized.
         ColumnData::DictEncoded {
@@ -108,6 +129,23 @@ pub(super) fn column_to_snapshot(col: &ColumnData) -> ColumnSnapshot {
 // ---------------------------------------------------------------------------
 // Column rebuild helper (called from `from_snapshot`)
 // ---------------------------------------------------------------------------
+
+/// The cells of snapshot column `index`. `Err` when the validity flags do not
+/// cover every row.
+fn snapshot_cells<T: Copy + Default>(
+    values: Vec<T>,
+    valid: Option<Vec<bool>>,
+    index: usize,
+    name: &str,
+) -> crate::Result<Cells<T>> {
+    let (rows, flags) = (values.len(), valid.as_ref().map_or(0, Vec::len));
+    Cells::from_parts(values, valid).ok_or_else(|| crate::Error::BadRequest {
+        detail: format!(
+            "snapshot column {index} ('{name}') has {rows} rows but {flags} NULL flags; \
+             take a new snapshot from a healthy replica"
+        ),
+    })
+}
 
 /// Rebuild a `Vec<ColumnData>` from the snapshot columns and validate
 /// consistency.
@@ -134,9 +172,9 @@ pub(super) fn rebuild_columns(
         columns.into_iter().zip(schema_columns.iter()).enumerate()
     {
         let col_len = match &snap_col {
-            ColumnSnapshot::Timestamp(v) => v.len(),
-            ColumnSnapshot::Float64(v) => v.len(),
-            ColumnSnapshot::Int64(v) => v.len(),
+            ColumnSnapshot::Timestamp { values, .. } => values.len(),
+            ColumnSnapshot::Float64 { values, .. } => values.len(),
+            ColumnSnapshot::Int64 { values, .. } => values.len(),
             ColumnSnapshot::Symbol(v) => v.len(),
             ColumnSnapshot::DictEncoded { ids, .. } => ids.len(),
             ColumnSnapshot::Decimal(v) => v.len(),
@@ -154,9 +192,15 @@ pub(super) fn rebuild_columns(
         }
 
         let col_data = match snap_col {
-            ColumnSnapshot::Timestamp(v) => ColumnData::Timestamp(v),
-            ColumnSnapshot::Float64(v) => ColumnData::Float64(v),
-            ColumnSnapshot::Int64(v) => ColumnData::Int64(v),
+            ColumnSnapshot::Timestamp { values, valid } => {
+                ColumnData::Timestamp(snapshot_cells(values, valid, i, col_name)?)
+            }
+            ColumnSnapshot::Float64 { values, valid } => {
+                ColumnData::Float64(snapshot_cells(values, valid, i, col_name)?)
+            }
+            ColumnSnapshot::Int64 { values, valid } => {
+                ColumnData::Int64(snapshot_cells(values, valid, i, col_name)?)
+            }
             ColumnSnapshot::Symbol(v) => ColumnData::Symbol(v),
             ColumnSnapshot::DictEncoded {
                 ids,

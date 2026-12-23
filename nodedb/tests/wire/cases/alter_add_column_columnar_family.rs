@@ -295,10 +295,12 @@ async fn timeseries_add_time_key_column_is_refused() {
         .await;
 }
 
-/// Timeseries integer and time storage holds no NULL, so an older row would
-/// read 0. Such a column is refused without a DEFAULT, and taken with one.
+/// A number or time column added without a DEFAULT reads NULL in an older
+/// row, never 0 or 1970-01-01, and a later row holds its own zero.
+///
+/// Mutation: fill an added `Int64` column with `ColumnValue::Int64(0)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timeseries_add_column_with_no_null_cell_needs_a_default() {
+async fn timeseries_add_number_column_without_a_default_reads_null() {
     let server = TestServer::start().await;
     exec(
         &server,
@@ -311,23 +313,42 @@ async fn timeseries_add_column_with_no_null_cell_needs_a_default() {
         "INSERT INTO acf_ts_null (id, ts, v) VALUES ('a', 1000, 1)",
     )
     .await;
-    for column in ["level INT", "level BIGINT", "seen TIMESTAMP"] {
-        server
-            .expect_error(
-                &format!("ALTER COLLECTION acf_ts_null ADD COLUMN {column}"),
-                "0A000",
+    for (column, ty, zero) in [
+        ("small", "INT", "0"),
+        ("large", "BIGINT", "0"),
+        ("seen", "TIMESTAMP", "'1970-01-01 00:00:00'"),
+    ] {
+        exec(
+            &server,
+            &format!("ALTER COLLECTION acf_ts_null ADD COLUMN {column} {ty}"),
+        )
+        .await;
+        exec(
+            &server,
+            &format!(
+                "INSERT INTO acf_ts_null (id, ts, v, {column}) VALUES ('{column}', 2000, 2, {zero})"
+            ),
+        )
+        .await;
+        assert_eq!(
+            rows(
+                &server,
+                &format!("SELECT id FROM acf_ts_null WHERE {column} = {zero}")
             )
-            .await;
+            .await,
+            owned(&[column]),
+            "{column}: the stored zero is a value"
+        );
+        assert_eq!(
+            rows(
+                &server,
+                &format!("SELECT id FROM acf_ts_null WHERE {column} IS NULL AND id = 'a'")
+            )
+            .await,
+            owned(&["a"]),
+            "{column}: the older row reads NULL"
+        );
     }
-    exec(
-        &server,
-        "ALTER COLLECTION acf_ts_null ADD COLUMN level INT DEFAULT 3",
-    )
-    .await;
-    assert_eq!(
-        rows(&server, "SELECT id, level FROM acf_ts_null").await,
-        owned(&["a\t3"])
-    );
 }
 
 /// A column added inside a rolled-back transaction leaves no trace on any

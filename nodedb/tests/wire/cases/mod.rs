@@ -707,6 +707,7 @@ mod timeseries_auto_tier_two_tiers;
 mod timeseries_declared_text;
 mod timeseries_declared_time_key;
 mod timeseries_join_time_rendering;
+mod timeseries_null_cells;
 mod timeseries_null_text;
 mod timeseries_partitions;
 mod timeseries_read_row_level_security;

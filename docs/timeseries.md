@@ -73,6 +73,18 @@ FROM cpu_metrics
 WHERE ts > now() - INTERVAL '24 hours';
 ```
 
+## NULL
+
+A NULL cell, or a cell the row does not name, is SQL NULL in every column type. It stays NULL in the memtable, in partitions, after a merge, after a restart and on a replica.
+
+- A stored `0`, `1970-01-01`, `false` or `''` is a value. It is never NULL.
+- A comparison with NULL is unknown, so `WHERE v = 0` and `WHERE v <> 5` skip a NULL row. `WHERE v IS NULL` finds it.
+- `count(v)`, `sum`, `avg`, `min` and `max` skip NULL cells, and so does a continuous aggregate. An aggregate over NULL cells alone is NULL, and `count(v)` is 0.
+- `GROUP BY v` puts NULL rows in one group, apart from `0`.
+- `LAST_VALUES` returns NULL for a series whose newest row holds no float value.
+- A column added with `ALTER COLLECTION ... ADD COLUMN` and no `DEFAULT` reads NULL in older rows.
+- The time key always holds a value.
+
 ## Timeseries SQL Functions
 
 | Function               | What it does                              |

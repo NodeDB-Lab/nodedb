@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use nodedb_types::timeseries::PartitionInterval;
 
-use super::columnar_memtable::{ColumnData, ColumnarDrainResult, ColumnarFlushView};
+use super::columnar_memtable::{Cells, ColumnData, ColumnarDrainResult, ColumnarFlushView};
 use super::partition_registry::interval_bounds;
 
 /// The rows of one flush that fall in one interval.
@@ -57,7 +57,7 @@ pub fn split_by_interval(
         return every_row();
     };
     let mut buckets: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
-    for (row, ts) in timestamps.iter().enumerate() {
+    for (row, ts) in timestamps.values().iter().enumerate() {
         let Some(bounds) = interval_bounds(interval, *ts) else {
             return every_row();
         };
@@ -81,7 +81,7 @@ pub fn gather_bucket(
         .map(|column| gather_column(column, &bucket.rows))
         .collect::<crate::Result<Vec<_>>>()?;
     let timestamps = match columns.get(view.schema.timestamp_idx) {
-        Some(ColumnData::Timestamp(values)) => values.as_slice(),
+        Some(ColumnData::Timestamp(cells)) => cells.values(),
         _ => &[],
     };
     let min_ts = timestamps.iter().copied().min().unwrap_or(view.min_ts);
@@ -108,7 +108,7 @@ fn row_count(view: &ColumnarFlushView<'_>) -> usize {
         .map_or(0, ColumnData::len)
 }
 
-/// The values of `column` at `rows`, in order.
+/// The cells of `column` at `rows`, in order. A NULL cell stays NULL.
 fn gather_column(column: &ColumnData, rows: &[usize]) -> crate::Result<ColumnData> {
     fn pick<T: Copy>(values: &[T], rows: &[usize]) -> crate::Result<Vec<T>> {
         rows.iter()
@@ -125,10 +125,18 @@ fn gather_column(column: &ColumnData, rows: &[usize]) -> crate::Result<ColumnDat
             })
             .collect()
     }
+    fn pick_cells<T: Copy + Default>(cells: &Cells<T>, rows: &[usize]) -> crate::Result<Cells<T>> {
+        cells.pick(rows).ok_or_else(|| crate::Error::Internal {
+            detail: format!(
+                "flush split: a row is outside a column of {} rows",
+                cells.len()
+            ),
+        })
+    }
     Ok(match column {
-        ColumnData::Timestamp(v) => ColumnData::Timestamp(pick(v, rows)?),
-        ColumnData::Float64(v) => ColumnData::Float64(pick(v, rows)?),
-        ColumnData::Int64(v) => ColumnData::Int64(pick(v, rows)?),
+        ColumnData::Timestamp(v) => ColumnData::Timestamp(pick_cells(v, rows)?),
+        ColumnData::Float64(v) => ColumnData::Float64(pick_cells(v, rows)?),
+        ColumnData::Int64(v) => ColumnData::Int64(pick_cells(v, rows)?),
         ColumnData::Symbol(v) => ColumnData::Symbol(pick(v, rows)?),
         ColumnData::DictEncoded {
             ids,

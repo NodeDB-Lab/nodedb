@@ -38,27 +38,31 @@ pub(super) fn find_field_ms(fields: Fields<'_, '_>, name: &str) -> Option<i64> {
     })
 }
 
-/// Read a non-designated timestamp column's value from the line's field set.
+/// A time column's value, other than the designated one. `None` when the line
+/// names no such field: the cell is NULL.
 ///
 /// Numeric fields are epoch milliseconds. String fields are parsed as a
-/// datetime literal. A field that is absent or unparseable yields 0, the
-/// same floor the numeric column readers use when no value is supplied.
-pub(super) fn find_field_timestamp_ms(fields: Fields<'_, '_>, name: &str) -> i64 {
-    for (key, value) in fields {
-        if key.as_ref() != name {
-            continue;
+/// datetime literal. [`super::ilp_ingest::line_type_conflict`] refuses a
+/// field that [`timestamp_ms`] does not read before a line reaches here.
+pub(super) fn find_field_timestamp_ms(fields: Fields<'_, '_>, name: &str) -> Option<i64> {
+    fields
+        .iter()
+        .find(|(key, _)| key.as_ref() == name)
+        .and_then(|(_, value)| timestamp_ms(value))
+}
+
+/// The epoch millisecond `value` names. `None` for a boolean, and for a
+/// string that is no datetime.
+pub(super) fn timestamp_ms(value: &FieldValue<'_>) -> Option<i64> {
+    match value {
+        FieldValue::Int(i) => Some(*i),
+        FieldValue::UInt(u) => i64::try_from(*u).ok(),
+        FieldValue::Float(f) => Some(*f as i64),
+        FieldValue::Bool(_) => None,
+        FieldValue::Str(text) => {
+            nodedb_types::datetime::NdbDateTime::parse(text.as_ref()).map(|dt| dt.unix_millis())
         }
-        return match value {
-            FieldValue::Int(i) => *i,
-            FieldValue::UInt(u) => *u as i64,
-            FieldValue::Float(f) => *f as i64,
-            FieldValue::Bool(_) => 0,
-            FieldValue::Str(text) => nodedb_types::datetime::NdbDateTime::parse(text.as_ref())
-                .map(|dt| dt.unix_millis())
-                .unwrap_or(0),
-        };
     }
-    0
 }
 
 pub(super) fn find_field_str(fields: Fields<'_, '_>, name: &str) -> Option<String> {
@@ -81,48 +85,32 @@ pub(crate) fn find_field_str_ref<'f>(fields: Fields<'f, '_>, name: &str) -> Opti
     None
 }
 
-pub(super) fn find_field_f64(fields: Fields<'_, '_>, name: &str) -> f64 {
-    for (key, value) in fields {
-        if key.as_ref() == name {
-            return match value {
-                FieldValue::Float(f) => *f,
-                FieldValue::Int(i) => *i as f64,
-                FieldValue::UInt(u) => *u as f64,
-                FieldValue::Bool(b) => {
-                    if *b {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                }
-                FieldValue::Str(_) => f64::NAN,
-            };
-        }
+/// A `Float64` column's value. An integer converts, and a boolean is `0` or
+/// `1`. `None` when the line names no such field, or a string: the cell is
+/// NULL.
+pub(super) fn find_field_f64(fields: Fields<'_, '_>, name: &str) -> Option<f64> {
+    let (_, value) = fields.iter().find(|(key, _)| key.as_ref() == name)?;
+    match value {
+        FieldValue::Float(f) => Some(*f),
+        FieldValue::Int(i) => Some(*i as f64),
+        FieldValue::UInt(u) => Some(*u as f64),
+        FieldValue::Bool(b) => Some(f64::from(u8::from(*b))),
+        FieldValue::Str(_) => None,
     }
-    f64::NAN
 }
 
-/// An ordinary `Int64` column's value. A float is truncated, a boolean is
-/// `0` or `1`, and a string or an absent field is `0`.
-pub(super) fn find_field_i64(fields: Fields<'_, '_>, name: &str) -> i64 {
-    for (key, value) in fields {
-        if key.as_ref() == name {
-            return match value {
-                FieldValue::Int(i) => *i,
-                FieldValue::UInt(u) => *u as i64,
-                FieldValue::Float(f) => *f as i64,
-                FieldValue::Bool(b) => {
-                    if *b {
-                        1
-                    } else {
-                        0
-                    }
-                }
-                FieldValue::Str(_) => 0,
-            };
-        }
+/// An ordinary `Int64` column's value. A float is truncated, and a boolean is
+/// `0` or `1`. `None` when the line names no such field, or a string: the
+/// cell is NULL.
+pub(super) fn find_field_i64(fields: Fields<'_, '_>, name: &str) -> Option<i64> {
+    let (_, value) = fields.iter().find(|(key, _)| key.as_ref() == name)?;
+    match value {
+        FieldValue::Int(i) => Some(*i),
+        FieldValue::UInt(u) => i64::try_from(*u).ok(),
+        FieldValue::Float(f) => Some(*f as i64),
+        FieldValue::Bool(b) => Some(i64::from(*b)),
+        FieldValue::Str(_) => None,
     }
-    0
 }
 
 #[cfg(test)]

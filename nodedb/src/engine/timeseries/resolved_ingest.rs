@@ -18,7 +18,7 @@
 //! committed log entry, a committed transaction, restart replay) never
 //! refuses, and stores each value under its column name.
 
-use super::columnar_memtable::{ColumnType, ColumnValue};
+use super::columnar_memtable::{ColumnType, ColumnValue, is_engine_column};
 
 /// The ingest format of a resolved batch.
 pub const RESOLVED_INGEST_FORMAT: &str = "ts-resolved";
@@ -38,7 +38,7 @@ pub enum TsDriftPolicy {
     /// Refuse the whole batch with nothing stored. The writer resolves again.
     Refuse = 0,
     /// Store each value under its column name. Columns the batch does not
-    /// name take their empty value.
+    /// name take NULL.
     ApplyByName = 1,
 }
 
@@ -54,8 +54,7 @@ pub struct ResolvedTsRow {
     /// The row's values, in the order of the batch's `columns`.
     pub values: Vec<ColumnValue>,
     /// Positions in the batch's `columns` the row's line did not name. Each
-    /// holds its column's empty value, which stands for no value, not a
-    /// value of that type.
+    /// holds NULL, which stands for no value.
     pub absent: Vec<u32>,
     /// The row as a scan reads it, a MessagePack map: its write-event image
     /// and its `RETURNING` row. Empty when the batch emits no event and the
@@ -177,24 +176,19 @@ impl ResolvedTsBatch {
     }
 }
 
-/// The empty value a column the batch does not name takes, as a memtable
-/// fills a column added after rows landed. A symbol, text, float, decimal,
-/// UUID or boolean column takes SQL NULL, never an empty string. Integer and
-/// time columns have no NULL.
-pub fn empty_value(column_type: ColumnType) -> ColumnValue {
-    match column_type {
-        ColumnType::Timestamp(_) => ColumnValue::Timestamp(0),
-        ColumnType::Float64
-        | ColumnType::Symbol
-        | ColumnType::Text
-        | ColumnType::Decimal(_)
-        | ColumnType::Uuid
-        | ColumnType::Bool => ColumnValue::Null,
-        ColumnType::Int64 => ColumnValue::Int64(0),
+/// The value column `name` takes in a row that does not name it: SQL NULL, or
+/// `0` for a column the engine owns, as [`ColumnData::absent`] fills one.
+///
+/// [`ColumnData::absent`]: super::columnar_memtable::ColumnData::absent
+pub fn absent_value(name: &str, column_type: ColumnType) -> ColumnValue {
+    if column_type == ColumnType::Int64 && is_engine_column(name) {
+        return ColumnValue::Int64(0);
     }
+    ColumnValue::Null
 }
 
-/// Whether `value` can be stored in a column of `column_type`.
+/// Whether `value` can be stored in a column of `column_type`. Every type
+/// stores NULL.
 pub fn value_fits(value: &ColumnValue, column_type: ColumnType) -> bool {
     matches!(
         (value, column_type),
@@ -208,15 +202,7 @@ pub fn value_fits(value: &ColumnValue, column_type: ColumnType) -> bool {
             | (ColumnValue::Decimal(_), ColumnType::Decimal(_))
             | (ColumnValue::Uuid(_), ColumnType::Uuid)
             | (ColumnValue::Bool(_), ColumnType::Bool)
-            | (
-                ColumnValue::Null,
-                ColumnType::Symbol
-                    | ColumnType::Text
-                    | ColumnType::Float64
-                    | ColumnType::Decimal(_)
-                    | ColumnType::Uuid
-                    | ColumnType::Bool
-            )
+            | (ColumnValue::Null, _)
     )
 }
 

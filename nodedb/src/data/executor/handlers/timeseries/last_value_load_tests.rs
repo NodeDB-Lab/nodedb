@@ -13,8 +13,8 @@ fn key() -> super::TsCollectionKey {
 }
 
 /// `(ts, value)` of every cached series, sorted.
-fn cached(core: &CoreLoop) -> Vec<(i64, f64)> {
-    let mut values: Vec<(i64, f64)> = core
+fn cached(core: &CoreLoop) -> Vec<(i64, Option<f64>)> {
+    let mut values: Vec<(i64, Option<f64>)> = core
         .ts_last_value_caches
         .get(&key())
         .expect("cache")
@@ -39,12 +39,18 @@ fn a_rebuilt_cache_matches_the_live_one() {
                 metrics,host=b value=7.5 1700000001000000000\n";
     assert_eq!(ingest(&mut core, rows, 1), Status::Ok);
     flush(&mut core);
-    let later = "metrics,host=a value=2.5 1700000002000000000\n";
+    let later = "metrics,host=a value=2.5 1700000002000000000\n\
+                 metrics,host=c other=1i 1700000003000000000\n";
     assert_eq!(ingest(&mut core, later, 2), Status::Ok);
     let live = cached(&core);
     assert_eq!(
         live,
-        vec![(1_700_000_001_000, 7.5), (1_700_000_002_000, 2.5)]
+        vec![
+            (1_700_000_001_000, Some(7.5)),
+            (1_700_000_002_000, Some(2.5)),
+            // Host c's newest row holds no float value: NULL, not 0.
+            (1_700_000_003_000, None),
+        ]
     );
 
     core.rebuild_last_value_cache(&key()).expect("rebuild");

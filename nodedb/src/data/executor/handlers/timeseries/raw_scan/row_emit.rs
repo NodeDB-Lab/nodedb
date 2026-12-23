@@ -97,9 +97,9 @@ pub(in crate::data::executor) fn render_system_time(row: &mut rmpv::Value) {
 /// The read-back a write's `RETURNING` projection uses. It deliberately goes
 /// through [`emit_memtable_row`] — the same function `SELECT` uses — so the two
 /// cannot disagree about how a stored cell renders. The rules that would
-/// otherwise have to be restated are real: a float field the line omitted is
-/// stored as `NaN` and must come back as SQL NULL, and so must a symbol whose
-/// dictionary entry is missing. A projection written over the ingest-side
+/// otherwise have to be restated are real: a field the line omitted is stored
+/// NULL and must come back as SQL NULL, and a time cell must come back as the
+/// kind its column declares. A projection written over the ingest-side
 /// `ColumnValue`s would have had to repeat both, and repeating them is how two
 /// shapers drift.
 ///
@@ -193,30 +193,6 @@ pub(super) fn emit_partition_row(
         fields.push((rmpv::Value::String(col_name.as_str().into()), val));
     }
     Ok(rmpv::Value::Map(fields))
-}
-
-/// Extract the sort key of a partition row for the merge across partitions:
-/// the first time-shaped field, an integer or an instant ext, as `i64`.
-///
-/// Every row of one collection carries the same kind in that field, so the
-/// key is comparable across the rows being merged.
-pub(super) fn extract_timestamp(row: &rmpv::Value) -> i64 {
-    if let rmpv::Value::Map(fields) = row {
-        for (_, v) in fields {
-            match v {
-                rmpv::Value::Integer(n) => return n.as_i64().unwrap_or(0),
-                rmpv::Value::Ext(ext_type, payload) => {
-                    if let Some((_, micros)) =
-                        nodedb_types::json_msgpack::instant_from_ext(*ext_type, payload)
-                    {
-                        return micros;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    0
 }
 
 /// Apply computed column expressions to an rmpv row.

@@ -60,7 +60,7 @@ fn a_memtable_time_cell_is_typed_by_its_kind() {
 /// A partition time cell is reissued as the value its kind denotes.
 #[test]
 fn a_partition_time_cell_is_typed_by_its_kind() {
-    let data = ColumnData::Timestamp(vec![EARLY_MS]);
+    let data = ColumnData::Timestamp(vec![EARLY_MS].into());
     let dicts = HashMap::new();
     assert_eq!(
         read_partition_cell(&data, NAIVE, 0, &dicts, 0).expect("in range"),
@@ -80,6 +80,6 @@ fn a_partition_time_cell_is_typed_by_its_kind() {
 /// silently wrong cell.
 #[test]
 fn an_out_of_range_instant_cell_is_an_error() {
-    let data = ColumnData::Timestamp(vec![i64::MAX]);
+    let data = ColumnData::Timestamp(vec![i64::MAX].into());
     assert!(read_partition_cell(&data, NAIVE, 0, &HashMap::new(), 0).is_err());
 }

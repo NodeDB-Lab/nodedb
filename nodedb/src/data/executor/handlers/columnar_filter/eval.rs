@@ -7,8 +7,8 @@
 use super::ColumnarSource;
 use super::dict::{eval_dict_filter_bitmask, eval_dict_filter_sparse};
 use crate::bridge::scan_filter::{FilterOp, ScanFilter};
-use crate::engine::timeseries::columnar_memtable::{ColumnData, ColumnType, NULL_SYMBOL_ID};
-use crate::engine::timeseries::grouped_filter::known_mask;
+use crate::engine::timeseries::columnar_memtable::{Cells, ColumnData, ColumnType, NULL_SYMBOL_ID};
+use crate::engine::timeseries::known_mask::known_mask;
 
 /// Evaluate filters on a sparse set of row indices (e.g., after time-range pruning).
 ///
@@ -49,36 +49,30 @@ pub(crate) fn eval_filters_sparse(
         match col_type {
             ColumnType::Float64 => {
                 let fv = f.value.as_f64()?;
-                if let ColumnData::Float64(vals) = col_data {
-                    for (mi, &idx) in indices.iter().enumerate() {
-                        if !mask[mi] {
-                            continue;
-                        }
-                        mask[mi] = eval_numeric_f64(vals[idx as usize], f.op.as_str(), fv)?;
-                    }
-                }
+                let ColumnData::Float64(cells) = col_data else {
+                    return None;
+                };
+                mask_cells(cells, indices, &mut mask, |v| {
+                    eval_numeric_f64(v, f.op.as_str(), fv)
+                })?;
             }
             ColumnType::Int64 => {
                 let fv = f.value.as_i64()?;
-                if let ColumnData::Int64(vals) = col_data {
-                    for (mi, &idx) in indices.iter().enumerate() {
-                        if !mask[mi] {
-                            continue;
-                        }
-                        mask[mi] = eval_numeric_i64(vals[idx as usize], f.op.as_str(), fv)?;
-                    }
-                }
+                let ColumnData::Int64(cells) = col_data else {
+                    return None;
+                };
+                mask_cells(cells, indices, &mut mask, |v| {
+                    eval_numeric_i64(v, f.op.as_str(), fv)
+                })?;
             }
             ColumnType::Timestamp(kind) => {
                 let fv = kind.literal_ms(&f.value)?;
-                if let ColumnData::Timestamp(vals) = col_data {
-                    for (mi, &idx) in indices.iter().enumerate() {
-                        if !mask[mi] {
-                            continue;
-                        }
-                        mask[mi] = eval_numeric_i64(vals[idx as usize], f.op.as_str(), fv)?;
-                    }
-                }
+                let ColumnData::Timestamp(cells) = col_data else {
+                    return None;
+                };
+                mask_cells(cells, indices, &mut mask, |v| {
+                    eval_numeric_i64(v, f.op.as_str(), fv)
+                })?;
             }
             ColumnType::Symbol | ColumnType::Text => {
                 eval_symbol_filter(src, col_pos, col_data, f, indices, &mut mask)?;
@@ -90,6 +84,24 @@ pub(crate) fn eval_filters_sparse(
     }
 
     Some(mask)
+}
+
+/// Clear `mask[i]` when the cell at `indices[i]` is NULL or fails `test`. A
+/// comparison with NULL is unknown, never true. `None` when `test` does not
+/// know the operator.
+fn mask_cells<T: Copy + Default>(
+    cells: &Cells<T>,
+    indices: &[u32],
+    mask: &mut [bool],
+    test: impl Fn(T) -> Option<bool>,
+) -> Option<()> {
+    for (keep, &idx) in mask.iter_mut().zip(indices).filter(|(keep, _)| **keep) {
+        *keep = match cells.get(idx as usize).flatten() {
+            Some(v) => test(v)?,
+            None => false,
+        };
+    }
+    Some(())
 }
 
 /// Apply passing indices from a bitmask.
@@ -152,8 +164,8 @@ pub(crate) fn eval_filters_bitmask(
                 let ColumnData::Float64(vals) = col_data else {
                     return None;
                 };
-                let slice = &vals[..row_count.min(vals.len())];
-                match f.op.as_str() {
+                let slice = &vals.values()[..row_count.min(vals.len())];
+                let raw = match f.op.as_str() {
                     "gt" => (rt.gt_f64)(slice, fv),
                     "gte" => (rt.gte_f64)(slice, fv),
                     "lt" => (rt.lt_f64)(slice, fv),
@@ -164,28 +176,24 @@ pub(crate) fn eval_filters_bitmask(
                         let b = (rt.lte_f64)(slice, fv);
                         simd_filter::bitmask_and(&a, &b)
                     }
-                    // A NaN cell is NULL: neither equal nor unequal. Every
-                    // number is at least -inf; NaN is not.
                     "ne" => {
                         let a = (rt.gte_f64)(slice, fv);
                         let b = (rt.lte_f64)(slice, fv);
                         let eq = simd_filter::bitmask_and(&a, &b);
-                        let not_null = known_mask(rt, col_data, row_count);
-                        simd_filter::bitmask_and(
-                            &simd_filter::bitmask_not(&eq, row_count),
-                            &not_null,
-                        )
+                        simd_filter::bitmask_not(&eq, slice.len())
                     }
                     _ => return None,
-                }
+                };
+                // A comparison with NULL is unknown, never true.
+                simd_filter::bitmask_and(&raw, &known_mask(rt, col_data, row_count))
             }
             ColumnType::Int64 => {
                 let fv = f.value.as_i64()?;
                 let ColumnData::Int64(vals) = col_data else {
                     return None;
                 };
-                let slice = &vals[..row_count.min(vals.len())];
-                match f.op.as_str() {
+                let slice = &vals.values()[..row_count.min(vals.len())];
+                let raw = match f.op.as_str() {
                     "gt" => (rt.gt_i64)(slice, fv),
                     "gte" => (rt.gte_i64)(slice, fv),
                     "lt" => (rt.lt_i64)(slice, fv),
@@ -202,15 +210,16 @@ pub(crate) fn eval_filters_bitmask(
                         simd_filter::bitmask_not(&eq, slice.len())
                     }
                     _ => return None,
-                }
+                };
+                simd_filter::bitmask_and(&raw, &known_mask(rt, col_data, row_count))
             }
             ColumnType::Timestamp(kind) => {
                 let fv = kind.literal_ms(&f.value)?;
                 let ColumnData::Timestamp(vals) = col_data else {
                     return None;
                 };
-                let slice = &vals[..row_count.min(vals.len())];
-                match f.op.as_str() {
+                let slice = &vals.values()[..row_count.min(vals.len())];
+                let raw = match f.op.as_str() {
                     "gt" => (rt.gt_i64)(slice, fv),
                     "gte" => (rt.gte_i64)(slice, fv),
                     "lt" => (rt.lt_i64)(slice, fv),
@@ -227,7 +236,8 @@ pub(crate) fn eval_filters_bitmask(
                         simd_filter::bitmask_not(&eq, slice.len())
                     }
                     _ => return None,
-                }
+                };
+                simd_filter::bitmask_and(&raw, &known_mask(rt, col_data, row_count))
             }
             ColumnType::Symbol | ColumnType::Text => {
                 let filter_str = f.value.as_str()?;
@@ -276,8 +286,7 @@ fn eval_numeric_f64(v: f64, op: &str, fv: f64) -> Option<bool> {
         "lt" => v < fv,
         "lte" => v <= fv,
         "eq" => v == fv,
-        // A NaN cell is NULL: neither equal nor unequal.
-        "ne" => !v.is_nan() && v != fv,
+        "ne" => v != fv,
         _ => return None,
     })
 }

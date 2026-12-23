@@ -1,9 +1,13 @@
 use super::*;
+use crate::engine::timeseries::columnar_memtable::{Cells, TimeKind};
 
 #[test]
 fn kleene_not_excludes_null_float_rows() {
     let schema = vec![("v".to_string(), ColumnType::Float64)];
-    let col = ColumnData::Float64(vec![10.0, f64::NAN, 5.0]);
+    let mut cells = Cells::from(vec![10.0]);
+    cells.push(None);
+    cells.push(Some(5.0));
+    let col = ColumnData::Float64(cells);
     let cols = vec![Some(&col)];
     let sym = |_: usize| None;
     let not_eq_5 = ScanFilter {
@@ -26,7 +30,7 @@ fn kleene_not_excludes_null_float_rows() {
 #[test]
 fn rls_fail_closed_hides_rows_and_skips_where_errors() {
     let schema = vec![("v".to_string(), ColumnType::Float64)];
-    let col = ColumnData::Float64(vec![1.0, 2.0]);
+    let col = ColumnData::Float64(vec![1.0, 2.0].into());
     let cols = vec![Some(&col)];
     let sym = |_: usize| None;
 
@@ -89,7 +93,7 @@ fn rls_fail_closed_hides_rows_and_skips_where_errors() {
 #[test]
 fn unlowerable_rls_predicate_errors_and_skips_where() {
     let schema = vec![("v".to_string(), ColumnType::Float64)];
-    let col = ColumnData::Float64(vec![1.0, 2.0]);
+    let col = ColumnData::Float64(vec![1.0, 2.0].into());
     let cols = vec![Some(&col)];
     let sym = |_: usize| None;
 
@@ -111,4 +115,56 @@ fn unlowerable_rls_predicate_errors_and_skips_where() {
     let err = eval_rls_then_where_bitmask(&[like_rls], &[invalid_where], &schema, &cols, &sym, 2)
         .expect_err("unlowerable RLS predicate must fail closed with error");
     assert_ne!(err.field, "missing_col");
+}
+
+/// The mask `op value` keeps over an integer, a time and a float column whose
+/// rows are `5`, NULL, `0`.
+fn kept(op: FilterOp, value: Value) -> [u64; 3] {
+    fn cells<T: Copy + Default>(first: T, zero: T) -> Cells<T> {
+        let mut cells = Cells::default();
+        cells.push(Some(first));
+        cells.push(None);
+        cells.push(Some(zero));
+        cells
+    }
+    let columns = [
+        (ColumnType::Int64, ColumnData::Int64(cells(5, 0))),
+        (
+            ColumnType::Timestamp(TimeKind::Millis),
+            ColumnData::Timestamp(cells(5, 0)),
+        ),
+        (ColumnType::Float64, ColumnData::Float64(cells(5.0, 0.0))),
+    ];
+    columns.map(|(ty, column)| {
+        let value = match (ty, &value) {
+            (ColumnType::Float64, Value::Integer(n)) => Value::Float(*n as f64),
+            _ => value.clone(),
+        };
+        let filter = ScanFilter {
+            field: "v".into(),
+            op,
+            value,
+            clauses: Vec::new(),
+            expr: None,
+        };
+        let schema = vec![("v".to_string(), ty)];
+        let mask =
+            eval_filters_to_bitmask(&[filter], &schema, &[Some(&column)], &|_| None, 3).unwrap();
+        mask[0] & 0b111
+    })
+}
+
+/// A NULL number or time cell matches `IS NULL` alone, and a stored `0`
+/// matches comparisons alone. Rejects a NULL that compares as `0`: `= 0` then
+/// keeps row 1 (`0b110`), `< 5` keeps it, and `IS NULL` keeps nothing.
+///
+/// Mutation: make `known_mask` answer `bitmask_all` for a number column.
+#[test]
+fn a_null_number_cell_is_unknown_to_every_comparison() {
+    assert_eq!(kept(FilterOp::IsNull, Value::Null), [0b010; 3]);
+    assert_eq!(kept(FilterOp::IsNotNull, Value::Null), [0b101; 3]);
+    assert_eq!(kept(FilterOp::Eq, Value::Integer(0)), [0b100; 3]);
+    assert_eq!(kept(FilterOp::Ne, Value::Integer(5)), [0b100; 3]);
+    assert_eq!(kept(FilterOp::Lt, Value::Integer(5)), [0b100; 3]);
+    assert_eq!(kept(FilterOp::Gte, Value::Integer(0)), [0b101; 3]);
 }

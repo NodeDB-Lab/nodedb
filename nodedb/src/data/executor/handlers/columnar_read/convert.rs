@@ -102,7 +102,8 @@ pub(in crate::data::executor) fn row_to_value(
 /// yields a typed instant ext, a `Millis` column the integer stored. `Err`
 /// when a stored millisecond count overflows the microsecond range an
 /// instant carries; the cell is never written wrapped. `Err` when the cell
-/// does not read as its declared type, never a written NULL.
+/// does not read as its declared type, never a written NULL. Only a NULL cell
+/// is written NULL: a stored NaN or infinity is written as that float.
 pub(in crate::data::executor) fn emit_column_value(
     buf: &mut Vec<u8>,
     mt: &crate::engine::timeseries::columnar_memtable::ColumnarMemtable,
@@ -125,8 +126,8 @@ pub(in crate::data::executor) fn emit_column_value(
         row_idx,
     )? {
         TsCell::Time(kind, millis) => write_time_cell(buf, kind, millis)?,
-        TsCell::Float(v) if v.is_finite() => nodedb_query::msgpack_scan::write_f64(buf, v),
-        TsCell::Float(_) | TsCell::Null => nodedb_query::msgpack_scan::write_null(buf),
+        TsCell::Float(v) => nodedb_query::msgpack_scan::write_f64(buf, v),
+        TsCell::Null => nodedb_query::msgpack_scan::write_null(buf),
         TsCell::Symbol(s) => nodedb_query::msgpack_scan::write_str(buf, s),
         TsCell::Int(n) => nodedb_query::msgpack_scan::write_i64(buf, n),
         // A plain row carries a decimal as the decimal ext, and a UUID as its

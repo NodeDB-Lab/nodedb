@@ -95,7 +95,7 @@ impl CoreLoop {
             let Some(cache) = self.last_value_cache_at(task, collection, at)? else {
                 return Ok(Vec::new());
             };
-            let entries: Vec<(u64, i64, f64)> = match at {
+            let entries: Vec<(u64, i64, Option<f64>)> = match at {
                 None => cache.all().map(|(id, e)| (id, e.ts, e.value)).collect(),
                 Some(at) => cache
                     .all_at(at)
@@ -136,7 +136,7 @@ impl CoreLoop {
             };
             Ok(entry.map(|e| (e.ts, e.value)))
         });
-        let entry: Option<(i64, f64)> = match entry {
+        let entry: Option<(i64, Option<f64>)> = match entry {
             Ok(entry) => entry,
             Err(e) => return self.response_error(task, e),
         };

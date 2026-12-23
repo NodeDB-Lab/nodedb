@@ -94,7 +94,7 @@ fn write_and_read_simple_partition() {
         None,
     )
     .unwrap();
-    let timestamps = ts_col.as_timestamps();
+    let timestamps = ts_col.as_timestamps().values();
     assert_eq!(timestamps.len(), 100);
     assert_eq!(timestamps[0], 1000);
     assert_eq!(timestamps[99], 1099);
@@ -107,7 +107,7 @@ fn write_and_read_simple_partition() {
         None,
     )
     .unwrap();
-    let values = val_col.as_f64();
+    let values = val_col.as_f64().values();
     assert_eq!(values.len(), 100);
     assert!((values[0] - 0.0).abs() < f64::EPSILON);
     assert!((values[99] - 49.5).abs() < f64::EPSILON);
@@ -215,7 +215,7 @@ fn explicit_codec_override() {
         None,
     )
     .unwrap();
-    let timestamps = ts_col.as_timestamps();
+    let timestamps = ts_col.as_timestamps().values();
     assert_eq!(timestamps.len(), 100);
     assert_eq!(timestamps[0], 1_700_000_000_000);
 }

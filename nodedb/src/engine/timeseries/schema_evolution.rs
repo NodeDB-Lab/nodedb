@@ -41,7 +41,7 @@ pub fn added_ts_column(
 ) -> crate::Result<AddedTsColumn> {
     let col_type = super::declared_type::memtable_column_type(declared_type, false);
     let fill = match backfill {
-        nodedb_types::Value::Null => super::resolved_ingest::empty_value(col_type),
+        nodedb_types::Value::Null => ColumnValue::Null,
         value => super::value_cell::value_cell(name, col_type, value)?,
     };
     filled_column(name, col_type, &fill, 1)?;
@@ -50,12 +50,6 @@ pub fn added_ts_column(
         col_type,
         fill,
     })
-}
-
-/// Whether a column of `col_type` stores a NULL cell. An integer or time
-/// column has none: its empty cell is `0`.
-pub fn holds_null(col_type: ColumnType) -> bool {
-    super::resolved_ingest::empty_value(col_type) == ColumnValue::Null
 }
 
 /// A column of `rows` cells of `col_type` that each hold `fill`, with the
@@ -73,10 +67,12 @@ pub fn filled_column(
     let data = match (fill, col_type) {
         (ColumnValue::Null, _) => ColumnData::nulls(col_type, rows),
         (ColumnValue::Timestamp(ms), ColumnType::Timestamp(_)) => {
-            ColumnData::Timestamp(vec![*ms; rows])
+            ColumnData::Timestamp(vec![*ms; rows].into())
         }
-        (ColumnValue::Float64(f), ColumnType::Float64) => ColumnData::Float64(vec![*f; rows]),
-        (ColumnValue::Int64(n), ColumnType::Int64) => ColumnData::Int64(vec![*n; rows]),
+        (ColumnValue::Float64(f), ColumnType::Float64) => {
+            ColumnData::Float64(vec![*f; rows].into())
+        }
+        (ColumnValue::Int64(n), ColumnType::Int64) => ColumnData::Int64(vec![*n; rows].into()),
         (ColumnValue::Symbol(text), ColumnType::Symbol | ColumnType::Text) => {
             let mut dict = SymbolDictionary::new();
             let id = dict

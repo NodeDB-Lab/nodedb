@@ -17,9 +17,9 @@ fn a_bucket_records_its_newest_row_ordinal() {
         codecs: vec![nodedb_codec::ColumnCodec::Auto; 3],
     };
     let columns = vec![
-        ColumnData::Timestamp(vec![T0, T0 + 1_000, T0 + 3_600_000]),
-        ColumnData::Int64(vec![1, 2, 3]),
-        ColumnData::Int64(vec![10, 30, 20]),
+        ColumnData::Timestamp(vec![T0, T0 + 1_000, T0 + 3_600_000].into()),
+        ColumnData::Int64(vec![1, 2, 3].into()),
+        ColumnData::Int64(vec![10, 30, 20].into()),
     ];
     let dicts = HashMap::new();
     let src = RefreshSource {
@@ -76,14 +76,17 @@ fn refresh_count_distinct_supports_symbol_dict_uuid_and_bool_and_null_buckets() 
     let u2 = [2u8; 16];
 
     let columns = vec![
-        ColumnData::Timestamp(vec![
-            T0,
-            T0 + 1_000,
-            T0 + 2_000,
-            T0 + 3_000,
-            // Second bucket: all NULLs -> distinct counts must be 0.
-            T0 + 60_000,
-        ]),
+        ColumnData::Timestamp(
+            vec![
+                T0,
+                T0 + 1_000,
+                T0 + 2_000,
+                T0 + 3_000,
+                // Second bucket: all NULLs -> distinct counts must be 0.
+                T0 + 60_000,
+            ]
+            .into(),
+        ),
         ColumnData::Symbol(vec![s_a, s_b, s_a, u32::MAX, u32::MAX]),
         ColumnData::DictEncoded {
             ids: vec![0, 1, 0, 0, 0],
@@ -157,4 +160,48 @@ fn refresh_count_distinct_supports_symbol_dict_uuid_and_bool_and_null_buckets() 
             "all-NULL bucket col {i} must return 0"
         );
     }
+}
+
+/// A NULL number, float or time cell feeds no part of an aggregate, and the
+/// GROUP BY key of a NULL cell is NULL. Rejects `min(n) = 0` and a key
+/// `Int(0)`.
+///
+/// Mutation: read `v.values().get(row)` in `refresh_rows_where`.
+#[test]
+fn null_number_cells_feed_no_aggregate_and_key_as_null() {
+    use crate::engine::timeseries::columnar_memtable::Cells;
+
+    let schema = ColumnarSchema {
+        columns: vec![
+            ("timestamp".into(), ColumnType::Timestamp(TimeKind::Millis)),
+            ("v".into(), ColumnType::Int64),
+            ("site".into(), ColumnType::Int64),
+        ],
+        timestamp_idx: 0,
+        codecs: vec![nodedb_codec::ColumnCodec::Auto; 3],
+    };
+    let mut values = Cells::from(vec![4]);
+    values.push(None);
+    let columns = vec![
+        ColumnData::Timestamp(vec![T0, T0 + 1].into()),
+        ColumnData::Int64(values),
+        ColumnData::Int64(Cells::nulls(2)),
+    ];
+    let dicts = HashMap::new();
+    let src = RefreshSource {
+        schema: &schema,
+        columns: &columns,
+        symbol_dicts: &dicts,
+        row_count: 2,
+    };
+    let mut def = exact_def("t", "s", "1m");
+    def.group_by = vec!["site".into()];
+    let result = refresh_rows(&def, &src);
+    let bucket = result
+        .delta
+        .get(&(T0, vec![GroupCell::Null]))
+        .expect("the NULL group");
+    assert_eq!(bucket.count, 2);
+    assert_eq!(bucket.columns[0].sum.count(), 1);
+    assert_eq!(bucket.columns[0].min, Some(nodedb_types::Value::Integer(4)));
 }

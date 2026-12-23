@@ -96,8 +96,8 @@ impl ColumnarMemtable {
             self.min_ts = i64::MAX;
             self.max_ts = i64::MIN;
         } else if let Some(ColumnData::Timestamp(ts)) = self.columns.get(ts_idx) {
-            self.min_ts = ts.iter().copied().min().unwrap_or(i64::MAX);
-            self.max_ts = ts.iter().copied().max().unwrap_or(i64::MIN);
+            self.min_ts = ts.iter().flatten().min().unwrap_or(i64::MAX);
+            self.max_ts = ts.iter().flatten().max().unwrap_or(i64::MIN);
         }
         // Recompute memory_bytes estimate by re-summing column capacities.
         self.memory_bytes = self
@@ -128,8 +128,8 @@ impl ColumnarMemtable {
         self.row_count -= n;
         let ts_idx = self.schema.timestamp_idx;
         if let Some(ColumnData::Timestamp(ts)) = self.columns.get(ts_idx) {
-            self.min_ts = ts.iter().copied().min().unwrap_or(i64::MAX);
-            self.max_ts = ts.iter().copied().max().unwrap_or(i64::MIN);
+            self.min_ts = ts.iter().flatten().min().unwrap_or(i64::MAX);
+            self.max_ts = ts.iter().flatten().max().unwrap_or(i64::MIN);
         }
         self.memory_bytes = self
             .columns

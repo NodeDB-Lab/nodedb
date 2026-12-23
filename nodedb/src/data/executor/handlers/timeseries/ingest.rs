@@ -336,10 +336,9 @@ impl CoreLoop {
         // Read the stored rows back through the ORDINARY scan projection, at
         // the indices they landed at, before any flush below can drain the
         // memtable out from under those indices. Reusing `emit_memtable_row`
-        // is what makes `RETURNING` agree with `SELECT` by construction: a
-        // missing float field is stored as NaN and both paths render it as SQL
-        // NULL, which a hand-written projection over the ingest values prints
-        // as "NaN". The write events carry the same rows.
+        // is what makes `RETURNING` agree with `SELECT` by construction: both
+        // render a stored NULL cell as SQL NULL. The write events carry the
+        // same rows.
         let stored_rows: crate::Result<Vec<rmpv::Value>> = if returning.is_some() || emits_events {
             match self.columnar_memtables.get(&key) {
                 Some(mt) => {

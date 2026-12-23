@@ -19,7 +19,8 @@ use super::columnar_memtable::{ColumnData, ColumnType, ColumnarMemtable};
 /// A time column yields the value its kind denotes — a typed instant for a
 /// declared `TIMESTAMP` / `TIMESTAMPTZ` key, the integer stored for a
 /// `BIGINT` key — so the decoded row carries the cell a client INSERT
-/// sends.
+/// sends. A NULL cell of any type reads as `Value::Null`; a stored NaN reads
+/// as the float NaN.
 pub fn memtable_cell(
     mt: &ColumnarMemtable,
     col_idx: usize,
@@ -28,17 +29,23 @@ pub fn memtable_cell(
 ) -> Result<Value, NdbDateTimeError> {
     let value = match ty {
         ColumnType::Timestamp(kind) => {
-            return kind.cell_value(mt.column(col_idx).as_timestamps()[idx]);
-        }
-        ColumnType::Int64 => Value::Integer(mt.column(col_idx).as_i64()[idx]),
-        ColumnType::Float64 => {
-            let v = mt.column(col_idx).as_f64()[idx];
-            if v.is_nan() {
-                Value::Null
-            } else {
-                Value::Float(v)
+            match mt.column(col_idx).as_timestamps().get(idx).flatten() {
+                Some(ms) => return kind.cell_value(ms),
+                None => Value::Null,
             }
         }
+        ColumnType::Int64 => mt
+            .column(col_idx)
+            .as_i64()
+            .get(idx)
+            .flatten()
+            .map_or(Value::Null, Value::Integer),
+        ColumnType::Float64 => mt
+            .column(col_idx)
+            .as_f64()
+            .get(idx)
+            .flatten()
+            .map_or(Value::Null, Value::Float),
         ColumnType::Symbol | ColumnType::Text => match mt.column(col_idx) {
             ColumnData::Symbol(ids) => mt
                 .symbol_dict(col_idx)
@@ -122,19 +129,19 @@ pub fn read_partition_cell(
     let out_of_range = PartitionCellError::RowOutOfRange { row: idx };
     let value = match (ty, data) {
         (ColumnType::Timestamp(kind), ColumnData::Timestamp(v)) => {
-            return Ok(kind.cell_value(*v.get(idx).ok_or(out_of_range)?)?);
-        }
-        (ColumnType::Int64, ColumnData::Int64(v)) => {
-            Value::Integer(*v.get(idx).ok_or(out_of_range)?)
-        }
-        (ColumnType::Float64, ColumnData::Float64(v)) => {
-            let v = *v.get(idx).ok_or(out_of_range)?;
-            if v.is_nan() {
-                Value::Null
-            } else {
-                Value::Float(v)
+            match v.get(idx).ok_or(out_of_range)? {
+                Some(ms) => return Ok(kind.cell_value(ms)?),
+                None => Value::Null,
             }
         }
+        (ColumnType::Int64, ColumnData::Int64(v)) => v
+            .get(idx)
+            .ok_or(out_of_range)?
+            .map_or(Value::Null, Value::Integer),
+        (ColumnType::Float64, ColumnData::Float64(v)) => v
+            .get(idx)
+            .ok_or(out_of_range)?
+            .map_or(Value::Null, Value::Float),
         (ColumnType::Symbol | ColumnType::Text, ColumnData::Symbol(ids)) => {
             let id = *ids.get(idx).ok_or(out_of_range)?;
             sym_dicts

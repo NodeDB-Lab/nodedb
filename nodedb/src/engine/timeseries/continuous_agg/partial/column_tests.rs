@@ -42,27 +42,25 @@ fn merge_equals_single_pass() {
     assert_eq!(b.last, single.last);
 }
 
+/// A stored NaN is a value, not NULL: it counts, SUM is NaN, and MAX is NaN
+/// since NaN sorts above every number. Every NaN is one distinct value.
+/// Rejects a count of 1, a SUM of 4 and a MAX of 4.
+///
+/// Mutation: return early from `add_float` on a NaN.
 #[test]
-fn nan_cells_feed_no_part_of_the_state() {
-    let mut c = ColumnPartial::with_sketches(&[
-        AggFunction::CountDistinct,
-        AggFunction::Percentile(0.5),
-        AggFunction::TopK(3),
-    ]);
+fn a_stored_nan_feeds_the_state_as_a_value() {
+    let mut c = ColumnPartial::with_sketches(&[AggFunction::CountDistinct]);
     c.add_float(1, f64::NAN);
     c.add_float(2, 4.0);
-    c.add_float(3, f64::NAN);
-    assert_eq!(c.sum.count(), 1);
-    assert_eq!(c.sum.sum().unwrap(), Value::Float(4.0));
+    c.add_float(3, f64::from_bits(f64::NAN.to_bits() | 3));
+    assert_eq!(c.sum.count(), 3);
+    assert!(matches!(c.sum.sum().unwrap(), Value::Float(f) if f.is_nan()));
     assert_eq!(c.min, Some(Value::Float(4.0)));
-    assert_eq!(c.max, Some(Value::Float(4.0)));
-    assert_eq!(c.first.as_ref().map(|f| f.ts), Some(2));
-    assert_eq!(c.last.as_ref().map(|l| l.ts), Some(2));
+    assert!(matches!(c.max, Some(Value::Float(f)) if f.is_nan()));
+    assert_eq!(c.first.as_ref().map(|f| f.ts), Some(1));
+    assert_eq!(c.last.as_ref().map(|l| l.ts), Some(3));
     let hll = c.hll.as_ref().map_or(0.0, HyperLogLog::estimate);
-    assert!(hll < 1.5, "one distinct value, estimate {hll}");
-    let median = c.tdigest.as_ref().map_or(f64::NAN, |t| t.quantile(0.5));
-    assert_eq!(median, 4.0);
-    assert_eq!(c.topk.as_ref().map_or(0, |s| s.top_k().len()), 1);
+    assert!((1.5..2.5).contains(&hll), "NaN and 4, estimate {hll}");
 }
 
 #[test]

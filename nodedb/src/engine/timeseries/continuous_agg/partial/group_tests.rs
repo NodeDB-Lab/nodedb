@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::timeseries::columnar_memtable::Cells;
 
 #[test]
 fn symbol_cells_resolve_through_their_own_dictionary() {
@@ -29,9 +30,9 @@ fn null_symbol_and_absent_column_are_null() {
 
 #[test]
 fn integer_and_float_cells_key_by_value() {
-    let ints = ColumnData::Int64(vec![7, 9]);
+    let ints = ColumnData::Int64(vec![7, 9].into());
     assert_eq!(GroupCell::of(Some(&ints), None, 1), GroupCell::Int(9));
-    let floats = ColumnData::Float64(vec![1.5]);
+    let floats = ColumnData::Float64(vec![1.5].into());
     assert_eq!(
         GroupCell::of(Some(&floats), None, 0).to_value(),
         Value::Float(1.5)
@@ -72,4 +73,19 @@ fn decimal_key_keeps_its_first_seen_scale() {
     let back: GroupCell = zerompk::from_msgpack(&bytes).expect("decode");
     assert_eq!(back, first);
     assert_eq!(back.to_value(), first.to_value());
+}
+
+/// A NULL number keys as NULL, apart from `0`, and every NaN is one key apart
+/// from NULL. Rejects `Int(0)` for a NULL integer.
+///
+/// Mutation: read `v.values().get(row)` in `GroupCell::of`.
+#[test]
+fn a_null_number_keys_as_null_and_a_nan_as_a_value() {
+    let ints = ColumnData::Int64(Cells::nulls(1));
+    assert_eq!(GroupCell::of(Some(&ints), None, 0), GroupCell::Null);
+    let other_nan = f64::from_bits(f64::NAN.to_bits() | 3);
+    let floats = ColumnData::Float64(vec![f64::NAN, other_nan].into());
+    let first = GroupCell::of(Some(&floats), None, 0);
+    assert_ne!(first, GroupCell::Null);
+    assert_eq!(first, GroupCell::of(Some(&floats), None, 1));
 }

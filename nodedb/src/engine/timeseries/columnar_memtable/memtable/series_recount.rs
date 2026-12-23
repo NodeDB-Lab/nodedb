@@ -36,7 +36,7 @@ impl ColumnarMemtable {
             .ts_series_idx()
             .and_then(|idx| self.columns.get(idx))
         {
-            for &id in ids.iter().take(rows) {
+            for &id in ids.values().iter().take(rows) {
                 *counts
                     .entry(SeriesId::from_ne_bytes(id.to_ne_bytes()))
                     .or_insert(0) += 1;

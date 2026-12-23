@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use super::super::row_emit::extract_timestamp;
 use super::*;
-use crate::engine::timeseries::columnar_segment::column_file_name;
+use crate::engine::timeseries::columnar_memtable::{
+    ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, ColumnarSchema, TimeKind,
+};
 use crate::engine::timeseries::columnar_segment::test_partition::write_metric_partition as write_partition;
+use crate::engine::timeseries::columnar_segment::{ColumnarSegmentWriter, column_file_name};
 
 fn scan_of(limit: usize) -> PartitionScan<'static> {
     PartitionScan {
@@ -19,6 +21,18 @@ fn scan_of(limit: usize) -> PartitionScan<'static> {
         budget: None,
         added: &[],
     }
+}
+
+/// The integer in field `timestamp` of `row`.
+fn time_of(row: &rmpv::Value) -> i64 {
+    let rmpv::Value::Map(fields) = row else {
+        panic!("a row is a map");
+    };
+    fields
+        .iter()
+        .find(|(name, _)| name.as_str() == Some("timestamp"))
+        .and_then(|(_, value)| value.as_i64())
+        .expect("the time key is never NULL")
 }
 
 /// Every `.rs` file below `dir`.
@@ -125,7 +139,7 @@ fn partitions_merge_in_time_order_on_the_calling_thread() {
     let crs = CrsContext::builtin_only();
 
     let rows = scan_partitions::<rmpv::Value>(&dirs, &scan_of(10), &crs).expect("scan");
-    let times: Vec<i64> = rows.iter().map(extract_timestamp).collect();
+    let times: Vec<i64> = rows.iter().map(time_of).collect();
     assert_eq!(times, vec![100, 200, 300, 400]);
 
     let unread = dir.path().join("ts-missing");
@@ -133,6 +147,40 @@ fn partitions_merge_in_time_order_on_the_calling_thread() {
     let rows = scan_partitions::<rmpv::Value>(&limited, &scan_of(2), &crs)
         .expect("the limit ends the scan");
     assert_eq!(rows.len(), 2);
+}
+
+/// Partitions merge on the time key, not on the first integer of a row. The
+/// integer column in front of the key is NULL in one partition and large in
+/// the other. Rejects the order `[200, 100]`.
+///
+/// Mutation: sort `scan_partitions` by the first integer cell of each row.
+#[test]
+fn a_null_in_front_of_the_time_key_keeps_the_merge_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let write = |name: &str, n: ColumnValue, ts: i64| {
+        let schema = ColumnarSchema {
+            columns: vec![
+                ("n".into(), ColumnType::Int64),
+                ("timestamp".into(), ColumnType::Timestamp(TimeKind::Millis)),
+            ],
+            timestamp_idx: 1,
+            codecs: vec![nodedb_codec::ColumnCodec::Auto; 2],
+        };
+        let mut mt = ColumnarMemtable::new(schema, ColumnarMemtableConfig::default());
+        mt.ingest_row(1, &[n, ColumnValue::Timestamp(ts)])
+            .expect("row");
+        ColumnarSegmentWriter::new(dir.path())
+            .write_partition(name, &mt.drain().view(), 0, 1, None)
+            .expect("write");
+        dir.path().join(name)
+    };
+    let dirs = vec![
+        write("ts-a", ColumnValue::Null, 200),
+        write("ts-b", ColumnValue::Int64(150), 100),
+    ];
+    let rows = scan_partitions::<rmpv::Value>(&dirs, &scan_of(10), &CrsContext::builtin_only())
+        .expect("scan");
+    assert_eq!(rows.iter().map(time_of).collect::<Vec<_>>(), vec![100, 200]);
 }
 
 /// A corrupt partition refuses the whole scan with a typed error.
