@@ -39,49 +39,5 @@ fn check_batch_len(len: usize) -> crate::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_batch_at_the_limit_passes_and_one_byte_over_is_refused() {
-        check_batch_len(0).expect("an empty batch passes");
-        check_batch_len(MAX_METADATA_BATCH_BYTES).expect("a batch at the limit passes");
-        let err = check_batch_len(MAX_METADATA_BATCH_BYTES + 1).expect_err("over the limit");
-        assert!(
-            matches!(err, crate::Error::ExecutionLimitExceeded { .. }),
-            "{err:?}"
-        );
-        let message = err.to_string();
-        assert!(
-            message.contains(&(MAX_METADATA_BATCH_BYTES + 1).to_string()),
-            "{message}"
-        );
-        assert!(
-            message.contains(&MAX_METADATA_BATCH_BYTES.to_string()),
-            "{message}"
-        );
-        assert!(message.contains("smaller statements"), "{message}");
-    }
-
-    /// The check measures the encoded entry, framing included.
-    #[test]
-    fn an_encoded_batch_over_the_limit_is_refused() {
-        let small = MetadataEntry::Batch {
-            entries: vec![MetadataEntry::CatalogDdl {
-                payload: vec![0; 1024],
-            }],
-        };
-        refuse_oversized_batch(&small).expect("a small batch passes");
-
-        let large = MetadataEntry::Batch {
-            entries: vec![MetadataEntry::CatalogDdl {
-                payload: vec![0; MAX_METADATA_BATCH_BYTES],
-            }],
-        };
-        let err = refuse_oversized_batch(&large).expect_err("the framing passes the limit");
-        assert!(
-            matches!(err, crate::Error::ExecutionLimitExceeded { .. }),
-            "{err:?}"
-        );
-    }
-}
+#[path = "batch_size_tests.rs"]
+mod tests;
