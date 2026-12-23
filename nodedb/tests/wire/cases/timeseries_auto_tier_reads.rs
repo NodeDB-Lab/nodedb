@@ -142,3 +142,25 @@ async fn explain_tiers_shows_the_tier() {
         "the plan names the tier aggregate: {rows:?}"
     );
 }
+
+/// A disabled policy routes no read to its tiers, so EXPLAIN TIERS refuses
+/// and a raw row read is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disabled_policy_reads_raw_rows() {
+    let server = TestServer::start().await;
+    seed(&server, "tier_disabled").await;
+    server
+        .exec("ALTER RETENTION POLICY tier_disabled_policy ON tier_disabled DISABLE")
+        .await
+        .unwrap_or_else(|e| panic!("disable the policy: {e}"));
+    let refusal = server
+        .query_text_joined("EXPLAIN TIERS ON tier_disabled RANGE 0 120000")
+        .await
+        .expect_err("a disabled policy has no tier plan");
+    assert!(refusal.contains("disabled"), "{refusal}");
+    let rows = server
+        .query_rows("SELECT v FROM tier_disabled WHERE host = 'a'")
+        .await
+        .unwrap_or_else(|e| panic!("raw read: {e}"));
+    assert_eq!(rows.len(), 2, "both raw rows: {rows:?}");
+}
