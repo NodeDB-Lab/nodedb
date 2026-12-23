@@ -44,6 +44,7 @@ pub fn plan_recursive_cte(
         .collect::<Result<_>>()?;
 
     let cte_query = &cte.query;
+    refuse_definition_clauses(cte_query)?;
 
     // Validate set operator: only UNION / UNION ALL permitted.
     let (left, right, set_quantifier) = match &*cte_query.body {
@@ -226,6 +227,28 @@ fn plan_recursive_scan_from_parts(
     }))
 }
 
+/// The recursion reads the definition's body alone, so a clause after the
+/// body has no effect. Refuse it.
+fn refuse_definition_clauses(definition: &Query) -> Result<()> {
+    let clause = if definition.order_by.is_some() {
+        "ORDER BY"
+    } else if definition.limit_clause.is_some() {
+        "LIMIT / OFFSET"
+    } else if definition.fetch.is_some() {
+        "FETCH"
+    } else if !definition.locks.is_empty() {
+        "FOR UPDATE / FOR SHARE"
+    } else {
+        return Ok(());
+    };
+    Err(SqlError::FeatureNotSupported {
+        detail: format!(
+            "{clause} inside a WITH RECURSIVE definition is not supported. \
+             Move it to the query that reads the definition"
+        ),
+    })
+}
+
 pub(super) fn plan_cte_branch(
     expr: &SetExpr,
     catalog: &dyn SqlCatalog,
@@ -265,5 +288,33 @@ pub(super) fn extract_filters(plan: &SqlPlan) -> Vec<Filter> {
     match plan {
         SqlPlan::Scan { filters, .. } => filters.clone(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::SqlError;
+    use crate::types::EngineType;
+    use crate::valid_time::test_catalog::{one, plan};
+
+    #[test]
+    fn a_clause_after_a_recursive_body_is_refused() {
+        let catalog = one(EngineType::DocumentStrict, false);
+        for clause in [
+            "ORDER BY n",
+            "LIMIT 2",
+            "OFFSET 1",
+            "FETCH FIRST 2 ROWS ONLY",
+        ] {
+            let sql = format!(
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 6 \
+                 {clause}) SELECT n FROM c"
+            );
+            let planned = plan(&sql, &catalog);
+            assert!(
+                matches!(planned, Err(SqlError::FeatureNotSupported { .. })),
+                "{sql}: {planned:?}"
+            );
+        }
     }
 }

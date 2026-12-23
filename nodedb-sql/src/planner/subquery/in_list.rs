@@ -353,6 +353,10 @@ fn try_single_projected_column(query: &ast::Query) -> Result<Option<String>> {
 }
 
 /// Alias the single projected item of `subquery` to `value_key`.
+///
+/// The ORDER BY of a set operation reads output columns, so a key that names
+/// the item's output column reads `value_key`. The ORDER BY of a SELECT reads
+/// source columns too, so a key that names the item's alias reads the item.
 pub(super) fn alias_in_item(
     subquery: &ast::Query,
     value_key: &str,
@@ -361,17 +365,32 @@ pub(super) fn alias_in_item(
     let mut aliased = subquery.clone();
     if let Some((old_alias, value_expr)) =
         alias_set_expr(aliased.body.as_mut(), value_key, true, form)?
-        && let Some(alias) = old_alias
         && let Some(order_by) = aliased.order_by.as_mut()
     {
-        let replacement = if matches!(value_expr, Expr::Value(_)) {
-            Expr::Identifier(ast::Ident::with_quote('"', value_key))
-        } else {
-            value_expr
-        };
-        replace_alias_in_order_by(order_by, &alias, &replacement);
+        let value_column = Expr::Identifier(ast::Ident::with_quote('"', value_key));
+        if matches!(subquery.body.as_ref(), SetExpr::SetOperation { .. }) {
+            if let Some(name) = old_alias.or_else(|| column_output_name(&value_expr)) {
+                replace_alias_in_order_by(order_by, &name, &value_column);
+            }
+        } else if let Some(alias) = old_alias {
+            let replacement = if matches!(value_expr, Expr::Value(_)) {
+                value_column
+            } else {
+                value_expr
+            };
+            replace_alias_in_order_by(order_by, &alias, &replacement);
+        }
     }
     Ok(aliased)
+}
+
+/// The output name of an unaliased column item.
+fn column_output_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Identifier(ident) => Some(normalize_ident(ident)),
+        Expr::CompoundIdentifier(parts) => parts.last().map(normalize_ident),
+        _ => None,
+    }
 }
 
 fn alias_set_expr(
@@ -525,6 +544,23 @@ mod tests {
             open_schema: CollectionInfo::open_schema_for(engine),
             text_indexes: None,
             vector_indexes: None,
+        }
+    }
+
+    /// The value key renames the first branch's column, and the set
+    /// operation's ORDER BY follows it.
+    #[test]
+    fn a_set_operation_tail_under_in_reads_the_value_key() {
+        let cat = strict_catalog();
+        for sql in [
+            "SELECT id FROM pz WHERE v IN \
+             (SELECT v FROM rhs UNION SELECT v FROM pz ORDER BY v LIMIT 1)",
+            "SELECT id FROM pz WHERE v > ALL \
+             (SELECT v AS x FROM rhs UNION SELECT v FROM pz ORDER BY x LIMIT 1)",
+        ] {
+            let rendered = format!("{:?}", plan(sql, &cat).expect(sql));
+            assert!(rendered.contains("set_column:1:"), "{sql}: {rendered}");
+            assert!(rendered.contains("limit: Some(1)"), "{sql}: {rendered}");
         }
     }
 

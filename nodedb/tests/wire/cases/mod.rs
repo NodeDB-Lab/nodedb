@@ -588,6 +588,7 @@ mod sql_sequence_row_scope_refusals;
 mod sql_sequence_set_op;
 mod sql_sequences;
 mod sql_serial_column_list;
+mod sql_set_op_order_limit;
 mod sql_show_sessions_filter;
 mod sql_sparse_search_filter_window;
 mod sql_spatial_index_ddl;

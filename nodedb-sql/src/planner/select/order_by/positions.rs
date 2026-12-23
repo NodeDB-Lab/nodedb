@@ -156,7 +156,7 @@ fn group_sets(
 
 /// A numeric constant written as a key.
 #[derive(Clone, Copy)]
-enum ConstantKey {
+pub(in crate::planner::select) enum ConstantKey {
     /// An integer: the 1-based position it names. PostgreSQL folds a
     /// negated integer into one, so `-1` is position -1.
     Position(i64),
@@ -165,7 +165,7 @@ enum ConstantKey {
 }
 
 /// The numeric constant a key is, when it is one.
-fn constant_key(expr: &ast::Expr) -> Option<ConstantKey> {
+pub(in crate::planner::select) fn constant_key(expr: &ast::Expr) -> Option<ConstantKey> {
     let (digits, negated) = match expr {
         ast::Expr::Value(value) => (number_text(&value.value)?, false),
         ast::Expr::UnaryOp {

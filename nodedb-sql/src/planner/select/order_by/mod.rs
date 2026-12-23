@@ -42,6 +42,8 @@ pub(super) use apply::apply_order_by;
 pub(crate) use computed_alias::sort_by_computed_expressions;
 pub(super) use group_by_all::expand_group_by_all;
 pub(super) use group_keys::group_row_exprs;
-pub(super) use positions::{resolve_order_positions, resolve_select_positions};
+pub(super) use positions::{
+    ConstantKey, constant_key, resolve_order_positions, resolve_select_positions,
+};
 pub(super) use projection::try_hybrid_from_projection;
 pub(super) use star_columns::{StarColumns, expand_grouped_stars};
