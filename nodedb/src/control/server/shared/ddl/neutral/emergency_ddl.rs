@@ -274,7 +274,7 @@ pub async fn emergency_unlock(
             "this node needs the recovery key to unlock: run EMERGENCY UNLOCK WITH KEY '<key>'",
         ));
     }
-    two_party_gate(state, identity, "EMERGENCY UNLOCK", "EMERGENCY UNLOCK")?;
+    let gate = two_party_check(state, identity, "EMERGENCY UNLOCK", "EMERGENCY UNLOCK")?;
 
     // An unlock restores access, so its record comes first.
     // A lockdown removes access, so it runs even when the audit log is down.
@@ -288,6 +288,7 @@ pub async fn emergency_unlock(
         propose_and_apply_async(state, &CatalogEntry::ClearEmergencyLockdown).await?;
     }
     state.emergency.unlock();
+    gate.spend(state);
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
