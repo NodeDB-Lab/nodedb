@@ -421,12 +421,13 @@ pub async fn build_and_persist(
         Box::new(coll.clone()),
     )];
     entries.extend(serial_sequence_entries(
+        state,
         identity,
         database_id,
         name,
         &serial_fields,
         now,
-    ));
+    )?);
     let outcome = propose_batch_and_apply_async(state, entries).await?;
 
     log_vector_fields(name, &coll.fields);

@@ -5,6 +5,8 @@
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::ddl::result::DdlError;
+use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 /// INFO-log every detected vector field so operators can see what
@@ -23,26 +25,44 @@ pub(super) fn log_vector_fields(collection_name: &str, fields: &[(String, String
 }
 
 /// One `PutSequence` entry per `SERIAL` column, as `CREATE SEQUENCE` builds
-/// it. The caller commits them with the collection that names them.
+/// it, owned by the collection. The caller commits them with the collection
+/// that names them. A name another sequence holds is refused: the put replaces
+/// that sequence, and a later drop of the collection removes it.
 pub(in crate::control::server::shared::ddl::neutral::collection) fn serial_sequence_entries(
+    state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     collection_name: &str,
     serial_fields: &[String],
     now: u64,
-) -> Vec<CatalogEntry> {
+) -> Result<Vec<CatalogEntry>, DdlError> {
     serial_fields
         .iter()
         .map(|field_name| {
+            let name = format!("{collection_name}_{field_name}_seq");
+            if state.sequence_registry.exists(
+                database_id.as_u64(),
+                identity.tenant_id.as_u64(),
+                &name,
+            ) {
+                return Err(DdlError::new(
+                    "42P07",
+                    format!(
+                        "sequence \"{name}\" already exists; column '{field_name}' of \
+                         '{collection_name}' needs that name for its SERIAL sequence"
+                    ),
+                ));
+            }
             let mut sequence =
                 crate::control::security::catalog::sequence_types::StoredSequence::new(
                     database_id.as_u64(),
                     identity.tenant_id.as_u64(),
-                    format!("{collection_name}_{field_name}_seq"),
+                    name,
                     identity.username.clone(),
                 );
             sequence.created_at = now;
-            CatalogEntry::PutSequence(Box::new(sequence))
+            sequence.owned_by_collection = Some(collection_name.to_string());
+            Ok(CatalogEntry::PutSequence(Box::new(sequence)))
         })
         .collect()
 }

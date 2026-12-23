@@ -136,7 +136,14 @@ pub(super) async fn alter_table_add_column(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
-    let sequences = serial_sequence_entries(identity, database_id, table_name, &serial_fields, now);
+    let sequences = serial_sequence_entries(
+        state,
+        identity,
+        database_id,
+        table_name,
+        &serial_fields,
+        now,
+    )?;
     persist_schema_change_with(state, &updated, sequences).await?;
 
     state.audit_record(
