@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::bridge::envelope::{PhysicalPlan, Response, Status};
 use crate::control::security::auth_context::AuthContext;
 use crate::control::security::identity::{Permission, required_permission};
+use crate::control::security::metering::access::UsageAccess;
 use crate::control::security::metering::counter::UsageEvent;
 use crate::control::security::permission::parse_permission;
 use crate::control::security::request_scope::RequestAuthScope;
@@ -72,7 +73,8 @@ pub(crate) struct PlanMeteringInfo {
     operation: &'static str,
     /// Carried alongside `operation` rather than re-derived: `operation` is a
     /// coarse cost-table key several plan shapes share, the wrong input for
-    /// deciding which scopes a request needs.
+    /// deciding which scopes a request needs and for telling a read from a
+    /// write.
     permission: Permission,
 }
 
@@ -86,6 +88,11 @@ impl PlanMeteringInfo {
     /// The [`Permission`] this dispatch required.
     pub(crate) fn permission(&self) -> Permission {
         self.permission
+    }
+
+    /// Whether this dispatch counts as a read or as a write.
+    pub(crate) fn access(&self) -> UsageAccess {
+        self.permission.into()
     }
 
     /// Extract `plan`'s metering shape. Call only when metering is enabled —
@@ -196,6 +203,7 @@ pub(crate) fn meter_dispatch(
             collection: collection.clone(),
             engine: engine.to_string(),
             operation: operation.to_string(),
+            access: info.access(),
             tokens,
             // Filled in by `UsageCounter::drain`, not the caller.
             timestamp_secs: 0,
@@ -245,6 +253,7 @@ pub(crate) struct DetachedMeterGuard {
     collection: String,
     engine: &'static str,
     operation: &'static str,
+    access: UsageAccess,
     rows: u64,
     /// Covering scopes (see [`scope_covers_request`]) filtered once at
     /// construction — coverage depends only on `info`, fixed at construction,
@@ -282,6 +291,7 @@ impl DetachedMeterGuard {
             collection,
             engine: engine_tag_str(info.engine),
             operation: info.operation,
+            access: info.access(),
             rows: 0,
             quota_scopes,
         })
@@ -317,6 +327,7 @@ impl Drop for DetachedMeterGuard {
             collection: self.collection.clone(),
             engine: self.engine.to_string(),
             operation: self.operation.to_string(),
+            access: self.access,
             tokens,
             timestamp_secs: 0,
         });
@@ -326,3 +337,7 @@ impl Drop for DetachedMeterGuard {
 #[cfg(test)]
 #[path = "metering_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "metering_access_tests.rs"]
+mod access_tests;

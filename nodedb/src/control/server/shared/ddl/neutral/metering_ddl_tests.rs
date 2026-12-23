@@ -6,6 +6,7 @@ use super::*;
 use crate::bridge::dispatch::Dispatcher;
 use crate::control::security::identity::{AuthMethod, DatabaseSet};
 use crate::control::security::jit::auth_user::AuthUserRecord;
+use crate::control::security::metering::access::UsageAccess;
 use crate::control::security::metering::counter::UsageEvent;
 use crate::control::security::metering::quota::{QuotaDefinition, QuotaEnforcement};
 use crate::types::TenantId;
@@ -117,6 +118,7 @@ fn seed_metering(state: &SharedState) {
             collection: "c1".into(),
             engine: "kv".into(),
             operation: "get".into(),
+            access: UsageAccess::Read,
             tokens: 10,
             timestamp_secs: now,
         },
@@ -127,6 +129,7 @@ fn seed_metering(state: &SharedState) {
             collection: "c2".into(),
             engine: "kv".into(),
             operation: "put".into(),
+            access: UsageAccess::Write,
             tokens: 20,
             timestamp_secs: now,
         },
@@ -137,6 +140,7 @@ fn seed_metering(state: &SharedState) {
             collection: "c3".into(),
             engine: "kv".into(),
             operation: "get".into(),
+            access: UsageAccess::Read,
             tokens: 30,
             timestamp_secs: now,
         },

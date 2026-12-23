@@ -11,6 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::access::UsageAccess;
+
 /// High-watermark cap on distinct per-interval metering buckets.
 ///
 /// `drain()` clears the bucket table on every flush interval, so normal traffic
@@ -28,6 +30,7 @@ pub struct UsageEvent {
     pub collection: String,
     pub engine: String,
     pub operation: String,
+    pub access: UsageAccess,
     pub tokens: u64,
     pub timestamp_secs: u64,
 }
@@ -41,6 +44,7 @@ struct BucketKey {
     collection: String,
     engine: String,
     operation: String,
+    access: UsageAccess,
 }
 
 impl BucketKey {
@@ -52,6 +56,7 @@ impl BucketKey {
             && self.collection == event.collection
             && self.engine == event.engine
             && self.operation == event.operation
+            && self.access == event.access
     }
 }
 
@@ -66,6 +71,7 @@ fn dimension_hash(event: &UsageEvent) -> u64 {
     event.collection.hash(&mut hasher);
     event.engine.hash(&mut hasher);
     event.operation.hash(&mut hasher);
+    event.access.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -91,9 +97,12 @@ pub struct UsageCounter {
     max_buckets: usize,
     /// Total tokens metered since last flush.
     total_tokens: AtomicU64,
-    /// Tokens folded into the overflow sentinel since last flush because
+    /// Read tokens folded into the overflow sentinel since last flush because
     /// distinct bucket cardinality exceeded `max_buckets`.
-    overflow_tokens: AtomicU64,
+    overflow_read_tokens: AtomicU64,
+    /// The write tokens folded the same way. The two have separate sentinels,
+    /// so an overflowed write still counts as a write.
+    overflow_write_tokens: AtomicU64,
     /// Number of events folded into the overflow sentinel (cumulative).
     overflow_events: AtomicU64,
     /// Suppresses repeated warning logs within a single saturated interval.
@@ -111,7 +120,8 @@ impl UsageCounter {
             buckets: RwLock::new(BucketTable::default()),
             max_buckets,
             total_tokens: AtomicU64::new(0),
-            overflow_tokens: AtomicU64::new(0),
+            overflow_read_tokens: AtomicU64::new(0),
+            overflow_write_tokens: AtomicU64::new(0),
             overflow_events: AtomicU64::new(0),
             warned_interval_overflow: AtomicBool::new(false),
         }
@@ -145,6 +155,7 @@ impl UsageCounter {
             collection: event.collection.clone(),
             engine: event.engine.clone(),
             operation: event.operation.clone(),
+            access: event.access,
         };
 
         let mut table = self.buckets.write().unwrap_or_else(|p| p.into_inner());
@@ -157,7 +168,7 @@ impl UsageCounter {
         }
 
         if table.len >= self.max_buckets {
-            self.overflow_tokens
+            self.overflow_tokens(event.access)
                 .fetch_add(event.tokens, Ordering::Relaxed);
             self.overflow_events.fetch_add(1, Ordering::Relaxed);
             self.total_tokens.fetch_add(event.tokens, Ordering::Relaxed);
@@ -187,18 +198,20 @@ impl UsageCounter {
             .unwrap_or_default()
             .as_secs();
 
-        let (drained, overflow_tokens) = {
+        let (drained, overflow) = {
             let mut table = self.buckets.write().unwrap_or_else(|p| p.into_inner());
             let drained = std::mem::take(&mut *table);
-            let overflow_tokens = self.overflow_tokens.swap(0, Ordering::Relaxed);
+            let overflow = [UsageAccess::Read, UsageAccess::Write].map(|access| {
+                let tokens = self.overflow_tokens(access).swap(0, Ordering::Relaxed);
+                (access, tokens)
+            });
             self.warned_interval_overflow
                 .store(false, Ordering::Relaxed);
             self.total_tokens.store(0, Ordering::Relaxed);
-            (drained, overflow_tokens)
+            (drained, overflow)
         };
 
-        let extra = usize::from(overflow_tokens > 0);
-        let mut events = Vec::with_capacity(drained.len.saturating_add(extra));
+        let mut events = Vec::with_capacity(drained.len.saturating_add(overflow.len()));
 
         for (_hash, chain) in drained.map {
             for bucket in chain {
@@ -211,6 +224,7 @@ impl UsageCounter {
                         collection: bucket.key.collection,
                         engine: bucket.key.engine,
                         operation: bucket.key.operation,
+                        access: bucket.key.access,
                         tokens,
                         timestamp_secs: now,
                     });
@@ -218,7 +232,10 @@ impl UsageCounter {
             }
         }
 
-        if overflow_tokens > 0 {
+        for (access, tokens) in overflow {
+            if tokens == 0 {
+                continue;
+            }
             events.push(UsageEvent {
                 auth_user_id: "__overflow__".into(),
                 org_id: "__overflow__".into(),
@@ -226,12 +243,21 @@ impl UsageCounter {
                 collection: "__overflow__".into(),
                 engine: "unknown".into(),
                 operation: "overflow".into(),
-                tokens: overflow_tokens,
+                access,
+                tokens,
                 timestamp_secs: now,
             });
         }
 
         events
+    }
+
+    /// The overflow total `access` folds into.
+    fn overflow_tokens(&self, access: UsageAccess) -> &AtomicU64 {
+        match access {
+            UsageAccess::Read => &self.overflow_read_tokens,
+            UsageAccess::Write => &self.overflow_write_tokens,
+        }
     }
 
     /// Total tokens metered since last flush.
