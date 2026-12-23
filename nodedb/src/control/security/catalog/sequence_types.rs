@@ -45,6 +45,9 @@ pub struct StoredSequence {
     pub descriptor_version: u64,
     /// HLC stamped by the metadata applier at commit time.
     pub modification_hlc: nodedb_types::Hlc,
+    /// The collection whose `SERIAL` / `BIGSERIAL` column this sequence feeds.
+    /// `None` for a sequence `CREATE SEQUENCE` made.
+    pub owned_by_collection: Option<String>,
 }
 
 impl StoredSequence {
@@ -68,6 +71,7 @@ impl StoredSequence {
             gap_free: false,
             descriptor_version: 0,
             modification_hlc: nodedb_types::Hlc::ZERO,
+            owned_by_collection: None,
         }
     }
 

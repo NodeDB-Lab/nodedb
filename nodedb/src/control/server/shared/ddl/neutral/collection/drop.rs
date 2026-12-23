@@ -282,8 +282,8 @@ pub async fn drop_collection(
         .await
         .map_err(|error| DdlError::from_error(&error))?;
 
-    // Cascade: drop implicit sequences (SERIAL/BIGSERIAL fields create
-    // {coll}_{field}_seq). Each delete replicates, so every node's catalog
+    // Cascade: drop the sequences the collection's SERIAL / BIGSERIAL columns
+    // created. Each delete replicates, so every node's catalog
     // and sequence registry lose it. Merge uncommitted buffered sequences so a
     // table created and dropped in the same transaction drops its implicit
     // sequence too.
@@ -296,15 +296,11 @@ pub async fn drop_collection(
         tenant_id.as_u64(),
         committed_seqs,
     );
-    let prefix = format!("{name}_");
-    for seq in seqs
-        .iter()
-        .filter(|seq| seq.name.starts_with(&prefix) && seq.name.ends_with("_seq"))
-    {
+    for sequence in crate::control::cascade::sequences::owned_by(seqs, name) {
         let entry = crate::control::catalog_entry::CatalogEntry::DeleteSequence {
             database_id: database_id.as_u64(),
             tenant_id: tenant_id.as_u64(),
-            name: seq.name.clone(),
+            name: sequence,
             // Frozen by the proposer's stamp.
             target_descriptor_version: 0,
             target_hlc: nodedb_types::Hlc::ZERO,
