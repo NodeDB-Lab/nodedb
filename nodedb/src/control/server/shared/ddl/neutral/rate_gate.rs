@@ -450,16 +450,21 @@ fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
 }
 
+/// The window in milliseconds. A TTL read reports milliseconds as `i64`, so
+/// a window past `i64::MAX` milliseconds is refused.
 fn window_secs_to_ttl_ms(window_secs: u64) -> Result<u64, DdlError> {
     if window_secs == 0 {
         return Err(ddl_err("42601", "RATE_CHECK: window_secs must be positive"));
     }
-    window_secs.checked_mul(1000).ok_or_else(|| {
-        ddl_err(
-            "22003",
-            format!("RATE_CHECK: window_secs '{window_secs}' overflows millisecond range"),
-        )
-    })
+    window_secs
+        .checked_mul(1000)
+        .filter(|ms| i64::try_from(*ms).is_ok())
+        .ok_or_else(|| {
+            ddl_err(
+                "22003",
+                format!("RATE_CHECK: window_secs '{window_secs}' overflows millisecond range"),
+            )
+        })
 }
 
 #[cfg(test)]
