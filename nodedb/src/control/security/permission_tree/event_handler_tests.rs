@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::control::security::permission_tree::scope::TreeScope;
-use crate::event::types::{EventSource, RowId, WriteOp};
+use crate::event::types::{EventSource, RowId};
 use crate::types::{DatabaseId, Lsn, TenantId, VShardId};
 
 const TENANT: u64 = 1;
@@ -47,9 +46,30 @@ fn grant_event_in(database_id: DatabaseId, sequence: u64, op: WriteOp) -> WriteE
         _ => (body, None),
     };
     WriteEvent {
+        new_value,
+        old_value,
+        ..row_event(database_id, "grants", sequence, op, None, None)
+    }
+}
+
+/// The MessagePack image of `row`, as the Data Plane renders it.
+fn image(row: &serde_json::Value) -> Arc<[u8]> {
+    Arc::from(nodedb_types::json_to_msgpack(row).expect("encode row image"))
+}
+
+/// A write to one row of `collection` with the given images.
+fn row_event(
+    database_id: DatabaseId,
+    collection: &str,
+    sequence: u64,
+    op: WriteOp,
+    old: Option<&serde_json::Value>,
+    new: Option<&serde_json::Value>,
+) -> WriteEvent {
+    WriteEvent {
         sequence,
         collection: Arc::from(
-            nodedb_types::QualifiedCollection::new(database_id, "grants").as_str(),
+            nodedb_types::QualifiedCollection::new(database_id, collection).as_str(),
         ),
         op,
         row_id: RowId::row(nodedb_types::RowIdentity::from_user_key("g1")),
@@ -59,8 +79,8 @@ fn grant_event_in(database_id: DatabaseId, sequence: u64, op: WriteOp) -> WriteE
         tenant_id: TenantId::new(TENANT),
         vshard_id: VShardId::new(0),
         source: EventSource::User,
-        new_value,
-        old_value,
+        new_value: new.map(image),
+        old_value: old.map(image),
         system_time_ms: None,
         valid_time_ms: None,
         valid_interval: None,
@@ -179,88 +199,218 @@ async fn a_grant_event_applies_to_its_own_database_only() {
     assert!(guard.get_grant(SCOPE, "d1", "role_a").is_none());
 }
 
+/// Apply one write to `collection` of the default database.
+async fn apply_row(
+    cache: &Arc<tokio::sync::RwLock<PermissionCache>>,
+    collection: &str,
+    sequence: u64,
+    op: WriteOp,
+    old: Option<serde_json::Value>,
+    new: Option<serde_json::Value>,
+) {
+    let event = row_event(
+        DatabaseId::DEFAULT,
+        collection,
+        sequence,
+        op,
+        old.as_ref(),
+        new.as_ref(),
+    );
+    apply_ring_events(0, &[event], cache, &tokio::sync::Notify::new()).await;
+}
+
+fn grant_row(resource: &str, grantee: &str, level: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "resource_id": resource,
+        "grantee": grantee,
+        "level": level,
+        "inherited": false,
+    })
+}
+
+/// A cache that holds the grant `(d1, role_a) = viewer`.
+async fn cache_with_grant() -> Arc<tokio::sync::RwLock<PermissionCache>> {
+    let cache = cache_with_tree();
+    apply_row(
+        &cache,
+        "grants",
+        1,
+        WriteOp::Insert,
+        None,
+        Some(grant_row("d1", "role_a", Some("viewer"))),
+    )
+    .await;
+    assert_eq!(
+        cache.read().await.get_grant(SCOPE, "d1", "role_a"),
+        Some(("viewer", false))
+    );
+    cache
+}
+
+/// Update the row of [`cache_with_grant`] to `new`.
+async fn update_grant(cache: &Arc<tokio::sync::RwLock<PermissionCache>>, new: serde_json::Value) {
+    let old = grant_row("d1", "role_a", Some("viewer"));
+    apply_row(cache, "grants", 2, WriteOp::Update, Some(old), Some(new)).await;
+}
+
+/// The cache follows an updated grant row to its new level.
+#[tokio::test]
+async fn an_update_of_the_level_replaces_the_grant() {
+    let cache = cache_with_grant().await;
+    update_grant(&cache, grant_row("d1", "role_a", Some("editor"))).await;
+    let guard = cache.read().await;
+    assert_eq!(
+        guard.get_grant(SCOPE, "d1", "role_a"),
+        Some(("editor", false))
+    );
+    assert!(!guard.progress().is_stale());
+}
+
+/// The cache follows an updated grant row to its new resource.
+#[tokio::test]
+async fn an_update_of_the_resource_moves_the_grant() {
+    let cache = cache_with_grant().await;
+    update_grant(&cache, grant_row("d2", "role_a", Some("viewer"))).await;
+    let guard = cache.read().await;
+    assert_eq!(guard.get_grant(SCOPE, "d1", "role_a"), None);
+    assert_eq!(
+        guard.get_grant(SCOPE, "d2", "role_a"),
+        Some(("viewer", false))
+    );
+    assert!(!guard.progress().is_stale());
+}
+
+/// The cache follows an updated grant row to its new grantee.
+#[tokio::test]
+async fn an_update_of_the_grantee_moves_the_grant() {
+    let cache = cache_with_grant().await;
+    update_grant(&cache, grant_row("d1", "role_b", Some("viewer"))).await;
+    let guard = cache.read().await;
+    assert_eq!(guard.get_grant(SCOPE, "d1", "role_a"), None);
+    assert_eq!(
+        guard.get_grant(SCOPE, "d1", "role_b"),
+        Some(("viewer", false))
+    );
+}
+
+/// The cache follows an updated grant row that gives no grant.
+#[tokio::test]
+async fn an_update_that_clears_the_level_removes_the_grant() {
+    let cache = cache_with_grant().await;
+    let version_before = cache.read().await.tenant_version(TENANT);
+    update_grant(&cache, grant_row("d1", "role_a", None)).await;
+    let guard = cache.read().await;
+    assert_eq!(guard.get_grant(SCOPE, "d1", "role_a"), None);
+    assert_eq!(guard.tenant_version(TENANT), version_before + 1);
+    assert!(!guard.progress().is_stale());
+}
+
+/// An update whose old row is absent does not say which grant it replaces.
+#[tokio::test]
+async fn an_update_without_its_old_row_marks_a_reload() {
+    let cache = cache_with_grant().await;
+    let version_before = cache.read().await.tenant_version(TENANT);
+    apply_row(
+        &cache,
+        "grants",
+        2,
+        WriteOp::Update,
+        None,
+        Some(grant_row("d2", "role_a", Some("viewer"))),
+    )
+    .await;
+    let guard = cache.read().await;
+    assert!(guard.progress().is_stale());
+    assert_eq!(guard.tenant_version(TENANT), version_before + 1);
+}
+
+/// An old image that does not decode is treated as an absent one.
+#[tokio::test]
+async fn an_update_with_an_undecodable_old_row_marks_a_reload() {
+    let cache = cache_with_grant().await;
+    let new = grant_row("d2", "role_a", Some("viewer"));
+    let event = WriteEvent {
+        // A map header that promises one entry, with no entry behind it.
+        old_value: Some(Arc::from([0x81u8].as_slice())),
+        ..row_event(
+            DatabaseId::DEFAULT,
+            "grants",
+            2,
+            WriteOp::Update,
+            None,
+            Some(&new),
+        )
+    };
+    apply_ring_events(0, &[event], &cache, &tokio::sync::Notify::new()).await;
+    assert!(cache.read().await.progress().is_stale());
+}
+
+/// The cache follows an updated resource row to its new `id`.
+#[tokio::test]
+async fn an_update_of_the_id_moves_the_edge() {
+    let cache = cache_with_tree();
+    let before = serde_json::json!({"id": "child", "parent_id": "root"});
+    let after = serde_json::json!({"id": "renamed", "parent_id": "root"});
+    apply_row(
+        &cache,
+        "docs",
+        1,
+        WriteOp::Insert,
+        None,
+        Some(before.clone()),
+    )
+    .await;
+    apply_row(
+        &cache,
+        "docs",
+        2,
+        WriteOp::Update,
+        Some(before),
+        Some(after),
+    )
+    .await;
+    let guard = cache.read().await;
+    assert_eq!(guard.get_parent(SCOPE, "child"), None);
+    assert_eq!(guard.get_parent(SCOPE, "renamed"), Some("root"));
+}
+
 #[tokio::test]
 async fn update_clearing_parent_id_removes_stale_edge_and_bulk_marks_reload() {
     let cache = cache_with_tree();
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let make_doc = |sequence: u64, op: WriteOp, row: serde_json::Value| WriteEvent {
-        sequence,
-        collection: Arc::from(
-            nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "docs").as_str(),
-        ),
-        op,
-        row_id: RowId::row(nodedb_types::RowIdentity::from_user_key("d1")),
-        lsn: Lsn::new(sequence),
-        record: None,
-        database_id: DatabaseId::DEFAULT,
-        tenant_id: TenantId::new(TENANT),
-        vshard_id: VShardId::new(0),
-        source: EventSource::User,
-        new_value: Some(Arc::from(
-            nodedb_types::json_to_msgpack(&row).expect("encode doc row"),
-        )),
-        old_value: None,
-        system_time_ms: None,
-        valid_time_ms: None,
-        valid_interval: None,
-        user_id: None,
-        statement_digest: None,
-        commit_hlc: Some(crate::event::test_utils::test_commit_hlc()),
-        image_fault: None,
-    };
+    let before = serde_json::json!({"id": "child", "parent_id": "root"});
+    let after = serde_json::json!({"id": "child", "parent_id": null});
 
-    apply_ring_events(
-        0,
-        &[make_doc(
-            1,
-            WriteOp::Insert,
-            serde_json::json!({"id": "child", "parent_id": "root"}),
-        )],
+    apply_row(
         &cache,
-        &notify,
+        "docs",
+        1,
+        WriteOp::Insert,
+        None,
+        Some(before.clone()),
     )
     .await;
     assert_eq!(cache.read().await.get_parent(SCOPE, "child"), Some("root"));
 
-    apply_ring_events(
-        0,
-        &[make_doc(
-            2,
-            WriteOp::Update,
-            serde_json::json!({"id": "child", "parent_id": null}),
-        )],
+    apply_row(
         &cache,
-        &notify,
+        "docs",
+        2,
+        WriteOp::Update,
+        Some(before),
+        Some(after),
     )
     .await;
     assert_eq!(cache.read().await.get_parent(SCOPE, "child"), None);
+    assert!(!cache.read().await.progress().is_stale());
 
-    apply_ring_events(
-        0,
-        &[make_doc(
-            3,
-            WriteOp::BulkInsert { count: 5 },
-            serde_json::json!({}),
-        )],
-        &cache,
-        &notify,
-    )
-    .await;
+    let bulk_insert = WriteOp::BulkInsert { count: 5 };
+    apply_row(&cache, "docs", 3, bulk_insert, None, None).await;
     assert!(cache.read().await.progress().is_stale());
 
     cache.write().await.progress_mut().install_reload(&[3]);
     assert!(!cache.read().await.progress().is_stale());
 
-    apply_ring_events(
-        0,
-        &[make_doc(
-            4,
-            WriteOp::BulkDelete { count: 2 },
-            serde_json::json!({}),
-        )],
-        &cache,
-        &notify,
-    )
-    .await;
+    let bulk_delete = WriteOp::BulkDelete { count: 2 };
+    apply_row(&cache, "docs", 4, bulk_delete, None, None).await;
     assert!(cache.read().await.progress().is_stale());
 }
