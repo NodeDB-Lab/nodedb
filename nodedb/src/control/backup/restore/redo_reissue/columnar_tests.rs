@@ -31,11 +31,9 @@ fn decoded() -> DecodedColumnarRows {
 fn versions_group_by_key_in_order() {
     let keys = key_versions("m", decoded(), None, &[]).expect("group");
     assert_eq!(keys.len(), 2);
-    let first = &keys[&Surrogate::new(5)];
-    assert_eq!(first.row_key.as_deref(), Some("1"));
+    let first = &keys[&(Surrogate::new(5), Some("1".to_string()))];
     assert_eq!(
         first
-            .versions
             .iter()
             .map(|v| (v.sys_from, v.sys_to))
             .collect::<Vec<_>>(),
@@ -56,7 +54,9 @@ fn a_key_unit_locks_its_surrogate() {
     };
     let name = target.bare("metrics");
     let mut keys = key_versions("metrics", decoded(), None, &[]).expect("group");
-    let versions = keys.remove(&Surrogate::new(5)).expect("key 5").versions;
+    let versions = keys
+        .remove(&(Surrogate::new(5), Some("1".to_string())))
+        .expect("key 5");
     let unit = key_unit(&name, &[], Surrogate::new(9), b"1", versions).expect("unit");
     let redo = ColumnarRestoreRedo::decode(&unit.ops[0].payload).expect("columnar_restore");
     assert_eq!(redo.surrogate, 9);
@@ -72,11 +72,8 @@ fn a_key_binds_its_bind_then_its_row_key() {
     let mut keys = key_versions("m", decoded(), None, &[]).expect("group");
     let keyless = Value::Object([("v".to_string(), Value::Integer(1))].into_iter().collect());
     keys.insert(
-        Surrogate::new(7),
-        KeyRows {
-            versions: Vec::new(),
-            row_key: row_key(&keyless, None, &[]),
-        },
+        (Surrogate::new(7), row_key(&keyless, None, &[])),
+        Vec::new(),
     );
     let pks: HashMap<u32, &[u8]> = [(6, b"bound".as_slice())].into_iter().collect();
     let bindings: Vec<RowKey> = key_bindings(keys, &pks)
@@ -89,6 +86,30 @@ fn a_key_binds_its_bind_then_its_row_key() {
             RowKey::Carried(b"1".to_vec()),
             RowKey::Carried(b"bound".to_vec()),
             RowKey::Keyless,
+        ]
+    );
+}
+
+/// Two keys under one backed-up surrogate stay two keys, and each binds the
+/// key its own rows name. Rejects one unit that holds both rows under the
+/// bind's key.
+/// Red when `key_versions` groups by surrogate alone, or when `key_bindings`
+/// gives a shared surrogate the backup's bind.
+#[test]
+fn two_keys_under_one_surrogate_bind_their_own_keys() {
+    let mut rows = decoded();
+    rows.surrogates = vec![Surrogate::new(5); 3];
+    let keys = key_versions("m", rows, None, &[]).expect("group");
+    let pks: HashMap<u32, &[u8]> = [(5, b"1".as_slice())].into_iter().collect();
+    let bindings: Vec<(RowKey, usize)> = key_bindings(keys, &pks)
+        .into_iter()
+        .map(|(key, versions)| (key, versions.len()))
+        .collect();
+    assert_eq!(
+        bindings,
+        [
+            (RowKey::Carried(b"1".to_vec()), 2),
+            (RowKey::Carried(b"2".to_vec()), 1),
         ]
     );
 }

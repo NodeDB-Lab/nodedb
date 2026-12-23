@@ -477,6 +477,7 @@ fn columnar_predicate_update_rolls_back_on_sibling_failure() {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        assigns_key: false,
     });
 
     let task = make_default_task();

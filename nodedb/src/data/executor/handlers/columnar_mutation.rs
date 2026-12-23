@@ -19,6 +19,9 @@ use crate::data::executor::handlers::columnar_resolve::{
     ResolveDeleteRowsParams, ResolveUpdateRowsParams,
 };
 use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
+use crate::data::executor::handlers::columnar_update_prepare::{
+    ColumnarUpdateRows, MovedRowSurrogates,
+};
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::task::ExecutionTask;
 
@@ -44,11 +47,16 @@ impl CoreLoop {
     /// a [`UndoEntry::ColumnarUpdate`] so a sibling sub-plan failing later in
     /// the same COMMIT can reverse this update. On the autocommit path it is
     /// `None` (no batch to roll back).
+    ///
+    /// `moved` gives the surrogate of each row that moves to another primary
+    /// key. The Control Plane resolves an update that assigns a key column to
+    /// its rows first, so a live dispatch here binds none.
     pub(in crate::data::executor) fn execute_columnar_update(
         &mut self,
         task: &ExecutionTask,
         dml: ColumnarDml<'_>,
         updates: &[(String, UpdateValue)],
+        moved: MovedRowSurrogates<'_>,
         undo_log: Option<&mut Vec<UndoEntry>>,
     ) -> Response {
         let ColumnarDml {
@@ -136,7 +144,10 @@ impl CoreLoop {
             task,
             &key,
             &schema,
-            &pending,
+            ColumnarUpdateRows {
+                rows: &pending,
+                moved,
+            },
             system_from,
             undo_log.as_deref_mut(),
         ) {

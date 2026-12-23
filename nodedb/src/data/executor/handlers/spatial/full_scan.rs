@@ -86,18 +86,31 @@ impl CoreLoop {
 
         let identity_column =
             self.identity_column(task.request.database_id.as_u64(), tid, collection);
+        let coll_key = (
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        // The scan stops at the LIMIT only when no staged row merges into its
+        // result.
+        let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
+        let stop_at = if self.overlay_stages_collection(overlay_txn, &coll_key) {
+            usize::MAX
+        } else {
+            limit
+        };
         let mut results = Vec::new();
-        for (doc_id, doc_bytes) in &entries {
+        for row in entries {
             if deadline.expired() {
                 return self.response_error(task, ErrorCode::DeadlineExceeded);
             }
-            if results.len() >= limit {
+            if results.len() >= stop_at {
                 break;
             }
 
             // Prefilter: skip non-members before geometry evaluation.
             if let Some(bitmap) = prefilter
-                && !prefilter_admits(bitmap, doc_id)
+                && !prefilter_admits(bitmap, row.surrogate)
             {
                 continue;
             }
@@ -105,7 +118,7 @@ impl CoreLoop {
             // A row skipped here silently drops out of the spatial result set,
             // which reads as "no row matched the geometry" rather than "a row
             // could not be read".
-            let doc = match doc_format::decode_document_value(doc_bytes) {
+            let doc = match doc_format::decode_document_value(&row.body) {
                 Ok(d) => d,
                 Err(e) => return self.response_error(task, e),
             };
@@ -140,20 +153,16 @@ impl CoreLoop {
             }
 
             results.push(SpatialHit::new(
-                doc_id,
-                project_doc(&doc, doc_id, projection, &identity_column),
+                row.surrogate,
+                row.pk,
+                project_doc(&doc, row.identity.as_deref(), projection, &identity_column),
             ));
         }
 
         // The issuing transaction's staged writes merge into a current read
         // and a read at its own snapshot.
-        if let Some(txn_id) = task.request.txn_id.filter(|_| cut.merge_overlay) {
-            let coll_key = (
-                task.request.database_id,
-                crate::types::TenantId::new(tid),
-                collection.to_string(),
-            );
-            if let Err(e) = self.merge_overlay_into_spatial_scan(
+        if let Some(txn_id) = overlay_txn
+            && let Err(e) = self.merge_overlay_into_spatial_scan(
                 SpatialOverlayMergeParams {
                     txn_id,
                     coll_key: &coll_key,
@@ -166,10 +175,11 @@ impl CoreLoop {
                     row_level_filters: rls_filters,
                 },
                 &mut results,
-            ) {
-                return self.response_error(task, e);
-            }
+            )
+        {
+            return self.response_error(task, e);
         }
+        results.truncate(limit);
 
         match response_codec::encode_native_rows(&hit_rows(results)) {
             Ok(payload) => self.response_with_payload(task, payload),

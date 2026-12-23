@@ -2,6 +2,7 @@ use super::*;
 use crate::bridge::envelope::Status;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+use crate::data::executor::handlers::columnar_update_prepare::MovedRowSurrogates;
 use crate::data::executor::handlers::columnar_write::ColumnarInsertParams;
 use crate::data::executor::response_codec::RowsPayload;
 use crate::engine::document::store::CollectionConfig;
@@ -111,6 +112,7 @@ fn update_and_delete_returning_emit_post_and_pre_images_and_honor_rls() {
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert_eq!(upd_resp.status, Status::Ok, "{:?}", upd_resp.error_code);
@@ -189,6 +191,7 @@ fn registered_empty_collection_returns_zero_rows_without_engine() {
             rls_filters: &[],
         },
         &[],
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
@@ -287,6 +290,7 @@ fn update_and_delete_invalidate_aggregate_cache() {
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert_eq!(miss_upd.status, Status::Ok, "{:?}", miss_upd.error_code);
@@ -304,6 +308,7 @@ fn update_and_delete_invalidate_aggregate_cache() {
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert_eq!(hit_upd.status, Status::Ok, "{:?}", hit_upd.error_code);

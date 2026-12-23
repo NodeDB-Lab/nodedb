@@ -308,50 +308,10 @@ pub(super) fn validate_decoded_state(
         }
     }
 
-    // Live (non-deleted) rows must never share a surrogate identity; ended/historical
-    // versions of the same logical row legitimately retain its surrogate.
-    let mut live_surrogates: HashSet<Surrogate> = HashSet::new();
-    check_live_surrogates(
-        collection,
-        &snap.memtable_surrogates,
-        delete_bitmaps.get(&snap.memtable_segment_id),
-        &mut live_surrogates,
-        "memtable",
-    )?;
-    for (seg_idx, table) in snap.flushed_surrogates.iter().enumerate() {
-        let seg_id = seg_idx as u64 + 1;
-        check_live_surrogates(
-            collection,
-            table,
-            delete_bitmaps.get(&seg_id),
-            &mut live_surrogates,
-            &format!("segment {seg_id}"),
-        )?;
-    }
-
-    Ok(())
-}
-
-fn check_live_surrogates(
-    collection: &str,
-    surrogates: &[Option<Surrogate>],
-    bitmap: Option<&DeleteBitmap>,
-    live_surrogates: &mut HashSet<Surrogate>,
-    scope: &str,
-) -> Result<(), ColumnarError> {
-    for (row_idx, surr) in surrogates.iter().enumerate() {
-        let Some(surr) = *surr else {
-            continue;
-        };
-        let deleted =
-            u32::try_from(row_idx).is_ok_and(|r| bitmap.is_some_and(|bm| bm.is_deleted(r)));
-        if !deleted && !live_surrogates.insert(surr) {
-            return Err(corrupt(
-                collection,
-                format!("duplicate live surrogate {surr} in {scope} row {row_idx}"),
-            ));
-        }
-    }
+    // Two live rows can share a surrogate in a store that kept a row's
+    // surrogate across a key change. The rows load: each is still bound to
+    // its own primary key. `MutationEngine::shared_live_surrogates` names
+    // them for the caller to report.
     Ok(())
 }
 
@@ -460,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_surrogate_count_zero_and_duplicate_live_surrogates() {
+    fn rejects_surrogate_count_mismatch_and_zero_surrogates() {
         let mut snap = seed_rich_snapshot();
         snap.memtable_surrogates.pop();
         expect_corruption(snap, "surrogate count mismatch");
@@ -473,15 +433,6 @@ mod tests {
         snap.flushed_segments = vec![vec![0x4E, 0x44, 0x42, 0x53]];
         snap.flushed_surrogates = vec![vec![Some(Surrogate::ZERO)]];
         expect_corruption(snap, "zero surrogate in flushed");
-
-        let mut snap = seed_rich_snapshot();
-        snap.memtable_surrogates = vec![Some(Surrogate(11)), Some(Surrogate(11))];
-        expect_corruption(snap, "duplicate live surrogate in memtable");
-
-        let mut snap = seed_rich_snapshot();
-        snap.flushed_segments = vec![vec![0x4E, 0x44, 0x42, 0x53]];
-        snap.flushed_surrogates = vec![vec![Some(Surrogate(11))]];
-        expect_corruption(snap, "duplicate live surrogate across flushed and memtable");
     }
 
     #[test]

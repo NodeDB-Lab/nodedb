@@ -71,7 +71,7 @@ pub(in super::super) fn key_parts(row: &[(String, SqlValue)], columns: &[String]
 ///
 /// Each part is prefixed with its byte length and a `:`, so two distinct
 /// key tuples never render the same string.
-pub(super) fn composite_identity(parts: &[String]) -> String {
+pub(crate) fn composite_identity(parts: &[String]) -> String {
     let mut out = String::new();
     for part in parts {
         out.push_str(&part.len().to_string());

@@ -13,7 +13,9 @@ use crate::data::executor::handlers::columnar_resolved_mutation::{
     ColumnarResolvedUpdate,
 };
 use crate::data::executor::handlers::columnar_truncate::TruncateHistory;
-use crate::data::executor::handlers::write_match_cut::autocommit_match_cut;
+use crate::data::executor::handlers::columnar_update_prepare::MovedRowSurrogates;
+use crate::data::executor::handlers::transaction::stage_write::StageColumnarUpdateParams;
+use crate::data::executor::handlers::write_match_cut::{autocommit_match_cut, write_match_cut};
 use crate::data::executor::task::ExecutionTask;
 
 impl CoreLoop {
@@ -99,6 +101,9 @@ impl CoreLoop {
                 system_time,
                 returning,
                 rls_filters,
+                // An update that assigns a key column reaches the apply as a
+                // `ResolvedUpdate`. One that moves a row here is refused.
+                assigns_key: _,
             } => {
                 if let Err(e) = autocommit_match_cut(system_time, "a columnar predicate UPDATE") {
                     return self.response_error(task, e);
@@ -120,6 +125,7 @@ impl CoreLoop {
                         rls_filters,
                     },
                     updates,
+                    MovedRowSurrogates::Bound(&[]),
                     None,
                 )
             }
@@ -173,6 +179,7 @@ impl CoreLoop {
                 rls_write_check,
                 returning,
                 rls_filters,
+                new_surrogates,
             } => {
                 if matches!(task.request.admission, Admission::Admitted)
                     && let Some(r) =
@@ -186,6 +193,7 @@ impl CoreLoop {
                         CheckedColumnarResolvedUpdate {
                             collection: collection.as_str(),
                             rows,
+                            new_surrogates,
                             expected_versions,
                             system_from: *system_from,
                             rls_write_check,
@@ -199,6 +207,7 @@ impl CoreLoop {
                         ColumnarResolvedUpdate {
                             collection: collection.as_str(),
                             rows,
+                            moved: MovedRowSurrogates::Bound(new_surrogates),
                             system_from: *system_from,
                             rls_write_check,
                             returning: returning.as_ref(),
@@ -257,14 +266,35 @@ impl CoreLoop {
                 updates,
                 is_update,
                 rls_write_check,
-            } => self.execute_columnar_resolve_dml(
-                task,
-                collection.as_str(),
-                filters,
-                updates,
-                *is_update,
-                rls_write_check,
-            ),
+                system_time,
+            } => match task.request.txn_id {
+                Some(txn_id) if *is_update => {
+                    match write_match_cut(system_time, "a columnar predicate UPDATE") {
+                        Ok(system_as_of) => {
+                            self.execute_columnar_block_resolve(StageColumnarUpdateParams {
+                                task,
+                                tid: task.request.tenant_id.as_u64(),
+                                txn_id,
+                                collection: collection.as_str(),
+                                filter_bytes: filters,
+                                updates,
+                                rls_write_check,
+                                system_as_of,
+                                returning: None,
+                            })
+                        }
+                        Err(e) => self.response_error(task, e),
+                    }
+                }
+                _ => self.execute_columnar_resolve_dml(
+                    task,
+                    collection.as_str(),
+                    filters,
+                    updates,
+                    *is_update,
+                    rls_write_check,
+                ),
+            },
 
             ColumnarOp::Truncate {
                 collection,

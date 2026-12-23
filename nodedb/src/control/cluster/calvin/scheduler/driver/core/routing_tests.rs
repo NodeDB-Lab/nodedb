@@ -222,6 +222,7 @@ fn columnar_update_and_delete_route_to_collection_vshard() {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        assigns_key: false,
     });
     assert_eq!(vshards_of(&update), vec![want]);
 

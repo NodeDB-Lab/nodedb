@@ -13,9 +13,9 @@ use std::collections::HashMap;
 
 use nodedb_spatial::rtree::{EndedEntry, HistoryRows, LiveStart, TreeSrid};
 use nodedb_types::columnar::ColumnType;
-use nodedb_types::value::Value;
 
 use super::super::core_loop::CoreLoop;
+use crate::data::executor::handlers::columnar_row_key::columnar_row_spatial_doc_id;
 use crate::data::executor::handlers::columnar_write::geometry_index::cell_geometry;
 use crate::data::executor::handlers::point::apply_put::SpatialEntryId;
 use crate::types::{DatabaseId, TenantId};
@@ -50,9 +50,6 @@ impl CoreLoop {
             .filter(|(_, c)| c.column_type == ColumnType::Geometry)
             .map(|(i, c)| (i, c.name.as_str()))
             .collect();
-        let Some(id_idx) = schema.columns.iter().position(|c| c.name == "id") else {
-            return Ok(());
-        };
         if geometry_columns.is_empty() {
             return Ok(());
         }
@@ -60,15 +57,8 @@ impl CoreLoop {
         let crs = self.crs_context();
         let mut fields: HashMap<String, FieldHistory> = HashMap::new();
         for version in &versions {
-            let Some(id) = version
-                .values
-                .get(id_idx)
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            else {
-                continue;
-            };
-            let entry_id = SpatialEntryId::from_user_id(id).as_u64();
+            let doc_id = columnar_row_spatial_doc_id(schema, &version.values);
+            let entry_id = SpatialEntryId::from_user_id(&doc_id).as_u64();
             for (col_idx, field) in &geometry_columns {
                 let Some(cell) = version.values.get(*col_idx) else {
                     continue;
@@ -87,7 +77,7 @@ impl CoreLoop {
                     }),
                     Some(sys_to) => history.rows.ended.push(EndedEntry {
                         entry_id,
-                        document_id: id.to_string(),
+                        document_id: doc_id.clone(),
                         bbox: geom.bbox(&crs)?,
                         sys_from: version.sys_from,
                         sys_to,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::data::executor::handlers::columnar_row_key::columnar_spatial_doc_id;
 use nodedb_types::columnar::ColumnDef;
 
 fn schema() -> ColumnarSchema {
@@ -14,16 +15,22 @@ fn entry_id_matches_the_insert_side_derivation() {
     let row = vec![Value::String("a".into()), Value::Null];
     assert_eq!(
         columnar_row_spatial_entry_id(&schema(), &row),
-        Some(SpatialEntryId::from_user_id("a"))
+        SpatialEntryId::from_user_id(&columnar_spatial_doc_id(b"a"))
     );
 }
 
 #[test]
-fn a_row_without_a_string_id_has_no_entry() {
-    let row = vec![Value::Integer(7), Value::Null];
-    assert_eq!(columnar_row_spatial_entry_id(&schema(), &row), None);
-    let row = vec![Value::String(String::new()), Value::Null];
-    assert_eq!(columnar_row_spatial_entry_id(&schema(), &row), None);
+fn an_integer_key_names_one_entry_per_value() {
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("pk", ColumnType::Int64).with_primary_key(),
+        ColumnDef::nullable("id", ColumnType::String),
+        ColumnDef::nullable("loc", ColumnType::Geometry),
+    ])
+    .expect("valid");
+    let id = |pk: i64| {
+        columnar_row_spatial_entry_id(&schema, &[Value::Integer(pk), Value::Null, Value::Null])
+    };
+    assert_ne!(id(7), id(8));
 }
 
 #[test]

@@ -8,6 +8,7 @@ use nodedb_types::columnar::{ColumnType, ColumnarSchema};
 use nodedb_types::{BoundingBox, Value};
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::columnar_row_key::columnar_row_spatial_doc_id;
 use crate::data::executor::handlers::point::apply_put::SpatialEntryId;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::spatial::{RTree, RTreeEntry, TreeSrid};
@@ -40,7 +41,6 @@ impl CoreLoop {
             .enumerate()
             .filter(|(_, column)| column.column_type == ColumnType::Geometry)
             .collect();
-        let id_column = schema.columns.iter().position(|column| column.name == "id");
         let crs = self.crs_context();
         let mut fixed = HashMap::new();
         for (_, column) in &geometry_columns {
@@ -90,15 +90,8 @@ impl CoreLoop {
                         bbox: geometry.bbox(&crs)?,
                     });
                 }
-                let Some(document_id) = id_column
-                    .and_then(|index| values.get(index))
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                else {
-                    return Ok(None);
-                };
                 Ok(Some(PreparedGeometryRow {
-                    document_id: document_id.to_string(),
+                    document_id: columnar_row_spatial_doc_id(schema, values),
                     cells,
                 }))
             })

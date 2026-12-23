@@ -16,6 +16,7 @@ pub mod transaction_redo;
 pub mod types;
 
 pub use decode::{decode_replicated_entry, from_replicated_entry};
+pub(crate) use encode::aligned_new_surrogates;
 pub use encode::to_replicated_entry;
 pub(crate) use propose::{
     propose_replicated_entry, stamp_collection_incarnations, stamp_config_pins,

@@ -298,11 +298,13 @@ pub(crate) fn encode_columnar_dml_payload(
 /// Encode the payload of a `TimeseriesBatch` WAL record for a columnar
 /// resolved-row-set DML. Produces `ColumnarResolvedDmlWalRecord` carrying concrete
 /// row images already resolved — never a predicate. `updates` empty for a delete row.
+/// `new_surrogates` is `ColumnarOp::ResolvedUpdate::new_surrogates`.
 /// `provenance` is a sync delete's frame provenance, `None` for any other write.
 pub(crate) fn encode_columnar_resolved_dml_payload(
     collection: &str,
     is_update: bool,
     rows: &[(nodedb_types::Value, Vec<nodedb_types::Value>)],
+    new_surrogates: &[Option<nodedb_types::Surrogate>],
     pks: &[nodedb_types::Value],
     system_from: Option<i64>,
     provenance: Option<&nodedb_types::sync::wire::SyncProvenance>,
@@ -314,11 +316,18 @@ pub(crate) fn encode_columnar_resolved_dml_payload(
         })
     };
     let wal_rows = if is_update {
+        let moved = crate::control::wal_replication::aligned_new_surrogates(
+            collection,
+            rows.len(),
+            new_surrogates,
+        )?;
         rows.iter()
-            .map(|(pk, new_row)| {
+            .zip(moved)
+            .map(|((pk, new_row), new_surrogate)| {
                 Ok(nodedb_types::columnar::ColumnarResolvedDmlWalRow {
                     pk_msgpack: to_msgpack(pk)?,
                     new_row_msgpack: to_msgpack(&nodedb_types::Value::Array(new_row.clone()))?,
+                    new_surrogate,
                 })
             })
             .collect::<crate::Result<Vec<_>>>()?
@@ -328,6 +337,7 @@ pub(crate) fn encode_columnar_resolved_dml_payload(
                 Ok(nodedb_types::columnar::ColumnarResolvedDmlWalRow {
                     pk_msgpack: to_msgpack(pk)?,
                     new_row_msgpack: Vec::new(),
+                    new_surrogate: None,
                 })
             })
             .collect::<crate::Result<Vec<_>>>()?

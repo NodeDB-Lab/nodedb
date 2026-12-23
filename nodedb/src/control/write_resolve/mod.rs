@@ -6,10 +6,12 @@
 //! [`run::run_write_resolve`] for the one loop that drives it.
 
 mod columnar;
+mod columnar_keys;
 mod document;
 mod graph;
 mod kv;
 mod log_resolve;
+mod moved_rows;
 mod propose;
 mod resolved_rows;
 mod resolver;
@@ -20,6 +22,7 @@ mod vector;
 pub(crate) mod volatile_defaults;
 
 pub use columnar::ColumnarWriteResolver;
+pub(crate) use columnar_keys::resolve_block_key_update;
 pub use document::DocumentWriteResolver;
 pub use graph::GraphWriteResolver;
 pub use kv::KvWriteResolver;

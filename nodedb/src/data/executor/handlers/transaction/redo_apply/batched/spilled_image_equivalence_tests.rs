@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{
-    ColumnarInsertIntent, ColumnarOp, PhysicalPlan, ResolvedTxnPart, UpdateValue,
-    VectorDirectWriteIntent, VectorOp, VectorWriteTargets,
+    ColumnarInsertIntent, ColumnarOp, PhysicalPlan, ResolvedTxnPart, VectorDirectWriteIntent,
+    VectorOp, VectorWriteTargets,
 };
 use nodedb_query::scan_filter::{FilterOp, ScanFilter};
 use nodedb_types::columnar::{
@@ -134,10 +134,6 @@ fn filter_bytes(filters: Vec<ScanFilter>) -> Vec<u8> {
     zerompk::to_msgpack_vec(&filters).expect("encode filters")
 }
 
-fn lit(v: Value) -> UpdateValue {
-    UpdateValue::Literal(nodedb_types::value_to_msgpack(&v).expect("encode literal"))
-}
-
 fn build_spilled_redo() -> RedoRecord {
     let mut scratch = hold(plain_core);
     seed_spilled_targets(&mut scratch.core);
@@ -147,43 +143,34 @@ fn build_spilled_redo() -> RedoRecord {
     let mut stage_task = make_default_task();
     stage_task.request.txn_id = Some(txn);
 
-    let swap_a = PhysicalPlan::Columnar(ColumnarOp::Update {
+    // Rows `a` (surrogate 1) and `b` (surrogate 2) exchange keys. Each takes
+    // the surrogate of its new key.
+    let swap = PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, COL),
-        filters: filter_bytes(vec![ScanFilter {
-            field: "tag".to_string(),
-            op: FilterOp::Eq,
-            value: Value::Integer(1),
-            clauses: Vec::new(),
-            expr: None,
-        }]),
-        updates: vec![
-            ("id".to_string(), lit(Value::String("b".into()))),
-            ("v".to_string(), lit(Value::Integer(10))),
+        rows: vec![
+            (
+                Value::String("a".into()),
+                vec![
+                    Value::String("b".into()),
+                    Value::Integer(1),
+                    Value::Integer(10),
+                ],
+            ),
+            (
+                Value::String("b".into()),
+                vec![
+                    Value::String("a".into()),
+                    Value::Integer(2),
+                    Value::Integer(20),
+                ],
+            ),
         ],
+        expected_versions: Vec::new(),
         system_from: None,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
-        system_time: nodedb_types::SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
-    });
-    let swap_b = PhysicalPlan::Columnar(ColumnarOp::Update {
-        collection: QualifiedCollection::new(DatabaseId::DEFAULT, COL),
-        filters: filter_bytes(vec![ScanFilter {
-            field: "tag".to_string(),
-            op: FilterOp::Eq,
-            value: Value::Integer(2),
-            clauses: Vec::new(),
-            expr: None,
-        }]),
-        updates: vec![
-            ("id".to_string(), lit(Value::String("a".into()))),
-            ("v".to_string(), lit(Value::Integer(20))),
-        ],
-        system_from: None,
-        rls_write_check: RlsWriteCheck::NoPolicyApplies,
-        system_time: nodedb_types::SystemTimeScope::Current,
-        returning: None,
-        rls_filters: Vec::new(),
+        new_surrogates: vec![Some(Surrogate::new(2)), Some(Surrogate::new(1))],
     });
     let col_delete = PhysicalPlan::Columnar(ColumnarOp::Delete {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, COL),
@@ -238,7 +225,7 @@ fn build_spilled_redo() -> RedoRecord {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
     });
 
-    let mut plans = vec![swap_a, swap_b, col_delete, col_insert, vp_delete];
+    let mut plans = vec![swap, col_delete, col_insert, vp_delete];
     for s in 105..=114u32 {
         plans.push(PhysicalPlan::Vector(VectorOp::DirectUpsert {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, VP),
@@ -412,16 +399,18 @@ fn spilled_columnar_and_vector_primary_batched_install_matches_whole_and_wal_rep
     let expected = state_digest(&whole.core);
     assert_eq!(state_digest(&batched.core), expected);
     assert_eq!(state_digest(&replayed.core), expected);
-    // Verify PK swap and deletes applied cleanly.
+    // Each surrogate names the row that holds its key after the exchange.
+    // Rejects `b` under surrogate 1. Mutation: stage a moved row on
+    // `matched_surrogate` in `stage_columnar_resolved_rows`.
     assert_eq!(expected.columnar.len(), 16);
     assert_eq!(
         expected.columnar[0],
         (
             1,
             vec![
-                Value::String("b".into()),
-                Value::Integer(1),
-                Value::Integer(10)
+                Value::String("a".into()),
+                Value::Integer(2),
+                Value::Integer(20)
             ]
         )
     );
@@ -430,9 +419,9 @@ fn spilled_columnar_and_vector_primary_batched_install_matches_whole_and_wal_rep
         (
             2,
             vec![
-                Value::String("a".into()),
-                Value::Integer(2),
-                Value::Integer(20)
+                Value::String("b".into()),
+                Value::Integer(1),
+                Value::Integer(10)
             ]
         )
     );

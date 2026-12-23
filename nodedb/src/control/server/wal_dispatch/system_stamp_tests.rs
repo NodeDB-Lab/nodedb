@@ -65,6 +65,7 @@ fn an_update_fixes_one_ordinal() {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            assigns_key: false,
         })
     };
     let stamp = |plan: &PhysicalPlan| {

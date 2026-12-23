@@ -7,10 +7,54 @@
 //! in schema column order. `nodedb_columnar::pk_index::encode_pk` encodes
 //! both shapes to the bytes the insert path binds, so a key read from a row
 //! here finds that row in the primary-key index.
+//!
+//! The R-tree names a columnar row by those same key bytes, rendered as text
+//! by [`columnar_spatial_doc_id`].
 
+use nodedb_columnar::pk_index::encode_composite_pk;
 use nodedb_query::scan_filter::{FilterOp, ScanFilter};
 use nodedb_types::Value;
 use nodedb_types::columnar::ColumnarSchema;
+
+/// Keeps a columnar-family row's R-tree key apart from a document row's hex
+/// storage key.
+const SPATIAL_DOC_ID_PREFIX: &str = "pk:";
+
+/// The R-tree key of a columnar-family row: its encoded primary key.
+pub(in crate::data::executor) fn columnar_spatial_doc_id(pk_bytes: &[u8]) -> String {
+    format!("{SPATIAL_DOC_ID_PREFIX}{}", hex::encode(pk_bytes))
+}
+
+/// The encoded primary key a [`columnar_spatial_doc_id`] renders. `None` for
+/// an id of any other form.
+pub(in crate::data::executor) fn columnar_spatial_doc_pk(doc_id: &str) -> Option<Vec<u8>> {
+    hex::decode(doc_id.strip_prefix(SPATIAL_DOC_ID_PREFIX)?).ok()
+}
+
+/// The encoded primary key of `row`, a row of `schema` in schema column
+/// order: the bytes the primary-key index binds for the row.
+pub(in crate::data::executor) fn columnar_row_pk(
+    schema: &ColumnarSchema,
+    row: &[Value],
+) -> Vec<u8> {
+    let parts: Vec<&Value> = schema
+        .columns
+        .iter()
+        .zip(row)
+        .filter(|(column, _)| column.primary_key)
+        .map(|(_, value)| value)
+        .collect();
+    encode_composite_pk(&parts)
+}
+
+/// [`columnar_spatial_doc_id`] of `row`, a row of `schema` in schema column
+/// order.
+pub(in crate::data::executor) fn columnar_row_spatial_doc_id(
+    schema: &ColumnarSchema,
+    row: &[Value],
+) -> String {
+    columnar_spatial_doc_id(&columnar_row_pk(schema, row))
+}
 
 /// The schema columns that form a columnar row's key, in schema order.
 #[derive(Debug, Clone, PartialEq, Eq)]

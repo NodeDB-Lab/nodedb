@@ -54,7 +54,7 @@ pub use materialize_rows::{SegmentRow, materialize_segment_rows};
 pub use memtable::{ColumnarMemtable, IngestValue, MemtableRowIter};
 pub use mutation::{
     BatchConflict, BatchRow, ColumnDataSnapshot, ColumnarEngineSnapshot, InstallRow,
-    MutationEngine, StoredVersion, TruncatedRows,
+    MutationEngine, SharedSurrogate, StoredVersion, TruncatedRows,
 };
 pub use pk_index::PkIndex;
 pub use predicate::{

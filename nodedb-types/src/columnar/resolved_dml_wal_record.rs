@@ -34,6 +34,12 @@ pub struct ColumnarResolvedDmlWalRow {
     /// MessagePack-encoded full post-image row (`Value::Array` of column
     /// values). Empty for a delete row.
     pub new_row_msgpack: Vec<u8>,
+    /// The surrogate bound to the primary key of the post-image, on an
+    /// update row that moves to another key. `None` for a row that keeps its
+    /// key and for a delete.
+    #[serde(default)]
+    #[msgpack(default)]
+    pub new_surrogate: Option<u32>,
 }
 
 /// Map-encoded columnar resolved-row-set DML WAL record.
@@ -83,6 +89,7 @@ mod tests {
             rows: vec![ColumnarResolvedDmlWalRow {
                 pk_msgpack: vec![1, 2, 3],
                 new_row_msgpack: vec![4, 5, 6],
+                new_surrogate: Some(9),
             }],
             system_from: None,
             provenance: None,
@@ -101,6 +108,7 @@ mod tests {
             rows: vec![ColumnarResolvedDmlWalRow {
                 pk_msgpack: vec![7],
                 new_row_msgpack: Vec::new(),
+                new_surrogate: None,
             }],
             system_from: None,
             provenance: Some(crate::sync::wire::SyncProvenance {
@@ -124,6 +132,7 @@ mod tests {
             rows: vec![ColumnarResolvedDmlWalRow {
                 pk_msgpack: vec![1],
                 new_row_msgpack: Vec::new(),
+                new_surrogate: None,
             }],
             system_from: None,
             provenance: None,

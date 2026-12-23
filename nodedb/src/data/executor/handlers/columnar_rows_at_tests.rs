@@ -84,3 +84,28 @@ fn rows_at_a_cut_are_the_versions_current_then() {
     assert_eq!(values_at(&core, Some(base + 15)), vec![5, 10]);
     assert_eq!(values_at(&core, None), vec![5, 7, 20]);
 }
+
+/// A read of one key at an ordinal finds the version the visit of every row
+/// finds.
+#[test]
+fn one_row_at_a_cut_is_the_version_current_then() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let base = 1_700_000_000_000 * nodedb_types::NANOS_PER_MS;
+    insert_at(&mut core, &[(1, 10, base + 10)]);
+    insert_at(&mut core, &[(1, 20, base + 20), (3, 7, base + 20)]);
+
+    let key = (DatabaseId::DEFAULT, TenantId::new(1), COLL.to_string());
+    let v_at = |id: i64, at: Option<i64>| {
+        let pk = nodedb_columnar::pk_index::encode_pk(&Value::Integer(id));
+        core.read_columnar_row_at(&key, &pk, at)
+            .expect("row reads")
+            .and_then(|row| row.values.get(1).cloned())
+    };
+    assert_eq!(v_at(1, Some(base + 9)), None);
+    assert_eq!(v_at(1, Some(base + 15)), Some(Value::Integer(10)));
+    assert_eq!(v_at(1, None), Some(Value::Integer(20)));
+    assert_eq!(v_at(3, Some(base + 15)), None);
+    assert_eq!(v_at(3, Some(base + 20)), Some(Value::Integer(7)));
+    assert_eq!(v_at(4, None), None);
+}

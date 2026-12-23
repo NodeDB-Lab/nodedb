@@ -87,6 +87,7 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             system_time,
             returning,
             rls_filters,
+            assigns_key: _,
         } => {
             refuse_governed_predicate_dml(collection.as_str(), rls_write_check)?;
             refuse_snapshot_predicate_dml(collection.as_str(), system_time)?;
@@ -110,9 +111,11 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             rls_write_check: _,
             returning,
             rls_filters,
+            new_surrogates,
         } => columnar::bulk_resolved_update(
             collection.as_str(),
             rows,
+            new_surrogates,
             expected_versions,
             encode_returning(returning),
             rls_filters,

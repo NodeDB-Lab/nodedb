@@ -19,7 +19,8 @@ pub(super) use insert::{
     ConvertInsertArgs, convert_insert, declared_key_columns_of, declared_primary_key_name,
 };
 pub(crate) use insert::{
-    DEFAULT_IDENTITY_COLUMN, build_columnar_schema, composite_identity_of, declared_key_columns,
+    DEFAULT_IDENTITY_COLUMN, build_columnar_schema, composite_identity, composite_identity_of,
+    declared_key_columns,
 };
 pub(super) use kv_insert::convert_kv_insert;
 pub(super) use merge::{ConvertMergeArgs, convert_merge};

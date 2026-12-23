@@ -50,18 +50,16 @@ use nodedb_physical::physical_plan::UpdateValue;
 use nodedb_types::value::Value;
 
 use super::stage_columnar_overlay::StageColumnarWriteScope;
-use super::stage_columnar_schema::StageDisplacedPkCheck;
+use super::stage_columnar_resolve::{ResolvedBlockUpdate, moves_a_row};
 use super::stage_returning::StageReturning;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::bitemporal_time::raised_above;
-use crate::data::executor::handlers::columnar_assignments::ColumnarAssignments;
 use crate::data::executor::handlers::columnar_read::block_predicates::block_predicates;
 use crate::data::executor::handlers::columnar_read::convert::row_to_value;
 use crate::data::executor::handlers::columnar_read::filter::row_matches_filters;
 use crate::data::executor::handlers::columnar_resolve::CurrentColumnarRow;
-use crate::data::executor::handlers::columnar_write::system_stamp::stored_stamp;
+use crate::data::executor::handlers::columnar_update_prepare::unbound_new_key;
 use crate::data::executor::handlers::transaction::overlay::{
     ColumnarMatchedRow, ColumnarOverlayMergeParams,
 };
@@ -196,143 +194,39 @@ impl CoreLoop {
     /// Stage a columnar predicate `UPDATE` at statement time: resolve the
     /// current BASE ∪ OVERLAY matching set, apply the SET-list to each match,
     /// and record the new body as a staged `Put`. Returns `{"affected": N}` or
-    /// `StagedReturningReply` when `returning` is `Some`.
+    /// `StagedReturningReply` when `returning` is `Some`. An update that moves
+    /// a row to another primary key is refused: `ResolvedUpdate` stages it.
     pub(in crate::data::executor) fn stage_columnar_update(
         &mut self,
         params: StageColumnarUpdateParams<'_>,
     ) -> Response {
-        let StageColumnarUpdateParams {
-            task,
-            tid,
-            txn_id,
-            collection,
-            filter_bytes,
-            updates,
-            rls_write_check,
-            system_as_of,
-            returning,
-        } = params;
-
+        let task = params.task;
+        let txn_id = params.txn_id;
+        let collection = params.collection;
+        let returning = params.returning;
         let coll_key = (
             task.request.database_id,
-            TenantId::new(tid),
+            TenantId::new(params.tid),
             collection.to_string(),
         );
-
-        if self.is_empty_registered_columnar(&coll_key) {
-            if let Err(e) = decode_scan_filters(filter_bytes, "columnar UPDATE filter") {
-                return self.response_error(task, e);
-            }
+        let resolved = match self.resolve_block_columnar_update(params) {
+            Ok(resolved) => resolved,
+            Err(resp) => return resp,
+        };
+        let Some(ResolvedBlockUpdate {
+            schema,
+            base_rows,
+            new_rows,
+        }) = resolved
+        else {
             return self.stage_columnar_dml_outcome(task, 0, returning, None, &[]);
-        }
-
-        // Column-name -> index resolution needs the schema; the resolver
-        // already validates the engine + PK requirement and clones the schema,
-        // but fetch it once here for the update application below.
-        let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
-            Ok(s) => s,
-            Err(resp) => return resp,
         };
-
-        let affected_rows = match self.columnar_txn_matching_rows(
-            task,
-            tid,
-            txn_id,
-            collection,
-            filter_bytes,
-            system_as_of,
-        ) {
-            Ok(rows) => rows,
-            Err(resp) => return resp,
-        };
-
-        // Resolve every post-image and let the policy decide all of them before
-        // the first staged put: the post-image is what the policy governs, and
-        // it only exists once the assignments are applied. A refusal partway
-        // through would leave the rows ahead of it staged and visible to this
-        // transaction's own reads.
-        //
-        // An expression assignment evaluates against each row's pre-image, and
-        // each post-image meets the declared column rule, as on the durable
-        // path.
-        let assignments = match ColumnarAssignments::bind(&schema, updates) {
-            Ok(a) => a,
+        // The Control Plane resolves an update that assigns a key column to
+        // its rows and their new surrogates before it stages.
+        match moves_a_row(&schema, collection, &base_rows, &new_rows) {
+            Ok(false) => {}
+            Ok(true) => return self.response_error(task, unbound_new_key(collection)),
             Err(e) => return self.response_error(task, e),
-        };
-        let affected = affected_rows.len();
-        let crs = self.crs_context();
-        let mut new_rows: Vec<(u32, Vec<Value>)> = Vec::with_capacity(affected);
-        let mut base_rows: Vec<(u32, Vec<Value>)> = Vec::with_capacity(affected);
-        for (surrogate, row) in affected_rows {
-            match assignments.apply(&schema, row.clone(), &crs) {
-                Ok(r) => new_rows.push((surrogate, r)),
-                Err(e) => return self.response_error(task, e),
-            }
-            base_rows.push((surrogate, row));
-        }
-        // A bitemporal row's new version takes the statement's system time,
-        // raised above the version it supersedes, never the pre-image's.
-        if let Some(ts_idx) = schema.ts_system_idx() {
-            let base = self.columnar_system_ordinal(None, 0);
-            for ((_, new_row), (_, row)) in new_rows.iter_mut().zip(&base_rows) {
-                let stamp = raised_above(base, stored_stamp(&schema, row));
-                self.observe_bitemporal_ordinal(stamp);
-                if let Some(cell) = new_row.get_mut(ts_idx) {
-                    *cell = Value::Integer(stamp);
-                }
-            }
-        }
-        // Every row is held to the row image limit before the first stages.
-        for (_, row) in &new_rows {
-            if let Err(e) = crate::data::executor::row_image_native::check_columnar_row(
-                collection, &schema, row,
-            ) {
-                return self.response_error(task, e);
-            }
-        }
-        if let Err(response) = self.stage_admit_columnar_rows(
-            task,
-            rls_write_check,
-            base_rows.iter().map(|(_, row)| row.as_slice()),
-            &schema,
-            tid,
-            collection,
-        ) {
-            return response;
-        }
-        if let Err(response) = self.stage_admit_columnar_rows(
-            task,
-            rls_write_check,
-            new_rows.iter().map(|(_, row)| row.as_slice()),
-            &schema,
-            tid,
-            collection,
-        ) {
-            return response;
-        }
-        if let Err(response) = self.stage_admit_displaced_columnar_pks(StageDisplacedPkCheck {
-            task,
-            rls_write_check,
-            txn_id,
-            coll_key: &coll_key,
-            schema: &schema,
-            base_rows: &base_rows,
-            new_rows: &new_rows,
-            tid,
-            collection,
-        }) {
-            return response;
-        }
-        for (_, row) in &new_rows {
-            if let Err(e) = self.check_columnar_constraints(
-                task.request.database_id.as_u64(),
-                tid,
-                collection,
-                &schema,
-                row,
-            ) {
-                return self.response_error(task, e);
-            }
         }
 
         let (affected, post_images) = match self.stage_columnar_update_rows(

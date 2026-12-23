@@ -2,7 +2,8 @@
 
 //! Statement-time staging for `ColumnarOp::ResolvedUpdate` /
 //! `ColumnarOp::ResolvedDelete` — the resolved-row-set form of columnar
-//! predicate DML, built only for a collection carrying an RLS write policy.
+//! predicate DML, built for a collection carrying an RLS write policy and for
+//! an UPDATE that assigns a primary-key column.
 //!
 //! The Control Plane already resolved the predicate to concrete rows and
 //! decided the write policy against their exact images while the writing
@@ -41,7 +42,8 @@ use nodedb_columnar::pk_index::encode_pk;
 use nodedb_types::value::Value;
 use nodedb_types::{RowIdentity, Surrogate, value_to_pk_string};
 
-use super::stage_columnar_overlay::ColumnarSlotTarget;
+use super::stage_columnar_moved_rows::ResolvedStageRow;
+use super::stage_columnar_overlay::{ColumnarSlotTarget, StageColumnarWriteScope};
 use super::stage_returning::StageReturning;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::ScanFilter;
@@ -57,7 +59,7 @@ use crate::types::{TenantId, TxnId};
 /// value. The PK is mandatory on the resolved variants, so a value with no
 /// primary-key string form is a plan error, never a fallback. A composite
 /// key takes the row's surrogate, as `columnar_row_identity` gives it.
-fn resolved_pk_identity(
+pub(super) fn resolved_pk_identity(
     collection: &str,
     pk: &Value,
     surrogate: u32,
@@ -84,6 +86,8 @@ pub(in crate::data::executor) struct StageColumnarResolvedUpdateParams<'a> {
     /// `(primary key, full post-image)` for each row the Control Plane
     /// resolved and the write policy admitted.
     pub rows: &'a [(Value, Vec<Value>)],
+    /// See `ColumnarOp::ResolvedUpdate::new_surrogates`.
+    pub new_surrogates: &'a [Option<Surrogate>],
     /// The live `sys_from` of each shipped row when the Control Plane read it.
     /// Empty when the write names no versions to hold.
     pub expected_versions: &'a [i64],
@@ -123,7 +127,7 @@ impl CoreLoop {
         let Some(engine) = self.columnar_engines.get(coll_key) else {
             return Err(ErrorCode::OllpRetryRequired);
         };
-        crate::data::executor::handlers::columnar_resolved_mutation::check_resolved_drift(
+        crate::data::executor::handlers::columnar_resolved_drift::check_resolved_drift(
             engine,
             pks,
             Some(expected_versions),
@@ -135,7 +139,8 @@ impl CoreLoop {
 impl CoreLoop {
     /// Stage a columnar `ResolvedUpdate`: locate each shipped PK in the
     /// current BASE ∪ OVERLAY view and record its post-image as a staged
-    /// `Put`, keyed by the surrogate that view resolves the PK to. Returns
+    /// `Put`, keyed by the surrogate that view resolves the PK to, or by the
+    /// surrogate of its new key when the row moves. Returns
     /// `{"affected": N}` in the same shape `execute_columnar_resolved_update`
     /// returns for the autocommit path.
     pub(in crate::data::executor) fn stage_columnar_resolved_update(
@@ -148,6 +153,7 @@ impl CoreLoop {
             txn_id,
             collection,
             rows,
+            new_surrogates,
             expected_versions,
             rls_write_check,
             returning,
@@ -209,24 +215,30 @@ impl CoreLoop {
             }
             by_pk.insert(key, *surrogate);
         }
-        let mut resolved: Vec<(u32, Value, Vec<u8>, Vec<Value>)> = Vec::with_capacity(rows.len());
-        for (pk, new_row) in rows {
+        let mut resolved: Vec<ResolvedStageRow> = Vec::with_capacity(rows.len());
+        for (index, (pk, new_row)) in rows.iter().enumerate() {
             let pk_bytes = encode_pk(pk);
             let Some(matched_surrogate) = by_pk.get(&pk_bytes).copied() else {
                 return self.response_error(task, ErrorCode::OllpRetryRequired);
             };
-            resolved.push((matched_surrogate, pk.clone(), pk_bytes, new_row.clone()));
+            resolved.push(ResolvedStageRow {
+                matched_surrogate,
+                pk: pk.clone(),
+                pk_bytes,
+                new_row: new_row.clone(),
+                new_surrogate: new_surrogates.get(index).copied().flatten(),
+            });
         }
 
         // A bitemporal row's new version takes the statement's system time,
         // raised above the version it supersedes, never the shipped image's.
         if let Some(ts_idx) = schema.ts_system_idx() {
             let base = self.columnar_system_ordinal(None, 0);
-            for (_, _, pk_bytes, new_row) in &mut resolved {
-                let current = current_stamps.get(pk_bytes).copied();
+            for row in &mut resolved {
+                let current = current_stamps.get(&row.pk_bytes).copied();
                 let stamp = raised_above(base, current);
                 self.observe_bitemporal_ordinal(stamp);
-                if let Some(cell) = new_row.get_mut(ts_idx) {
+                if let Some(cell) = row.new_row.get_mut(ts_idx) {
                     *cell = Value::Integer(stamp);
                 }
             }
@@ -235,14 +247,14 @@ impl CoreLoop {
         // Every shipped post-image meets the declared column rule before the
         // policy decides it and before the first put stages, as the durable
         // apply does.
-        for (_, _, _, new_row) in &mut resolved {
-            if let Err(e) = coerce_columnar_row(&schema, new_row) {
+        for row in &mut resolved {
+            if let Err(e) = coerce_columnar_row(&schema, &mut row.new_row) {
                 return self.response_error(task, e);
             }
         }
 
         // Every row is held to the row image limit before the first stages.
-        for (_, _, _, row) in &resolved {
+        for ResolvedStageRow { new_row: row, .. } in &resolved {
             if let Err(e) = crate::data::executor::row_image_native::check_columnar_row(
                 collection, &schema, row,
             ) {
@@ -254,14 +266,14 @@ impl CoreLoop {
         if let Err(response) = self.stage_admit_columnar_rows(
             task,
             rls_write_check,
-            resolved.iter().map(|(_, _, _, row)| row.as_slice()),
+            resolved.iter().map(|row| row.new_row.as_slice()),
             &schema,
             tid,
             collection,
         ) {
             return response;
         }
-        for (_, _, _, row) in &resolved {
+        for ResolvedStageRow { new_row: row, .. } in &resolved {
             if let Err(e) = self.check_columnar_constraints(
                 task.request.database_id.as_u64(),
                 tid,
@@ -274,56 +286,19 @@ impl CoreLoop {
         }
 
         let affected = resolved.len();
-        let mut overlay_idx = match self.columnar_overlay_index(txn_id, &coll_key, &schema) {
-            Ok(idx) => idx,
-            Err(e) => return self.response_error(task, e),
-        };
-        let mut claimed = HashSet::with_capacity(affected);
         let post_images: Vec<Vec<Value>> = if returning.is_some() {
-            resolved.iter().map(|(_, _, _, r)| r.clone()).collect()
+            resolved.iter().map(|row| row.new_row.clone()).collect()
         } else {
             Vec::new()
         };
-        for (matched_surrogate, pk, pk_bytes, new_row) in resolved {
-            let (slot, wal_surrogate) = match self.resolve_and_note_columnar_slot(
-                txn_id,
-                &coll_key,
-                &mut overlay_idx,
-                &mut claimed,
-                ColumnarSlotTarget {
-                    pk: &pk,
-                    pk_bytes: &pk_bytes,
-                    candidate_surrogate: matched_surrogate,
-                },
-            ) {
-                Ok(res) => res,
-                Err(e) => return self.response_error(task, e),
-            };
-            let identity = match resolved_pk_identity(collection, &pk, slot) {
-                Ok(identity) => identity,
-                Err(e) => return self.response_error(task, e),
-            };
-            let body = match nodedb_types::value_to_msgpack(&Value::Array(new_row)) {
-                Ok(b) => b,
-                Err(e) => {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("columnar resolved update: row encode failed: {e}"),
-                        },
-                    );
-                }
-            };
-            if let Err(e) = self.stage_columnar_put_resolved(
-                txn_id,
-                &coll_key,
-                slot,
-                wal_surrogate,
-                &identity,
-                body,
-            ) {
-                return self.response_error(task, e);
-            }
+        let scope = StageColumnarWriteScope {
+            task,
+            txn_id,
+            coll_key: &coll_key,
+            schema: &schema,
+        };
+        if let Err(e) = self.stage_columnar_resolved_rows(scope, &key_columns, resolved) {
+            return self.response_error(task, e);
         }
 
         self.stage_columnar_dml_outcome(task, affected, returning, Some(&schema), &post_images)

@@ -82,6 +82,7 @@ impl CoreLoop {
                 system_time,
                 returning,
                 rls_filters,
+                assigns_key: _,
             } => match write_match_cut(system_time, "a columnar predicate UPDATE") {
                 Ok(system_as_of) => self.stage_columnar_update(StageColumnarUpdateParams {
                     task,
@@ -106,12 +107,14 @@ impl CoreLoop {
                 rls_write_check,
                 returning,
                 rls_filters,
+                new_surrogates,
             } => self.stage_columnar_resolved_update(StageColumnarResolvedUpdateParams {
                 task,
                 tid,
                 txn_id,
                 collection: collection.as_str(),
                 rows,
+                new_surrogates,
                 expected_versions,
                 rls_write_check,
                 returning: super::stage_returning::StageReturning::of(returning, rls_filters),

@@ -203,6 +203,7 @@ fn autocommit_update_produces_durable_lsn() {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        assigns_key: false,
     });
     let outcome = wal_append_if_write(
         &wal,
@@ -269,6 +270,7 @@ fn updated_row_present_exactly_once_after_replay_from_empty() {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        assigns_key: false,
     });
 
     let records = append_via_autocommit(&[insert, update]);
@@ -311,6 +313,7 @@ fn computed_update_replays_the_expression_against_each_row() {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        assigns_key: false,
     });
 
     let records = append_via_autocommit(&[insert, update]);
@@ -322,4 +325,69 @@ fn computed_update_replays_the_expression_against_each_row() {
     let mut rows = scan_ids(&mut h.core);
     rows.sort();
     assert_eq!(rows, vec![(1, 15), (2, 25)]);
+}
+
+/// Rejects row 5 under surrogate 1 after a replay: the surrogate of the old
+/// key. Mutation: replay a resolved update with `MovedRowSurrogates::KeepOld`
+/// in every case.
+#[test]
+fn a_replayed_key_change_stores_the_row_under_the_logged_surrogate() {
+    use nodedb_types::Surrogate;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::required("v", ColumnType::Int64),
+    ])
+    .expect("valid schema");
+    let mut insert = insert_plan(vec![row(1, 10)]);
+    let PhysicalPlan::Columnar(ColumnarOp::Insert {
+        surrogates,
+        schema_bytes,
+        ..
+    }) = &mut insert
+    else {
+        panic!("insert_plan builds an insert");
+    };
+    *surrogates = vec![Surrogate::new(1)];
+    *schema_bytes = zerompk::to_msgpack_vec(&schema).expect("encode schema");
+    let moved = PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
+        rows: vec![(
+            Value::Integer(1),
+            vec![Value::Integer(5), Value::Integer(10)],
+        )],
+        expected_versions: Vec::new(),
+        system_from: None,
+        rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+        returning: None,
+        rls_filters: Vec::new(),
+        new_surrogates: vec![Some(Surrogate::new(9))],
+    });
+
+    let records = append_via_autocommit(&[insert, moved]);
+    let mut h = make_core();
+    h.core
+        .replay_timeseries_wal(&records, 1, &TombstoneSet::new());
+
+    let key = (
+        DatabaseId::DEFAULT,
+        TenantId::new(TID),
+        COLLECTION.to_string(),
+    );
+    let rows: Vec<(Option<Surrogate>, Vec<Value>)> = h
+        .core
+        .columnar_engines
+        .get(&key)
+        .expect("engine after replay")
+        .scan_memtable_rows_with_surrogates()
+        .collect::<Result<_, _>>()
+        .expect("read");
+    assert_eq!(
+        rows,
+        vec![(
+            Some(Surrogate::new(9)),
+            vec![Value::Integer(5), Value::Integer(10)]
+        )]
+    );
 }

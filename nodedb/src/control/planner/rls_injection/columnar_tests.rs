@@ -53,6 +53,7 @@ fn columnar_update(collection: &str) -> PhysicalPlan {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        assigns_key: false,
     })
 }
 

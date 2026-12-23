@@ -25,7 +25,9 @@ use super::core_loop::CoreLoop;
 use super::wal_replay_columnar_truncate::TruncateFloors;
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan};
 use crate::data::executor::handlers::columnar_write::restore_ingest::schema_row_values;
-use crate::data::executor::handlers::columnar_write::{ColumnarSearchRow, ColumnarSearchTarget};
+use crate::data::executor::handlers::columnar_write::{
+    ColumnarSearchRow, ColumnarSearchTarget, row_values_to_object,
+};
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin};
 use crate::data::executor::task::ExecutionTask;
@@ -275,11 +277,11 @@ impl CoreLoop {
         }
         // Only the open version is current: it alone enters the geometry
         // index.
-        let current: Vec<Value> = objects
-            .into_iter()
+        let current: Vec<Value> = rows
+            .iter()
             .zip(&redo.versions)
             .filter(|(_, version)| version.sys_to.is_none())
-            .map(|(fields, _)| Value::Object(fields))
+            .map(|(values, _)| row_values_to_object(&schema, values))
             .collect();
         let delta = self
             .index_columnar_geometry_columns(task, &schema, collection, &current)

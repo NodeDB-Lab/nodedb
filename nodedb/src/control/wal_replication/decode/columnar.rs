@@ -117,6 +117,7 @@ pub(super) fn bulk_dml(
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: wire.returning,
             rls_filters: wire.rls_filters.to_vec(),
+            assigns_key: false,
         }))
     } else {
         Ok(PhysicalPlan::Columnar(ColumnarOp::Delete {
@@ -167,6 +168,14 @@ pub(super) fn bulk_dml_resolved(
             });
         }
         let mut decoded = Vec::with_capacity(wire.rows.len());
+        let new_surrogates = if wire.rows.iter().any(|row| row.new_surrogate.is_some()) {
+            wire.rows
+                .iter()
+                .map(|row| row.new_surrogate.map(nodedb_types::Surrogate::new))
+                .collect()
+        } else {
+            Vec::new()
+        };
         for row in wire.rows {
             let pk = decode_value(&row.pk_msgpack)?;
             let new_row = match decode_value(&row.new_row_msgpack)? {
@@ -192,6 +201,7 @@ pub(super) fn bulk_dml_resolved(
             rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
             returning: wire.returning,
             rls_filters: wire.rls_filters.to_vec(),
+            new_surrogates,
         }))
     } else {
         let pks = wire

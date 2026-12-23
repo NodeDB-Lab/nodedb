@@ -112,7 +112,13 @@ fn a_key_changing_update_closes_the_old_key() {
         &make_default_task(),
         &key,
         &schema(),
-        &[(Value::Integer(1), version(0, 2, 10))],
+        crate::data::executor::handlers::columnar_update_prepare::ColumnarUpdateRows {
+            rows: &[(Value::Integer(1), version(0, 2, 10))],
+            moved:
+                crate::data::executor::handlers::columnar_update_prepare::MovedRowSurrogates::Bound(
+                    &[Some(nodedb_types::Surrogate::new(9))],
+                ),
+        },
         Some(50),
         None,
     )

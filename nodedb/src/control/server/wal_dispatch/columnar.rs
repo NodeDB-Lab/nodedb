@@ -74,6 +74,7 @@ pub(super) fn wal_append_columnar_op(
             system_time,
             returning: _,
             rls_filters: _,
+            assigns_key: _,
         } => {
             // Replay re-executes the predicate over the current state, so a
             // record carries a current-state match only.
@@ -125,6 +126,7 @@ pub(super) fn wal_append_columnar_op(
             rls_write_check: _,
             returning: _,
             rls_filters: _,
+            new_surrogates,
         } => {
             // Rows the Control Plane already resolved and decided against the
             // write policy, so the durable record carries the exact images,
@@ -134,6 +136,7 @@ pub(super) fn wal_append_columnar_op(
                 collection.as_str(),
                 true,
                 rows,
+                new_surrogates,
                 &[],
                 *system_from,
                 None,
@@ -155,6 +158,7 @@ pub(super) fn wal_append_columnar_op(
             let wal_payload = super::timeseries::encode_columnar_resolved_dml_payload(
                 collection.as_str(),
                 false,
+                &[],
                 &[],
                 pks,
                 *system_from,

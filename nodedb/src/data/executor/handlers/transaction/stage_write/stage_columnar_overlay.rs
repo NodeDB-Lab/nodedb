@@ -4,9 +4,9 @@
 //! columnar transaction staging.
 //!
 //! Resolves conflicts in `BASE ∪ OVERLAY` by encoded primary key rather than
-//! raw `u32` surrogate so PK-moving `UPDATE`s, post-update re-inserts reusing a
-//! prior surrogate, and committed rows sharing a surrogate never collide or
-//! hide each other in the staging overlay.
+//! raw `u32` surrogate, so a deleted or moved row's tombstone, a re-insert of
+//! its key under the same surrogate, and committed rows that share a surrogate
+//! never collide or hide each other in the staging overlay.
 
 use std::collections::{HashMap, HashSet};
 
@@ -230,24 +230,8 @@ impl CoreLoop {
         claimed: &mut HashSet<u32>,
         target: ColumnarSlotTarget<'_>,
     ) -> crate::Result<(u32, Option<u32>)> {
-        let same_overlay_row = target.candidate_surrogate != 0
-            && overlay_idx
-                .live_slot_pks
-                .get(&target.candidate_surrogate)
-                .is_some_and(|pk| pk.as_slice() == target.pk_bytes);
-        let (slot, wal_surrogate) = if same_overlay_row {
-            claimed.insert(target.candidate_surrogate);
-            (target.candidate_surrogate, None)
-        } else {
-            self.resolve_columnar_write_slot(
-                txn_id,
-                coll_key,
-                overlay_idx,
-                claimed,
-                None,
-                target.candidate_surrogate,
-            )?
-        };
+        let (slot, wal_surrogate) =
+            self.resolve_columnar_row_slot(txn_id, coll_key, overlay_idx, claimed, &target)?;
         self.stage_note_columnar_base_pk_into(
             txn_id,
             coll_key,
@@ -256,6 +240,37 @@ impl CoreLoop {
             &mut overlay_idx.displaced_pks,
         )?;
         Ok((slot, wal_surrogate))
+    }
+
+    /// The slot part of [`Self::resolve_and_note_columnar_slot`]: the slot
+    /// the row at `target.pk_bytes` is staged on, or takes now. Records no
+    /// base key.
+    pub(super) fn resolve_columnar_row_slot(
+        &mut self,
+        txn_id: TxnId,
+        coll_key: &CollKey,
+        overlay_idx: &ColumnarOverlayIndex,
+        claimed: &mut HashSet<u32>,
+        target: &ColumnarSlotTarget<'_>,
+    ) -> crate::Result<(u32, Option<u32>)> {
+        let same_overlay_row = target.candidate_surrogate != 0
+            && overlay_idx
+                .live_slot_pks
+                .get(&target.candidate_surrogate)
+                .is_some_and(|pk| pk.as_slice() == target.pk_bytes);
+        if same_overlay_row {
+            claimed.insert(target.candidate_surrogate);
+            Ok((target.candidate_surrogate, None))
+        } else {
+            self.resolve_columnar_write_slot(
+                txn_id,
+                coll_key,
+                overlay_idx,
+                claimed,
+                None,
+                target.candidate_surrogate,
+            )
+        }
     }
 
     /// Stage a columnar tombstone onto `slot`, preserving `wal_surrogate` when

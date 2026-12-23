@@ -20,6 +20,7 @@ use crate::data::executor::handlers::columnar_mutation_apply::{
 use crate::data::executor::handlers::columnar_read::bitemporal::bitemporal_row_visible;
 use crate::data::executor::handlers::columnar_read::flushed_segment::SegmentBlocks;
 use crate::data::executor::handlers::columnar_resolve::CurrentColumnarRow;
+use crate::data::executor::handlers::columnar_write::search_remove::engine_location_surrogate;
 
 impl CoreLoop {
     /// Visit every row of the collection at `key` visible at
@@ -113,6 +114,38 @@ impl CoreLoop {
             visit(CurrentColumnarRow { surrogate, values })?;
         }
         Ok(())
+    }
+
+    /// The row bound to encoded primary key `pk` visible at `system_as_of`,
+    /// with its surrogate. `None` reads the current row. The row is the one
+    /// [`Self::for_each_columnar_row_at`] visits for the key, found through
+    /// the key's index binding and version chain, so one row is decoded.
+    ///
+    /// `Ok(None)` when the read sees no version of the key. `Err` when the
+    /// located row does not read.
+    pub(in crate::data::executor) fn read_columnar_row_at(
+        &self,
+        key: &ColumnarEngineKey,
+        pk: &[u8],
+        system_as_of: Option<i64>,
+    ) -> crate::Result<Option<CurrentColumnarRow>> {
+        let Some(engine) = self.columnar_engines.get(key) else {
+            return Ok(None);
+        };
+        let cut = system_as_of.map_or(VersionCut::Current, VersionCut::At);
+        let Some(location) = engine.version_at(pk, cut) else {
+            return Ok(None);
+        };
+        let Some(values) = self.read_columnar_version_by_pk(key, pk, cut)? else {
+            return Ok(None);
+        };
+        let ts_system_idx = engine.schema().ts_system_idx();
+        if !bitemporal_row_visible(&values, ts_system_idx, None, None, system_as_of, None) {
+            return Ok(None);
+        }
+        let surrogate =
+            engine_location_surrogate(engine, &self.columnar_flushed_surrogates, key, location);
+        Ok(Some(CurrentColumnarRow { surrogate, values }))
     }
 }
 

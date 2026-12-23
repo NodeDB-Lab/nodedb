@@ -2655,21 +2655,22 @@ fn columnar_update_and_delete_redo_remove_the_base_rows_they_replace() {
         }])
         .expect("encode filter")
     };
-    let update = PhysicalPlan::Columnar(ColumnarOp::Update {
+    let update = PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, "moves"),
-        filters: pk_filter("a"),
-        updates: vec![(
-            "id".to_string(),
-            UpdateValue::Literal(
-                nodedb_types::value_to_msgpack(&nodedb_types::Value::String("z".into()))
-                    .expect("encode assignment"),
-            ),
+        rows: vec![(
+            nodedb_types::Value::String("a".into()),
+            vec![
+                nodedb_types::Value::String("z".into()),
+                nodedb_types::Value::Integer(1),
+                nodedb_types::Value::String("x".into()),
+            ],
         )],
+        expected_versions: Vec::new(),
         system_from: None,
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
-        system_time: nodedb_types::SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        new_surrogates: vec![Some(nodedb_types::Surrogate::new(7))],
     });
     let delete = PhysicalPlan::Columnar(ColumnarOp::Delete {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, "moves"),
@@ -2697,14 +2698,14 @@ fn columnar_update_and_delete_redo_remove_the_base_rows_they_replace() {
     assert_eq!(
         rows,
         vec![(
-            3,
+            7,
             vec![
                 nodedb_types::Value::String("z".into()),
                 nodedb_types::Value::Integer(1),
                 nodedb_types::Value::String("x".into()),
             ]
         )],
-        "the renamed row lives under its new key only, and the deleted row is gone"
+        "the renamed row lives under its new key and that key's surrogate only, and the deleted row is gone"
     );
 }
 

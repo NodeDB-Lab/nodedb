@@ -22,6 +22,7 @@ fn columnar_update_and_delete_classify_returning_rows_when_slotted() {
         system_time: SystemTimeScope::Current,
         returning,
         rls_filters: Vec::new(),
+        assigns_key: false,
     };
     let op = make_update(ret());
     assert!(matches!(describe_columnar(&op), PlanKind::ReturningRows));

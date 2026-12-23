@@ -1207,6 +1207,7 @@ fn columnar_timeseries_spatial_variants_match_oracle() {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            assigns_key: false,
         }),
         PhysicalPlan::Columnar(ColumnarOp::Delete {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1226,6 +1227,7 @@ fn columnar_timeseries_spatial_variants_match_oracle() {
             rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
             returning: None,
             rls_filters: Vec::new(),
+            new_surrogates: Vec::new(),
         }),
         PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

@@ -139,6 +139,9 @@ pub struct ColumnarResolvedRow {
     pub pk_msgpack: Vec<u8>,
     /// MessagePack-encoded full post-image row. Empty for a delete.
     pub new_row_msgpack: Vec<u8>,
+    /// The surrogate bound to the primary key of the post-image, on an
+    /// update row that moves to another key. `None` otherwise.
+    pub new_surrogate: Option<u32>,
 }
 
 /// One mutation of a `KvResolvedWrite`. Surrogate is a bare `u32`; decode binds

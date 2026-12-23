@@ -197,6 +197,7 @@ pub(super) fn columnar_update(id_filter: Option<&str>, new_note: &str) -> Physic
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: returning(&["id", "note"]),
         rls_filters: Vec::new(),
+        assigns_key: false,
     })
 }
 

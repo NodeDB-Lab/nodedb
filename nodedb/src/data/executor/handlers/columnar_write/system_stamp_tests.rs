@@ -1,3 +1,4 @@
+use crate::data::executor::handlers::columnar_update_prepare::MovedRowSurrogates;
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{ColumnarInsertIntent, ColumnarOp};
@@ -230,6 +231,7 @@ fn update(core: &mut CoreLoop, v: i64, system_from: Option<i64>) {
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);

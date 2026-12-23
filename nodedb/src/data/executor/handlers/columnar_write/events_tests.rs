@@ -1,3 +1,4 @@
+use crate::data::executor::handlers::columnar_update_prepare::MovedRowSurrogates;
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{ColumnarInsertIntent, ColumnarOp, UpdateValue};
@@ -196,6 +197,7 @@ fn predicate_update_and_delete_emit_events() {
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert_eq!(upd_resp.status, Status::Ok, "{:?}", upd_resp.error_code);
