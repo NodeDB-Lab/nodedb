@@ -232,7 +232,7 @@ impl OriginCatalog {
         };
         registry
             .get_for_collection(self.database_id.as_u64(), self.tenant_id, collection)
-            .is_some_and(|p| p.enabled && p.auto_tier)
+            .is_some_and(|p| p.routes_tiers())
     }
 }
 
