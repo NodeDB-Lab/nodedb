@@ -10,6 +10,8 @@ use crate::control::security::identity::{DatabaseSet, Role};
 use crate::control::server::shared::ddl::neutral::tenant::create_tenant;
 use crate::control::server::shared::ddl::neutral::user::create_user;
 
+static TEST_PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "p".repeat(20));
+
 fn superuser() -> AuthenticatedIdentity {
     AuthenticatedIdentity::new_internal_service(
         1,
@@ -57,7 +59,7 @@ async fn drop_tenant_atomic_batch_plans_admin_drop_before_tenant_delete() {
         &state,
         &su,
         "acme_member",
-        "strong-secret-pw-123",
+        &TEST_PASSWORD,
         None,
         Some(&TenantSelector::Name("acme".into())),
         false,
@@ -102,7 +104,7 @@ async fn concurrent_drop_tenant_and_create_user_never_leaves_ghost_tenant() {
             &s_user,
             &id_user,
             "race_member",
-            "strong-secret-pw-123",
+            &TEST_PASSWORD,
             None,
             Some(&selector),
             false,
@@ -169,7 +171,7 @@ async fn a_drop_refused_after_its_plan_keeps_the_two_party_approval() {
             &state,
             &su,
             name,
-            "strong-secret-pw-123",
+            &TEST_PASSWORD,
             Some("superuser"),
             None,
             false,
