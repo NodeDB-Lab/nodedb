@@ -335,7 +335,7 @@ async fn fetch_old_row_propagates_error_status_instead_of_empty_row() {
                     payload: Payload::empty(),
                     watermark_lsn: crate::types::Lsn::new(1),
                     read_vshards: crate::types::ReadShards::new(),
-                    error_code: None,
+                    error_code: Some(crate::bridge::envelope::ErrorCode::DeadlineExceeded.into()),
                     stage_vote: None,
                     write_set: Vec::new(),
                 });
@@ -361,5 +361,8 @@ async fn fetch_old_row_propagates_error_status_instead_of_empty_row() {
     .await
     .expect_err("error status must not be treated as absent row");
     responder.await.expect("responder joins");
-    assert!(matches!(err, crate::Error::PlanError { .. }), "{err:?}");
+    assert!(
+        matches!(err, crate::Error::DeadlineExceeded { .. }),
+        "the read keeps its typed cause: {err:?}"
+    );
 }
