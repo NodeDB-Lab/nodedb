@@ -124,3 +124,25 @@ fn a_transient_lockdown_is_not_persistent() {
     let info = state.lockdown_info().expect("lockdown info");
     assert!(!info.persistent);
 }
+
+#[test]
+fn a_checked_approval_stays_until_it_is_spent() {
+    let state = EmergencyState::default();
+    let check = |approver: &str| state.check_two_party_approval("DROP TENANT 9", approver);
+    assert!(check("a").is_pending());
+    let satisfied = TwoPartyApproval::Satisfied {
+        first_approver: "a".to_string(),
+    };
+    assert_eq!(check("b"), satisfied);
+    assert_eq!(check("b"), satisfied, "a check spends nothing");
+
+    state.spend_two_party_approval("DROP TENANT 9", "c");
+    assert_eq!(
+        check("b"),
+        satisfied,
+        "another first approver spends nothing"
+    );
+
+    state.spend_two_party_approval("drop tenant 9", "a");
+    assert!(check("b").is_pending(), "the spent approval is gone");
+}

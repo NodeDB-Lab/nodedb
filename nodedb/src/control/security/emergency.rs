@@ -330,8 +330,45 @@ impl EmergencyState {
 
     /// Submit an approval for a two-party operation. The first approval
     /// stays [`TwoPartyApproval::Pending`]. A second, different approver
-    /// completes it and the result names the first approver.
+    /// completes it and the result names the first approver. A completed
+    /// approval is spent at once.
     pub fn submit_two_party_approval(&self, operation: &str, approver: &str) -> TwoPartyApproval {
+        self.record_two_party_approval(operation, approver, true)
+    }
+
+    /// [`Self::submit_two_party_approval`] that leaves a completed approval
+    /// pending. The caller spends it with [`Self::spend_two_party_approval`]
+    /// once the operation committed. An operation refused after this check
+    /// keeps the first approval, and the second approver can retry it.
+    pub fn check_two_party_approval(&self, operation: &str, approver: &str) -> TwoPartyApproval {
+        self.record_two_party_approval(operation, approver, false)
+    }
+
+    /// Spend the completed approval of `operation` that `first_approver`
+    /// started. An approval another approver started since then stays.
+    pub fn spend_two_party_approval(&self, operation: &str, first_approver: &str) {
+        let op_key = operation.to_uppercase();
+        let mut pending = self
+            .two_party
+            .pending
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if pending
+            .get(&op_key)
+            .is_some_and(|(first, _)| first == first_approver)
+        {
+            pending.remove(&op_key);
+        }
+    }
+
+    /// Record `approver`'s approval of `operation`. `spend` removes a
+    /// completed approval.
+    fn record_two_party_approval(
+        &self,
+        operation: &str,
+        approver: &str,
+        spend: bool,
+    ) -> TwoPartyApproval {
         let now = now_secs();
         let op_key = operation.to_uppercase();
 
@@ -354,7 +391,9 @@ impl EmergencyState {
                 return TwoPartyApproval::Pending; // Same person — still pending.
             }
             // Different approver — two-party satisfied.
-            pending.remove(&op_key);
+            if spend {
+                pending.remove(&op_key);
+            }
             info!(
                 operation = %operation,
                 first = %first_approver,
