@@ -246,20 +246,38 @@ pub fn delegate(
     Ok(status("DELEGATE"))
 }
 
+/// The `(delegate, delegator)` ids of
+/// `REVOKE DELEGATION FROM '<delegate>' AS '<delegator>'`.
+///
+/// A missing keyword, a missing id or an empty id is refused with `42601`.
+fn parse_revocation<'a>(parts: &[&'a str]) -> Result<(&'a str, &'a str), DdlError> {
+    let syntax = || {
+        err(
+            "42601",
+            "syntax: REVOKE DELEGATION FROM '<delegate>' AS '<delegator>'",
+        )
+    };
+    if parts.len() < 6
+        || !parts[2].eq_ignore_ascii_case("FROM")
+        || !parts[4].eq_ignore_ascii_case("AS")
+    {
+        return Err(syntax());
+    }
+    let delegate_id = parts[3].trim_matches('\'');
+    let delegator_id = parts[5].trim_matches('\'');
+    if delegate_id.is_empty() || delegator_id.is_empty() {
+        return Err(syntax());
+    }
+    Ok((delegate_id, delegator_id))
+}
+
 /// REVOKE DELEGATION FROM '<delegate>' AS '<delegator>'
 pub fn revoke_delegation(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
-    if parts.len() < 5 {
-        return Err(err(
-            "42601",
-            "syntax: REVOKE DELEGATION FROM '<delegate>' AS '<delegator>'",
-        ));
-    }
-    let delegate_id = parts.get(3).map(|s| s.trim_matches('\'')).unwrap_or("");
-    let delegator_id = parts.get(5).map(|s| s.trim_matches('\'')).unwrap_or("");
+    let (delegate_id, delegator_id) = parse_revocation(parts)?;
 
     // Only the delegator or a superuser can revoke delegations.
     if !is_delegator_or_superuser(identity, delegator_id) {
