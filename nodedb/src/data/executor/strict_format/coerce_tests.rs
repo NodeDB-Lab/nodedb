@@ -441,3 +441,12 @@ fn bytes_round_trip_uses_unpadded_base64() {
         Value::Bytes(vec![1, 2])
     );
 }
+
+#[test]
+fn bytes_hex_prefix_is_parsed_strictly() {
+    assert_eq!(
+        coerce_typed(&Value::String("\\x6162".into()), &ColumnType::Bytes, "b").unwrap(),
+        Value::Bytes(vec![0x61, 0x62])
+    );
+    assert!(coerce_typed(&Value::String("\\xzz".into()), &ColumnType::Bytes, "b").is_err());
+}

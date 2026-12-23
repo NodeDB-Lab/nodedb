@@ -138,6 +138,9 @@ pub fn route_write_to_calvin<'a>(
                 user_roles,
             )
             .await?;
+            if recon.tasks_dispatched == 0 && recon.apply_result.is_none() {
+                return zero_row_recon_response(vshard_id, contract);
+            }
             return framed_answer(recon.apply_result, contract);
         }
 
@@ -166,6 +169,30 @@ pub fn route_write_to_calvin<'a>(
 
 /// `answer`, its payload framed as a frozen answer when the write carries a
 /// `RETURNING` contract: its participant answered the frozen rows.
+pub(super) fn zero_row_recon_response(
+    vshard_id: VShardId,
+    contract: bool,
+) -> crate::Result<Option<Response>> {
+    let bytes = if contract {
+        let reply = crate::control::wal_replication::types::CalvinFrozenReply {
+            epoch: 0,
+            position: 0,
+            vshard: vshard_id.as_u32(),
+            plans: Vec::new(),
+        };
+        let raw = reply.to_bytes()?;
+        crate::control::server::response_shape::frozen_answer::frame(&raw)?
+    } else {
+        crate::data::executor::response_codec::encode_count("affected", 0)?
+    };
+    Ok(Some(Response {
+        payload: crate::bridge::envelope::Payload::from_vec(bytes),
+        ..crate::control::server::shared::write_admission::bare_ok_response(
+            crate::types::RequestId::new(0),
+        )
+    }))
+}
+
 fn framed_answer(answer: Option<Response>, contract: bool) -> crate::Result<Option<Response>> {
     match answer {
         Some(mut response)

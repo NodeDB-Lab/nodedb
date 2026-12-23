@@ -48,7 +48,9 @@ pub fn load_collections(
 /// True if the collection has at least one secondary index (drives
 /// `pg_class.relhasindex`, consistent with what `pg_index` reports).
 pub fn has_secondary_index(coll: &StoredCollection) -> bool {
-    !coll.indexes.is_empty()
+    coll.indexes
+        .iter()
+        .any(|i| i.state == crate::control::security::catalog::IndexBuildState::Ready)
 }
 
 /// Map a declared catalog type string to the PostgreSQL type OID that

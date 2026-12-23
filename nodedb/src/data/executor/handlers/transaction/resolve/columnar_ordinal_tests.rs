@@ -76,7 +76,12 @@ fn each_staged_row_takes_the_txn_ordinal_raised_per_key() {
         .unwrap();
 
     let stamps = core
-        .columnar_txn_stamps(&overlay, &coll_key, txn)
+        .columnar_txn_stamps(
+            &overlay,
+            &coll_key,
+            core.columnar_engines.get(&coll_key).map(|e| e.schema()),
+            txn,
+        )
         .expect("stamps")
         .expect("bitemporal");
     assert_eq!(
@@ -115,7 +120,12 @@ fn a_row_after_a_staged_truncate_rises_above_its_keys_tombstone() {
     }
 
     let stamps = core
-        .columnar_txn_stamps(&overlay, &coll_key, txn)
+        .columnar_txn_stamps(
+            &overlay,
+            &coll_key,
+            core.columnar_engines.get(&coll_key).map(|e| e.schema()),
+            txn,
+        )
         .expect("stamps")
         .expect("bitemporal");
     // id 1's tombstone takes the txn ordinal, id 2's rises above its

@@ -49,6 +49,7 @@ pub fn build_returning_schema<C: SqlCatalog + ?Sized>(
             projection,
             ColumnTypes::single(&types),
             std::slice::from_ref(&side),
+            false,
         )
     })
 }

@@ -464,10 +464,11 @@ impl CoreLoop {
         };
         for (collection, schema_bytes) in columnar {
             let key = coll_key(collection);
-            let stamps = self.columnar_txn_stamps(overlay, &key, txn_ordinal)?;
             // The layout the staged rows were written in: the engine's
             // columns, then each column the transaction added.
-            let txn_schema = self.columnar_txn_schema(&key, Some(txn_id))?;
+            let txn_schema = self.columnar_resolve_schema(&key, txn_id, schema_bytes)?;
+            let stamps =
+                self.columnar_txn_stamps(overlay, &key, txn_schema.as_ref(), txn_ordinal)?;
             columnar_image::serialize_columnar_collection(
                 ColumnarCollectionImages {
                     overlay,

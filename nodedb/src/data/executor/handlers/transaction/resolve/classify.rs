@@ -311,7 +311,7 @@ impl CoreLoop {
             let is_txn_created_columnar = self
                 .txn_created_columnar_engines
                 .get(&txn_id)
-                .is_some_and(|set| set.contains(&coll_key));
+                .is_some_and(|map| map.contains_key(&coll_key));
             if self.columnar_engines.contains_key(&coll_key)
                 || is_txn_created_columnar
                 || overlay.has_base_pks(&coll_key)

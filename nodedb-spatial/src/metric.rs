@@ -84,11 +84,14 @@ impl Metric {
     /// operand. A widened bbox rejects distant pairs before the exact
     /// distance runs.
     pub fn dwithin(&self, a: &Geometry, b: &Geometry, metres: f64) -> bool {
-        if a.is_empty() || b.is_empty() {
+        if metres.is_nan() || metres < 0.0 || a.is_empty() || b.is_empty() {
             return false;
         }
+        if metres == f64::INFINITY {
+            return true;
+        }
         let a_box = self.widen(&geometry_bbox_in(a, self.space()), metres);
-        if !a_box.intersects(&geometry_bbox_in(b, self.space())) {
+        if !a_box.intersects_in(&geometry_bbox_in(b, self.space()), self.space()) {
             return false;
         }
         self.distance(a, b) <= metres
@@ -185,12 +188,15 @@ impl Metric {
     /// `metres` in a projected CRS, by the longest surface arc a chord of
     /// `metres` spans in a geographic one.
     pub fn dwithin_3d(&self, a: &SridGeometry, b: &SridGeometry, metres: f64) -> bool {
-        if a.is_empty() || b.is_empty() {
+        if metres.is_nan() || metres < 0.0 || a.is_empty() || b.is_empty() {
             return false;
+        }
+        if metres == f64::INFINITY {
+            return true;
         }
         let reach = self.reach_3d(metres);
         let a_box = self.widen(&geometry_bbox_in(a.geometry(), self.space()), reach);
-        if !a_box.intersects(&geometry_bbox_in(b.geometry(), self.space())) {
+        if !a_box.intersects_in(&geometry_bbox_in(b.geometry(), self.space()), self.space()) {
             return false;
         }
         self.distance_3d(a, b) <= metres
@@ -220,7 +226,22 @@ impl Metric {
     }
 }
 
+fn wrap_lng(lng: f64) -> f64 {
+    let wrapped = (lng + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 && lng > 0.0 {
+        180.0
+    } else {
+        wrapped
+    }
+}
+
 fn widen_geographic(bbox: &BoundingBox, metres: f64) -> BoundingBox {
+    if metres.is_nan() || metres <= 0.0 {
+        return *bbox;
+    }
+    if metres.is_infinite() {
+        return BoundingBox::new(-180.0, -90.0, 180.0, 90.0);
+    }
     let angle = metres / MIN_RADIUS_OF_CURVATURE_M;
     let lat_delta = angle.to_degrees();
     let min_lat = (bbox.min_lat - lat_delta).max(-90.0);
@@ -231,11 +252,19 @@ fn widen_geographic(bbox: &BoundingBox, metres: f64) -> BoundingBox {
     if poleward >= 90.0 || sin_angle >= cos_lat {
         return BoundingBox::new(-180.0, min_lat, 180.0, max_lat);
     }
+    let current_span = if bbox.crosses_antimeridian() {
+        360.0 - (bbox.min_lng - bbox.max_lng)
+    } else {
+        bbox.max_lng - bbox.min_lng
+    };
     let lng_delta = (sin_angle / cos_lat).asin().to_degrees();
+    if !lng_delta.is_finite() || current_span + 2.0 * lng_delta >= 360.0 {
+        return BoundingBox::new(-180.0, min_lat, 180.0, max_lat);
+    }
     BoundingBox::new(
-        bbox.min_lng - lng_delta,
+        wrap_lng(bbox.min_lng - lng_delta),
         min_lat,
-        bbox.max_lng + lng_delta,
+        wrap_lng(bbox.max_lng + lng_delta),
         max_lat,
     )
 }
@@ -316,5 +345,49 @@ mod tests {
         };
         let d = m.distance_3d(&at(0.0), &at(1000.0));
         assert!((d - 1000.0).abs() < 1e-6, "{d}");
+    }
+
+    #[test]
+    fn dwithin_across_antimeridian() {
+        let m = Metric::wgs84();
+        let a = Geometry::point(-179.0, 0.0);
+        let b = Geometry::point(179.0, 0.0);
+        assert!(m.dwithin(&a, &b, 300_000.0));
+        assert!(m.dwithin(&b, &a, 300_000.0));
+
+        let seam_e = Geometry::point(180.0, 0.0);
+        let seam_w = Geometry::point(-180.0, 0.0);
+        assert!(m.dwithin(&seam_e, &seam_w, 0.0));
+        assert!(m.dwithin(&seam_e, &seam_w, 1.0));
+
+        let hi_a = Geometry::point(-179.5, 80.0);
+        let hi_b = Geometry::point(179.5, 80.0);
+        assert!(m.dwithin(&hi_a, &hi_b, 50_000.0));
+
+        assert!(!m.dwithin(&a, &b, f64::NAN));
+        assert!(!m.dwithin(&a, &b, -1.0));
+        assert!(m.dwithin(&a, &b, f64::INFINITY));
+
+        let sa = SridGeometry::new(Srid::WGS84, a);
+        let sb = SridGeometry::new(Srid::WGS84, b);
+        assert!(m.dwithin_3d(&sa, &sb, 300_000.0));
+        assert!(m.dwithin_3d(&sb, &sa, 300_000.0));
+        assert!(!m.dwithin_3d(&sa, &sb, f64::NAN));
+        assert!(!m.dwithin_3d(&sa, &sb, -1.0));
+    }
+
+    #[test]
+    fn widen_geographic_wraps_and_handles_non_finite() {
+        let m = Metric::wgs84();
+        let b = BoundingBox::new(179.0, 0.0, 179.0, 0.0);
+        let w = m.widen(&b, 300_000.0);
+        assert!(w.crosses_antimeridian(), "{w:?}");
+
+        let pole = BoundingBox::new(0.0, 89.5, 0.0, 89.5);
+        let wp = m.widen(&pole, 200_000.0);
+        assert_eq!((wp.min_lng, wp.max_lng), (-180.0, 180.0));
+
+        let nan_w = m.widen(&b, f64::NAN);
+        assert_eq!(nan_w, b);
     }
 }

@@ -145,15 +145,16 @@ impl CoreLoop {
         // hitting the scan's "missing engine -> empty result" branch. See
         // `ensure_columnar_engine_schema` doc comment.
         let engine_preexisted = self.columnar_engines.contains_key(&engine_key);
-        if let Err(e) = self.ensure_columnar_engine_schema(
+        let created_schema = match self.ensure_columnar_engine_schema(
             &engine_key,
             collection,
             bitemporal,
             &ndb_rows[0],
             schema_bytes,
         ) {
-            return self.response_error(task, ErrorCode::from(e));
-        }
+            Ok(schema) => schema,
+            Err(e) => return self.response_error(task, ErrorCode::from(e)),
+        };
         // Track engines THIS transaction newly auto-created before any early
         // error return so rollback/reap drops phantom engines that never
         // received committed state, while flushed or populated committed
@@ -162,7 +163,7 @@ impl CoreLoop {
             self.txn_created_columnar_engines
                 .entry(txn_id)
                 .or_default()
-                .insert(engine_key.clone());
+                .insert(engine_key.clone(), created_schema);
         }
         // The engine holds only committed columns. A staged row also carries
         // each column this transaction added, laid out after them.

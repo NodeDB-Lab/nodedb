@@ -5,13 +5,25 @@ use nodedb_types::QualifiedCollection;
 
 #[test]
 fn with_extra_folds_in_a_pseudo_entry_and_stays_deterministic() {
-    let vs = GatewayVersionSet::from_pairs(vec![("orders".into(), 4)])
-        .with_extra(permission_tree_version_key(7), 2)
-        .with_extra(rls_version_key(7), 9);
+    let vs = GatewayVersionSet::from_pairs(vec![(
+        "orders".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(4),
+    )])
+    .with_extra(permission_tree_version_key(7), 2)
+    .with_extra(rls_version_key(7), 9);
     assert_eq!(vs.len(), 3);
-    assert!(vs.matches(&permission_tree_version_key(7), 2));
-    assert!(vs.matches(&rls_version_key(7), 9));
-    assert!(vs.matches("orders", 4));
+    assert!(vs.matches(
+        &permission_tree_version_key(7),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(2)
+    ));
+    assert!(vs.matches(
+        &rls_version_key(7),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(9)
+    ));
+    assert!(vs.matches(
+        "orders",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(4)
+    ));
 }
 
 /// The plan-cache key is stale the instant the tenant's stamped
@@ -19,10 +31,16 @@ fn with_extra_folds_in_a_pseudo_entry_and_stays_deterministic() {
 /// bumped collection descriptor.
 #[test]
 fn with_extra_pseudo_entry_participates_in_equality() {
-    let a = GatewayVersionSet::from_pairs(vec![("orders".into(), 4)])
-        .with_extra(permission_tree_version_key(7), 1);
-    let b = GatewayVersionSet::from_pairs(vec![("orders".into(), 4)])
-        .with_extra(permission_tree_version_key(7), 2);
+    let a = GatewayVersionSet::from_pairs(vec![(
+        "orders".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(4),
+    )])
+    .with_extra(permission_tree_version_key(7), 1);
+    let b = GatewayVersionSet::from_pairs(vec![(
+        "orders".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(4),
+    )])
+    .with_extra(permission_tree_version_key(7), 2);
     assert_ne!(a, b);
 }
 
@@ -35,9 +53,15 @@ fn from_plan_kv_get() {
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
     });
-    let vs = GatewayVersionSet::from_plan(&plan, |_| Ok(5)).expect("version set");
+    let vs = GatewayVersionSet::from_plan(&plan, |_| {
+        Ok(crate::control::planner::descriptor_set::DescriptorStamp::version_only(5))
+    })
+    .expect("version set");
     assert_eq!(vs.len(), 1);
-    assert!(vs.matches("users", 5));
+    assert!(vs.matches(
+        "users",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(5)
+    ));
 }
 
 #[test]
@@ -64,7 +88,9 @@ fn a_qualified_plan_name_reads_its_real_version() {
     stored.descriptor_version = 4;
     catalog.put_collection(db, &stored).expect("put");
     assert_eq!(
-        collection_version(&catalog, db, 1, "7/orders").expect("v"),
+        collection_version(&catalog, db, 1, "7/orders")
+            .expect("v")
+            .version,
         4
     );
 }
@@ -80,13 +106,17 @@ fn a_lookup_error_is_returned_and_never_reads_as_version_zero() {
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
     });
-    let unreadable = |_: &str| -> crate::Result<u64> {
-        Err(crate::Error::Internal {
-            detail: "catalog read".into(),
-        })
-    };
+    let unreadable =
+        |_: &str| -> crate::Result<crate::control::planner::descriptor_set::DescriptorStamp> {
+            Err(crate::Error::Internal {
+                detail: "catalog read".into(),
+            })
+        };
     assert!(GatewayVersionSet::from_plan(&plan, unreadable).is_err());
-    let stored = GatewayVersionSet::from_pairs(vec![("users".into(), 5)]);
+    let stored = GatewayVersionSet::from_pairs(vec![(
+        "users".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(5),
+    )]);
     assert!(stored.reverify(unreadable).is_err());
 }
 
@@ -99,15 +129,30 @@ fn from_plan_deterministic_order() {
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
     });
-    let vs1 = GatewayVersionSet::from_plan(&plan, |_| Ok(1)).expect("version set");
-    let vs2 = GatewayVersionSet::from_plan(&plan, |_| Ok(1)).expect("version set");
+    let vs1 = GatewayVersionSet::from_plan(&plan, |_| {
+        Ok(crate::control::planner::descriptor_set::DescriptorStamp::version_only(1))
+    })
+    .expect("version set");
+    let vs2 = GatewayVersionSet::from_plan(&plan, |_| {
+        Ok(crate::control::planner::descriptor_set::DescriptorStamp::version_only(1))
+    })
+    .expect("version set");
     assert_eq!(vs1, vs2);
     assert_eq!(vs1.stable_hash(), vs2.stable_hash());
 }
 
 #[test]
 fn contains_collection() {
-    let vs = GatewayVersionSet::from_pairs(vec![("orders".into(), 3), ("users".into(), 7)]);
+    let vs = GatewayVersionSet::from_pairs(vec![
+        (
+            "orders".into(),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(3),
+        ),
+        (
+            "users".into(),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(7),
+        ),
+    ]);
     assert!(vs.contains_collection("orders"));
     assert!(vs.contains_collection("users"));
     assert!(!vs.contains_collection("products"));
@@ -116,8 +161,14 @@ fn contains_collection() {
 #[test]
 fn dedup_on_construction() {
     let vs = GatewayVersionSet::from_pairs(vec![
-        ("a".into(), 1),
-        ("a".into(), 1), // duplicate
+        (
+            "a".into(),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+        ),
+        (
+            "a".into(),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+        ), // duplicate
     ]);
     assert_eq!(vs.len(), 1);
 }

@@ -104,7 +104,7 @@ impl FenceRegistry for CoreLoop {
             .txn_created_columnar_engines
             .get(&txn)
             .into_iter()
-            .flatten()
+            .flat_map(|map| map.keys())
             .map(|(db, _, collection)| (*db, collection.clone()));
         let held = self
             .ts_resolve_holds

@@ -53,7 +53,9 @@ impl SqlCatalog for OriginCatalog {
                         DescriptorKind::Function,
                         f.name.clone(),
                     ),
-                    f.descriptor_version.max(1),
+                    crate::control::planner::descriptor_set::DescriptorStamp::version_only(
+                        f.descriptor_version.max(1),
+                    ),
                 );
             }
         }
@@ -178,8 +180,17 @@ impl SqlCatalog for OriginCatalog {
                 .recorded_versions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            guard.record(descriptor_id.clone(), version);
-            guard.record_unleased(index_descriptor_id, index_epoch);
+            guard.record(
+                descriptor_id.clone(),
+                crate::control::planner::descriptor_set::DescriptorStamp::new(
+                    version,
+                    stored.incarnation,
+                ),
+            );
+            guard.record_unleased(
+                index_descriptor_id,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(index_epoch),
+            );
         }
 
         // Drain observation: if a DDL is currently draining
@@ -356,8 +367,17 @@ impl SqlCatalog for OriginCatalog {
                 .recorded_versions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            guard.record(descriptor_id, stored.descriptor_version.max(1));
-            guard.record_unleased(index_descriptor_id, index_epoch);
+            guard.record(
+                descriptor_id,
+                crate::control::planner::descriptor_set::DescriptorStamp::new(
+                    stored.descriptor_version.max(1),
+                    stored.incarnation,
+                ),
+            );
+            guard.record_unleased(
+                index_descriptor_id,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(index_epoch),
+            );
         }
 
         Some(
@@ -436,7 +456,10 @@ impl SqlCatalog for OriginCatalog {
                     DescriptorKind::Array,
                     entry.name.clone(),
                 ),
-                entry.catalog_version(),
+                crate::control::planner::descriptor_set::DescriptorStamp::new(
+                    entry.catalog_version(),
+                    entry.incarnation,
+                ),
             );
         let schema: ArraySchema = zerompk::from_msgpack(&entry.schema_msgpack).ok()?;
 

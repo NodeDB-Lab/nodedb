@@ -9,7 +9,7 @@
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_batch_async;
-use crate::control::security::catalog::IndexBuildState;
+use crate::control::security::catalog::{IndexBuildState, IndexKind};
 use crate::control::server::shared::session::ddl_effect::SecondaryIndexBuild;
 use crate::control::state::SharedState;
 
@@ -23,18 +23,92 @@ pub(crate) async fn build_secondary_index(
     state: &SharedState,
     build: &SecondaryIndexBuild,
 ) -> Result<(), DdlError> {
-    if !backfill_secondary_index(state, build).await? {
+    if !backfill_or_rollback(state, build).await? {
         return Ok(());
     }
     mark_ready(state, build).await
+}
+
+/// Backfill `build` on every replica, rolling back the `Building` catalog
+/// entries if backfill fails.
+pub(crate) async fn backfill_or_rollback(
+    state: &SharedState,
+    build: &SecondaryIndexBuild,
+) -> Result<bool, DdlError> {
+    match backfill_secondary_index(state, build).await {
+        Ok(ran) => Ok(ran),
+        Err(backfill_err) => {
+            if let Err(rollback_err) = rollback_failed_index_build(state, build).await {
+                crate::diag::index_rollback_failed(
+                    &rollback_err,
+                    build.database_id.as_u64(),
+                    build.tenant_id.as_u64(),
+                    &build.collection,
+                    &build.index_name,
+                );
+                return Err(DdlError {
+                    message: format!(
+                        "{}; catalog rollback also failed: {rollback_err}",
+                        backfill_err.message
+                    ),
+                    ..backfill_err
+                });
+            }
+            Err(backfill_err)
+        }
+    }
+}
+
+/// Atomically remove a `Building` secondary index, its index record, and its
+/// owner entry when backfill fails.
+async fn rollback_failed_index_build(
+    state: &SharedState,
+    build: &SecondaryIndexBuild,
+) -> crate::Result<()> {
+    propose_catalog_batch_async(state, |catalog| {
+        let Some(mut coll) = catalog.get_collection(
+            build.database_id,
+            build.tenant_id.as_u64(),
+            &build.collection,
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(pos) = coll
+            .indexes
+            .iter()
+            .position(|i| i.name == build.index_name && i.state == IndexBuildState::Building)
+        else {
+            return Ok(Vec::new());
+        };
+        coll.indexes.remove(pos);
+        Ok(vec![
+            CatalogEntry::PutCollection(Box::new(coll)),
+            CatalogEntry::DeleteIndexRecord {
+                database_id: build.database_id.as_u64(),
+                tenant_id: build.tenant_id.as_u64(),
+                name: build.index_name.clone(),
+                collection: build.collection.clone(),
+                kind: IndexKind::Secondary,
+            },
+            CatalogEntry::DeleteOwner {
+                object_type: IndexKind::Secondary.owner_object_type().to_string(),
+                database_id: build.database_id.as_u64(),
+                tenant_id: build.tenant_id.as_u64(),
+                object_name: build.index_name.clone(),
+            },
+        ])
+    })
+    .await?;
+    Ok(())
 }
 
 /// Backfill `build` on every replica without flipping the catalog descriptor
 /// to `Ready`. Returns `Ok(true)` if the backfill ran, or `Ok(false)` when the
 /// collection or index no longer exists.
 ///
-/// UNIQUE violations surface as SQLSTATE 23505 and leave the index `Building`,
-/// so a later `DROP INDEX` removes it after the data is fixed.
+/// Backfill failures (including SQLSTATE 23505 UNIQUE violations) are rolled
+/// back by [`backfill_or_rollback`] so no `Building` index remains.
 pub(crate) async fn backfill_secondary_index(
     state: &SharedState,
     build: &SecondaryIndexBuild,

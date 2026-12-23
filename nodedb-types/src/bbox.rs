@@ -155,6 +155,24 @@ impl BoundingBox {
         }
     }
 
+    /// Intersection test in `space`.
+    ///
+    /// Geographic space treats the `±180.0` antimeridian seam as coincident.
+    /// Planar space delegates to [`Self::intersects`].
+    pub fn intersects_in(&self, other: &BoundingBox, space: BboxSpace) -> bool {
+        match space {
+            BboxSpace::Planar => self.intersects(other),
+            BboxSpace::Geographic => {
+                if self.max_lat < other.min_lat || self.min_lat > other.max_lat {
+                    return false;
+                }
+                self.intersects(other)
+                    || (self.min_lng == -180.0 && other.max_lng == 180.0)
+                    || (self.max_lng == 180.0 && other.min_lng == -180.0)
+            }
+        }
+    }
+
     /// Union in geographic space. Same as `union_in(other, BboxSpace::Geographic)`.
     pub fn union(&self, other: &BoundingBox) -> BoundingBox {
         self.union_in(other, BboxSpace::Geographic)
@@ -496,5 +514,15 @@ mod tests {
         let u_tt_gap = wrap_c.union(&wrap_d);
         assert_eq!((u_tt_gap.min_lng, u_tt_gap.max_lng), (100.0, -30.0));
         assert!(u_tt_gap.crosses_antimeridian());
+    }
+
+    #[test]
+    fn intersects_in_treats_antimeridian_seam_as_coincident_only_in_geographic_space() {
+        let east = BoundingBox::new(180.0, -1.0, 180.0, 1.0);
+        let west = BoundingBox::new(-180.0, -1.0, -180.0, 1.0);
+        assert!(east.intersects_in(&west, BboxSpace::Geographic));
+        assert!(west.intersects_in(&east, BboxSpace::Geographic));
+        assert!(!east.intersects_in(&west, BboxSpace::Planar));
+        assert!(!west.intersects_in(&east, BboxSpace::Planar));
     }
 }

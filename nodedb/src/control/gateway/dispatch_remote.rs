@@ -162,9 +162,9 @@ pub(super) async fn dispatch_remote(
     let descriptor_versions: Vec<nodedb_cluster::rpc_codec::DescriptorVersionEntry> = version_set
         .iter()
         .map(
-            |(name, version)| nodedb_cluster::rpc_codec::DescriptorVersionEntry {
+            |(name, stamp)| nodedb_cluster::rpc_codec::DescriptorVersionEntry {
                 collection: name.clone(),
-                version: *version,
+                version: stamp.version,
             },
         )
         .collect();

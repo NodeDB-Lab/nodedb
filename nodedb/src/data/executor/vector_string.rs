@@ -12,75 +12,7 @@
 //! indistinguishable from one that never had it.
 
 use nodedb_types::Value;
-
-/// Parse a vector from the string representations the planner can produce.
-///
-/// Handles:
-/// - `"[0.1, 0.2, 0.3]"` (JSON-style)
-/// - `"ARRAY[0.1, 0.2, 0.3]"` (SQL literal)
-/// - `"ArrayLiteral([Literal(Float(0.9)), Literal(Float(0.1)), ...])"` (sqlparser debug repr)
-///
-/// A bare number (`"7"`) is refused: it would build a dim-1 index and block
-/// every real embedding written after it. Non-finite values (`"nan"`, `"inf"`)
-/// are refused — NaN breaks HNSW ordering.
-pub(crate) fn parse_vector_string(s: &str) -> Option<Vec<f32>> {
-    // Try ARRAY[...] SQL literal format.
-    if nodedb_types::starts_with_ascii_case_insensitive(s, "ARRAY[") {
-        let start = "ARRAY[".len();
-        let end = s.rfind(']')?;
-        if end <= start {
-            return None;
-        }
-        let inner = &s[start..end];
-        return parse_float_list(inner);
-    }
-
-    // Try JSON-style [0.1, 0.2, ...] format. Require both brackets so a bare
-    // number or prose never parses as a dim-1 vector.
-    if s.starts_with('[') && s.ends_with(']') {
-        let inner = &s[1..s.len() - 1];
-        return parse_float_list(inner);
-    }
-
-    // Try sqlparser debug repr: "ArrayLiteral([Literal(Float(0.9)), ...])"
-    if s.starts_with("ArrayLiteral(") {
-        let floats: Vec<f32> = s
-            .split("Float(")
-            .skip(1)
-            .filter_map(|chunk| {
-                let end = chunk.find(')')?;
-                chunk[..end].parse::<f32>().ok()
-            })
-            .collect();
-        if !floats.is_empty() && floats.iter().all(|f| f.is_finite()) {
-            return Some(floats);
-        }
-    }
-
-    None
-}
-
-/// Split a comma-separated float list, rejecting any token that is not a
-/// finite number. A list with one bad token returns `None` wholesale.
-///
-/// Comma is the only separator: no planner output produces a
-/// whitespace-separated vector, and accepting one would widen the grammar
-/// beyond what any caller emits.
-fn parse_float_list(inner: &str) -> Option<Vec<f32>> {
-    let mut floats = Vec::new();
-    for tok in inner.split(',') {
-        let tok = tok.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        let f: f32 = tok.parse().ok()?;
-        if !f.is_finite() {
-            return None;
-        }
-        floats.push(f);
-    }
-    Some(floats)
-}
+pub(crate) use nodedb_types::vector_text::parse_vector_string;
 
 /// A field value that is not a usable vector: the caller's data error,
 /// SQLSTATE `22000`, naming the collection and field.

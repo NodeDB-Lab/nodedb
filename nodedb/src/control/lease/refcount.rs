@@ -183,6 +183,11 @@ impl Drop for RefcountReservation {
 pub struct QueryLeaseScope {
     /// Exact descriptor-version refcounts this query holds.
     descriptor_versions: Vec<(DescriptorId, u64)>,
+    /// Exact `(version, incarnation)` stamps held by this query.
+    descriptor_stamps: Vec<(
+        DescriptorId,
+        crate::control::planner::descriptor_set::DescriptorStamp,
+    )>,
     /// Gives the holds back on drop, independently of the process-wide state.
     release: Option<HoldRelease>,
     /// This query's entry in the node's holder table, which lets a lost
@@ -197,6 +202,7 @@ impl QueryLeaseScope {
     pub fn empty() -> Self {
         Self {
             descriptor_versions: Vec::new(),
+            descriptor_stamps: Vec::new(),
             release: None,
             holder: None,
         }
@@ -219,11 +225,32 @@ impl QueryLeaseScope {
             &descriptor_versions,
             crate::control::server::shared::session::hold_owner::current(),
         )?;
+        let descriptor_stamps = descriptor_versions
+            .iter()
+            .map(|(id, v)| {
+                (
+                    id.clone(),
+                    crate::control::planner::descriptor_set::DescriptorStamp::version_only(*v),
+                )
+            })
+            .collect();
         Ok(Self {
             descriptor_versions,
+            descriptor_stamps,
             release: Some(HoldRelease::for_state(shared)),
             holder: Some((holders, ticket)),
         })
+    }
+
+    pub(crate) fn with_stamps(
+        mut self,
+        stamps: Vec<(
+            DescriptorId,
+            crate::control::planner::descriptor_set::DescriptorStamp,
+        )>,
+    ) -> Self {
+        self.descriptor_stamps = stamps;
+        self
     }
 
     /// The retryable error if this node lost a lease the scope holds.
@@ -261,6 +288,15 @@ impl QueryLeaseScope {
     /// replay a plan later re-compare these pairs against the catalog.
     pub fn descriptor_versions(&self) -> &[(DescriptorId, u64)] {
         &self.descriptor_versions
+    }
+
+    pub fn descriptor_stamps(
+        &self,
+    ) -> &[(
+        DescriptorId,
+        crate::control::planner::descriptor_set::DescriptorStamp,
+    )] {
+        &self.descriptor_stamps
     }
 
     /// Number of descriptors held in this scope.

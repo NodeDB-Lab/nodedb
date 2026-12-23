@@ -46,6 +46,7 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
             catalog,
             database_id,
             temporal.system_time.is_all_versions(),
+            false,
         )
         .map(Some);
     }
@@ -121,7 +122,7 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
                 catalog,
                 database_id,
             )?,
-            ..schema_from_star_sides(&star, ColumnTypes::join(&types), &sides)
+            ..schema_from_star_sides(&star, ColumnTypes::join(&types), &sides, false)
         }));
     }
     if let SqlPlan::LateralTopK(LateralTopKPlan {
@@ -151,6 +152,7 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
             &star,
             ColumnTypes::single(&HashMap::new()),
             &sides,
+            false,
         )));
     }
     if let SqlPlan::LateralLoop(LateralLoopPlan {
@@ -176,6 +178,7 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
             &star,
             ColumnTypes::single(&HashMap::new()),
             &sides,
+            false,
         )));
     }
     Ok(None)
@@ -188,7 +191,7 @@ pub(super) fn collection_star<C: SqlCatalog + ?Sized>(
     catalog: &C,
     database_id: nodedb_types::DatabaseId,
 ) -> Result<OutputSchema, SqlError> {
-    collection_star_for_scope(collection, projection, catalog, database_id, false)
+    collection_star_for_scope(collection, projection, catalog, database_id, false, false)
 }
 
 /// The schema a star over `collection` announces, appending audit columns when
@@ -199,6 +202,7 @@ pub(super) fn collection_star_for_scope<C: SqlCatalog + ?Sized>(
     catalog: &C,
     database_id: nodedb_types::DatabaseId,
     all_versions: bool,
+    emits_computed_aliases: bool,
 ) -> Result<OutputSchema, SqlError> {
     let types = column_types_for(catalog, database_id, collection)?;
     let side = StarSide::for_collection_scope(catalog, database_id, collection, all_versions)?;
@@ -208,6 +212,7 @@ pub(super) fn collection_star_for_scope<C: SqlCatalog + ?Sized>(
             projection,
             ColumnTypes::single(&types),
             std::slice::from_ref(&side),
+            emits_computed_aliases,
         )
     })
 }

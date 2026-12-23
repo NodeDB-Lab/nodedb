@@ -170,7 +170,9 @@ pub fn table_constraints(
         }
 
         for index in &coll.indexes {
-            if !index.unique {
+            if !index.unique
+                || index.state != crate::control::security::catalog::IndexBuildState::Ready
+            {
                 continue;
             }
             rows.push(constraint_row(

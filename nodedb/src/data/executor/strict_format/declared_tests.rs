@@ -141,3 +141,21 @@ fn doc_rewrites_declared_fields_in_place() {
         "{err:?}"
     );
 }
+
+#[test]
+fn declared_vector_coerces_text_and_array_to_float_array() {
+    let col = column("VECTOR(2)");
+    assert_eq!(
+        coerce_declared(&Value::String("[1.0, 2.0]".into()), &col).expect("vector text"),
+        Value::Array(vec![Value::Float(1.0), Value::Float(2.0)])
+    );
+    assert_eq!(
+        coerce_declared(
+            &Value::Array(vec![Value::Integer(1), Value::Float(2.5)]),
+            &col
+        )
+        .expect("vector array"),
+        Value::Array(vec![Value::Float(1.0), Value::Float(2.5)])
+    );
+    assert!(coerce_declared(&Value::String("[1.0, 2.0, 3.0]".into()), &col).is_err());
+}

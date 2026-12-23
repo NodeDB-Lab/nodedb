@@ -39,7 +39,11 @@ use crate::control::server::response_shape::types::DdlColType;
 ///
 /// `Projection::Star` / `Projection::QualifiedStar` have no single concrete
 /// column and return `None`; the caller sets `is_star` instead.
-pub(super) fn projection_to_column(p: &Projection, types: ColumnTypes<'_>) -> Option<OutputColumn> {
+pub(super) fn projection_to_column(
+    p: &Projection,
+    types: ColumnTypes<'_>,
+    emits_computed_aliases: bool,
+) -> Option<OutputColumn> {
     match p {
         Projection::Column(qname) => {
             let display_name = qname
@@ -55,19 +59,20 @@ pub(super) fn projection_to_column(p: &Projection, types: ColumnTypes<'_>) -> Op
             })
         }
         Projection::Computed { expr, alias } => {
-            // For an aliased column reference (`o.id AS oid`) the Data Plane
-            // keys the value by the underlying column, not the alias — so the
-            // lookup_key must be the qualified expression (matching the join
-            // executor's prefixed keys) while the alias is only the display
-            // name. A genuine computed expression (`price * qty AS total`) is
-            // emitted by the executor under its alias, so that stays the key.
-            let lookup_key = match expr {
-                SqlExpr::Column {
-                    table: Some(t),
-                    name,
-                } => format!("{t}.{name}"),
-                SqlExpr::Column { table: None, name } => name.clone(),
-                _ => alias.clone(),
+            // Scan paths that run `extract_computed_columns` emit aliased
+            // columns under their `alias`; `PointGet` / `Join` / star-expanded
+            // paths key by the underlying column.
+            let lookup_key = if emits_computed_aliases {
+                alias.clone()
+            } else {
+                match expr {
+                    SqlExpr::Column {
+                        table: Some(t),
+                        name,
+                    } => format!("{t}.{name}"),
+                    SqlExpr::Column { table: None, name } => name.clone(),
+                    _ => alias.clone(),
+                }
             };
             // Beside a star the alias is an internal row key. The column
             // shows the alias inside it.
@@ -409,6 +414,7 @@ pub(super) fn schema_from_star_sides(
     projection: &[Projection],
     types: ColumnTypes<'_>,
     sides: &[StarSide],
+    emits_computed_aliases: bool,
 ) -> OutputSchema {
     let mut columns = Vec::with_capacity(projection.len());
     let mut cp_computed = Vec::new();
@@ -424,20 +430,27 @@ pub(super) fn schema_from_star_sides(
                     expr: super::super::expr::sql_expr_to_bridge_expr(expr),
                 });
                 star.computed_keys.push(alias.clone());
-                columns.extend(projection_to_column(p, types));
+                columns.extend(projection_to_column(p, types, emits_computed_aliases));
                 continue;
             }
-            // A renamed column reads its source key. Any other computed
-            // entry writes its value under its alias.
+            // A renamed column reads its source key when the Data Plane skips
+            // evaluating it (beside a star or on duplicate output aliases).
+            // Any other computed entry writes its value under its alias.
             Projection::Computed { expr, alias } => {
-                if !matches!(expr, SqlExpr::Column { .. }) {
+                let is_col = matches!(expr, SqlExpr::Column { .. });
+                if !is_col {
                     star.computed_keys.push(alias.clone());
                 }
-                columns.extend(projection_to_column(p, types));
+                let emits_this_alias = emits_computed_aliases
+                    && (!is_col
+                        || !super::super::aggregate::collides_output_alias(
+                            projection, alias, false,
+                        ));
+                columns.extend(projection_to_column(p, types, emits_this_alias));
                 continue;
             }
             Projection::Column(_) => {
-                columns.extend(projection_to_column(p, types));
+                columns.extend(projection_to_column(p, types, emits_computed_aliases));
                 continue;
             }
         };

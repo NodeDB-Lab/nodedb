@@ -184,6 +184,57 @@ pub fn param_from_json_text(text: &str) -> Result<ParamValue, String> {
     json_param(&value)
 }
 
+pub(crate) fn sql_value_from_json_text(text: &str) -> Result<crate::types::SqlValue, String> {
+    let value: sonic_rs::Value = sonic_rs::Deserializer::from_str(text)
+        .use_rawnumber()
+        .deserialize()
+        .map_err(|e| format!("invalid JSON: {e}"))?;
+    json_sql_value(&value)
+}
+
+fn json_sql_value(value: &sonic_rs::Value) -> Result<crate::types::SqlValue, String> {
+    use crate::types::SqlValue;
+    Ok(match value.get_type() {
+        JsonType::Null => SqlValue::Null,
+        JsonType::Boolean => SqlValue::Bool(value.as_bool().unwrap_or_default()),
+        JsonType::String => SqlValue::String(value.as_str().unwrap_or_default().to_owned()),
+        JsonType::Number => {
+            let raw = value
+                .as_raw_number()
+                .ok_or_else(|| "a JSON number has no text".to_owned())?;
+            match json_number(raw.as_str())? {
+                ParamValue::Int64(n) => SqlValue::Int(n),
+                ParamValue::Float64(f) => SqlValue::Float(f),
+                ParamValue::Decimal(d) => SqlValue::Decimal(d),
+                _ => return Err("unexpected JSON number".to_owned()),
+            }
+        }
+        JsonType::Array => SqlValue::Array(
+            value
+                .as_array()
+                .map(|items| items.iter().map(json_sql_value).collect::<Result<_, _>>())
+                .transpose()?
+                .unwrap_or_default(),
+        ),
+        JsonType::Object => {
+            let mut fields: Vec<(String, SqlValue)> = Vec::new();
+            if let Some(obj) = value.as_object() {
+                let mut seen: HashMap<String, usize> = HashMap::with_capacity(obj.len());
+                for (k, v) in obj.iter() {
+                    let val = json_sql_value(v)?;
+                    if let Some(&idx) = seen.get(k) {
+                        fields[idx].1 = val;
+                    } else {
+                        seen.insert(k.to_owned(), fields.len());
+                        fields.push((k.to_owned(), val));
+                    }
+                }
+            }
+            SqlValue::Object(fields)
+        }
+    })
+}
+
 fn json_param(value: &sonic_rs::Value) -> Result<ParamValue, String> {
     Ok(match value.get_type() {
         JsonType::Null => ParamValue::Null,

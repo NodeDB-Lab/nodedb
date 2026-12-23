@@ -239,7 +239,11 @@ impl PlanCache {
     /// version other than `new_version`. Also removes the corresponding
     /// version-set side-cache entries so the next `execute_sql` call re-plans
     /// against the new descriptor rather than hitting a stale two-phase lookup.
-    pub fn invalidate_descriptor(&self, name: &str, new_version: u64) {
+    pub fn invalidate_descriptor(
+        &self,
+        name: &str,
+        new_stamp: crate::control::planner::descriptor_set::DescriptorStamp,
+    ) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
 
         // Collect SQL keys whose stored version set references the changed
@@ -247,7 +251,7 @@ impl PlanCache {
         let stale_sql_keys: Vec<SqlKey> = inner
             .version_set_index
             .iter()
-            .filter(|(_, vs)| vs.contains_collection(name) && !vs.matches(name, new_version))
+            .filter(|(_, vs)| vs.contains_collection(name) && !vs.matches(name, new_stamp))
             .map(|(k, _)| k.clone())
             .collect();
         for sk in &stale_sql_keys {
@@ -259,8 +263,8 @@ impl PlanCache {
             if !e.key.version_set.contains_collection(name) {
                 return true;
             }
-            // Keep entries whose version is already current.
-            e.key.version_set.matches(name, new_version)
+            // Keep entries whose stamp is already current.
+            e.key.version_set.matches(name, new_stamp)
         });
     }
 

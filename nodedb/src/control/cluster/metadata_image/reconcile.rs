@@ -364,17 +364,37 @@ fn invalidate_plans(shared: &SharedState, before: &Inventory, after: &Inventory)
         return;
     };
     for (key, old) in &before.collections {
-        let version = after
-            .collections
-            .get(key)
-            .map_or(u64::MAX, |new| new.descriptor_version);
-        if version != old.descriptor_version {
-            invalidator.invalidate(&key.2, version);
+        match after.collections.get(key) {
+            Some(new) => {
+                if (new.descriptor_version, new.incarnation)
+                    != (old.descriptor_version, old.incarnation)
+                {
+                    invalidator.invalidate(
+                        &key.2,
+                        crate::control::planner::descriptor_set::DescriptorStamp::new(
+                            new.descriptor_version.max(1),
+                            new.incarnation,
+                        ),
+                    );
+                }
+            }
+            None => {
+                invalidator.invalidate(
+                    &key.2,
+                    crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+                );
+            }
         }
     }
     for (key, new) in &after.collections {
         if !before.collections.contains_key(key) {
-            invalidator.invalidate(&key.2, new.descriptor_version);
+            invalidator.invalidate(
+                &key.2,
+                crate::control::planner::descriptor_set::DescriptorStamp::new(
+                    new.descriptor_version.max(1),
+                    new.incarnation,
+                ),
+            );
         }
     }
 }

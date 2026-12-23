@@ -26,7 +26,10 @@ fn key_for(sql: &str, col: &str, version: u64) -> PlanCacheKey {
         placeholder_types_hash: 0,
         rls_policy_version: 0,
         role_set_hash: 0,
-        version_set: GatewayVersionSet::from_pairs(vec![(col.into(), version)]),
+        version_set: GatewayVersionSet::from_pairs(vec![(
+            col.into(),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(version),
+        )]),
     }
 }
 
@@ -42,7 +45,10 @@ fn invalidate_drops_stale_entries_only() {
     cache.insert(k_orders_v5.clone(), kv_plan());
     assert_eq!(cache.len(), 2);
 
-    invalidator.invalidate("users", 2);
+    invalidator.invalidate(
+        "users",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(2),
+    );
 
     // users entry at version=1 is gone; orders entry is intact.
     assert_eq!(cache.len(), 1);
@@ -56,5 +62,8 @@ fn invalidate_noop_when_cache_dropped() {
     let invalidator = PlanCacheInvalidator::new(&cache);
     drop(cache);
     // Should not panic.
-    invalidator.invalidate("any_collection", 99);
+    invalidator.invalidate(
+        "any_collection",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(99),
+    );
 }

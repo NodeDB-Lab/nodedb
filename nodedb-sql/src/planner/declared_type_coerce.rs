@@ -281,13 +281,13 @@ fn coerce_value_inner(
         }
         SqlDataType::Decimal(Some(typmod)) => coerce_to_decimal(column, value, *typmod),
         SqlDataType::Vector(dim) => coerce_to_vector(column, value, *dim, describing),
+        SqlDataType::Bytes => coerce_to_bytes(column, value),
+        SqlDataType::Json => coerce_to_json(value),
         SqlDataType::String => Ok(coerce_to_text(value)),
         SqlDataType::Bool
-        | SqlDataType::Bytes
         | SqlDataType::Decimal(None)
         | SqlDataType::Uuid
         | SqlDataType::Geometry
-        | SqlDataType::Json
         | SqlDataType::Unknown => Ok(value),
     }
 }
@@ -493,6 +493,29 @@ fn invalid_text(type_name: &'static str, text: String) -> SqlError {
 fn not_representable(column: &str, value: &str, declared: &str) -> SqlError {
     SqlError::TypeMismatch {
         detail: format!("column '{column}': '{value}' is not representable as {declared}"),
+    }
+}
+
+fn coerce_to_bytes(column: &str, value: SqlValue) -> Result<SqlValue> {
+    match value {
+        SqlValue::Bytes(_) | SqlValue::Null => Ok(value),
+        SqlValue::String(s) if s.starts_with("\\x") || s.starts_with("\\X") => {
+            nodedb_types::bytea_text::parse_bytea_text(&s)
+                .map(SqlValue::Bytes)
+                .ok_or_else(|| invalid_text("bytea", s))
+        }
+        // Preserve non-hex strings (such as base64 literals) so engine-level
+        // coercion (`strict_format::coerce`) keeps its base64/raw-byte contract.
+        SqlValue::String(s) => Ok(SqlValue::String(s)),
+        other => Err(not_representable(column, &format!("{other:?}"), "BYTEA")),
+    }
+}
+
+fn coerce_to_json(value: SqlValue) -> Result<SqlValue> {
+    match value {
+        SqlValue::String(s) => crate::params_composite::sql_value_from_json_text(&s)
+            .map_err(|_| invalid_text("json", s)),
+        other => Ok(other),
     }
 }
 
@@ -1250,5 +1273,35 @@ mod tests {
             coerced(&columns, "uid", SqlValue::Uuid(uuid.into())).expect("uuid stays"),
             SqlValue::Uuid(uuid.into())
         );
+    }
+
+    #[test]
+    fn bytea_and_json_text_literals_coerce_at_plan_time() {
+        let columns = [
+            column("b", SqlDataType::Bytes),
+            column("j", SqlDataType::Json),
+        ];
+        assert_eq!(
+            coerced(&columns, "b", SqlValue::String("\\x6162".into())).expect("bytea hex"),
+            SqlValue::Bytes(vec![0x61, 0x62])
+        );
+        assert!(matches!(
+            coerced(&columns, "b", SqlValue::String("\\xzz".into())),
+            Err(SqlError::InvalidTextRepresentation {
+                type_name: "bytea",
+                ..
+            })
+        ));
+        assert_eq!(
+            coerced(&columns, "j", SqlValue::String("\"hello\"".into())).expect("json scalar"),
+            SqlValue::String("hello".into())
+        );
+        assert!(matches!(
+            coerced(&columns, "j", SqlValue::String("{bad".into())),
+            Err(SqlError::InvalidTextRepresentation {
+                type_name: "json",
+                ..
+            })
+        ));
     }
 }

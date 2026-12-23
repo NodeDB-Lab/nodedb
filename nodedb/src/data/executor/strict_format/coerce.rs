@@ -175,6 +175,11 @@ fn coerce_to_type(val: &Value, col_type: &ColumnType, col_name: &str) -> crate::
         },
         ColumnType::Bytes => match val {
             Value::Bytes(_) => Ok(val.clone()),
+            Value::String(s) if s.starts_with("\\x") || s.starts_with("\\X") => {
+                nodedb_types::bytea_text::parse_bytea_text(s)
+                    .map(Value::Bytes)
+                    .ok_or_else(|| invalid_text(col_name, s, "BYTEA"))
+            }
             Value::String(s) => {
                 let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s)
                     .or_else(|_| {

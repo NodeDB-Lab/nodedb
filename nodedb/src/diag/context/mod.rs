@@ -22,6 +22,7 @@ mod data_plane;
 mod event_image;
 mod held_entry;
 mod index_rebuild;
+mod index_rollback;
 mod ingest;
 mod install_fence;
 mod kv_expiry;
@@ -82,6 +83,7 @@ pub(in crate::diag) use held_entry::{ApplyPanicked, HeldEntryDebtNotRecorded, Re
 pub(in crate::diag) use index_rebuild::{
     DocIndexStepDeferred, IndexRebuildNotInstalled, TextIndexStepOwed,
 };
+pub(in crate::diag) use index_rollback::IndexRollbackFailed;
 pub use ingest::IlpFlushOutcome;
 pub(in crate::diag) use ingest::{CatchupRecordMisnamed, IlpAcceptedLinesDropped};
 pub(in crate::diag) use install_fence::{StoredCollectionNameMalformed, StreamKeyUndeclared};

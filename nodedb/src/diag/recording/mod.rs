@@ -23,6 +23,7 @@ mod data_plane;
 mod event_image;
 mod held_entry;
 mod index_rebuild;
+mod index_rollback;
 mod ingest;
 mod install_fence;
 mod kv_expiry;
@@ -78,6 +79,7 @@ pub use index_rebuild::{
     DocIndexStepTarget, IndexRebuildTarget, TextIndexStepTarget, doc_index_step_deferred,
     index_rebuild_not_installed, text_index_step_owed,
 };
+pub use index_rollback::index_rollback_failed;
 pub use ingest::{
     ilp_invalid_utf8_drop, ilp_killed_session_lines_refused, ilp_line_read_drop,
     wal_catchup_record_misnamed,

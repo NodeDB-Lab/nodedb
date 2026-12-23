@@ -36,7 +36,7 @@ pub(super) fn check_buffered_descriptors(
             detail: revoked.to_string(),
         });
     }
-    let holds = sessions.tx_descriptor_versions(session_id);
+    let holds = sessions.tx_descriptor_stamps(session_id);
     check_descriptor_holds(catalog, &holds)
         .err()
         .map(|error| AbortReason::SchemaChanged {

@@ -40,13 +40,18 @@ impl PlanCacheInvalidator {
     /// version other than `new_version`.
     ///
     /// No-op if the plan cache has been dropped.
-    pub fn invalidate(&self, name: &str, new_version: u64) {
+    pub fn invalidate(
+        &self,
+        name: &str,
+        new_stamp: crate::control::planner::descriptor_set::DescriptorStamp,
+    ) {
         if let Some(cache) = self.cache.upgrade() {
             debug!(
                 collection = name,
-                new_version, "gateway plan cache: invalidating entries for descriptor"
+                new_version = new_stamp.version,
+                "gateway plan cache: invalidating entries for descriptor"
             );
-            cache.invalidate_descriptor(name, new_version);
+            cache.invalidate_descriptor(name, new_stamp);
         }
     }
 

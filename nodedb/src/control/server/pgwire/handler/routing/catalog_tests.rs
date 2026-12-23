@@ -1,7 +1,9 @@
 use super::*;
 use crate::control::catalog_entry::apply;
 use crate::control::catalog_entry::entry::CatalogEntry;
-use crate::control::planner::descriptor_set::{DescriptorVersionSet, PolicyVersions};
+use crate::control::planner::descriptor_set::{
+    DescriptorStamp, DescriptorVersionSet, PolicyVersions,
+};
 use crate::control::security::catalog::{
     IndexKind, IndexRecordState, StoredCollection, StoredIndexRecord,
 };
@@ -36,18 +38,33 @@ fn plan_cache_invalidates_on_create_and_drop_vector_index_apply() {
     let idx_id = DescriptorId::new(db.as_u64(), tenant, DescriptorKind::Index, coll_name);
 
     let mut versions = DescriptorVersionSet::new();
-    versions.record(coll_id, 1);
+    let coll_stamp = current_descriptor_version(&state, tenant, db, &coll_id)
+        .expect("collection descriptor stamp");
+    versions.record(coll_id.clone(), coll_stamp);
     versions.record_unleased(
         idx_id.clone(),
-        catalog.collection_index_epoch(db.as_u64(), tenant, coll_name),
+        DescriptorStamp::version_only(catalog.collection_index_epoch(
+            db.as_u64(),
+            tenant,
+            coll_name,
+        )),
     );
 
     let mut cache = PlanCache::new(16);
     let sql = "SELECT * FROM docs";
-    cache.put(sql, Vec::new(), versions, OutputSchema::default());
+    cache.put(
+        db,
+        nodedb_types::TenantId::new(tenant),
+        sql,
+        Vec::new(),
+        versions,
+        OutputSchema::default(),
+    );
     assert!(
         cache
             .get(
+                db,
+                nodedb_types::TenantId::new(tenant),
                 sql,
                 |id| current_descriptor_version(&state, tenant, db, id),
                 PolicyVersions::default(),
@@ -94,6 +111,8 @@ fn plan_cache_invalidates_on_create_and_drop_vector_index_apply() {
     assert!(
         cache
             .get(
+                db,
+                nodedb_types::TenantId::new(tenant),
                 sql,
                 |id| current_descriptor_version(&state, tenant, db, id),
                 PolicyVersions::default(),
@@ -103,18 +122,30 @@ fn plan_cache_invalidates_on_create_and_drop_vector_index_apply() {
 
     // Re-populate cache at the new epoch, then apply DROP VECTOR INDEX.
     let mut versions2 = DescriptorVersionSet::new();
-    versions2.record(
-        DescriptorId::new(db.as_u64(), tenant, DescriptorKind::Collection, coll_name),
-        1,
-    );
+    let coll_stamp2 = current_descriptor_version(&state, tenant, db, &coll_id)
+        .expect("collection descriptor stamp");
+    versions2.record(coll_id, coll_stamp2);
     versions2.record_unleased(
         idx_id,
-        catalog.collection_index_epoch(db.as_u64(), tenant, coll_name),
+        DescriptorStamp::version_only(catalog.collection_index_epoch(
+            db.as_u64(),
+            tenant,
+            coll_name,
+        )),
     );
-    cache.put(sql, Vec::new(), versions2, OutputSchema::default());
+    cache.put(
+        db,
+        nodedb_types::TenantId::new(tenant),
+        sql,
+        Vec::new(),
+        versions2,
+        OutputSchema::default(),
+    );
     assert!(
         cache
             .get(
+                db,
+                nodedb_types::TenantId::new(tenant),
                 sql,
                 |id| current_descriptor_version(&state, tenant, db, id),
                 PolicyVersions::default(),
@@ -148,6 +179,8 @@ fn plan_cache_invalidates_on_create_and_drop_vector_index_apply() {
     assert!(
         cache
             .get(
+                db,
+                nodedb_types::TenantId::new(tenant),
                 sql,
                 |id| current_descriptor_version(&state, tenant, db, id),
                 PolicyVersions::default(),

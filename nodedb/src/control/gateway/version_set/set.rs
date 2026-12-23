@@ -10,11 +10,12 @@ use nodedb_physical::physical_plan::PhysicalPlan;
 use nodedb_types::{CollectionKey, DatabaseId};
 
 use super::plan_keys::touched_collections;
+use crate::control::planner::descriptor_set::DescriptorStamp;
 use crate::control::security::catalog::SystemCatalog;
 
 /// Sort `pairs` by collection name and drop duplicate names (last write
 /// wins), the invariant every constructor of [`GatewayVersionSet`] keeps.
-fn sorted_deduped(mut pairs: Vec<(String, u64)>) -> Vec<(String, u64)> {
+fn sorted_deduped(mut pairs: Vec<(String, DescriptorStamp)>) -> Vec<(String, DescriptorStamp)> {
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     pairs.dedup_by(|a, b| a.0 == b.0);
     pairs
@@ -47,24 +48,27 @@ pub fn collection_version(
     database_id: DatabaseId,
     tenant_id: u64,
     plan_name: &str,
-) -> crate::Result<u64> {
+) -> crate::Result<DescriptorStamp> {
     let (owner, name) = catalog_name(database_id, plan_name)?;
-    Ok(catalog
-        .get_collection(owner, tenant_id, name)?
-        .map_or(0, |collection| collection.descriptor_version.max(1)))
+    Ok(catalog.get_collection(owner, tenant_id, name)?.map_or(
+        DescriptorStamp::version_only(0),
+        |collection| {
+            DescriptorStamp::new(collection.descriptor_version.max(1), collection.incarnation)
+        },
+    ))
 }
 
-/// Deterministic ordered set of `(collection_name, descriptor_version)` pairs.
+/// Deterministic ordered set of `(collection_name, descriptor_stamp)` pairs.
 ///
 /// - Sorted by `collection_name` for stable equality comparisons.
 /// - Duplicate names are de-duped (last write wins — within a single plan
-///   the version is stable, so duplicates carry the same version).
+///   the stamp is stable, so duplicates carry the same stamp).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct GatewayVersionSet(Vec<(String, u64)>);
+pub struct GatewayVersionSet(Vec<(String, DescriptorStamp)>);
 
 impl GatewayVersionSet {
-    /// Construct from explicit (name, version) pairs.
-    pub fn from_pairs(pairs: Vec<(String, u64)>) -> Self {
+    /// Construct from explicit (name, stamp) pairs.
+    pub fn from_pairs(pairs: Vec<(String, DescriptorStamp)>) -> Self {
         Self(sorted_deduped(pairs))
     }
 
@@ -72,7 +76,7 @@ impl GatewayVersionSet {
     /// re-deduping. Used to add the permission-tree / RLS pseudo-entries
     /// alongside the real collection entries `from_plan` already collected.
     pub fn with_extra(mut self, name: String, version: u64) -> Self {
-        self.0.push((name, version));
+        self.0.push((name, DescriptorStamp::version_only(version)));
         Self(sorted_deduped(self.0))
     }
 
@@ -85,12 +89,15 @@ impl GatewayVersionSet {
     /// current descriptor version, 0 if the collection does not exist. A
     /// lookup error returns here, so a failed read never reads as a missing
     /// collection.
-    pub fn reverify(&self, version_fn: impl Fn(&str) -> crate::Result<u64>) -> crate::Result<Self> {
+    pub fn reverify(
+        &self,
+        version_fn: impl Fn(&str) -> crate::Result<DescriptorStamp>,
+    ) -> crate::Result<Self> {
         let pairs = self
             .0
             .iter()
             .map(|(name, _)| Ok((name.clone(), version_fn(name)?)))
-            .collect::<crate::Result<Vec<(String, u64)>>>()?;
+            .collect::<crate::Result<Vec<(String, DescriptorStamp)>>>()?;
         Ok(Self::from_pairs(pairs))
     }
 
@@ -102,33 +109,33 @@ impl GatewayVersionSet {
     /// returns here, so a failed read never reads as a missing collection.
     pub fn from_plan(
         plan: &PhysicalPlan,
-        version_fn: impl Fn(&str) -> crate::Result<u64>,
+        version_fn: impl Fn(&str) -> crate::Result<DescriptorStamp>,
     ) -> crate::Result<Self> {
         let pairs = touched_collections(plan)
             .into_iter()
             .map(|name| {
-                let version = version_fn(&name)?;
-                Ok((name, version))
+                let stamp = version_fn(&name)?;
+                Ok((name, stamp))
             })
-            .collect::<crate::Result<Vec<(String, u64)>>>()?;
+            .collect::<crate::Result<Vec<(String, DescriptorStamp)>>>()?;
         Ok(Self(sorted_deduped(pairs)))
     }
 
-    /// Iterate over `(collection, version)` pairs.
-    pub fn iter(&self) -> impl Iterator<Item = &(String, u64)> {
+    /// Iterate over `(collection, stamp)` pairs.
+    pub fn iter(&self) -> impl Iterator<Item = &(String, DescriptorStamp)> {
         self.0.iter()
     }
 
-    /// Returns `true` if the set mentions `name` at any version.
+    /// Returns `true` if the set mentions `name` at any stamp.
     pub fn contains_collection(&self, name: &str) -> bool {
         self.0.iter().any(|(n, _)| n == name)
     }
 
-    /// Returns `true` if the set mentions `name` at exactly `version`.
-    pub fn matches(&self, name: &str, version: u64) -> bool {
+    /// Returns `true` if the set mentions `name` at exactly `stamp`.
+    pub fn matches(&self, name: &str, stamp: DescriptorStamp) -> bool {
         self.0
             .iter()
-            .any(|(n, v)| n.as_str() == name && *v == version)
+            .any(|(n, s)| n.as_str() == name && *s == stamp)
     }
 
     /// Stable u64 hash of this set, used as part of `PlanCacheKey`.

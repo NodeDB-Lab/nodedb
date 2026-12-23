@@ -120,7 +120,10 @@ async fn long_running_query_is_cancelled_when_its_lease_is_released() {
     let state = Arc::clone(&cluster.state);
     let descriptor = id("orders");
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(
+        descriptor.clone(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    );
     let scope = state
         .acquire_plan_lease_scope(&versions)
         .await
@@ -203,7 +206,10 @@ async fn revoked_scope_fails_boundary_checks_and_guards() {
     let state = Arc::clone(&cluster.state);
     let descriptor = id("orders");
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(
+        descriptor.clone(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    );
     let scope = state
         .acquire_plan_lease_scope(&versions)
         .await

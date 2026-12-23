@@ -150,7 +150,7 @@ fn rollback_drops_the_empty_txn_created_columnar_engine() {
     assert!(
         core.txn_created_columnar_engines
             .get(&txn_id)
-            .is_some_and(|s| s.contains(&key)),
+            .is_some_and(|s| s.contains_key(&key)),
         "the newly-created engine must be tracked for this txn"
     );
     assert!(
@@ -189,7 +189,7 @@ fn rollback_hands_the_empty_engine_to_another_open_txn_that_staged_into_it() {
         !core
             .txn_created_columnar_engines
             .get(&heir)
-            .is_some_and(|s| s.contains(&key)),
+            .is_some_and(|s| s.contains_key(&key)),
         "only the first txn created the engine"
     );
 
@@ -202,7 +202,7 @@ fn rollback_hands_the_empty_engine_to_another_open_txn_that_staged_into_it() {
     assert!(
         core.txn_created_columnar_engines
             .get(&heir)
-            .is_some_and(|s| s.contains(&key)),
+            .is_some_and(|s| s.contains_key(&key)),
         "the heir takes over the cleanup of the engine"
     );
     assert!(!core.txn_created_columnar_engines.contains_key(&creator));
@@ -296,7 +296,7 @@ fn drop_does_not_touch_a_preexisting_engine_staged_into() {
         !core
             .txn_created_columnar_engines
             .get(&txn2)
-            .is_some_and(|s| s.contains(&key)),
+            .is_some_and(|s| s.contains_key(&key)),
         "a pre-existing engine must NOT be tracked as txn-created"
     );
 

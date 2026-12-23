@@ -110,7 +110,11 @@ impl SharedState {
                 return Err(error);
             }
         }
-        admission.into_scope().await
+        let stamps = version_set
+            .iter_stamps()
+            .map(|(id, stamp)| (id.clone(), stamp))
+            .collect();
+        admission.into_scope(stamps).await
     }
 
     /// Look up a single lease by `(descriptor_id, this_node_id)`,

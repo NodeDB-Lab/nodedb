@@ -43,6 +43,7 @@ pub(super) fn tail_schema(projection: &[Projection], body: OutputSchema) -> Outp
         projection,
         ColumnTypes::new(&types, strict),
         std::slice::from_ref(&side),
+        false,
     );
     if let Some(reach) = body_star {
         for span in &mut schema.star.spans {

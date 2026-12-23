@@ -5,13 +5,17 @@ fn id(name: &str) -> DescriptorId {
     DescriptorId::new(0, 1, DescriptorKind::Collection, name.to_string())
 }
 
+fn s(v: u64) -> DescriptorStamp {
+    DescriptorStamp::version_only(v)
+}
+
 #[test]
 fn record_sorts_and_dedupes() {
     let mut set = DescriptorVersionSet::new();
-    set.record(id("b"), 2);
-    set.record(id("a"), 1);
-    set.record(id("c"), 3);
-    set.record(id("a"), 1); // duplicate, no-op
+    set.record(id("b"), s(2));
+    set.record(id("a"), s(1));
+    set.record(id("c"), s(3));
+    set.record(id("a"), s(1)); // duplicate, no-op
 
     let names: Vec<&str> = set.iter().map(|(id, _)| id.name.as_str()).collect();
     assert_eq!(names, vec!["a", "b", "c"]);
@@ -21,10 +25,10 @@ fn record_sorts_and_dedupes() {
 #[test]
 fn record_different_kinds_coexist() {
     let mut set = DescriptorVersionSet::new();
-    set.record(id("orders"), 1);
+    set.record(id("orders"), s(1));
     set.record(
         DescriptorId::new(0, 1, DescriptorKind::Function, "orders".to_string()),
-        1,
+        s(1),
     );
     assert_eq!(set.len(), 2);
 }
@@ -34,11 +38,11 @@ fn same_name_in_different_databases_coexist_in_stable_order() {
     let mut set = DescriptorVersionSet::new();
     set.record(
         DescriptorId::new(9, 1, DescriptorKind::Collection, "orders"),
-        2,
+        s(2),
     );
     set.record(
         DescriptorId::new(3, 1, DescriptorKind::Collection, "orders"),
-        1,
+        s(1),
     );
 
     let entries: Vec<_> = set
@@ -59,11 +63,11 @@ fn policies(permission_tree: u64, rls: u64, redaction: u64) -> PolicyVersions {
 #[test]
 fn all_fresh_true_when_versions_match() {
     let mut set = DescriptorVersionSet::new();
-    set.record(id("a"), 1);
-    set.record(id("b"), 2);
+    set.record(id("a"), s(1));
+    set.record(id("b"), s(2));
     let lookup = |id: &DescriptorId| match id.name.as_str() {
-        "a" => Some(1),
-        "b" => Some(2),
+        "a" => Some(s(1)),
+        "b" => Some(s(2)),
         _ => None,
     };
     assert!(set.all_fresh(lookup, policies(0, 0, 0)));
@@ -72,11 +76,11 @@ fn all_fresh_true_when_versions_match() {
 #[test]
 fn all_fresh_false_on_version_mismatch() {
     let mut set = DescriptorVersionSet::new();
-    set.record(id("a"), 1);
-    set.record(id("b"), 2);
+    set.record(id("a"), s(1));
+    set.record(id("b"), s(2));
     let lookup = |id: &DescriptorId| match id.name.as_str() {
-        "a" => Some(1),
-        "b" => Some(3), // bumped
+        "a" => Some(s(1)),
+        "b" => Some(s(3)), // bumped
         _ => None,
     };
     assert!(!set.all_fresh(lookup, policies(0, 0, 0)));
@@ -86,17 +90,17 @@ fn all_fresh_false_on_version_mismatch() {
 fn unleased_entries_gate_freshness_but_not_iteration() {
     let array = DescriptorId::new(0, 1, DescriptorKind::Array, "scene".to_string());
     let mut set = DescriptorVersionSet::new();
-    set.record_unleased(array.clone(), 7);
+    set.record_unleased(array.clone(), s(7));
     assert!(set.is_empty(), "lease admission iterates no unleased entry");
-    assert!(set.all_fresh(|_| Some(7), policies(0, 0, 0)));
-    assert!(!set.all_fresh(|_| Some(8), policies(0, 0, 0)));
+    assert!(set.all_fresh(|_| Some(s(7)), policies(0, 0, 0)));
+    assert!(!set.all_fresh(|_| Some(s(8)), policies(0, 0, 0)));
     assert!(!set.all_fresh(|_| None, policies(0, 0, 0)));
 }
 
 #[test]
 fn all_fresh_false_on_missing_descriptor() {
     let mut set = DescriptorVersionSet::new();
-    set.record(id("a"), 1);
+    set.record(id("a"), s(1));
     let lookup = |_: &DescriptorId| None;
     assert!(!set.all_fresh(lookup, policies(0, 0, 0)));
 }
@@ -142,10 +146,10 @@ fn all_fresh_false_on_redaction_version_mismatch() {
 #[test]
 fn equal_sets_are_byte_equal_regardless_of_insert_order() {
     let mut a = DescriptorVersionSet::new();
-    a.record(id("z"), 1);
-    a.record(id("a"), 2);
+    a.record(id("z"), s(1));
+    a.record(id("a"), s(2));
     let mut b = DescriptorVersionSet::new();
-    b.record(id("a"), 2);
-    b.record(id("z"), 1);
+    b.record(id("a"), s(2));
+    b.record(id("z"), s(1));
     assert_eq!(a, b);
 }

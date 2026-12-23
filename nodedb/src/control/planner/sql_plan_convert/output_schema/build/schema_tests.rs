@@ -194,7 +194,7 @@ fn computed_projection_types_resolve_against_catalog() {
     assert_eq!(schema.columns.len(), 2);
     // Bare-column-passthrough computed expr -> the column's catalog type.
     assert_eq!(schema.columns[0].display_name, "aliased_n");
-    assert_eq!(schema.columns[0].lookup_key, "n");
+    assert_eq!(schema.columns[0].lookup_key, "aliased_n");
     assert_eq!(schema.columns[0].ty, DdlColType::Int8);
     // Boolean comparison expression -> Bool.
     assert_eq!(schema.columns[1].display_name, "positive");

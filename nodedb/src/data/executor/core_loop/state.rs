@@ -456,8 +456,10 @@ pub struct CoreLoop {
     >,
     /// Columnar engines THIS txn newly created while staging; `DropTxnOverlay`
     /// drops still-empty entries (rollback) and leaves filled ones (commit).
-    pub(in crate::data::executor) txn_created_columnar_engines:
-        HashMap<crate::types::TxnId, std::collections::HashSet<(DatabaseId, TenantId, String)>>,
+    pub(in crate::data::executor) txn_created_columnar_engines: HashMap<
+        crate::types::TxnId,
+        HashMap<(DatabaseId, TenantId, String), nodedb_types::columnar::ColumnarSchema>,
+    >,
 
     /// Timeseries collections a staged transaction resolved an ingest into,
     /// with the transactions that hold each. From its resolve until its

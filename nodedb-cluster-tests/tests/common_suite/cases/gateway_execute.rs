@@ -195,7 +195,10 @@ async fn gateway_execute_sql_plan_cache_populated() {
 fn plan_cache_key_construction_and_lookup() {
     let cache = Arc::new(PlanCache::new(8));
 
-    let vs = GatewayVersionSet::from_pairs(vec![("gw_kv_smoke".into(), 1)]);
+    let vs = GatewayVersionSet::from_pairs(vec![(
+        "gw_kv_smoke".into(),
+        nodedb::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    )]);
     let key = PlanCacheKey {
         tenant_id: 0,
         database_id: 0,

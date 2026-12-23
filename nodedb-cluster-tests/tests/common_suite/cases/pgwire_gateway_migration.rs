@@ -145,7 +145,10 @@ async fn pgwire_gateway_migration_plan_cache_hits() {
             placeholder_types_hash: hash_placeholder_types(&[]),
             rls_policy_version: 0,
             role_set_hash: 0,
-            version_set: GatewayVersionSet::from_pairs(vec![("pgwire_gw_cache".into(), 1)]),
+            version_set: GatewayVersionSet::from_pairs(vec![(
+                "pgwire_gw_cache".into(),
+                nodedb::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+            )]),
         };
         let plan = Arc::new(PhysicalPlan::Kv(KvOp::Get {
             collection: QualifiedCollection::new(

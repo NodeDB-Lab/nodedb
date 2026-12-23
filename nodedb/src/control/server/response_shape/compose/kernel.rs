@@ -15,7 +15,7 @@ use nodedb_types::columnar::schema::is_reserved_bitemporal_column;
 use crate::control::sequence::SequenceAccess;
 use crate::data::executor::response_codec::RowContext;
 
-use super::super::project::push_flat_rows;
+use super::super::project::{push_flat_rows, push_row_bodies};
 use super::super::redaction::RedactionCtx;
 use super::super::schema::OutputSchema;
 use super::super::stamp::{NoSequenceAccess, stamp_rows};
@@ -48,12 +48,16 @@ pub fn shape_decoded_rows(
     crs_set: &nodedb_crs::CustomCrsSet,
 ) -> crate::Result<ShapedRows> {
     let mut rows = Vec::new();
-    push_flat_rows(
-        decoded,
-        context,
-        OutputSchema::identity_column(projection),
-        &mut rows,
-    )?;
+    if projection.is_some_and(|s| !s.is_star) {
+        push_row_bodies(decoded, context, &mut rows);
+    } else {
+        push_flat_rows(
+            decoded,
+            context,
+            OutputSchema::identity_column(projection),
+            &mut rows,
+        )?;
+    }
 
     // Column-level redaction runs on the flat row maps, AFTER the scan
     // envelope is unwrapped and BEFORE any projection or column derivation.

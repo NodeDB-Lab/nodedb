@@ -411,19 +411,7 @@ impl MutationEngine {
 
     /// Extract PK bytes from a row of values.
     pub(super) fn extract_pk_bytes(&self, values: &[Value]) -> Result<Vec<u8>, ColumnarError> {
-        self.require_primary_key()?;
-        if values.len() != self.schema.columns.len() {
-            return Err(ColumnarError::SchemaMismatch {
-                expected: self.schema.columns.len(),
-                got: values.len(),
-            });
-        }
-
-        if self.pk_col_indices.len() == 1 {
-            self.encode_pk_part(self.pk_col_indices[0], &values[self.pk_col_indices[0]])
-        } else {
-            self.encode_composite_pk_parts(self.pk_col_indices.iter().map(|&i| &values[i]))
-        }
+        crate::pk_index::encode_pk_from_row(&self.schema, values)
     }
 }
 
