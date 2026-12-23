@@ -76,6 +76,24 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     let target_keys = filtered_keys.as_ref();
 
     if matches!(engine, EngineType::KeyValue) {
+        if !ctx.is_metadata() {
+            let key_column = super::super::kv_insert::kv_key_column(ctx, collection_key)?;
+            if target_keys.is_empty() {
+                super::super::key_assignment::check_predicate_keeps_key(
+                    collection,
+                    &key_column,
+                    assignments,
+                )?;
+            }
+            for key in target_keys {
+                super::super::key_assignment::check_assignments_keep_key(
+                    collection,
+                    &key_column,
+                    assignments,
+                    &sql_value_to_string(key),
+                )?;
+            }
+        }
         // No document store: a WHERE with no PK still routes to KV, not `DocumentOp::BulkUpdate`.
         if target_keys.is_empty() {
             return Ok(vec![PhysicalTask {
@@ -161,6 +179,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                 system_time: nodedb_types::SystemTimeScope::Current,
                 returning: None,
                 rls_filters: Vec::new(),
+                assigns_key: assigns_key_column(&declared_key, assignments),
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
@@ -354,6 +373,20 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
             txn_id: None,
         }])
     }
+}
+
+/// Whether `assignments` set a column of the collection's primary key: a
+/// declared key column, else the default identity column.
+fn assigns_key_column(declared_key: &[String], assignments: &[(String, SqlExpr)]) -> bool {
+    assignments.iter().any(|(field, _)| {
+        if declared_key.is_empty() {
+            field.eq_ignore_ascii_case(nodedb_types::DEFAULT_IDENTITY_COLUMN)
+        } else {
+            declared_key
+                .iter()
+                .any(|column| field.eq_ignore_ascii_case(column))
+        }
+    })
 }
 
 /// Refuse an assignment of `NULL` to any declared key column.

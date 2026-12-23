@@ -3,13 +3,14 @@
 //! Columnar UPDATE/DELETE handlers for a Control-Plane-resolved row set
 //! (`ColumnarOp::ResolvedUpdate` / `ColumnarOp::ResolvedDelete`).
 //!
-//! These exist for a collection carrying an RLS write policy. Unlike the
-//! predicate forms in `columnar_mutation.rs`, the Control Plane already
-//! resolved the predicate to concrete rows and decided the policy against
-//! their exact images while the writing identity was live — the plan carries
-//! the verdict (`rls_write_check: RlsWriteCheck::DecidedEarlierInRequest`),
-//! not a predicate to re-evaluate. There is no filter scan here: the rows/PKs
-//! shipped on the plan are the entire apply set.
+//! These exist for a collection carrying an RLS write policy and for an
+//! UPDATE that assigns a primary-key column. The Control Plane resolves the
+//! predicate to concrete rows, decides the policy against their exact images
+//! while the writing identity is live, and binds the surrogate of each new
+//! key. The plan carries the verdict
+//! (`rls_write_check: RlsWriteCheck::DecidedEarlierInRequest`) and the
+//! surrogates, not a predicate to re-evaluate. There is no filter scan here:
+//! the rows/PKs shipped on the plan are the entire apply set.
 //!
 //! ## Drift check
 //!
@@ -27,12 +28,16 @@
 
 use nodedb_columnar::pk_index::encode_pk;
 use nodedb_physical::physical_plan::ReturningSpec;
-use nodedb_types::Value;
+use nodedb_types::{Surrogate, Value};
 use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_mutation_apply::ColumnarDeleteMode;
+use crate::data::executor::handlers::columnar_resolved_drift::check_resolved_drift;
+use crate::data::executor::handlers::columnar_update_prepare::{
+    ColumnarUpdateRows, MovedRowSurrogates,
+};
 use crate::data::executor::handlers::columnar_write::coerce_columnar_row;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::task::ExecutionTask;
@@ -41,6 +46,7 @@ use crate::data::executor::task::ExecutionTask;
 pub(in crate::data::executor) struct ColumnarResolvedUpdate<'a> {
     pub collection: &'a str,
     pub rows: &'a [(Value, Vec<Value>)],
+    pub moved: MovedRowSurrogates<'a>,
     pub system_from: Option<i64>,
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     pub returning: Option<&'a ReturningSpec>,
@@ -51,6 +57,8 @@ pub(in crate::data::executor) struct ColumnarResolvedUpdate<'a> {
 pub struct CheckedColumnarResolvedUpdate<'a> {
     pub collection: &'a str,
     pub rows: &'a [(Value, Vec<Value>)],
+    /// See `ColumnarOp::ResolvedUpdate::new_surrogates`.
+    pub new_surrogates: &'a [Option<Surrogate>],
     pub expected_versions: &'a [i64],
     pub system_from: Option<i64>,
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
@@ -80,42 +88,6 @@ pub struct CheckedColumnarResolvedDelete<'a> {
     pub rls_filters: &'a [u8],
 }
 
-pub(in crate::data::executor) fn check_resolved_drift<'a>(
-    engine: &nodedb_columnar::MutationEngine,
-    pks: impl ExactSizeIterator<Item = &'a Value>,
-    expected_versions: Option<&[i64]>,
-    op_name: &str,
-) -> Result<(), ErrorCode> {
-    match expected_versions {
-        Some(versions) => {
-            if pks.len() != versions.len() {
-                return Err(ErrorCode::Internal {
-                    detail: format!(
-                        "columnar resolved {op_name}: row count ({}) differs from expected_versions ({})",
-                        pks.len(),
-                        versions.len()
-                    ),
-                });
-            }
-            for (pk, &expected) in pks.zip(versions) {
-                let pk_bytes = encode_pk(pk);
-                if engine.row_sys_from_by_pk(&pk_bytes) != Some(expected) {
-                    return Err(ErrorCode::OllpRetryRequired);
-                }
-            }
-        }
-        None => {
-            for pk in pks {
-                let pk_bytes = encode_pk(pk);
-                if engine.pk_index().get(&pk_bytes).is_none() {
-                    return Err(ErrorCode::OllpRetryRequired);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 impl CoreLoop {
     /// Handle `ColumnarOp::ResolvedUpdate`: apply the shipped `(pk, post_image)`
     /// rows when every live row version matches `expected_versions`, rejecting
@@ -128,6 +100,7 @@ impl CoreLoop {
         let base = ColumnarResolvedUpdate {
             collection: dml.collection,
             rows: dml.rows,
+            moved: MovedRowSurrogates::Bound(dml.new_surrogates),
             system_from: dml.system_from,
             rls_write_check: dml.rls_write_check,
             returning: dml.returning,
@@ -157,6 +130,7 @@ impl CoreLoop {
         let ColumnarResolvedUpdate {
             collection,
             rows,
+            moved,
             system_from,
             rls_write_check,
             returning,
@@ -271,7 +245,7 @@ impl CoreLoop {
             task,
             &key,
             &schema,
-            &rows,
+            ColumnarUpdateRows { rows: &rows, moved },
             system_from,
             undo_log.as_deref_mut(),
         ) {

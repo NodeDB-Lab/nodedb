@@ -14,6 +14,11 @@
 //! under the destination's surrogate of its primary key: the one the backup
 //! binds its surrogate to, else the one its rows name. A key with neither
 //! takes a fresh surrogate (`super::row_keys`).
+//!
+//! A backup can hold one surrogate under two primary keys. The rows group by
+//! surrogate and primary key, and each such key takes the destination
+//! surrogate of the key its own rows name, so the destination holds one
+//! surrogate per key.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,18 +40,10 @@ use super::commit::commit_collection;
 use super::row_keys::{RowKey, destination_keys};
 use super::units::{CollectionUnits, RowUnit};
 
-/// Every version of one key, ascending by `sys_from`, and the primary key
-/// its rows name.
-#[derive(Debug, Default)]
-struct KeyRows {
-    versions: Vec<ColumnarRestoreVersion>,
-    /// The value of the identity column in the key's rows: the declared
-    /// primary key, else `id`. `None` for a keyless row.
-    row_key: Option<String>,
-}
-
-/// Every key's rows, under its backed-up surrogate.
-type KeyVersions = BTreeMap<Surrogate, KeyRows>;
+/// Every version of each key, ascending by `sys_from`. A key is its
+/// backed-up surrogate and the value of the identity column in its rows: the
+/// declared primary key, else `id`. That value is `None` for a keyless row.
+type KeyVersions = BTreeMap<(Surrogate, Option<String>), Vec<ColumnarRestoreVersion>>;
 
 /// The value a row holds in its identity column, as INSERT reads it: the
 /// declared primary key, else [`DEFAULT_IDENTITY_COLUMN`]. A row keyed by
@@ -90,39 +87,47 @@ fn key_versions(
         ..
     } = decoded;
     for ((row, surrogate), version) in rows.iter().zip(surrogates).zip(versions) {
-        let entry = keys.entry(surrogate).or_default();
-        if entry.row_key.is_none() {
-            entry.row_key = row_key(row, declared_primary_key, composite_key);
-        }
+        let named = row_key(row, declared_primary_key, composite_key);
         let row = nodedb_types::value_to_msgpack(row).map_err(|e| Error::Serialization {
             format: "msgpack".into(),
             detail: format!("restore reissue: encode a row of columnar '{collection}': {e}"),
         })?;
-        entry.versions.push(ColumnarRestoreVersion {
-            row,
-            sys_from: version.sys_from,
-            sys_to: version.sys_to,
-        });
+        keys.entry((surrogate, named))
+            .or_default()
+            .push(ColumnarRestoreVersion {
+                row,
+                sys_from: version.sys_from,
+                sys_to: version.sys_to,
+            });
     }
     Ok(keys)
 }
 
 /// The key each restored key binds: the one the backup binds its surrogate
-/// to, else the primary key its rows name, else [`RowKey::Keyless`]. Every
-/// columnar key holds a row at some system time, so a keyless key still
-/// re-issues.
+/// to, else the primary key its rows name, else [`RowKey::Keyless`]. The
+/// backup's bind names one key, so where rows of several keys carry one
+/// surrogate, each key binds the primary key its rows name. Every columnar
+/// key holds a row at some system time, so a keyless key still re-issues.
 fn key_bindings(
     keys: KeyVersions,
     pks: &HashMap<u32, &[u8]>,
 ) -> Vec<(RowKey, Vec<ColumnarRestoreVersion>)> {
+    let mut keys_per_surrogate: HashMap<Surrogate, usize> = HashMap::new();
+    for (backed_up, named) in keys.keys() {
+        if named.is_some() {
+            *keys_per_surrogate.entry(*backed_up).or_default() += 1;
+        }
+    }
     keys.into_iter()
-        .map(|(backed_up, rows)| {
-            let key = match (pks.get(&backed_up.as_u32()), rows.row_key) {
+        .map(|((backed_up, named), versions)| {
+            let shared = keys_per_surrogate.get(&backed_up).copied().unwrap_or(0) > 1;
+            let bind = pks.get(&backed_up.as_u32()).filter(|_| !shared);
+            let key = match (bind, named) {
                 (Some(pk), _) => RowKey::Carried(pk.to_vec()),
-                (None, Some(row_key)) => RowKey::Carried(row_key.into_bytes()),
+                (None, Some(named)) => RowKey::Carried(named.into_bytes()),
                 (None, None) => RowKey::Keyless,
             };
-            (key, rows.versions)
+            (key, versions)
         })
         .collect()
 }

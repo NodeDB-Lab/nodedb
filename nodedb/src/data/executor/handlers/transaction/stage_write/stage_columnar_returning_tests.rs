@@ -97,6 +97,7 @@ fn staged_update_and_delete_returning_emit_post_and_pre_images() {
         system_time: SystemTimeScope::Current,
         returning: Some(star.clone()),
         rls_filters: Vec::new(),
+        assigns_key: false,
     });
     let upd_resp = core.execute_stage_write(&task, TID, &upd_plan);
     assert_eq!(upd_resp.status, Status::Ok, "{:?}", upd_resp.error_code);

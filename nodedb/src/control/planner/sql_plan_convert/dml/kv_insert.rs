@@ -250,7 +250,7 @@ fn kv_entry_value(value_cols: &[(String, SqlValue)]) -> crate::Result<Vec<u8>> {
 /// The column a KV collection's key is read from: its schema's primary-key
 /// column, else the built-in `key` column. The SQL planner extracts the key
 /// by the same rule.
-fn kv_key_column(
+pub(super) fn kv_key_column(
     ctx: &ConvertContext,
     key: nodedb_types::CollectionKey<'_>,
 ) -> crate::Result<String> {

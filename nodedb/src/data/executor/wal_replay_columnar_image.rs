@@ -25,97 +25,16 @@ use nodedb_types::columnar::{COLUMNAR_IMAGE_KIND, ColumnarImageWalRecord, Column
 use nodedb_types::{Surrogate, Value};
 
 use super::core_loop::CoreLoop;
+use super::wal_replay_columnar_image_rows::{ImageRow, Removals, decode_rows, image_values};
 use super::wal_replay_columnar_truncate::TruncateFloors;
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan};
 use crate::data::executor::handlers::columnar_mutation_apply::ColumnarDeleteMode;
 use crate::data::executor::handlers::columnar_write::{
-    ColumnarSearchRow, ColumnarSearchTarget, ndb_field_to_value,
+    ColumnarSearchRow, ColumnarSearchTarget, row_values_to_object,
 };
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{DatabaseId, Lsn, TenantId};
-
-/// One decoded row of a `columnar_image` record.
-struct ImageRow {
-    surrogate: Surrogate,
-    prior_pk: Option<Value>,
-    image: Option<Value>,
-    /// The stamp the transaction's resolve fixed for the row's version.
-    system_from: Option<i64>,
-}
-
-/// How an install removes the base rows its record displaces.
-enum Removals {
-    /// End each base row at the transaction's stamp: a collection that is
-    /// not bitemporal. The ended row stays as history.
-    Erase {
-        pks: Vec<Value>,
-        system_from: Option<i64>,
-    },
-    /// Close each base key with a tombstone at its stamp: a bitemporal
-    /// collection.
-    Close(Vec<(Value, i64)>),
-}
-
-impl Removals {
-    fn len(&self) -> usize {
-        match self {
-            Self::Erase { pks, .. } => pks.len(),
-            Self::Close(closes) => closes.len(),
-        }
-    }
-}
-
-/// Decode every row, or name the first one that does not decode.
-fn decode_rows(record: &ColumnarImageWalRecord) -> crate::Result<Vec<ImageRow>> {
-    let decode = |bytes: &[u8], what: &str, surrogate: u32| -> crate::Result<Option<Value>> {
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        nodedb_types::value_from_msgpack(bytes)
-            .map(Some)
-            .map_err(|e| crate::Error::Serialization {
-                format: "msgpack".into(),
-                detail: format!("{what} of surrogate {surrogate} does not decode: {e}"),
-            })
-    };
-    record
-        .rows
-        .iter()
-        .map(|row| {
-            let image = decode(&row.image_msgpack, "image", row.surrogate)?;
-            if let Some(image) = &image
-                && !matches!(image, Value::Object(_))
-            {
-                return Err(crate::Error::Internal {
-                    detail: format!("image of surrogate {} is not an object", row.surrogate),
-                });
-            }
-            Ok(ImageRow {
-                surrogate: Surrogate::new(row.surrogate),
-                prior_pk: decode(&row.prior_pk_msgpack, "base key", row.surrogate)?,
-                image,
-                system_from: row.system_from,
-            })
-        })
-        .collect()
-}
-
-/// The schema-ordered values of `image`, with bitemporal columns taken from
-/// the image as written.
-fn image_values(schema: &ColumnarSchema, image: &Value) -> Result<Vec<Value>, ErrorCode> {
-    let Value::Object(fields) = image else {
-        return Err(ErrorCode::Internal {
-            detail: "columnar image is not an object".into(),
-        });
-    };
-    schema
-        .columns
-        .iter()
-        .map(|col| ndb_field_to_value(fields.get(&col.name), col))
-        .collect::<crate::Result<Vec<Value>>>()
-        .map_err(ErrorCode::from)
-}
 
 impl CoreLoop {
     /// Try to decode `payload` as a `columnar_image` record and, if it is
@@ -275,14 +194,14 @@ impl CoreLoop {
             }
         };
 
-        let mut images: Vec<(Surrogate, Vec<Value>, Value, i64)> = Vec::with_capacity(rows.len());
+        let mut images: Vec<(Surrogate, Vec<Value>, i64)> = Vec::with_capacity(rows.len());
         for row in rows {
             if let Some(image) = &row.image {
                 let values = image_values(&schema, image)?;
                 // The image keeps the ordinal its transaction stamped.
                 self.observe_columnar_row_ordinal(&schema, &values);
                 let stamp = self.columnar_system_ordinal(row.system_from, 0);
-                images.push((row.surrogate, values, image.clone(), stamp));
+                images.push((row.surrogate, values, stamp));
             }
         }
         let priors: Vec<Value> = rows.iter().filter_map(|r| r.prior_pk.clone()).collect();
@@ -356,10 +275,8 @@ impl CoreLoop {
                 .columnar_engines
                 .get(&key)
                 .map_or(0, |engine| engine.memtable().row_count());
-            let rows: Vec<Vec<Value>> = images
-                .iter()
-                .map(|(_, values, _, _)| values.clone())
-                .collect();
+            let rows: Vec<Vec<Value>> =
+                images.iter().map(|(_, values, _)| values.clone()).collect();
             let (inserted_pks, displaced) =
                 self.columnar_insert_undo_state(&key, &rows, ColumnarInsertIntent::Put);
             self.record_redo_undo([UndoEntry::ColumnarInsert {
@@ -374,7 +291,7 @@ impl CoreLoop {
                 detail: format!("columnar engine of '{collection}' vanished during install"),
             });
         };
-        for (surrogate, values, _, stamp) in &images {
+        for (surrogate, values, stamp) in &images {
             engine
                 .insert_with_surrogate(values, *surrogate, *stamp)
                 .map_err(|e| ErrorCode::Internal {
@@ -402,7 +319,7 @@ impl CoreLoop {
             let mut img_iter = images.iter();
             for (row, prior) in rows.iter().zip(prior_rows) {
                 if row.image.is_some()
-                    && let Some((surrogate, values, _, _)) = img_iter.next()
+                    && let Some((surrogate, values, _)) = img_iter.next()
                 {
                     let op = if prior.is_some() {
                         crate::event::WriteOp::Update
@@ -432,7 +349,8 @@ impl CoreLoop {
             self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, &schema);
         let mut search_rows = Vec::new();
         let mut objects = Vec::with_capacity(images.len());
-        for (surrogate, values, image, stamp) in images {
+        for (surrogate, values, stamp) in images {
+            objects.push(row_values_to_object(&schema, &values));
             if needs_search {
                 search_rows.push(ColumnarSearchRow {
                     surrogate,
@@ -440,7 +358,6 @@ impl CoreLoop {
                     sys_from: stamp,
                 });
             }
-            objects.push(image);
         }
         let delta = self
             .index_columnar_geometry_columns(task, &schema, collection, &objects)

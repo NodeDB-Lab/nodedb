@@ -244,3 +244,24 @@ fn metadata_allows_null_pk_assignment_and_execute_refuses_23502() {
         "unexpected error: {err:?}"
     );
 }
+
+/// Rejects `false` for a key column, which leaves the moved row under its old
+/// surrogate. Mutation: plan `assigns_key: false`.
+#[test]
+fn a_columnar_update_names_whether_it_assigns_a_key_column() {
+    let (ctx, _dir) = ctx_with_catalog();
+    for (column, expected) in [("id", true), ("note", false)] {
+        let assignments = vec![(
+            column.to_string(),
+            SqlExpr::Literal(SqlValue::String("b".to_string())),
+        )];
+        let mut params = update_params("plain", &assignments, &[], false, &ctx);
+        params.engine = &EngineType::Columnar;
+        let tasks = convert_update(params).expect("plan the update");
+        assert_eq!(tasks.len(), 1);
+        let PhysicalPlan::Columnar(ColumnarOp::Update { assigns_key, .. }) = &tasks[0].plan else {
+            panic!("expected a columnar update, got {:?}", tasks[0].plan);
+        };
+        assert_eq!(*assigns_key, expected, "column {column}");
+    }
+}

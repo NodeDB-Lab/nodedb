@@ -149,6 +149,7 @@ fn columnar_bulk_dml_round_trips_returning_and_rls_filters() {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: Some(spec.clone()),
         rls_filters: rls_filters.clone(),
+        assigns_key: false,
     });
     let PhysicalPlan::Columnar(ColumnarOp::Update {
         returning,
@@ -196,6 +197,7 @@ fn columnar_bulk_dml_round_trips_returning_and_rls_filters() {
         rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
         returning: Some(spec.clone()),
         rls_filters: rls_filters.clone(),
+        new_surrogates: Vec::new(),
     });
     let PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
         expected_versions,
@@ -247,4 +249,49 @@ fn sync_truncate_round_trips_with_provenance() {
         panic!("decoded to the wrong shape");
     };
     assert_eq!(provenance, Some(sync_provenance()));
+}
+
+fn resolved_update(new_surrogates: Vec<Option<nodedb_types::Surrogate>>) -> PhysicalPlan {
+    use nodedb_types::Value;
+    PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
+        rows: vec![
+            (Value::Integer(1), vec![Value::Integer(5)]),
+            (Value::Integer(2), vec![Value::Integer(2)]),
+        ],
+        expected_versions: vec![10, 20],
+        system_from: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+        new_surrogates,
+    })
+}
+
+/// Rejects an empty list on the replica, which then refuses the moved row.
+/// Mutation: write `new_surrogate: None` in `bulk_resolved_update`.
+#[test]
+fn a_resolved_update_replicates_the_surrogate_of_each_new_key() {
+    let sent = vec![Some(nodedb_types::Surrogate::new(9)), None];
+    let PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate { new_surrogates, .. }) =
+        round_trip(&resolved_update(sent.clone()))
+    else {
+        panic!("decoded to the wrong shape");
+    };
+    assert_eq!(new_surrogates, sent);
+
+    let PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate { new_surrogates, .. }) =
+        round_trip(&resolved_update(Vec::new()))
+    else {
+        panic!("decoded to the wrong shape");
+    };
+    assert!(new_surrogates.is_empty());
+}
+
+/// Rejects a record that lays a surrogate on the wrong row. Mutation: drop
+/// the length test in `aligned_new_surrogates`.
+#[test]
+fn a_surrogate_list_that_misses_a_row_does_not_replicate() {
+    let short = resolved_update(vec![Some(nodedb_types::Surrogate::new(9))]);
+    assert!(to_replicated_entry(&short).is_err());
 }

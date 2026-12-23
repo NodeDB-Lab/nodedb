@@ -3,6 +3,7 @@
 //! A columnar or vector-primary write whose row image is over the row image
 //! limit refuses with SQLSTATE 54000 and changes nothing.
 
+use crate::data::executor::handlers::columnar_update_prepare::MovedRowSurrogates;
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{ColumnarInsertIntent, UpdateValue, VectorDirectWriteIntent};
@@ -124,6 +125,7 @@ fn a_columnar_update_doubling_a_row_past_the_limit_refuses() {
             rls_filters: &[],
         },
         &[("s".to_string(), doubled)],
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert_refused_at_the_limit(&response);

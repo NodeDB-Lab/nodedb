@@ -15,6 +15,7 @@ pub mod history;
 pub mod install;
 pub mod purge;
 pub mod schema_adopt;
+pub mod shared_surrogate;
 pub mod snapshot;
 mod snapshot_validate;
 mod snapshot_validate_columns;
@@ -27,6 +28,7 @@ pub use batch::{BatchConflict, BatchRow};
 pub use engine::{MutationEngine, MutationResult};
 pub use history::StoredVersion;
 pub use install::InstallRow;
+pub use shared_surrogate::SharedSurrogate;
 pub use snapshot::{ColumnDataSnapshot, ColumnarEngineSnapshot};
 pub use truncate::TruncatedRows;
 

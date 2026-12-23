@@ -4,8 +4,8 @@
 //!
 //! Normally a staged row's overlay slot IS its durable WAL surrogate. When a
 //! caller supplies no surrogate or two distinct rows share a surrogate
-//! (reused columnar surrogates across PK moves, or colliding surrogates across
-//! KV keys), staging allocates a deterministic unused slot starting at
+//! (a columnar key inserted again after its row left the slot, or colliding
+//! surrogates across KV keys), staging allocates a deterministic unused slot starting at
 //! [`SYNTHETIC_SLOT_START`] and records the real durable surrogate in
 //! `wal_surrogate_by_slot` so COMMIT resolve emits the exact planned identity.
 

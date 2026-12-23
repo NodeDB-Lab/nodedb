@@ -31,20 +31,16 @@
 //! `apply_point_put_spatial`) safely re-index document geometry over whatever a
 //! restored spatial checkpoint already holds.
 //!
-//! ## What this rebuild can and cannot see
+//! ## Entry keys
 //!
-//! The live insert path indexes each row under the `id` field of the PAYLOAD it
-//! was handed. This rebuild reads the row back from the engine, so it can only
-//! offer the columns the SCHEMA declares — the entries agree exactly when `id`
-//! is a declared string column, which is the case for a collection whose DDL
-//! declares it.
+//! The live insert path and this rebuild key each row by its encoded primary
+//! key. Every restored row holds its key columns, so the two agree. An entry
+//! loaded from a spatial checkpoint or a snapshot image under any other key
+//! does not survive the rebuild, so no scan meets a key it cannot resolve.
+//! The entries of sparse documents are the one exception
+//! (`geometry_documents.rs`).
 //!
-//! A row whose `id` reached the insert path as an undeclared payload field is
-//! not indexed here — and cannot be: an undeclared field is never written into
-//! the segment or the memtable, so no restore path could recover it. Such a row
-//! is equally invisible to any read of the restored rows, not just to this one;
-//! the identity was already lost at write time, and this rebuild neither creates
-//! nor widens that gap.
+//! A snapshot install runs the same rebuild over its columnar engines.
 
 use super::super::core_loop::CoreLoop;
 use crate::bridge::envelope::PhysicalPlan;
@@ -64,9 +60,9 @@ impl CoreLoop {
     ///
     /// `Err` when a restored row does not read: a segment that does not open
     /// or decode, a corrupt cell, or a corrupt memtable cell. The rebuilt
-    /// R-tree would miss that row, so the restore is refused and the core
-    /// does not come up.
-    pub(super) fn restore_columnar_geometry_indexes(
+    /// R-tree would miss that row, so the restore is refused: the core does
+    /// not come up, or the snapshot does not install.
+    pub(in crate::data::executor) fn restore_columnar_geometry_indexes(
         &mut self,
         key: &(DatabaseId, TenantId, String),
         engine: &nodedb_columnar::MutationEngine,
@@ -97,7 +93,9 @@ impl CoreLoop {
         // The checkpoint key carries the stored, database-qualified name.
         let vshard = nodedb_types::CollectionKey::from_qualified_str(*db_id, collection)?.vshard();
 
-        // The R-tree is derived from the restored rows and nothing else. An
+        let documents = self.document_geometry_entries(key)?;
+
+        // Every other entry is derived from the restored rows alone. An
         // entry a restored spatial checkpoint holds for a row this generation
         // no longer has (deleted or truncated after that checkpoint) must not
         // survive, so the collection's entries are dropped before the rebuild.
@@ -164,6 +162,7 @@ impl CoreLoop {
         // The engine is not installed yet, so the indexer stamps no start.
         // The history rebuild installs every start and every ended entry.
         self.restore_columnar_geometry_history(key, engine, segments)?;
+        self.restore_document_geometry_entries(key, documents)?;
         Ok(indexed)
     }
 

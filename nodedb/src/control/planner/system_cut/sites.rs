@@ -48,11 +48,11 @@ macro_rules! cut_site_walk {
                 PhysicalPlan::Columnar(op) => match op {
                     ColumnarOp::Scan { system_time, .. }
                     | ColumnarOp::Update { system_time, .. }
-                    | ColumnarOp::Delete { system_time, .. } => visit(system_time),
+                    | ColumnarOp::Delete { system_time, .. }
+                    | ColumnarOp::ResolveDml { system_time, .. } => visit(system_time),
                     ColumnarOp::Insert { .. }
                     | ColumnarOp::ResolvedUpdate { .. }
                     | ColumnarOp::ResolvedDelete { .. }
-                    | ColumnarOp::ResolveDml { .. }
                     | ColumnarOp::MaterializeScan { .. }
                     | ColumnarOp::Truncate { .. } => {}
                 },

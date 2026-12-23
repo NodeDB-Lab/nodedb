@@ -266,3 +266,68 @@ mod cagg {
         assert_eq!(totals(&target, "by_host"), (3, 111));
     }
 }
+
+/// An installed R-tree image names a row by a key the restored rows do not
+/// derive. The columnar install indexes the row under its primary key and
+/// drops the image's entry.
+#[test]
+fn a_columnar_restore_rekeys_an_installed_geometry_image() {
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+    use nodedb_types::value::Value;
+    use nodedb_types::{DatabaseId, TenantId};
+
+    use crate::data::executor::handlers::columnar_row_key::columnar_spatial_doc_id;
+    use crate::engine::spatial::{RTree, RTreeEntry, TreeSrid};
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut core = open_core(dir.path());
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ColumnDef::nullable("loc", ColumnType::Geometry),
+    ])
+    .expect("schema");
+    let mut engine = nodedb_columnar::MutationEngine::new("geo".to_string(), schema);
+    let mut keys = Vec::new();
+    for id in ["a", "b"] {
+        let row = [
+            Value::String(id.into()),
+            Value::String(r#"{"type":"Point","coordinates":[1.0,2.0]}"#.into()),
+        ];
+        engine.insert(&row, 1).expect("insert");
+        let pk = engine.encode_pk_from_row(&row).expect("row key");
+        keys.push(columnar_spatial_doc_id(&pk));
+    }
+    keys.sort();
+    let snapshot = engine.export_snapshot(&[], &[]).expect("export");
+    let bytes = zerompk::to_msgpack_vec(&snapshot).expect("encode");
+
+    let (db, tenant) = (DatabaseId::DEFAULT, TenantId::new(1));
+    let field_key = (db, tenant, "geo".to_string(), "loc".to_string());
+    let memory = nodedb_mem::ScopedMemory::new(
+        core.governor.clone(),
+        db,
+        tenant,
+        nodedb_mem::EngineId::Spatial,
+    );
+    let mut image = RTree::new(memory, TreeSrid::WGS84);
+    image.insert(RTreeEntry {
+        id: 1,
+        bbox: nodedb_types::BoundingBox::new(1.0, 2.0, 1.0, 2.0),
+    });
+    core.spatial_indexes.insert(field_key.clone(), image);
+    core.spatial_doc_map.insert(
+        (db, tenant, "geo".to_string(), "loc".to_string(), 1),
+        "a".to_string(),
+    );
+
+    core.restore_columnar_engines(&[("0:1:geo".to_string(), bytes)], true)
+        .expect("restore");
+
+    let mut held: Vec<String> = core.spatial_doc_map.values().cloned().collect();
+    held.sort();
+    assert_eq!(held, keys);
+    assert_eq!(
+        core.spatial_indexes.get(&field_key).map(RTree::len),
+        Some(2)
+    );
+}

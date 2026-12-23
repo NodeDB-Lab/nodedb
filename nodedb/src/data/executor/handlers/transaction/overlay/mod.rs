@@ -2,6 +2,7 @@
 
 mod array_merge;
 mod array_staged;
+mod columnar_keys;
 mod columnar_merge;
 mod doc_view;
 mod fts_merge;
@@ -42,7 +43,9 @@ pub(in crate::data::executor) use merge::IndexOverlayMergeParams;
 pub(in crate::data::executor) use multi_vector_merge::MultiVectorHides;
 pub use row_tags::BodyWrites;
 pub(in crate::data::executor) use sparse_merge::SparseMergeParams;
-pub(in crate::data::executor) use spatial_merge::SpatialOverlayMergeParams;
+pub(in crate::data::executor) use spatial_merge::{
+    SpatialOverlayMergeParams, decode_staged_spatial_row,
+};
 pub use staged::{CollectionOverlay, Staged, TouchedSlot, TxnOverlay};
 pub use staged_sidecar::{BitemporalStamp, StagedTtl};
 pub use staged_slots::StagedSlot;

@@ -8,19 +8,23 @@
 //! Shared by the predicate handlers (`columnar_mutation.rs`) and the
 //! resolved-row-set handlers (`columnar_resolved_mutation.rs`), so the two
 //! cannot drift in what a mutation leaves behind. The close of a bitemporal
-//! key lives in `columnar_close_apply.rs`.
+//! key lives in `columnar_close_apply.rs`. The checks an update meets before
+//! its first write, and the surrogate each moved row takes, live in
+//! `columnar_update_prepare.rs`.
+
+use std::collections::HashSet;
 
 use nodedb_columnar::pk_index::{RowLocation, encode_pk};
 use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::{Surrogate, Value};
 
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::columnar_resolve::{
-    UpdatePkCheckRow, check_update_post_image_pk_uniqueness,
+use crate::data::executor::handlers::columnar_update_prepare::{
+    ColumnarUpdateRows, PreparedColumnarUpdate,
 };
 use crate::data::executor::handlers::columnar_write::{
-    ColumnarSearchTarget, GeometryIndexDelta, RemovedColumnarRow, RemovedSpatialEntry,
-    engine_location_surrogate, row_values_to_object, schema_has_geometry, wal_insert_sys_from,
+    ColumnarSearchRemove, ColumnarSearchTarget, GeometryIndexDelta, RemovedColumnarRow,
+    RemovedSpatialEntry, row_values_to_object, schema_has_geometry, wal_insert_sys_from,
 };
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::handlers::transaction::undo::memory::abort_error;
@@ -118,16 +122,19 @@ pub(in crate::data::executor) fn flushed_row_surrogate(
 }
 
 impl CoreLoop {
-    /// Apply `(old_pk, post_image)` rows all-or-nothing, updating search and R-tree indexes.
+    /// Apply `(old_pk, post_image)` rows all-or-nothing, updating search and
+    /// R-tree indexes. A row that moves to another primary key leaves the
+    /// surrogate it had and is stored under the one `update.moved` gives it.
     pub(in crate::data::executor) fn apply_columnar_update_rows(
         &mut self,
         task: &ExecutionTask,
         key: &ColumnarEngineKey,
         schema: &ColumnarSchema,
-        rows: &[(Value, Vec<Value>)],
+        update: ColumnarUpdateRows<'_>,
         system_from: Option<i64>,
         undo_log: Option<&mut Vec<UndoEntry>>,
     ) -> crate::Result<ColumnarUpdateOutcome> {
+        let ColumnarUpdateRows { rows, moved } = update;
         let stamp = self.columnar_system_ordinal(system_from, 0);
         let stamped;
         let rows = if schema.is_bitemporal() {
@@ -169,7 +176,7 @@ impl CoreLoop {
                 collection, schema, new_row,
             )?;
         }
-        let prepared = self.prepare_columnar_updates(key, schema, rows)?;
+        let prepared = self.prepare_columnar_updates(key, schema, rows, moved)?;
         let mut state = UpdateRollback::new(row_count_before);
         let plan = UpdateBatch {
             rows,
@@ -189,7 +196,7 @@ impl CoreLoop {
         state.outcome.post_images = rows.iter().map(|(_, new_row)| new_row.clone()).collect();
         if emit_events {
             state.outcome.pre_images = pre_images;
-            state.outcome.event_surrogates = prepared.iter().map(|p| p.old_surrogate).collect();
+            state.outcome.event_surrogates = prepared.iter().map(|p| p.surrogate).collect();
         }
         Ok(state.outcome)
     }
@@ -267,7 +274,7 @@ impl CoreLoop {
                 .get_mut(key)
                 .ok_or_else(|| engine_missing(collection))?;
             let res = if prep.pk_changed {
-                match prep.old_surrogate {
+                match prep.surrogate {
                     Some(s) => eng.insert_with_surrogate(new_row, s, plan.stamp)?,
                     None => eng.insert(new_row, plan.stamp)?,
                 }
@@ -285,6 +292,24 @@ impl CoreLoop {
 
         // Phase 3: update search and R-tree indexes after all engine writes settle.
         if needs_search {
+            // A moved row leaves its old surrogate. The entries go, unless
+            // another row of this statement moves onto that surrogate: its
+            // own index write below replaces them.
+            let taken: HashSet<Surrogate> =
+                plan.prepared.iter().filter_map(|p| p.surrogate).collect();
+            for prep in plan.prepared {
+                let Some(surrogate) = prep.old_surrogate.filter(|s| !taken.contains(s)) else {
+                    continue;
+                };
+                let removed = ColumnarSearchRemove {
+                    database_id: key.0.as_u64(),
+                    tid: key.1.as_u64(),
+                    collection,
+                    surrogate,
+                    sys_to: self.columnar_row_end(key, Some(prep.old_location)),
+                };
+                self.remove_columnar_row_search(removed, Some(&mut state.undo))?;
+            }
             let target = ColumnarSearchTarget {
                 database_id: key.0.as_u64(),
                 tid: key.1.as_u64(),
@@ -296,7 +321,7 @@ impl CoreLoop {
             {
                 self.apply_columnar_update_search(
                     target,
-                    prep.old_surrogate,
+                    prep.surrogate,
                     None,
                     new_row,
                     sys_from,
@@ -349,98 +374,6 @@ impl CoreLoop {
         .collect()
     }
 
-    /// Unify `_ts_system` across all rows in a PK-changing bitemporal batch so
-    /// closing tombstones precede replacement versions at the same ordinal.
-    fn unify_bitemporal_pk_change_stamps(
-        &self,
-        key: &ColumnarEngineKey,
-        schema: &ColumnarSchema,
-        rows: &mut [(Value, Vec<Value>)],
-    ) -> crate::Result<()> {
-        let Some(ts_idx) = schema.ts_system_idx() else {
-            return Ok(());
-        };
-        let Some(engine) = self.columnar_engines.get(key) else {
-            return Ok(());
-        };
-        let mut any_pk_change = false;
-        for (old_pk, new_row) in rows.iter() {
-            if encode_pk(old_pk) != engine.encode_pk_from_row(new_row)? {
-                any_pk_change = true;
-                break;
-            }
-        }
-        let Some(max_stamp) = any_pk_change
-            .then(|| {
-                rows.iter()
-                    .filter_map(|(_, r)| r.get(ts_idx).and_then(Value::as_i64))
-                    .max()
-            })
-            .flatten()
-        else {
-            return Ok(());
-        };
-        for (_, row) in rows.iter_mut() {
-            if let Some(cell) = row.get_mut(ts_idx) {
-                *cell = Value::Integer(max_stamp);
-            }
-        }
-        Ok(())
-    }
-
-    fn prepare_columnar_updates(
-        &self,
-        key: &ColumnarEngineKey,
-        schema: &ColumnarSchema,
-        rows: &[(Value, Vec<Value>)],
-    ) -> crate::Result<Vec<PreparedColumnarUpdate>> {
-        let collection = key.2.as_str();
-        let eng = self
-            .columnar_engines
-            .get(key)
-            .ok_or_else(|| engine_missing(collection))?;
-        let mut prepared = Vec::with_capacity(rows.len());
-        for (old_pk, new_row) in rows {
-            let old_pk_bytes = encode_pk(old_pk);
-            let old_location = eng
-                .pk_index()
-                .get(&old_pk_bytes)
-                .copied()
-                .ok_or(nodedb_columnar::ColumnarError::PrimaryKeyNotFound)?;
-            let new_pk_bytes = eng.encode_pk_from_row(new_row)?;
-            let old_surrogate = engine_location_surrogate(
-                eng,
-                &self.columnar_flushed_surrogates,
-                key,
-                old_location,
-            );
-            let flushed_surrogate = (old_location.segment_id != eng.memtable_segment_id())
-                .then_some(old_surrogate)
-                .flatten();
-            prepared.push(PreparedColumnarUpdate {
-                pk_changed: new_pk_bytes != old_pk_bytes,
-                old_pk_bytes,
-                new_pk_bytes,
-                old_location,
-                old_surrogate,
-                flushed_surrogate,
-            });
-        }
-        if !prepared.is_empty() {
-            let checks: Vec<_> = prepared
-                .iter()
-                .zip(rows)
-                .map(|(p, (_, new_row))| UpdatePkCheckRow {
-                    old_pk_bytes: &p.old_pk_bytes,
-                    new_pk_bytes: &p.new_pk_bytes,
-                    new_row,
-                })
-                .collect();
-            check_update_post_image_pk_uniqueness(eng, schema, collection, &checks)?;
-        }
-        Ok(prepared)
-    }
-
     fn rollback_columnar_update(
         &mut self,
         key: &ColumnarEngineKey,
@@ -479,15 +412,6 @@ struct UpdateBatch<'a> {
     closings: &'a [Option<Vec<Value>>],
     pre_images: &'a [Option<Vec<Value>>],
     stamp: i64,
-}
-
-struct PreparedColumnarUpdate {
-    old_pk_bytes: Vec<u8>,
-    new_pk_bytes: Vec<u8>,
-    old_location: RowLocation,
-    old_surrogate: Option<Surrogate>,
-    flushed_surrogate: Option<Surrogate>,
-    pk_changed: bool,
 }
 
 struct UpdateRollback {

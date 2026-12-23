@@ -205,6 +205,13 @@ pub enum ColumnarOp {
         /// Field assignments: `(column_name, value)`. An `Expr` value
         /// evaluates against each matched row's pre-image.
         updates: Vec<(String, super::document::UpdateValue)>,
+        /// Whether an assignment names a primary-key column, so a matched row
+        /// can take a new key. The Control Plane resolves such an update to a
+        /// `ResolvedUpdate` before it is logged or staged: a moved row takes
+        /// the surrogate bound to its new key, and only the Control Plane
+        /// binds one. An apply that finds a moved row here refuses it.
+        #[serde(default)]
+        assigns_key: bool,
         /// System-time ordinal every new version this update writes to a
         /// bitemporal collection stamps in `_ts_system`, raised one above its
         /// key's bound row when that row sits at or above it. The write
@@ -270,16 +277,23 @@ pub enum ColumnarOp {
 
     /// Update rows the Control Plane already resolved to concrete images.
     ///
-    /// Built only for a collection carrying a write policy. The Control
-    /// Plane resolved the predicate to a row set and decided the policy
-    /// against each row's exact post-image while the writing identity was
-    /// live, so this carries the verdict, not a predicate to re-evaluate.
+    /// Built for a collection carrying a write policy, and for an update that
+    /// assigns a primary-key column. The Control Plane resolved the predicate
+    /// to a row set, decided the policy against each row's exact post-image
+    /// while the writing identity was live, and bound the surrogate of each
+    /// new key. So this carries the verdict, not a predicate to re-evaluate.
     /// The Data Plane applies exactly these rows and evaluates nothing.
     ResolvedUpdate {
         collection: QualifiedCollection,
         /// (primary key, full post-image) for each row the Control Plane
         /// resolved and the write policy admitted.
         rows: Vec<(nodedb_types::Value, Vec<nodedb_types::Value>)>,
+        /// The surrogate bound to each row's new primary key, index-aligned
+        /// with `rows`. `None` for a row that keeps its key. Empty when no row
+        /// changes its key. The log carries it, so every replica and every
+        /// replay stores a moved row under the same surrogate.
+        #[serde(default)]
+        new_surrogates: Vec<Option<Surrogate>>,
         /// Live `sys_from` ordinal captured for each row during resolve, used
         /// at apply time to reject concurrent drift with `OllpRetryRequired`.
         #[serde(default)]
@@ -358,6 +372,9 @@ pub enum ColumnarOp {
         /// True for UPDATE, false for DELETE.
         is_update: bool,
         rls_write_check: RlsWriteCheck,
+        /// The rows `filters` matches, as for `ColumnarOp::Update::system_time`.
+        #[serde(default)]
+        system_time: SystemTimeScope,
     },
 
     /// Cursor-paginated raw scan for the clone materializer.

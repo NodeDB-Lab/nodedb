@@ -19,7 +19,7 @@ use nodedb_physical::physical_plan::SpatialPredicate;
 use nodedb_spatial::Metric;
 use nodedb_types::SurrogateBitmap;
 
-use super::cut_rows::CandidateBodies;
+use super::cut_rows::CandidateRead;
 use super::full_scan::SpatialFullScanParams;
 use super::prefilter::prefilter_admits;
 use crate::data::executor::handlers::search_cut::SearchCut;
@@ -180,8 +180,8 @@ impl CoreLoop {
         // cut finds the live entries inserted at or below the cut and the
         // ended entries visible there. The reverse map keys a candidate per
         // engine: a document collection's row by its hex surrogate (see
-        // `apply_point_put_spatial`), a columnar-family row by its user `id`
-        // (see `index_columnar_geometry_columns`).
+        // `apply_point_put_spatial`), a columnar-family row by its primary
+        // key (see `columnar_spatial_doc_id`).
         let doc_map_id = |entry_id: u64| {
             self.spatial_doc_map
                 .get(&(
@@ -215,12 +215,19 @@ impl CoreLoop {
         );
 
         let identity_column = self.identity_column(db_id.as_u64(), tid, collection);
-        let mut bodies = CandidateBodies {
+        let read = CandidateRead {
             database_id: db_id.as_u64(),
             tid,
             collection,
             at: cut.at,
-            columnar: None,
+        };
+        // The scan stops at the LIMIT only when no staged row merges into its
+        // result.
+        let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
+        let stop_at = if self.overlay_stages_collection(overlay_txn, &coll_key) {
+            usize::MAX
+        } else {
+            limit
         };
 
         // 5. Exact predicate refinement on each candidate's body at the
@@ -231,25 +238,25 @@ impl CoreLoop {
             if deadline.expired() {
                 return self.response_error(task, ErrorCode::DeadlineExceeded);
             }
-            if results.len() >= limit {
+            if results.len() >= stop_at {
                 break;
-            }
-            // Prefilter: skip candidates not in the surrogate bitmap before
-            // any geometry evaluation.
-            if let Some(bitmap) = prefilter
-                && !prefilter_admits(bitmap, doc_id)
-            {
-                continue;
             }
             // A candidate with no version the read sees is no row of it. A
             // body that does not read fails the scan: skipped, it would read
             // as "no row matched the geometry".
-            let doc_mp = match self.spatial_candidate_body(&mut bodies, doc_id) {
-                Ok(Some(doc_mp)) => doc_mp,
+            let row = match self.spatial_candidate_row(read, doc_id) {
+                Ok(Some(row)) => row,
                 Ok(None) => continue,
                 Err(e) => return self.response_error(task, e),
             };
-            let doc = match doc_format::decode_document_value(&doc_mp) {
+            // Prefilter: skip rows not in the surrogate bitmap before any
+            // geometry evaluation.
+            if let Some(bitmap) = prefilter
+                && !prefilter_admits(bitmap, row.surrogate)
+            {
+                continue;
+            }
+            let doc = match doc_format::decode_document_value(&row.body) {
                 Ok(d) => d,
                 Err(e) => return self.response_error(task, e),
             };
@@ -284,14 +291,15 @@ impl CoreLoop {
             }
 
             results.push(SpatialHit::new(
-                doc_id,
-                project_doc(&doc, doc_id, projection, &identity_column),
+                row.surrogate,
+                row.pk,
+                project_doc(&doc, row.identity.as_deref(), projection, &identity_column),
             ));
         }
 
         // The issuing transaction's staged writes merge into a current read
         // and a read at its own snapshot.
-        if let Some(txn_id) = task.request.txn_id.filter(|_| cut.merge_overlay)
+        if let Some(txn_id) = overlay_txn
             && let Err(e) = self.merge_overlay_into_spatial_scan(
                 SpatialOverlayMergeParams {
                     txn_id,
@@ -309,6 +317,7 @@ impl CoreLoop {
         {
             return self.response_error(task, e);
         }
+        results.truncate(limit);
 
         match response_codec::encode_native_rows(&hit_rows(results)) {
             Ok(payload) => self.response_with_payload(task, payload),

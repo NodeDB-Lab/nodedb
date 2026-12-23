@@ -4,6 +4,7 @@ use nodedb_types::value::Value;
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::tests::make_core_with_dir;
+use crate::data::executor::handlers::columnar_row_key::columnar_spatial_doc_id;
 use crate::types::{DatabaseId, TenantId};
 
 type EngineKey = (DatabaseId, TenantId, String);
@@ -110,4 +111,82 @@ fn a_corrupt_segment_cell_refuses_the_restore() {
         matches!(result, Err(crate::Error::SegmentCorrupted { ref detail }) if detail.contains("segment 1 of 'geo'")),
         "{result:?}"
     );
+}
+
+#[test]
+fn a_non_text_key_rebuilds_its_geometry_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::nullable("loc", ColumnType::Geometry),
+    ])
+    .expect("valid");
+    let mut engine = MutationEngine::new(key().2.clone(), schema);
+    let row = vec![
+        Value::Integer(12),
+        Value::String(r#"{"type":"Point","coordinates":[1.0,2.0]}"#.into()),
+    ];
+    engine.insert(&row, 1).expect("insert");
+    let pk = engine.encode_pk_from_row(&row).expect("row key");
+
+    core.restore_columnar_geometry_indexes(&key(), &engine, &[])
+        .expect("restore");
+
+    let held: Vec<&String> = core.spatial_doc_map.values().collect();
+    assert_eq!(held, vec![&columnar_spatial_doc_id(&pk)]);
+}
+
+/// A sync client's geometry is a sparse document. The columnar rows do not
+/// hold it, so the rebuild keeps its entry. An entry whose document is gone
+/// is dropped.
+#[test]
+fn a_sparse_documents_entry_survives_the_rebuild() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let (engine, blob) = flushed_engine(&core);
+    let (db, tenant, collection) = key();
+    let held = nodedb_types::StorageKey::for_surrogate(nodedb_types::Surrogate::new(10));
+    let gone = nodedb_types::StorageKey::for_surrogate(nodedb_types::Surrogate::new(11));
+    let body = nodedb_types::json_to_msgpack(&serde_json::json!({"id": "x"})).expect("encode");
+    core.sparse
+        .put(
+            db.as_u64(),
+            tenant.as_u64(),
+            &collection,
+            &held,
+            &body,
+            core.bitemporal_ordinal(),
+        )
+        .expect("sparse put");
+    let memory = nodedb_mem::ScopedMemory::new(
+        core.governor.clone(),
+        db,
+        tenant,
+        nodedb_mem::EngineId::Spatial,
+    );
+    let mut tree =
+        crate::engine::spatial::RTree::new(memory, crate::engine::spatial::TreeSrid::WGS84);
+    for (entry_id, doc) in [(1, &held), (2, &gone)] {
+        tree.insert(crate::engine::spatial::RTreeEntry {
+            id: entry_id,
+            bbox: nodedb_types::BoundingBox::new(3.0, 3.0, 3.0, 3.0),
+        });
+        core.spatial_doc_map.insert(
+            (db, tenant, collection.clone(), "loc".to_string(), entry_id),
+            doc.to_string(),
+        );
+    }
+    core.spatial_indexes
+        .insert((db, tenant, collection, "loc".to_string()), tree);
+
+    core.restore_columnar_geometry_indexes(&key(), &engine, &[blob])
+        .expect("restore");
+
+    let pk = nodedb_columnar::pk_index::encode_pk(&Value::String("a".into()));
+    let mut expected = vec![held.to_string(), columnar_spatial_doc_id(&pk)];
+    expected.sort();
+    let mut kept: Vec<String> = core.spatial_doc_map.values().cloned().collect();
+    kept.sort();
+    assert_eq!(kept, expected);
 }

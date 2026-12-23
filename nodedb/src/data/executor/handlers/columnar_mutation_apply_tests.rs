@@ -1,5 +1,6 @@
 use super::*;
 use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+use crate::data::executor::handlers::columnar_update_prepare::MovedRowSurrogates;
 use nodedb_types::columnar::{ColumnDef, ColumnType};
 use nodedb_types::{DatabaseId, Surrogate};
 
@@ -43,10 +44,13 @@ fn an_update_of_a_flushed_row_keeps_the_surrogate_its_segment_records() {
             &make_default_task(),
             &key,
             &schema(),
-            &[(
-                Value::Integer(1),
-                vec![Value::Integer(1), Value::Integer(99)],
-            )],
+            ColumnarUpdateRows {
+                rows: &[(
+                    Value::Integer(1),
+                    vec![Value::Integer(1), Value::Integer(99)],
+                )],
+                moved: MovedRowSurrogates::Bound(&[]),
+            },
             None,
             None,
         )
@@ -115,13 +119,16 @@ fn an_update_refused_partway_reverses_the_rows_it_already_changed() {
         &make_default_task(),
         &key,
         &schema(),
-        &[
-            (
-                Value::Integer(1),
-                vec![Value::Integer(1), Value::Integer(11)],
-            ),
-            (Value::Integer(2), vec![Value::Integer(2), Value::Null]),
-        ],
+        ColumnarUpdateRows {
+            rows: &[
+                (
+                    Value::Integer(1),
+                    vec![Value::Integer(1), Value::Integer(11)],
+                ),
+                (Value::Integer(2), vec![Value::Integer(2), Value::Null]),
+            ],
+            moved: MovedRowSurrogates::Bound(&[]),
+        },
         None,
         None,
     );
@@ -179,8 +186,11 @@ fn a_delete_refused_partway_restores_the_rows_it_already_removed() {
     assert_eq!(bound_row(&core, &key, 1).map(|loc| loc.row_index), Some(0));
 }
 
+/// Rejects 101/102/103 on ids 2/3/4: a moved row that keeps the surrogate of
+/// its old key. Mutation: store `prep.old_surrogate` in phase 2 of
+/// `apply_columnar_update_phases`.
 #[test]
-fn pk_shift_id_plus_one_preserves_every_row_and_surrogate() {
+fn a_key_shift_stores_each_row_under_the_surrogate_of_its_new_key() {
     use crate::bridge::envelope::Status;
     use crate::data::executor::handlers::columnar_mutation::ColumnarDml;
     use nodedb_physical::physical_plan::UpdateValue;
@@ -225,6 +235,11 @@ fn pk_shift_id_plus_one_preserves_every_row_and_surrogate() {
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[
+            Some(Surrogate::new(102)),
+            Some(Surrogate::new(103)),
+            Some(Surrogate::new(104)),
+        ]),
         None,
     );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
@@ -246,15 +261,17 @@ fn pk_shift_id_plus_one_preserves_every_row_and_surrogate() {
     assert_eq!(
         rows,
         vec![
-            (Some(Surrogate::new(101)), 2, 10),
-            (Some(Surrogate::new(102)), 3, 20),
-            (Some(Surrogate::new(103)), 4, 30),
+            (Some(Surrogate::new(102)), 2, 10),
+            (Some(Surrogate::new(103)), 3, 20),
+            (Some(Surrogate::new(104)), 4, 30),
         ]
     );
     assert!(bound_row(&core, &key, 1).is_none());
     assert!(bound_row(&core, &key, 4).is_some());
 }
 
+/// Rejects 22 on id 1 and 11 on id 2: surrogates that follow the rows and not
+/// the keys. Mutation: the same as for the key shift.
 #[test]
 fn pk_swap_a_and_b_preserves_both_rows_and_bitemporal_history() {
     use crate::bridge::envelope::Status;
@@ -310,6 +327,7 @@ fn pk_swap_a_and_b_preserves_both_rows_and_bitemporal_history() {
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[Some(Surrogate::new(22)), Some(Surrogate::new(11))]),
         None,
     );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
@@ -331,8 +349,8 @@ fn pk_swap_a_and_b_preserves_both_rows_and_bitemporal_history() {
     assert_eq!(
         rows,
         vec![
-            (Some(Surrogate::new(22)), 1, 20),
-            (Some(Surrogate::new(11)), 2, 10),
+            (Some(Surrogate::new(11)), 1, 20),
+            (Some(Surrogate::new(22)), 2, 10),
         ]
     );
 
@@ -381,28 +399,31 @@ fn pk_swap_a_and_b_preserves_both_rows_and_bitemporal_history() {
         &make_default_task(),
         &bt_key,
         &bt_schema,
-        &[
-            (
-                Value::Integer(2),
-                vec![
-                    Value::Integer(200),
-                    Value::Integer(0),
-                    Value::Integer(i64::MAX),
-                    Value::Integer(1),
-                    Value::Integer(20),
-                ],
-            ),
-            (
-                Value::Integer(1),
-                vec![
-                    Value::Integer(100),
-                    Value::Integer(0),
-                    Value::Integer(i64::MAX),
+        ColumnarUpdateRows {
+            rows: &[
+                (
                     Value::Integer(2),
-                    Value::Integer(10),
-                ],
-            ),
-        ],
+                    vec![
+                        Value::Integer(200),
+                        Value::Integer(0),
+                        Value::Integer(i64::MAX),
+                        Value::Integer(1),
+                        Value::Integer(20),
+                    ],
+                ),
+                (
+                    Value::Integer(1),
+                    vec![
+                        Value::Integer(100),
+                        Value::Integer(0),
+                        Value::Integer(i64::MAX),
+                        Value::Integer(2),
+                        Value::Integer(10),
+                    ],
+                ),
+            ],
+            moved: MovedRowSurrogates::Bound(&[Some(Surrogate::new(31)), Some(Surrogate::new(32))]),
+        },
         Some(300),
         None,
     )
@@ -464,6 +485,7 @@ fn duplicate_target_pk_is_rejected_with_23505_without_mutating() {
             "id".to_string(),
             UpdateValue::Literal(nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("lit")),
         )],
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert!(
@@ -481,4 +503,49 @@ fn duplicate_target_pk_is_rejected_with_23505_without_mutating() {
             vec![Value::Integer(2), Value::Integer(20)],
         ]
     );
+}
+
+/// Rejects a silent move under the old surrogate when the write carries none
+/// for the new key. Mutation: return `old_surrogate` in place of
+/// `unbound_new_key` in `prepare_columnar_updates`, and the update applies.
+#[test]
+fn a_moved_row_without_a_bound_surrogate_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let key = two_row_key(&mut core);
+    let rows = [(
+        Value::Integer(1),
+        vec![Value::Integer(3), Value::Integer(10)],
+    )];
+
+    let refused = core.apply_columnar_update_rows(
+        &make_default_task(),
+        &key,
+        &schema(),
+        ColumnarUpdateRows {
+            rows: &rows,
+            moved: MovedRowSurrogates::Bound(&[]),
+        },
+        None,
+        None,
+    );
+    assert!(matches!(refused, Err(crate::Error::Internal { .. })));
+    assert!(bound_row(&core, &key, 1).is_some());
+    assert!(bound_row(&core, &key, 3).is_none());
+
+    // A log record that names no surrogate still applies its committed move.
+    core.apply_columnar_update_rows(
+        &make_default_task(),
+        &key,
+        &schema(),
+        ColumnarUpdateRows {
+            rows: &rows,
+            moved: MovedRowSurrogates::KeepOld,
+        },
+        None,
+        None,
+    )
+    .expect("replay");
+    assert!(bound_row(&core, &key, 1).is_none());
+    assert!(bound_row(&core, &key, 3).is_some());
 }

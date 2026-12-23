@@ -10,6 +10,7 @@ use std::path::Path;
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::timeseries_checkpoint::stamp::{TS_STAMP_FILE, write_ts_stamp};
+use crate::storage::columnar_shared_surrogate::warn_shared_live_surrogates;
 use crate::types::TsFlushedCollectionBlob;
 
 /// The partition commit marker. A partition directory without it is treated as
@@ -313,6 +314,7 @@ impl CoreLoop {
     /// - Reconstructs the `MutationEngine` via `MutationEngine::from_snapshot`.
     /// - Inserts the engine into `columnar_engines` and any returned flushed
     ///   segment blobs into `columnar_flushed_segments`.
+    /// - Rebuilds the collection's geometry R-trees from the restored rows.
     ///
     /// **Collision handling depends on `replace_mode`:**
     /// - `!replace_mode` (user RESTORE): fail-closed — if either
@@ -382,12 +384,17 @@ impl CoreLoop {
                     }
                 })?;
 
-            self.columnar_engines.insert(engine_key.clone(), engine);
+            warn_shared_live_surrogates(&engine, &flushed_surrogates);
             // The snapshot's segments carry ids a corrupt local one had.
             self.release_quarantined_segments(
                 crate::storage::quarantine::QuarantineEngine::Columnar,
                 &engine_key,
             );
+            // An R-tree image installed before this names rows by the key its
+            // node indexed under. The rebuild indexes every restored row under
+            // its primary key and drops the entries it cannot derive.
+            self.restore_columnar_geometry_indexes(&engine_key, &engine, &flushed)?;
+            self.columnar_engines.insert(engine_key.clone(), engine);
             if !flushed.is_empty() {
                 self.columnar_flushed_segments
                     .insert(engine_key.clone(), flushed);

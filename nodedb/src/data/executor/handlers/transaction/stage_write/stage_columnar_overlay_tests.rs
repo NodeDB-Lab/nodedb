@@ -125,6 +125,34 @@ fn update_plan(
         system_time: SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        assigns_key: false,
+    })
+}
+
+/// The resolved form of an UPDATE that moves the row at `pk` to the key of
+/// `row`, whose surrogate is `new_surrogate`.
+fn move_plan(
+    collection: &str,
+    pk: &str,
+    row: (&str, i64, &str),
+    new_surrogate: u32,
+) -> PhysicalPlan {
+    PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
+        rows: vec![(
+            Value::String(pk.into()),
+            vec![
+                Value::String(row.0.into()),
+                Value::Integer(row.1),
+                Value::String(row.2.into()),
+            ],
+        )],
+        expected_versions: Vec::new(),
+        system_from: None,
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+        new_surrogates: vec![Some(Surrogate::new(new_surrogate))],
     })
 }
 
@@ -283,8 +311,11 @@ fn resolve_and_commit(core: &mut CoreLoop, txn_id: TxnId, plans: &[PhysicalPlan]
     redo
 }
 
+/// Rejects surrogates [1, 1] in the redo: 'A' and 'B' under one surrogate.
+/// Mutation: pass `row.matched_surrogate` to `resolve_columnar_write_slot`
+/// for a moved row in `stage_columnar_resolved_rows`.
 #[test]
-fn pk_moving_update_then_reinsert_old_pk_with_colliding_surrogate_preserves_both_rows() {
+fn a_moved_row_and_a_new_row_at_its_old_key_commit_under_two_surrogates() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
     let coll = "col_move_reinsert";
@@ -293,21 +324,14 @@ fn pk_moving_update_then_reinsert_old_pk_with_colliding_surrogate_preserves_both
     let txn = TxnId::new(101);
     let st = stage_task(txn);
 
-    let move_op = update_plan(
-        coll,
-        eq_id_filter("A"),
-        vec![
-            literal_update("id", Value::String("B".into())),
-            literal_update("v", Value::Integer(20)),
-        ],
-    );
+    let move_op = move_plan(coll, "A", ("B", 20, "orig"), 2);
     assert_eq!(
         affected_count(&core.execute_stage_write(&st, TID, &move_op)),
         1
     );
 
-    // Re-inserting 'A' with colliding planner surrogate 1 must succeed and
-    // allocate a fresh synthetic slot without clobbering moved 'B' in slot 1.
+    // 'A' is inserted again under the surrogate bound to it. Slot 1 holds the
+    // tombstone of the moved row, so the new row takes a synthetic slot.
     let reinsert_op = insert_plan(
         coll,
         row_obj("A", 30, "reinserted"),
@@ -349,8 +373,9 @@ fn pk_moving_update_then_reinsert_old_pk_with_colliding_surrogate_preserves_both
     assert_eq!(redo.ops.len(), 1);
     let img_rec: ColumnarImageWalRecord =
         zerompk::from_msgpack(&redo.ops[0].payload).expect("decode columnar image record");
-    assert_eq!(img_rec.rows.len(), 2);
-    assert!(img_rec.rows.iter().all(|r| r.surrogate == 1));
+    let mut surrogates: Vec<u32> = img_rec.rows.iter().map(|r| r.surrogate).collect();
+    surrogates.sort_unstable();
+    assert_eq!(surrogates, vec![1, 2]);
 
     assert_eq!(
         scan_tuples(&mut core, coll, None),
@@ -385,17 +410,13 @@ fn pk_moving_update_rejects_duplicate_insert_on_new_pk_and_merges_on_conflict() 
     let txn = TxnId::new(102);
     let st = stage_task(txn);
 
-    let move_op = update_plan(
-        coll,
-        eq_id_filter("A"),
-        vec![literal_update("id", Value::String("B".into()))],
-    );
+    let move_op = move_plan(coll, "A", ("B", 10, "orig"), 2);
     assert_eq!(
         affected_count(&core.execute_stage_write(&st, TID, &move_op)),
         1
     );
 
-    // Staged UPDATE moved slot 1 onto 'B', so duplicate INSERT 'B' must be rejected.
+    // A staged UPDATE moved 'A' onto 'B', so duplicate INSERT 'B' must be rejected.
     for dup_surrogate in [2u32, 1u32] {
         let dup_insert = insert_plan(
             coll,
@@ -479,7 +500,7 @@ fn two_live_base_rows_sharing_one_surrogate_operate_independently_in_txn() {
                 1,
             )
             .expect("seed A");
-        // PK-changing update preserves surrogate 10 onto B, then inserting A reuses 10.
+        // A store can hold two live rows under surrogate 10.
         engine
             .update(
                 &Value::String("A".into()),

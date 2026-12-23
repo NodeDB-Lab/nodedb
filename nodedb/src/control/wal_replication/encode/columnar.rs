@@ -207,19 +207,23 @@ fn build_resolved_write(
 pub(super) fn bulk_resolved_update(
     collection: &str,
     rows: &[(nodedb_types::Value, Vec<nodedb_types::Value>)],
+    new_surrogates: &[Option<nodedb_types::Surrogate>],
     expected_versions: &[i64],
     returning: Option<Vec<u8>>,
     rls_filters: &[u8],
 ) -> crate::Result<ReplicatedWrite> {
+    let moved = aligned_new_surrogates(collection, rows.len(), new_surrogates)?;
     let encoded_rows = rows
         .iter()
-        .map(|(pk, new_row)| {
+        .zip(moved)
+        .map(|((pk, new_row), new_surrogate)| {
             Ok(super::super::types::ColumnarResolvedRow {
                 pk_msgpack: encode_resolved_value(collection, pk)?,
                 new_row_msgpack: encode_resolved_value(
                     collection,
                     &nodedb_types::Value::Array(new_row.clone()),
                 )?,
+                new_surrogate,
             })
         })
         .collect::<crate::Result<_>>()?;
@@ -232,6 +236,32 @@ pub(super) fn bulk_resolved_update(
         returning,
         rls_filters,
     ))
+}
+
+/// The new surrogate of each of `row_count` resolved rows, one entry per row.
+/// An empty `new_surrogates` says that no row moves to another key. `Err`
+/// when a non-empty list does not cover every row.
+pub(crate) fn aligned_new_surrogates(
+    collection: &str,
+    row_count: usize,
+    new_surrogates: &[Option<nodedb_types::Surrogate>],
+) -> crate::Result<Vec<Option<u32>>> {
+    if new_surrogates.is_empty() {
+        return Ok(vec![None; row_count]);
+    }
+    if new_surrogates.len() != row_count {
+        return Err(crate::Error::Internal {
+            detail: format!(
+                "resolved update of '{collection}' carries {} new surrogates for {row_count} \
+                 rows; the write is not logged, run the statement again",
+                new_surrogates.len()
+            ),
+        });
+    }
+    Ok(new_surrogates
+        .iter()
+        .map(|surrogate| surrogate.map(|surrogate| surrogate.as_u32()))
+        .collect())
 }
 
 /// Columnar resolved-row-set DELETE: a governed SQL delete (see
@@ -251,6 +281,7 @@ pub(super) fn bulk_resolved_delete(
             Ok(super::super::types::ColumnarResolvedRow {
                 pk_msgpack: encode_resolved_value(collection, pk)?,
                 new_row_msgpack: Vec::new(),
+                new_surrogate: None,
             })
         })
         .collect::<crate::Result<_>>()?;

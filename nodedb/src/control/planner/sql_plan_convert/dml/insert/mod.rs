@@ -5,7 +5,7 @@ mod convert;
 mod identity;
 mod schema;
 
-pub(crate) use composite_identity::composite_identity_of;
+pub(crate) use composite_identity::{composite_identity, composite_identity_of};
 pub(super) use schema::build_schema_bytes;
 pub(crate) use schema::{DEFAULT_IDENTITY_COLUMN, build_columnar_schema, declared_key_columns};
 

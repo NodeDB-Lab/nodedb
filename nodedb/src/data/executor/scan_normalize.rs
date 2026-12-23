@@ -339,7 +339,7 @@ impl CoreLoop {
 /// column's text, or empty when the row has none, and the row keyed by
 /// column name. The native encoding keeps `DECIMAL`, `UUID` and other typed
 /// cells typed for the relational paths that read these rows.
-fn columnar_row_to_doc(
+pub(in crate::data::executor) fn columnar_row_to_doc(
     schema: &nodedb_types::columnar::ColumnarSchema,
     row: Vec<nodedb_types::value::Value>,
 ) -> crate::Result<(String, Vec<u8>)> {

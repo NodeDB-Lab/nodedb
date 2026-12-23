@@ -82,3 +82,14 @@ fn empty_matches_nothing() {
         assert!(!apply_predicate(&predicate, &q, &empty, 1e9, &metric(4326)).unwrap());
     }
 }
+
+/// A document row lacking its identity column gains its storage identity. A
+/// columnar-family row has none and gains no column.
+#[test]
+fn projection_injects_only_a_storage_identity() {
+    let doc = Value::Object([("v".to_string(), Value::Integer(1))].into_iter().collect());
+    let document = project_doc(&doc, Some("0000000a"), &[], "id");
+    assert_eq!(document.get("id"), Some(&Value::String("0000000a".into())));
+    assert_eq!(project_doc(&doc, None, &[], "id"), doc);
+    assert_eq!(project_doc(&doc, None, &["v".to_string()], "id"), doc);
+}

@@ -54,6 +54,7 @@ mod wal_replay;
 mod wal_replay_all;
 mod wal_replay_columnar_dml;
 mod wal_replay_columnar_image;
+mod wal_replay_columnar_image_rows;
 mod wal_replay_columnar_restore;
 mod wal_replay_columnar_truncate;
 mod wal_replay_document_index;

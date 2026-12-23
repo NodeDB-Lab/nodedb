@@ -186,6 +186,7 @@ fn resolved_update_applies_exactly_the_shipped_post_images() {
         ColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &rows,
+            moved: MovedRowSurrogates::Bound(&[]),
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
             returning: None,
@@ -242,6 +243,7 @@ fn missing_shipped_pk_retries_and_mutates_nothing() {
         ColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &rows,
+            moved: MovedRowSurrogates::Bound(&[]),
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
             returning: None,
@@ -315,6 +317,7 @@ fn resolved_update_still_consults_the_write_gate() {
         ColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &rows,
+            moved: MovedRowSurrogates::Bound(&[]),
             system_from: None,
             rls_write_check: &RlsWriteCheck::Predicate(owner_policy),
             returning: None,
@@ -432,6 +435,7 @@ fn resolved_update_past_a_declared_width_changes_nothing() {
         ColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &rows,
+            moved: MovedRowSurrogates::Bound(&[]),
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
             returning: None,
@@ -471,6 +475,7 @@ fn predicate_update_past_a_declared_width_changes_nothing() {
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert!(is_out_of_range(&resp), "{:?}", resp.error_code);
@@ -499,6 +504,7 @@ fn resolved_update_and_delete_returning_emit_post_and_pre_images() {
         ColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &rows,
+            moved: MovedRowSurrogates::Bound(&[]),
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
             returning: Some(&spec),
@@ -606,6 +612,7 @@ fn resolved_update_and_delete_invalidate_aggregate_cache() {
         ColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &[],
+            moved: MovedRowSurrogates::Bound(&[]),
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
             returning: None,
@@ -636,6 +643,7 @@ fn resolved_update_and_delete_invalidate_aggregate_cache() {
         ColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &rows,
+            moved: MovedRowSurrogates::Bound(&[]),
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
             returning: None,
@@ -708,6 +716,7 @@ fn concurrent_non_pk_update(core: &mut CoreLoop, task: &ExecutionTask, id: i64, 
             rls_filters: &[],
         },
         &updates,
+        MovedRowSurrogates::Bound(&[]),
         None,
     );
     assert_eq!(resp.status, crate::bridge::envelope::Status::Ok);
@@ -751,6 +760,7 @@ fn concurrent_non_pk_update_triggers_ollp_retry_for_resolved_update() {
         CheckedColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &resolved,
+            new_surrogates: &[],
             expected_versions: &versions,
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
@@ -804,6 +814,7 @@ fn concurrent_aba_non_pk_update_triggers_ollp_retry() {
         CheckedColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &resolved,
+            new_surrogates: &[],
             expected_versions: &versions,
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
@@ -898,6 +909,7 @@ fn checked_resolved_update_and_delete_apply_when_versions_match() {
         CheckedColumnarResolvedUpdate {
             collection: COLLECTION,
             rows: &resolved,
+            new_surrogates: &[],
             expected_versions: &upd_versions,
             system_from: None,
             rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),

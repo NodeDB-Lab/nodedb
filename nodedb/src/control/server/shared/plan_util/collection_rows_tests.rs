@@ -253,6 +253,7 @@ fn columnar_and_spatial_row_ops_name_their_collection() {
             updates: Vec::new(),
             is_update: true,
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            system_time: nodedb_types::SystemTimeScope::Current,
         }),
         PhysicalPlan::Columnar(ColumnarOp::MaterializeScan {
             collection: docs(),

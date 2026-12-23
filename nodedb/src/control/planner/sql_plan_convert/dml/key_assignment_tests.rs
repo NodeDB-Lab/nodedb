@@ -35,6 +35,25 @@ fn an_assignment_naming_the_key_keeps_it() {
         .expect("a non-key assignment is unchecked");
 }
 
+/// A KV predicate update that assigns the key is refused, and one that
+/// assigns the key column to itself is not. Rejects an `UPDATE 1` that
+/// rewrites the key cell and leaves the storage key.
+/// Red when `check_predicate_keeps_key` returns `Ok` for every assignment.
+#[test]
+fn a_predicate_assignment_moving_the_key_is_refused() {
+    let moved = assign(SqlExpr::Literal(SqlValue::String("k2".into())));
+    assert_eq!(
+        constraint_of(check_predicate_keeps_key("kv", "id", &moved)),
+        "primary_key_immutable"
+    );
+    let itself = assign(SqlExpr::Column {
+        table: None,
+        name: "ID".into(),
+    });
+    check_predicate_keeps_key("kv", "id", &itself).expect("the column names the row's key");
+    check_predicate_keeps_key("kv", "k", &moved).expect("`id` is not the key column");
+}
+
 #[test]
 fn an_assignment_moving_the_key_is_refused() {
     let moved = assign(SqlExpr::Literal(SqlValue::String("k2".into())));

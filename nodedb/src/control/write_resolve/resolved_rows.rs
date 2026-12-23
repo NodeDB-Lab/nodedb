@@ -5,7 +5,7 @@
 use nodedb_physical::physical_plan::{
     DocumentResolvedMutation, KvResolvedMutation, VectorResolvedMutation,
 };
-use nodedb_types::Value;
+use nodedb_types::{Surrogate, Value};
 
 /// Concrete rows a governed predicate `UPDATE`/`DELETE` resolved to, after the
 /// Data Plane decided the write policy against each one's exact image.
@@ -13,10 +13,14 @@ use nodedb_types::Value;
 /// is lossy for several types, so a JSON-roundtripped row is not the row.
 pub enum ResolvedRows {
     /// `(primary key, full post-image)` for every row the policy admitted,
-    /// plus each matched row's live `sys_from` version ordinal.
+    /// plus each matched row's live `sys_from` version ordinal. The ordinals
+    /// are empty for a resolve inside a transaction block.
     Update {
         rows: Vec<(Value, Vec<Value>)>,
         expected_versions: Vec<i64>,
+        /// The surrogate bound to the new primary key of each row the update
+        /// moves to another key, aligned with `rows`. Empty when no row moves.
+        new_surrogates: Vec<Option<Surrogate>>,
     },
     /// Primary key of every row the policy admitted for removal, plus each
     /// matched row's live `sys_from` version ordinal.

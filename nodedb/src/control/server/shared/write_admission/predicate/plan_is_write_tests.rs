@@ -68,6 +68,7 @@ fn a_columnar_resolve_pass_is_not_a_write() {
         updates: Vec::new(),
         is_update: false,
         rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+        system_time: nodedb_types::SystemTimeScope::Current,
     });
     assert_eq!(required_permission(&plan), Permission::Write);
     assert!(!plan_is_write(&plan));

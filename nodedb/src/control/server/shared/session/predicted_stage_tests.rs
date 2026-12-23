@@ -69,6 +69,7 @@ async fn unkeyed_dml_stages_and_records_predicate_read_under_snapshot() {
             system_time: SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            assigns_key: false,
         }),
         post_set_op: PostSetOp::None,
         txn_id: None,

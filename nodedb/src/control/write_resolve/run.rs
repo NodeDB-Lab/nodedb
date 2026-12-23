@@ -112,7 +112,7 @@ pub async fn run_write_resolve(
 /// Turn the Data Plane's `Error::DataPlane` policy refusal into the same
 /// `RejectedAuthz` a directly dispatched statement returns, so SQLSTATE and
 /// message stay identical either way.
-fn surface_policy_refusal(error: crate::Error, tenant_id: TenantId) -> crate::Error {
+pub(super) fn surface_policy_refusal(error: crate::Error, tenant_id: TenantId) -> crate::Error {
     match error {
         crate::Error::DataPlane(ErrorCode::RejectedAuthz { resource }) => {
             crate::Error::RejectedAuthz {

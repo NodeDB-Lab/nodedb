@@ -45,12 +45,12 @@
 
 use super::core_loop::CoreLoop;
 use super::handlers::columnar_mutation::ColumnarDml;
+use super::handlers::columnar_update_prepare::MovedRowSurrogates;
 use crate::bridge::envelope::{PhysicalPlan, Status};
 use crate::types::{DatabaseId, Lsn, TenantId};
 use nodedb_physical::physical_plan::ColumnarOp;
-use nodedb_types::RlsWriteCheck;
-use nodedb_types::Value;
 use nodedb_types::columnar::ColumnarDmlWalRecord;
+use nodedb_types::{RlsWriteCheck, Surrogate, Value};
 
 impl CoreLoop {
     /// Try to decode `payload` as a `columnar_dml` predicate-DML record and,
@@ -156,6 +156,7 @@ impl CoreLoop {
                 system_time: nodedb_types::SystemTimeScope::Current,
                 returning: None,
                 rls_filters: Vec::new(),
+                assigns_key: false,
             })
         } else {
             PhysicalPlan::Columnar(ColumnarOp::Delete {
@@ -204,6 +205,8 @@ impl CoreLoop {
                     rls_filters: &[],
                 },
                 &updates,
+                // A predicate record names no surrogate for a moved row.
+                MovedRowSurrogates::KeepOld,
                 recording.then_some(&mut undo),
             )
         } else {
@@ -363,6 +366,16 @@ impl CoreLoop {
                 };
                 rows.push((pk, new_row));
             }
+            let new_surrogates: Vec<Option<Surrogate>> = record
+                .rows
+                .iter()
+                .map(|row| row.new_surrogate.map(Surrogate::new))
+                .collect();
+            let moved = if new_surrogates.iter().any(Option::is_some) {
+                MovedRowSurrogates::Bound(&new_surrogates)
+            } else {
+                MovedRowSurrogates::KeepOld
+            };
             let plan = PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: qualified,
                 rows: rows.clone(),
@@ -371,6 +384,7 @@ impl CoreLoop {
                 rls_write_check: replay_check.clone(),
                 returning: None,
                 rls_filters: Vec::new(),
+                new_surrogates: new_surrogates.clone(),
             });
             let task = Self::replay_task(
                 tid,
@@ -384,6 +398,7 @@ impl CoreLoop {
                 crate::data::executor::handlers::columnar_resolved_mutation::ColumnarResolvedUpdate {
                     collection: &record.collection,
                     rows: &rows,
+                    moved,
                     system_from: record.system_from,
                     rls_write_check: &replay_check,
                     returning: None,

@@ -94,6 +94,7 @@ fn columnar_and_timeseries_writes_inject_subtree_write_check_and_truncate_refuse
         rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
         returning: None,
         rls_filters: Vec::new(),
+        new_surrogates: Vec::new(),
     });
     assert!(apply(&mut resolved_update, &cache).is_ok());
     match &resolved_update {

@@ -23,6 +23,7 @@ mod kv;
 mod transaction_redo;
 mod vector;
 
+pub(crate) use columnar::aligned_new_surrogates;
 pub use entry::to_replicated_entry;
 pub use transaction_redo::{
     CHUNK_ENTRY_ENVELOPE_BYTES, CalvinEntryStamps, RedoChunkSlot, RedoEntryTarget, RedoProposal,

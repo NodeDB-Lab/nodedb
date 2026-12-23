@@ -8,7 +8,9 @@
 //! from that same read. An update on one derives its implicit-edge
 //! reconciliation from it. The stage refuses with `OllpRetryRequired` when
 //! its rows no longer match the read, staging nothing, and the read runs
-//! again. Past the retry budget the statement fails with a serialization
+//! again. An update that assigns a columnar primary key resolves to its rows
+//! and the surrogates of their new keys before it stages, under the same
+//! retry. Past the retry budget the statement fails with a serialization
 //! conflict the client retries.
 
 use std::future::Future;
@@ -21,6 +23,7 @@ use crate::control::server::shared::sql::staging_predicates::{
     is_stageable_write, records_predicate_read_before_stage,
 };
 use crate::control::state::SharedState;
+use crate::control::write_resolve::resolve_block_key_update;
 use crate::types::ReadShards;
 use nodedb_physical::physical_task::PhysicalTask;
 
@@ -65,7 +68,7 @@ where
         )
         .await
         .map_err(StagingGateError::Dispatch)?;
-        let predicate_class = read.as_ref().map(|read| read.predicate_class);
+        let mut predicate_class = read.as_ref().map(|read| read.predicate_class);
         if let Some(read) = read {
             derived.extend(read.edge_tasks);
         }
@@ -79,6 +82,14 @@ where
             predicate_class.is_some() || records_predicate_read_before_stage(&task.plan);
         let predicate_read = (needs_predicate_read && sessions.tx_snapshot(session_id).is_some())
             .then(|| (task.plan.clone(), task.tenant_id));
+        if let Some(txn_id) = txn_id
+            && let Some((resolved, class)) = resolve_block_key_update(state, &task, txn_id)
+                .await
+                .map_err(StagingGateError::Dispatch)?
+        {
+            task.plan = resolved;
+            predicate_class = Some(class);
+        }
         let route = if is_stageable_write(&task.plan) {
             let staged = stage_write(state, sessions, session_id, task, dispatch).await;
             match (staged, predicate_class) {

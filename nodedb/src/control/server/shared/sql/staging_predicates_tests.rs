@@ -140,6 +140,7 @@ fn returning_document_writes_are_stageable_and_tagged_by_command() {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: ret(),
         rls_filters: Vec::new(),
+        assigns_key: false,
     });
     assert!(is_stageable_write(&col_update));
     assert!(stages_returning(&col_update));
@@ -831,6 +832,7 @@ fn unkeyed_dml_records_predicate_read_before_stage() {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            assigns_key: false,
         }),
         PhysicalPlan::Columnar(ColumnarOp::Delete {
             collection: coll.clone(),
@@ -850,6 +852,7 @@ fn unkeyed_dml_records_predicate_read_before_stage() {
             rls_write_check: rls_write_check.clone(),
             returning: None,
             rls_filters: Vec::new(),
+            new_surrogates: Vec::new(),
         }),
         PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
             collection: coll.clone(),

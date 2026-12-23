@@ -1,6 +1,7 @@
 use super::*;
 use crate::bridge::envelope::Status;
 use crate::data::executor::core_loop::tests::make_core_with_dir;
+use crate::data::executor::handlers::columnar_row_key::columnar_spatial_doc_id;
 use crate::types::{DatabaseId, TenantId, VShardId};
 use nodedb_physical::physical_plan::ColumnarOp;
 use nodedb_types::{RlsWriteCheck, Value};
@@ -183,8 +184,9 @@ fn batch_truncate_undo_restores_rows_and_rtree_entries() {
         2,
         "pre-truncate R-tree entries are back"
     );
+    let held = [columnar_spatial_doc_id(b"a"), columnar_spatial_doc_id(b"b")];
     assert!(
-        core.spatial_doc_map.values().all(|d| d == "a" || d == "b"),
+        core.spatial_doc_map.values().all(|d| held.contains(d)),
         "only the pre-truncate rows hold entries: {:?}",
         core.spatial_doc_map
     );

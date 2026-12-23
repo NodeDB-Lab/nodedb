@@ -86,23 +86,28 @@ pub(in crate::data::executor) fn mixed_srid_error(
     }
 }
 
-/// One spatial scan result: the projected row and the surrogate it was read
-/// under. The overlay merge keys rows by `surrogate`, never by a row field,
-/// so the row names its identity by the collection's identity column alone.
+/// One spatial scan result: the projected row and the identity the overlay
+/// merge matches it by. The row itself names its identity by the
+/// collection's identity column alone.
 pub(in crate::data::executor) struct SpatialHit {
-    /// The row's surrogate, `None` when its `doc_id` is no hex surrogate.
+    /// The row's surrogate, `None` for a row that carries none.
     pub surrogate: Option<u32>,
+    /// A columnar-family row's encoded primary key. Two such rows can carry
+    /// one surrogate, so the merge matches them by this key. `None` for a
+    /// document row, which its surrogate names.
+    pub pk: Option<Vec<u8>>,
     pub row: Value,
 }
 
 impl SpatialHit {
-    /// A hit read under `doc_id`: a document row's hex storage key, or a
-    /// columnar-family row's `id` value.
-    pub(in crate::data::executor) fn new(doc_id: &str, row: Value) -> Self {
-        Self {
-            surrogate: u32::from_str_radix(doc_id, 16).ok(),
-            row,
-        }
+    /// A hit on `row`, read under `surrogate` and, in a columnar-family
+    /// collection, encoded primary key `pk`.
+    pub(in crate::data::executor) fn new(
+        surrogate: Option<u32>,
+        pk: Option<Vec<u8>>,
+        row: Value,
+    ) -> Self {
+        Self { surrogate, pk, row }
     }
 }
 
@@ -115,28 +120,33 @@ pub(in crate::data::executor) fn hit_rows(hits: Vec<SpatialHit>) -> Vec<Value> {
 ///
 /// The row names its identity under `identity_column`: the collection's
 /// declared key, else `id`. A document that holds that column keeps its own
-/// value. One that lacks it gains `doc_id` there. A declared-key row never
-/// gains an `id` beside its key.
+/// value. One that lacks it gains `storage_identity` there, a document row's
+/// identity. A columnar-family row has no `storage_identity` and gains no
+/// column. A declared-key row never gains an `id` beside its key.
 pub(in crate::data::executor) fn project_doc(
     doc: &Value,
-    doc_id: &str,
+    storage_identity: Option<&str>,
     projection: &[String],
     identity_column: &str,
 ) -> Value {
     let identity = doc
         .get(identity_column)
         .cloned()
-        .unwrap_or_else(|| Value::String(doc_id.to_string()));
+        .or_else(|| storage_identity.map(|id| Value::String(id.to_string())));
     if projection.is_empty() {
         if let Value::Object(mut map) = doc.clone() {
-            map.entry(identity_column.to_string()).or_insert(identity);
+            if let Some(identity) = identity {
+                map.entry(identity_column.to_string()).or_insert(identity);
+            }
             Value::Object(map)
         } else {
             doc.clone()
         }
     } else {
         let mut map = std::collections::HashMap::new();
-        map.insert(identity_column.to_string(), identity);
+        if let Some(identity) = identity {
+            map.insert(identity_column.to_string(), identity);
+        }
         for col in projection {
             if let Some(v) = doc.get(col) {
                 map.insert(col.clone(), v.clone());

@@ -2,22 +2,42 @@
 
 //! Columnar implementation of [`EngineWriteResolver`].
 //!
-//! Resolves a governed columnar predicate `UPDATE`/`DELETE` to the concrete
-//! rows it writes, then rebuilds it as `ColumnarOp::ResolvedUpdate` /
-//! `ResolvedDelete`.
+//! Resolves a columnar predicate `UPDATE`/`DELETE` to the concrete rows it
+//! writes, then rebuilds it as `ColumnarOp::ResolvedUpdate` /
+//! `ResolvedDelete`. Two writes resolve: one a write policy governs, and an
+//! `UPDATE` that assigns a primary-key column. The surrogate map binds a
+//! surrogate to one primary key, so a row that moves to another key takes the
+//! surrogate of that key. Only the Control Plane allocates surrogates, so the
+//! moved rows are read first and the write carries each new surrogate.
 
 use async_trait::async_trait;
-use nodedb_types::{RlsWriteCheck, Value};
+use nodedb_types::{RlsWriteCheck, SystemTimeScope, TxnId, Value};
 
 use crate::bridge::envelope::{PhysicalPlan, Status};
 use crate::control::maintenance::clone_materializer::dispatch_local_traced;
 use crate::control::state::SharedState;
 use nodedb_physical::physical_plan::{ColumnarOp, ReturningSpec};
 
+use super::moved_rows::{ResolvedUpdateEntry, bind_moved_rows};
 use super::resolved_rows::ResolvedRows;
 use super::resolver::{EngineWriteResolver, WriteResolveContext};
 
-/// A governed columnar predicate `UPDATE`/`DELETE`, extracted at interception.
+/// The rows a resolve reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResolveView {
+    /// The committed current rows. The write holds each row's version.
+    Committed,
+    /// The rows a transaction block sees: the committed rows at the cut, with
+    /// the block's staged writes on top. The block's recorded predicate read
+    /// holds the rows, so the write names no versions.
+    Block {
+        txn_id: TxnId,
+        system_time: SystemTimeScope,
+    },
+}
+
+/// A columnar predicate `UPDATE`/`DELETE` that resolves before it is written,
+/// extracted at interception.
 pub struct ColumnarWriteResolver {
     collection: nodedb_types::QualifiedCollection,
     /// Serialized `Vec<ScanFilter>` — the statement's `WHERE` clause.
@@ -28,16 +48,25 @@ pub struct ColumnarWriteResolver {
     rls_write_check: RlsWriteCheck,
     returning: Option<ReturningSpec>,
     rls_filters: Vec<u8>,
+    view: ResolveView,
 }
 
-/// The resolver for `op`, or `None` when it carries no live write predicate.
-/// Exhaustive over `ColumnarOp` — a new op fails to compile here.
+/// The resolver for `op`, or `None` when it neither carries a live write
+/// predicate nor assigns a primary-key column.
 pub(super) fn resolver_for_columnar_op(op: &ColumnarOp) -> Option<Box<dyn EngineWriteResolver>> {
+    columnar_resolver(op, ResolveView::Committed)
+        .map(|resolver| Box::new(resolver) as Box<dyn EngineWriteResolver>)
+}
+
+/// Exhaustive over `ColumnarOp` — a new op fails to compile here.
+pub(super) fn columnar_resolver(
+    op: &ColumnarOp,
+    view: ResolveView,
+) -> Option<ColumnarWriteResolver> {
+    let mut moves_keys = false;
     let (collection, filters, updates, is_update, rls_write_check, returning, rls_filters) =
         match op
     {
-        // The resolve reads the current state. A block's predicate write
-        // stages and is never resolved here.
         ColumnarOp::Update {
             collection,
             filters,
@@ -47,15 +76,19 @@ pub(super) fn resolver_for_columnar_op(op: &ColumnarOp) -> Option<Box<dyn Engine
             system_time: _,
             returning,
             rls_filters,
-        } => (
-            collection,
-            filters,
-            Some(updates),
-            true,
-            rls_write_check,
-            returning,
-            rls_filters,
-        ),
+            assigns_key,
+        } => {
+            moves_keys = *assigns_key;
+            (
+                collection,
+                filters,
+                Some(updates),
+                true,
+                rls_write_check,
+                returning,
+                rls_filters,
+            )
+        }
         ColumnarOp::Delete {
             collection,
             filters,
@@ -83,10 +116,10 @@ pub(super) fn resolver_for_columnar_op(op: &ColumnarOp) -> Option<Box<dyn Engine
         // Refused at injection under a write policy; carries no predicate.
         | ColumnarOp::Truncate { .. } => return None,
     };
-    if !rls_write_check.has_predicate() {
+    if !moves_keys && !rls_write_check.has_predicate() {
         return None;
     }
-    Some(Box::new(ColumnarWriteResolver {
+    Some(ColumnarWriteResolver {
         collection: collection.clone(),
         filters: filters.clone(),
         updates: updates.cloned().unwrap_or_default(),
@@ -94,7 +127,8 @@ pub(super) fn resolver_for_columnar_op(op: &ColumnarOp) -> Option<Box<dyn Engine
         rls_write_check: rls_write_check.clone(),
         returning: returning.clone(),
         rls_filters: rls_filters.clone(),
-    }))
+        view,
+    })
 }
 
 #[async_trait]
@@ -110,6 +144,10 @@ impl EngineWriteResolver for ColumnarWriteResolver {
             updates: self.updates.clone(),
             is_update: self.is_update,
             rls_write_check: self.rls_write_check.clone(),
+            system_time: match self.view {
+                ResolveView::Committed => SystemTimeScope::Current,
+                ResolveView::Block { system_time, .. } => system_time,
+            },
         })
     }
 
@@ -133,7 +171,10 @@ impl EngineWriteResolver for ColumnarWriteResolver {
             ctx.database_id,
             collection,
             op,
-            None,
+            match self.view {
+                ResolveView::Committed => None,
+                ResolveView::Block { txn_id, .. } => Some(txn_id),
+            },
             ctx.trace_id,
         )
         .await?;
@@ -150,7 +191,11 @@ impl EngineWriteResolver for ColumnarWriteResolver {
             });
         }
 
-        decode_resolved_payload(self.is_update, collection, &resp.payload)
+        if !self.is_update {
+            return decode_resolved_deletes(collection, &resp.payload);
+        }
+        let entries = decode_resolved_updates(collection, &resp.payload)?;
+        bind_moved_rows(state, ctx, collection, entries).await
     }
 
     fn apply(&self, resolved: ResolvedRows) -> crate::Result<PhysicalPlan> {
@@ -158,6 +203,7 @@ impl EngineWriteResolver for ColumnarWriteResolver {
             ResolvedRows::Update {
                 rows,
                 expected_versions,
+                new_surrogates,
             } => ColumnarOp::ResolvedUpdate {
                 collection: self.collection.clone(),
                 rows,
@@ -166,6 +212,7 @@ impl EngineWriteResolver for ColumnarWriteResolver {
                 rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
                 returning: self.returning.clone(),
                 rls_filters: self.rls_filters.clone(),
+                new_surrogates,
             },
             ResolvedRows::Delete {
                 pks,
@@ -197,43 +244,33 @@ impl EngineWriteResolver for ColumnarWriteResolver {
     }
 }
 
-/// Decode the flat MessagePack payload produced by `ColumnarOp::ResolveDml`
-/// into [`ResolvedRows`].
-fn decode_resolved_payload(
-    is_update: bool,
+/// Decode the flat MessagePack payload of `ColumnarOp::ResolveDml` for an
+/// update.
+fn decode_resolved_updates(
     collection: &str,
     payload: &[u8],
-) -> crate::Result<ResolvedRows> {
-    if is_update {
-        let entries: Vec<(Value, Vec<Value>, i64)> =
-            zerompk::from_msgpack(payload).map_err(|e| crate::Error::Codec {
-                detail: format!(
-                    "columnar predicate DML: could not decode resolved rows for \
-                     '{collection}': {e}"
-                ),
-            })?;
-        let (rows, expected_versions): (Vec<_>, Vec<_>) = entries
-            .into_iter()
-            .map(|(pk, values, version)| ((pk, values), version))
-            .unzip();
-        Ok(ResolvedRows::Update {
-            rows,
-            expected_versions,
-        })
-    } else {
-        let entries: Vec<(Value, i64)> =
-            zerompk::from_msgpack(payload).map_err(|e| crate::Error::Codec {
-                detail: format!(
-                    "columnar predicate DML: could not decode resolved pks for \
-                     '{collection}': {e}"
-                ),
-            })?;
-        let (pks, expected_versions): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-        Ok(ResolvedRows::Delete {
-            pks,
-            expected_versions,
-        })
-    }
+) -> crate::Result<Vec<ResolvedUpdateEntry>> {
+    zerompk::from_msgpack(payload).map_err(|e| crate::Error::Codec {
+        detail: format!(
+            "columnar predicate DML: could not decode resolved rows for '{collection}': {e}"
+        ),
+    })
+}
+
+/// Decode the flat MessagePack payload of `ColumnarOp::ResolveDml` for a
+/// delete into [`ResolvedRows`].
+fn decode_resolved_deletes(collection: &str, payload: &[u8]) -> crate::Result<ResolvedRows> {
+    let entries: Vec<(Value, i64)> =
+        zerompk::from_msgpack(payload).map_err(|e| crate::Error::Codec {
+            detail: format!(
+                "columnar predicate DML: could not decode resolved pks for '{collection}': {e}"
+            ),
+        })?;
+    let (pks, expected_versions): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+    Ok(ResolvedRows::Delete {
+        pks,
+        expected_versions,
+    })
 }
 
 #[cfg(test)]

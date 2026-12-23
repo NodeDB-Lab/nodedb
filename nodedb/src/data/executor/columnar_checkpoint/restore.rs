@@ -8,6 +8,7 @@ use super::paths::columnar_map_key;
 use crate::data::executor::checkpoint_decode_error::CheckpointDecodeError;
 use crate::data::executor::checkpoint_key::{is_keyed_checkpoint_path, read_keyed_checkpoint};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::storage::columnar_shared_surrogate::warn_shared_live_surrogates;
 use crate::types::{DatabaseId, TenantId};
 
 /// One collection's restored engine plus the two lockstep halves of its flushed
@@ -101,6 +102,7 @@ impl CoreLoop {
                 surrogates = segments.iter().map(|_| Vec::new()).collect();
             }
 
+            warn_shared_live_surrogates(&engine, &surrogates);
             decoded.push((
                 (
                     DatabaseId::new(database_id),

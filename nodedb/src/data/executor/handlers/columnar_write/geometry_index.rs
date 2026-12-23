@@ -8,6 +8,7 @@ use nodedb_types::geometry::{Srid, SridGeometry};
 use nodedb_types::value::Value;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::columnar_row_key::columnar_row_spatial_doc_id;
 use crate::data::executor::handlers::point::apply_put::SpatialEntryId;
 use crate::data::executor::spatial_key::SpatialIndexKey;
 use crate::data::executor::task::ExecutionTask;
@@ -15,7 +16,7 @@ use crate::data::executor::task::ExecutionTask;
 use super::geometry_remove::RemovedSpatialEntry;
 
 /// What one geometry-index pass changed, for a transactional caller to
-/// reverse: the entries it removed (a re-indexed `id`'s prior geometry) and
+/// reverse: the entries it removed (a re-indexed row's prior geometry) and
 /// the entries it inserted.
 #[derive(Default)]
 pub(in crate::data::executor) struct GeometryIndexDelta {
@@ -136,14 +137,12 @@ impl CoreLoop {
                 nodedb_types::Value::Object(m) => m,
                 _ => continue,
             };
-            let doc_id = obj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if doc_id.is_empty() {
-                continue;
-            }
+            let values: Vec<Value> = schema
+                .columns
+                .iter()
+                .map(|c| obj.get(&c.name).cloned().unwrap_or(Value::Null))
+                .collect();
+            let doc_id = columnar_row_spatial_doc_id(schema, &values);
             // Re-indexing this doc_id (e.g. a live geometry UPDATE) must
             // REPLACE, not append: `RTree::insert` blindly pushes a new
             // entry even when one with this id already exists, so
@@ -153,9 +152,8 @@ impl CoreLoop {
             // the same helper. The removed tuples are reported so a
             // transactional caller can put them back on rollback.
             // The entry starts where the row's stored version starts, and a
-            // prior entry of the `id` ends there.
-            let sys_from =
-                self.columnar_row_start(&(db_id, tid, collection.to_string()), schema, obj);
+            // prior entry of the row's key ends there.
+            let sys_from = self.columnar_row_start(&(db_id, tid, collection.to_string()), &values);
             let spatial_entry_id = SpatialEntryId::from_user_id(&doc_id);
             delta.removed.extend(self.remove_document_spatial_indexes(
                 db_id.as_u64(),
@@ -217,27 +215,21 @@ impl CoreLoop {
         Ok(delta)
     }
 
-    /// The system-time ordinal the stored version of row `obj` of columnar
-    /// engine `key` starts at: the version its primary key binds.
+    /// The system-time ordinal the stored version of row `values` (schema
+    /// order) of columnar engine `key` starts at: the version its primary key binds.
     /// [`nodedb_spatial::rtree::UNVERSIONED`] when the engine holds no such
     /// version or no stamp for it: its R-tree entry is then visible at every
     /// cut.
     fn columnar_row_start(
         &self,
         key: &(nodedb_types::DatabaseId, crate::types::TenantId, String),
-        schema: &ColumnarSchema,
-        obj: &std::collections::HashMap<String, Value>,
+        values: &[Value],
     ) -> i64 {
         let Some(engine) = self.columnar_engines.get(key) else {
             return nodedb_spatial::rtree::UNVERSIONED;
         };
-        let values: Vec<Value> = schema
-            .columns
-            .iter()
-            .map(|c| obj.get(&c.name).cloned().unwrap_or(Value::Null))
-            .collect();
         engine
-            .encode_pk_from_row(&values)
+            .encode_pk_from_row(values)
             .ok()
             .and_then(|pk| engine.pk_index().get(&pk).copied())
             .and_then(|loc| engine.sys_from_at(loc))

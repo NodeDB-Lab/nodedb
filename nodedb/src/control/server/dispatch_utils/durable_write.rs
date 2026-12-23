@@ -76,7 +76,9 @@ pub(crate) async fn dispatch_durable_autocommit_write(
 /// passed the clone-write gate and authorization.
 ///
 /// A write whose RLS write policy is decided per row cannot be proposed
-/// bare: a follower has no writing identity to decide the policy against. It
+/// bare: a follower has no writing identity to decide the policy against. An
+/// update that assigns a columnar primary key cannot either: a replica
+/// allocates no surrogate for the new key. Such a write
 /// resolves to a concrete row set first, on this node, and the resolved write
 /// is proposed (`control::write_resolve`), as the planned pgwire and native
 /// writes do.
@@ -120,8 +122,8 @@ pub(crate) async fn dispatch_authorized_durable_write(
 /// replica stamps the source on the write's events, so a synced write does
 /// not re-fire AFTER triggers.
 ///
-/// A write whose RLS write policy must resolve against current rows before it
-/// is proposed is refused: the resolved write carries none of the plan's sync
+/// A write that must resolve against current rows before it is proposed, for
+/// its RLS write policy or for a new primary key, is refused: the resolved write carries none of the plan's sync
 /// provenance, so the idempotency gate cannot run.
 pub(crate) async fn dispatch_authorized_durable_write_with_source(
     shared: &SharedState,
@@ -134,8 +136,9 @@ pub(crate) async fn dispatch_authorized_durable_write_with_source(
     {
         return Err(crate::Error::PlanError {
             detail: format!(
-                "a {event_source:?} write to '{}' needs its row-level-security policy resolved \
-                 before it is proposed, and the resolved write cannot carry its sync provenance",
+                "a {event_source:?} write to '{}' needs its rows resolved before it is \
+                 proposed, for a row-level-security policy or a new primary key, and the \
+                 resolved write cannot carry its sync provenance; run it as a SQL statement",
                 checked.plan().collection().unwrap_or("<unknown>")
             ),
         });

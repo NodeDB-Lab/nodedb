@@ -8,6 +8,7 @@ use nodedb_types::columnar::{ColumnType, ColumnarSchema};
 use nodedb_types::value::Value;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::columnar_row_key::columnar_row_spatial_doc_id;
 use crate::data::executor::handlers::point::apply_put::SpatialEntryId;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::spatial_key::SpatialIndexKey;
@@ -49,20 +50,13 @@ pub(in crate::data::executor) fn schema_has_geometry(schema: &ColumnarSchema) ->
         .any(|c| c.column_type == ColumnType::Geometry)
 }
 
-/// The R-tree entry id of a schema-ordered columnar row, derived exactly as
-/// `index_columnar_geometry_columns` derives it: the row's `id` column
-/// rendered as a string. `None` when the row carries no string `id`, in
-/// which case the insert path indexed nothing for it either.
+/// The R-tree entry id of a schema-ordered columnar row: the id of the key
+/// [`columnar_row_spatial_doc_id`] gives it, as the insert side derives it.
 pub(in crate::data::executor) fn columnar_row_spatial_entry_id(
     schema: &ColumnarSchema,
     row: &[Value],
-) -> Option<SpatialEntryId> {
-    let id_idx = schema.columns.iter().position(|c| c.name == "id")?;
-    let id = row.get(id_idx)?.as_str()?;
-    if id.is_empty() {
-        return None;
-    }
-    Some(SpatialEntryId::from_user_id(id))
+) -> SpatialEntryId {
+    SpatialEntryId::from_user_id(&columnar_row_spatial_doc_id(schema, row))
 }
 
 impl CoreLoop {
@@ -82,9 +76,7 @@ impl CoreLoop {
         if !schema_has_geometry(schema) {
             return Vec::new();
         }
-        let Some(entry_id) = columnar_row_spatial_entry_id(schema, removed.row) else {
-            return Vec::new();
-        };
+        let entry_id = columnar_row_spatial_entry_id(schema, removed.row);
         self.remove_document_spatial_indexes(
             db_id.as_u64(),
             tid.as_u64(),

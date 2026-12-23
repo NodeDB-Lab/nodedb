@@ -5,6 +5,7 @@ pub mod cold;
 pub mod cold_filter;
 pub mod cold_query;
 pub mod cold_wal;
+pub(crate) mod columnar_shared_surrogate;
 pub mod compaction;
 pub mod metadata_timeline;
 pub mod quarantine;

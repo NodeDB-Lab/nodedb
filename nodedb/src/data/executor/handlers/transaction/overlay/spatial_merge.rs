@@ -5,14 +5,14 @@
 //! ST_Within/ST_DWithin(...)` scan observes the transaction's own
 //! uncommitted spatial-row writes (read-your-own-writes).
 //!
-//! Row identity is the surrogate each [`SpatialHit`] carries beside its row —
-//! the same identity [`super::columnar_merge`] uses, since a mainstream SQL
-//! `INSERT INTO
-//! <spatial_collection> VALUES(...)` stages through `ColumnarOp::Insert`
-//! (`stage_columnar_insert`), not `SpatialOp::Insert`.
+//! A columnar-family row is matched by its encoded primary key
+//! ([`super::columnar_keys`]), as the columnar scan matches it: a plain SQL
+//! `INSERT INTO <spatial_collection> VALUES(...)` stages through
+//! `ColumnarOp::Insert`. A document row, and a sync geometry document, is
+//! matched by its surrogate.
 //!
 //! A staged overlay body for a spatial collection can therefore be either of
-//! two shapes:
+//! these shapes:
 //! - a **columnar row** (`Value::Array`, schema-column-ordered) — the
 //!   primary case, staged by `stage_columnar_insert` for a plain SQL INSERT
 //!   against a `WITH (engine='spatial')` collection;
@@ -21,7 +21,10 @@
 //!   `transaction::stage_write::stage_spatial` for a `SpatialOp::Insert`
 //!   (the Lite-sync ingest path), for parity.
 //!
-//! Both are normalised to a full (unprojected) `nodedb_types::Value::Object`
+//! A document collection stages its stored body: a Binary Tuple for a strict
+//! collection, else msgpack.
+//!
+//! Every shape is normalised to a full (unprojected) `nodedb_types::Value::Object`
 //! before `extract_geometry` / `apply_predicate` (reused verbatim from
 //! `handlers::spatial`) are run, exactly mirroring
 //! [`super::columnar_merge::merge_overlay_into_columnar_scan`]'s
@@ -32,17 +35,22 @@ use std::collections::HashSet;
 use nodedb_physical::physical_plan::SpatialPredicate;
 use nodedb_spatial::Metric;
 use nodedb_types::Surrogate;
-use nodedb_types::columnar::ColumnarSchema;
+use nodedb_types::columnar::{ColumnarSchema, StrictSchema};
 use nodedb_types::geometry::SridGeometry;
 use nodedb_types::value::Value;
 
+use super::columnar_keys::{BaseRowView, StagedColumnarKeys};
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::doc_format::decode_document_value;
 use crate::data::executor::handlers::columnar_read::convert::row_to_value;
+use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
 use crate::data::executor::handlers::spatial_refine::{
     SpatialHit, apply_predicate, extract_geometry, mixed_srid_error, project_doc,
 };
 use crate::data::executor::handlers::transaction::overlay::Staged;
+use crate::data::executor::sparse_body_format::SparseBodyFormat;
+use crate::data::executor::strict_format::binary_tuple_to_row_value;
 use crate::engine::document::store::StorageKey;
 use crate::types::{DatabaseId, TenantId, TxnId};
 
@@ -60,26 +68,33 @@ pub(in crate::data::executor) struct SpatialOverlayMergeParams<'a> {
 }
 
 /// Decode a staged spatial-collection overlay body into a full (unprojected)
-/// `Value::Object`, handling both possible staged shapes (see module doc).
+/// `Value::Object`, handling each staged shape (see module doc). `strict` is
+/// a strict document collection's schema.
 /// A `Value::Array` staged row whose collection has no known columnar
 /// schema, and a body of any other shape, fail with `Codec`. A body that
 /// does not decode fails with `Serialization`: the transaction staged it, so
 /// it is corrupt. A computed-column projection error propagates.
-fn decode_staged_spatial_row(
+pub(in crate::data::executor) fn decode_staged_spatial_row(
     body: &[u8],
     schema: Option<&ColumnarSchema>,
+    strict: Option<&StrictSchema>,
 ) -> crate::Result<Option<Value>> {
-    // A columnar row and a sync geometry document stage plain; a native
-    // object body keeps its field types.
-    let value = if crate::data::executor::response_codec::is_native_row(body) {
-        nodedb_types::object_msgpack::decode_object(body)
-    } else {
-        nodedb_types::value_from_msgpack(body)
+    if let Some(doc) = strict.and_then(|strict| binary_tuple_to_row_value(body, strict)) {
+        return Ok(Some(doc));
     }
-    .map_err(|e| crate::Error::Serialization {
+    let undecodable = |e: String| crate::Error::Serialization {
         format: "msgpack".to_string(),
         detail: format!("staged spatial row does not decode: {e}"),
-    })?;
+    };
+    // A native object body keeps its field types. Any other document body
+    // reads as the commit install reads it; a columnar row stages plain.
+    let value = if crate::data::executor::response_codec::is_native_row(body) {
+        nodedb_types::object_msgpack::decode_object(body).map_err(|e| undecodable(e.to_string()))?
+    } else if schema.is_none() {
+        decode_document_value(body).map_err(|e| undecodable(e.to_string()))?
+    } else {
+        nodedb_types::value_from_msgpack(body).map_err(|e| undecodable(e.to_string()))?
+    };
     Ok(match value {
         Value::Array(row) => Some(row_to_value(
             &row,
@@ -97,6 +112,19 @@ fn decode_staged_spatial_row(
 }
 
 impl CoreLoop {
+    /// Whether transaction `txn_id` staged anything a scan of `coll_key`
+    /// merges. A staged row can remove a base row or join the result, so a
+    /// scan that merges reads every match and applies its LIMIT after.
+    pub(in crate::data::executor) fn overlay_stages_collection(
+        &self,
+        txn_id: Option<TxnId>,
+        coll_key: &(DatabaseId, TenantId, String),
+    ) -> bool {
+        txn_id
+            .and_then(|txn_id| self.txn_overlays.get(&txn_id))
+            .is_some_and(|overlay| overlay.stages_collection(coll_key))
+    }
+
     /// Merge the overlay for `params.txn_id` into `results` (base spatial
     /// scan hits, already projected via `project_doc`). No-op when the
     /// transaction has no overlay entries for this collection.
@@ -133,6 +161,22 @@ impl CoreLoop {
         // the transaction added and has not committed.
         let txn_schema = self.columnar_txn_schema(coll_key, Some(txn_id))?;
         let schema = txn_schema.as_ref();
+        let format = self.sparse_body_format(coll_key.0, coll_key.1, &coll_key.2);
+        let strict = match &format {
+            SparseBodyFormat::Strict(strict) => Some(strict),
+            SparseBodyFormat::Document | SparseBodyFormat::VectorSidecar => None,
+        };
+        // A staged row that lacks its identity column renders a document
+        // row's client identity there, never the storage key. A
+        // columnar-family row gains no column.
+        let storage_identity = |surrogate: u32| {
+            schema.is_none().then(|| {
+                StorageKey::for_surrogate(Surrogate(surrogate))
+                    .to_identity()
+                    .as_str()
+                    .to_string()
+            })
+        };
 
         // Evaluate RLS fail-closed BEFORE geometry extraction, SRID checks,
         // and attribute filters; attr_filters errors fail the scan only on
@@ -153,96 +197,91 @@ impl CoreLoop {
             Ok(ScanFilter::all_match_value(attr_filters, doc, &crs)?)
         };
 
-        // Surrogates already represented in the base result.
-        let mut seen: HashSet<u32> = results.iter().filter_map(|hit| hit.surrogate).collect();
         let identity_column =
             self.identity_column(coll_key.0.as_u64(), coll_key.1.as_u64(), &coll_key.2);
-
-        // Base-minus-superseded: a tombstoned row is dropped; a staged put
-        // replaces the row with the re-projected staged geometry and is
-        // re-checked against the spatial predicate (an update may have moved
-        // the geometry out of the query region). A row with no resolvable
-        // surrogate identity has no overlay identity to resolve and is left
-        // untouched.
-        //
-        // `Vec::retain_mut`'s closure must return `bool`, so an evaluation
-        // error is captured in `first_err` and checked once the retain pass
-        // finishes, aborting the merge before the overlay-addition pass runs.
-        let mut first_err: Option<crate::Error> = None;
         let base_visible = overlay.base_visible(coll_key);
-        results.retain_mut(|hit| {
-            if first_err.is_some() {
-                return true;
+        // A staged put is re-checked against the predicate: an update can
+        // move the geometry out of the query region.
+        let staged_row = |slot: u32, doc: &Value| -> crate::Result<Option<Value>> {
+            if !row_matches(doc)? {
+                return Ok(None);
             }
-            let Some(raw) = hit.surrogate else {
-                return base_visible;
-            };
-            let staged = match overlay.get(coll_key, raw) {
-                Ok(staged) => staged,
-                Err(e) => {
-                    first_err = Some(e);
-                    return true;
-                }
-            };
-            match staged.as_deref() {
-                Some(Staged::Tombstone) => false,
-                Some(Staged::Put(body)) => {
-                    let doc = match decode_staged_spatial_row(body, schema) {
-                        Ok(Some(doc)) => doc,
-                        // A staged row with no matchable shape: drop it
-                        // rather than surface stale base data.
-                        Ok(None) => return false,
-                        Err(e) => {
-                            first_err = Some(e);
-                            return true;
+            Ok(Some(project_doc(
+                doc,
+                storage_identity(slot).as_deref(),
+                projection,
+                &identity_column,
+            )))
+        };
+
+        // Slots a base row already took its place for. The addition pass
+        // below skips them.
+        let mut seen_slots: HashSet<u32> = HashSet::new();
+        let staged_keys = schema
+            .map(|schema| {
+                let key_cols = ColumnarKeyColumns::require(schema, "spatial scan")?;
+                StagedColumnarKeys::read(overlay, coll_key, &key_cols)
+            })
+            .transpose()?;
+
+        let mut merged = Vec::with_capacity(results.len());
+        for mut hit in results.drain(..) {
+            let (slot, doc) =
+                if let (Some(pk), Some(keys), Some(schema)) = (&hit.pk, &staged_keys, schema) {
+                    match keys.view(pk) {
+                        BaseRowView::Kept => {
+                            merged.push(hit);
+                            continue;
                         }
-                    };
-                    match row_matches(&doc) {
-                        Ok(true) => {}
-                        Ok(false) => return false,
-                        Err(e) => {
-                            first_err = Some(e);
-                            return true;
-                        }
+                        BaseRowView::Removed => continue,
+                        BaseRowView::Replaced { slot, row } => (slot, row_to_value(row, schema)),
                     }
-                    // A staged row that lacks its identity column renders the
-                    // client-visible identity there, never the storage key.
-                    let identity = StorageKey::for_surrogate(Surrogate(raw)).to_identity();
-                    hit.row = project_doc(&doc, identity.as_str(), projection, &identity_column);
-                    true
-                }
-                None => base_visible,
+                } else {
+                    // A row with no surrogate has no slot to match.
+                    let staged = match hit.surrogate {
+                        Some(slot) => overlay.get(coll_key, slot)?.map(|staged| (slot, staged)),
+                        None => None,
+                    };
+                    let Some((slot, staged)) = staged else {
+                        if base_visible {
+                            merged.push(hit);
+                        }
+                        continue;
+                    };
+                    let Staged::Put(body) = &*staged else {
+                        continue;
+                    };
+                    let Some(doc) = decode_staged_spatial_row(body, schema, strict)? else {
+                        continue;
+                    };
+                    (slot, doc)
+                };
+            seen_slots.insert(slot);
+            if let Some(row) = staged_row(slot, &doc)? {
+                hit.surrogate = Some(slot);
+                hit.row = row;
+                merged.push(hit);
             }
-        });
-        if let Some(e) = first_err {
-            return Err(e);
         }
 
-        // Overlay additions: staged puts for surrogates the base scan did
-        // not return, appended when the decoded geometry satisfies the
-        // scan's spatial predicate (plus attribute/row-level filters) — this
-        // is what makes a staged spatial INSERT visible (read-your-own-writes).
+        // Overlay additions: the staged puts that took no base row's place,
+        // appended when the staged row satisfies the scan.
         for item in overlay.iter_for_collection(coll_key) {
-            let (surrogate, staged) = item?;
-            if seen.contains(&surrogate) {
+            let (slot, staged) = item?;
+            if seen_slots.contains(&slot) {
                 continue;
             }
             let Staged::Put(body) = &*staged else {
                 continue;
             };
-            let Some(doc) = decode_staged_spatial_row(body, schema)? else {
+            let Some(doc) = decode_staged_spatial_row(body, schema, strict)? else {
                 continue;
             };
-            if !row_matches(&doc)? {
-                continue;
+            if let Some(row) = staged_row(slot, &doc)? {
+                merged.push(SpatialHit::new(Some(slot), None, row));
             }
-            let identity = StorageKey::for_surrogate(Surrogate(surrogate)).to_identity();
-            results.push(SpatialHit {
-                surrogate: Some(surrogate),
-                row: project_doc(&doc, identity.as_str(), projection, &identity_column),
-            });
-            seen.insert(surrogate);
         }
+        *results = merged;
         Ok(())
     }
 }

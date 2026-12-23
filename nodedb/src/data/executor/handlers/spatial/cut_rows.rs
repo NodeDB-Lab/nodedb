@@ -5,40 +5,83 @@
 //!
 //! A document collection keeps its rows in the sparse store, keyed by the
 //! hex surrogate the R-tree reverse map records. A columnar-family
-//! collection keeps them in columnar, keyed by the user `id` column. Both
-//! forms normalise to standard msgpack maps.
+//! collection keeps them in columnar, keyed by the primary key
+//! (`columnar_spatial_doc_id`). Both forms normalise to standard msgpack
+//! maps.
 
-use std::collections::HashMap;
-
-use nodedb_columnar::VersionCut;
+use nodedb_types::columnar::ColumnarSchema;
 
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
+use crate::data::executor::handlers::columnar_resolve::CurrentColumnarRow;
+use crate::data::executor::handlers::columnar_row_key::{columnar_row_pk, columnar_spatial_doc_pk};
 use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::scan_budget_rows::BudgetedScan;
 use crate::data::executor::row_shape::sparse_row_to_native_doc;
+use crate::data::executor::scan_normalize::columnar_row_to_doc;
 use crate::engine::sparse::btree_versioned::VersionedScanParams;
 
-/// The bodies of one spatial read's candidates, read lazily: the sparse
-/// store per row, and a columnar collection once for the whole read.
-pub(super) struct CandidateBodies<'a> {
+/// One row a spatial read refines.
+pub(super) struct SpatialRow {
+    /// The row's surrogate, `None` for a row that carries none.
+    pub surrogate: Option<u32>,
+    /// The identity the row renders when it lacks its identity column: a
+    /// document row's storage key. `None` for a columnar-family row.
+    pub identity: Option<String>,
+    /// A columnar-family row's encoded primary key. `None` for a document
+    /// row, which its surrogate names.
+    pub pk: Option<Vec<u8>>,
+    /// The row as a msgpack map.
+    pub body: Vec<u8>,
+}
+
+impl SpatialRow {
+    /// A row of the store that keys rows by `doc_id`.
+    fn stored(doc_id: String, body: Vec<u8>) -> Self {
+        Self {
+            surrogate: nodedb_types::StorageKey::parse(&doc_id).map(|key| key.surrogate().as_u32()),
+            identity: Some(doc_id),
+            pk: None,
+            body,
+        }
+    }
+
+    /// A columnar-family row of `schema`.
+    fn columnar(schema: &ColumnarSchema, row: CurrentColumnarRow) -> crate::Result<Self> {
+        let pk = columnar_row_pk(schema, &row.values);
+        let (_, body) = columnar_row_to_doc(schema, row.values)?;
+        Ok(Self {
+            surrogate: row.surrogate.map(|s| s.as_u32()),
+            identity: None,
+            pk: Some(pk),
+            body,
+        })
+    }
+
+    /// The bytes that name the row, as the scan budget charges them.
+    fn key_len(&self) -> usize {
+        let id = self.identity.as_ref().map_or(0, String::len);
+        id + self.pk.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// Which rows the candidates of one spatial read name.
+#[derive(Clone, Copy)]
+pub(super) struct CandidateRead<'a> {
     pub database_id: u64,
     pub tid: u64,
     pub collection: &'a str,
     /// The system-time ordinal the read sees. `None` reads the current
     /// version.
     pub at: Option<i64>,
-    /// The columnar id → document map, built on the first candidate the
-    /// sparse store does not hold.
-    pub columnar: Option<HashMap<String, Vec<u8>>>,
 }
 
 impl CoreLoop {
     /// The rows of `collection` a full spatial scan reads: every row at its
     /// current version, or at its version visible at `at`.
     ///
-    /// Each kept row charges its id bytes plus its row bytes to
+    /// Each kept row charges its key bytes plus its row bytes to
     /// `budget_bytes`. A total past it is `ResourcesExhausted`, never a
     /// prefix. `0` disables the bound.
     ///
@@ -52,9 +95,35 @@ impl CoreLoop {
         budget_bytes: usize,
         at: Option<i64>,
         deadline: &DeadlineCheck,
-    ) -> crate::Result<Vec<(String, Vec<u8>)>> {
+    ) -> crate::Result<Vec<SpatialRow>> {
+        let mut budget = RowBudget::new(budget_bytes);
+        let engine_key = (
+            nodedb_types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        let timeseries = self.is_timeseries_collection(database_id, tid, collection);
+        if !timeseries && let Some(engine) = self.columnar_engines.get(&engine_key) {
+            let schema = engine.schema();
+            let mut rows = Vec::new();
+            self.for_each_columnar_row_at(&engine_key, at, &[], "spatial_read", |row| {
+                if deadline.expired() {
+                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                }
+                let row = SpatialRow::columnar(schema, row)?;
+                budget
+                    .charge(row.key_len().saturating_add(row.body.len()))
+                    .map_err(crate::Error::DataPlane)?;
+                rows.push(row);
+                Ok(())
+            })?;
+            // A current read of an empty engine reads the sparse rows.
+            if at.is_some() || !rows.is_empty() {
+                return Ok(rows);
+            }
+        }
         let Some(at) = at else {
-            return self.scan_collection_within_budget(BudgetedScan {
+            let rows = self.scan_collection_within_budget(BudgetedScan {
                 database_id,
                 tenant_id: tid,
                 collection,
@@ -62,32 +131,25 @@ impl CoreLoop {
                 filters: &[],
                 budget_bytes,
                 deadline,
-            });
+            })?;
+            return Ok(rows
+                .into_iter()
+                .map(|(id, body)| SpatialRow::stored(id, body))
+                .collect());
         };
-        let mut budget = RowBudget::new(budget_bytes);
-        let charge_all = |budget: &mut RowBudget, rows: &[(String, Vec<u8>)]| {
-            rows.iter().try_for_each(|(id, row)| {
-                budget.charge_row(id, row).map_err(crate::Error::DataPlane)
-            })
-        };
-        // The timeseries and columnar reads at a cut materialize their rows
-        // whole, so the charge runs over the read result.
-        if self.is_timeseries_collection(database_id, tid, collection) {
-            let rows =
-                self.scan_timeseries_docs_at(database_id, tid, collection, usize::MAX, Some(at))?;
-            charge_all(&mut budget, &rows)?;
-            return Ok(rows);
-        }
-        let engine_key = (
-            nodedb_types::DatabaseId::new(database_id),
-            crate::types::TenantId::new(tid),
-            collection.to_string(),
-        );
-        if self.columnar_engines.contains_key(&engine_key) {
-            let rows =
-                self.scan_columnar(database_id, tid, collection, usize::MAX, VersionCut::At(at))?;
-            charge_all(&mut budget, &rows)?;
-            return Ok(rows);
+        // The timeseries read at a cut materializes its rows whole, so the
+        // charge runs over the read result.
+        if timeseries {
+            return self
+                .scan_timeseries_docs_at(database_id, tid, collection, usize::MAX, Some(at))?
+                .into_iter()
+                .map(|(id, body)| {
+                    budget
+                        .charge_row(&id, &body)
+                        .map_err(crate::Error::DataPlane)?;
+                    Ok(SpatialRow::stored(id, body))
+                })
+                .collect();
         }
         // A sparse read visits one stored row at a time, so it stops at the
         // row that passes the budget.
@@ -114,32 +176,31 @@ impl CoreLoop {
                 budget
                     .charge_row(&row.0, &row.1)
                     .map_err(crate::Error::DataPlane)?;
-                rows.push(row);
+                rows.push(SpatialRow::stored(row.0, row.1));
                 Ok(true)
             },
         )?;
         Ok(rows)
     }
 
-    /// The body of candidate `doc_id` the read of `bodies` sees, normalised
-    /// to a msgpack map. `None` when the row has no version the read sees.
+    /// The row of candidate `doc_id` that `read` sees. `None` when the row
+    /// has no version the read sees.
     ///
-    /// A document id that parses as a storage key is read from the sparse
-    /// store. Any other id, or one the sparse store does not hold, is a
-    /// columnar-family row's `id`, read from the columnar map. The R-tree
-    /// indexes the rows of these two stores only.
-    pub(super) fn spatial_candidate_body(
+    /// A document id that parses as a storage key names a row of the sparse
+    /// store. A columnar-family row's R-tree key names its row by primary
+    /// key. An id of any other form names no row. Each candidate reads one
+    /// row, never its whole collection.
+    pub(super) fn spatial_candidate_row(
         &self,
-        bodies: &mut CandidateBodies<'_>,
+        read: CandidateRead<'_>,
         doc_id: &str,
-    ) -> crate::Result<Option<Vec<u8>>> {
-        let CandidateBodies {
+    ) -> crate::Result<Option<SpatialRow>> {
+        let CandidateRead {
             database_id,
             tid,
             collection,
             at,
-            ..
-        } = *bodies;
+        } = read;
         if let Some(key) = nodedb_types::StorageKey::parse(doc_id) {
             let raw = match at {
                 // At its current version, so a bitemporal collection resolves.
@@ -153,27 +214,37 @@ impl CoreLoop {
                     None,
                 )?,
             };
-            if let Some(raw) = raw {
-                let format = self.sparse_body_format(
-                    nodedb_types::DatabaseId::new(database_id),
-                    crate::types::TenantId::new(tid),
-                    collection,
-                );
-                let identity_column = self.identity_column(database_id, tid, collection);
-                let (_, doc) =
-                    sparse_row_to_native_doc(&key, &raw, format.as_format_ref(), &identity_column)?;
-                return Ok(Some(doc));
-            }
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let format = self.sparse_body_format(
+                nodedb_types::DatabaseId::new(database_id),
+                crate::types::TenantId::new(tid),
+                collection,
+            );
+            let identity_column = self.identity_column(database_id, tid, collection);
+            let (_, doc) =
+                sparse_row_to_native_doc(&key, &raw, format.as_format_ref(), &identity_column)?;
+            return Ok(Some(SpatialRow::stored(doc_id.to_string(), doc)));
         }
-        if bodies.columnar.is_none() {
-            let cut = at.map_or(VersionCut::Current, VersionCut::At);
-            let rows = self.scan_columnar(database_id, tid, collection, usize::MAX, cut)?;
-            bodies.columnar = Some(rows.into_iter().collect());
-        }
-        Ok(bodies
-            .columnar
-            .as_ref()
-            .and_then(|rows| rows.get(doc_id))
-            .cloned())
+        let Some(pk) = columnar_spatial_doc_pk(doc_id) else {
+            return Ok(None);
+        };
+        let key = (
+            nodedb_types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        let (Some(engine), Some(row)) = (
+            self.columnar_engines.get(&key),
+            self.read_columnar_row_at(&key, &pk, at)?,
+        ) else {
+            return Ok(None);
+        };
+        SpatialRow::columnar(engine.schema(), row).map(Some)
     }
 }
+
+#[cfg(test)]
+#[path = "cut_rows_tests.rs"]
+mod tests;

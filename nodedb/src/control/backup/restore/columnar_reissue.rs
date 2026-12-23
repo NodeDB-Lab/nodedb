@@ -15,6 +15,7 @@ use nodedb_types::surrogate::Surrogate;
 use nodedb_types::value::Value;
 
 use crate::Error;
+use crate::storage::columnar_shared_surrogate::warn_shared_live_surrogates;
 
 /// Every stored version of a decoded snapshot, ready to re-issue.
 ///
@@ -62,6 +63,7 @@ pub fn decode_snapshot_versions(
             engine: "columnar".into(),
             detail: format!("restore reissue: from_snapshot for '{collection}': {e}"),
         })?;
+    warn_shared_live_surrogates(&engine, &flushed_surrogates);
     let stored = engine
         .stored_versions(&flushed_segments, &flushed_surrogates, kek)
         .map_err(|e| Error::Storage {
