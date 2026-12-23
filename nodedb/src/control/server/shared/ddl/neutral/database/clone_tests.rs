@@ -87,3 +87,87 @@ async fn clone_database_closes_existence_oracle() {
     .expect_err("superuser sees 42P01");
     assert_eq!(su_miss.sqlstate, "42P01");
 }
+
+/// `DROP DATABASE` and `CREATE DATABASE` of the source name commit between
+/// the clone's first read of the source and its plan. The clone refuses with
+/// a retryable error. It does not clone the new database at the clone point
+/// and AS OF checks read from the old one.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clone_refuses_a_source_created_again_after_the_statement_started() {
+    use std::time::Duration;
+
+    use super::super::create::create_database;
+    use super::super::drop::drop_database;
+    use crate::fail_point::{FailAction, FailGuard};
+
+    let cluster = crate::control::cluster::test_one_node::boot().await;
+    let state = Arc::clone(&cluster.state);
+    let su = AuthenticatedIdentity::new_internal_service(
+        1,
+        "su",
+        TenantId::new(1),
+        vec![Role::Superuser],
+        true,
+        None,
+        DatabaseSet::All,
+    );
+    create_database(&state, &su, "clone_src", false, &[])
+        .await
+        .expect("create the source");
+    let catalog = state.credentials.catalog();
+    let source_id = |catalog: &crate::control::security::catalog::SystemCatalog| {
+        catalog
+            .get_database_id_by_name("clone_src")
+            .expect("read the catalog")
+            .expect("the source exists")
+    };
+    let first_id = source_id(catalog);
+
+    let _pause = FailGuard::install(
+        "database::clone::before_batch",
+        FailAction::Sleep(Duration::from_secs(2)),
+    );
+    let cloner = {
+        let state = Arc::clone(&state);
+        let su = su.clone();
+        tokio::spawn(async move {
+            clone_database(
+                &state,
+                &su,
+                CloneDatabaseParams {
+                    new_name: "clone_dst",
+                    source_name: "clone_src",
+                    as_of: &CloneAsOf::Latest,
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop_database(&state, &su, "clone_src", false, false)
+        .await
+        .expect("drop the source");
+    create_database(&state, &su, "clone_src", false, &[])
+        .await
+        .expect("create the source again");
+    assert_ne!(
+        source_id(catalog),
+        first_id,
+        "a new database holds the name"
+    );
+    assert!(!cloner.is_finished(), "both commits ran before the plan");
+
+    let err = cloner
+        .await
+        .expect("clone task")
+        .expect_err("the source changed");
+    assert_eq!(err.sqlstate, "40001", "{err:?}");
+    assert!(
+        catalog
+            .get_database_id_by_name("clone_dst")
+            .expect("read the catalog")
+            .is_none()
+    );
+    cluster.shutdown().await;
+}
