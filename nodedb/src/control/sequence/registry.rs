@@ -388,12 +388,19 @@ impl SequenceRegistry {
     /// buffered a not-yet-committed `CREATE SEQUENCE` for.
     pub fn exists(&self, database_id: u64, tenant_id: u64, name: &str) -> bool {
         let key = registry_key(database_id, tenant_id, name);
-        let map = self.sequences.read().unwrap_or_else(|p| p.into_inner());
-        if map.contains_key(&key) {
-            return true;
-        }
-        drop(map);
-        super::ddl_overlay::resolve(database_id, tenant_id, name, |_| ()).is_some()
+        let committed = self
+            .sequences
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&key);
+        crate::control::catalog_overlay::exists_in_block(
+            &crate::control::catalog_entry::incarnation::RowKey::Sequence(
+                database_id,
+                tenant_id,
+                name,
+            ),
+            committed,
+        )
     }
 
     /// Get a sequence definition (for SHOW SEQUENCES detail), including one

@@ -146,9 +146,19 @@ pub async fn create_continuous_aggregate(
             }
         };
 
-        if let Ok(Some(_)) =
-            catalog.get_continuous_aggregate(database_id.as_u64(), tenant_id.as_u64(), &def.name)
-        {
+        let committed = catalog
+            .get_continuous_aggregate(database_id.as_u64(), tenant_id.as_u64(), &def.name)
+            .map_err(|error| DdlError::from_error(&error))?
+            .is_some();
+        // This block's own CREATE and DROP count.
+        if crate::control::catalog_overlay::exists_in_block(
+            &crate::control::catalog_entry::incarnation::RowKey::ContinuousAggregate(
+                database_id.as_u64(),
+                tenant_id.as_u64(),
+                &def.name,
+            ),
+            committed,
+        ) {
             if if_not_exists {
                 return Ok(vec![DdlResult::Status {
                     command: "CREATE CONTINUOUS AGGREGATE".to_string(),

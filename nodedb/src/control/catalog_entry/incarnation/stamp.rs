@@ -5,7 +5,7 @@
 
 use nodedb_types::{Hlc, HlcClock};
 
-use super::target::{Incarnation, RowKey, delete_key, with_target, written_row};
+use super::target::{Incarnation, RowChange, delete_key, last_change, with_target, written_row};
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::catalog::SystemCatalog;
 
@@ -90,34 +90,78 @@ pub fn stamp_clone(mut entry: CatalogEntry, now: Hlc) -> CatalogEntry {
     entry
 }
 
+/// True when the last entry of `prior` that touches the row `entry` writes is a
+/// delete. Committed state still holds that row, but apply finds none.
+pub fn deleted_in_batch(prior: &[CatalogEntry], entry: &CatalogEntry) -> bool {
+    written_row(entry).is_some_and(|(key, _)| last_change(prior, &key) == Some(RowChange::Deleted))
+}
+
+/// Stamp a put whose row an earlier entry of the same batch deletes. The put
+/// writes a new object, so it takes the first version and an incarnation of its
+/// own, and a create-only put takes its own definition. Its clock orders after
+/// the deleted row, so a replay of the delete never removes the new object.
+pub fn stamp_recreate(
+    mut entry: CatalogEntry,
+    clock: &HlcClock,
+    catalog: &SystemCatalog,
+) -> crate::Result<CatalogEntry> {
+    let deleted = match written_row(&entry) {
+        Some((key, _)) => key.read(catalog)?.map(|row| row.hlc),
+        None => return Ok(entry),
+    };
+    let hlc = after(deleted, clock, clock.now());
+    match &mut entry {
+        CatalogEntry::PutCollection(row) | CatalogEntry::PutCollectionIfAbsent(row) => {
+            row.descriptor_version = 1;
+            row.modification_hlc = hlc;
+            row.incarnation = hlc;
+            let constraints = crate::control::security::catalog::collection_constraints(row);
+            row.constraint_version = u64::from(!constraints.is_empty());
+        }
+        CatalogEntry::PutMaterializedView(row) => {
+            (row.descriptor_version, row.modification_hlc) = (1, hlc);
+        }
+        CatalogEntry::PutFunction(row) => {
+            (row.descriptor_version, row.modification_hlc) = (1, hlc);
+        }
+        CatalogEntry::PutProcedure(row) => {
+            (row.descriptor_version, row.modification_hlc) = (1, hlc);
+        }
+        CatalogEntry::PutTrigger(row) => {
+            (row.descriptor_version, row.modification_hlc) = (1, hlc);
+        }
+        CatalogEntry::PutSequence(row) => {
+            (row.descriptor_version, row.modification_hlc) = (1, hlc);
+        }
+        CatalogEntry::PutContinuousAggregate(row) => {
+            (row.descriptor_version, row.modification_hlc) = (1, hlc);
+        }
+        CatalogEntry::PutSynonymGroup(row) => row.modification_hlc = hlc,
+        CatalogEntry::PutVectorIndexParams(row) => row.modification_hlc = hlc,
+        CatalogEntry::CreateTopicIfAbsent(row) => row.modification_hlc = hlc,
+        CatalogEntry::PutChangeStream(row) => row.modification_hlc = hlc,
+        CatalogEntry::PutConsumerGroupIfAbsent(row) => row.modification_hlc = hlc,
+        CatalogEntry::PutArray(row) => {
+            row.modification_hlc = hlc;
+            row.incarnation = hlc;
+        }
+        _ => {}
+    }
+    Ok(entry)
+}
+
 /// Retarget a fenced delete at the row an earlier entry of the same batch
 /// leaves behind. Committed state does not yet hold that row.
 pub fn retarget_in_batch(prior: &[CatalogEntry], entry: CatalogEntry) -> CatalogEntry {
     let Some(key) = delete_key(&entry) else {
         return entry;
     };
-    let target = prior
-        .iter()
-        .rev()
-        .find_map(|earlier| batch_row(earlier, &key));
-    match target {
-        Some(target) => with_target(entry, target),
+    match last_change(prior, &key) {
+        Some(RowChange::Written(target)) => with_target(entry, target),
+        // The row is absent, so a second delete in the batch applies unfenced.
+        Some(RowChange::Deleted) => with_target(entry, Incarnation::UNSTAMPED),
         None => entry,
     }
-}
-
-/// The incarnation `earlier` leaves on `key`'s row. A delete of the same row
-/// leaves it absent, so a later delete in the batch applies unfenced.
-fn batch_row(earlier: &CatalogEntry, key: &RowKey<'_>) -> Option<Incarnation> {
-    if let Some((written, incarnation)) = written_row(earlier)
-        && written == *key
-    {
-        return Some(incarnation);
-    }
-    if delete_key(earlier).as_ref() == Some(key) {
-        return Some(Incarnation::UNSTAMPED);
-    }
-    None
 }
 
 #[cfg(test)]

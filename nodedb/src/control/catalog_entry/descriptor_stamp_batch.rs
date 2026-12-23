@@ -4,7 +4,8 @@
 //!
 //! When a transactional DDL batch mutates the same descriptor twice, the second
 //! entry cannot seed its version from committed state; it advances from the
-//! preceding entry in the batch.
+//! preceding entry in the batch. A put whose row an earlier entry deleted never
+//! reaches these helpers: [`super::incarnation::stamp::stamp_recreate`] stamps it.
 
 use nodedb_types::Hlc;
 
@@ -55,7 +56,7 @@ pub(super) fn same_descriptor(prior: &CatalogEntry, current: &CatalogEntry) -> b
             a.database_id == b.database_id && a.tenant_id == b.tenant_id && a.name == b.name
         }
         (CatalogEntry::PutSequence(a), CatalogEntry::PutSequence(b)) => {
-            a.tenant_id == b.tenant_id && a.name == b.name
+            a.database_id == b.database_id && a.tenant_id == b.tenant_id && a.name == b.name
         }
         (CatalogEntry::PutContinuousAggregate(a), CatalogEntry::PutContinuousAggregate(b)) => {
             a.database_id == b.database_id && a.tenant_id == b.tenant_id && a.name == b.name
@@ -109,19 +110,6 @@ pub(super) fn advance_after(prior: &CatalogEntry, current: CatalogEntry) -> Cata
         ) => {
             current.descriptor_version = prior.descriptor_version.saturating_add(1);
             CatalogEntry::PutContinuousAggregate(current)
-        }
-        (CatalogEntry::PurgeCollection { .. }, CatalogEntry::PutCollection(mut current)) => {
-            // A purge deletes the row from redb before the re-create applies,
-            // so the new incarnation starts at descriptor version 1.
-            current.descriptor_version = 1;
-            CatalogEntry::PutCollection(current)
-        }
-        (
-            CatalogEntry::PurgeCollection { .. },
-            CatalogEntry::PutCollectionIfAbsent(mut current),
-        ) => {
-            current.descriptor_version = 1;
-            CatalogEntry::PutCollectionIfAbsent(current)
         }
         (
             CatalogEntry::DeactivateCollection {

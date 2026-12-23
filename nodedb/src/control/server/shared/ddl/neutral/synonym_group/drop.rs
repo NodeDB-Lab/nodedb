@@ -25,10 +25,16 @@ pub async fn drop_synonym_group(
     let tenant_id_u64 = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    if !state
-        .synonym_registry
-        .exists(database_id_u64, tenant_id_u64, name)
-    {
+    if !crate::control::catalog_overlay::exists_in_block(
+        &crate::control::catalog_entry::incarnation::RowKey::SynonymGroup(
+            database_id_u64,
+            tenant_id_u64,
+            name,
+        ),
+        state
+            .synonym_registry
+            .exists(database_id_u64, tenant_id_u64, name),
+    ) {
         if if_exists {
             return Ok(vec![DdlResult::Status {
                 command: "DROP SYNONYM GROUP".to_string(),
