@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-use super::parse_delegation;
+use super::{parse_delegation, parse_revocation};
 
 fn parts(statement: &str) -> Vec<&str> {
     statement.split_whitespace().collect()
@@ -54,5 +54,25 @@ fn refuses_malformed_statements() {
         "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' EXPIRES soon",
     ] {
         assert!(parse_delegation(&parts(statement)).is_err(), "{statement}");
+    }
+}
+
+#[test]
+fn reads_a_revocation() {
+    let tokens = parts("REVOKE DELEGATION FROM 'b' AS 'a'");
+    assert_eq!(parse_revocation(&tokens).unwrap(), ("b", "a"));
+}
+
+#[test]
+fn refuses_a_malformed_revocation() {
+    for statement in [
+        "REVOKE DELEGATION FROM 'b' AS",
+        "REVOKE DELEGATION FROM 'b' BY 'a'",
+        "REVOKE DELEGATION TO 'b' AS 'a'",
+        "REVOKE DELEGATION FROM '' AS 'a'",
+        "REVOKE DELEGATION FROM 'b' AS ''",
+    ] {
+        let refused = parse_revocation(&parts(statement)).expect_err(statement);
+        assert_eq!(refused.sqlstate, "42601", "{statement}");
     }
 }
