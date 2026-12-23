@@ -20,6 +20,7 @@ use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 use super::super::convert::ConvertContext;
 use super::super::expr::convert_sort_keys;
 use super::super::filter::serialize_filters;
+use super::super::group_key_name::separate_aggregate_keys;
 use super::spec::{
     InputFieldNames, InputSourcedTaskParams, agg_expr_to_spec, build_input_sourced_aggregate_task,
     group_by_to_specs, group_by_to_strings,
@@ -168,7 +169,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
     let vshard = ctx.collection_key(&raw_collection).vshard();
 
     let group_strs = group_by_to_strings(group_by);
-    let agg_specs = aggregates
+    let mut agg_specs = aggregates
         .iter()
         .map(agg_expr_to_spec)
         .collect::<crate::Result<Vec<AggregateSpec>>>()?;
@@ -212,6 +213,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
     // The Data-Plane aggregate carries group-key specs; the shuffle exchange
     // keys and the cost model above still key on the plain column-name strings.
     let group_specs = group_by_to_specs(group_by, InputFieldNames::Bare);
+    separate_aggregate_keys(&group_specs, &mut agg_specs);
     let aggregate = PhysicalPlan::Query(QueryOp::Aggregate {
         collection: qualified_collection,
         input: None,

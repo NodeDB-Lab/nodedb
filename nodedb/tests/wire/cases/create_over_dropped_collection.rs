@@ -97,6 +97,39 @@ async fn invalid_create_over_dropped_collection_does_not_purge_recovery_state() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_serial_sequence_name_refuses_the_create_and_keeps_undrop() {
+    let server = TestServer::start().await;
+    for sql in [
+        "CREATE COLLECTION cod_serial (id TEXT PRIMARY KEY, note TEXT) \
+         WITH (engine='document_strict')",
+        "INSERT INTO cod_serial (id, note) VALUES ('k1', 'keep-me')",
+        "DROP COLLECTION cod_serial",
+        "CREATE SEQUENCE cod_serial_id_seq",
+    ] {
+        server
+            .exec(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    let refused = server
+        .exec("CREATE COLLECTION cod_serial (id SERIAL PRIMARY KEY, note TEXT)")
+        .await
+        .expect_err("the sequence name is held");
+    assert!(refused.contains("cod_serial_id_seq"), "{refused}");
+
+    server
+        .exec("UNDROP COLLECTION cod_serial")
+        .await
+        .expect("UNDROP after the refused CREATE");
+    let rows = server
+        .query_rows("SELECT id, note FROM cod_serial")
+        .await
+        .expect("query restored rows");
+    assert_eq!(rows, vec![vec!["k1".to_string(), "keep-me".to_string()]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn open_and_permission_modes_block_non_owner_purging_dropped_collection() {
     // Open mode: non-owner can create NEW collections freely, yet CANNOT replace/purge another
     // user's soft-dropped collection.

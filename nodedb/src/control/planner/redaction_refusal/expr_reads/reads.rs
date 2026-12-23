@@ -7,12 +7,12 @@
 //! Data Plane. The result-path masking hook never sees that value, so each
 //! such read is collected here and checked against the redaction policy.
 
-use nodedb_physical::physical_plan::{GroupKeySpec, SortKeySpec, UpdateValue};
+use nodedb_physical::physical_plan::{AggregateSpec, GroupKeySpec, SortKeySpec, UpdateValue};
 use nodedb_query::expr::{ComputedColumn, SqlExpr};
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_query::window::WindowFuncSpec;
 
-use super::super::aggregate::collect_columns;
+use super::super::aggregate::{collect_columns, read_fields};
 
 /// The clause a column read comes from, named in the refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,7 @@ pub(super) enum Clause {
     Window,
     Sort,
     Group,
+    Aggregate,
     JoinKey,
     IndexProbe,
     Assignment,
@@ -41,6 +42,7 @@ impl Clause {
             Self::Window => "a window function over a redacted column",
             Self::Sort => "ordering by a redacted column",
             Self::Group => "grouping by a redacted column",
+            Self::Aggregate => "an aggregate over a redacted column",
             Self::JoinKey => "joining on a redacted column",
             Self::IndexProbe => "an index probe on a redacted column",
             Self::Assignment => "an assignment that reads a redacted column",
@@ -66,6 +68,10 @@ pub(super) struct NodeReads {
     /// Row keys a node passes through to its output. Only a renamed
     /// redacted column from a child is refused among them.
     pub(super) passthrough: Vec<String>,
+    /// Columns the node's aggregates read. Only a renamed redacted column
+    /// from a child is refused among them here. The aggregate check refuses
+    /// a stored one.
+    pub(super) aggregated: Vec<String>,
     /// `Some` when the node reads every stored column in this clause, as a
     /// `DISTINCT` over a whole row does.
     pub(super) every_column: Option<Clause>,
@@ -84,6 +90,7 @@ impl NodeReads {
         self.reads.is_empty()
             && self.renames.is_empty()
             && self.passthrough.is_empty()
+            && self.aggregated.is_empty()
             && self.every_column.is_none()
             && !self.key_lookup
             && self.kv_key_reads.is_empty()
@@ -201,6 +208,13 @@ impl NodeReads {
     pub(super) fn group_names(&mut self, names: &[String]) {
         for name in names {
             self.field(name, Clause::Group);
+        }
+    }
+
+    /// Every column `specs` aggregate.
+    pub(super) fn aggregates(&mut self, specs: &[AggregateSpec]) {
+        for field in specs.iter().flat_map(read_fields) {
+            self.aggregated.push(field.to_string());
         }
     }
 

@@ -17,6 +17,7 @@
 //! planner projects these names when it wraps an aggregate in a
 //! Control-Plane-computed projection. Both sides call the same function.
 
+use nodedb_physical::physical_plan::{AggregateSpec, GroupKeySpec};
 use nodedb_sql::types_expr::SqlExpr;
 
 /// The canonical internal name for a computed GROUP BY key: a stable
@@ -36,4 +37,23 @@ pub(in crate::control::planner::sql_plan_convert) fn group_key_output_name(
     index: usize,
 ) -> String {
     nodedb_sql::planner::agg_naming::group_key_row_name(expr, index)
+}
+
+/// Give each aggregate whose alias is a GROUP BY key's row name a row key of
+/// its own, so a group row holds both values.
+pub(in crate::control::planner::sql_plan_convert) fn separate_aggregate_keys(
+    group_by: &[GroupKeySpec],
+    aggregates: &mut [AggregateSpec],
+) {
+    let row_names: Vec<String> = group_by
+        .iter()
+        .map(|spec| spec.output_name.clone())
+        .collect();
+    for agg in aggregates {
+        let alias = agg.user_alias.as_deref().unwrap_or(&agg.alias);
+        let key = nodedb_sql::planner::agg_naming::aggregate_row_name(alias, &row_names);
+        if key != alias {
+            agg.user_alias = Some(key);
+        }
+    }
 }

@@ -9,9 +9,9 @@ use crate::control::server::response_shape::schema::OutputSchema;
 
 /// `schema` with each renamed column of `projection` keyed by its alias.
 ///
-/// A scan and a tail write `a AS x` into the row under `x`. A stored column
-/// can carry the same name as an alias, so the source name `a` can hold
-/// another entry's value: `SELECT a AS b, b AS a` writes both names.
+/// A scan, a join and a tail write `a AS x` into the row under `x`. A stored
+/// column can carry the same name as an alias, so the source name `a` can
+/// hold another entry's value: `SELECT a AS b, b AS a` writes both names.
 ///
 /// `extract_computed_columns` writes no alias beside a star, or for an alias
 /// that two entries share. Those columns keep their source key.

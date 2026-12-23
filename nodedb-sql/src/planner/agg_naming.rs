@@ -178,9 +178,47 @@ pub fn group_key_final_names(
         .collect()
 }
 
+/// Marks the row key of an aggregate whose alias is a GROUP BY key's row
+/// name.
+const SHADOWED_AGGREGATE: &str = "__agg__";
+
+/// The key an aggregate aliased `alias` carries while the group rows key each
+/// GROUP BY value by its row name.
+///
+/// HAVING reads a key by its row name. An aggregate aliased to that name
+/// therefore takes a key of its own, which ORDER BY on the alias reads.
+pub fn aggregate_row_name(alias: &str, row_names: &[String]) -> String {
+    if row_names.iter().any(|row| row == alias) {
+        format!("{SHADOWED_AGGREGATE}{alias}")
+    } else {
+        alias.to_string()
+    }
+}
+
+/// The SELECT alias of the aggregate a group row keys as `key`.
+pub fn aggregate_select_name<'a>(key: &'a str, row_names: &[String]) -> &'a str {
+    key.strip_prefix(SHADOWED_AGGREGATE)
+        .filter(|alias| row_names.iter().any(|row| row == alias))
+        .unwrap_or(key)
+}
+
+/// The key an aggregate aliased `alias` ends under in a final aggregate row.
+///
+/// `key_names` are the [`group_key_final_names`] of the same row. The
+/// aggregate takes its alias back unless a GROUP BY key ends under it.
+pub fn aggregate_final_name(alias: &str, row_names: &[String], key_names: &[String]) -> String {
+    if key_names.iter().any(|key| key == alias) {
+        aggregate_row_name(alias, row_names)
+    } else {
+        alias.to_string()
+    }
+}
+
 #[cfg(test)]
 mod final_name_tests {
-    use super::group_key_final_names;
+    use super::{
+        aggregate_final_name, aggregate_row_name, aggregate_select_name, group_key_final_names,
+    };
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -188,6 +226,18 @@ mod final_name_tests {
 
     fn aliases(aliases: &[Option<&str>]) -> Vec<Option<String>> {
         aliases.iter().map(|a| a.map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn an_aggregate_aliased_to_a_key_name_keeps_its_own_cell() {
+        let rows = names(&["a"]);
+        let held = aggregate_row_name("a", &rows);
+        assert_ne!(held, "a");
+        assert_eq!(aggregate_select_name(&held, &rows), "a");
+        assert_eq!(aggregate_row_name("n", &rows), "n");
+        // The key leaves `a`, so the aggregate takes it back.
+        assert_eq!(aggregate_final_name("a", &rows, &names(&["b"])), "a");
+        assert_eq!(aggregate_final_name("a", &rows, &names(&["a"])), held);
     }
 
     #[test]

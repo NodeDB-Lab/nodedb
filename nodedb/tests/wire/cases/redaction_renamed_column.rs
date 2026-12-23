@@ -25,6 +25,15 @@ const RENAMED: [&str; 10] = [
     "SELECT name FROM {c} UNION ALL SELECT ssn AS s FROM {c}",
 ];
 
+/// Statements that aggregate `ssn` under another name, over `{c}`.
+const AGGREGATED: [&str; 5] = [
+    "SELECT max(s) FROM (SELECT ssn AS s FROM {c}) z",
+    "SELECT count(DISTINCT s) FROM (SELECT ssn AS s FROM {c}) z",
+    "SELECT name, max(s) AS m FROM (SELECT name, ssn AS s FROM {c}) z GROUP BY name",
+    "WITH w AS (SELECT ssn AS s FROM {c}) SELECT min(s) FROM w",
+    "SELECT max(z.s) FROM (SELECT name, ssn AS s FROM {c}) z JOIN {c} b ON z.name = b.name",
+];
+
 async fn text_of(client: &tokio_postgres::Client, sql: &str) -> Vec<Vec<String>> {
     client
         .simple_query(sql)
@@ -98,6 +107,24 @@ async fn assert_masked_under_every_name(ddl: &str, collection: &str, insert: &st
         "{sql}: {error:?}"
     );
 
+    // An aggregate reads stored values, so it is refused under any name.
+    for template in AGGREGATED {
+        let sql = template.replace("{c}", collection);
+        let error = client
+            .simple_query(&sql)
+            .await
+            .expect_err("an aggregate over a redacted column must be refused");
+        assert_eq!(
+            error.as_db_error().map(|db| db.code().code()),
+            Some("42501"),
+            "{sql}: {error:?}"
+        );
+    }
+
+    // An aggregate over another column of the same derived table answers.
+    let sql = format!("SELECT max(n) FROM (SELECT name AS n, ssn AS s FROM {collection}) z");
+    assert_eq!(text_of(&client, &sql).await, [["ali"]], "{sql}");
+
     handle.abort();
 }
 
@@ -151,3 +178,32 @@ engine_test!(
      WITH (engine='timeseries')",
     "INSERT INTO rn_ts (ts, name, ssn) VALUES (1000, 'ali', '123-45-6789')"
 );
+
+/// A policy on one side of a join leaves the other side's column of the same
+/// output name readable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renamed_column_masks_only_its_own_side_of_a_join() {
+    let srv = TestServer::start().await;
+    for sql in [
+        "CREATE COLLECTION rn_u (id TEXT PRIMARY KEY, ssn TEXT) WITH (engine='document_strict')"
+            .to_string(),
+        "CREATE COLLECTION rn_b (id TEXT PRIMARY KEY, s TEXT) WITH (engine='document_strict')"
+            .to_string(),
+        "INSERT INTO rn_u (id, ssn) VALUES ('1', '123-45-6789')".to_string(),
+        "INSERT INTO rn_b (id, s) VALUES ('1', 'open')".to_string(),
+        format!("CREATE USER rn_side_reader PASSWORD '{PASSWORD}'"),
+        "GRANT ROLE readwrite TO rn_side_reader".to_string(),
+        "CREATE REDACTION POLICY rn_u_mask ON rn_u FOR ROLE readwrite (ssn MASK '***')".to_string(),
+    ] {
+        srv.exec(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let (client, handle) = srv
+        .connect_as("rn_side_reader", PASSWORD)
+        .await
+        .unwrap_or_else(|e| panic!("connect: {e}"));
+    let sql = "SELECT u.ssn AS s, b.s AS t FROM rn_u u JOIN rn_b b ON u.id = b.id";
+    assert_eq!(text_of(&client, sql).await, [["***", "open"]], "{sql}");
+    handle.abort();
+}

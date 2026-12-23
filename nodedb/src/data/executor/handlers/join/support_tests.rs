@@ -98,3 +98,20 @@ fn aliased_projection_renames_join_columns() {
     assert_eq!(obj.get("emp2").and_then(|v| v.as_str()), Some("Bob"));
     assert_eq!(obj.get("a.dept").and_then(|v| v.as_str()), Some("eng"));
 }
+
+#[test]
+fn one_column_answers_every_output_name_that_reads_it() {
+    let left = msgpack_row(&[("name", serde_json::json!("Alice"))]);
+    let merged = merge_join_docs_binary(&left, None, "a", "b").unwrap();
+
+    let renamed = |output: &str| nodedb_physical::physical_plan::JoinProjection {
+        source: "a.name".into(),
+        output: output.into(),
+    };
+    let projected = binary_row_project(&merged, &[renamed("s"), renamed("t")]).unwrap();
+    let json = nodedb_types::json_from_msgpack(&projected).unwrap();
+    let obj = json.as_object().unwrap();
+
+    assert_eq!(obj.get("s").and_then(|v| v.as_str()), Some("Alice"));
+    assert_eq!(obj.get("t").and_then(|v| v.as_str()), Some("Alice"));
+}

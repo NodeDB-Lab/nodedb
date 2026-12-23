@@ -14,6 +14,7 @@ use super::group_keys::group_row_exprs;
 use super::triggers::{SortSearch, try_extract_sort_search};
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
+use crate::planner::agg_naming::{aggregate_row_name, group_key_row_name};
 use crate::planner::ast_helpers::single_table_qualifiers;
 use crate::planner::column_qualifiers::unqualify_columns;
 use crate::planner::select::post_process::post_process;
@@ -108,7 +109,17 @@ pub(in crate::planner::select) fn apply_order_by(
         ..
     } = plan
     {
+        // The executor sorts group rows that key each value by row name, so
+        // a sort on an aggregate's alias reads the aggregate's own row key.
+        let row_names: Vec<String> = group_by
+            .iter()
+            .enumerate()
+            .map(|(index, key)| group_key_row_name(key, index))
+            .collect();
         let mut extended = aggregates.clone();
+        for aggregate in &mut extended {
+            aggregate.alias = aggregate_row_name(&aggregate.alias, &row_names);
+        }
         let converted = group_row_exprs(
             exprs.iter().map(|o| &o.expr),
             &mut extended,
@@ -128,6 +139,10 @@ pub(in crate::planner::select) fn apply_order_by(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        // The plan keeps each SELECT alias.
+        for (bound, aggregate) in extended.iter_mut().zip(aggregates.iter()) {
+            bound.alias.clone_from(&aggregate.alias);
+        }
         bound_aggregates = Some(extended);
         keys
     } else if let SqlPlan::TimeseriesScan(TimeseriesScanPlan {

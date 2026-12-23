@@ -139,6 +139,16 @@ fn walk(
             ));
         }
     }
+    for name in &reads.aggregated {
+        if names_one_of(&renamed, name) {
+            return Err(refusal(
+                ctx,
+                name,
+                "a renamed redacted column",
+                Clause::Aggregate,
+            ));
+        }
+    }
     let mut out = renamed.clone();
     for (alias, field) in &reads.renames {
         if protected(field).is_some() {

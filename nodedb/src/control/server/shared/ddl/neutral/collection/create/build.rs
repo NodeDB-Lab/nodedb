@@ -15,7 +15,8 @@
 //! [`build_and_persist`] is the single body; [`Variant`] supplies the five
 //! differences declaratively. Name/flag validation lives in
 //! [`build_flags`], vector-primary resolution in [`build_primary_engine`],
-//! and post-create side effects in [`build_post_create`].
+//! the dropped-row purge in `purge_dropped`, and post-create side effects in
+//! [`build_post_create`].
 
 use crate::control::server::shared::ddl::catalog::propose_batch_and_apply_async;
 use nodedb_types::DatabaseId;
@@ -26,7 +27,6 @@ use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
-use super::super::super::super::catalog::propose_and_apply_async;
 use super::super::super::super::result::{DdlError, DdlResult};
 use super::super::crdt_generated::refuse_crdt_generated_field;
 use super::super::enforcement::{
@@ -42,6 +42,7 @@ use super::build_flags::{
 };
 use super::build_post_create::{log_vector_fields, serial_sequence_entries};
 use super::build_primary_engine::{resolve_primary_engine, vector_engine_options};
+use super::purge_dropped::purge_dropped;
 use crate::control::server::shared::ddl::neutral::column_default::validate_column_defaults;
 use crate::control::server::shared::ddl::neutral::declared_typmod::validate_declared_typmods;
 
@@ -361,57 +362,12 @@ pub async fn build_and_persist(
         declared_primary_key,
     };
 
+    // A sequence name held by another sequence refuses the CREATE.
+    let sequences =
+        serial_sequence_entries(state, identity, database_id, name, &serial_fields, now)?;
+
     if replacing_dropped {
-        // Soft-deleted collection with the same name. A re-CREATE is an
-        // explicit request for a FRESH collection, distinct from UNDROP
-        // recovery — so the old catalog row and its Data Plane storage keys
-        // must be gone before the new collection registers over the reused
-        // `{db}:{tenant}:{name}:` storage prefix. All validation above ran
-        // first so an invalid CREATE leaves the dropped incarnation intact.
-        //
-        // Overwriting a committed soft-deleted collection reclaims storage
-        // irreversibly via PurgeCollection, so refuse inside an open txn.
-        let in_txn = crate::control::server::shared::session::ddl_buffer::is_active();
-        if in_txn
-            && catalog
-                .get_committed_collection(database_id, tenant_id.as_u64(), name)
-                .map_err(|error| DdlError::from_error(&error))?
-                .is_some_and(|c| !c.is_active)
-        {
-            return Err(DdlError::from_error(&crate::Error::NotInTransactionBlock {
-                statement: "CREATE COLLECTION over soft-deleted collection".into(),
-            }));
-        }
-        if !in_txn {
-            super::super::super::audit_intent::record_action_intent(
-                state,
-                identity,
-                Some(tenant_id),
-                &format!("CREATE COLLECTION {name} purges its soft-deleted incarnation"),
-            )?;
-        }
-        let purge = crate::control::catalog_entry::CatalogEntry::PurgeCollection {
-            database_id: database_id.as_u64(),
-            tenant_id: tenant_id.as_u64(),
-            name: name.to_string(),
-            target_descriptor_version: 0,
-            target_hlc: nodedb_types::Hlc::ZERO,
-        };
-        if let ProposeOutcome::Replicated { .. } = propose_and_apply_async(state, &purge).await?
-            && catalog
-                .get_collection(database_id, tenant_id.as_u64(), name)
-                .map_err(|error| DdlError::from_error(&error))?
-                .is_some()
-        {
-            return Err(err(
-                "55006",
-                format!(
-                    "the dropped {} '{name}' is still being reclaimed; retry the CREATE once \
-                     the reclaim finishes",
-                    variant.label
-                ),
-            ));
-        }
+        purge_dropped(state, identity, database_id, name, variant.label).await?;
     }
 
     // The apply of a new incarnation clears the name's storage before the
@@ -420,14 +376,7 @@ pub async fn build_and_persist(
     let mut entries = vec![crate::control::catalog_entry::CatalogEntry::PutCollection(
         Box::new(coll.clone()),
     )];
-    entries.extend(serial_sequence_entries(
-        state,
-        identity,
-        database_id,
-        name,
-        &serial_fields,
-        now,
-    )?);
+    entries.extend(sequences);
     let outcome = propose_batch_and_apply_async(state, entries).await?;
 
     log_vector_fields(name, &coll.fields);
