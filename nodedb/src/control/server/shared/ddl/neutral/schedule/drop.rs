@@ -6,6 +6,8 @@
 //! and the `audit_record` call run here. The result is the protocol-neutral
 //! [`DdlResult`] / [`DdlError`].
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
@@ -40,12 +42,14 @@ pub async fn drop_schedule(
     let tenant_id = identity.tenant_id.as_u64();
 
     // Pre-check existence: `IF EXISTS` + missing is a no-op that
-    // doesn't touch raft. Check via the in-memory registry since
-    // `schedules.rs` has no `get_schedule` method today.
-    let existed_before = state
-        .schedule_registry
-        .get(database_id, tenant_id, &name)
-        .is_some();
+    // doesn't touch raft. This block's own CREATE and DROP count.
+    let existed_before = exists_in_block(
+        &RowKey::Schedule(database_id.as_u64(), tenant_id, &name),
+        state
+            .schedule_registry
+            .get(database_id, tenant_id, &name)
+            .is_some(),
+    );
     if !existed_before && !if_exists {
         return Err(DdlError::new(
             "42704",

@@ -8,6 +8,8 @@
 //!
 //! Syntax: `DROP CONSUMER GROUP <name> ON <stream>`
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::{parse_ident_token, parse_stream_ident_token};
 use crate::control::state::SharedState;
@@ -54,11 +56,13 @@ pub async fn drop_consumer_group(
             .lifecycle_lock(database_id, tenant_id, &stream_name, &group_name);
     let _group_guard = lifecycle_lock.lock().await;
 
-    if state
-        .group_registry
-        .get(database_id, tenant_id, &stream_name, &group_name)
-        .is_none()
-    {
+    if !exists_in_block(
+        &RowKey::ConsumerGroup(database_id.as_u64(), tenant_id, &stream_name, &group_name),
+        state
+            .group_registry
+            .get(database_id, tenant_id, &stream_name, &group_name)
+            .is_some(),
+    ) {
         return Err(DdlError::new(
             "42704",
             format!("consumer group '{group_name}' does not exist on stream '{stream_name}'"),

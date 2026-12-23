@@ -55,6 +55,29 @@ impl SystemCatalog {
         Ok(existed)
     }
 
+    /// Read one alert rule. `None` when no such rule is stored.
+    pub fn get_alert_rule(
+        &self,
+        database_id: u64,
+        tenant_id: u64,
+        name: &str,
+    ) -> crate::Result<Option<AlertDef>> {
+        let inner_key = alert_key(tenant_id, name);
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| catalog_err("read txn", e))?;
+        let table = read_txn
+            .open_table(ALERT_RULES)
+            .map_err(|e| catalog_err("open alert_rules", e))?;
+        table
+            .get((database_id, inner_key.as_str()))
+            .map_err(|e| catalog_err("get alert rule", e))?
+            .map(|value| zerompk::from_msgpack(value.value()))
+            .transpose()
+            .map_err(|e| catalog_err("deser alert rule", e))
+    }
+
     /// Load every alert rule of one database, across every tenant.
     ///
     /// The compound key leads with `database_id`, so the scan is bounded to

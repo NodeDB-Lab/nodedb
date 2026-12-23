@@ -9,6 +9,8 @@
 
 use nodedb_types::DatabaseId;
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 use crate::event::alert::types::{AlertCondition, AlertDef, CompareOp, NotifyTarget};
@@ -84,12 +86,14 @@ pub async fn create_alert(
         ));
     }
 
-    // Check for duplicate alert name.
-    if state
-        .alert_registry
-        .get(database_id.as_u64(), tenant_id, name)
-        .is_some()
-    {
+    // Check for duplicate alert name. This block's own CREATE and DROP count.
+    if exists_in_block(
+        &RowKey::AlertRule(database_id.as_u64(), tenant_id, name),
+        state
+            .alert_registry
+            .get(database_id.as_u64(), tenant_id, name)
+            .is_some(),
+    ) {
         return Err(err("42710", format!("alert '{name}' already exists")));
     }
 

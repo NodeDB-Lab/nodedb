@@ -2,10 +2,12 @@
 
 //! Protocol-neutral `DROP CHANGE STREAM` DDL handler.
 //!
-//! The catalog path (`propose_catalog_entry`, the local-only webhook task
-//! stop, and the `audit_record` call) runs here. The result is the
-//! protocol-neutral [`DdlResult`] / [`DdlError`].
+//! The catalog path (`propose_catalog_entry` and the `audit_record` call) runs
+//! here. Applying the entry stops the stream's delivery tasks on every node.
+//! The result is the protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
@@ -16,7 +18,7 @@ use super::super::auth_support::{require_tenant_admin, status};
 
 /// Existence check used by the neutral router's `DROP CHANGE STREAM IF EXISTS`
 /// short-circuit. It checks the in-memory stream registry for the identity
-/// tenant.
+/// tenant, with this block's own CREATE and DROP counted.
 pub fn change_stream_exists(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -24,7 +26,10 @@ pub fn change_stream_exists(
     name: &str,
 ) -> bool {
     let tid = identity.tenant_id.as_u64();
-    state.stream_registry.get(database_id, tid, name).is_some()
+    exists_in_block(
+        &RowKey::ChangeStream(database_id.as_u64(), tid, name),
+        state.stream_registry.get(database_id, tid, name).is_some(),
+    )
 }
 
 /// Handle `DROP CHANGE STREAM [IF EXISTS] <name>`
@@ -55,13 +60,16 @@ pub async fn drop_change_stream(
 
     let catalog = state.credentials.catalog();
 
-    // Pre-check existence via the catalog (no separate get_change_stream
-    // method — use `load_all_change_streams` + filter, the set is
-    // small and this is a DDL path so cost is irrelevant).
-    let existed_before = catalog
+    // Pre-check existence via the catalog. This block's own CREATE and DROP
+    // count.
+    let committed = catalog
         .get_change_stream(database_id, tenant_id, &name)
-        .map(|opt| opt.is_some())
-        .unwrap_or(false);
+        .map_err(|e| DdlError::from_error_in_context("read change stream", &e))?
+        .is_some();
+    let existed_before = exists_in_block(
+        &RowKey::ChangeStream(database_id.as_u64(), tenant_id, &name),
+        committed,
+    );
     if !existed_before && !if_exists {
         return Err(DdlError::new(
             "42704",
@@ -81,14 +89,6 @@ pub async fn drop_change_stream(
     crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-
-    // Stop webhook delivery task if one was running for this stream.
-    // Only the proposing node had a webhook task active; followers
-    // never started one. This is the local-only cleanup.
-    state
-        .webhook_manager
-        .stop_task(database_id, tenant_id, &name);
-    state.kafka_manager.stop(database_id, tenant_id, &name);
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

@@ -12,6 +12,8 @@
 //!   [WITH (FORMAT = 'json'|'msgpack', INCLUDE = 'INSERT,UPDATE,DELETE')]
 //! ```
 
+use crate::control::catalog_entry::incarnation::RowKey;
+use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::state::SharedState;
@@ -42,7 +44,15 @@ pub async fn create_change_stream(
     let tenant_id = identity.tenant_id.as_u64();
     let catalog = state.credentials.catalog();
 
-    if let Ok(Some(_)) = catalog.get_change_stream(database_id, tenant_id, name) {
+    // This block's own CREATE and DROP count.
+    let committed = catalog
+        .get_change_stream(database_id, tenant_id, name)
+        .map_err(|e| DdlError::from_error_in_context("read change stream", &e))?
+        .is_some();
+    if exists_in_block(
+        &RowKey::ChangeStream(database_id.as_u64(), tenant_id, name),
+        committed,
+    ) {
         if if_not_exists {
             return Ok(status("CREATE CHANGE STREAM"));
         }
@@ -171,14 +181,18 @@ pub async fn create_change_stream(
     }
 
     let entry = crate::control::catalog_entry::CatalogEntry::PutChangeStream(Box::new(def));
-    propose_and_apply_async(state, &entry).await?;
+    let outcome = propose_and_apply_async(state, &entry).await?;
 
-    if has_webhook {
+    // Inside a block no stream exists yet, and one of the same name can still
+    // be live. The managers' reconcilers start the tasks once COMMIT registers
+    // the stream.
+    let live = outcome.is_replicated();
+    if live && has_webhook {
         state
             .webhook_manager
             .start_task(database_id, tenant_id, name, webhook_config);
     }
-    if kafka_config.enabled {
+    if live && kafka_config.enabled {
         state
             .kafka_manager
             .start(database_id, tenant_id, name, kafka_config);

@@ -1,8 +1,12 @@
-use super::*;
+// SPDX-License-Identifier: BUSL-1.1
+
+use super::{committed_before_image, reverse_create};
+use crate::control::catalog_entry::{self, CatalogEntry};
 use crate::control::security::catalog::{
-    IndexKind, IndexRecordState, StoredCollection, StoredIndexRecord, StoredOwner,
+    IndexKind, IndexRecordState, StoredCollection, StoredIndexRecord, StoredOwner, SystemCatalog,
 };
 use crate::engine::timeseries::retention_policy::RetentionPolicyDef;
+use crate::types::DatabaseId;
 
 fn test_catalog() -> (SystemCatalog, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("create test dir");

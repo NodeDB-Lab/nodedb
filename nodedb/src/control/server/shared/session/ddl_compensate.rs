@@ -22,7 +22,9 @@ use crate::control::security::catalog::SystemCatalog;
 use crate::control::state::SharedState;
 
 use super::ddl_flush::propose_and_await;
-use super::ddl_reversal::{UnversionedKey, is_terminal_delete, reverse_create, unversioned_key};
+use super::ddl_reversal::{
+    UnversionedKey, holds_what_it_left, is_terminal_delete, reverse_create, unversioned_key,
+};
 
 /// Undo every object `finalize_pending` already applied to the catalog, as one
 /// fenced batch. A fresh create is deleted, an alter is restored from the
@@ -120,7 +122,9 @@ fn compensation_key(entry: &CatalogEntry) -> Option<CompensationKey<'_>> {
     unversioned_key(entry).map(CompensationKey::Unversioned)
 }
 
-/// One reversal per descriptor, in first-mention order.
+/// One reversal per descriptor, in first-mention order, with every restored
+/// row-level policy last: installing one types its predicate against the
+/// columns of its collection, so the collection is restored before it.
 ///
 /// Within one transaction every object of a descriptor is a create, or every
 /// one is an alter, because each was classified against the same committed
@@ -175,18 +179,25 @@ fn plan_reversals(
             None => reversals.push(reverse_create(&applied[last].entry)?),
         }
     }
+    // Stable, so every other reversal keeps its order.
+    reversals.sort_by_key(|entry| matches!(entry, CatalogEntry::PutRlsPolicy(_)));
     Ok(reversals)
 }
 
-/// Refuse the reversal when the row no longer holds the incarnation this
-/// transaction left: a later DDL owns it, and a reversal will overwrite it.
+/// Refuse the reversal when the row is no longer the one this transaction
+/// left: a later DDL owns it, and a reversal will overwrite it. A row with a
+/// clock is compared by incarnation, a row without one by its whole definition.
 fn refuse_if_changed(
     key: &RowKey<'_>,
     last: &CatalogEntry,
     catalog: &SystemCatalog,
 ) -> crate::Result<()> {
-    let expected = written_row(last).map(|(_, incarnation)| incarnation);
-    if key.read(catalog)? == expected {
+    let unchanged = if key.carries_clock() {
+        key.read(catalog)? == written_row(last).map(|(_, incarnation)| incarnation)
+    } else {
+        holds_what_it_left(last, catalog)?
+    };
+    if unchanged {
         return Ok(());
     }
     Err(crate::Error::Internal {
@@ -200,28 +211,34 @@ fn refuse_if_changed(
 
 /// Fail when the applier acknowledged a reversal instead of applying it.
 fn verify_applied(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Result<()> {
-    let applied = if let (Some(key), Some(target)) = (delete_key(entry), carried_target(entry)) {
-        // A purge keeps its inactive row, at the target's clock, until the
-        // storage reclaim finishes.
-        (
-            key,
-            key.read(catalog)?.is_none_or(|row| row.hlc == target.hlc),
-        )
+    let (key, applied) = if let Some(key) = delete_key(entry) {
+        let applied = match carried_target(entry) {
+            // A purge keeps its inactive row, at the target's clock, until the
+            // storage reclaim finishes.
+            Some(target) => key.read(catalog)?.is_none_or(|row| row.hlc == target.hlc),
+            None => holds_what_it_left(entry, catalog)?,
+        };
+        (key, applied)
     } else if let Some((key, written)) = written_row(entry) {
-        (key, key.read(catalog)? == Some(written))
+        let applied = if key.carries_clock() {
+            key.read(catalog)? == Some(written)
+        } else {
+            holds_what_it_left(entry, catalog)?
+        };
+        (key, applied)
     } else {
         return Ok(());
     };
-    match applied {
-        (_, true) => Ok(()),
-        (key, false) => Err(crate::Error::Internal {
-            detail: format!(
-                "commit compensation: the reversal of '{}' was acknowledged as superseded \
-                 instead of applied",
-                key.name()
-            ),
-        }),
+    if applied {
+        return Ok(());
     }
+    Err(crate::Error::Internal {
+        detail: format!(
+            "commit compensation: the reversal of '{}' was acknowledged as superseded \
+             instead of applied",
+            key.name()
+        ),
+    })
 }
 
 /// The opaque catalog payload `entry` carries, regardless of audit wrapping.
@@ -236,3 +253,7 @@ fn wire_payload(entry: &MetadataEntry) -> crate::Result<&[u8]> {
         }),
     }
 }
+
+#[cfg(test)]
+#[path = "ddl_compensate_tests.rs"]
+mod tests;

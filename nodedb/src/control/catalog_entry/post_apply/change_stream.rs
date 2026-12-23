@@ -36,6 +36,14 @@ pub fn delete(database_id: u64, tenant_id: u64, name: String, shared: Arc<Shared
         .stream_registry
         .unregister(crate::types::DatabaseId::new(database_id), tenant_id, &name);
 
+    //    Its sink tasks hold the definition they started with, so they stop
+    //    here: a stream recreated under this name starts its own.
+    let stream_database = crate::types::DatabaseId::new(database_id);
+    shared
+        .webhook_manager
+        .stop_task(stream_database, tenant_id, &name);
+    shared.kafka_manager.stop(stream_database, tenant_id, &name);
+
     // 2. Drop the per-stream retention buffer from the CDC router.
     shared
         .cdc_router
