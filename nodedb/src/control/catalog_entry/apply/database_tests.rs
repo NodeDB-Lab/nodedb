@@ -297,7 +297,7 @@ fn a_database_renames_onto_a_free_name() {
     );
     assert_eq!(
         put(plain_descriptor(10, "a"), catalog),
-        ApplyOutcome::Applied
+        ApplyOutcome::Unchanged
     );
 
     assert_eq!(
