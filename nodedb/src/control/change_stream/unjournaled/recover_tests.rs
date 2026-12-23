@@ -224,3 +224,49 @@ fn boot_refuses_a_marker_whose_redo_record_the_wal_lost() {
         .expect_err("a lost redo record stops boot");
     assert!(error.to_string().contains("0x10"), "{error}");
 }
+
+/// A snapshot install names a refused redo's key as applied. The snapshot
+/// covers the entry, so boot starts and publishes nothing for it. A row
+/// marker with the same record is an applied write that journals no row.
+#[test]
+fn boot_skips_a_redo_that_only_a_snapshot_install_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("wal");
+    let named_applied = |key: u64| {
+        wal.appender(key)
+            .append_proposal_applied(TENANT, VSHARD, DB)
+            .expect("append proposal applied");
+    };
+
+    // The refusal cancelled the redo, then a snapshot covered the entry.
+    marker(&wal, 0x20, 40, &MarkerChanges::OfRedo);
+    let refused = wal
+        .appender(0x20)
+        .with_event_source(crate::event::EventSource::User)
+        .append_transaction_redo_bytes(TENANT, VSHARD, DB, &redo_naming(vec![row("r")]))
+        .expect("append redo");
+    wal.appender(0x20)
+        .append_write_aborted(TENANT, VSHARD, DB, refused)
+        .expect("abort");
+    named_applied(0x20);
+
+    // A crash came before the redo, then a snapshot covered the entry.
+    marker(&wal, 0x21, 41, &MarkerChanges::OfRedo);
+    named_applied(0x21);
+
+    marker(&wal, 0x22, 42, &MarkerChanges::Rows(vec![row("point")]));
+    named_applied(0x22);
+    wal.sync().expect("sync");
+
+    let entries = UnjournaledEntries::new();
+    let kept = entries
+        .recover(&wal.replay().expect("replay"), wal.floor_holds())
+        .expect("a covered entry does not stop boot");
+    assert_eq!(kept, 1);
+    assert_eq!(entries.take_recovered(4, 40), None);
+    assert_eq!(entries.take_recovered(4, 41), None);
+    assert_eq!(
+        entries.take_recovered(4, 42).expect("row write").rows,
+        vec![row("point")]
+    );
+}
