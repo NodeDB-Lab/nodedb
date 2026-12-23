@@ -8,6 +8,8 @@ use crate::control::security::identity::{DatabaseSet, Role};
 use crate::control::server::shared::ddl::neutral::user::create_user;
 use crate::types::TenantId;
 
+static TEST_PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "p".repeat(20));
+
 fn internal_superuser(id: u64, name: &str) -> AuthenticatedIdentity {
     AuthenticatedIdentity::new_internal_service(
         id,
@@ -44,7 +46,7 @@ async fn concurrent_drop_of_last_two_superusers_always_keeps_one() {
         &state,
         &bootstrap,
         "su_alpha",
-        "strong-secret-pw-123",
+        &TEST_PASSWORD,
         Some("superuser"),
         None,
         false,
@@ -55,7 +57,7 @@ async fn concurrent_drop_of_last_two_superusers_always_keeps_one() {
         &state,
         &bootstrap,
         "su_beta",
-        "strong-secret-pw-123",
+        &TEST_PASSWORD,
         Some("superuser"),
         None,
         false,

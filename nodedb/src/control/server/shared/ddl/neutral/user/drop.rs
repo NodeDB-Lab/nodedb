@@ -104,9 +104,7 @@ pub async fn drop_user(
         if authoritative_admin.as_deref() == Some(username) {
             deferred_err = Some(DdlError::new(
                 "55006",
-                format!(
-                    "cannot drop user '{username}': it is the authoritative tenant administrator"
-                ),
+                "cannot drop the user: it is the authoritative tenant administrator",
             ));
             return Ok(Vec::new());
         }
