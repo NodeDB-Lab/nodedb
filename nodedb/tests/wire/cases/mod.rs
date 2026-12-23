@@ -766,5 +766,6 @@ mod vector_search_unindexed_column;
 mod version_cleanup_horizon;
 mod version_history_authorization;
 mod wal_key_vault;
+mod weighted_pick_count_bound;
 mod where_qualified_column;
 mod write_verdict_sqlstate;

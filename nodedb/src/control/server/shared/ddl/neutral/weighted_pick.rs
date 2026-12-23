@@ -30,6 +30,9 @@ use nodedb_physical::physical_plan::KvOp;
 use super::super::result::{DdlError, DdlResult};
 use super::read_gate::CollectionReadGate;
 
+/// The most rows one pick draws from, and the most rows it answers.
+const MAX_WEIGHTED_PICK_ROWS: usize = 100_000;
+
 /// Handle `SELECT * FROM WEIGHTED_PICK('collection', weight => 'col', count => N, ...)`
 pub async fn weighted_pick(
     state: &SharedState,
@@ -106,7 +109,17 @@ pub(super) async fn weighted_pick_with_mode(
         ));
     }
     if count == 0 {
-        return Err(ddl_err("42601", "WEIGHTED_PICK: count must be >= 1"));
+        return Err(ddl_err("22023", "WEIGHTED_PICK: count must be >= 1"));
+    }
+    // Without replacement the pool bounds the answer.
+    if with_replacement && count > MAX_WEIGHTED_PICK_ROWS {
+        return Err(ddl_err(
+            "22023",
+            format!(
+                "WEIGHTED_PICK: count {count} WITH REPLACEMENT is over the limit of \
+                 {MAX_WEIGHTED_PICK_ROWS}"
+            ),
+        ));
     }
 
     let tenant_id = identity.tenant_id;
@@ -135,6 +148,16 @@ pub(super) async fn weighted_pick_with_mode(
     .await?;
     if entries.is_empty() {
         return Ok(vec![empty_pick_rows()]);
+    }
+    // A pick over part of the collection gives the rest no chance.
+    if entries.len() > MAX_WEIGHTED_PICK_ROWS {
+        return Err(ddl_err(
+            "54000",
+            format!(
+                "WEIGHTED_PICK: '{collection}' holds more than {MAX_WEIGHTED_PICK_ROWS} rows; \
+                 pick from a smaller collection"
+            ),
+        ));
     }
 
     // Step 2: Extract weights and build alias table.
@@ -307,7 +330,7 @@ async fn scan_all_entries(
     let mut plan = PhysicalPlan::Kv(KvOp::Scan {
         collection: nodedb_types::QualifiedCollection::new(database_id, collection),
         cursor: Vec::new(),
-        count: 100_000,
+        count: MAX_WEIGHTED_PICK_ROWS + 1,
         filters: Vec::new(),
         rls_filters: Vec::new(),
         projection: Vec::new(),
