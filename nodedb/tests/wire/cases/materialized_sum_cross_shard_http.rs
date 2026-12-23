@@ -167,14 +167,14 @@ async fn ws_rpc_query_moves_a_cross_shard_sum_atomically() {
 
     assert_eq!(
         ws_result(&mut ws, 1, PLAIN_INSERT).await,
-        affected(1),
+        serde_json::json!([affected(1)]),
         "one row: the balance task adds no count"
     );
     assert_eq!(balance(&server, "acc2").await, "7", "h1 credited");
 
     assert_eq!(
         ws_result(&mut ws, 2, INSERT_SELECT).await,
-        affected(2),
+        serde_json::json!([affected(2)]),
         "two copied rows: a balance task adds no count"
     );
     assert_balances(&server).await;
@@ -249,14 +249,14 @@ async fn ws_rpc_predicate_write_settles_a_cross_shard_sum() {
 
     assert_eq!(
         ws_result(&mut ws, 1, PREDICATE_UPDATE).await,
-        affected(2),
+        serde_json::json!([affected(2)]),
         "two matched postings: the balance task adds no count"
     );
     assert_eq!(balance(&server, "acc").await, "2", "two postings at 1");
 
     assert_eq!(
         ws_result(&mut ws, 2, PREDICATE_DELETE).await,
-        affected(2),
+        serde_json::json!([affected(2)]),
         "two matched postings: the balance task adds no count"
     );
     assert_eq!(balance(&server, "acc").await, "0", "both postings gone");

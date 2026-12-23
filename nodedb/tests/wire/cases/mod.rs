@@ -780,3 +780,4 @@ mod wal_key_vault;
 mod weighted_pick_count_bound;
 mod where_qualified_column;
 mod write_verdict_sqlstate;
+mod ws_rpc_select_projection;

@@ -3,7 +3,7 @@
 //! Shared HTTP query-result shaping helper.
 //!
 //! Routes every HTTP query result path (materialized JSON, materialized
-//! NDJSON) through the protocol-neutral [`shape_response_materialized`]
+//! NDJSON) and the WebSocket SQL statement through the protocol-neutral [`shape_response_materialized`]
 //! core — the same shaping pgwire and native use — so HTTP SELECT rows are
 //! KV-wrapped, vector-translated, decoded, scan-envelope-unwrapped, and
 //! projected identically to the other two protocols. Non-row plan kinds
@@ -15,6 +15,7 @@ use axum::http::StatusCode;
 use crate::control::server::response_shape::cell::row_to_wire_json;
 use crate::control::server::response_shape::compose::{ShapeOutcome, shape_response_materialized};
 use crate::control::server::response_shape::request::MaterializedShapeRequest;
+use crate::control::server::response_shape::types::PlanKind;
 use crate::control::server::shared::request_runner::{
     RunnerCause, RunnerError, format_statement_at,
 };
@@ -103,6 +104,17 @@ pub(super) enum HttpShaped {
     /// Tag/execution plan kinds — the caller keeps its existing raw
     /// decode/base64 behavior for these.
     Passthrough,
+}
+
+/// Whether a payload adds no row to a statement's JSON rows: an empty payload
+/// of a plan that answers a tag or a count. An empty row payload is still
+/// shaped, so it keeps its column headers.
+pub(super) fn adds_no_row(payload: &[u8], plan_kind: PlanKind) -> bool {
+    payload.is_empty()
+        && matches!(
+            plan_kind,
+            PlanKind::Execution | PlanKind::DmlResult(_) | PlanKind::DmlResultByOp
+        )
 }
 
 /// Shape one Data-Plane payload for HTTP, mirroring the pgwire/native
@@ -209,3 +221,7 @@ pub(super) fn ddl_results_to_table_json(
 ) -> crate::control::server::shared::request_runner::RenderedRequestJson {
     crate::control::server::shared::request_runner::render_ddl_table_json(results)
 }
+
+#[cfg(test)]
+#[path = "result_shape_tests.rs"]
+mod tests;
