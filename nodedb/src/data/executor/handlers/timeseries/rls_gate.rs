@@ -50,8 +50,8 @@ pub(in crate::data::executor) struct MsgpackBatch<'a> {
     pub time_key: Option<&'a str>,
     /// The timestamp of every untimed row, in milliseconds.
     pub default_timestamp_ms: i64,
-    /// The declared DECIMAL, UUID and BOOLEAN columns, normalized as the
-    /// ingest normalizes them.
+    /// The declared columns that keep text as sent, normalized as the ingest
+    /// normalizes them.
     pub exact: &'a [(
         String,
         crate::engine::timeseries::columnar_memtable::ColumnType,

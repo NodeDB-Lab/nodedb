@@ -4,12 +4,14 @@
 //!
 //! Decodes a msgpack array of maps into `Vec<Vec<(String, MsgpackValue)>>`.
 //! Supports the value types the planner's row writer and the native `Value`
-//! encoder produce for a timeseries row: scalars, strings, and the `fixext8`
-//! instant ext (`nodedb_types::read_instant`). A `bin` value decodes as
-//! `Null`. Any other ext, array, or map value is an error.
+//! encoder produce for a timeseries row: scalars, strings, the `fixext8`
+//! instant ext (`nodedb_types::read_instant`), and the `fixext16` decimal and
+//! UUID exts (`nodedb_types::json_msgpack::scalar_from_ext`), which decode as
+//! their exact text. A `bin` value decodes as `Null`. Any other ext, array, or
+//! map value is an error.
 
-use nodedb_types::json_msgpack::INSTANT_EXT_LEN;
-use nodedb_types::read_instant;
+use nodedb_types::json_msgpack::{INSTANT_EXT_LEN, scalar_from_ext};
+use nodedb_types::{Value, read_instant};
 
 pub(super) enum MsgpackValue {
     Int(i64),
@@ -188,7 +190,18 @@ fn read_value(buf: &[u8], pos: &mut usize) -> Result<MsgpackValue, &'static str>
             *pos = start + INSTANT_EXT_LEN;
             Ok(MsgpackValue::Instant(micros))
         }
-        // Skip bin values; ext/array/map values are unsupported.
+        // fixext16: a decimal or a UUID. The column's declared type decides
+        // what its text stores.
+        0xD8 => {
+            let [ext_type] = read_bytes::<1>(buf, pos)?;
+            let payload = read_bytes::<16>(buf, pos)?;
+            match scalar_from_ext(ext_type as i8, &payload) {
+                Some(Value::Decimal(d)) => Ok(MsgpackValue::Str(d.to_string())),
+                Some(Value::Uuid(text)) => Ok(MsgpackValue::Str(text)),
+                _ => Err("unsupported msgpack ext type in timeseries row"),
+            }
+        }
+        // Skip bin values; other ext, array and map values are unsupported.
         _ => {
             skip_msgpack_value(b, buf, pos)?;
             Ok(MsgpackValue::Null)

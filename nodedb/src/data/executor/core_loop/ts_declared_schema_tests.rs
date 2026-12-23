@@ -109,3 +109,52 @@ fn unknown_types_fall_back_to_text() {
     );
     assert_eq!(memtable_column_type("", false), ColumnType::Text);
 }
+
+/// The listed columns are the declared ones that read text as sent. A tag is
+/// still taken by a TEXT or SYMBOL column, and refused by a UUID column.
+#[test]
+fn text_columns_are_listed_and_still_take_a_tag() {
+    use crate::data::executor::core_loop::tests::make_core_with_dir;
+    use crate::engine::document::store::CollectionConfig;
+    use crate::engine::timeseries::ilp::parse_batch;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let tid = TenantId::new(1);
+    let columns = [
+        ("ts", "BIGINT TIME_KEY"),
+        ("tag", "TEXT"),
+        ("host", "SYMBOL"),
+        ("n", "INT"),
+        ("v", "FLOAT"),
+        ("id", "UUID"),
+    ];
+    let mut config = CollectionConfig::new("m");
+    config.timeseries = Some(Box::new(TimeseriesSchema {
+        time_key: "ts".into(),
+        columns: columns
+            .iter()
+            .map(|(name, ty)| (name.to_string(), ty.to_string()))
+            .collect(),
+        partition_interval: "1h".into(),
+        last_value_cache: false,
+    }));
+    core.doc_configs
+        .insert((DatabaseId::DEFAULT, tid, "m".to_string()), config);
+
+    let names: Vec<String> = core
+        .declared_ts_exact_columns(DatabaseId::DEFAULT, tid, "m")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["tag", "host", "id"]);
+
+    let tagged = parse_batch("m,host=1,tag=007 n=1i 1").expect("valid ILP");
+    core.admit_declared_ts_values(DatabaseId::DEFAULT, tid, "m", tagged.lines())
+        .expect("a TEXT column takes a tag");
+    let refused = parse_batch("m,id=x n=1i 1").expect("valid ILP");
+    assert!(
+        core.admit_declared_ts_values(DatabaseId::DEFAULT, tid, "m", refused.lines())
+            .is_err()
+    );
+}

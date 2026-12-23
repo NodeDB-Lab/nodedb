@@ -205,3 +205,76 @@ fn a_null_time_key_carries_no_timestamp() {
         "m v=1i\n"
     );
 }
+
+/// Text bound for a declared TEXT or SYMBOL column is a string field that
+/// parses back to exactly that text. Text bound for a column that is not
+/// listed is a number when it spells one.
+#[test]
+fn declared_text_is_never_read_as_a_number() {
+    use crate::engine::timeseries::ilp::{FieldValue, parse_batch};
+
+    let exact = [
+        ("tag".to_string(), ColumnType::Text),
+        ("host".to_string(), ColumnType::Symbol),
+    ];
+    for sent in [
+        "007",
+        "1.50",
+        "1e5",
+        "-3",
+        "a\\b",
+        "a\\\\b",
+        "say \"hi\"",
+        "tail\\",
+    ] {
+        let rows = vec![vec![
+            ("ts".to_string(), MsgpackValue::Int(1)),
+            ("tag".to_string(), MsgpackValue::Str(sent.into())),
+            ("host".to_string(), MsgpackValue::Str(sent.into())),
+            ("v".to_string(), MsgpackValue::Str("2.5".into())),
+        ]];
+        let line = msgpack_rows_to_ilp(&rows, "m", Some("ts"), &exact).expect("ilp");
+        let batch = parse_batch(&line).expect("valid ILP");
+        let fields = &batch.lines()[0].fields;
+        assert_eq!(fields[0].1, FieldValue::Str(sent.into()), "{line}");
+        assert_eq!(fields[1].1, FieldValue::Str(sent.into()), "{line}");
+        assert_eq!(fields[2].1, FieldValue::Float(2.5), "{line}");
+    }
+    let rows: sonic_rs::Array = sonic_rs::from_str(r#"[{"tag":"a\\\\b"}]"#).expect("json");
+    let line = json_rows_to_ilp(&rows, "m", Some("ts"), &exact).expect("ilp");
+    let batch = parse_batch(&line).expect("valid ILP");
+    assert_eq!(
+        batch.lines()[0].fields[0].1,
+        FieldValue::Str("a\\\\b".into()),
+        "{line}"
+    );
+}
+
+/// A row with no value cell names its declared time key as its one field, so
+/// the batch keeps every row. With no declared time key, no field names it.
+#[test]
+fn a_row_with_no_value_cell_keeps_its_line() {
+    let rows = vec![
+        vec![
+            ("ts".to_string(), MsgpackValue::Int(5)),
+            ("v".to_string(), MsgpackValue::Null),
+        ],
+        vec![
+            ("ts".to_string(), MsgpackValue::Null),
+            ("v".to_string(), MsgpackValue::Null),
+        ],
+    ];
+    let (text, lines) = msgpack_rows_to_ilp_with_lines(&rows, "m", Some("ts"), &[]).expect("ilp");
+    assert_eq!(text, "m ts=5i 5000000\nm ts=0i\n");
+    assert_eq!(lines, vec![Some(0), Some(1)]);
+
+    let (text, lines) = msgpack_rows_to_ilp_with_lines(&rows, "m", None, &[]).expect("ilp");
+    assert_eq!(text, "");
+    assert_eq!(lines, vec![None, None]);
+
+    let rows: sonic_rs::Array = sonic_rs::from_str(r#"[{"ts":5,"v":null}]"#).expect("json");
+    assert_eq!(
+        json_rows_to_ilp(&rows, "m", Some("ts"), &[]).expect("ilp"),
+        "m ts=5i 5000000\n"
+    );
+}

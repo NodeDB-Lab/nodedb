@@ -136,7 +136,8 @@ pub fn declared_cell(
 /// The typed value a `Value` cell takes in `column` of `column_type`, as a
 /// committed row reads it: a DECIMAL as `Value::Decimal` fitted to its
 /// typmod, a UUID as `Value::Uuid` in canonical text, a BOOLEAN as
-/// `Value::Bool`. NULL stays NULL. `Ok(None)` when `column_type` is not a
+/// `Value::Bool`. NULL stays NULL. A decimal in a TEXT or SYMBOL column is
+/// its text. `Ok(None)` for every other value of a column that is not a
 /// DECIMAL, UUID or BOOLEAN column.
 ///
 /// A float bound for a DECIMAL reads as its shortest decimal text, the form
@@ -187,11 +188,11 @@ pub fn declared_value(
             Value::Bool(b) => Value::Bool(*b),
             _ => return Err(wrong_kind("BOOLEAN")),
         },
-        ColumnType::Timestamp(_)
-        | ColumnType::Float64
-        | ColumnType::Int64
-        | ColumnType::Symbol
-        | ColumnType::Text => return Ok(None),
+        ColumnType::Symbol | ColumnType::Text => match value {
+            Value::Decimal(d) => Value::String(d.to_string()),
+            _ => return Ok(None),
+        },
+        ColumnType::Timestamp(_) | ColumnType::Float64 | ColumnType::Int64 => return Ok(None),
     };
     Ok(Some(typed))
 }
