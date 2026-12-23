@@ -7,6 +7,7 @@
 //! — DataFusion parses them later during compilation.
 
 use super::error::ProceduralError;
+use crate::control::sql_dispatch::leading::{read_leading_word, skip_ws_and_comments};
 
 /// A token in the procedural SQL stream.
 #[derive(Debug, Clone, PartialEq)]
@@ -436,17 +437,24 @@ fn peek_two_word_keyword(
         ("END", "IF") => Some(("END IF", j)),
         ("END", "LOOP") => Some(("END LOOP", j)),
         ("RETURN", "QUERY") => {
-            let mut k = j;
-            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            let starts_query = bytes
-                .get(k)
-                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'(');
+            let rest = skip_ws_and_comments(&input[j..]);
+            let starts_query = rest.starts_with('(')
+                || read_leading_word(rest).is_some_and(|(word, _)| starts_statement(word));
             starts_query.then_some(("RETURN QUERY", j))
         }
         _ => None,
     }
+}
+
+/// Whether `word` opens a statement that `RETURN QUERY` can carry. After any
+/// other word, `query` is a variable in the expression `RETURN` answers.
+fn starts_statement(word: &str) -> bool {
+    [
+        "SELECT", "WITH", "VALUES", "TABLE", "MATCH", "SEARCH", "SHOW", "INSERT", "UPSERT",
+        "UPDATE", "DELETE", "MERGE", "EXECUTE",
+    ]
+    .iter()
+    .any(|opener| word.eq_ignore_ascii_case(opener))
 }
 
 #[cfg(test)]
