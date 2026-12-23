@@ -224,6 +224,53 @@ pub fn encode_composite_pk(values: &[&nodedb_types::value::Value]) -> Vec<u8> {
     key
 }
 
+/// Encode a row's primary key as index bytes using only its [`ColumnarSchema`].
+pub fn encode_pk_from_row(
+    schema: &nodedb_types::columnar::ColumnarSchema,
+    values: &[nodedb_types::value::Value],
+) -> Result<Vec<u8>, crate::error::ColumnarError> {
+    use nodedb_types::value::Value;
+
+    let pk_indices: Vec<usize> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.primary_key)
+        .map(|(i, _)| i)
+        .collect();
+    if pk_indices.is_empty() {
+        return Err(crate::error::ColumnarError::MissingPrimaryKey);
+    }
+    if values.len() != schema.columns.len() {
+        return Err(crate::error::ColumnarError::SchemaMismatch {
+            expected: schema.columns.len(),
+            got: values.len(),
+        });
+    }
+    for &idx in &pk_indices {
+        match &values[idx] {
+            Value::Null => {
+                return Err(crate::error::ColumnarError::NullViolation(
+                    schema.columns[idx].name.clone(),
+                ));
+            }
+            Value::Array(parts) => {
+                return Err(crate::error::ColumnarError::SchemaMismatch {
+                    expected: 1,
+                    got: parts.len(),
+                });
+            }
+            _ => {}
+        }
+    }
+    if pk_indices.len() == 1 {
+        Ok(encode_pk(&values[pk_indices[0]]))
+    } else {
+        let parts: Vec<&Value> = pk_indices.iter().map(|&i| &values[i]).collect();
+        Ok(encode_composite_pk(&parts))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nodedb_types::value::Value;

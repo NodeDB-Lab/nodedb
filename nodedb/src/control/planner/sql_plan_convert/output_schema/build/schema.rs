@@ -71,13 +71,19 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             projection,
             temporal,
             ..
-        } => super::whole_row::collection_star_for_scope(
-            collection,
-            projection,
-            catalog,
-            database_id,
-            temporal.system_time.is_all_versions(),
-        )?,
+        } => {
+            let has_star = projection
+                .iter()
+                .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
+            super::whole_row::collection_star_for_scope(
+                collection,
+                projection,
+                catalog,
+                database_id,
+                temporal.system_time.is_all_versions(),
+                !has_star,
+            )?
+        }
         SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
             collection,
             projection,
@@ -93,17 +99,29 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             projection,
             ..
         })
-        | SqlPlan::PointGet {
-            collection,
-            projection,
-            ..
-        }
         | SqlPlan::RangeScan(RangeScanPlan {
             collection,
             projection,
             ..
-        })
-        | SqlPlan::RecursiveScan(RecursiveScanPlan {
+        }) => {
+            let has_star = projection
+                .iter()
+                .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
+            super::whole_row::collection_star_for_scope(
+                collection,
+                projection,
+                catalog,
+                database_id,
+                false,
+                !has_star,
+            )?
+        }
+        SqlPlan::PointGet {
+            collection,
+            projection,
+            ..
+        } => super::whole_row::collection_star(collection, projection, catalog, database_id)?,
+        SqlPlan::RecursiveScan(RecursiveScanPlan {
             collection,
             projection,
             ..
@@ -175,7 +193,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                     catalog,
                     database_id,
                 )?,
-                ..schema_from_star_sides(projection, ColumnTypes::join(&types), &sides)
+                ..schema_from_star_sides(projection, ColumnTypes::join(&types), &sides, false)
             }
         }
         SqlPlan::ConstantResult {
@@ -300,7 +318,12 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                 database_id,
             )?
             .unwrap_or_default();
-            schema_from_star_sides(projection, ColumnTypes::single(&HashMap::new()), &sides)
+            schema_from_star_sides(
+                projection,
+                ColumnTypes::single(&HashMap::new()),
+                &sides,
+                false,
+            )
         }
         SqlPlan::LateralLoop(LateralLoopPlan {
             outer,
@@ -319,7 +342,12 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                 database_id,
             )?
             .unwrap_or_default();
-            schema_from_star_sides(projection, ColumnTypes::single(&HashMap::new()), &sides)
+            schema_from_star_sides(
+                projection,
+                ColumnTypes::single(&HashMap::new()),
+                &sides,
+                false,
+            )
         }
         // A cell read announces the columns its rows carry: every dim, then
         // the requested attrs, each typed from the array schema.

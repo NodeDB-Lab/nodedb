@@ -81,7 +81,9 @@ pub fn pg_constraint(
         }
 
         for index in &coll.indexes {
-            if !index.unique {
+            if !index.unique
+                || index.state != crate::control::security::catalog::IndexBuildState::Ready
+            {
                 continue;
             }
             let target_field = index.field.strip_prefix("$.").unwrap_or(&index.field);

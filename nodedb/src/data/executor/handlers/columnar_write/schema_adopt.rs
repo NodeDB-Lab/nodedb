@@ -107,6 +107,57 @@ impl CoreLoop {
             .collect::<crate::Result<Vec<_>>>()?;
         Ok(Some((schema, cells)))
     }
+
+    /// Resolve the schema for `key` during `ResolveTxnPart` of `txn_id`,
+    /// falling back to `txn_created_columnar_engines` or `schema_bytes` when
+    /// `UnregisterCollection` cleared `self.columnar_engines` before `COMMIT`
+    /// resolved the transaction's staged rows.
+    pub(in crate::data::executor) fn columnar_resolve_schema(
+        &self,
+        key: &(DatabaseId, TenantId, String),
+        txn_id: TxnId,
+        schema_bytes: &[u8],
+    ) -> crate::Result<Option<ColumnarSchema>> {
+        if let Some(schema) = self.columnar_txn_schema(key, Some(txn_id))? {
+            return Ok(Some(schema));
+        }
+        let pending = self.pending_columns_of(key, Some(txn_id));
+        if let Some(created) = self
+            .txn_created_columnar_engines
+            .get(&txn_id)
+            .and_then(|m| m.get(key))
+        {
+            if pending.is_empty() {
+                return Ok(Some(created.clone()));
+            }
+            return widened_schema(created, pending, &key.2).map(Some);
+        }
+        if !schema_bytes.is_empty() {
+            let mut schema: ColumnarSchema =
+                zerompk::from_msgpack(schema_bytes).map_err(|e| crate::Error::Internal {
+                    detail: format!(
+                        "columnar resolve: failed to decode schema_bytes for '{}': {e}",
+                        key.2
+                    ),
+                })?;
+            if let Some(config) = self.doc_configs.get(key) {
+                schema
+                    .columns
+                    .retain(|c| !config.pending.as_ref().is_some_and(|p| p.holds(&c.name)));
+                if !config.added_columns.is_empty() {
+                    schema = widened_schema(&schema, &config.added_columns, &key.2)?;
+                }
+            }
+            if self.is_bitemporal(key.0.as_u64(), key.1.as_u64(), &key.2) {
+                schema = super::schema::prepend_bitemporal_columns(schema);
+            }
+            if pending.is_empty() {
+                return Ok(Some(schema));
+            }
+            return widened_schema(&schema, pending, &key.2).map(Some);
+        }
+        Ok(None)
+    }
 }
 
 /// `schema` with every column of `added`, as [`ColumnarSchema::with_added_columns`]

@@ -112,6 +112,8 @@ fn reset_session_preserves_connection_bindings_and_resets_mutable_state() {
     );
     store.put_cached_plan(
         session_id,
+        DatabaseId::DEFAULT,
+        nodedb_types::TenantId::new(0),
         "SELECT 1",
         Vec::new(),
         DescriptorVersionSet::new(),
@@ -187,6 +189,8 @@ fn targeted_discards_clear_only_their_target() {
 
     store.put_cached_plan(
         session_id,
+        DatabaseId::DEFAULT,
+        nodedb_types::TenantId::new(0),
         "SELECT 1",
         Vec::new(),
         DescriptorVersionSet::new(),

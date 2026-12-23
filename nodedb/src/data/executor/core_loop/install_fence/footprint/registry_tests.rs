@@ -70,7 +70,16 @@ fn a_core_resolves_an_overlay_drop_to_the_engines_it_created() {
     core.txn_created_columnar_engines
         .entry(txn)
         .or_default()
-        .insert(key.clone());
+        .insert(
+            key.clone(),
+            nodedb_types::columnar::ColumnarSchema::new(vec![
+                nodedb_types::columnar::ColumnDef::required(
+                    "id",
+                    nodedb_types::columnar::ColumnType::Int64,
+                ),
+            ])
+            .expect("schema"),
+        );
     core.ts_resolve_holds
         .entry((DatabaseId::DEFAULT, TenantId::new(1), "ts".to_string()))
         .or_default()

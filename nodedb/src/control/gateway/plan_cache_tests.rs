@@ -29,7 +29,10 @@ fn key(sql: &str, collection: &str, version: u64) -> PlanCacheKey {
         placeholder_types_hash: 0,
         rls_policy_version: 0,
         role_set_hash: 0,
-        version_set: GatewayVersionSet::from_pairs(vec![(collection.into(), version)]),
+        version_set: GatewayVersionSet::from_pairs(vec![(
+            collection.into(),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(version),
+        )]),
     }
 }
 
@@ -52,7 +55,10 @@ fn version_bump_invalidates_entry() {
     assert_eq!(cache.len(), 1);
 
     // New version bumped — entry at version=1 should be evicted.
-    cache.invalidate_descriptor("users", 2);
+    cache.invalidate_descriptor(
+        "users",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(2),
+    );
     assert_eq!(cache.len(), 0);
 }
 
@@ -66,7 +72,10 @@ fn invalidate_descriptor_keeps_unrelated_entries() {
     assert_eq!(cache.len(), 2);
 
     // Bump `users` — only the `users` entry should be evicted.
-    cache.invalidate_descriptor("users", 2);
+    cache.invalidate_descriptor(
+        "users",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(2),
+    );
     assert_eq!(cache.len(), 1);
 }
 
@@ -89,7 +98,10 @@ fn current_version_entry_survives_invalidation() {
     cache.insert(k.clone(), kv_plan("users"));
 
     // Invalidating with the same version keeps the entry.
-    cache.invalidate_descriptor("users", 3);
+    cache.invalidate_descriptor(
+        "users",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(3),
+    );
     assert_eq!(cache.len(), 1);
     assert!(cache.get(&k).is_some());
 }
@@ -112,11 +124,17 @@ fn concurrent_access_no_panic() {
                 placeholder_types_hash: 0,
                 rls_policy_version: 0,
                 role_set_hash: 0,
-                version_set: GatewayVersionSet::from_pairs(vec![(format!("col{i}"), i)]),
+                version_set: GatewayVersionSet::from_pairs(vec![(
+                    format!("col{i}"),
+                    crate::control::planner::descriptor_set::DescriptorStamp::version_only(i),
+                )]),
             };
             c.insert(k.clone(), kv_plan("col"));
             let _ = c.get(&k);
-            c.invalidate_descriptor(&format!("col{i}"), i + 1);
+            c.invalidate_descriptor(
+                &format!("col{i}"),
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(i + 1),
+            );
         }));
     }
     for h in handles {
@@ -128,7 +146,10 @@ fn concurrent_access_no_panic() {
 fn plan_cache_and_version_set_are_isolated_by_tenant_and_database() {
     let cache = PlanCache::new(16);
     let sql_hash = hash_sql("SELECT * FROM items");
-    let vs_t1 = GatewayVersionSet::from_pairs(vec![("items".into(), 1)]);
+    let vs_t1 = GatewayVersionSet::from_pairs(vec![(
+        "items".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    )]);
 
     let sql_key_t1 = SqlKey {
         tenant_id: 1,
@@ -204,7 +225,10 @@ fn zero_capacity_never_caches_plans_or_version_sets() {
         rls_policy_version: 0,
         role_set_hash: 0,
     };
-    let vs = GatewayVersionSet::from_pairs(vec![("users".into(), 1)]);
+    let vs = GatewayVersionSet::from_pairs(vec![(
+        "users".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    )]);
     let full_key = PlanCacheKey {
         tenant_id: 1,
         database_id: 0,
@@ -233,7 +257,10 @@ fn eviction_synchronizes_version_set_index_and_preserves_hot_keys() {
 
     let make_pair = |sql: &str, col: &str| {
         let sql_hash = hash_sql(sql);
-        let vs = GatewayVersionSet::from_pairs(vec![(col.into(), 1)]);
+        let vs = GatewayVersionSet::from_pairs(vec![(
+            col.into(),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+        )]);
         let sql_key = SqlKey {
             tenant_id: 1,
             database_id: 0,
@@ -312,7 +339,10 @@ fn insert_version_set_prunes_orphans_before_evicting_cached_sql_keys() {
         role_set_hash: 0,
     };
 
-    let vs = GatewayVersionSet::from_pairs(vec![("live".into(), 1)]);
+    let vs = GatewayVersionSet::from_pairs(vec![(
+        "live".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    )]);
     cache.insert_version_set(sk_orphan_a.clone(), vs.clone());
     cache.insert_version_set(sk_live.clone(), vs.clone());
     cache.insert(k1.clone(), kv_plan("live"));
@@ -331,7 +361,10 @@ fn insert_version_set_prunes_orphans_before_evicting_cached_sql_keys() {
 fn plan_cache_isolates_by_rls_policy_version_and_role_set_hash() {
     let cache = PlanCache::new(16);
     let sql_hash = hash_sql("SELECT * FROM emp_workers");
-    let vs = GatewayVersionSet::from_pairs(vec![("emp_workers".into(), 1)]);
+    let vs = GatewayVersionSet::from_pairs(vec![(
+        "emp_workers".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    )]);
 
     let roles_a = hash_role_set(&["tenant_reader", "payroll_approver"]);
     let roles_a_reordered = hash_role_set(&["payroll_approver", "tenant_reader"]);

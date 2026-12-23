@@ -21,6 +21,9 @@ pub fn pg_index(
     for coll in load_collections(state, identity, database_id) {
         let indrelid = stable_collection_oid(coll.tenant_id, &coll.name);
         for index in &coll.indexes {
+            if index.state != crate::control::security::catalog::IndexBuildState::Ready {
+                continue;
+            }
             let indexrelid = stable_index_oid(coll.tenant_id, &coll.name, &index.name);
             let mut r: HashMap<String, Value> = HashMap::with_capacity(4);
             r.insert("indexrelid".into(), Value::Integer(indexrelid));

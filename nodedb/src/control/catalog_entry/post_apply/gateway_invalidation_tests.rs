@@ -56,7 +56,10 @@ fn plant_sentinel(cache: &PlanCache, col: &str) -> PlanCacheKey {
         placeholder_types_hash: 0,
         rls_policy_version: 0,
         role_set_hash: 0,
-        version_set: GatewayVersionSet::from_pairs(vec![(col.into(), 1)]),
+        version_set: GatewayVersionSet::from_pairs(vec![(
+            col.into(),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+        )]),
     };
     let plan = Arc::new(PhysicalPlan::Kv(KvOp::Get {
         collection: nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, col),
@@ -143,7 +146,10 @@ fn assert_noop(
         "{label}: sentinel entry must survive"
     );
     // Remove sentinel to keep cache clean for next assertion.
-    cache.invalidate_descriptor("sentinel_col", 0);
+    cache.invalidate_descriptor(
+        "sentinel_col",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+    );
 }
 
 #[tokio::test]

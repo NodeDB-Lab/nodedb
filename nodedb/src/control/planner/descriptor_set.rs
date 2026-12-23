@@ -19,8 +19,36 @@
 //! of resolution order.
 
 use nodedb_cluster::DescriptorId;
+use nodedb_types::Hlc;
 
-/// A stable, de-duped set of `(descriptor_id, version)` pairs
+/// Version + incarnation stamp for a catalog descriptor.
+///
+/// Tracking `incarnation` alongside `version` ensures that `DROP` +
+/// same-name recreate (which resets `descriptor_version` to `1` but stamps a
+/// fresh `Hlc` incarnation) invalidates cached plans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DescriptorStamp {
+    pub version: u64,
+    pub incarnation: Hlc,
+}
+
+impl DescriptorStamp {
+    pub const fn new(version: u64, incarnation: Hlc) -> Self {
+        Self {
+            version,
+            incarnation,
+        }
+    }
+
+    pub const fn version_only(version: u64) -> Self {
+        Self {
+            version,
+            incarnation: Hlc::ZERO,
+        }
+    }
+}
+
+/// A stable, de-duped set of `(descriptor_id, stamp)` pairs
 /// the planner read while compiling a plan.
 ///
 /// Stable == entries are sorted by the
@@ -34,12 +62,12 @@ use nodedb_cluster::DescriptorId;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DescriptorVersionSet {
     /// Sorted by `(kind, database_id, tenant_id, name)`.
-    entries: Vec<(DescriptorId, u64)>,
+    entries: Vec<(DescriptorId, DescriptorStamp)>,
     /// Descriptors the plan read without a lease, at their catalog content
-    /// version. Same order. An array is one: its lease version is fixed,
+    /// stamp. Same order. An array is one: its lease version is fixed,
     /// so only this entry changes when an ALTER changes the schema a plan
     /// embeds. Lease admission never sees these.
-    unleased: Vec<(DescriptorId, u64)>,
+    unleased: Vec<(DescriptorId, DescriptorStamp)>,
     /// The tenant's permission-tree version observed at plan-build time.
     /// `0` when no permission cache was consulted. Compared in
     /// [`Self::all_fresh`] alongside the descriptor entries so a revoked
@@ -95,20 +123,25 @@ impl DescriptorVersionSet {
     /// read the same descriptor twice under different catalog
     /// snapshots, which is a planning bug. In release builds
     /// the later value wins.
-    pub fn record(&mut self, id: DescriptorId, version: u64) {
-        insert_sorted(&mut self.entries, id, version);
+    pub fn record(&mut self, id: DescriptorId, stamp: DescriptorStamp) {
+        insert_sorted(&mut self.entries, id, stamp);
     }
 
-    /// Record a descriptor read without a lease at its content `version`.
+    /// Record a descriptor read without a lease at its content `stamp`.
     /// Same ordering and duplicate rules as [`Self::record`]. Only the
     /// freshness check reads it.
-    pub fn record_unleased(&mut self, id: DescriptorId, version: u64) {
-        insert_sorted(&mut self.unleased, id, version);
+    pub fn record_unleased(&mut self, id: DescriptorId, stamp: DescriptorStamp) {
+        insert_sorted(&mut self.unleased, id, stamp);
     }
 
     /// Iterate `(id, version)` pairs in stable order.
     pub fn iter(&self) -> impl Iterator<Item = (&DescriptorId, u64)> {
-        self.entries.iter().map(|(id, v)| (id, *v))
+        self.entries.iter().map(|(id, s)| (id, s.version))
+    }
+
+    /// Iterate `(id, stamp)` pairs in stable order.
+    pub fn iter_stamps(&self) -> impl Iterator<Item = (&DescriptorId, DescriptorStamp)> {
+        self.entries.iter().map(|(id, s)| (id, *s))
     }
 
     /// Number of distinct descriptors recorded.
@@ -132,7 +165,7 @@ impl DescriptorVersionSet {
     /// not changed since the plan was built.
     pub fn all_fresh<F>(&self, current: F, policies: PolicyVersions) -> bool
     where
-        F: Fn(&DescriptorId) -> Option<u64>,
+        F: Fn(&DescriptorId) -> Option<DescriptorStamp>,
     {
         self.permission_tree_version == policies.permission_tree
             && self.rls_version == policies.rls
@@ -141,27 +174,31 @@ impl DescriptorVersionSet {
                 .entries
                 .iter()
                 .chain(&self.unleased)
-                .all(|(id, v)| current(id) == Some(*v))
+                .all(|(id, s)| current(id) == Some(*s))
     }
 }
 
-/// Insert `(id, version)` into the sorted `entries`. A repeat of the same
+/// Insert `(id, stamp)` into the sorted `entries`. A repeat of the same
 /// `id` keeps one entry.
 ///
-/// Panics in debug builds if `id` repeats with a different version: the
+/// Panics in debug builds if `id` repeats with a different stamp: the
 /// planner read the same descriptor twice under different catalog snapshots,
 /// which is a planning bug. In release builds the later value wins.
-fn insert_sorted(entries: &mut Vec<(DescriptorId, u64)>, id: DescriptorId, version: u64) {
+fn insert_sorted(
+    entries: &mut Vec<(DescriptorId, DescriptorStamp)>,
+    id: DescriptorId,
+    stamp: DescriptorStamp,
+) {
     match entries.binary_search_by(|(k, _)| cmp_id(k, &id)) {
         Ok(idx) => {
             debug_assert_eq!(
-                entries[idx].1, version,
+                entries[idx].1, stamp,
                 "planner observed two versions of the same descriptor in one plan"
             );
-            entries[idx].1 = version;
+            entries[idx].1 = stamp;
         }
         Err(idx) => {
-            entries.insert(idx, (id, version));
+            entries.insert(idx, (id, stamp));
         }
     }
 }

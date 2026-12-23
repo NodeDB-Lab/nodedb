@@ -237,6 +237,8 @@ impl NodeDbPgHandler {
             // the cached entry carries the announced output columns.
             self.sessions.get_cached_plan(
                 session_id,
+                db,
+                nodedb_types::TenantId::new(tenant),
                 clean_sql,
                 move |id| current_descriptor_version(&state, tenant, db, id),
                 policies,
@@ -301,6 +303,8 @@ impl NodeDbPgHandler {
             if !bypass_cache && cache_eligibility.is_cacheable() {
                 self.sessions.put_cached_plan(
                     session_id,
+                    database_id,
+                    tenant_id,
                     clean_sql,
                     planned.clone(),
                     versions.clone(),

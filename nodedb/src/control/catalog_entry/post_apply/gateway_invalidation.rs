@@ -59,20 +59,38 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
     match entry {
         // ── Collection mutations that change the plan shape ──────────────────
         CatalogEntry::PutCollection(stored) => {
-            inv.invalidate(&stored.name, stored.descriptor_version.max(1));
+            inv.invalidate(
+                &stored.name,
+                crate::control::planner::descriptor_set::DescriptorStamp::new(
+                    stored.descriptor_version.max(1),
+                    stored.incarnation,
+                ),
+            );
         }
         CatalogEntry::PutCollectionIfAbsent(stored) => {
-            inv.invalidate(&stored.name, stored.descriptor_version.max(1));
+            inv.invalidate(
+                &stored.name,
+                crate::control::planner::descriptor_set::DescriptorStamp::new(
+                    stored.descriptor_version.max(1),
+                    stored.incarnation,
+                ),
+            );
         }
         CatalogEntry::DeactivateCollection { name, .. } => {
             // Treat deactivation as version 0 (collection gone — any cached
             // plan for it is stale).
-            inv.invalidate(name, 0);
+            inv.invalidate(
+                name,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+            );
         }
         CatalogEntry::PurgeCollection { name, .. } => {
             // Hard delete: same invalidation semantic as deactivate —
             // any cached plan for this name is stale.
-            inv.invalidate(name, 0);
+            inv.invalidate(
+                name,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+            );
         }
 
         // ── Sequence: resolved at handler level, not baked into PhysicalPlan ─
@@ -174,7 +192,9 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
                     def.tenant_id,
                     &def.name,
                 ),
-                def.created_at.max(1),
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(
+                    def.created_at.max(1),
+                ),
             );
         }
         CatalogEntry::DeleteStreamingMaterializedView {
@@ -189,7 +209,7 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
                     *tenant_id,
                     name,
                 ),
-                0,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
             );
         }
 
@@ -203,7 +223,9 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
                     stored.tenant_id,
                     &stored.name,
                 ),
-                stored.modification_hlc.wall_ns.max(1),
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(
+                    stored.modification_hlc.wall_ns.max(1),
+                ),
             );
         }
         CatalogEntry::DeleteContinuousAggregate {
@@ -218,7 +240,7 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
                     *tenant_id,
                     name,
                 ),
-                0,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
             );
         }
 
@@ -272,12 +294,18 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         CatalogEntry::PutIndexRecord(record) => {
             // A newly registered index makes IndexLookup / vector-search
             // rewrites reachable for this collection; cached scans predate it.
-            inv.invalidate(&record.collection, 0);
+            inv.invalidate(
+                &record.collection,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+            );
         }
         CatalogEntry::DeleteIndexRecord { collection, .. } => {
             // A cached plan still holding an IndexLookup against the dropped
             // index reads an index the engine no longer has.
-            inv.invalidate(collection, 0);
+            inv.invalidate(
+                collection,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+            );
         }
 
         CatalogEntry::PutOwner(_) => {
@@ -356,11 +384,17 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         CatalogEntry::PutRetentionPolicy(def) => {
             // `auto_tier` rewrites a scan onto tier aggregates, so the policy
             // is baked into the plan. Version 0 evicts every cached plan.
-            inv.invalidate(&def.collection, 0);
+            inv.invalidate(
+                &def.collection,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+            );
         }
         CatalogEntry::DeleteRetentionPolicy { collection, .. } => {
             // Dropping the policy removes any tier rewrite from the plan.
-            inv.invalidate(collection, 0);
+            inv.invalidate(
+                collection,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+            );
         }
         CatalogEntry::PutAlertRule(_) | CatalogEntry::DeleteAlertRule { .. } => {
             // no-op: alert rules run their own eval loop and never enter a
@@ -433,24 +467,39 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         CatalogEntry::PutArray(stored) => {
             // An array plan carries its schema and routing prefix. Version 0
             // evicts every cached plan over the name.
-            inv.invalidate(&stored.name, 0);
+            inv.invalidate(
+                &stored.name,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+            );
         }
         CatalogEntry::DeleteArray { name, .. } => {
-            inv.invalidate(name, 0);
+            inv.invalidate(
+                name,
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+            );
         }
         CatalogEntry::PutColumnStats(rows) => {
             // The join and aggregate cost models read these rows, so a cached
             // plan carries the previous figures. Version 0 evicts every plan
             // over the collection.
             if let Some(first) = rows.first() {
-                inv.invalidate(&first.collection, 0);
+                inv.invalidate(
+                    &first.collection,
+                    crate::control::planner::descriptor_set::DescriptorStamp::version_only(0),
+                );
             }
         }
         CatalogEntry::MoveTenantCutover { collections, .. } => {
             // Invalidate cached plans for each collection that moved databases.
             // This forces re-planning on the next query touching those collections.
             for coll in collections.iter() {
-                inv.invalidate(&coll.name, coll.descriptor_version.max(1));
+                inv.invalidate(
+                    &coll.name,
+                    crate::control::planner::descriptor_set::DescriptorStamp::new(
+                        coll.descriptor_version.max(1),
+                        coll.incarnation,
+                    ),
+                );
             }
         }
     }

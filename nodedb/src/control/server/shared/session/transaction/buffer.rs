@@ -201,6 +201,22 @@ impl SessionStore {
         .unwrap_or_default()
     }
 
+    pub fn tx_descriptor_stamps(
+        &self,
+        addr: impl Into<SessionId>,
+    ) -> Vec<(
+        DescriptorId,
+        crate::control::planner::descriptor_set::DescriptorStamp,
+    )> {
+        self.read_session(addr, |session| {
+            unique_session_lease_scopes(session)
+                .into_iter()
+                .flat_map(|scope| scope.descriptor_stamps().iter().cloned())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// The retryable error if this node lost a lease any of this
     /// transaction's buffered statements or DP-staged markers holds, else `None`.
     pub fn tx_lease_revoked(&self, addr: impl Into<SessionId>) -> Option<crate::Error> {

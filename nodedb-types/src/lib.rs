@@ -84,6 +84,7 @@ pub mod vector_dtype;
 pub mod vector_index_params;
 pub mod vector_index_stats;
 pub mod vector_model;
+pub mod vector_text;
 pub mod volatility;
 pub mod wall_clock;
 pub mod wire_bytes;

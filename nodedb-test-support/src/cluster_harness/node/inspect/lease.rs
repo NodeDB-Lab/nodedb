@@ -127,7 +127,10 @@ impl TestClusterNode {
             name.to_string(),
         );
         let mut versions = nodedb::control::planner::descriptor_set::DescriptorVersionSet::new();
-        versions.record(id, version);
+        versions.record(
+            id,
+            nodedb::control::planner::descriptor_set::DescriptorStamp::version_only(version),
+        );
         self.shared
             .acquire_plan_lease_scope(&versions)
             .await

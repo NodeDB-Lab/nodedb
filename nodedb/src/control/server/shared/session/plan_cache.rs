@@ -16,9 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nodedb_cluster::DescriptorId;
 
-use crate::control::planner::descriptor_set::{DescriptorVersionSet, PolicyVersions};
+use crate::control::planner::descriptor_set::{
+    DescriptorStamp, DescriptorVersionSet, PolicyVersions,
+};
 use crate::control::server::response_shape::schema::OutputSchema;
 use nodedb_physical::physical_task::PhysicalTask;
+use nodedb_types::{DatabaseId, TenantId};
 
 /// Monotonic schema version counter retained for backwards
 /// compatibility with metrics and tracing callers that still
@@ -70,11 +73,13 @@ struct CachedEntry {
 /// `None` if the descriptor has been dropped). If any
 /// `(id, version)` no longer matches, the entry is evicted and
 /// the caller falls through to a fresh plan.
+type PlanCacheKey = (DatabaseId, TenantId, u64);
+
 pub struct PlanCache {
-    entries: HashMap<u64, CachedEntry>,
+    entries: HashMap<PlanCacheKey, CachedEntry>,
     max_entries: usize,
     /// Insertion order for LRU eviction (oldest at front).
-    order: VecDeque<u64>,
+    order: VecDeque<PlanCacheKey>,
 }
 
 impl PlanCache {
@@ -102,14 +107,16 @@ impl PlanCache {
     /// the plan was built. Stale entries are evicted automatically.
     pub fn get<F>(
         &mut self,
+        database_id: DatabaseId,
+        tenant_id: TenantId,
         sql: &str,
         current_version: F,
         policies: PolicyVersions,
     ) -> Option<(Vec<PhysicalTask>, DescriptorVersionSet, OutputSchema)>
     where
-        F: Fn(&DescriptorId) -> Option<u64>,
+        F: Fn(&DescriptorId) -> Option<DescriptorStamp>,
     {
-        let key = hash_sql(sql);
+        let key = (database_id, tenant_id, hash_sql(sql));
         let entry = self.entries.get(&key)?;
         if entry.versions.all_fresh(&current_version, policies) {
             return Some((
@@ -129,12 +136,14 @@ impl PlanCache {
     /// built against.
     pub fn put(
         &mut self,
+        database_id: DatabaseId,
+        tenant_id: TenantId,
         sql: &str,
         tasks: Vec<PhysicalTask>,
         versions: DescriptorVersionSet,
         output_schema: OutputSchema,
     ) {
-        let key = hash_sql(sql);
+        let key = (database_id, tenant_id, hash_sql(sql));
         let entry = CachedEntry {
             tasks,
             versions,

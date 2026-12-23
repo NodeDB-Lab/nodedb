@@ -7,7 +7,7 @@ use nodedb_types::Hlc;
 use super::*;
 use crate::bridge::dispatch::Dispatcher;
 use crate::control::lease::DEFAULT_LEASE_DURATION;
-use crate::control::planner::descriptor_set::DescriptorVersionSet;
+use crate::control::planner::descriptor_set::{DescriptorStamp, DescriptorVersionSet};
 use crate::wal::WalManager;
 
 fn test_state() -> (Arc<SharedState>, tempfile::TempDir) {
@@ -65,7 +65,7 @@ async fn non_first_holder_drain_rejects_without_count_change() {
     install_drain(&state, descriptor.clone(), 1);
 
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(descriptor.clone(), DescriptorStamp::version_only(1));
     assert!(state.acquire_plan_lease_scope(&versions).await.is_err());
     assert_eq!(state.lease_refcount.current(&descriptor), 1);
 }
@@ -79,7 +79,7 @@ async fn drain_rejection_is_typed_retryable() {
     install_drain(&state, descriptor.clone(), 1);
 
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(descriptor.clone(), DescriptorStamp::version_only(1));
     let error = state
         .acquire_plan_lease_scope(&versions)
         .await
@@ -103,7 +103,7 @@ async fn admission_without_drain_is_not_retryable() {
     let state = &cluster.state;
     let descriptor = id("healthy");
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(descriptor.clone(), DescriptorStamp::version_only(1));
 
     // No drain installed: admission succeeds, so nothing is reclassified
     // as a retryable schema change.
@@ -130,8 +130,8 @@ async fn multi_descriptor_partial_failure_restores_counts() {
     let drained = id("drained");
     install_drain(&state, drained.clone(), 1);
     let mut versions = DescriptorVersionSet::new();
-    versions.record(admitted.clone(), 1);
-    versions.record(drained.clone(), 1);
+    versions.record(admitted.clone(), DescriptorStamp::version_only(1));
+    versions.record(drained.clone(), DescriptorStamp::version_only(1));
 
     assert!(state.acquire_plan_lease_scope(&versions).await.is_err());
     assert_eq!(state.lease_refcount.current(&admitted), 0);
@@ -145,14 +145,14 @@ async fn concurrent_version_admissions_upgrade_the_held_lease() {
     let state = &cluster.state;
     let descriptor = id("upgrading");
     let mut v1 = DescriptorVersionSet::new();
-    v1.record(descriptor.clone(), 1);
+    v1.record(descriptor.clone(), DescriptorStamp::version_only(1));
     let v1_scope = state
         .acquire_plan_lease_scope(&v1)
         .await
         .expect("admit version-one plan");
 
     let mut v2 = DescriptorVersionSet::new();
-    v2.record(descriptor.clone(), 2);
+    v2.record(descriptor.clone(), DescriptorStamp::version_only(2));
     let v2_scope = state
         .acquire_plan_lease_scope(&v2)
         .await
@@ -175,7 +175,7 @@ async fn drain_gate_wins_over_waiting_admission_without_refcount() {
     let (state, _directory) = test_state();
     let descriptor = id("race");
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(descriptor.clone(), DescriptorStamp::version_only(1));
 
     let gate = state
         .lease_admission_gate
@@ -219,7 +219,7 @@ async fn a_current_thread_runtime_admits_a_plan() {
     let state = Arc::clone(&cluster.state);
     let descriptor = id("current-thread");
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(descriptor.clone(), DescriptorStamp::version_only(1));
 
     let scope = state
         .acquire_plan_lease_scope(&versions)
@@ -241,7 +241,7 @@ async fn a_dropped_scopes_lease_is_released_in_the_background() {
     let state = Arc::clone(&cluster.state);
     let descriptor = id("dropped-scope");
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(descriptor.clone(), DescriptorStamp::version_only(1));
     let scope = state
         .acquire_plan_lease_scope(&versions)
         .await
@@ -268,7 +268,7 @@ async fn a_cancelled_admission_gives_its_reservations_back() {
     let state = Arc::clone(&cluster.state);
     let descriptor = id("cancelled");
     let mut versions = DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(descriptor.clone(), DescriptorStamp::version_only(1));
 
     // Hold the grant gate so the admission parks after it reserved.
     let gate = state.lease_grant_gate.lock().await;

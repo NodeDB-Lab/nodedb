@@ -16,6 +16,7 @@
 
 use nodedb::Error;
 use nodedb::control::gateway::version_check::check_descriptor_holds;
+use nodedb::control::planner::descriptor_set::DescriptorStamp;
 use nodedb::control::security::catalog::SystemCatalog;
 use nodedb::types::DatabaseId;
 use nodedb_cluster::{DescriptorId, DescriptorKind};
@@ -35,11 +36,20 @@ fn catalog_with(collections: &[(&str, u64)]) -> SystemCatalog {
     catalog
 }
 
-/// The holds a plan's lease scope carries for `collections`.
-fn held(collections: &[(&str, u64)]) -> Vec<(DescriptorId, u64)> {
+/// The holds a plan's lease scope carries for `collections`, stamped with
+/// each collection's live incarnation when present in `catalog`.
+fn held(
+    catalog: &SystemCatalog,
+    collections: &[(&str, u64)],
+) -> Vec<(DescriptorId, DescriptorStamp)> {
     collections
         .iter()
         .map(|(name, version)| {
+            let incarnation = catalog
+                .get_collection(DatabaseId::DEFAULT, TENANT, name)
+                .ok()
+                .flatten()
+                .map_or(nodedb_types::Hlc::ZERO, |c| c.incarnation);
             (
                 DescriptorId::new(
                     DatabaseId::DEFAULT.as_u64(),
@@ -47,13 +57,13 @@ fn held(collections: &[(&str, u64)]) -> Vec<(DescriptorId, u64)> {
                     DescriptorKind::Collection,
                     *name,
                 ),
-                *version,
+                DescriptorStamp::new(*version, incarnation),
             )
         })
         .collect()
 }
 
-fn fence(catalog: &SystemCatalog, holds: &[(DescriptorId, u64)]) -> Result<(), Error> {
+fn fence(catalog: &SystemCatalog, holds: &[(DescriptorId, DescriptorStamp)]) -> Result<(), Error> {
     check_descriptor_holds(catalog, holds)?;
     Ok(())
 }
@@ -61,13 +71,13 @@ fn fence(catalog: &SystemCatalog, holds: &[(DescriptorId, u64)]) -> Result<(), E
 #[test]
 fn an_action_at_the_current_descriptor_version_commits() {
     let catalog = catalog_with(&[("orders", 6)]);
-    assert!(fence(&catalog, &held(&[("orders", 6)])).is_ok());
+    assert!(fence(&catalog, &held(&catalog, &[("orders", 6)])).is_ok());
 }
 
 #[test]
 fn an_action_at_a_superseded_descriptor_version_is_refused_as_retryable() {
     let catalog = catalog_with(&[("orders", 7)]);
-    match fence(&catalog, &held(&[("orders", 6)])) {
+    match fence(&catalog, &held(&catalog, &[("orders", 6)])) {
         Err(Error::RetryableSchemaChanged { descriptor }) => assert_eq!(descriptor, "orders"),
         other => panic!("expected RetryableSchemaChanged, got {other:?}"),
     }
@@ -76,8 +86,17 @@ fn an_action_at_a_superseded_descriptor_version_is_refused_as_retryable() {
 #[test]
 fn every_collection_an_action_touches_is_fenced() {
     let catalog = catalog_with(&[("orders", 2), ("audit_log", 5)]);
-    assert!(fence(&catalog, &held(&[("orders", 2), ("audit_log", 5)])).is_ok());
-    match fence(&catalog, &held(&[("orders", 2), ("audit_log", 4)])) {
+    assert!(
+        fence(
+            &catalog,
+            &held(&catalog, &[("orders", 2), ("audit_log", 5)])
+        )
+        .is_ok()
+    );
+    match fence(
+        &catalog,
+        &held(&catalog, &[("orders", 2), ("audit_log", 4)]),
+    ) {
         Err(Error::RetryableSchemaChanged { descriptor }) => assert_eq!(descriptor, "audit_log"),
         other => panic!("expected RetryableSchemaChanged, got {other:?}"),
     }
@@ -87,7 +106,7 @@ fn every_collection_an_action_touches_is_fenced() {
 fn an_action_writing_to_a_dropped_collection_is_refused() {
     let catalog = catalog_with(&[]);
     assert!(matches!(
-        fence(&catalog, &held(&[("orders", 3)])),
+        fence(&catalog, &held(&catalog, &[("orders", 3)])),
         Err(Error::RetryableSchemaChanged { .. })
     ));
 }
@@ -95,7 +114,7 @@ fn an_action_writing_to_a_dropped_collection_is_refused() {
 #[test]
 fn descriptors_of_another_tenant_do_not_fence_this_action() {
     let catalog = catalog_with(&[("orders", 2)]);
-    let mut holds = held(&[("orders", 2)]);
+    let mut holds = held(&catalog, &[("orders", 2)]);
     // Another tenant's collection of the same name is compared in its own
     // scope, where it is absent — and an absent collection at a bound version
     // is a mismatch, so it must not be mixed into this tenant's comparison.
@@ -106,7 +125,7 @@ fn descriptors_of_another_tenant_do_not_fence_this_action() {
             DescriptorKind::Collection,
             "orders",
         ),
-        0,
+        DescriptorStamp::version_only(0),
     ));
     assert!(fence(&catalog, &holds).is_ok());
 }
@@ -121,7 +140,7 @@ fn a_non_collection_hold_is_not_fenced() {
             DescriptorKind::Index,
             "orders_by_id",
         ),
-        99,
+        DescriptorStamp::version_only(99),
     )];
     assert!(fence(&catalog, &holds).is_ok());
 }

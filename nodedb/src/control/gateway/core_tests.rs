@@ -22,7 +22,10 @@ fn plan_cache_populated_on_execute_sql() {
     // the cache key construction logic in isolation.
     let cache = Arc::new(PlanCache::new(8));
     let plan = kv_get("users");
-    let vs = GatewayVersionSet::from_pairs(vec![("users".into(), 1)]);
+    let vs = GatewayVersionSet::from_pairs(vec![(
+        "users".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    )]);
     let key = PlanCacheKey {
         tenant_id: 1,
         database_id: 0,
@@ -40,8 +43,10 @@ fn plan_cache_populated_on_execute_sql() {
 
 #[test]
 fn version_set_stable_hash_consistent() {
-    let vs1 = GatewayVersionSet::from_pairs(vec![("a".into(), 1), ("b".into(), 2)]);
-    let vs2 = GatewayVersionSet::from_pairs(vec![("b".into(), 2), ("a".into(), 1)]);
+    let s1 = crate::control::planner::descriptor_set::DescriptorStamp::version_only(1);
+    let s2 = crate::control::planner::descriptor_set::DescriptorStamp::version_only(2);
+    let vs1 = GatewayVersionSet::from_pairs(vec![("a".into(), s1), ("b".into(), s2)]);
+    let vs2 = GatewayVersionSet::from_pairs(vec![("b".into(), s2), ("a".into(), s1)]);
     // Different insertion order → same sorted set → same hash.
     assert_eq!(vs1.stable_hash(), vs2.stable_hash());
 }
@@ -73,7 +78,10 @@ fn two_phase_lookup_stores_and_retrieves_version_set() {
     assert!(cache.lookup_version_set(&sql_key).is_none());
 
     // Store it.
-    let vs = GatewayVersionSet::from_pairs(vec![("widgets".into(), 3)]);
+    let vs = GatewayVersionSet::from_pairs(vec![(
+        "widgets".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(3),
+    )]);
     cache.insert_version_set(sql_key.clone(), vs.clone());
 
     // Retrieve it.
@@ -94,7 +102,10 @@ fn invalidate_descriptor_removes_side_cache_entry() {
         rls_policy_version: 0,
         role_set_hash: 0,
     };
-    let vs = GatewayVersionSet::from_pairs(vec![("widgets".into(), 1)]);
+    let vs = GatewayVersionSet::from_pairs(vec![(
+        "widgets".into(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    )]);
 
     // Populate both caches.
     let full_key = PlanCacheKey {
@@ -113,7 +124,10 @@ fn invalidate_descriptor_removes_side_cache_entry() {
     assert!(cache.lookup_version_set(&sql_key).is_some());
 
     // DDL bump.
-    cache.invalidate_descriptor("widgets", 2);
+    cache.invalidate_descriptor(
+        "widgets",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(2),
+    );
 
     // Both entries must be gone.
     assert_eq!(cache.len(), 0, "plan entry must be evicted");
@@ -163,7 +177,10 @@ fn two_phase_execute_sql_plan_fn_called_once_then_cache_hits() {
             // Phase 1: side cache.
             if let Some(stored_vs) = cache.lookup_version_set(&sql_key) {
                 // Verify currency.
-                let current_version = version_of_widgets;
+                let current_version =
+                    crate::control::planner::descriptor_set::DescriptorStamp::version_only(
+                        version_of_widgets,
+                    );
                 let is_current = stored_vs.matches("widgets", current_version);
                 if is_current {
                     let full_key = PlanCacheKey {
@@ -183,7 +200,12 @@ fn two_phase_execute_sql_plan_fn_called_once_then_cache_hits() {
 
             // Miss — "plan".
             plan_fn_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let vs = GatewayVersionSet::from_pairs(vec![("widgets".into(), version_of_widgets)]);
+            let vs = GatewayVersionSet::from_pairs(vec![(
+                "widgets".into(),
+                crate::control::planner::descriptor_set::DescriptorStamp::version_only(
+                    version_of_widgets,
+                ),
+            )]);
             let full_key = PlanCacheKey {
                 tenant_id: 1,
                 database_id: 0,
@@ -225,7 +247,10 @@ fn two_phase_execute_sql_plan_fn_called_once_then_cache_hits() {
     assert_eq!(cache.cache_hit_count(), 2, "two cache hits");
 
     // DDL invalidation — bump descriptor version to 2.
-    cache.invalidate_descriptor("widgets", 2);
+    cache.invalidate_descriptor(
+        "widgets",
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(2),
+    );
 
     // Call 4 after DDL — must miss and invoke plan_fn again.
     let hit4 = simulate_call(&cache, &plan_fn_calls, 2);

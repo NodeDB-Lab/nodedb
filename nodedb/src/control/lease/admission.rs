@@ -48,11 +48,17 @@ impl<'a> PendingAdmission<'a> {
     }
 
     /// Hand the units to a new scope. A full holder table rolls them back.
-    pub(crate) async fn into_scope(mut self) -> Result<QueryLeaseScope, Error> {
+    pub(crate) async fn into_scope(
+        mut self,
+        stamps: Vec<(
+            DescriptorId,
+            crate::control::planner::descriptor_set::DescriptorStamp,
+        )>,
+    ) -> Result<QueryLeaseScope, Error> {
         match QueryLeaseScope::new(self.held.clone(), self.shared) {
             Ok(scope) => {
                 self.held.clear();
-                Ok(scope)
+                Ok(scope.with_stamps(stamps))
             }
             Err(error) => {
                 self.rollback().await;

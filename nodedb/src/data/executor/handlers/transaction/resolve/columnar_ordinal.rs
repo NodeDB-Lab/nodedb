@@ -39,12 +39,12 @@ impl CoreLoop {
         &self,
         overlay: &TxnOverlay,
         coll_key: &(DatabaseId, TenantId, String),
+        schema: Option<&nodedb_types::columnar::ColumnarSchema>,
         txn_ordinal: i64,
     ) -> crate::Result<Option<BTreeMap<u32, i64>>> {
-        let Some(engine) = self.columnar_engines.get(coll_key) else {
+        let Some(schema) = schema else {
             return Ok(None);
         };
-        let schema = engine.schema();
         // A row of a collection that is not bitemporal versions at the
         // transaction's ordinal. The install raises it per key, by stored
         // state alone, so every replica and replay stamps alike.
@@ -83,10 +83,16 @@ impl CoreLoop {
                          does not decode"
                     ),
                 })?;
-                keys.push(engine.encode_pk_from_row(&values)?);
+                keys.push(nodedb_columnar::pk_index::encode_pk_from_row(
+                    schema, &values,
+                )?);
             }
             let stamp = batch.stamp_row(txn_ordinal, keys, |key| {
-                let stored = self.newest_stored_stamp(coll_key, schema, key)?;
+                let stored = if self.columnar_engines.contains_key(coll_key) {
+                    self.newest_stored_stamp(coll_key, schema, key)?
+                } else {
+                    None
+                };
                 // After a truncate a stored key's newest version is the
                 // truncate's tombstone: the install closes it first.
                 Ok(if truncated {

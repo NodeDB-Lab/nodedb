@@ -2,6 +2,7 @@
 
 //! Plan-cache freshness lookup against the local `SystemCatalog`.
 
+use crate::control::planner::descriptor_set::DescriptorStamp;
 use crate::control::state::SharedState;
 use nodedb_types::DatabaseId;
 
@@ -22,8 +23,8 @@ pub(super) fn current_descriptor_version(
     tenant_id: u64,
     database_id: DatabaseId,
     id: &nodedb_cluster::DescriptorId,
-) -> Option<u64> {
-    if id.tenant_id != tenant_id {
+) -> Option<DescriptorStamp> {
+    if id.tenant_id != tenant_id || id.database_id != database_id.as_u64() {
         return None;
     }
     let catalog = state.credentials.catalog();
@@ -33,10 +34,10 @@ pub(super) fn current_descriptor_version(
             .ok()
             .flatten()
             .filter(|c| c.is_active)
-            .map(|c| c.descriptor_version.max(1)),
-        nodedb_cluster::DescriptorKind::Index => {
-            Some(catalog.collection_index_epoch(database_id.as_u64(), tenant_id, &id.name))
-        }
+            .map(|c| DescriptorStamp::new(c.descriptor_version.max(1), c.incarnation)),
+        nodedb_cluster::DescriptorKind::Index => Some(DescriptorStamp::version_only(
+            catalog.collection_index_epoch(database_id.as_u64(), tenant_id, &id.name),
+        )),
         nodedb_cluster::DescriptorKind::Array => state
             .array_catalog
             .read()
@@ -46,12 +47,12 @@ pub(super) fn current_descriptor_version(
                 database_id,
                 &id.name,
             )
-            .map(|entry| entry.catalog_version()),
+            .map(|entry| DescriptorStamp::new(entry.catalog_version(), entry.incarnation)),
         nodedb_cluster::DescriptorKind::Function => catalog
             .get_function_in_database(database_id, tenant_id, &id.name)
             .ok()
             .flatten()
-            .map(|f| f.descriptor_version.max(1)),
+            .map(|f| DescriptorStamp::version_only(f.descriptor_version.max(1))),
         _ => None,
     }
 }

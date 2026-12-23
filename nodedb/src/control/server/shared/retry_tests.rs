@@ -303,7 +303,10 @@ fn version_one(
     descriptor: &nodedb_cluster::DescriptorId,
 ) -> crate::control::planner::descriptor_set::DescriptorVersionSet {
     let mut versions = crate::control::planner::descriptor_set::DescriptorVersionSet::new();
-    versions.record(descriptor.clone(), 1);
+    versions.record(
+        descriptor.clone(),
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+    );
     versions
 }
 

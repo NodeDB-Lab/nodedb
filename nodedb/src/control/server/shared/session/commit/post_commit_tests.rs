@@ -86,7 +86,13 @@ async fn dp_staged_commit_resolves_with_session_txn_id_and_drops_overlay() {
         "orders",
     );
     state.lease_refcount.increment(&desc, 3);
-    let scope = Arc::new(QueryLeaseScope::new(vec![(desc, 3)], &state).expect("scope"));
+    let stamp =
+        crate::control::planner::descriptor_set::DescriptorStamp::new(3, stored.incarnation);
+    let scope = Arc::new(
+        QueryLeaseScope::new(vec![(desc.clone(), 3)], &state)
+            .expect("scope")
+            .with_stamps(vec![(desc, stamp)]),
+    );
 
     let sessions = SessionStore::new();
     let addr: std::net::SocketAddr = "127.0.0.1:5323".parse().expect("addr");

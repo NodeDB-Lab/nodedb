@@ -60,14 +60,36 @@ pub(crate) fn coerce_to_vector(
     dim: usize,
     describing: bool,
 ) -> Result<SqlValue> {
-    let SqlValue::Array(elements) = value else {
-        return Ok(value);
-    };
-    elements
-        .into_iter()
-        .map(|element| vector_element(column, element, dim, describing).map(SqlValue::Float))
-        .collect::<Result<Vec<_>>>()
-        .map(SqlValue::Array)
+    match value {
+        SqlValue::Array(elements) => elements
+            .into_iter()
+            .map(|element| vector_element(column, element, dim, describing).map(SqlValue::Float))
+            .collect::<Result<Vec<_>>>()
+            .map(SqlValue::Array),
+        SqlValue::String(s) => {
+            let Some(floats) = nodedb_types::vector_text::parse_vector_string(&s) else {
+                return Err(SqlError::InvalidTextRepresentation {
+                    type_name: "vector",
+                    text: s,
+                });
+            };
+            if dim > 0 && floats.len() != dim {
+                return Err(SqlError::DataException {
+                    detail: format!(
+                        "column '{column}': expected VECTOR({dim}), got {} elements",
+                        floats.len()
+                    ),
+                });
+            }
+            Ok(SqlValue::Array(
+                floats
+                    .into_iter()
+                    .map(|f| SqlValue::Float(f as f64))
+                    .collect(),
+            ))
+        }
+        other => Ok(other),
+    }
 }
 
 /// One vector element as the `f64` the column stores.
@@ -206,16 +228,20 @@ mod tests {
 
     #[test]
     fn a_non_array_value_passes_through() {
-        for value in [
-            SqlValue::Null,
-            SqlValue::String("[0.1,0.2]".into()),
-            SqlValue::Bytes(vec![0; 8]),
-        ] {
+        for value in [SqlValue::Null, SqlValue::Bytes(vec![0; 8])] {
             assert_eq!(
                 coerce_to_vector("embedding", value.clone(), 2, false).expect("passes"),
                 value
             );
         }
+        assert_eq!(
+            coerce_to_vector("embedding", SqlValue::String("[0.1,0.2]".into()), 2, false)
+                .expect("vector text"),
+            SqlValue::Array(vec![
+                SqlValue::Float(0.1_f32 as f64),
+                SqlValue::Float(0.2_f32 as f64),
+            ])
+        );
     }
 
     #[test]

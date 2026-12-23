@@ -111,7 +111,12 @@ pub async fn write_lease(
         _ => None,
     };
     if let Some(array) = array {
-        versions.record(array_descriptor(array), ARRAY_DESCRIPTOR_VERSION);
+        versions.record(
+            array_descriptor(array),
+            crate::control::planner::descriptor_set::DescriptorStamp::version_only(
+                ARRAY_DESCRIPTOR_VERSION,
+            ),
+        );
     }
     state.acquire_plan_lease_scope(&versions).await
 }
@@ -165,7 +170,10 @@ fn record_collections(
                 DescriptorKind::Collection,
                 stored.name.clone(),
             ),
-            stored.descriptor_version.max(1),
+            crate::control::planner::descriptor_set::DescriptorStamp::new(
+                stored.descriptor_version.max(1),
+                stored.incarnation,
+            ),
         );
     }
     Ok(())

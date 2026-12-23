@@ -80,18 +80,21 @@ impl Gateway {
             let ptree_key = permission_tree_version_key(tenant_id);
             let rls_key = rls_version_key(tenant_id);
             let current_vs = stored_vs.reverify(|name| {
+                use crate::control::planner::descriptor_set::DescriptorStamp;
                 if name == ptree_key.as_str() {
-                    return Ok(permission_tree_version);
+                    return Ok(DescriptorStamp::version_only(permission_tree_version));
                 }
                 if name == rls_key.as_str() {
-                    return Ok(rls_version);
+                    return Ok(DescriptorStamp::version_only(rls_version));
                 }
                 if let Some(array) = array_of_key(name, ctx.database_id.as_u64(), tenant_id) {
-                    return Ok(super::version_set::array_version(
-                        &shared.array_catalog,
-                        ctx.database_id.as_u64(),
-                        tenant_id,
-                        array,
+                    return Ok(DescriptorStamp::version_only(
+                        super::version_set::array_version(
+                            &shared.array_catalog,
+                            ctx.database_id.as_u64(),
+                            tenant_id,
+                            array,
+                        ),
                     ));
                 }
                 if let Some(aggregate) =
@@ -102,7 +105,8 @@ impl Gateway {
                         ctx.database_id.as_u64(),
                         tenant_id,
                         aggregate,
-                    );
+                    )
+                    .map(DescriptorStamp::version_only);
                 }
                 super::version_set::collection_version(catalog, ctx.database_id, tenant_id, name)
             })?;

@@ -18,7 +18,9 @@
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::DeclaredColumn;
+use nodedb_types::columnar::ColumnType;
 use nodedb_types::value::Value;
+use rust_decimal::prelude::ToPrimitive;
 
 use super::coerce::coerce_declared_value;
 
@@ -30,6 +32,9 @@ pub(crate) fn coerce_declared(value: &Value, column: &DeclaredColumn) -> crate::
     if matches!(value, Value::Null) {
         return Ok(Value::Null);
     }
+    if let ColumnType::Vector(dim) = column.column_type {
+        return coerce_declared_vector(value, dim as usize, &column.name);
+    }
     coerce_declared_value(
         value,
         &column.column_type,
@@ -37,6 +42,67 @@ pub(crate) fn coerce_declared(value: &Value, column: &DeclaredColumn) -> crate::
         column.float_width,
         &column.name,
     )
+}
+
+fn coerce_declared_vector(value: &Value, dim: usize, col_name: &str) -> crate::Result<Value> {
+    match value {
+        Value::Array(items) => {
+            if dim > 0 && items.len() != dim {
+                return Err(crate::Error::DataException {
+                    detail: format!(
+                        "column '{col_name}': expected vector of dimension {dim}, got {}",
+                        items.len()
+                    ),
+                });
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let f = match item {
+                    Value::Float(f) if f.is_finite() => *f,
+                    Value::Integer(i) => *i as f64,
+                    Value::Decimal(d) => d.to_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                        crate::Error::DataException {
+                            detail: format!(
+                                "column '{col_name}': vector element is not representable as f64"
+                            ),
+                        }
+                    })?,
+                    _ => {
+                        return Err(crate::Error::DataException {
+                            detail: format!(
+                                "column '{col_name}': vector elements must be finite numbers"
+                            ),
+                        });
+                    }
+                };
+                out.push(Value::Float(f));
+            }
+            Ok(Value::Array(out))
+        }
+        Value::String(s) => {
+            let floats = nodedb_types::vector_text::parse_vector_string(s).ok_or_else(|| {
+                crate::Error::InvalidTextRepresentation {
+                    detail: format!(
+                        "column '{col_name}': '{s}' is not a valid VECTOR({dim}) value"
+                    ),
+                }
+            })?;
+            if dim > 0 && floats.len() != dim {
+                return Err(crate::Error::DataException {
+                    detail: format!(
+                        "column '{col_name}': expected vector of dimension {dim}, got {}",
+                        floats.len()
+                    ),
+                });
+            }
+            Ok(Value::Array(
+                floats.into_iter().map(|f| Value::Float(f as f64)).collect(),
+            ))
+        }
+        _ => Err(crate::Error::DataException {
+            detail: format!("column '{col_name}': expected VECTOR({dim})"),
+        }),
+    }
 }
 
 /// Whether `stored` already holds `fitted` as the column stores it. Two

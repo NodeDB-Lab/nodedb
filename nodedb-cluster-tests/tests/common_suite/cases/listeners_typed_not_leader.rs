@@ -140,7 +140,10 @@ async fn pgwire_not_leader_retry_uses_shared_gateway() {
         placeholder_types_hash: 0,
         rls_policy_version: 0,
         role_set_hash: 0,
-        version_set: GatewayVersionSet::from_pairs(vec![("nl_pgwire_shared_gw".into(), 1)]),
+        version_set: GatewayVersionSet::from_pairs(vec![(
+            "nl_pgwire_shared_gw".into(),
+            nodedb::control::planner::descriptor_set::DescriptorStamp::version_only(1),
+        )]),
     };
     let sentinel_plan = Arc::new(PhysicalPlan::Kv(KvOp::Get {
         collection: QualifiedCollection::new(

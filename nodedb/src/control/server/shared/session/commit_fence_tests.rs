@@ -1,6 +1,7 @@
 use nodedb_cluster::{DescriptorId, DescriptorKind};
 
 use super::*;
+use crate::control::planner::descriptor_set::DescriptorStamp;
 use crate::control::security::catalog::StoredCollection;
 use crate::types::DatabaseId;
 
@@ -18,14 +19,32 @@ fn catalog_with(collections: &[(&str, u64)]) -> SystemCatalog {
     catalog
 }
 
-fn hold(kind: DescriptorKind, name: &str, version: u64) -> (DescriptorId, u64) {
+fn hold(
+    catalog: &SystemCatalog,
+    kind: DescriptorKind,
+    name: &str,
+    version: u64,
+) -> (DescriptorId, DescriptorStamp) {
+    let incarnation = if kind == DescriptorKind::Collection {
+        catalog
+            .get_collection(DatabaseId::DEFAULT, TENANT, name)
+            .ok()
+            .flatten()
+            .map(|c| c.incarnation)
+            .unwrap_or(nodedb_types::Hlc::ZERO)
+    } else {
+        nodedb_types::Hlc::ZERO
+    };
     (
         DescriptorId::new(DatabaseId::DEFAULT.as_u64(), TENANT, kind, name),
-        version,
+        DescriptorStamp::new(version, incarnation),
     )
 }
 
-fn check(catalog: &SystemCatalog, holds: &[(DescriptorId, u64)]) -> Option<AbortReason> {
+fn check(
+    catalog: &SystemCatalog,
+    holds: &[(DescriptorId, DescriptorStamp)],
+) -> Option<AbortReason> {
     check_descriptor_holds(catalog, holds)
         .err()
         .map(|error| AbortReason::SchemaChanged {
@@ -36,13 +55,22 @@ fn check(catalog: &SystemCatalog, holds: &[(DescriptorId, u64)]) -> Option<Abort
 #[test]
 fn unchanged_versions_pass() {
     let catalog = catalog_with(&[("orders", 3)]);
-    assert!(check(&catalog, &[hold(DescriptorKind::Collection, "orders", 3)]).is_none());
+    assert!(
+        check(
+            &catalog,
+            &[hold(&catalog, DescriptorKind::Collection, "orders", 3)]
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn a_version_bump_since_the_statement_aborts_the_commit() {
     let catalog = catalog_with(&[("orders", 4)]);
-    match check(&catalog, &[hold(DescriptorKind::Collection, "orders", 3)]) {
+    match check(
+        &catalog,
+        &[hold(&catalog, DescriptorKind::Collection, "orders", 3)],
+    ) {
         Some(AbortReason::SchemaChanged { detail }) => {
             assert!(
                 detail.contains("orders"),
@@ -56,7 +84,13 @@ fn a_version_bump_since_the_statement_aborts_the_commit() {
 #[test]
 fn non_collection_holds_are_skipped() {
     let catalog = catalog_with(&[]);
-    assert!(check(&catalog, &[hold(DescriptorKind::Index, "orders_by_id", 9)]).is_none());
+    assert!(
+        check(
+            &catalog,
+            &[hold(&catalog, DescriptorKind::Index, "orders_by_id", 9)]
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -69,7 +103,7 @@ fn a_hold_in_another_tenant_is_compared_against_that_tenant() {
             DescriptorKind::Collection,
             "orders",
         ),
-        3,
+        crate::control::planner::descriptor_set::DescriptorStamp::version_only(3),
     );
     // The same name at the same version in a tenant that has no such
     // collection must not be satisfied by this tenant's row.
@@ -101,7 +135,7 @@ fn a_kv_declared_column_change_after_staging_aborts_the_commit() {
     catalog
         .put_collection(DatabaseId::DEFAULT, &kv)
         .expect("store collection");
-    let staged = [hold(DescriptorKind::Collection, "kv", 3)];
+    let staged = [hold(&catalog, DescriptorKind::Collection, "kv", 3)];
     assert!(
         check(&catalog, &staged).is_none(),
         "unchanged columns commit"

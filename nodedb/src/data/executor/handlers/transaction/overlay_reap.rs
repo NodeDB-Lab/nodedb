@@ -113,7 +113,7 @@ impl CoreLoop {
             !holders.is_empty()
         });
         if let Some(created) = self.txn_created_columnar_engines.remove(&txn_id) {
-            for engine_key in created {
+            for (engine_key, schema) in created {
                 let has_flushed = self
                     .columnar_flushed_segments
                     .get(&engine_key)
@@ -144,7 +144,7 @@ impl CoreLoop {
                         self.txn_created_columnar_engines
                             .entry(heir)
                             .or_default()
-                            .insert(engine_key);
+                            .insert(engine_key, schema);
                     }
                     None => {
                         self.columnar_engines.remove(&engine_key);

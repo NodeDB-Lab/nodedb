@@ -72,7 +72,7 @@ impl DeclaredColumn {
 fn fixes_stored_value(column_type: &ColumnType) -> bool {
     matches!(
         column_type,
-        ColumnType::Int64 | ColumnType::Float64 | ColumnType::Decimal(_)
+        ColumnType::Int64 | ColumnType::Float64 | ColumnType::Decimal(_) | ColumnType::Vector(_)
     )
 }
 
@@ -117,7 +117,11 @@ mod tests {
 
     #[test]
     fn other_declarations_are_not_retyped() {
-        for declared in ["TEXT", "BOOL", "TIMESTAMP", "VECTOR(3)", "unknown"] {
+        assert_eq!(
+            DeclaredColumn::from_declared("c", "VECTOR(3)").map(|d| d.column_type),
+            Some(ColumnType::Vector(3))
+        );
+        for declared in ["TEXT", "BOOL", "TIMESTAMP", "unknown"] {
             assert!(
                 DeclaredColumn::from_declared("c", declared).is_none(),
                 "{declared}"

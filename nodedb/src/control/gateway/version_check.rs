@@ -128,23 +128,93 @@ where
 /// database and tenant, so they are grouped by that scope rather than compared
 /// against a single assumed one. Only collection descriptors carry a catalog
 /// version; other kinds are not collections and are skipped.
+pub fn check_descriptor_stamps<'a, I>(
+    catalog: &SystemCatalog,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    entries: I,
+) -> Result<(), DescriptorCheckError>
+where
+    I: IntoIterator<
+        Item = (
+            &'a str,
+            crate::control::planner::descriptor_set::DescriptorStamp,
+        ),
+    >,
+{
+    for (collection, expected_stamp) in entries {
+        if collection.starts_with('\0') {
+            continue;
+        }
+        let looked_up = super::version_set::catalog_name(database_id, collection)
+            .and_then(|(owner, name)| catalog.get_collection(owner, tenant_id, name));
+        match looked_up {
+            Ok(Some(stored)) => {
+                let actual_version = stored.descriptor_version.max(1);
+                if actual_version != expected_stamp.version
+                    || stored.incarnation != expected_stamp.incarnation
+                {
+                    tracing::debug!(
+                        %collection,
+                        expected_version = expected_stamp.version,
+                        actual_version,
+                        "descriptor stamp mismatch against local catalog"
+                    );
+                    return Err(DescriptorCheckError::VersionMismatch {
+                        collection: collection.to_string(),
+                        expected_version: expected_stamp.version,
+                        actual_version,
+                    });
+                }
+            }
+            Ok(None) => {
+                if expected_stamp.version != 0 {
+                    return Err(DescriptorCheckError::VersionMismatch {
+                        collection: collection.to_string(),
+                        expected_version: expected_stamp.version,
+                        actual_version: 0,
+                    });
+                }
+            }
+            Err(e) => {
+                return Err(DescriptorCheckError::CatalogLookup {
+                    collection: collection.to_string(),
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compare a set of held `(descriptor, stamp)` pairs against the local
+/// catalog.
 pub fn check_descriptor_holds(
     catalog: &SystemCatalog,
-    holds: &[(DescriptorId, u64)],
+    holds: &[(
+        DescriptorId,
+        crate::control::planner::descriptor_set::DescriptorStamp,
+    )],
 ) -> Result<(), DescriptorCheckError> {
-    let mut by_scope: BTreeMap<(u64, u64), Vec<(&str, u64)>> = BTreeMap::new();
-    for (id, version) in holds {
+    let mut by_scope: BTreeMap<
+        (u64, u64),
+        Vec<(
+            &str,
+            crate::control::planner::descriptor_set::DescriptorStamp,
+        )>,
+    > = BTreeMap::new();
+    for (id, stamp) in holds {
         if id.kind != DescriptorKind::Collection {
             continue;
         }
         by_scope
             .entry((id.database_id, id.tenant_id))
             .or_default()
-            .push((id.name.as_str(), *version));
+            .push((id.name.as_str(), *stamp));
     }
 
     for ((database_id, tenant_id), entries) in by_scope {
-        check_descriptor_versions(catalog, DatabaseId::new(database_id), tenant_id, entries)?;
+        check_descriptor_stamps(catalog, DatabaseId::new(database_id), tenant_id, entries)?;
     }
     Ok(())
 }
@@ -159,13 +229,13 @@ pub(super) fn check_local_descriptor_versions(
     database_id: DatabaseId,
     version_set: &super::version_set::GatewayVersionSet,
 ) -> Result<(), crate::Error> {
-    check_descriptor_versions(
+    check_descriptor_stamps(
         shared.credentials.catalog(),
         database_id,
         tenant_id.as_u64(),
         version_set
             .iter()
-            .map(|(collection, version)| (collection.as_str(), *version)),
+            .map(|(collection, stamp)| (collection.as_str(), *stamp)),
     )?;
     Ok(())
 }

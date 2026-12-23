@@ -266,3 +266,56 @@ async fn mixed_srids_are_refused() {
     )
     .await;
 }
+
+/// #686: ST_DWithin / ST_3DDWithin across the antimeridian matches ST_Distance.
+#[tokio::test]
+async fn dwithin_across_antimeridian_matches_distance() {
+    let srv = TestServer::start().await;
+
+    assert_eq!(
+        scalar(
+            &srv,
+            "SELECT ST_DWithin(ST_Point(-179.0, 0.0), ST_Point(179.0, 0.0), 300000)",
+        )
+        .await,
+        "t"
+    );
+    assert_eq!(
+        scalar(
+            &srv,
+            "SELECT ST_DWithin(ST_Point(179.0, 0.0), ST_Point(-179.0, 0.0), 300000)",
+        )
+        .await,
+        "t"
+    );
+    assert_eq!(
+        scalar(
+            &srv,
+            "SELECT ST_3DDWithin(ST_GeomFromText('POINTZ(-179 0 0)'), ST_GeomFromText('POINTZ(179 0 0)'), 300000)",
+        )
+        .await,
+        "t"
+    );
+
+    for engine in ["spatial", "document_strict"] {
+        let coll = format!("anti_{engine}");
+        srv.exec(&format!(
+            "CREATE COLLECTION {coll} (id TEXT PRIMARY KEY, g GEOMETRY) WITH (engine='{engine}')"
+        ))
+        .await
+        .unwrap();
+        srv.exec(&format!(
+            "INSERT INTO {coll} (id, g) VALUES ('west', ST_Point(-179.0, 0.0)), ('east', ST_Point(179.0, 0.0))"
+        ))
+        .await
+        .unwrap();
+
+        let rows = srv
+            .query_rows(&format!(
+                "SELECT id FROM {coll} WHERE ST_DWithin(g, ST_Point(179.0, 0.0), 300000) ORDER BY id"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "engine={engine}: {rows:?}");
+    }
+}

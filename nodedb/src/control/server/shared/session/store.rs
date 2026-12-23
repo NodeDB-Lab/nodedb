@@ -206,6 +206,8 @@ impl SessionStore {
     pub fn get_cached_plan<F>(
         &self,
         id: impl Into<SessionId>,
+        database_id: DatabaseId,
+        tenant_id: nodedb_types::TenantId,
         sql: &str,
         current_version: F,
         policies: crate::control::planner::descriptor_set::PolicyVersions,
@@ -215,17 +217,25 @@ impl SessionStore {
         crate::control::server::response_shape::schema::OutputSchema,
     )>
     where
-        F: Fn(&nodedb_cluster::DescriptorId) -> Option<u64>,
+        F: Fn(
+            &nodedb_cluster::DescriptorId,
+        ) -> Option<crate::control::planner::descriptor_set::DescriptorStamp>,
     {
         let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
-        sessions
-            .get_mut(&id.into())
-            .and_then(|entry| entry.session.plan_cache.get(sql, current_version, policies))
+        sessions.get_mut(&id.into()).and_then(|entry| {
+            entry
+                .session
+                .plan_cache
+                .get(database_id, tenant_id, sql, current_version, policies)
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn put_cached_plan(
         &self,
         id: impl Into<SessionId>,
+        database_id: DatabaseId,
+        tenant_id: nodedb_types::TenantId,
         sql: &str,
         tasks: Vec<nodedb_physical::physical_task::PhysicalTask>,
         versions: crate::control::planner::descriptor_set::DescriptorVersionSet,
@@ -233,10 +243,14 @@ impl SessionStore {
     ) {
         let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = sessions.get_mut(&id.into()) {
-            entry
-                .session
-                .plan_cache
-                .put(sql, tasks, versions, output_schema);
+            entry.session.plan_cache.put(
+                database_id,
+                tenant_id,
+                sql,
+                tasks,
+                versions,
+                output_schema,
+            );
         }
     }
 

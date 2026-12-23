@@ -144,3 +144,37 @@ fn a_mirror_or_non_client_entry_never_routes() {
 
     assert!(routes_for_returning(&state, &entry(&plan), tenant, &plan));
 }
+
+#[test]
+fn zero_row_recon_response_encodes_affected_zero_without_contract() {
+    let resp = crate::control::server::shared::write_admission::route::zero_row_recon_response(
+        VShardId::new(VSHARD),
+        false,
+    )
+    .expect("zero row response")
+    .expect("some response");
+    let decoded = crate::control::server::response_shape::types::dml_outcome_from_payload(
+        resp.payload.as_bytes(),
+        "DELETE",
+    )
+    .expect("dml outcome");
+    assert_eq!(decoded.affected, 0);
+}
+
+#[test]
+fn zero_row_recon_response_frames_empty_frozen_reply_with_contract() {
+    let resp = crate::control::server::shared::write_admission::route::zero_row_recon_response(
+        VShardId::new(VSHARD),
+        true,
+    )
+    .expect("zero row response")
+    .expect("some response");
+    let unframed = crate::control::server::response_shape::frozen_answer::framed_reply(
+        resp.payload.as_bytes(),
+    )
+    .expect("framed frozen answer");
+    let reply = crate::control::wal_replication::types::CalvinFrozenReply::from_bytes(unframed)
+        .expect("decode frozen reply");
+    assert_eq!(reply.vshard, VSHARD);
+    assert!(reply.plans.is_empty());
+}
