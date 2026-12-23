@@ -65,6 +65,34 @@ async fn rollback_failed_index_build(
     state: &SharedState,
     build: &SecondaryIndexBuild,
 ) -> crate::Result<()> {
+    crate::fail_point_err!(
+        "create_index::before_failed_build_removal",
+        |detail: String| crate::Error::Internal { detail }
+    );
+    // The engine entries go first, so a failure here leaves the records
+    // `DROP INDEX` resolves.
+    if let Some(coll) = state.credentials.catalog().get_collection(
+        build.database_id,
+        build.tenant_id.as_u64(),
+        &build.collection,
+    )? && coll
+        .indexes
+        .iter()
+        .any(|i| i.name == build.index_name && i.state == IndexBuildState::Building)
+    {
+        super::teardown::purge_secondary_entries(
+            state,
+            &super::teardown::SecondaryEntries {
+                tenant_id: build.tenant_id,
+                database_id: build.database_id,
+                coll: &coll,
+                index_name: &build.index_name,
+                field: &build_path(&build.extraction_path, build.is_array),
+            },
+        )
+        .await
+        .map_err(|e| crate::Error::Internal { detail: e.message })?;
+    }
     propose_catalog_batch_async(state, |catalog| {
         let Some(mut coll) = catalog.get_collection(
             build.database_id,

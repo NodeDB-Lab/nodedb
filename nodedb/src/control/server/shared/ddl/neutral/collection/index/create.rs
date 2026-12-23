@@ -20,7 +20,7 @@ use crate::control::catalog_entry::collection_limits::check_collection_limits;
 use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::{
-    IndexBuildState, IndexKind, IndexRecordState, StoredIndex,
+    IndexBuildState, IndexKind, IndexRecordState, StoredIndex, SystemCatalog,
 };
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::index_registry::{
@@ -30,7 +30,7 @@ use crate::control::server::shared::ddl::owner::owner_entry;
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::{DeferredDdlEffect, SecondaryIndexBuild};
 use crate::control::state::SharedState;
-use crate::types::DatabaseId;
+use crate::types::{DatabaseId, TenantId};
 
 use super::super::super::super::result::{DdlError, DdlResult};
 use super::build::mark_ready;
@@ -62,7 +62,7 @@ pub struct CreateIndexRequest<'a> {
     /// statement a successful no-op instead of SQLSTATE 42710. Only the
     /// name-already-taken checks are relaxed; every other failure (missing
     /// collection, permission denied, catalog read fault, backfill error)
-    /// still surfaces.
+    /// still surfaces. An index still `Building` is refused with 55000.
     pub if_not_exists: bool,
 }
 
@@ -73,6 +73,39 @@ fn create_index_ok() -> Vec<DdlResult> {
         command: "CREATE INDEX".to_string(),
         rows_affected: None,
     }]
+}
+
+/// Answer `IF NOT EXISTS` for a secondary index `collection` already holds.
+///
+/// A committed `Building` index enforces nothing yet, so it is refused with
+/// SQLSTATE 55000. An index the open transaction created is `Building` only
+/// inside that transaction, and COMMIT builds it or fails.
+fn existing_index_ok(
+    catalog: &SystemCatalog,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    collection: &str,
+    index_name: &str,
+) -> Result<Vec<DdlResult>, DdlError> {
+    let building = catalog
+        .get_committed_collection(database_id, tenant_id.as_u64(), collection)
+        .map_err(|e| DdlError::from_error(&e))?
+        .is_some_and(|c| {
+            c.indexes
+                .iter()
+                .any(|i| i.name == index_name && i.state == IndexBuildState::Building)
+        });
+    if building {
+        return Err(err(
+            "55000",
+            format!(
+                "CREATE INDEX IF NOT EXISTS: index '{index_name}' on '{collection}' is still \
+                 Building; wait for its CREATE INDEX to finish, or run DROP INDEX {index_name} \
+                 and create it again"
+            ),
+        ));
+    }
+    Ok(create_index_ok())
 }
 
 /// CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON <collection> (<field>) [WHERE condition]
@@ -152,7 +185,7 @@ pub async fn create_index(
     // into a no-op, matching CREATE COLLECTION IF NOT EXISTS.
     if coll.indexes.iter().any(|i| i.name == index_name) {
         if if_not_exists {
-            return Ok(create_index_ok());
+            return existing_index_ok(catalog, database_id, tenant_id, collection, &index_name);
         }
         return Err(err(
             "42710",
@@ -171,9 +204,9 @@ pub async fn create_index(
             && existing.is_active
             && existing.state != IndexRecordState::Dropping
             && existing.collection == collection
-            && existing.kind == crate::control::security::catalog::IndexKind::Secondary
+            && existing.kind == IndexKind::Secondary
         {
-            return Ok(create_index_ok());
+            return existing_index_ok(catalog, database_id, tenant_id, collection, &index_name);
         }
         return Err(err(
             "42710",
@@ -209,9 +242,9 @@ pub async fn create_index(
     }
 
     // Building→Ready pipeline. Phase 1 commits the `Building` descriptor, the
-    // index identity record, and the ownership row in one metadata batch so a
-    // failed backfill (such as SQLSTATE 23505) or crash leaves a droppable
-    // `Building` index rather than an unindexed orphan on the collection.
+    // index identity record, and the ownership row in one metadata batch. A
+    // failed build (such as SQLSTATE 23505) removes all three. A crash before
+    // that leaves a `Building` index that `DROP INDEX` removes.
     // Readers skip `Building` indexes (the planner filters to `Ready`).
     // A collection created in this same transaction that has never been
     // flushed to Data Plane cores has zero rows by construction: mark the
@@ -303,7 +336,7 @@ pub async fn create_index(
             .ok_or_else(|| err("42P01", format!("collection '{collection}' does not exist")))?;
         if current.indexes.iter().any(|i| i.name == index_name) {
             if if_not_exists {
-                return Ok(create_index_ok());
+                return existing_index_ok(catalog, database_id, tenant_id, collection, &index_name);
             }
             return Err(err(
                 "42710",
@@ -317,9 +350,9 @@ pub async fn create_index(
                 && existing.is_active
                 && existing.state != IndexRecordState::Dropping
                 && existing.collection == collection
-                && existing.kind == crate::control::security::catalog::IndexKind::Secondary
+                && existing.kind == IndexKind::Secondary
             {
-                return Ok(create_index_ok());
+                return existing_index_ok(catalog, database_id, tenant_id, collection, &index_name);
             }
             return Err(err(
                 "42710",
