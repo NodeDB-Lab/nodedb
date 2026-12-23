@@ -8,13 +8,16 @@
 //! name, so a derived table or an outer query reads it by that name.
 
 use nodedb_physical::physical_plan::{AggregateSpec, GroupKeySpec};
+use nodedb_sql::planner::agg_naming::{
+    aggregate_final_name, aggregate_select_name, group_key_final_names,
+};
 use nodedb_types::{ObjectFormat, ObjectView};
 
 /// The tag of a native object `[7, {field: tagged value}]`, as a positive fixint.
 const NATIVE_OBJECT_TAG: u8 = 0x07;
 
 /// The `(row name, alias)` pairs that give each aliased GROUP BY key its
-/// SELECT-list name.
+/// SELECT-list name, and each aggregate held under its own key its alias.
 ///
 /// `aliases` is parallel to `group_by`. A missing entry, a `None` entry, or
 /// an alias equal to the row name renames nothing. An alias another cell of
@@ -30,15 +33,30 @@ pub fn group_key_renames(
         .iter()
         .map(|spec| spec.output_name.clone())
         .collect();
-    let aggregate_names: Vec<&str> = aggregates
+    let held: Vec<&str> = aggregates
         .iter()
         .map(|agg| agg.user_alias.as_deref().unwrap_or(&agg.alias))
         .collect();
-    nodedb_sql::planner::agg_naming::group_key_final_names(&row_names, aliases, &aggregate_names)
+    let aggregate_names: Vec<&str> = held
+        .iter()
+        .map(|key| aggregate_select_name(key, &row_names))
+        .collect();
+    let key_names = group_key_final_names(&row_names, aliases, &aggregate_names);
+    let restored: Vec<(String, String)> = held
+        .iter()
+        .zip(&aggregate_names)
+        .map(|(key, alias)| {
+            let target = aggregate_final_name(alias, &row_names, &key_names);
+            (key.to_string(), target)
+        })
+        .filter(|(key, target)| key != target)
+        .collect();
+    key_names
         .into_iter()
         .zip(row_names)
         .filter(|(target, row)| target != row)
         .map(|(target, row)| (row, target))
+        .chain(restored)
         .collect()
 }
 

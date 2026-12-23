@@ -136,7 +136,7 @@ fn refusal(ctx: &RefusalCtx<'_>, collection: &str, field: &str) -> crate::Error 
 /// `field` is the simple field-based argument; `expr` is the optional
 /// per-document expression evaluated before aggregating (`MIN(LENGTH(ssn))`),
 /// whose column references are read exactly the same way.
-fn read_fields(spec: &AggregateSpec) -> Vec<&str> {
+pub(super) fn read_fields(spec: &AggregateSpec) -> Vec<&str> {
     let mut fields = Vec::new();
     if !is_count_star(&spec.field) {
         fields.push(spec.field.as_str());

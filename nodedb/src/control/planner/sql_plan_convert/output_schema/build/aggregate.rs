@@ -196,7 +196,11 @@ pub(super) fn aggregate_schema<C: SqlCatalog + ?Sized>(
     let agg_column = |index: usize| {
         aggregates.get(index).map(|agg| OutputColumn {
             display_name: agg.alias.clone(),
-            lookup_key: agg.alias.clone(),
+            lookup_key: nodedb_sql::planner::agg_naming::aggregate_final_name(
+                &agg.alias,
+                &row_names,
+                &final_names,
+            ),
             ty: infer_aggregate_type(agg, &types),
         })
     };

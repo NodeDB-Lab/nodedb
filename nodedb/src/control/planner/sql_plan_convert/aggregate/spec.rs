@@ -421,10 +421,11 @@ pub(in crate::control::planner::sql_plan_convert) fn build_input_sourced_aggrega
         names,
     } = p;
     let group_specs = group_by_to_specs(group_by, names);
-    let agg_specs = aggregates
+    let mut agg_specs = aggregates
         .iter()
         .map(|a| agg_expr_to_spec_over(a, names))
         .collect::<crate::Result<Vec<AggregateSpec>>>()?;
+    super::super::group_key_name::separate_aggregate_keys(&group_specs, &mut agg_specs);
     Ok(PhysicalTask {
         tenant_id,
         // Coordinator-local: empty collection keeps the task on the

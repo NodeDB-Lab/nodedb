@@ -280,11 +280,18 @@ pub(super) fn binary_row_project(
         let (key, value) = field.map_err(object_error)?;
         view.decode_value(value).map_err(object_error)?;
         let short = key.rsplit('.').next().unwrap_or(key);
-        if let Some(projected) = projection
+        // One field answers every entry that reads it, once per output name.
+        let first = entries.len();
+        for projected in projection
             .iter()
-            .find(|p| p.source == short || p.source == key)
+            .filter(|p| p.source == short || p.source == key)
         {
-            entries.push((projected.output.clone(), value.to_vec()));
+            if !entries[first..]
+                .iter()
+                .any(|(output, _)| *output == projected.output)
+            {
+                entries.push((projected.output.clone(), value.to_vec()));
+            }
         }
     }
     Ok(encode_entries(

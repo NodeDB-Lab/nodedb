@@ -6,8 +6,8 @@ use nodedb_physical::physical_plan::{JoinProjection, QueryOp};
 
 use super::reads::NodeReads;
 
-/// The columns `op` reads outside its plain projection. The aggregate
-/// functions themselves are refused by the aggregate check.
+/// The columns `op` reads outside its plain projection. The aggregate check
+/// refuses an aggregate over a stored redacted column.
 pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
     match op {
         QueryOp::ProviderScan {
@@ -37,33 +37,47 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
         }
         QueryOp::Aggregate {
             group_by,
+            aggregates,
             filters,
             sub_group_by,
+            sub_aggregates,
             sort_keys,
             ..
         } => {
+            out.aggregates(aggregates);
+            out.aggregates(sub_aggregates);
             out.group_keys(group_by);
             out.group_names(sub_group_by);
             out.filter_bytes(filters)?;
             out.sort_keys(sort_keys);
         }
         QueryOp::PartialAggregate {
-            group_by, filters, ..
+            group_by,
+            aggregates,
+            filters,
+            ..
         } => {
+            out.aggregates(aggregates);
             out.group_names(group_by);
             out.filter_bytes(filters)?;
         }
         QueryOp::PartialAggregateState {
-            group_by, filters, ..
+            group_by,
+            aggregates,
+            filters,
+            ..
         } => {
+            out.aggregates(aggregates);
             out.group_keys(group_by);
             out.filter_bytes(filters)?;
         }
         QueryOp::ShuffleAggregateConsume {
             group_by,
+            aggregates,
             sort_keys,
             ..
         } => {
+            out.aggregates(aggregates);
             out.group_names(group_by);
             out.sort_keys(sort_keys);
         }

@@ -187,7 +187,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             .unwrap_or_default();
             // A star read from a semi join's rows leads with the left
             // relation's key, as a star over that relation alone does.
-            OutputSchema {
+            let schema = OutputSchema {
                 declared_key: super::super::join_types::join_identity(
                     left,
                     *join_type,
@@ -195,7 +195,9 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                     database_id,
                 )?,
                 ..schema_from_star_sides(projection, ColumnTypes::join(&types), &sides, false)
-            }
+            };
+            // The join writes a renamed column under its alias.
+            key_by_alias(schema, projection, true)
         }
         SqlPlan::ConstantResult {
             columns,
