@@ -661,6 +661,7 @@ mod sql_transactions_unique_violation;
 mod sql_transactions_upsert_overlay;
 mod sql_transactions_vector_overlay;
 mod sql_transactions_vector_primary_overlay;
+mod sql_trigger_engine_support;
 mod sql_trigger_fuel;
 mod sql_trigger_with_execution;
 mod sql_truth_3vl_515;

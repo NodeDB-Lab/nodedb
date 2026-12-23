@@ -11,7 +11,8 @@
 //!
 //! Accepted targets are `document_schemaless`, `document_strict` and `kv`.
 //! The columnar, timeseries and spatial engines are creation-time choices and
-//! are rejected here.
+//! are rejected here. A conversion that leaves a trigger unable to fire on the
+//! target engine is refused.
 
 use nodedb_types::DatabaseId;
 use std::time::Duration;
@@ -28,6 +29,7 @@ use crate::control::wal_replication::{ReplicatedEntry, ReplicatedWrite};
 use nodedb_physical::physical_plan::StorageMode;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::trigger::engine_support::check_conversion_keeps_triggers;
 use super::column_defs::parse_convert_sql;
 use super::fields::converted_fields;
 use super::source_key::{bind_source_key, source_key};
@@ -201,6 +203,8 @@ pub async fn convert_collection(
             ));
         }
     };
+
+    check_conversion_keeps_triggers(catalog, database_id, tenant_id, &collection, &new_type)?;
 
     // Both modes come from the catalog types with the same match as
     // `build_doc_config_from_stored`, so the Data Plane decodes the rows the way

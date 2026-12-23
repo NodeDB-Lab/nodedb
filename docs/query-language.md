@@ -584,7 +584,7 @@ CONVERT COLLECTION users  TO document_strict;
 CONVERT COLLECTION users  TO document_strict (id TEXT PRIMARY KEY, email TEXT);
 ```
 
-`CONVERT COLLECTION` accepts `document_schemaless`, `document_strict`, or `kv` as the target type. The columnar / timeseries / spatial engines are picked at collection-creation time, not via CONVERT.
+`CONVERT COLLECTION` accepts `document_schemaless`, `document_strict`, or `kv` as the target type. The columnar / timeseries / spatial engines are picked at collection-creation time, not via CONVERT. A conversion to `kv` is refused while the collection has a trigger that `kv` does not fire (see [Triggers](#triggers)).
 
 ### Triggers
 
@@ -621,7 +621,16 @@ SHOW TRIGGERS;
 
 `WITH (EXECUTION = SYNC | DEFERRED | ASYNC)` also names the mode: `CREATE TRIGGER ... FOR EACH ROW WITH (EXECUTION = SYNC)` equals `CREATE SYNC TRIGGER ... FOR EACH ROW`. `WHEN`, `PRIORITY`, `SECURITY` and `WITH` follow `FOR EACH` in any order, each at most once. NodeDB refuses a prefix and an option that name different modes.
 
-`BEFORE`, `INSTEAD OF` and `SYNC` triggers fire on `document_schemaless` and `document_strict` collections. On the other engines, `UPDATE`, `DELETE` and `INSERT ... VALUES` fire none of them, although `CREATE TRIGGER` accepts the statement.
+`CREATE TRIGGER` accepts the timings and execution modes that the writes of the target fire:
+
+| Target                                      | Accepted                         | Refused                                    |
+| ------------------------------------------- | -------------------------------- | ------------------------------------------ |
+| `document_schemaless`, `document_strict`    | Every timing and mode            | None                                       |
+| `columnar`, `timeseries`, `spatial`, `kv`   | `AFTER` with `EXECUTION = ASYNC` | `BEFORE`, `INSTEAD OF`, `SYNC`, `DEFERRED` |
+| `__graph_node_labels__` (graph node labels) | `AFTER` with `EXECUTION = ASYNC` | `BEFORE`, `INSTEAD OF`, `SYNC`, `DEFERRED` |
+| Vector-primary collections, arrays          | None                             | Every trigger                              |
+
+A refused trigger returns SQLSTATE `0A000`. A trigger on a collection that does not exist returns `42P01`. `CONVERT COLLECTION` returns `2BP01` while the collection has a trigger that the target engine does not fire.
 
 ### Stored Procedures
 

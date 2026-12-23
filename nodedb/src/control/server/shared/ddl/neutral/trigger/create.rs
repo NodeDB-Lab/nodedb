@@ -14,6 +14,7 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
+use super::engine_support::check_trigger_target;
 
 /// Parsed `CREATE TRIGGER` request — fields extracted by the nodedb-sql parser.
 #[derive(Clone, Copy)]
@@ -97,6 +98,15 @@ pub async fn create_trigger(
         ));
     }
     let security_enum = parse_security(security)?;
+    check_trigger_target(
+        catalog,
+        database_id,
+        identity.tenant_id,
+        name,
+        collection,
+        timing_enum,
+        execution_mode_enum,
+    )?;
 
     if execution_mode_enum == TriggerExecutionMode::Sync {
         tracing::info!(
