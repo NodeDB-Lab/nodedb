@@ -54,3 +54,23 @@ fn aggregate_name_generation() {
     assert!(def.raw_tier().is_some());
     assert_eq!(def.downsample_tiers().len(), 1);
 }
+
+/// Only an enabled policy with AUTO_TIER routes reads to its tiers.
+#[test]
+fn a_disabled_policy_routes_no_tier() {
+    let policy = |enabled, auto_tier| RetentionPolicyDef {
+        database_id: 0,
+        tenant_id: 1,
+        name: "p".into(),
+        collection: "c".into(),
+        tiers: Vec::new(),
+        auto_tier,
+        enabled,
+        eval_interval_ms: RetentionPolicyDef::DEFAULT_EVAL_INTERVAL_MS,
+        owner: "admin".into(),
+        created_at: 0,
+    };
+    assert!(policy(true, true).routes_tiers());
+    assert!(!policy(false, true).routes_tiers());
+    assert!(!policy(true, false).routes_tiers());
+}

@@ -72,6 +72,12 @@ impl RetentionPolicyDef {
     /// Default evaluation interval: 1 hour.
     pub const DEFAULT_EVAL_INTERVAL_MS: u64 = 3_600_000;
 
+    /// Whether a read of the collection routes to the downsample tiers. A
+    /// disabled policy routes none.
+    pub fn routes_tiers(&self) -> bool {
+        self.enabled && self.auto_tier
+    }
+
     /// Get the raw tier (always tier 0).
     pub fn raw_tier(&self) -> Option<&TierDef> {
         self.tiers.first().filter(|t| t.is_raw())

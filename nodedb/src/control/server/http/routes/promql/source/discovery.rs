@@ -160,7 +160,7 @@ fn metric_shape(
             scope.identity.tenant_id.as_u64(),
             &stored.name,
         )
-        .filter(|policy| policy.auto_tier)
+        .filter(|policy| policy.routes_tiers())
         .map(|policy| crate::control::planner::auto_tier::tiering_plan(&policy));
     Ok(MetricCollection {
         name: stored.name.clone(),
