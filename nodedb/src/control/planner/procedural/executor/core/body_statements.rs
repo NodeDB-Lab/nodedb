@@ -7,6 +7,9 @@
 //! inside server-run bodies. Administrative DDL and DCL statements are refused
 //! with SQLSTATE `42501` (`RejectedAuthz`).
 
+use crate::control::sql_dispatch::leading::{
+    read_leading_word, skip_ws_and_comments, strip_publish_to_prefix,
+};
 use crate::types::TenantId;
 
 const ALLOWED_LEADING_KEYWORDS: &[&str] = &[
@@ -47,7 +50,7 @@ fn rejected(tenant_id: TenantId, keyword: &str) -> crate::Error {
 
 fn check_single_statement(stmt: &str, tenant_id: TenantId) -> crate::Result<()> {
     let after_leading = skip_ws_and_comments(stmt);
-    let Some((first, rest)) = read_leading_word(after_leading) else {
+    let Some((first, _)) = read_leading_word(after_leading) else {
         let preview: String = after_leading.chars().take(16).collect();
         return Err(rejected(tenant_id, &preview));
     };
@@ -59,16 +62,8 @@ fn check_single_statement(stmt: &str, tenant_id: TenantId) -> crate::Result<()> 
         return Ok(());
     }
 
-    if first.eq_ignore_ascii_case("PUBLISH") {
-        let after_publish = skip_ws_and_comments(rest);
-        if let Some((second, after_to)) = read_leading_word(after_publish)
-            && second.eq_ignore_ascii_case("TO")
-        {
-            let tail = skip_ws_and_comments(after_to);
-            if tail.is_empty() || tail.len() < after_to.len() {
-                return Ok(());
-            }
-        }
+    if strip_publish_to_prefix(stmt).is_some() {
+        return Ok(());
     }
 
     Err(rejected(tenant_id, &first.to_ascii_uppercase()))
@@ -76,54 +71,6 @@ fn check_single_statement(stmt: &str, tenant_id: TenantId) -> crate::Result<()> 
 
 fn has_only_whitespace_or_comments(s: &str) -> bool {
     skip_ws_and_comments(s).is_empty()
-}
-
-fn skip_ws_and_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(after) = s.strip_prefix("--") {
-            match after.find('\n') {
-                Some(nl) => s = &after[nl + 1..],
-                None => return "",
-            }
-            continue;
-        }
-        if s.starts_with("/*") {
-            let bytes = s.as_bytes();
-            let mut i = 2usize;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth != 0 {
-                // Keep unterminated block comments visible so callers refuse them
-                // cleanly instead of treating them as empty trailing whitespace.
-                return s;
-            }
-            s = &s[i..];
-            continue;
-        }
-        return s;
-    }
-}
-
-fn read_leading_word(s: &str) -> Option<(&str, &str)> {
-    let first = s.chars().next()?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return None;
-    }
-    let end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(s.len());
-    Some((&s[..end], &s[end..]))
 }
 
 fn split_top_level_statements(sql: &str) -> Vec<&str> {
