@@ -55,6 +55,7 @@ pub(in crate::data::executor) mod redo_image;
 mod response;
 #[cfg(test)]
 mod row_image_limit_tests;
+pub(in crate::data::executor) mod run_mode;
 mod segment_keks;
 mod state;
 pub(in crate::data::executor) mod state_types;

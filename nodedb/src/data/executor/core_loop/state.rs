@@ -494,8 +494,8 @@ pub struct CoreLoop {
     /// The keys an install holds and the tasks waiting for them. `None`
     /// while no install holds any.
     pub(in crate::data::executor) install_fence: Option<super::install_fence::InstallFence>,
-    /// True while executing `QueryOp::UnbudgetedScan` for coordinator-spilled inputs.
-    pub(in crate::data::executor) unbudgeted_scan: bool,
+    /// The modes of the plan running now.
+    pub(in crate::data::executor) run_mode: super::run_mode::RunMode,
     /// True while `replay_all_wal` is replaying WAL records at startup/restart.
     pub(in crate::data::executor) replaying_wal: bool,
 }

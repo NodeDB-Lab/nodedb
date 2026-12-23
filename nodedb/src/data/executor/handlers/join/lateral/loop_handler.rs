@@ -57,7 +57,7 @@ impl CoreLoop {
             "lateral loop"
         );
 
-        let outer_resp = self.execute_plan(p.task, p.outer_plan);
+        let outer_resp = self.run_inline_plan(p.task, p.outer_plan);
         if matches!(outer_resp.status, Status::Error) {
             return outer_resp;
         }

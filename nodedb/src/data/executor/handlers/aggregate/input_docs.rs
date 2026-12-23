@@ -24,7 +24,7 @@ impl CoreLoop {
         task: &ExecutionTask,
         sub_plan: &nodedb_physical::physical_plan::PhysicalPlan,
     ) -> Result<AggregateDocs, Box<Response>> {
-        let sub_response = self.execute_plan(task, sub_plan);
+        let sub_response = self.run_inline_plan(task, sub_plan);
         if sub_response.status == Status::Error {
             return Err(Box::new(sub_response));
         }

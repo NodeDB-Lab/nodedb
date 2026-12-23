@@ -218,3 +218,100 @@ async fn sum_min_max_on_empty_collection_return_one_null_row() {
         );
     }
 }
+
+async fn create_timeseries(server: &TestServer, name: &str, options: &str) {
+    server
+        .exec(&format!(
+            "CREATE COLLECTION {name} (ts BIGINT TIME_KEY, host TEXT, v INT) \
+             WITH (engine='timeseries'{options})"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("create {name}: {e}"));
+}
+
+async fn expect_rows(server: &TestServer, sql: &str, expected: &[&[&str]]) {
+    let rows = server
+        .query_rows(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(rows, expected, "{sql}");
+}
+
+/// Every scalar aggregate over an empty timeseries collection answers one
+/// identity row. `COUNT(*)` alone has its own metadata path, so each query
+/// here takes the grouped scan.
+#[tokio::test]
+async fn scalar_aggregates_on_empty_timeseries_return_one_identity_row() {
+    let srv = TestServer::start().await;
+    create_timeseries(&srv, "ts_empty", "").await;
+
+    expect_rows(
+        &srv,
+        "SELECT COUNT(*), SUM(v), AVG(v), MIN(v), MAX(v) FROM ts_empty",
+        &[&["0", "", "", "", ""]],
+    )
+    .await;
+    expect_rows(&srv, "SELECT SUM(v) FROM ts_empty", &[&[""]]).await;
+    expect_rows(&srv, "SELECT coalesce(SUM(v), 7) FROM ts_empty", &[&["7"]]).await;
+
+    srv.exec("BEGIN").await.unwrap();
+    expect_rows(&srv, "SELECT COUNT(*), SUM(v) FROM ts_empty", &[&["0", ""]]).await;
+    srv.exec("COMMIT").await.unwrap();
+}
+
+/// A WHERE clause that matches no row answers the same identity row.
+#[tokio::test]
+async fn scalar_aggregates_on_unmatched_timeseries_rows_return_one_identity_row() {
+    let srv = TestServer::start().await;
+    create_timeseries(&srv, "ts_unmatched", "").await;
+    srv.exec("INSERT INTO ts_unmatched (ts, host, v) VALUES (1000, 'a', 1)")
+        .await
+        .unwrap();
+
+    expect_rows(
+        &srv,
+        "SELECT COUNT(*) FROM ts_unmatched WHERE v > 100",
+        &[&["0"]],
+    )
+    .await;
+    expect_rows(
+        &srv,
+        "SELECT COUNT(*), MAX(v) FROM ts_unmatched WHERE host = 'none'",
+        &[&["0", ""]],
+    )
+    .await;
+}
+
+/// A bitemporal timeseries collection answers the identity row too.
+#[tokio::test]
+async fn scalar_aggregates_on_empty_bitemporal_timeseries_return_one_identity_row() {
+    let srv = TestServer::start().await;
+    create_timeseries(&srv, "ts_history", ", bitemporal=true").await;
+
+    expect_rows(
+        &srv,
+        "SELECT COUNT(*), SUM(v) FROM ts_history",
+        &[&["0", ""]],
+    )
+    .await;
+}
+
+/// A grouped or bucketed timeseries aggregate over no row has no group.
+#[tokio::test]
+async fn grouped_timeseries_aggregates_over_no_row_return_no_row() {
+    let srv = TestServer::start().await;
+    create_timeseries(&srv, "ts_grouped", "").await;
+
+    expect_rows(
+        &srv,
+        "SELECT host, COUNT(*) FROM ts_grouped GROUP BY host",
+        &[],
+    )
+    .await;
+    expect_rows(
+        &srv,
+        "SELECT time_bucket('1h', ts) AS b, COUNT(*) FROM ts_grouped GROUP BY b",
+        &[],
+    )
+    .await;
+}

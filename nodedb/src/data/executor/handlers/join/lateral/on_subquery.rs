@@ -189,7 +189,7 @@ impl CoreLoop {
     ) -> Result<OnSubqueryTests<'a>, Response> {
         let mut tests = OnSubqueryTests::default();
         for on in on_subqueries {
-            let resp = self.execute_plan(task, &on.plan);
+            let resp = self.run_inline_plan(task, &on.plan);
             if matches!(resp.status, Status::Error) {
                 return Err(resp);
             }

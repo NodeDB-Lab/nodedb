@@ -88,10 +88,10 @@ impl CoreLoop {
             ),
 
             QueryOp::UnbudgetedScan(inner) => {
-                let prev = self.unbudgeted_scan;
-                self.unbudgeted_scan = true;
+                let prev = self.run_mode.unbudgeted_scan;
+                self.run_mode.unbudgeted_scan = true;
                 let resp = self.execute_plan(task, inner);
-                self.unbudgeted_scan = prev;
+                self.run_mode.unbudgeted_scan = prev;
                 resp
             }
 
