@@ -15,7 +15,10 @@
 //!   cancels its own forward record with a keyed marker too, and keeps the
 //!   group parts that carry its rows, so it counts as applied;
 //! - no marker of the key withholds its events: a refusal that kept its
-//!   records publishes nothing.
+//!   records publishes nothing;
+//! - its `TransactionRedo` record was not cancelled. A crash in the middle of
+//!   a refusal leaves group records of a cancelled redo, and that write
+//!   publishes nothing.
 //!
 //! A chunked redo's marker names its entry in its stream reference. Its row
 //! changes stay in the stream's chunks, so the entry keeps the reference
@@ -32,7 +35,7 @@ use nodedb_wal::record::RecordType;
 use crate::event::cdc::position::{ChangePositionMarker, MarkerChanges};
 use crate::types::{DatabaseId, Lsn, TenantId, VShardId};
 use crate::wal::manager::WalFloorHolds;
-use crate::wal::{RedoRecord, RedoRowChange, RedoStreamRef};
+use crate::wal::{RedoRecord, RedoRowChange, RedoStreamRef, WriteGroupRecord};
 
 use super::store::{RecoveredChanges, UnjournaledEntries};
 
@@ -156,16 +159,7 @@ impl UnjournaledEntries {
                 MarkedTail::OfRedo => {
                     match redo_rows(records, &scan.redo_records, key, marked.lsn)? {
                         Some(rows) => rows,
-                        None => {
-                            tracing::warn!(
-                                marker_lsn = marked.lsn,
-                                apply_key = %format_args!("{key:#x}"),
-                                group_id = marked.marker.position.group_id,
-                                log_index = marked.marker.position.log_index,
-                                "unjournaled recovery skipped marker whose TransactionRedo record is absent from the WAL"
-                            );
-                            continue;
-                        }
+                        None => continue,
                     }
                 }
             };
@@ -200,8 +194,11 @@ impl UnjournaledEntries {
 
 /// The row changes the `TransactionRedo` record of proposal `key` names:
 /// the applied write whose marker at `marker_lsn` says its record holds
-/// them. Returns `None` when the WAL holds no matching `TransactionRedo`
-/// record after `marker_lsn`, so boot skips the entry instead of aborting.
+/// them. `None` when the write was refused (see [`redo_refused`]), so it
+/// publishes nothing.
+///
+/// A record that is absent with no refusal is an error: the WAL lost a
+/// record it made durable before the ones it still holds.
 fn redo_rows(
     records: &[WalRecord],
     redo_records: &HashMap<u64, usize>,
@@ -213,9 +210,49 @@ fn redo_rows(
         .and_then(|at| records.get(*at))
         .filter(|record| record.header.lsn > marker_lsn)
     else {
-        return Ok(None);
+        if redo_refused(records, key, marker_lsn)? {
+            return Ok(None);
+        }
+        return Err(crate::Error::Internal {
+            detail: format!(
+                "the change marker at lsn {marker_lsn} names its write's TransactionRedo \
+                 record, and the WAL holds no such record after it for proposal {key:#x}"
+            ),
+        });
     };
     Ok(Some(RedoRecord::from_bytes(&record.payload)?.row_changes))
+}
+
+/// Whether the WAL cancels the `TransactionRedo` record of proposal `key`
+/// appended after `marker_lsn`.
+///
+/// A refusal cancels the record first, then each group record that follows
+/// it. A crash between the two leaves a group record of the key. That record
+/// names the redo as its origin, and a `WriteAborted` record names the same
+/// LSN.
+fn redo_refused(records: &[WalRecord], key: u64, marker_lsn: u64) -> crate::Result<bool> {
+    let mut origins = HashSet::new();
+    let mut aborted = HashSet::new();
+    for record in records
+        .iter()
+        .filter(|record| record.header.lsn > marker_lsn)
+    {
+        match RecordType::from_raw(record.logical_record_type()) {
+            Some(RecordType::WriteGroup) if record.apply_key() == key => {
+                let group = WriteGroupRecord::from_bytes(&record.payload)?.group;
+                origins.insert(group.origin);
+            }
+            Some(RecordType::WriteAborted) => {
+                let abort = nodedb_wal::WriteAbortedPayload::from_bytes(&record.payload)
+                    .map_err(crate::Error::Wal)?;
+                aborted.insert(abort.aborted_lsn);
+            }
+            _ => {}
+        }
+    }
+    Ok(origins
+        .iter()
+        .any(|origin| *origin > marker_lsn && aborted.contains(origin)))
 }
 
 #[cfg(test)]
