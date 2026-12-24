@@ -15,11 +15,12 @@
 //! The engines key their tables by that same string.
 
 use nodedb_physical::physical_plan::meta::PassiveReadKeyId;
-use nodedb_types::{DatabaseId, QualifiedCollection, StorageKey, Surrogate, Value};
+use nodedb_types::{
+    DatabaseId, QualifiedCollection, StorageKey, Surrogate, SystemTimeScope, Value,
+};
 
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::engine::kv::current_ms;
 use crate::types::TenantId;
 
 impl CoreLoop {
@@ -28,7 +29,7 @@ impl CoreLoop {
     /// A passive participant reads document rows by surrogate and key-value
     /// rows by key. Every other key set names no row a passive read returns,
     /// so it is refused with `Unsupported`.
-    pub(super) fn read_passive_key(
+    pub(in crate::data::executor) fn read_passive_key(
         &self,
         database_id: u64,
         tenant_id: &TenantId,
@@ -66,19 +67,28 @@ impl CoreLoop {
                 })
                 .collect(),
             EngineKeySet::Kv { collection, keys } => {
-                let now_ms = current_ms();
-                keys.iter()
-                    .map(|key| {
-                        let stored = self
-                            .kv_engine
-                            .get(database_id, tid, collection, key, now_ms);
-                        let qualified = passive_collection(database_id, collection)?;
-                        Ok((
-                            PassiveReadKeyId::kv(qualified, key.clone()),
-                            stored_value(stored),
-                        ))
-                    })
-                    .collect()
+                let now_ms = self.kv_read_now_ms();
+                let mut out = Vec::with_capacity(keys.len() * 2);
+                for key in keys.iter() {
+                    let row = self.kv_engine.version_of_key(
+                        database_id,
+                        tid,
+                        collection,
+                        key,
+                        SystemTimeScope::Current,
+                        now_ms,
+                    );
+                    let qualified = passive_collection(database_id, collection)?;
+                    out.push((
+                        PassiveReadKeyId::kv(qualified.clone(), key.clone()),
+                        stored_value(row.as_ref().map(|r| r.value.clone())),
+                    ));
+                    out.push((
+                        PassiveReadKeyId::kv_expiry(qualified, key.clone()),
+                        stored_expiry(row.as_ref().map(|r| r.expire_at_ms)),
+                    ));
+                }
+                Ok(out)
             }
             EngineKeySet::Vector { collection, .. }
             | EngineKeySet::Edge { collection, .. }
@@ -108,6 +118,15 @@ fn passive_collection(
 fn stored_value(stored: Option<Vec<u8>>) -> Value {
     match stored {
         Some(bytes) => Value::Bytes(bytes),
+        None => Value::Null,
+    }
+}
+
+/// The expiry metadata a passive KV read reports: 8-byte little-endian
+/// `expire_at_ms` (`0` = persistent), or `Null` for an absent/expired row.
+fn stored_expiry(expire_at_ms: Option<u64>) -> Value {
+    match expire_at_ms {
+        Some(ms) => Value::Bytes(ms.to_le_bytes().to_vec()),
         None => Value::Null,
     }
 }

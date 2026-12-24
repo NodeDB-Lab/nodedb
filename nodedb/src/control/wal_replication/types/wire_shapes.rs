@@ -169,6 +169,8 @@ pub enum KvResolvedMutationWire {
         expire_at_ms: u64,
         surrogate: u32,
         precondition: Option<Vec<u8>>,
+        /// See `KvResolvedMutation::Put::expected_expire_at_ms`.
+        expected_expire_at_ms: Option<u64>,
     },
     /// Rewrite of an existing row that keeps its bound identity. See
     /// `KvResolvedMutation::Rewrite`.
@@ -185,6 +187,7 @@ pub enum KvResolvedMutationWire {
         collection: String,
         key: Vec<u8>,
         precondition: Option<Vec<u8>>,
+        expected_expire_at_ms: Option<u64>,
     },
     Expire {
         collection: String,

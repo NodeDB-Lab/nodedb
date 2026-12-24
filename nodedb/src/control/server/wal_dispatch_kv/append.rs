@@ -195,6 +195,7 @@ pub fn wal_append_kv_op(
             declared_columns,
             entries,
             entry_ttls_ms,
+            intent,
             surrogates,
             ..
         } => {
@@ -202,10 +203,22 @@ pub fn wal_append_kv_op(
                 check_kv_row(collection.as_str(), key, value)?;
             }
             let declared = declared_columns.columns(collection.as_str())?;
-            let (now_ms, entry_expire_at_ms) =
-                resolve_batch_expiry(entry_ttls_ms, entries.len(), now_override)?;
-            resolved_now_ms = now_ms;
             let normalized_ttls = KvOp::normalize_batch_ttls(entry_ttls_ms, entries.len());
+            let (now_ms, entry_expire_at_ms) = if matches!(
+                intent,
+                nodedb_physical::physical_plan::KvBatchIntent::CarryAbsoluteExpiry
+            ) {
+                (
+                    now_override,
+                    normalized_ttls
+                        .iter()
+                        .map(|&exp| (exp != 0).then_some(exp))
+                        .collect(),
+                )
+            } else {
+                resolve_batch_expiry(entry_ttls_ms, entries.len(), now_override)?
+            };
+            resolved_now_ms = now_ms;
             let raw: Vec<u32> = surrogates.iter().map(|s| s.as_u32()).collect();
             let entry = encode_kv_batch_put(
                 collection.as_str(),
@@ -470,6 +483,15 @@ pub fn wal_append_kv_op(
         | KvOp::SortedIndexTopK { .. }
         | KvOp::SortedIndexTxnRead { .. }
         | KvOp::MaterializeScan { .. } => None,
+    };
+    // Preserve a leader/Raft-supplied `now_override` on every durable KV op
+    // (including `KvOp::ResolvedWrite` and zero-TTL delta ops) so follower
+    // live apply evaluates expiry at the leader's instant instead of local wall
+    // clock.
+    let resolved_now_ms = if lsn.is_some() {
+        resolved_now_ms.or(now_override)
+    } else {
+        resolved_now_ms
     };
     Ok(KvAppendOutcome {
         lsn,

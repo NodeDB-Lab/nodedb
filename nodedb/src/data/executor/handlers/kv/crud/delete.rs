@@ -11,7 +11,6 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::returning_rows::KvStoredRow;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 
 impl CoreLoop {
     /// `rls_write_check` is the compiled RLS write policy. The row a delete
@@ -34,7 +33,7 @@ impl CoreLoop {
             rls_filters,
         } = params;
         debug!(core = self.core_id, %collection, count = keys.len(), "kv delete");
-        let now_ms = current_ms();
+        let now_ms = self.kv_ttl_now_ms(task);
 
         let gated = !matches!(
             rls_write_check.decision(),

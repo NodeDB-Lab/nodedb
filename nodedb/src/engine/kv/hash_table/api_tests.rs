@@ -63,13 +63,23 @@ fn set_expire_and_persist() {
     let mut t = make_table();
     t.put(b"k", b"v", NO_EXPIRY, Surrogate::new(1), 1);
 
-    assert!(t.set_expire(b"k", 5000, 1));
+    assert!(t.set_expire(b"k", 5000, 1000, 1));
     assert!(t.get(b"k", 4999).is_some());
     assert!(t.get(b"k", 5000).is_none());
 
-    // Reset expiry to force it to be visible again — need to re-put.
-    t.put(b"k", b"v", 10000, Surrogate::new(1), 1);
-    assert!(t.persist(b"k", 1));
+    // Expired key cannot be resurrected by set_expire or persist.
+    assert!(!t.set_expire(b"k", 9000, 5000, 2));
+    assert!(!t.persist(b"k", 5000, 3));
+    assert!(t.get(b"k", 5000).is_none());
+
+    // Replay helpers remain expiry-blind so crash recovery still replays
+    // committed PUT + PERSIST / PUT + EXPIRE after original TTL elapsed.
+    assert!(t.persist_for_replay(b"k", 4));
+    assert!(t.get(b"k", u64::MAX).is_some());
+
+    // Live persist works when now_ms < expire_at_ms.
+    t.put(b"k", b"v", 10000, Surrogate::new(1), 5);
+    assert!(t.persist(b"k", 9999, 6));
     assert!(t.get(b"k", u64::MAX).is_some()); // Never expires.
 }
 
@@ -326,4 +336,57 @@ fn put_migrating_from_rehash_source_keeps_displaced_neighbors_reachable() {
     assert_eq!(t.get(&keys[1], 0), Some(b"k1".as_slice()));
     assert!(t.delete(&keys[1], 5));
     assert_eq!(t.len(), 2);
+}
+
+#[test]
+fn ttl_entries_tracks_all_transitions_and_is_live_matches_expiry_boundary() {
+    let mut t = KvHashTable::new(8, 0.75, 2, 64);
+    assert!(!t.has_ttl_entries());
+    assert!(!t.is_live(b"a", 100));
+
+    // Insert persistent key -> still 0 ttl entries.
+    t.put(b"p", b"v", NO_EXPIRY, Surrogate::new(1), 1);
+    assert!(!t.has_ttl_entries());
+    assert!(t.is_live(b"p", 999_999));
+
+    // Insert timed key -> 1 ttl entry; exact boundary now == expire_at is expired.
+    t.put(b"a", b"v1", 500, Surrogate::new(2), 2);
+    assert!(t.has_ttl_entries());
+    assert!(t.is_live(b"a", 499));
+    assert!(!t.is_live(b"a", 500));
+
+    // Overwrite timed -> persistent decrements back to 0.
+    t.put(b"a", b"v2", NO_EXPIRY, Surrogate::new(2), 3);
+    assert!(!t.has_ttl_entries());
+
+    // set_expire arms TTL, persist clears it.
+    assert!(t.set_expire(b"a", 900, 100, 4));
+    assert!(t.has_ttl_entries());
+    assert!(t.persist(b"a", 100, 5));
+    assert!(!t.has_ttl_entries());
+
+    // restore_version rolling back a persistent overwrite restores prior TTL count.
+    t.put(b"b", b"v1", 800, Surrogate::new(3), 6);
+    t.put(b"b", b"v2", NO_EXPIRY, Surrogate::new(3), 7);
+    assert!(!t.has_ttl_entries());
+    t.restore_version(
+        b"b",
+        Some(super::super::restore::LiveVersion {
+            value: b"v1",
+            expire_at_ms: 800,
+            surrogate: Surrogate::new(3),
+            sys_from: 6,
+        }),
+    );
+    assert!(t.has_ttl_entries());
+
+    // reap_expired decrements back to 0.
+    assert!(t.reap_expired(b"b", 800, 8));
+    assert!(!t.has_ttl_entries());
+
+    // retire_all resets count to 0.
+    t.put(b"c", b"v", 1200, Surrogate::new(4), 9);
+    assert!(t.has_ttl_entries());
+    t.retire_all(10);
+    assert!(!t.has_ttl_entries());
 }

@@ -26,7 +26,8 @@ fn windowed_top_k_caps_preallocation_for_huge_k() {
         def: &def,
         tree: &tree,
     };
-    let res = windowed_top_k(&idx, u32::MAX, now_ms);
+    let bounds = def.window.bounds(now_ms);
+    let res = filtered_top_k(&idx, u32::MAX, bounds, None);
     assert_eq!(res.len(), 1);
     assert_eq!(res[0], (1, b"p1".to_vec()));
     assert!(res.capacity() <= 1024);

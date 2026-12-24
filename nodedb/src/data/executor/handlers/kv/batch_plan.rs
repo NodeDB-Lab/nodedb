@@ -69,9 +69,10 @@ pub(in crate::data::executor) fn plan_kv_batch<'a>(
         // An entry stores its body re-typed to the declared columns, the
         // body the point write stores. Borrowed when no value changes.
         let stored: Cow<'a, [u8]> = match intent {
-            KvBatchIntent::Put | KvBatchIntent::Upsert | KvBatchIntent::UpsertPreserve { .. } => {
-                coerce_kv_body(value, declared)?
-            }
+            KvBatchIntent::Put
+            | KvBatchIntent::Upsert
+            | KvBatchIntent::UpsertPreserve { .. }
+            | KvBatchIntent::CarryAbsoluteExpiry => coerce_kv_body(value, declared)?,
             KvBatchIntent::Insert => {
                 if prior.is_some() {
                     return Err(kv_duplicate_key(collection, key));

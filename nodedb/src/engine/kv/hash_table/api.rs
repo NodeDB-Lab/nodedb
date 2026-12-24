@@ -135,6 +135,7 @@ impl KvHashTable {
             }
             let new_size = entry.mem_size();
             self.entry_bytes = self.entry_bytes.saturating_sub(superseded.mem_size) + new_size;
+            self.adjust_ttl_count(superseded.expire_at_ms, expire_at_ms);
             return Some(self.end_version(key, superseded, stamp));
         }
 
@@ -163,6 +164,7 @@ impl KvHashTable {
             };
             self.entry_bytes =
                 self.entry_bytes.saturating_sub(superseded.mem_size) + new_entry.mem_size();
+            self.adjust_ttl_count(superseded.expire_at_ms, expire_at_ms);
             Self::robin_hood_insert(&mut self.slots, new_entry);
             return Some(self.end_version(key, superseded, stamp));
         }
@@ -186,6 +188,7 @@ impl KvHashTable {
             sys_from,
         };
         self.entry_bytes += entry.mem_size();
+        self.adjust_ttl_count(NO_EXPIRY, expire_at_ms);
         Self::robin_hood_insert(&mut self.slots, entry);
         self.len += 1;
 
@@ -234,10 +237,39 @@ impl KvHashTable {
         false
     }
 
-    /// Update the TTL of an existing key at system-time `ordinal`. Returns
-    /// true if the key was found. The version with the old expiry moves into
-    /// history.
-    pub fn set_expire(&mut self, key: &[u8], expire_at_ms: u64, ordinal: i64) -> bool {
+    /// Update the TTL of a live key at system-time `ordinal`. Returns `false`
+    /// without mutating state when the key is absent or already expired at
+    /// `now_ms`. The version with the old expiry moves into history.
+    pub fn set_expire(&mut self, key: &[u8], expire_at_ms: u64, now_ms: u64, ordinal: i64) -> bool {
+        self.set_expire_inner(key, expire_at_ms, Some(now_ms), ordinal)
+    }
+
+    /// Remove TTL from a live key (make it persistent) at system-time
+    /// `ordinal`. Returns `false` without mutating state when absent or
+    /// already expired at `now_ms`.
+    pub fn persist(&mut self, key: &[u8], now_ms: u64, ordinal: i64) -> bool {
+        self.set_expire(key, NO_EXPIRY, now_ms, ordinal)
+    }
+
+    /// Update the TTL of a stored key during WAL replay, ignoring replay-time
+    /// wall clock so committed `PUT + EXPIRE` / `PUT + PERSIST` sequences
+    /// recover even after the original TTL elapsed before restart.
+    pub fn set_expire_for_replay(&mut self, key: &[u8], expire_at_ms: u64, ordinal: i64) -> bool {
+        self.set_expire_inner(key, expire_at_ms, None, ordinal)
+    }
+
+    /// Remove TTL from a stored key during WAL replay (expiry-blind).
+    pub fn persist_for_replay(&mut self, key: &[u8], ordinal: i64) -> bool {
+        self.set_expire_for_replay(key, NO_EXPIRY, ordinal)
+    }
+
+    fn set_expire_inner(
+        &mut self,
+        key: &[u8],
+        expire_at_ms: u64,
+        live_at_ms: Option<u64>,
+        ordinal: i64,
+    ) -> bool {
         let h = hash_key(key);
         let (array, idx) = if let Some(idx) = Self::probe_find_index_static(&self.slots, h, key) {
             (SlotArray::Primary, idx)
@@ -251,6 +283,9 @@ impl KvHashTable {
         let Some(entry) = self.slot_ref(array, idx) else {
             return false;
         };
+        if live_at_ms.is_some_and(|now_ms| entry.is_expired(now_ms)) {
+            return false;
+        }
         let superseded = Superseded::of(entry, &self.overflow);
         let stamp = VersionStamp::of(ordinal, superseded.sys_from);
         if let Some(entry) = self.slot_mut(array, idx) {
@@ -259,14 +294,9 @@ impl KvHashTable {
                 entry.sys_from = at;
             }
         }
+        self.adjust_ttl_count(superseded.expire_at_ms, expire_at_ms);
         self.end_version(key, superseded, stamp);
         true
-    }
-
-    /// Remove TTL from a key (make it persistent) at system-time `ordinal`.
-    /// Returns true if found.
-    pub fn persist(&mut self, key: &[u8], ordinal: i64) -> bool {
-        self.set_expire(key, NO_EXPIRY, ordinal)
     }
 }
 

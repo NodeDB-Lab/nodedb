@@ -20,7 +20,7 @@ fn map_body(bal: i64) -> Vec<u8> {
 }
 
 #[test]
-fn field_set_and_transfers_clear_prior_staged_ttls_and_respect_rollback() {
+fn staged_field_set_clears_and_transfers_keep_ttls_and_respect_rollback() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
     let did = DatabaseId::DEFAULT.as_u64();
@@ -123,18 +123,11 @@ fn field_set_and_transfers_clear_prior_staged_ttls_and_respect_rollback() {
     let ck_c = (DatabaseId::DEFAULT, TenantId::new(TID), "c".to_string());
     let ck_d = (DatabaseId::DEFAULT, TenantId::new(TID), "dest".to_string());
     let overlay = core.txn_overlays.get(&txn_id).unwrap();
-    for (ck, k) in [
-        (&ck_c, b"k_fs".as_slice()),
-        (&ck_c, b"k_src"),
-        (&ck_c, b"k_dst"),
-        (&ck_d, b"k_item_dst"),
-    ] {
-        assert!(
-            matches!(
-                overlay.get_ttl_by_doc_id(ck, &kv_row_identity(k)).unwrap(),
-                Some(StagedTtl::ExpireAt(_))
-            ),
-            "prior ExpireAt on {k:?} must be preserved across FieldSet/Transfer/TransferItem"
+    for (ck, k) in [(&ck_c, b"k_fs".as_slice()), (&ck_c, b"k_item_src")] {
+        assert_eq!(
+            overlay.get_ttl_by_doc_id(ck, &kv_row_identity(k)).unwrap(),
+            Some(StagedTtl::Persist),
+            "prior ExpireAt on {k:?} must be cleared to Persist"
         );
     }
     assert_eq!(
@@ -143,6 +136,24 @@ fn field_set_and_transfers_clear_prior_staged_ttls_and_respect_rollback() {
             .unwrap(),
         Some(StagedTtl::Persist),
         "tombstoned k_item_src must clear prior ExpireAt to Persist"
+    );
+
+    // A balance transfer keeps each row's own expiry.
+    for k in [b"k_src".as_slice(), b"k_dst"] {
+        assert_eq!(
+            overlay
+                .get_ttl_by_doc_id(&ck_c, &kv_row_identity(k))
+                .unwrap(),
+            Some(StagedTtl::ExpireAt(now + 60_000))
+        );
+    }
+
+    // The moved row holds the source row's staged expiry.
+    assert_eq!(
+        overlay
+            .get_ttl_by_doc_id(&ck_d, &kv_row_identity(b"k_item_dst"))
+            .unwrap(),
+        Some(StagedTtl::ExpireAt(now + 60_000))
     );
 
     // Rollback to savepoint restores ExpireAt on all 5 keys.
@@ -184,13 +195,141 @@ fn field_set_and_transfers_clear_prior_staged_ttls_and_respect_rollback() {
     commit_plans.extend(write_plans);
     let resp = core.commit_plans_for_test(&task, TID, &commit_plans, 91);
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
-    for (c_name, k) in [
-        ("c", b"k_fs".as_slice()),
-        ("c", b"k_src"),
-        ("c", b"k_dst"),
-        ("dest", b"k_item_dst"),
-    ] {
-        let meta = core.kv_engine.get_ttl_meta(did, TID, c_name, k).unwrap();
-        assert!(meta.has_ttl, "committed key {k:?} must keep its TTL");
+    let cleared = core.kv_engine.get_ttl_meta(did, TID, "c", b"k_fs").unwrap();
+    assert!(!cleared.has_ttl, "a field update clears the expiry");
+    for k in [b"k_src".as_slice(), b"k_dst"] {
+        let meta = core.kv_engine.get_ttl_meta(did, TID, "c", k).unwrap();
+        assert!(meta.has_ttl, "a transferred balance keeps its expiry");
     }
+    let moved = core
+        .kv_engine
+        .get_ttl_meta(did, TID, "dest", b"k_item_dst")
+        .unwrap();
+    assert!(moved.has_ttl, "the moved row keeps the source expiry");
+}
+
+#[test]
+fn staged_transfer_item_refuses_a_protected_destination_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let owned_by = |owner: &str| {
+        nodedb_types::json_to_msgpack(&serde_json::json!({ "owner": owner })).expect("encode row")
+    };
+    let bob_only = RlsWriteCheck::Predicate(
+        zerompk::to_msgpack_vec(&vec![crate::bridge::scan_filter::ScanFilter {
+            field: "owner".into(),
+            op: crate::bridge::scan_filter::FilterOp::Eq,
+            value: nodedb_types::Value::String("bob".into()),
+            clauses: Vec::new(),
+            expr: None,
+        }])
+        .expect("encode rls filter"),
+    );
+    for (collection, key, owner, surrogate) in [
+        ("c", b"item".as_slice(), "bob", 1),
+        ("dest", b"held".as_slice(), "alice", 2),
+    ] {
+        core.kv_engine
+            .put(KvPutParams {
+                database_id: DatabaseId::DEFAULT.as_u64(),
+                tenant_id: TID,
+                collection,
+                key,
+                value: &owned_by(owner),
+                ttl_ms: 0,
+                now_ms: current_ms(),
+                surrogate: Surrogate::new(surrogate),
+            })
+            .expect("seed kv");
+    }
+
+    let op = KvOp::TransferItem {
+        source_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+        dest_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "dest"),
+        declared_columns: KvDeclaredColumns::none(),
+        item_key: b"item".to_vec(),
+        dest_key: b"held".to_vec(),
+        surrogate: Surrogate::new(2),
+        source_rls_write_check: bob_only.clone(),
+        dest_rls_write_check: bob_only,
+    };
+    let resp = core.execute_stage_kv(&make_default_task(), TID, TxnId::new(31), &op);
+    assert_eq!(resp.status, Status::Error);
+}
+
+#[test]
+fn staged_transfer_item_gives_the_destination_the_source_expiry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let did = DatabaseId::DEFAULT.as_u64();
+    let now = current_ms();
+    core.epoch_system_ms = Some(now as i64);
+    for (collection, key, ttl_ms, surrogate) in [
+        ("c", b"timed".as_slice(), 60_000u64, 1u32),
+        ("c", b"permanent", 0, 2),
+        ("dest", b"over_timed", 90_000, 3),
+    ] {
+        core.kv_engine
+            .put(KvPutParams {
+                database_id: did,
+                tenant_id: TID,
+                collection,
+                key,
+                value: &map_body(1),
+                ttl_ms,
+                now_ms: now,
+                surrogate: Surrogate::new(surrogate),
+            })
+            .expect("seed kv");
+    }
+
+    let txn_id = TxnId::new(41);
+    let savepoint = core
+        .txn_overlays
+        .get(&txn_id)
+        .map_or(0, |overlay| overlay.journal_len());
+    for (item, dest, surrogate) in [
+        (b"timed".as_slice(), b"moved".as_slice(), 4u32),
+        (b"permanent", b"over_timed", 3),
+    ] {
+        let op = KvOp::TransferItem {
+            source_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+            dest_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "dest"),
+            declared_columns: KvDeclaredColumns::none(),
+            item_key: item.to_vec(),
+            dest_key: dest.to_vec(),
+            surrogate: Surrogate::new(surrogate),
+            source_rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            dest_rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        };
+        let resp = core.execute_stage_kv(&make_default_task(), TID, txn_id, &op);
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+    }
+
+    let coll_key = (DatabaseId::DEFAULT, TenantId::new(TID), "dest".to_string());
+    let overlay = core.txn_overlays.get(&txn_id).expect("overlay");
+    assert_eq!(
+        overlay
+            .get_ttl_by_doc_id(&coll_key, &kv_row_identity(b"moved"))
+            .expect("ttl"),
+        Some(StagedTtl::ExpireAt(now + 60_000))
+    );
+    assert_eq!(
+        overlay
+            .get_ttl_by_doc_id(&coll_key, &kv_row_identity(b"over_timed"))
+            .expect("ttl"),
+        None
+    );
+
+    // The savepoint rewind drops the carried expiry with the move.
+    core.txn_overlay_mut(txn_id)
+        .rollback_to(savepoint)
+        .expect("rollback");
+    let overlay = core.txn_overlays.get(&txn_id).expect("overlay");
+    assert_eq!(
+        overlay
+            .get_ttl_by_doc_id(&coll_key, &kv_row_identity(b"moved"))
+            .expect("ttl"),
+        None
+    );
 }

@@ -102,6 +102,24 @@ impl CoreLoop {
         Ok(())
     }
 
+    /// Whether `txn_id` holds a staged KV `ExpireAt` for `(coll_key, doc_id)`
+    /// that has already elapsed at `self.kv_read_now_ms()`.
+    pub(super) fn stage_kv_ttl_expired(
+        &self,
+        txn_id: TxnId,
+        coll_key: &(DatabaseId, TenantId, String),
+        doc_id: &nodedb_types::RowIdentity,
+    ) -> crate::Result<bool> {
+        let Some(overlay) = self.txn_overlays.get(&txn_id) else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            overlay.get_ttl_by_doc_id(coll_key, doc_id)?,
+            Some(crate::data::executor::handlers::transaction::overlay::StagedTtl::ExpireAt(t))
+                if t <= self.kv_read_now_ms()
+        ))
+    }
+
     /// Resolve the current KV body for `key` under BASE ∪ OVERLAY without
     /// allocating an overlay slot.
     pub(super) fn kv_resolve_current_by_id(
@@ -111,6 +129,9 @@ impl CoreLoop {
         key: &[u8],
     ) -> crate::Result<Option<Vec<u8>>> {
         let doc_id = kv_row_identity(key);
+        if self.stage_kv_ttl_expired(txn_id, coll_key, &doc_id)? {
+            return Ok(None);
+        }
         let staged = match self.txn_overlays.get(&txn_id) {
             Some(o) => o
                 .get_by_doc_id(coll_key, &doc_id)?
@@ -145,6 +166,9 @@ impl CoreLoop {
         key: &[u8],
     ) -> crate::Result<Option<(Surrogate, Option<u32>)>> {
         let doc_id = kv_row_identity(key);
+        if self.stage_kv_ttl_expired(txn_id, coll_key, &doc_id)? {
+            return Ok(None);
+        }
         let base_visible;
         let mut existing_slot = None;
         let staged = match self.txn_overlays.get(&txn_id) {

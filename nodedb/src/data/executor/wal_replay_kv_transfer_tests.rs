@@ -373,3 +373,90 @@ fn kv_transfer_item_replay_carries_source_ttl_onto_new_destination() {
         "TRANSFER_ITEM must carry the moved item's TTL to the destination on replay"
     );
 }
+
+#[test]
+fn kv_transfer_item_replay_gives_the_destination_the_source_expiry() {
+    let did = DatabaseId::DEFAULT.as_u64();
+    let later = crate::engine::kv::current_ms() + 600_000;
+    let transfer_item = PhysicalPlan::Kv(KvOp::TransferItem {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+        source_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "inventory"),
+        dest_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "trades"),
+        item_key: b"sword_1".to_vec(),
+        dest_key: b"sword_1_moved".to_vec(),
+        surrogate: Surrogate::new(7),
+        source_rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+        dest_rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+    });
+    let records = append_via_autocommit(&[transfer_item]);
+
+    let mut h = make_core();
+    h.core
+        .kv_engine
+        .put_with_absolute_expiry(
+            crate::engine::kv::KvPutParams {
+                database_id: did,
+                tenant_id: TID,
+                collection: "inventory",
+                key: b"sword_1",
+                value: &kv_doc("power", 5.0),
+                ttl_ms: 0,
+                now_ms: 1_000,
+                surrogate: Surrogate::new(1),
+            },
+            later,
+        )
+        .expect("seed item");
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    assert_eq!(
+        h.core
+            .kv_engine
+            .stored_expiry_ms(did, TID, "trades", b"sword_1_moved"),
+        later
+    );
+}
+
+#[test]
+fn kv_transfer_replay_keeps_each_rows_expiry() {
+    let put = |key: &[u8], surrogate: u32| {
+        PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "accounts"),
+            key: key.to_vec(),
+            value: kv_doc("balance", 100.0),
+            ttl_ms: 3_600_000,
+            surrogate: Surrogate::new(surrogate),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+            provenance: None,
+        })
+    };
+    let transfer = PhysicalPlan::Kv(KvOp::Transfer {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "accounts"),
+        source_key: b"alice".to_vec(),
+        dest_key: b"bob".to_vec(),
+        field: "balance".into(),
+        amount: TransferAmount::Float(30.0),
+        debit_surrogate: Surrogate::new(1),
+        credit_surrogate: Surrogate::new(2),
+        rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+    });
+    let records = append_via_autocommit(&[put(b"alice", 1), put(b"bob", 2), transfer]);
+
+    let mut h = make_core();
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    for key in [b"alice".as_slice(), b"bob"] {
+        let expiry =
+            h.core
+                .kv_engine
+                .stored_expiry_ms(DatabaseId::DEFAULT.as_u64(), TID, "accounts", key);
+        assert_ne!(
+            expiry, 0,
+            "replayed transfer must keep the expiry of {key:?}"
+        );
+    }
+}

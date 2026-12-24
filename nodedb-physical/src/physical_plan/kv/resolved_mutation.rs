@@ -45,6 +45,9 @@ pub enum KvResolvedMutation {
         expire_at_ms: u64,
         surrogate: Surrogate,
         precondition: Option<Vec<u8>>,
+        /// The absolute expiry the stored row must still hold, `0` for none.
+        /// `None` leaves the expiry out of the drift check.
+        expected_expire_at_ms: Option<u64>,
     },
     /// Replace the value of the row `key` already holds, keeping its bound
     /// identity. The row must be present and hold exactly `precondition`. A
@@ -65,6 +68,8 @@ pub enum KvResolvedMutation {
         collection: QualifiedCollection,
         key: Vec<u8>,
         precondition: Option<Vec<u8>>,
+        /// See `Put::expected_expire_at_ms`.
+        expected_expire_at_ms: Option<u64>,
     },
     /// Install a TTL on `key`, leaving its body untouched.
     Expire {
@@ -118,6 +123,42 @@ impl KvResolvedMutation {
             | KvResolvedMutation::Persist { key, .. }
             | KvResolvedMutation::Reap { key, .. } => key.as_slice(),
         }
+    }
+
+    /// The absolute expiry the stored row must hold before this mutation
+    /// applies, `None` when the mutation does not check it.
+    pub fn expected_expire_at_ms(&self) -> Option<u64> {
+        match self {
+            KvResolvedMutation::Put {
+                expected_expire_at_ms,
+                ..
+            }
+            | KvResolvedMutation::Delete {
+                expected_expire_at_ms,
+                ..
+            } => *expected_expire_at_ms,
+            KvResolvedMutation::Rewrite { .. }
+            | KvResolvedMutation::Expire { .. }
+            | KvResolvedMutation::Persist { .. }
+            | KvResolvedMutation::Reap { .. } => None,
+        }
+    }
+
+    /// The same mutation, also drifting when the stored expiry is no longer
+    /// `expire_at_ms`. Only a `Put` or a `Delete` carries the check.
+    pub fn expecting_expiry(mut self, expire_at_ms: Option<u64>) -> Self {
+        if let KvResolvedMutation::Put {
+            expected_expire_at_ms,
+            ..
+        }
+        | KvResolvedMutation::Delete {
+            expected_expire_at_ms,
+            ..
+        } = &mut self
+        {
+            *expected_expire_at_ms = expire_at_ms;
+        }
+        self
     }
 
     /// The state this mutation requires the key to be in before it applies.

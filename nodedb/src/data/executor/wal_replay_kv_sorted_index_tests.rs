@@ -332,3 +332,62 @@ fn tombstoned_collection_prevents_sorted_index_registration_on_replay() {
          which is exactly why the drop arm needs no tombstone gate of its own"
     );
 }
+
+/// A replayed registration backfills the rows live at the record's instant,
+/// not at the replay clock.
+#[test]
+fn replayed_registration_backfills_at_the_record_instant() {
+    const WRITTEN_MS: u64 = 1_000_000;
+    let did = DatabaseId::DEFAULT.as_u64();
+    let record = zerompk::to_msgpack_vec(&(
+        "kv_register_sorted_index",
+        "scores",
+        "lb",
+        vec![("score".to_string(), "DESC".to_string())],
+        "id",
+        "none",
+        "",
+        0u64,
+        0u64,
+    ))
+    .expect("encode register record");
+    let dir = tempfile::tempdir().expect("wal tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+    wal.appender(crate::wal::manager::NO_APPLY_KEY)
+        .with_event_source(crate::event::EventSource::User)
+        .with_system_ordinal(Some((WRITTEN_MS + 100) as i64 * nodedb_types::NANOS_PER_MS))
+        .append_put(
+            TenantId::new(TID),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &record,
+        )
+        .expect("append record");
+    wal.sync().expect("wal sync");
+    let records = wal.replay().expect("wal replay read");
+
+    let mut h = make_core();
+    let body = nodedb_types::json_to_msgpack(&serde_json::json!({ "id": "p1", "score": 10 }))
+        .expect("encode row");
+    h.core
+        .kv_engine
+        .put(crate::engine::kv::KvPutParams {
+            database_id: did,
+            tenant_id: TID,
+            collection: "scores",
+            key: b"p1",
+            value: &body,
+            ttl_ms: 500,
+            now_ms: WRITTEN_MS,
+            surrogate: Surrogate::new(1),
+        })
+        .expect("seed row");
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    assert_eq!(
+        h.core
+            .kv_engine
+            .sorted_index_count(did, TID, "lb", WRITTEN_MS + 100),
+        Some(1)
+    );
+}

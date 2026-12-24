@@ -19,7 +19,6 @@ use crate::data::executor::handlers::kv::field::KvFieldSetArgs;
 use crate::data::executor::handlers::kv::ttl::KvTtlTarget;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 
 impl CoreLoop {
     /// Resolve `INSERT ... ON CONFLICT (key) DO UPDATE SET ...`. Mirrors
@@ -123,7 +122,7 @@ impl CoreLoop {
             returning,
             rls_filters,
         } = params;
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
         let mut pre_images: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(keys.len());
         for key in keys {
             let Some(body) = self.kv_resolve_read(did, tid, collection, key, now_ms) else {
@@ -178,8 +177,11 @@ impl CoreLoop {
 
     /// Resolve `PERSIST`. See [`CoreLoop::resolve_kv_expire`] — same image,
     /// and the same clock `execute_kv_persist` reads for its policy check.
-    pub(super) fn resolve_kv_persist(&self, target: KvTtlTarget<'_>) -> ResolveResult {
-        let precondition = self.resolve_kv_ttl_precondition(&target, current_ms())?;
+    pub(in crate::data::executor) fn resolve_kv_persist(
+        &self,
+        target: KvTtlTarget<'_>,
+    ) -> ResolveResult {
+        let precondition = self.resolve_kv_ttl_precondition(&target, self.kv_read_now_ms())?;
         Ok(one(
             KvResolvedMutation::Persist {
                 collection: qualified(DatabaseId::new(target.did), target.collection)?,

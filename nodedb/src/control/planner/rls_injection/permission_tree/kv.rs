@@ -271,6 +271,7 @@ pub(super) fn apply_kv(ctx: &PermCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
                         collection,
                         key,
                         precondition,
+                        ..
                     } => {
                         if let Some(pre) = precondition.as_deref() {
                             ctx.admit_write_msgpack_image(

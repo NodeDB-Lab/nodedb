@@ -68,7 +68,9 @@ impl CoreLoop {
             }
             // Every document row the WAL names, standalone and redo alike.
             RedoArm::Document => self.replay_document_redo(ordered, ops, num_cores, tombstones),
-            RedoArm::Kv => self.replay_kv_wal(ordered, num_cores, tombstones),
+            RedoArm::Kv => {
+                self.replay_kv_wal_with_origins(ordered, num_cores, tombstones, grouped_origins)
+            }
             RedoArm::Timeseries => self.replay_timeseries_wal_with_origins(
                 ordered,
                 ops,

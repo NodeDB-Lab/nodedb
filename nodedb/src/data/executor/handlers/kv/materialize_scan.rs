@@ -14,7 +14,6 @@ use nodedb_types::SystemTimeScope;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 use crate::engine::kv::{KvScanParams, KvVersionedScan};
 use crate::types::KvVersionStamp;
 
@@ -60,7 +59,7 @@ impl CoreLoop {
             Err(resp) => return resp,
         };
 
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
         let stamped = |row: crate::engine::kv::KvVersionRow| -> KvStampedRow {
             let stamp = KvVersionStamp {
                 sys_from: row.sys_from,

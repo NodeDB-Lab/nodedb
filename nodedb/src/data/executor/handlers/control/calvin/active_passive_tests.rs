@@ -67,8 +67,87 @@ fn calvin_execute_passive_reads_stored_kv_bytes_and_votes_commit() {
         Some(&Value::Bytes(b"stored-bytes".to_vec()))
     );
     assert_eq!(
-        reads.get(&PassiveReadKeyId::kv(collection, b"bob:sword".to_vec())),
+        reads.get(&PassiveReadKeyId::kv_expiry(
+            collection.clone(),
+            b"alice:sword".to_vec()
+        )),
+        Some(&Value::Bytes(0u64.to_le_bytes().to_vec()))
+    );
+    assert_eq!(
+        reads.get(&PassiveReadKeyId::kv(
+            collection.clone(),
+            b"bob:sword".to_vec()
+        )),
         Some(&Value::Null)
+    );
+    assert_eq!(
+        reads.get(&PassiveReadKeyId::kv_expiry(
+            collection,
+            b"bob:sword".to_vec()
+        )),
+        Some(&Value::Null)
+    );
+}
+
+/// A concurrent TTL change (`EXPIRE` / `PERSIST`) with unchanged value bytes
+/// changes the passive `KvExpiry` read so Calvin detects prediction drift.
+#[test]
+fn calvin_execute_passive_reports_changed_kv_expiry_when_value_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let t0 = 5_000_000u64;
+    core.epoch_system_ms = Some(t0 as i64);
+    core.kv_engine
+        .put(crate::engine::kv::KvPutParams {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            tenant_id: 1,
+            collection: "items",
+            key: b"k1",
+            value: b"same-value",
+            ttl_ms: 10_000,
+            now_ms: t0,
+            surrogate: Surrogate::new(7),
+        })
+        .expect("seed timed row");
+
+    let task = make_task();
+    let resp1 = core.execute_calvin_execute_passive(
+        &task,
+        1,
+        0,
+        &TenantId::new(1),
+        &[kv_keys("items", &[b"k1"])],
+    );
+    let collection =
+        nodedb_types::QualifiedCollection::from_stored(DatabaseId::DEFAULT, "items".to_owned())
+            .unwrap();
+    let reads1: BTreeMap<PassiveReadKeyId, Value> = decode_reads(&resp1).into_iter().collect();
+    let exp_key = PassiveReadKeyId::kv_expiry(collection.clone(), b"k1".to_vec());
+    assert_eq!(
+        reads1.get(&exp_key),
+        Some(&Value::Bytes((t0 + 10_000).to_le_bytes().to_vec()))
+    );
+
+    // Concurrent EXPIRE updates TTL without touching value bytes.
+    assert!(
+        core.kv_engine
+            .expire(DatabaseId::DEFAULT.as_u64(), 1, "items", b"k1", 30_000, t0)
+    );
+    let resp2 = core.execute_calvin_execute_passive(
+        &task,
+        1,
+        0,
+        &TenantId::new(1),
+        &[kv_keys("items", &[b"k1"])],
+    );
+    let reads2: BTreeMap<PassiveReadKeyId, Value> = decode_reads(&resp2).into_iter().collect();
+    assert_eq!(
+        reads2.get(&PassiveReadKeyId::kv(collection, b"k1".to_vec())),
+        Some(&Value::Bytes(b"same-value".to_vec()))
+    );
+    assert_eq!(
+        reads2.get(&exp_key),
+        Some(&Value::Bytes((t0 + 30_000).to_le_bytes().to_vec()))
     );
 }
 

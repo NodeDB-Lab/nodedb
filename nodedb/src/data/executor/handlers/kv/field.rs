@@ -11,7 +11,6 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 
 /// Arguments for [`CoreLoop::execute_kv_field_get`].
 ///
@@ -58,7 +57,7 @@ impl CoreLoop {
             system_time,
         } = args;
         debug!(core = self.core_id, %collection, field_count = fields.len(), "kv field get");
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
 
         // Read-your-own-writes: consult this transaction's staging overlay
         // before falling back to base storage (see `execute_kv_batch_get`).

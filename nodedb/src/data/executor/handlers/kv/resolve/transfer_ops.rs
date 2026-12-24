@@ -84,34 +84,42 @@ impl CoreLoop {
         self.check_kv_constraints(did, tid, collection, &computed.new_source, source_key)?;
         self.check_kv_constraints(did, tid, collection, &computed.new_dest, dest_key)?;
 
-        let source_expire_at_ms =
-            self.kv_resolve_preserved_expiry(did, tid, collection, source_key, now_ms);
-        let dest_expire_at_ms =
-            self.kv_resolve_preserved_expiry(did, tid, collection, dest_key, now_ms);
+        // Each row keeps its own live expiry, and either one changing before
+        // the apply is drift. A destination with no live row gets none.
+        let source_expiry = self
+            .kv_engine
+            .stored_expiry_ms(did, tid, collection, source_key);
+        let dest_expiry = dest_bytes.as_ref().map(|_| {
+            self.kv_engine
+                .stored_expiry_ms(did, tid, collection, dest_key)
+        });
         let debit = put_mutation(
             DatabaseId::new(did),
             ResolvedPut {
                 collection,
                 key: source_key,
                 value: computed.new_source,
-                ttl_ms: 0,
-                expire_at_ms: source_expire_at_ms,
+                ttl_ms: u64::from(source_expiry > 0),
+                expire_at_ms: source_expiry,
                 surrogate: debit_surrogate,
                 precondition: Some(source_bytes),
             },
-        )?;
+        )?
+        .expecting_expiry(Some(source_expiry));
+        let credit_expiry = dest_expiry.unwrap_or(0);
         let credit = put_mutation(
             DatabaseId::new(did),
             ResolvedPut {
                 collection,
                 key: dest_key,
                 value: computed.new_dest,
-                ttl_ms: 0,
-                expire_at_ms: dest_expire_at_ms,
+                ttl_ms: u64::from(credit_expiry > 0),
+                expire_at_ms: credit_expiry,
                 surrogate: credit_surrogate,
                 precondition: dest_bytes,
             },
-        )?;
+        )?
+        .expecting_expiry(dest_expiry);
         let mutations = if source_key <= dest_key {
             vec![debit, credit]
         } else {
@@ -163,6 +171,11 @@ impl CoreLoop {
         else {
             return Err(ErrorCode::NotFound);
         };
+        // The moved row keeps the source row's absolute expiry. The mutation
+        // carries it, so no replica derives it.
+        let expire_at_ms = self
+            .kv_engine
+            .stored_expiry_ms(did, tid, source_collection, item_key);
         // The row arriving at the destination meets the destination's
         // declared numeric columns.
         let dest_data = fit_kv_image(&item_data, declared)?.unwrap_or_else(|| item_data.clone());
@@ -182,14 +195,26 @@ impl CoreLoop {
             tid,
             dest_collection,
         )?;
+        // The apply overwrites whatever the destination holds. That row is
+        // decided against the destination's policy, and pinned as the drift
+        // precondition of the put.
+        let dest_existing = self.kv_resolve_read(did, tid, dest_collection, dest_key, now_ms);
+        if let Some(prior) = dest_existing.as_deref() {
+            self.admit_kv_image(
+                dest_rls_write_check,
+                prior,
+                dest_key,
+                did,
+                tid,
+                dest_collection,
+            )?;
+        }
         self.check_kv_constraints(did, tid, dest_collection, &dest_data, dest_key)?;
 
-        // The destination is read to pin its drift precondition. It takes the
-        // moved item's expiry.
-        let dest_existing = self.kv_resolve_read(did, tid, dest_collection, dest_key, now_ms);
-        let dest_expire_at_ms =
-            self.kv_resolve_preserved_expiry(did, tid, source_collection, item_key, now_ms);
-
+        let dest_expiry = dest_existing.as_ref().map(|_| {
+            self.kv_engine
+                .stored_expiry_ms(did, tid, dest_collection, dest_key)
+        });
         let response_payload = response_codec::encode_json_as_msgpack(&serde_json::json!({
             "item_key": String::from_utf8_lossy(item_key),
             "dest_key": String::from_utf8_lossy(dest_key),
@@ -204,19 +229,21 @@ impl CoreLoop {
                     source_collection,
                     item_key,
                     Some(item_data),
-                )?,
+                )?
+                .expecting_expiry(Some(expire_at_ms)),
                 put_mutation(
                     DatabaseId::new(did),
                     ResolvedPut {
                         collection: dest_collection,
                         key: dest_key,
                         value: dest_data,
-                        ttl_ms: 0,
-                        expire_at_ms: dest_expire_at_ms,
+                        ttl_ms: u64::from(expire_at_ms > 0),
+                        expire_at_ms,
                         surrogate,
                         precondition: dest_existing,
                     },
-                )?,
+                )?
+                .expecting_expiry(dest_expiry),
             ],
             response_payload,
         })

@@ -160,7 +160,8 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
                 | KvBatchIntent::UpsertPreserve { .. }
                 | KvBatchIntent::Insert
                 | KvBatchIntent::InsertIfAbsent
-                | KvBatchIntent::UpdateIfPresent,
+                | KvBatchIntent::UpdateIfPresent
+                | KvBatchIntent::CarryAbsoluteExpiry,
             rls_filters,
             rls_write_check,
             ..

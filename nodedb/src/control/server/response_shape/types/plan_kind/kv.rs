@@ -40,7 +40,9 @@ fn classify_kv(op: &KvOp) -> (PlanKind, Option<&'static str>) {
             ..
         } => {
             let verb = match intent {
-                KvBatchIntent::Upsert | KvBatchIntent::UpsertPreserve { .. } => "UPSERT",
+                KvBatchIntent::Upsert
+                | KvBatchIntent::UpsertPreserve { .. }
+                | KvBatchIntent::CarryAbsoluteExpiry => "UPSERT",
                 KvBatchIntent::UpdateIfPresent => "UPDATE",
                 KvBatchIntent::Put
                 | KvBatchIntent::Insert
@@ -65,7 +67,9 @@ fn classify_kv(op: &KvOp) -> (PlanKind, Option<&'static str>) {
         // The SQL `UPSERT` statement, tagged like `DocumentOp::Upsert`.
         KvOp::Put { .. }
         | KvOp::BatchPut {
-            intent: KvBatchIntent::Upsert | KvBatchIntent::UpsertPreserve { .. },
+            intent: KvBatchIntent::Upsert
+                | KvBatchIntent::UpsertPreserve { .. }
+                | KvBatchIntent::CarryAbsoluteExpiry,
             ..
         } => (PlanKind::DmlResult("UPSERT"), None),
 

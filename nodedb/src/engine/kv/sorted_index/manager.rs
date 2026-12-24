@@ -308,7 +308,7 @@ impl SortedIndexManager {
         Some(self.get_index(database_id, tenant_id, index_name)?.def())
     }
 
-    fn get_index(
+    pub(in crate::engine::kv) fn get_index(
         &self,
         database_id: u64,
         tenant_id: u64,

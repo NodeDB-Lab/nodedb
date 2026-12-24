@@ -89,6 +89,7 @@ fn a_reap_only_write_raises_no_mark() {
         expire_at_ms: 0,
         surrogate: Surrogate::new(1),
         precondition: None,
+        expected_expire_at_ms: None,
     };
     assert!(plan_writes_user_data(&write(vec![reap, put])));
 }

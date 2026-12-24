@@ -13,7 +13,6 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 use crate::engine::kv::{AtomicError, Incremented};
 
 /// Shared identity context for a single-key KV atomic operation
@@ -222,7 +221,7 @@ impl CoreLoop {
             );
         }
 
-        let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);
+        let now_ms = self.kv_ttl_now_ms(task);
         // Same engine-internal compute-and-persist as `Incr` — see there.
         let crs = self.crs_context();
         let spec = self.kv_check_spec(did, tid, collection);
@@ -294,7 +293,7 @@ impl CoreLoop {
             );
         }
 
-        let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);
+        let now_ms = self.kv_ttl_now_ms(task);
         // A swap into a typed row stores the row with one column replaced, not
         // `new_value` itself, so the declared rule and the policy apply to the
         // image the engine computes — see `Incr`.
@@ -382,7 +381,7 @@ impl CoreLoop {
             );
         }
 
-        let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);
+        let now_ms = self.kv_ttl_now_ms(task);
         // A write into a typed row stores the row with one column replaced, so
         // the declared rule and the policy apply to the image the engine
         // computes — see `Incr`.

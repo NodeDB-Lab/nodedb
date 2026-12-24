@@ -273,3 +273,93 @@ fn kv_expire_against_absent_key_replays_as_a_no_op() {
         "expiring an absent key must not fabricate a phantom key"
     );
 }
+
+/// Put instant and TTL of the row the stamped records change.
+const PUT_MS: u64 = 1_000_000;
+const PUT_TTL_MS: u64 = 500;
+
+/// Append each payload as an autocommit record stamped with the system
+/// ordinal of `stamp_ms`.
+fn stamped_records(entries: &[(Vec<u8>, u64)]) -> Vec<nodedb_wal::WalRecord> {
+    let dir = tempfile::tempdir().expect("wal tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+    for (entry, stamp_ms) in entries {
+        wal.appender(crate::wal::manager::NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User)
+            .with_system_ordinal(Some(*stamp_ms as i64 * nodedb_types::NANOS_PER_MS))
+            .append_put(
+                TenantId::new(TID),
+                VShardId::new(0),
+                DatabaseId::DEFAULT,
+                entry,
+            )
+            .expect("append stamped record");
+    }
+    wal.sync().expect("wal sync");
+    wal.replay().expect("wal replay read")
+}
+
+/// The stored expiry of the row after `record` replays over it.
+fn expiry_after(record: (Vec<u8>, u64)) -> Option<(bool, u64)> {
+    let mut h = make_core();
+    let did = DatabaseId::DEFAULT.as_u64();
+    h.core
+        .kv_engine
+        .put(crate::engine::kv::KvPutParams {
+            database_id: did,
+            tenant_id: TID,
+            collection: "sessions",
+            key: b"tok",
+            value: b"v",
+            ttl_ms: PUT_TTL_MS,
+            now_ms: PUT_MS,
+            surrogate: Surrogate::new(1),
+        })
+        .expect("seed row");
+    h.core
+        .replay_kv_wal(&stamped_records(&[record]), 1, &TombstoneSet::new());
+    h.core
+        .kv_engine
+        .get_ttl_meta(did, TID, "sessions", b"tok")
+        .map(|meta| (meta.has_ttl, meta.expire_at_ms))
+}
+
+#[test]
+fn replay_refuses_a_persist_of_a_row_expired_at_the_record_instant() {
+    let persist =
+        crate::control::server::wal_dispatch_kv::encode::encode_kv_persist("sessions", b"tok")
+            .expect("encode kv_persist");
+
+    assert_eq!(
+        expiry_after((persist.clone(), PUT_MS + 1_000)),
+        Some((true, PUT_MS + PUT_TTL_MS))
+    );
+    assert!(!matches!(
+        expiry_after((persist, PUT_MS + 100)),
+        Some((true, _))
+    ));
+}
+
+#[test]
+fn replay_refuses_an_expire_of_a_row_expired_at_the_write_instant() {
+    let expire = |written_ms: u64| {
+        crate::control::server::wal_dispatch_kv::encode::encode_kv_expire(
+            "sessions",
+            b"tok",
+            60_000,
+            written_ms + 60_000,
+        )
+        .expect("encode kv_expire")
+    };
+
+    assert_eq!(
+        expiry_after((expire(PUT_MS + 1_000), PUT_MS + 1_000)),
+        Some((true, PUT_MS + PUT_TTL_MS))
+    );
+    // Live at the write instant, although the record is stamped after the
+    // old expiry.
+    assert_eq!(
+        expiry_after((expire(PUT_MS + 100), PUT_MS + 1_000)),
+        Some((true, PUT_MS + 100 + 60_000))
+    );
+}

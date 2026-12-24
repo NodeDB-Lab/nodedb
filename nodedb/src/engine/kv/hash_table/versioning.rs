@@ -6,7 +6,7 @@
 
 use nodedb_types::Surrogate;
 
-use super::super::entry::KvEntry;
+use super::super::entry::{KvEntry, NO_EXPIRY};
 use super::super::hash_helpers::{extract_value_from, free_value_from};
 use super::super::history::{HistoryVersion, VersionStamp};
 use super::super::slab::SlabAllocator;
@@ -101,6 +101,7 @@ impl KvHashTable {
         self.surrogate_to_key.remove(&entry.surrogate.0);
         self.len -= 1;
         self.entry_bytes = self.entry_bytes.saturating_sub(superseded.mem_size);
+        self.adjust_ttl_count(superseded.expire_at_ms, NO_EXPIRY);
         let stamp = VersionStamp::of(ordinal, superseded.sys_from);
         self.end_version(&entry.key, superseded, stamp);
         true
@@ -126,6 +127,7 @@ impl KvHashTable {
         self.surrogate_to_key.clear();
         self.len = 0;
         self.entry_bytes = 0;
+        self.ttl_entries = 0;
         removed
     }
 

@@ -114,3 +114,39 @@ fn replay_rearms_a_window_expired_at_the_write_instant() {
         (Some(b"1".to_vec()), Some(5_000))
     );
 }
+
+/// A `Reset` increment of a counter live at the write instant counts on, even
+/// when the counter expires before the record's ordinal.
+#[test]
+fn replay_reads_a_reset_increment_at_the_write_instant() {
+    let record = encode_kv_incr(KvIncrRecord {
+        collection: "counters",
+        key: b"window",
+        delta: 1,
+        ttl_ms: 5_000,
+        surrogate: 1,
+        shape: &KvCounterShape::Raw,
+        expire_at_ms: Some(1_999 + 5_000),
+        declared: &[],
+        ttl_mode: KvTtlMode::Reset,
+    })
+    .expect("encode kv_incr Reset record");
+    let records = wal_records(&[record]);
+    let mut h = harness();
+    h.core
+        .kv_engine
+        .put(crate::engine::kv::KvPutParams {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            tenant_id: TID,
+            collection: "counters",
+            key: b"window",
+            value: b"5",
+            ttl_ms: 1_000,
+            now_ms: 1_000,
+            surrogate: nodedb_types::Surrogate::new(1),
+        })
+        .expect("seed counter");
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    assert_eq!(window_at(&h.core, 1_999).0, Some(b"6".to_vec()));
+}

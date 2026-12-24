@@ -294,6 +294,7 @@ mod kv_sql_select;
 mod kv_tenant_memory_quota;
 mod kv_transfer_decimal;
 mod kv_transfer_engine;
+mod kv_transfer_item_cross_shard_ttl;
 mod kv_transfer_same_key;
 mod kv_update_bare_value_455;
 mod kv_vector_fts_fusion;

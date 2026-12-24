@@ -395,6 +395,7 @@ pub(super) fn resolved_write(
                     expire_at_ms,
                     surrogate,
                     precondition,
+                    expected_expire_at_ms,
                 } => W::Put {
                     collection: collection.as_str().to_owned(),
                     key: key.clone(),
@@ -403,6 +404,7 @@ pub(super) fn resolved_write(
                     expire_at_ms: *expire_at_ms,
                     surrogate: surrogate.as_u32(),
                     precondition: precondition.clone(),
+                    expected_expire_at_ms: *expected_expire_at_ms,
                 },
                 M::Rewrite {
                     collection,
@@ -423,10 +425,12 @@ pub(super) fn resolved_write(
                     collection,
                     key,
                     precondition,
+                    expected_expire_at_ms,
                 } => W::Delete {
                     collection: collection.as_str().to_owned(),
                     key: key.clone(),
                     precondition: precondition.clone(),
+                    expected_expire_at_ms: *expected_expire_at_ms,
                 },
                 M::Expire {
                     collection,

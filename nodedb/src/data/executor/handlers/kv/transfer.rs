@@ -15,7 +15,6 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::{KvWriteExpiry, entry::NO_EXPIRY};
 
 /// Parameters for an atomic fungible transfer.
 pub(in crate::data::executor) struct TransferParams<'a> {
@@ -103,6 +102,16 @@ impl CoreLoop {
             return self.response_error(task, ErrorCode::NotFound);
         };
 
+        // Each row keeps its own live expiry. A destination with no live row
+        // gets none.
+        let source_expiry = self
+            .kv_engine
+            .stored_expiry_ms(did, tid, collection, source_key);
+        let dest_expiry = dest_val.as_ref().map_or(0, |_| {
+            self.kv_engine
+                .stored_expiry_ms(did, tid, collection, dest_key)
+        });
+
         // Step 2 + 3: validate + compute new values via the pure computation
         // shared with the in-transaction staging handler
         // (`stage_kv_transfer.rs`), so a staged pair of writes and their
@@ -180,8 +189,13 @@ impl CoreLoop {
 
         // Step 4: Write both atomically (deterministic order for consistency).
         // Write lower key first to match the documented lock ordering.
-        let debit = (source_key, new_source.as_slice(), debit_surrogate);
-        let credit = (dest_key, new_dest.as_slice(), credit_surrogate);
+        let debit = (
+            source_key,
+            new_source.as_slice(),
+            debit_surrogate,
+            source_expiry,
+        );
+        let credit = (dest_key, new_dest.as_slice(), credit_surrogate, dest_expiry);
         let ordered = if source_key <= dest_key {
             [debit, credit]
         } else {
@@ -190,21 +204,22 @@ impl CoreLoop {
         let search_target = KvSearchTarget::new(did, tid, collection);
         let needs_search = self.kv_needs_search_index(did, tid, collection);
         let mut undo = Vec::new();
-        for (key, value, surrogate) in ordered {
+        for (key, value, surrogate, expire_at_ms) in ordered {
             let prior_entry = self.kv_put_undo_entry(search_target, key);
-            if let Err(e) = self.kv_engine.put_with_expiry(
-                crate::engine::kv::KvPutParams {
-                    database_id: did,
-                    tenant_id: tid,
-                    collection,
-                    key,
-                    value,
-                    ttl_ms: 0,
-                    now_ms,
-                    surrogate,
-                },
-                KvWriteExpiry::Preserve,
-            ) {
+            let params = crate::engine::kv::KvPutParams {
+                database_id: did,
+                tenant_id: tid,
+                collection,
+                key,
+                value,
+                ttl_ms: 0,
+                now_ms,
+                surrogate,
+            };
+            if let Err(e) = self
+                .kv_engine
+                .put_with_absolute_expiry(params, expire_at_ms)
+            {
                 return self.rollback_kv_error(task, did, tid, undo, e.into());
             }
             undo.push(prior_entry);
@@ -293,16 +308,10 @@ impl CoreLoop {
         else {
             return self.response_error(task, ErrorCode::NotFound);
         };
-        // The destination takes the moved item's expiry, read before the source
-        // row goes: a permanent item gives a permanent destination.
-        let source_expiry =
-            self.kv_engine
-                .live_expiry_at(did, tid, source_collection, item_key, now_ms);
-        let dest_expiry_rule = if source_expiry != NO_EXPIRY {
-            KvWriteExpiry::Absolute(source_expiry)
-        } else {
-            KvWriteExpiry::Clear
-        };
+        // The moved row keeps the source row's absolute expiry.
+        let expire_at_ms = self
+            .kv_engine
+            .stored_expiry_ms(did, tid, source_collection, item_key);
 
         // The row arriving at the destination meets the destination's
         // declared numeric columns, decided before either half runs.
@@ -334,6 +343,22 @@ impl CoreLoop {
             tid,
             dest_collection,
         ) {
+            return self.response_error(task, e);
+        }
+        // The row the move replaces is decided against the destination's
+        // policy too.
+        if let Some(prior) = self
+            .kv_engine
+            .get(did, tid, dest_collection, dest_key, now_ms)
+            && let Err(e) = self.admit_kv_image(
+                dest_rls_write_check,
+                &prior,
+                dest_key,
+                did,
+                tid,
+                dest_collection,
+            )
+        {
             return self.response_error(task, e);
         }
         if let Err(e) = self.check_kv_constraints(did, tid, dest_collection, dest_data, dest_key) {
@@ -375,19 +400,20 @@ impl CoreLoop {
             }
         }
         let dst_prior = self.kv_put_undo_entry(dst_target, dest_key);
-        if let Err(e) = self.kv_engine.put_with_expiry(
-            crate::engine::kv::KvPutParams {
-                database_id: did,
-                tenant_id: tid,
-                collection: dest_collection,
-                key: dest_key,
-                value: dest_data,
-                ttl_ms: 0,
-                now_ms,
-                surrogate,
-            },
-            dest_expiry_rule,
-        ) {
+        let params = crate::engine::kv::KvPutParams {
+            database_id: did,
+            tenant_id: tid,
+            collection: dest_collection,
+            key: dest_key,
+            value: dest_data,
+            ttl_ms: 0,
+            now_ms,
+            surrogate,
+        };
+        if let Err(e) = self
+            .kv_engine
+            .put_with_absolute_expiry(params, expire_at_ms)
+        {
             return self.rollback_kv_error(task, did, tid, undo, e.into());
         }
         undo.push(dst_prior);

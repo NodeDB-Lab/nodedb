@@ -63,6 +63,7 @@ pub(super) fn resolved_write(
                     expire_at_ms,
                     surrogate,
                     precondition,
+                    expected_expire_at_ms,
                 } => M::Put {
                     collection: QualifiedCollection::from_stored(database_id, collection.clone())?,
                     key: key.clone(),
@@ -71,6 +72,7 @@ pub(super) fn resolved_write(
                     expire_at_ms: *expire_at_ms,
                     surrogate: nodedb_types::Surrogate::new(*surrogate),
                     precondition: precondition.clone(),
+                    expected_expire_at_ms: *expected_expire_at_ms,
                 },
                 W::Rewrite {
                     collection,
@@ -91,10 +93,12 @@ pub(super) fn resolved_write(
                     collection,
                     key,
                     precondition,
+                    expected_expire_at_ms,
                 } => M::Delete {
                     collection: QualifiedCollection::from_stored(database_id, collection.clone())?,
                     key: key.clone(),
                     precondition: precondition.clone(),
+                    expected_expire_at_ms: *expected_expire_at_ms,
                 },
                 W::Expire {
                     collection,

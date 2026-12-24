@@ -33,6 +33,8 @@ pub enum PassiveKey {
     Surrogate { surrogate: u32 },
     /// A key-value row, by its key bytes.
     Kv { key: Vec<u8> },
+    /// The absolute expiry instant (`expire_at_ms` LE bytes) of a key-value row.
+    KvExpiry { key: Vec<u8> },
 }
 
 /// Identity of one row a passive participant reads.
@@ -76,11 +78,19 @@ impl PassiveReadKeyId {
         }
     }
 
+    /// The identity of the expiry metadata of key-value row `key` of `collection`.
+    pub fn kv_expiry(collection: QualifiedCollection, key: Vec<u8>) -> Self {
+        Self {
+            collection,
+            key: PassiveKey::KvExpiry { key },
+        }
+    }
+
     /// Bytes this identity adds to a replicated entry, estimated.
     pub fn serialized_size_hint(&self) -> usize {
         let key = match &self.key {
             PassiveKey::Surrogate { .. } => 4,
-            PassiveKey::Kv { key } => key.len(),
+            PassiveKey::Kv { key } | PassiveKey::KvExpiry { key } => key.len(),
         };
         self.collection.as_str().len() + key
     }
@@ -109,5 +119,16 @@ mod tests {
         let bytes = zerompk::to_msgpack_vec(&id).expect("encode");
         let back: PassiveReadKeyId = zerompk::from_msgpack(&bytes).expect("decode");
         assert_eq!(back, id);
+    }
+
+    #[test]
+    fn kv_expiry_is_distinct_from_kv_value_and_round_trips() {
+        let collection = QualifiedCollection::new(crate::DatabaseId::DEFAULT, "items");
+        let val_id = PassiveReadKeyId::kv(collection.clone(), b"k".to_vec());
+        let exp_id = PassiveReadKeyId::kv_expiry(collection, b"k".to_vec());
+        assert_ne!(val_id, exp_id);
+        let bytes = zerompk::to_msgpack_vec(&exp_id).expect("encode");
+        let back: PassiveReadKeyId = zerompk::from_msgpack(&bytes).expect("decode");
+        assert_eq!(back, exp_id);
     }
 }

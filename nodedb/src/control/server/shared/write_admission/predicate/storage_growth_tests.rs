@@ -51,6 +51,7 @@ fn resolved_delete() -> KvResolvedMutation {
         collection: collection(),
         key: b"k".to_vec(),
         precondition: None,
+        expected_expire_at_ms: None,
     }
 }
 
@@ -63,6 +64,7 @@ fn resolved_put() -> KvResolvedMutation {
         expire_at_ms: 0,
         surrogate: Surrogate::new(1),
         precondition: None,
+        expected_expire_at_ms: None,
     }
 }
 

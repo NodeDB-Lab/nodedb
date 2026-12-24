@@ -42,16 +42,26 @@ impl CoreLoop {
         doc_id: &RowIdentity,
         key: &[u8],
     ) -> crate::Result<()> {
-        let (has_staged_value, has_staged_ttl, base_visible) = match self.txn_overlays.get(&txn_id)
-        {
+        let (has_staged_value, staged_ttl, base_visible) = match self.txn_overlays.get(&txn_id) {
             Some(overlay) => (
                 overlay.get(coll_key, surrogate)?.is_some(),
-                overlay.get_ttl(coll_key, surrogate)?.is_some(),
+                overlay.get_ttl(coll_key, surrogate)?,
                 overlay.base_visible(coll_key),
             ),
-            None => (false, false, true),
+            None => (false, None, true),
         };
-        if has_staged_value || has_staged_ttl || !base_visible {
+        if matches!(staged_ttl, Some(StagedTtl::ExpireAt(t)) if t <= self.kv_read_now_ms()) {
+            // An earlier staged EXPIRE already elapsed: clear it so a fresh
+            // overwrite with `ttl_ms == 0` is persistent rather than hidden.
+            self.txn_overlay_mut(txn_id).set_ttl(
+                coll_key.clone(),
+                surrogate,
+                doc_id,
+                StagedTtl::Persist,
+            )?;
+            return Ok(());
+        }
+        if has_staged_value || staged_ttl.is_some() || !base_visible {
             return Ok(());
         }
         let live_expiry = self.kv_engine.live_expiry_at(
@@ -93,6 +103,45 @@ impl CoreLoop {
         }
     }
 
+    /// The absolute expiry the present row of `key` holds under BASE ∪
+    /// OVERLAY, `0` for none.
+    pub(super) fn stage_kv_expiry_of(&self, ctx: &StageCtx<'_>, key: &[u8]) -> crate::Result<u64> {
+        if let Some(overlay) = self.txn_overlays.get(&ctx.txn_id) {
+            match overlay.get_ttl_by_doc_id(&ctx.coll_key, &ctx.document_id)? {
+                Some(StagedTtl::ExpireAt(at)) => return Ok(at),
+                Some(StagedTtl::Persist) => return Ok(0),
+                None => {}
+            }
+            // A staged value with no TTL delta is permanent.
+            if overlay
+                .get_by_doc_id(&ctx.coll_key, &ctx.document_id)?
+                .is_some()
+            {
+                return Ok(0);
+            }
+        }
+        Ok(self
+            .kv_engine
+            .stored_expiry_ms(ctx.database_id, ctx.tid, ctx.collection, key))
+    }
+
+    /// Stage `expire_at_ms` as the absolute expiry of `ctx`, `0` for none.
+    pub(super) fn stage_kv_absolute_expiry(
+        &mut self,
+        ctx: &StageCtx<'_>,
+        expire_at_ms: u64,
+    ) -> crate::Result<()> {
+        if expire_at_ms == 0 {
+            return self.stage_kv_ttl_side_effect(ctx, 0);
+        }
+        self.txn_overlay_mut(ctx.txn_id).set_ttl(
+            ctx.coll_key.clone(),
+            ctx.surrogate.0,
+            &ctx.document_id,
+            StagedTtl::ExpireAt(expire_at_ms),
+        )
+    }
+
     /// Stage the TTL an `Incr` carries: a non-zero `ttl_ms` replaces it, zero
     /// keeps the live base TTL.
     pub(super) fn stage_kv_incr_ttl(
@@ -113,56 +162,6 @@ impl CoreLoop {
     ) -> crate::Result<()> {
         self.preserve_kv_base_ttl(ctx, key)?;
         self.stage_put(ctx, bytes)
-    }
-
-    /// Stage `bytes` on `ctx` with the expiry of the row they come from: a
-    /// permanent row clears any staged or live TTL on `ctx`.
-    pub(super) fn stage_put_with_carried_expiry(
-        &mut self,
-        ctx: &StageCtx<'_>,
-        carried_expiry: Option<u64>,
-        bytes: Vec<u8>,
-    ) -> crate::Result<()> {
-        let ttl = carried_expiry.map_or(StagedTtl::Persist, StagedTtl::ExpireAt);
-        self.txn_overlay_mut(ctx.txn_id).set_ttl(
-            ctx.coll_key.clone(),
-            ctx.surrogate.0,
-            &ctx.document_id,
-            ttl,
-        )?;
-        self.stage_put(ctx, bytes)
-    }
-
-    /// The live absolute expiry instant of `key` under BASE ∪ OVERLAY at the
-    /// current read instant, or `None` when persistent or expired.
-    pub(super) fn stage_kv_live_expiry(
-        &self,
-        ctx: &StageCtx<'_>,
-        key: &[u8],
-    ) -> crate::Result<Option<u64>> {
-        let now_ms = self.kv_read_now_ms();
-        let (has_staged_value, staged_ttl, base_visible) = match self.txn_overlays.get(&ctx.txn_id)
-        {
-            Some(overlay) => (
-                overlay.get(&ctx.coll_key, ctx.surrogate.0)?.is_some(),
-                overlay.get_ttl(&ctx.coll_key, ctx.surrogate.0)?,
-                overlay.base_visible(&ctx.coll_key),
-            ),
-            None => (false, None, true),
-        };
-        if let Some(ttl) = staged_ttl {
-            return Ok(match ttl {
-                StagedTtl::ExpireAt(ms) if ms > now_ms => Some(ms),
-                StagedTtl::ExpireAt(_) | StagedTtl::Persist => None,
-            });
-        }
-        if has_staged_value || !base_visible {
-            return Ok(None);
-        }
-        let live_expiry =
-            self.kv_engine
-                .live_expiry_at(ctx.database_id, ctx.tid, ctx.collection, key, now_ms);
-        Ok((live_expiry != NO_EXPIRY).then_some(live_expiry))
     }
 
     /// Clear any prior staged TTL on `ctx`, then stage a tombstone for it.

@@ -17,7 +17,6 @@ use crate::data::executor::handlers::transaction::overlay::{
 use crate::data::executor::handlers::transaction::stage_write::kv_row_identity;
 use crate::data::executor::sparse_body_format::SparseBodyFormat;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 use nodedb_types::{RowIdentity, Surrogate};
 
 impl CoreLoop {
@@ -132,7 +131,7 @@ impl CoreLoop {
         // TTL delta, never a `Staged::Put`).
         if matches!(
             overlay.get_ttl_by_doc_id(&coll_key, &doc_id)?,
-            Some(StagedTtl::ExpireAt(t)) if t <= current_ms()
+            Some(StagedTtl::ExpireAt(t)) if t <= self.kv_read_now_ms()
         ) {
             return Ok(Some(None));
         }

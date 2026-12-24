@@ -134,7 +134,6 @@ impl KvEngine {
             tkey,
             &written,
             ttl_mode.effective_ttl_ms(ttl_ms, is_new_key),
-            is_new_key,
             expire_override,
         )?;
 
@@ -178,7 +177,7 @@ impl KvEngine {
             Some(fitted) => (fitted_counter_f64(value, &computed, &fitted), fitted),
         };
         // incr_float always preserves existing TTL (ttl_ms = 0).
-        self.atomic_put(ctx, tkey, &written, 0, current.is_none(), None)?;
+        self.atomic_put(ctx, tkey, &written, 0, None)?;
 
         Ok(Incremented { value, written })
     }
@@ -214,7 +213,7 @@ impl KvEngine {
         }
         // Decided before the value is installed — see `incr_resolved`.
         let write_bytes = gated(admit, write_bytes)?;
-        self.atomic_put(ctx, tkey, &write_bytes, 0, current.is_none(), None)?;
+        self.atomic_put(ctx, tkey, &write_bytes, 0, None)?;
         Ok(CasResult {
             written: Some(write_bytes),
             current_value: current,
@@ -243,7 +242,7 @@ impl KvEngine {
         let write_bytes = gated(admit, write_bytes)?;
 
         // GetSet preserves existing TTL (ttl_ms = 0).
-        self.atomic_put(ctx, tkey, &write_bytes, 0, old.is_none(), None)?;
+        self.atomic_put(ctx, tkey, &write_bytes, 0, None)?;
         Ok(GetSetResult {
             old,
             written: write_bytes,
@@ -295,7 +294,6 @@ impl KvEngine {
         tkey: u64,
         value: &[u8],
         ttl_ms: u64,
-        is_new_key: bool,
         expire_override: Option<u64>,
     ) -> Result<(), AtomicError> {
         let AtomicKeyCtx {
@@ -308,12 +306,9 @@ impl KvEngine {
         } = ctx;
         KvRowTooLarge::check(collection, key, value)?;
         self.check_table_identity(tkey, database_id, tenant_id, collection)?;
-        // Cache metadata lookup to avoid double HashMap access.
-        let old_meta = if is_new_key {
-            None
-        } else {
-            self.tables.get(&tkey).and_then(|t| t.get_entry_meta(key))
-        };
+        // Probe expiry-blind so an expired-but-unreaped entry still cancels
+        // its timer-wheel slot and never revives an elapsed TTL.
+        let old_meta = self.tables.get(&tkey).and_then(|t| t.get_entry_meta(key));
 
         // Determine the target expire_at via the shared KV write-expiry rule.
         let rule = if ttl_ms > 0 {
@@ -326,7 +321,7 @@ impl KvEngine {
         };
         let expire_at = Self::resolve_write_expiry(old_meta.as_ref(), now_ms, rule);
 
-        // Cancel old expiry before mutation.
+        // Cancel old expiry before mutation, even if already elapsed.
         if let Some(ref meta) = old_meta
             && meta.has_ttl
         {
@@ -343,20 +338,6 @@ impl KvEngine {
         // touched, with nothing to signal the divergence.
         let has_sorted_indexes = self.sorted_indexes.has_indexes(tkey);
 
-        // Extract old field values BEFORE overwriting — needed so on_put can
-        // remove stale index entries when a field changes. The sorted index
-        // re-keys a primary key in place and needs no before-image.
-        let old_fields = if !is_new_key && has_secondary_indexes {
-            self.tables
-                .get(&tkey)
-                .and_then(|t| t.get(key, now_ms))
-                .map(|old_val| {
-                    super::super::engine_helpers::extract_all_field_values_from_msgpack(old_val)
-                })
-        } else {
-            None
-        };
-
         // Write the value, bumping this table's write epoch — the single
         // chokepoint the aggregate result cache reads to detect this write.
         let ordinal = self.write_ordinal();
@@ -368,7 +349,9 @@ impl KvEngine {
                 KvWriteRefusal::IdentityConflict(e) => AtomicError::Identity(e),
                 KvWriteRefusal::MemoryQuotaExceeded(e) => AtomicError::MemoryQuotaExceeded(e),
             })?;
-        table.put(key, value, expire_at, surrogate, ordinal);
+        // `table.put` returns the superseded bytes expiry-blind so stale
+        // secondary-index entries from an expired-but-unreaped row are removed.
+        let old_value = table.put(key, value, expire_at, surrogate, ordinal);
         self.recharge_table(tkey);
 
         // Schedule new expiry if needed.
@@ -380,6 +363,9 @@ impl KvEngine {
         // Index maintenance — the same pair `KvEngine::put` performs.
         if has_secondary_indexes || has_sorted_indexes {
             if has_secondary_indexes {
+                let old_fields = old_value
+                    .as_deref()
+                    .map(super::super::engine_helpers::extract_all_field_values_from_msgpack);
                 let new_fields =
                     super::super::engine_helpers::extract_all_field_values_from_msgpack(value);
                 let old_refs: Option<Vec<(&str, &[u8])>> = old_fields.as_ref().map(|fields| {

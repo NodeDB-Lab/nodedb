@@ -65,6 +65,11 @@ pub enum KvBatchIntent {
         #[serde(default)]
         zero_ttls: Vec<KvZeroTtl>,
     },
+    /// Overwrite each key with the absolute expiry instant its
+    /// `entry_ttls_ms` slot carries, installed verbatim. `0` stores the key
+    /// with no expiry. Cross-shard `TRANSFER_ITEM` writes its destination row
+    /// under it.
+    CarryAbsoluteExpiry,
 }
 
 impl KvBatchIntent {
@@ -77,7 +82,10 @@ impl KvBatchIntent {
             | KvBatchIntent::InsertIfAbsent
             | KvBatchIntent::UpdateIfPresent
             | KvBatchIntent::Merge { .. } => true,
-            KvBatchIntent::Put | KvBatchIntent::Upsert | KvBatchIntent::Insert => false,
+            KvBatchIntent::Put
+            | KvBatchIntent::Upsert
+            | KvBatchIntent::Insert
+            | KvBatchIntent::CarryAbsoluteExpiry => false,
         }
     }
 
@@ -92,7 +100,8 @@ impl KvBatchIntent {
             | KvBatchIntent::Upsert
             | KvBatchIntent::Insert
             | KvBatchIntent::InsertIfAbsent
-            | KvBatchIntent::UpdateIfPresent => KvZeroTtl::Clear,
+            | KvBatchIntent::UpdateIfPresent
+            | KvBatchIntent::CarryAbsoluteExpiry => KvZeroTtl::Clear,
         }
     }
 }

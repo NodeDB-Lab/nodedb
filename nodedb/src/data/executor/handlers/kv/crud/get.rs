@@ -10,7 +10,6 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::transaction::overlay::{Staged, StagedTtl};
 use crate::data::executor::handlers::transaction::stage_write::kv_row_identity;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 use crate::types::TenantId;
 
 impl CoreLoop {
@@ -29,6 +28,7 @@ impl CoreLoop {
             system_time,
         } = params;
         debug!(core = self.core_id, %collection, "kv get");
+        let now_ms = self.kv_read_now_ms();
 
         // Read-your-own-writes: an in-transaction get consults this
         // transaction's staging overlay before falling back to the base KV
@@ -56,7 +56,7 @@ impl CoreLoop {
                     Ok(ttl) => ttl,
                     Err(e) => return self.response_error(task, e),
                 };
-                if matches!(staged_ttl, Some(StagedTtl::ExpireAt(t)) if t <= current_ms()) {
+                if matches!(staged_ttl, Some(StagedTtl::ExpireAt(t)) if t <= now_ms) {
                     return self.response_not_found(task);
                 }
                 let staged = match overlay.get_by_doc_id(&coll_key, &doc_id) {
@@ -86,7 +86,6 @@ impl CoreLoop {
             }
         }
 
-        let now_ms = current_ms();
         // The base read answers at the plan's system-time cut: `Current` is
         // one probe, a past cut reads the version visible there. A
         // clone-delegated read drops the row when its binding was allocated

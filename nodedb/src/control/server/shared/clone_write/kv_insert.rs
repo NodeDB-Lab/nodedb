@@ -129,7 +129,8 @@ fn classify(plan: &PhysicalPlan) -> Option<ClassifiedKvInsert<'_>> {
             let mode = match intent {
                 KvBatchIntent::Put
                 | KvBatchIntent::Upsert
-                | KvBatchIntent::UpsertPreserve { .. } => KvInsertMode::Put,
+                | KvBatchIntent::UpsertPreserve { .. }
+                | KvBatchIntent::CarryAbsoluteExpiry => KvInsertMode::Put,
                 KvBatchIntent::Insert => KvInsertMode::Insert,
                 KvBatchIntent::InsertIfAbsent => KvInsertMode::InsertIfAbsent,
                 KvBatchIntent::UpdateIfPresent => KvInsertMode::UpdateIfPresent,

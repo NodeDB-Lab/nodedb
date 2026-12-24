@@ -22,11 +22,11 @@
 use std::collections::BTreeMap;
 
 use nodedb_cluster::calvin::types::{EngineKeySet, PassiveReadKeyId, SortedVec};
-use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
+use nodedb_physical::physical_plan::{KvBatchIntent, KvOp, PhysicalPlan};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 use nodedb_types::{CollectionKey, QualifiedCollection, RlsWriteCheck, Surrogate};
 
-use super::recon::{read_kv_row, read_kv_ttl_ms};
+use super::recon::{KvMovedItem, read_kv_row_with_expiry};
 use crate::Error;
 use crate::bridge::envelope::ErrorCode;
 use crate::control::cluster::calvin::executor::ollp::error::OllpError;
@@ -102,22 +102,22 @@ pub async fn move_item_across_shards(
         post_set_op: PostSetOp::None,
         txn_id: None,
     };
-    let put_task = |value: Vec<u8>, ttl_ms: u64| PhysicalTask {
+    let put_task = |value: Vec<u8>, expire_at_ms: u64| PhysicalTask {
         tenant_id: mv.tenant_id,
         vshard_id: dest_vshard,
         database_id: mv.database_id,
-        plan: PhysicalPlan::Kv(KvOp::Put {
+        plan: PhysicalPlan::Kv(KvOp::BatchPut {
             collection: mv.dest_collection.clone(),
             // Resolved from the catalog when the class is submitted.
             declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
-            key: mv.dest_key.clone(),
-            value,
-            ttl_ms,
-            surrogate: mv.surrogate,
+            entries: vec![(mv.dest_key.clone(), value)],
+            // The source row's absolute expiry, installed verbatim. 0 is none.
+            entry_ttls_ms: vec![expire_at_ms],
+            intent: KvBatchIntent::CarryAbsoluteExpiry,
+            surrogates: vec![mv.surrogate],
             rls_write_check: RlsWriteCheck::pending_injection(),
             returning: None,
             rls_filters: Vec::new(),
-            provenance: None,
         }),
         post_set_op: PostSetOp::None,
         txn_id: None,
@@ -136,6 +136,8 @@ pub async fn move_item_across_shards(
         }],
     )]);
     let item_row = PassiveReadKeyId::kv(mv.source_collection.clone(), mv.item_key.clone());
+    let item_expiry_row =
+        PassiveReadKeyId::kv_expiry(mv.source_collection.clone(), mv.item_key.clone());
     let class_hash = predicate_class(
         &format!("TRANSFER_ITEM TO {}", mv.dest_collection.as_str()),
         mv.source_collection.as_str(),
@@ -144,7 +146,7 @@ pub async fn move_item_across_shards(
     let source = &mv;
     // Copy: it captures only references.
     let read_item = move || async move {
-        let bytes = read_kv_row(
+        read_kv_row_with_expiry(
             state,
             source.tenant_id,
             source.database_id,
@@ -152,24 +154,16 @@ pub async fn move_item_across_shards(
             &source.item_key,
         )
         .await?
-        .ok_or(Error::DataPlane(ErrorCode::NotFound))?;
-        let ttl_ms = read_kv_ttl_ms(
-            state,
-            source.tenant_id,
-            source.database_id,
-            &source.source_collection,
-            &source.item_key,
-        )
-        .await?;
-        Ok((bytes, ttl_ms))
+        .ok_or(Error::DataPlane(ErrorCode::NotFound))
     };
 
-    let submit = |item: &(Vec<u8>, u64)| {
-        let (bytes, ttl_ms) = item.clone();
+    let submit = |item: &KvMovedItem| {
+        let item = item.clone();
         let mut delete_task = delete_task.clone();
         let passive_keys = passive_keys.clone();
         let item_row = item_row.clone();
-        let mut put = put_task(bytes.clone(), ttl_ms);
+        let item_expiry_row = item_expiry_row.clone();
+        let mut put = put_task(item.value.clone(), item.expire_at_ms);
         async move {
             admit_move_policies(state, identity, &mut delete_task, &mut put)
                 .await
@@ -191,7 +185,13 @@ pub async fn move_item_across_shards(
             .collect();
             let reads = PassiveReads {
                 keys: passive_keys,
-                expected: BTreeMap::from([(item_row, Some(bytes))]),
+                expected: BTreeMap::from([
+                    (item_row, Some(item.value)),
+                    (
+                        item_expiry_row,
+                        Some(item.expire_at_ms.to_le_bytes().to_vec()),
+                    ),
+                ]),
             };
             orchestrator
                 .submit_with_retry_via(

@@ -7,6 +7,7 @@ use crate::data::executor::core_loop::write_note::KeyRepr;
 use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::wal_replay::kv_put::KvReplayRecord;
+use crate::wal::redo::replay_origin::GroupedReplayOrigins;
 
 impl CoreLoop {
     /// Whether a KV WAL record must not be re-applied: tombstoned, or below
@@ -33,6 +34,19 @@ impl CoreLoop {
         records: &[nodedb_wal::WalRecord],
         num_cores: usize,
         tombstones: &nodedb_wal::TombstoneSet,
+    ) {
+        let origins = GroupedReplayOrigins::default();
+        self.replay_kv_wal_with_origins(records, num_cores, tombstones, &origins);
+    }
+
+    /// [`replay_kv_wal`](Self::replay_kv_wal) for a stream that merges
+    /// committed sub-records: `grouped_origins` names the LSNs they carry.
+    pub(crate) fn replay_kv_wal_with_origins(
+        &mut self,
+        records: &[nodedb_wal::WalRecord],
+        num_cores: usize,
+        tombstones: &nodedb_wal::TombstoneSet,
+        grouped_origins: &GroupedReplayOrigins,
     ) {
         use nodedb_wal::record::RecordType;
 
@@ -86,6 +100,14 @@ impl CoreLoop {
 
             crate::fail_point!(self.fail_scope, "replay::kv_mid_pass");
             record_scope = Some(self.kv_engine.open_write_scope(record.system_ordinal()));
+            let stamped_ms = kv_record_stamped_ms(record);
+            let now_ms = stamped_ms.unwrap_or(replay_now_ms);
+            // A standalone record is appended before its apply, which can
+            // refuse it. A TTL change in it is judged at the record's instant.
+            // A committed record holds only accepted changes.
+            let judged_ms = stamped_ms.filter(|_| {
+                !self.applying_committed_redo() && !grouped_origins.contains(record_lsn)
+            });
 
             if is_put {
                 // Absolute-overwrite puts — see `kv_put.rs` for the record
@@ -120,6 +142,7 @@ impl CoreLoop {
                     database_id,
                     record_lsn,
                     tombstones,
+                    judged_ms,
                 ) {
                     puts += applied;
                     continue;
@@ -130,6 +153,7 @@ impl CoreLoop {
                     database_id,
                     record_lsn,
                     tombstones,
+                    judged_ms,
                 ) {
                     puts += applied;
                     continue;
@@ -254,6 +278,7 @@ impl CoreLoop {
                     &record.payload,
                     tenant_id,
                     database_id,
+                    now_ms,
                     record_lsn,
                     tombstones,
                 ) {
@@ -432,8 +457,13 @@ impl CoreLoop {
 /// `kv_cas`, `kv_incr_float`, `kv_getset`, `kv_incr`) originally ran.
 /// Records without a `system_ordinal` fall back to `replay_now_ms`.
 fn kv_replay_record_now_ms(record: &nodedb_wal::WalRecord, replay_now_ms: u64) -> u64 {
+    kv_record_stamped_ms(record).unwrap_or(replay_now_ms)
+}
+
+/// The instant `record.system_ordinal()` names, in ms. `None` for a record
+/// that carries no ordinal.
+fn kv_record_stamped_ms(record: &nodedb_wal::WalRecord) -> Option<u64> {
     record
         .system_ordinal()
         .and_then(|ordinal| u64::try_from(nodedb_types::ordinal_to_ms(ordinal)).ok())
-        .unwrap_or(replay_now_ms)
 }

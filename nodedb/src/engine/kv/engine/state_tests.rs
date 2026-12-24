@@ -198,7 +198,7 @@ fn read_and_delete_paths_do_not_access_or_mutate_colliding_identity() {
     // Non-returning mutation ops return 0/false and leave victim intact.
     assert_eq!(e.delete(0, 2, "colliding", &[b"k".to_vec()], NOW), 0);
     assert!(!e.expire(0, 2, "colliding", b"k", 100, NOW));
-    assert!(!e.persist(0, 2, "colliding", b"k"));
+    assert!(!e.persist(0, 2, "colliding", b"k", NOW));
     assert!(!e.end_live_row_at(0, 2, "colliding", b"k", 999));
     assert_eq!(e.drop_index(0, 2, "colliding", "region"), 0);
     assert_eq!(e.truncate(0, 2, "colliding"), 0);

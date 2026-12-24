@@ -51,12 +51,8 @@ pub(super) fn tail_schema(
     } else {
         vec![StarSide::single(body.columns, closed)]
     };
-    let mut schema = schema_from_star_sides(
-        projection,
-        ColumnTypes::new(&types, strict),
-        &sides,
-        false,
-    );
+    let mut schema =
+        schema_from_star_sides(projection, ColumnTypes::new(&types, strict), &sides, false);
     if let Some(reach) = body_star {
         for span in &mut schema.star.spans {
             if span.reach == StarReach::WholeRow {
@@ -172,8 +168,12 @@ mod tests {
 
     fn tail(body_sides: &[StarSide]) -> OutputSchema {
         let types = HashMap::new();
-        let body =
-            schema_from_star_sides(&[Projection::Star], ColumnTypes::single(&types), body_sides, false);
+        let body = schema_from_star_sides(
+            &[Projection::Star],
+            ColumnTypes::single(&types),
+            body_sides,
+            false,
+        );
         let list = [
             Projection::QualifiedStar("o".into()),
             Projection::Column("l.v".into()),

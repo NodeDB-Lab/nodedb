@@ -171,6 +171,7 @@ fn drift_scan_refuses_before_the_first_mutation_applies() {
                 expire_at_ms: 0,
                 surrogate: Surrogate::new(1),
                 precondition: Some(i64_bytes(1)),
+                expected_expire_at_ms: None,
             },
             KvResolvedMutation::Put {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
@@ -180,6 +181,7 @@ fn drift_scan_refuses_before_the_first_mutation_applies() {
                 expire_at_ms: 0,
                 surrogate: Surrogate::new(2),
                 precondition: Some(i64_bytes(777)),
+                expected_expire_at_ms: None,
             },
         ],
         response_payload: Vec::new(),
@@ -207,6 +209,7 @@ fn absent_key_precondition_requires_the_key_to_stay_absent() {
             expire_at_ms: 0,
             surrogate: Surrogate::new(1),
             precondition: None,
+            expected_expire_at_ms: None,
         }],
         response_payload: Vec::new(),
     };
@@ -314,6 +317,7 @@ fn the_drift_check_judges_expiry_at_the_carried_instant() {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
             key: b"s".to_vec(),
             precondition: Some(b"v".to_vec()),
+            expected_expire_at_ms: None,
         }],
         response_payload: Vec::new(),
     };

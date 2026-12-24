@@ -137,3 +137,31 @@ async fn a_bare_value_needs_one_value_column() {
         .expect("read wide");
     assert!(rows.is_empty(), "{rows:?}");
 }
+
+/// Wrong value: `+OK` and a stored `abc` in an `INT` column that carries no
+/// `CHECK`. Mutation that turns it red: type a raw body by a field named
+/// `value` and not by the value column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_value_keeps_its_column_type_without_a_check() {
+    let server = TestServer::start().await;
+    exec(
+        &server,
+        "CREATE COLLECTION typed (key TEXT PRIMARY KEY, qty INT) WITH (engine='kv')",
+    )
+    .await;
+    let mut resp = server.resp_session("typed_user", "typed").await;
+    for refused in [
+        vec!["SET", "a", "abc"],
+        vec!["MSET", "b", "abc"],
+        vec!["GETSET", "c", "abc"],
+    ] {
+        let reply = resp.cmd(&refused).await;
+        assert!(matches!(reply, Reply::Error(_)), "{refused:?}: {reply:?}");
+    }
+    assert_eq!(resp.cmd(&["SET", "d", "5"]).await, ok());
+    let rows = server
+        .query_text("SELECT key FROM typed")
+        .await
+        .expect("read typed");
+    assert_eq!(rows, vec!["d".to_string()]);
+}
