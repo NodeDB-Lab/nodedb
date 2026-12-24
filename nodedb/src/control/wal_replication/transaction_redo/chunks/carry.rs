@@ -10,7 +10,9 @@
 
 use crate::types::{DatabaseId, Lsn, TenantId, VShardId};
 use crate::wal::manager::{NO_APPLY_KEY, RedoChunkPlacement};
-use crate::wal::{CarriedRedoStream, RedoChunkHeader, RedoChunkRef, RedoStreamRef, chunk_crc};
+use crate::wal::{
+    CarriedRedoStream, RedoChunkHeader, RedoChunkRef, RedoStreamId, RedoStreamRef, chunk_crc,
+};
 
 use super::error::RedoChunkError;
 use super::store::RedoChunkStore;
@@ -67,7 +69,8 @@ impl RedoChunkStore {
     /// from the group's installed snapshot. The carried chunks are durable
     /// in this node's WAL before they count, so a restart rebuilds them.
     /// Runs after the install marker: boot drops the group's earlier streams
-    /// there.
+    /// there. A carried stream whose abandon this node remembers queues another
+    /// abandon.
     pub async fn install_group(
         &self,
         group_id: u64,
@@ -96,11 +99,7 @@ impl RedoChunkStore {
         let mut installed = Vec::with_capacity(carried.len());
         let mut last = None;
         for stream in carried {
-            let placement = RedoChunkPlacement {
-                tenant_id: TenantId::new(0),
-                vshard_id: VShardId::new(stream.stream.vshard()),
-                database_id: DatabaseId::DEFAULT,
-            };
+            let placement = carried_placement(stream.stream);
             let mut first: Option<Lsn> = None;
             let mut refs = Vec::with_capacity(stream.chunks.len());
             for (index, bytes) in (0u32..).zip(&stream.chunks) {
@@ -139,6 +138,12 @@ impl RedoChunkStore {
         for (carried, refs, first) in installed {
             let held = refs.iter().map(|chunk| chunk.len).sum();
             let hold = self.wal.floor_holds().hold(first);
+            if state.abandoned.contains(&carried.stream) {
+                state
+                    .abandons
+                    .insert(carried.stream, carried_placement(carried.stream).into());
+                self.abandon_wake.notify_one();
+            }
             state.streams.insert(
                 carried.stream,
                 OpenStream {
@@ -154,6 +159,16 @@ impl RedoChunkStore {
         }
         self.note_open(&state);
         Ok(())
+    }
+}
+
+/// Where a carried stream's records and its abandon go. A snapshot names no
+/// tenant or database for a stream.
+fn carried_placement(stream: RedoStreamId) -> RedoChunkPlacement {
+    RedoChunkPlacement {
+        tenant_id: TenantId::new(0),
+        vshard_id: VShardId::new(stream.vshard()),
+        database_id: DatabaseId::DEFAULT,
     }
 }
 

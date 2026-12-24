@@ -45,3 +45,28 @@ async fn a_queued_abandon_is_due_while_its_stream_is_open() {
     assert!(store.claim_abandoner());
     assert!(!store.claim_abandoner());
 }
+
+/// An installed snapshot can cover the abandon entry, so no apply takes the
+/// stream out of the queue. A stream that is open keeps its abandon.
+#[tokio::test]
+async fn a_covered_abandon_leaves_the_queue_once_its_stream_is_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = RedoChunkStore::new(
+        wal(&dir),
+        RedoChunkLimits {
+            max_entry_bytes: 64 * 1024,
+            max_open_bytes: 1 << 20,
+            max_wal_floor_lag_bytes: 0,
+        },
+    );
+    store
+        .apply_chunk(chunk(session(1), 0, 4, b"ab"))
+        .await
+        .expect("chunk");
+    for stream in [session(1), session(2)] {
+        store.queue_abandon(stream, target());
+        store.settle_closed_abandon(&stream);
+    }
+    let queued: Vec<_> = store.queued_abandons().iter().map(|(s, _)| *s).collect();
+    assert_eq!(queued, [session(1)]);
+}

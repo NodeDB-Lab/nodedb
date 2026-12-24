@@ -12,6 +12,9 @@
 //! - a session stream's final entry key is on a record (the final applied);
 //! - a stamped transaction redo names a Calvin stream's position.
 //!
+//! A chunk after its session stream's `Closed` record opens the stream again.
+//! The rebuild queues another abandon for it.
+//!
 //! A stream keeps its chunks from index `0` up to the first chunk with a
 //! missing piece. That chunk's entry never concluded, so it applies again.
 //! The store holds each kept chunk's position, length and checksum, never
@@ -28,7 +31,8 @@ use std::collections::{BTreeMap, HashSet};
 use nodedb_wal::WalRecord;
 use nodedb_wal::record::RecordType;
 
-use crate::types::Lsn;
+use crate::control::wal_replication::encode::RedoEntryTarget;
+use crate::types::{DatabaseId, Lsn, TenantId, VShardId};
 use crate::wal::{
     CalvinPositionId, RedoChunkHeader, RedoChunkRecord, RedoChunkRef, RedoRecord, RedoStreamId,
 };
@@ -55,6 +59,8 @@ struct ChunkPieces {
 
 /// One stream read so far.
 struct Building {
+    /// Where the stream's first record says its entries go.
+    target: RedoEntryTarget,
     group_id: u64,
     term: u64,
     len: u64,
@@ -62,8 +68,13 @@ struct Building {
 }
 
 impl Building {
-    fn new(header: &RedoChunkHeader) -> Self {
+    fn new(record: &WalRecord, header: &RedoChunkHeader) -> Self {
         Self {
+            target: RedoEntryTarget {
+                tenant_id: TenantId::new(record.header.tenant_id),
+                database_id: DatabaseId::new(record.header.database_id),
+                vshard_id: VShardId::new(record.header.vshard_id),
+            },
             group_id: header.group_id,
             term: header.term,
             len: header.len,
@@ -113,6 +124,7 @@ impl RedoChunkStore {
         let mut keys: HashSet<u64> = HashSet::new();
         let mut redo_records: Vec<&WalRecord> = Vec::new();
         let mut chunk_lsns: HashSet<u64> = HashSet::new();
+        let mut abandoned: Vec<RedoStreamId> = Vec::new();
         let mut closed = 0usize;
         for record in records {
             let key = record.apply_key();
@@ -126,7 +138,7 @@ impl RedoChunkStore {
                         RedoChunkRecord::Piece(piece) => {
                             let stream = building
                                 .entry(piece.header.stream)
-                                .or_insert_with(|| Building::new(&piece.header));
+                                .or_insert_with(|| Building::new(record, &piece.header));
                             let chunk =
                                 stream
                                     .chunks
@@ -143,6 +155,7 @@ impl RedoChunkStore {
                         }
                         RedoChunkRecord::Closed { stream } => {
                             closed += usize::from(building.remove(&stream).is_some());
+                            abandoned.push(stream);
                         }
                     }
                 }
@@ -176,6 +189,9 @@ impl RedoChunkStore {
             HashSet::new()
         };
         let mut state = self.lock();
+        for stream in abandoned {
+            state.abandoned.remember(stream);
+        }
         let mut open = 0usize;
         for (stream, built) in building {
             let finished = match stream {
@@ -191,10 +207,14 @@ impl RedoChunkStore {
                 continue;
             }
             let (group_id, term, len) = (built.group_id, built.term, built.len);
+            let target = built.target;
             let Some((chunks, first, held)) = built.whole_prefix() else {
                 continue;
             };
             let hold = self.wal.floor_holds().hold(Lsn::new(first));
+            if state.abandoned.contains(&stream) {
+                state.abandons.insert(stream, target);
+            }
             state.streams.insert(
                 stream,
                 OpenStream {

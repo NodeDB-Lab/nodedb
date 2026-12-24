@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The session streams whose abandon proposal failed.
+//! The session streams whose abandon is still to apply.
 //!
 //! The session proposes an abandon once. When that proposal fails, the
 //! stream joins this queue, and the abandoner retries it until an abandon
-//! applies. A stream leaves the queue too when its final entry takes it. An
+//! applies. A stream that opens after its abandon applied joins it too (see
+//! [`super::abandoned`]). A stream leaves the queue too when its final entry takes it. An
 //! open stream also leaves when a later term of its group closes it. A
 //! stream that never opened here has no term to end, so it leaves when its
-//! abandon or its final entry applies, or when the abandoner stops retrying
-//! on a node that left the stream's group.
+//! abandon or its final entry applies, or when the group's leader takes the
+//! abandon of a node that left the group.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -17,6 +18,7 @@ use tokio::sync::Notify;
 
 use crate::control::wal_replication::encode::RedoEntryTarget;
 use crate::wal::RedoStreamId;
+use crate::wal::manager::RedoChunkPlacement;
 
 use super::store::RedoChunkStore;
 
@@ -32,6 +34,16 @@ pub struct DueAbandon {
     pub term: u64,
     /// The stream's declared byte length.
     pub len: u64,
+}
+
+impl From<RedoChunkPlacement> for RedoEntryTarget {
+    fn from(placement: RedoChunkPlacement) -> Self {
+        Self {
+            tenant_id: placement.tenant_id,
+            database_id: placement.database_id,
+            vshard_id: placement.vshard_id,
+        }
+    }
 }
 
 impl RedoChunkStore {
@@ -71,9 +83,21 @@ impl RedoChunkStore {
             .collect()
     }
 
-    /// Remove `stream` from the queue: its abandon applied on this node.
+    /// Remove `stream` from the queue: another node's leader took its
+    /// abandon, and this node applies no entry of the group. An abandon that
+    /// applies here leaves the queue in [`RedoChunkStore::abandon`].
     pub fn settle_abandon(&self, stream: &RedoStreamId) {
         self.lock().abandons.remove(stream);
+    }
+
+    /// Remove `stream` from the queue unless it is open here. A snapshot
+    /// install can cover the abandon entry, and then no apply removes it. An
+    /// open stream was queued again after the abandon, so it stays.
+    pub fn settle_closed_abandon(&self, stream: &RedoStreamId) {
+        let mut state = self.lock();
+        if !state.streams.contains_key(stream) {
+            state.abandons.remove(stream);
+        }
     }
 
     /// Wakes the abandoner when an abandon is queued.

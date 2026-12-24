@@ -31,6 +31,7 @@ use crate::wal::{
     CalvinPositionId, RedoChunkHeader, RedoChunkRef, RedoStreamId, WalManager, chunk_crc,
 };
 
+use super::abandoned::AbandonedStreams;
 use super::error::RedoChunkError;
 use super::stream::OpenStream;
 
@@ -77,10 +78,12 @@ pub(super) struct StoreState {
     /// Streams whose final entry failed on this node. The next boot rebuilds
     /// them from the records their floors keep.
     pub(super) parked: Vec<ParkedStream>,
-    /// Session streams whose abandon proposal failed, and the target the
-    /// abandon entry goes to. The abandoner retries each, open here or not,
-    /// until it leaves this map.
+    /// Session streams whose abandon proposal failed or that opened after
+    /// their abandon, and the target the abandon entry goes to. The abandoner
+    /// retries each, open here or not, until it leaves this map.
     pub(super) abandons: BTreeMap<RedoStreamId, RedoEntryTarget>,
+    /// Session streams whose abandon applied here.
+    pub(super) abandoned: AbandonedStreams,
 }
 
 /// One committed chunk entry, as the apply loop hands it over.
@@ -318,7 +321,8 @@ impl RedoChunkStore {
         Ok(())
     }
 
-    /// Hold the reference of a durable chunk whose records sit at `lsns`.
+    /// Hold the reference of a durable chunk whose records sit at `lsns`. A
+    /// stream that opens after its abandon applied queues another abandon.
     fn hold_chunk(&self, chunk: ChunkApply, lsns: ChunkLsns) {
         let held = chunk.bytes.len() as u64;
         let reference = RedoChunkRef {
@@ -336,6 +340,10 @@ impl RedoChunkStore {
             }
             None => {
                 state.pending.remove(&chunk.stream);
+                if state.abandoned.contains(&chunk.stream) {
+                    state.abandons.insert(chunk.stream, chunk.placement.into());
+                    self.abandon_wake.notify_one();
+                }
                 let hold = self.wal.floor_holds().hold(lsns.first);
                 state.streams.insert(
                     chunk.stream,
@@ -402,6 +410,7 @@ impl RedoChunkStore {
             state.streams.remove(&stream);
             state.pending.remove(&stream);
             state.abandons.remove(&stream);
+            state.abandoned.remember(stream);
             self.note_open(&state);
         }
         let lsn = self

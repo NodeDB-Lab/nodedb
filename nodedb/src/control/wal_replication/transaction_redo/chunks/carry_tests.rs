@@ -85,3 +85,35 @@ async fn a_carried_stream_replaces_the_followers_streams_and_survives_a_rebuild(
         b"abcde".to_vec()
     );
 }
+
+/// A snapshot can carry a stream that reopened after its abandon applied
+/// here. The install queues another abandon for it, and for no other stream.
+#[tokio::test]
+async fn a_carried_stream_abandoned_here_queues_another_abandon() {
+    let leader_dir = tempfile::tempdir().expect("tempdir");
+    let leader = RedoChunkStore::new(wal(&leader_dir), limits());
+    for stream in [session(1), session(2)] {
+        leader
+            .apply_chunk(chunk(stream, 0, 5, b"abc"))
+            .await
+            .expect("chunk");
+    }
+    let carried = leader.capture_group(1).await.expect("capture");
+
+    let follower_dir = tempfile::tempdir().expect("tempdir");
+    let follower = RedoChunkStore::new(wal(&follower_dir), limits());
+    follower
+        .abandon(session(1), 77, chunk(session(1), 0, 0, b"").placement)
+        .await
+        .expect("abandon");
+    assert!(follower.queued_abandons().is_empty());
+
+    follower.install_group(1, carried).await.expect("install");
+    assert_eq!(follower.open_streams(), 2);
+    let queued: Vec<_> = follower
+        .queued_abandons()
+        .into_iter()
+        .map(|(stream, target)| (stream, target.vshard_id.as_u32()))
+        .collect();
+    assert_eq!(queued, [(session(1), session(1).vshard())]);
+}
