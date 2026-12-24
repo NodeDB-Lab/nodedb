@@ -315,18 +315,16 @@ impl KvEngine {
             self.tables.get(&tkey).and_then(|t| t.get_entry_meta(key))
         };
 
-        // Determine the target expire_at.
-        let expire_at = if ttl_ms > 0 {
-            // Explicit TTL: install the caller-resolved absolute instant if
-            // given (replay), otherwise derive it live.
-            expire_override.unwrap_or_else(|| now_ms.saturating_add(ttl_ms))
-        } else if let Some(ref meta) = old_meta {
-            // Existing key, preserve TTL.
-            meta.expire_at_ms
+        // Determine the target expire_at via the shared KV write-expiry rule.
+        let rule = if ttl_ms > 0 {
+            match expire_override {
+                Some(instant) => crate::engine::kv::KvWriteExpiry::Absolute(instant),
+                None => crate::engine::kv::KvWriteExpiry::TtlMs(ttl_ms),
+            }
         } else {
-            // New key with no TTL request: persistent.
-            NO_EXPIRY
+            crate::engine::kv::KvWriteExpiry::Preserve
         };
+        let expire_at = Self::resolve_write_expiry(old_meta.as_ref(), now_ms, rule);
 
         // Cancel old expiry before mutation.
         if let Some(ref meta) = old_meta

@@ -267,3 +267,83 @@ fn kv_field_set_surrogate_survives_replay() {
         "the surrogate carried in the WAL record must survive replay, not Surrogate::ZERO"
     );
 }
+
+#[test]
+fn kv_field_set_replay_preserves_live_ttl_and_does_not_resurrect_expired_row() {
+    // Mutation that turns this test red: `wal_replay/kv.rs` reading
+    // recovery-time `current_ms()` instead of the record's `system_ordinal`
+    // sees `p_exp` expired during replay, so `if_present: false` (HSET)
+    // recreates `p_exp` with no TTL instead of keeping `expire_at_ms = 15_000`.
+    use crate::control::server::wal_dispatch_kv::encode::{encode_kv_field_set, encode_kv_put};
+
+    let t_put_ms: i64 = 10_000;
+    let expire_at_ms: u64 = 15_000;
+    let t_hset_ms: i64 = 12_000;
+    let ord_put = t_put_ms * nodedb_types::NANOS_PER_MS;
+    let ord_hset = t_hset_ms * nodedb_types::NANOS_PER_MS;
+
+    let seed =
+        nodedb_types::json_to_msgpack(&serde_json::json!({ "hp": 10 })).expect("encode seed doc");
+    let put_rec = encode_kv_put(
+        "players",
+        b"p_exp",
+        &seed,
+        5_000,
+        Some(expire_at_ms),
+        1,
+        &[],
+    )
+    .expect("encode put");
+    let hset_rec = encode_kv_field_set(
+        "players",
+        b"p_exp",
+        &[("mana".to_string(), json_field_bytes(serde_json::json!(5)))],
+        1,
+        false,
+        &[],
+    )
+    .expect("encode field_set");
+
+    let dir = tempfile::tempdir().expect("wal tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+    for (ord, payload) in [(ord_put, put_rec), (ord_hset, hset_rec)] {
+        wal.appender(crate::wal::manager::NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User)
+            .with_system_ordinal(Some(ord))
+            .append_put(
+                TenantId::new(TID),
+                VShardId::new(0),
+                DatabaseId::DEFAULT,
+                &payload,
+            )
+            .expect("append stamped record");
+    }
+    wal.sync().expect("wal sync");
+    let records = wal.replay().expect("wal replay read");
+
+    let mut h = make_core();
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    // At recovery wall-clock time (past 15_000 ms), `p_exp` must remain
+    // expired rather than being resurrected as a persistent row.
+    let now_ms = crate::engine::kv::current_ms();
+    assert!(
+        h.core
+            .kv_engine
+            .get(
+                DatabaseId::DEFAULT.as_u64(),
+                TID,
+                "players",
+                b"p_exp",
+                now_ms
+            )
+            .is_none(),
+        "HSET replay must keep the original expiry and not resurrect an expired row"
+    );
+    let meta = h
+        .core
+        .kv_engine
+        .get_ttl_meta(DatabaseId::DEFAULT.as_u64(), TID, "players", b"p_exp")
+        .expect("meta");
+    assert_eq!(meta.expire_at_ms, expire_at_ms);
+}

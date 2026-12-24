@@ -219,3 +219,157 @@ fn kv_transfer_item_survives_wal_replay_from_empty() {
         "item must be present in the destination collection after replay"
     );
 }
+
+#[test]
+fn kv_transfer_replay_judges_expiry_at_write_instant_so_credit_survives_after_source_expires() {
+    // Mutation that turns this test red: judging expiry in `wal_replay/kv.rs`
+    // with recovery-time `current_ms()` instead of the record's `system_ordinal`
+    // instant sees `alice` expired during replay and drops `bob`'s +30 credit.
+    use crate::control::server::wal_dispatch_kv::encode::{
+        KvTransferFields, encode_kv_put, encode_kv_transfer,
+    };
+
+    let t_put_ms: i64 = 10_000;
+    let expire_at_ms: u64 = 15_000;
+    let t_transfer_ms: i64 = 12_000;
+    let ord_put = t_put_ms * nodedb_types::NANOS_PER_MS;
+    let ord_transfer = t_transfer_ms * nodedb_types::NANOS_PER_MS;
+
+    let put_alice = encode_kv_put(
+        "accounts",
+        b"alice",
+        &kv_doc("balance", 100.0),
+        5_000,
+        Some(expire_at_ms),
+        1,
+        &[],
+    )
+    .expect("encode put alice");
+    let put_bob = encode_kv_put(
+        "accounts",
+        b"bob",
+        &kv_doc("balance", 10.0),
+        0,
+        None,
+        2,
+        &[],
+    )
+    .expect("encode put bob");
+    let transfer = encode_kv_transfer(KvTransferFields {
+        collection: "accounts",
+        source_key: b"alice",
+        dest_key: b"bob",
+        field: "balance",
+        amount: TransferAmount::Float(30.0),
+        debit_surrogate: 1,
+        credit_surrogate: 2,
+        declared: &[],
+    })
+    .expect("encode transfer");
+
+    let dir = tempfile::tempdir().expect("wal tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+    for (ord, payload) in [
+        (ord_put, put_alice),
+        (ord_put + 1, put_bob),
+        (ord_transfer, transfer),
+    ] {
+        wal.appender(crate::wal::manager::NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User)
+            .with_system_ordinal(Some(ord))
+            .append_put(
+                TenantId::new(TID),
+                VShardId::new(0),
+                DatabaseId::DEFAULT,
+                &payload,
+            )
+            .expect("append stamped record");
+    }
+    wal.sync().expect("wal sync");
+    let records = wal.replay().expect("wal replay read");
+
+    let mut h = make_core();
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    // At recovery wall-clock time (far past 15_000 ms), `alice` is expired
+    // while `bob` MUST carry the +30 credit that ran at t = 12_000 ms.
+    let now_ms = crate::engine::kv::current_ms();
+    assert!(
+        h.core
+            .kv_engine
+            .get(
+                DatabaseId::DEFAULT.as_u64(),
+                TID,
+                "accounts",
+                b"alice",
+                now_ms,
+            )
+            .is_none(),
+        "alice must be expired at recovery wall-clock time"
+    );
+    let bob = h
+        .core
+        .kv_engine
+        .get(
+            DatabaseId::DEFAULT.as_u64(),
+            TID,
+            "accounts",
+            b"bob",
+            now_ms,
+        )
+        .expect("bob survives replay with credit");
+    assert_eq!(
+        super::super::handlers::kv::transfer_compute::extract_numeric_field(&bob, "balance"),
+        Some(40.0),
+        "bob must retain the +30 credit transferred while alice was live"
+    );
+}
+
+#[test]
+fn kv_transfer_item_replay_carries_source_ttl_onto_new_destination() {
+    // Mutation that turns this test red: `replay_kv_transfer_item` writing
+    // `dest_key` with `kv.put(..., ttl_ms: 0)` instead of carrying source's
+    // live expiry leaves `sword_1_moved` persistent (`has_ttl == false`).
+    let put_item = PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "inventory"),
+        key: b"sword_1".to_vec(),
+        value: kv_doc("power", 5.0),
+        ttl_ms: 600_000,
+        surrogate: Surrogate::new(1),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+        provenance: None,
+    });
+    let transfer_item = PhysicalPlan::Kv(KvOp::TransferItem {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+        source_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "inventory"),
+        dest_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "trades"),
+        item_key: b"sword_1".to_vec(),
+        dest_key: b"sword_1_moved".to_vec(),
+        surrogate: Surrogate::new(7),
+        source_rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+        dest_rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+    });
+
+    let records = append_via_autocommit(&[put_item, transfer_item]);
+
+    let mut h = make_core();
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    let meta = h
+        .core
+        .kv_engine
+        .get_ttl_meta(
+            DatabaseId::DEFAULT.as_u64(),
+            TID,
+            "trades",
+            b"sword_1_moved",
+        )
+        .expect("moved item meta");
+    assert!(
+        meta.has_ttl,
+        "TRANSFER_ITEM must carry the moved item's TTL to the destination on replay"
+    );
+}

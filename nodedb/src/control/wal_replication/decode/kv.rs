@@ -140,6 +140,7 @@ pub(super) struct ConflictEntry<'a> {
     pub key: &'a [u8],
     pub value: &'a [u8],
     pub ttl_ms: u64,
+    pub zero_ttl: nodedb_physical::physical_plan::KvZeroTtl,
     pub updates: &'a [(String, nodedb_physical::physical_plan::UpdateValue)],
     pub surrogate: u32,
 }
@@ -154,6 +155,7 @@ pub(super) fn insert_on_conflict_update(
         key,
         value,
         ttl_ms,
+        zero_ttl,
         updates,
         surrogate,
     } = entry;
@@ -164,6 +166,7 @@ pub(super) fn insert_on_conflict_update(
         key: key.to_vec(),
         value: value.to_vec(),
         ttl_ms,
+        zero_ttl,
         updates: updates.to_vec(),
         surrogate,
         // No predicate on replay — see `delete`.

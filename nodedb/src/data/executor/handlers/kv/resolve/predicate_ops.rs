@@ -11,7 +11,6 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::field_compute::merge_field_updates;
 use crate::data::executor::handlers::kv::predicate::KvPredicateCtx;
 use crate::data::executor::response_codec;
-use crate::engine::kv::current_ms;
 use nodedb_physical::physical_plan::{DeclaredColumn, KvResolveOutcome, UpdateValue};
 use nodedb_types::DatabaseId;
 
@@ -34,11 +33,11 @@ impl CoreLoop {
             returning,
             rls_filters,
         } = ctx;
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
         let crs = self.crs_context();
         let matched = self.kv_predicate_matches(did, tid, collection, filters, now_ms)?;
 
-        let mut writes: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(matched.len());
+        let mut writes: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, u64)> = Vec::with_capacity(matched.len());
         for (key, body) in matched {
             self.admit_kv_image(rls_write_check, &body, &key, did, tid, collection)?;
             let computed = merge_field_updates(
@@ -59,14 +58,15 @@ impl CoreLoop {
                 collection,
             )?;
             self.check_kv_constraints(did, tid, collection, &computed.new_value, &key)?;
-            writes.push((key, body, computed.new_value));
+            let expire_at_ms = self.kv_resolve_preserved_expiry(did, tid, collection, &key, now_ms);
+            writes.push((key, body, computed.new_value, expire_at_ms));
         }
 
         let response_payload = match returning {
             Some(spec) => {
                 let rows: Vec<(&[u8], &[u8])> = writes
                     .iter()
-                    .map(|(key, _old_body, new_value)| (key.as_slice(), new_value.as_slice()))
+                    .map(|(key, _old_body, new_value, _)| (key.as_slice(), new_value.as_slice()))
                     .collect();
                 self.kv_stored_rows_payload(did, tid, collection, spec, rls_filters, &rows)?
             }
@@ -74,18 +74,17 @@ impl CoreLoop {
         };
         let mutations = writes
             .into_iter()
-            .map(|(key, body, new_value)| {
-                // The row exists and keeps its bound surrogate through the merge.
+            .map(|(key, body, new_value, expire_at_ms)| {
+                // The row exists and keeps its bound surrogate and live TTL
+                // through the merge.
                 rewrite_mutation(
                     DatabaseId::new(did),
                     ResolvedRewrite {
                         collection,
                         key: &key,
                         value: new_value,
-                        // The keyed field merge writes with `ttl_ms: 0`, so the
-                        // resolved rewrite does too.
                         ttl_ms: 0,
-                        expire_at_ms: 0,
+                        expire_at_ms,
                         precondition: body,
                     },
                 )
@@ -113,7 +112,7 @@ impl CoreLoop {
             returning,
             rls_filters,
         } = ctx;
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
         let mut matched = self.kv_predicate_matches(did, tid, collection, filters, now_ms)?;
         if let Some(max) = limit {
             matched.truncate(max);

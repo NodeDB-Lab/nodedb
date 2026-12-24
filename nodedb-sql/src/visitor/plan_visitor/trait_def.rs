@@ -74,7 +74,7 @@ pub trait PlanVisitor {
         &mut self,
         collection: &str,
         entries: &[(SqlValue, Vec<(String, SqlValue)>)],
-        ttl_secs: &[u64],
+        ttl_secs: &[Option<u64>],
         intent: KvInsertIntent,
         on_conflict_updates: &[(String, SqlExpr)],
         returning: Option<&crate::types::ResolvedReturning>,

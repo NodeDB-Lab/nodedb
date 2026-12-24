@@ -4,6 +4,7 @@
 
 use nodedb_types::RlsWriteCheck;
 
+use super::ttl_mode::KvZeroTtl;
 use crate::physical_plan::document::UpdateValue;
 
 /// The rule `KvOp::BatchPut` applies to each entry's key.
@@ -25,9 +26,19 @@ pub enum KvBatchIntent {
     /// `inserted`. RESP `MSET` and the native batch put.
     #[default]
     Put,
-    /// SQL `UPSERT`: overwrite every key. Reports every entry written as
+    /// SQL `UPSERT` where every row supplies an explicit TTL (or `ttl: 0` to
+    /// clear). Overwrites every key and reports every entry written as
     /// `affected`, as one `KvOp::Put` per row does.
     Upsert,
+    /// SQL `UPSERT` where at least one row omits `ttl` (or supplies `NULL`).
+    /// `zero_ttls` gives the per-entry rule when `entry_ttls_ms[i] == 0`
+    /// (`Preserve` keeps a live key's expiry, `Clear` clears it). Depends on
+    /// stored state, so it resolves to a mutation list before proposal or WAL
+    /// append.
+    UpsertPreserve {
+        #[serde(default)]
+        zero_ttls: Vec<KvZeroTtl>,
+    },
     /// SQL `INSERT`: a stored or repeated key refuses the whole batch with
     /// `unique_violation` (SQLSTATE 23505). Nothing is written then.
     Insert,
@@ -44,11 +55,15 @@ pub enum KvBatchIntent {
     /// SQL `INSERT ... ON CONFLICT (key) DO UPDATE SET ...`: an absent key
     /// stores its entry, a stored or repeated key stores the merge of
     /// `updates` into the stored body. `rls_write_check` decides each body
-    /// that persists. Resolves to a mutation list before it is proposed or
-    /// journaled, as `KvOp::InsertOnConflictUpdate` does under a policy.
+    /// that persists. `zero_ttls` gives the per-entry rule when
+    /// `entry_ttls_ms[i] == 0` (defaults to `Preserve`). Resolves to a
+    /// mutation list before it is proposed or journaled, as
+    /// `KvOp::InsertOnConflictUpdate` does under a policy.
     Merge {
         updates: Vec<(String, UpdateValue)>,
         rls_write_check: RlsWriteCheck,
+        #[serde(default)]
+        zero_ttls: Vec<KvZeroTtl>,
     },
 }
 
@@ -58,10 +73,26 @@ impl KvBatchIntent {
     /// store exactly the rows the leader decided.
     pub fn depends_on_stored_rows(&self) -> bool {
         match self {
-            KvBatchIntent::InsertIfAbsent
+            KvBatchIntent::UpsertPreserve { .. }
+            | KvBatchIntent::InsertIfAbsent
             | KvBatchIntent::UpdateIfPresent
             | KvBatchIntent::Merge { .. } => true,
             KvBatchIntent::Put | KvBatchIntent::Upsert | KvBatchIntent::Insert => false,
+        }
+    }
+
+    /// How entry `index` treats `entry_ttls_ms[index] == 0`.
+    pub fn zero_ttl_at(&self, index: usize) -> KvZeroTtl {
+        match self {
+            KvBatchIntent::UpsertPreserve { zero_ttls }
+            | KvBatchIntent::Merge { zero_ttls, .. } => {
+                zero_ttls.get(index).copied().unwrap_or(KvZeroTtl::Preserve)
+            }
+            KvBatchIntent::Put
+            | KvBatchIntent::Upsert
+            | KvBatchIntent::Insert
+            | KvBatchIntent::InsertIfAbsent
+            | KvBatchIntent::UpdateIfPresent => KvZeroTtl::Clear,
         }
     }
 }

@@ -35,7 +35,7 @@ fn metadata_allows_null_key_and_conflict_assignment_while_execute_refuses() {
     convert_kv_insert(
         "rk",
         &single,
-        &[0],
+        &[None],
         KvInsertIntent::Put,
         &conflict,
         TenantId::new(1),
@@ -46,7 +46,7 @@ fn metadata_allows_null_key_and_conflict_assignment_while_execute_refuses() {
     let err = convert_kv_insert(
         "rk",
         &single,
-        &[0],
+        &[None],
         KvInsertIntent::Insert,
         &[],
         TenantId::new(1),
@@ -72,7 +72,7 @@ fn metadata_allows_null_key_and_conflict_assignment_while_execute_refuses() {
     convert_kv_insert(
         "rk",
         &batch,
-        &[0, 0],
+        &[None, None],
         KvInsertIntent::Insert,
         &[],
         TenantId::new(1),
@@ -100,7 +100,7 @@ fn batch_insert_converts_per_row_ttl_secs_to_entry_ttls_ms() {
     let tasks = convert_kv_insert(
         "cache",
         &batch,
-        &[60, 0, 120],
+        &[Some(60), None, Some(120)],
         KvInsertIntent::Insert,
         &[],
         TenantId::new(1),
@@ -114,4 +114,44 @@ fn batch_insert_converts_per_row_ttl_secs_to_entry_ttls_ms() {
         }
         other => panic!("expected BatchPut, got {other:?}"),
     }
+}
+
+#[test]
+fn upsert_distinguishes_omitted_ttl_from_explicit_zero_ttl() {
+    let single = vec![(
+        SqlValue::String("k1".into()),
+        vec![("value".to_string(), SqlValue::String("v1".into()))],
+    )];
+    let preserved = convert_kv_insert(
+        "cache",
+        &single,
+        &[None],
+        KvInsertIntent::Put,
+        &[],
+        TenantId::new(1),
+        &ctx(PlanningPurpose::Execute),
+    )
+    .expect("single-row upsert without ttl");
+    assert!(matches!(
+        &preserved[0].plan,
+        PhysicalPlan::Kv(KvOp::BatchPut {
+            intent: KvBatchIntent::UpsertPreserve { zero_ttls },
+            ..
+        }) if zero_ttls == &[KvZeroTtl::Preserve]
+    ));
+
+    let cleared = convert_kv_insert(
+        "cache",
+        &single,
+        &[Some(0)],
+        KvInsertIntent::Put,
+        &[],
+        TenantId::new(1),
+        &ctx(PlanningPurpose::Execute),
+    )
+    .expect("single-row upsert with explicit ttl 0");
+    assert!(matches!(
+        &cleared[0].plan,
+        PhysicalPlan::Kv(KvOp::Put { ttl_ms: 0, .. })
+    ));
 }

@@ -46,8 +46,14 @@ CREATE COLLECTION sessions (key TEXT PRIMARY KEY) WITH (engine='kv');
 INSERT INTO sessions { key: 'sess_abc123', user_id: 'alice', role: 'admin', ttl: 3600 };
 -- Plain INSERT raises unique_violation (23505) if the key already exists.
 
--- Set-or-overwrite (Redis SET semantics)
+-- Set-or-overwrite (omitting ttl keeps a live row's expiry; ttl: 0 clears it)
 UPSERT INTO sessions { key: 'sess_abc123', user_id: 'alice', role: 'admin', ttl: 3600 };
+
+-- TTL preservation rule:
+-- UPDATE, INSERT ... ON CONFLICT DO UPDATE, UPSERT without a ttl (or ttl: NULL),
+-- RESP HSET, TRANSFER, and TRANSFER_ITEM keep a live row's expiry.
+-- Supplying a positive ttl sets it. Supplying ttl: 0 clears it (equivalent to PERSIST).
+-- RESP SET and MSET without EX/PX clear an existing TTL.
 
 -- Set-if-absent (Redis SETNX semantics)
 INSERT INTO sessions { key: 'sess_abc123', user_id: 'alice', role: 'admin', ttl: 3600 }

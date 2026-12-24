@@ -66,7 +66,7 @@ impl CoreLoop {
         let expire_at_ms = if ttl_ms > 0 {
             expiry_from_ttl(ttl_ms, now_ms)
         } else {
-            self.kv_resolve_preserved_expiry(did, tid, collection, key)
+            self.kv_resolve_preserved_expiry(did, tid, collection, key, now_ms)
         };
         let response_payload =
             response_codec::encode_json_as_msgpack(&serde_json::json!({ "value": new_value }))?;
@@ -136,7 +136,8 @@ impl CoreLoop {
                     key,
                     value: new_bytes,
                     ttl_ms: 0,
-                    expire_at_ms: self.kv_resolve_preserved_expiry(did, tid, collection, key),
+                    expire_at_ms: self
+                        .kv_resolve_preserved_expiry(did, tid, collection, key, now_ms),
                     surrogate,
                     precondition: current,
                 },
@@ -208,7 +209,8 @@ impl CoreLoop {
                     key,
                     value: write_bytes,
                     ttl_ms: 0,
-                    expire_at_ms: self.kv_resolve_preserved_expiry(did, tid, collection, key),
+                    expire_at_ms: self
+                        .kv_resolve_preserved_expiry(did, tid, collection, key, now_ms),
                     surrogate,
                     precondition: current,
                 },
@@ -271,7 +273,8 @@ impl CoreLoop {
                     key,
                     value: write_bytes,
                     ttl_ms: 0,
-                    expire_at_ms: self.kv_resolve_preserved_expiry(did, tid, collection, key),
+                    expire_at_ms: self
+                        .kv_resolve_preserved_expiry(did, tid, collection, key, now_ms),
                     surrogate,
                     precondition: old,
                 },

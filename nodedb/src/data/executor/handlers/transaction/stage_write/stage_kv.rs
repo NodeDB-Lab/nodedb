@@ -135,6 +135,7 @@ impl CoreLoop {
                 value,
                 updates,
                 ttl_ms,
+                zero_ttl,
                 surrogate,
                 rls_write_check,
                 ..
@@ -160,7 +161,7 @@ impl CoreLoop {
                     key,
                     value,
                     updates,
-                    *ttl_ms,
+                    (*ttl_ms, *zero_ttl),
                     (rls_write_check, declared),
                 )
             }

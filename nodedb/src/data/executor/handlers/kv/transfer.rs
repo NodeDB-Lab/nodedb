@@ -15,7 +15,7 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
+use crate::engine::kv::{KvWriteExpiry, entry::NO_EXPIRY};
 
 /// Parameters for an atomic fungible transfer.
 pub(in crate::data::executor) struct TransferParams<'a> {
@@ -93,7 +93,7 @@ impl CoreLoop {
             );
         }
 
-        let now_ms = current_ms();
+        let now_ms = self.kv_ttl_now_ms(task);
 
         // Step 1: Read both values atomically (same core, no interleaving).
         let source_val = self.kv_engine.get(did, tid, collection, source_key, now_ms);
@@ -192,16 +192,19 @@ impl CoreLoop {
         let mut undo = Vec::new();
         for (key, value, surrogate) in ordered {
             let prior_entry = self.kv_put_undo_entry(search_target, key);
-            if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
-                database_id: did,
-                tenant_id: tid,
-                collection,
-                key,
-                value,
-                ttl_ms: 0,
-                now_ms,
-                surrogate,
-            }) {
+            if let Err(e) = self.kv_engine.put_with_expiry(
+                crate::engine::kv::KvPutParams {
+                    database_id: did,
+                    tenant_id: tid,
+                    collection,
+                    key,
+                    value,
+                    ttl_ms: 0,
+                    now_ms,
+                    surrogate,
+                },
+                KvWriteExpiry::Preserve,
+            ) {
                 return self.rollback_kv_error(task, did, tid, undo, e.into());
             }
             undo.push(prior_entry);
@@ -281,7 +284,7 @@ impl CoreLoop {
             );
         }
 
-        let now_ms = current_ms();
+        let now_ms = self.kv_ttl_now_ms(task);
 
         // Step 1: Verify source owns the item.
         let Some(item_data) = self
@@ -289,6 +292,17 @@ impl CoreLoop {
             .get(did, tid, source_collection, item_key, now_ms)
         else {
             return self.response_error(task, ErrorCode::NotFound);
+        };
+        // Capture the moved item's live expiry before deleting it from source:
+        // a timed item carries its expiry to the destination; an untimed item
+        // preserves any live expiry already on the destination.
+        let source_expiry =
+            self.kv_engine
+                .live_expiry_at(did, tid, source_collection, item_key, now_ms);
+        let dest_expiry_rule = if source_expiry != NO_EXPIRY {
+            KvWriteExpiry::Absolute(source_expiry)
+        } else {
+            KvWriteExpiry::Preserve
         };
 
         // The row arriving at the destination meets the destination's
@@ -362,16 +376,19 @@ impl CoreLoop {
             }
         }
         let dst_prior = self.kv_put_undo_entry(dst_target, dest_key);
-        if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
-            database_id: did,
-            tenant_id: tid,
-            collection: dest_collection,
-            key: dest_key,
-            value: dest_data,
-            ttl_ms: 0,
-            now_ms,
-            surrogate,
-        }) {
+        if let Err(e) = self.kv_engine.put_with_expiry(
+            crate::engine::kv::KvPutParams {
+                database_id: did,
+                tenant_id: tid,
+                collection: dest_collection,
+                key: dest_key,
+                value: dest_data,
+                ttl_ms: 0,
+                now_ms,
+                surrogate,
+            },
+            dest_expiry_rule,
+        ) {
             return self.rollback_kv_error(task, did, tid, undo, e.into());
         }
         undo.push(dst_prior);

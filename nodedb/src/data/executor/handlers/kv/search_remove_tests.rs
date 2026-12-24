@@ -281,6 +281,7 @@ fn failing_vector_search_sync_rolls_back_single_and_batch_kv_writes() {
             key: b"k1",
             value: &good_k1,
             ttl_ms: 0,
+            zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
             updates: &[(
                 "emb".to_string(),
                 UpdateValue::Literal(emb_2d_encoded.clone()),

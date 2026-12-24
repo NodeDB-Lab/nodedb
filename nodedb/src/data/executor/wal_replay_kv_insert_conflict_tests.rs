@@ -116,6 +116,7 @@ fn insert_on_conflict_update_merges_onto_existing_key_and_survives_replay() {
         key: b"p1".to_vec(),
         value: excluded.clone(),
         ttl_ms: 0,
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
         updates: updates.clone(),
         surrogate: Surrogate::new(1),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
@@ -168,6 +169,7 @@ fn insert_on_conflict_update_identity_survives_replay() {
             key: key.to_vec(),
             value: obj_bytes(&[("hp", 1)]),
             ttl_ms: 0,
+            zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
             updates: updates.clone(),
             surrogate: Surrogate::new(surrogate),
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
@@ -210,6 +212,7 @@ fn insert_on_conflict_update_onto_absent_key_installs_value_verbatim() {
         key: b"fresh".to_vec(),
         value: excluded.clone(),
         ttl_ms: 0,
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
         updates,
         surrogate: Surrogate::new(3),
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
@@ -351,6 +354,7 @@ fn replay_raw_overwrite(seed: &[u8], incoming: &[u8]) -> Vec<u8> {
         key: b"k".to_vec(),
         value: incoming.to_vec(),
         ttl_ms: 0,
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
         updates: vec![(
             "value".to_string(),
             UpdateValue::Expr(nodedb_query::SqlExpr::ExcludedColumn("value".to_string())),
@@ -406,5 +410,86 @@ fn insert_on_conflict_update_decode_failure_is_skipped_not_panicking() {
         result, None,
         "a non-kv_insert_on_conflict_update-shaped payload must return None, not panic \
          or fabricate a value"
+    );
+}
+
+#[test]
+fn insert_on_conflict_update_replay_preserves_or_clears_ttl_by_zero_ttl_mode() {
+    // Mutation that turns this test red: passing `KvWriteExpiry::Clear` on
+    // `expire_at_ms == None` in `wal_replay_kv_insert_conflict.rs` drops
+    // `keep_k`'s TTL, or ignoring `Some(0)` keeps `clear_k`'s TTL.
+    let updates = vec![(
+        "mana".to_string(),
+        UpdateValue::Literal(
+            nodedb_types::value_to_msgpack(&Value::Integer(9)).expect("encode literal"),
+        ),
+    )];
+    let seed = |key: &[u8], surrogate: u32| {
+        PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "players"),
+            key: key.to_vec(),
+            value: obj_bytes(&[("hp", 10)]),
+            ttl_ms: 600_000,
+            surrogate: Surrogate::new(surrogate),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: Vec::new(),
+            provenance: None,
+        })
+    };
+    let merge =
+        |key: &[u8], surrogate: u32, zero_ttl: nodedb_physical::physical_plan::KvZeroTtl| {
+            PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "players"),
+                key: key.to_vec(),
+                value: obj_bytes(&[("hp", 1)]),
+                ttl_ms: 0,
+                zero_ttl,
+                updates: updates.clone(),
+                surrogate: Surrogate::new(surrogate),
+                rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+                returning: None,
+                rls_filters: Vec::new(),
+            })
+        };
+
+    let records = append_via_autocommit(&[
+        seed(b"keep_k", 1),
+        seed(b"clear_k", 2),
+        merge(
+            b"keep_k",
+            1,
+            nodedb_physical::physical_plan::KvZeroTtl::Preserve,
+        ),
+        merge(
+            b"clear_k",
+            2,
+            nodedb_physical::physical_plan::KvZeroTtl::Clear,
+        ),
+    ]);
+
+    let mut h = make_core();
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    let did = DatabaseId::DEFAULT.as_u64();
+    let keep_meta = h
+        .core
+        .kv_engine
+        .get_ttl_meta(did, TID, "players", b"keep_k")
+        .expect("keep_k meta");
+    assert!(
+        keep_meta.has_ttl,
+        "Preserve zero_ttl must keep live TTL across WAL replay"
+    );
+    let clear_meta = h
+        .core
+        .kv_engine
+        .get_ttl_meta(did, TID, "players", b"clear_k")
+        .expect("clear_k meta");
+    assert!(
+        !clear_meta.has_ttl,
+        "Clear zero_ttl (explicit ttl: 0) must clear TTL across WAL replay"
     );
 }

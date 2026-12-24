@@ -9,9 +9,7 @@
 use nodedb_physical::physical_plan::{KvResolveOutcome, KvResolvedMutation};
 use nodedb_types::DatabaseId;
 
-use super::context::{
-    ResolveResult, ResolvedPut, delete_mutation, expiry_from_ttl, one, put_mutation, qualified,
-};
+use super::context::{ResolveResult, ResolvedPut, delete_mutation, one, put_mutation, qualified};
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::atomic::KvAtomicCtx;
@@ -39,6 +37,7 @@ impl CoreLoop {
             key,
             value,
             ttl_ms,
+            zero_ttl,
             updates,
             surrogate,
             rls_write_check,
@@ -90,6 +89,10 @@ impl CoreLoop {
             ),
         };
 
+        let expiry_rule = crate::engine::kv::KvWriteExpiry::from_op_ttl(ttl_ms, zero_ttl);
+        let expire_at_ms =
+            self.kv_engine
+                .resolve_key_write_expiry(did, tid, collection, key, now_ms, expiry_rule);
         Ok(one(
             put_mutation(
                 DatabaseId::new(did),
@@ -98,7 +101,7 @@ impl CoreLoop {
                     key,
                     value: stored_bytes,
                     ttl_ms,
-                    expire_at_ms: expiry_from_ttl(ttl_ms, now_ms),
+                    expire_at_ms,
                     surrogate,
                     precondition: existing_bytes,
                 },
@@ -217,6 +220,7 @@ impl CoreLoop {
         args: KvFieldSetArgs<'_>,
     ) -> ResolveResult {
         let KvAtomicCtx {
+            task,
             did,
             tid,
             collection,
@@ -224,7 +228,6 @@ impl CoreLoop {
             surrogate,
             rls_write_check,
             declared,
-            ..
         } = ctx;
         let KvFieldSetArgs {
             updates,
@@ -232,7 +235,7 @@ impl CoreLoop {
             returning,
             rls_filters,
         } = args;
-        let now_ms = current_ms();
+        let now_ms = self.kv_ttl_now_ms(task);
         let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
 
         // SQL UPDATE against an absent key is `UPDATE 0`, not a create —
@@ -296,10 +299,9 @@ impl CoreLoop {
                     collection,
                     key,
                     value: computed.new_value,
-                    // `execute_kv_field_set` puts with `ttl_ms: 0`, which clears
-                    // any TTL the key held. Preserved verbatim here.
                     ttl_ms: 0,
-                    expire_at_ms: 0,
+                    expire_at_ms: self
+                        .kv_resolve_preserved_expiry(did, tid, collection, key, now_ms),
                     surrogate,
                     precondition: current,
                 },

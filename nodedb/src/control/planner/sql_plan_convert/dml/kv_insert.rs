@@ -24,7 +24,7 @@ use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 pub(in super::super) fn convert_kv_insert(
     collection: &str,
     entries: &[(SqlValue, Vec<(String, SqlValue)>)],
-    ttl_secs: &[u64],
+    ttl_secs: &[Option<u64>],
     intent: KvInsertIntent,
     on_conflict_updates: &[(String, SqlExpr)],
     tenant_id: TenantId,
@@ -60,7 +60,18 @@ pub(in super::super) fn convert_kv_insert(
         }
     };
     let vshard = collection_key.vshard();
-    let ttl_ms_at = |idx: usize| ttl_secs.get(idx).copied().unwrap_or(0).saturating_mul(1000);
+    let ttl_ms_at = |idx: usize| {
+        ttl_secs
+            .get(idx)
+            .copied()
+            .flatten()
+            .unwrap_or(0)
+            .saturating_mul(1000)
+    };
+    let zero_ttl_at = |idx: usize| match ttl_secs.get(idx).copied().flatten() {
+        None => KvZeroTtl::Preserve,
+        Some(_) => KvZeroTtl::Clear,
+    };
     let task = |plan: KvOp| PhysicalTask {
         tenant_id,
         vshard_id: vshard,
@@ -71,8 +82,14 @@ pub(in super::super) fn convert_kv_insert(
     };
     // A multi-row statement lowers to ONE `BatchPut`: one Data-Plane request
     // and one replicated write for the statement, its rows judged as the
-    // point op judges each. A single row stays a point op.
+    // point op judges each. A single-row SQL `UPSERT` that omits `ttl` also
+    // lowers to `UpsertPreserve` so it resolves and keeps any live key's TTL.
+    let zero_ttls: Vec<KvZeroTtl> = (0..entries.len()).map(zero_ttl_at).collect();
+    let any_preserve = zero_ttls.contains(&KvZeroTtl::Preserve);
     let batch_intent = match intent {
+        KvInsertIntent::Put if key_column.is_none() && entries.len() == 1 && any_preserve => {
+            Some(KvBatchIntent::UpsertPreserve { zero_ttls })
+        }
         _ if entries.len() < 2 => None,
         KvInsertIntent::Insert => Some(KvBatchIntent::Insert),
         KvInsertIntent::InsertIfAbsent => Some(KvBatchIntent::InsertIfAbsent),
@@ -81,7 +98,9 @@ pub(in super::super) fn convert_kv_insert(
             // Filled by the RLS injection pass, which runs after plan
             // conversion.
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            zero_ttls,
         }),
+        KvInsertIntent::Put if any_preserve => Some(KvBatchIntent::UpsertPreserve { zero_ttls }),
         KvInsertIntent::Put => Some(KvBatchIntent::Upsert),
     };
     if let Some(batch_intent) = batch_intent {
@@ -174,6 +193,7 @@ pub(in super::super) fn convert_kv_insert(
                 key,
                 value,
                 ttl_ms,
+                zero_ttl: zero_ttl_at(idx),
                 updates: update_values.clone(),
                 surrogate,
                 // Filled by the RLS injection pass, which runs after plan

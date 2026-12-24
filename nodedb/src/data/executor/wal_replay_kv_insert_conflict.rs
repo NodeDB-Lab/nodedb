@@ -164,10 +164,13 @@ impl CoreLoop {
             now_ms,
             surrogate,
         };
-        let written = self.kv_engine.without_table_quota(|kv| match expire_at_ms {
-            Some(expire_at_ms) => kv.put_with_absolute_expiry(params, expire_at_ms),
-            None => kv.put(params),
-        });
+        let rule = match expire_at_ms {
+            Some(instant) => crate::engine::kv::KvWriteExpiry::Absolute(instant),
+            None => crate::engine::kv::KvWriteExpiry::Preserve,
+        };
+        let written = self
+            .kv_engine
+            .without_table_quota(|kv| kv.put_with_expiry(params, rule));
         if let Err(e) = written {
             self.replay_kv_write_refused("insert_on_conflict", record_lsn, e);
             return 0;

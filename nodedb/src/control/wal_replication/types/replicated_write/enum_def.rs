@@ -437,6 +437,9 @@ pub enum ReplicatedWrite {
         key: Vec<u8>,
         value: Vec<u8>,
         ttl_ms: u64,
+        /// See `KvOp::InsertOnConflictUpdate::zero_ttl`.
+        #[serde(default)]
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl,
         updates: Vec<(String, nodedb_physical::physical_plan::UpdateValue)>,
         surrogate: u32,
         /// See `KvPut::resolved_now_ms`.

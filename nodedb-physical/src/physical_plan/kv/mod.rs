@@ -20,4 +20,4 @@ pub use op::KvOp;
 pub use resolved_mutation::{KvResolveOutcome, KvResolvedMutation};
 pub use sorted_read::{SortedIndexRead, SortedIndexSpec};
 pub use transfer_amount::TransferAmount;
-pub use ttl_mode::KvTtlMode;
+pub use ttl_mode::{KvTtlMode, KvZeroTtl};

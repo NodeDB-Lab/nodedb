@@ -86,7 +86,7 @@ pub use graph::{
 pub use join_type::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_CROSS_JOIN, SCALAR_LEFT_JOIN};
 pub use kv::{
     KvBatchIntent, KvColumnsPending, KvCounterShape, KvDeclaredColumns, KvOp, KvResolveOutcome,
-    KvResolvedMutation, KvTtlMode, SortedIndexRead, SortedIndexSpec, TransferAmount,
+    KvResolvedMutation, KvTtlMode, KvZeroTtl, SortedIndexRead, SortedIndexSpec, TransferAmount,
 };
 pub use lateral_on::{LateralOnSubquery, LateralOnTest};
 pub use meta::MetaOp;

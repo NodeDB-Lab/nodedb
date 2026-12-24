@@ -960,6 +960,7 @@ fn kv_variants_match_oracle() {
             key: Vec::new(),
             value: Vec::new(),
             ttl_ms: 0,
+            zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
             updates: Vec::new(),
             surrogate: Surrogate::new(1),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,

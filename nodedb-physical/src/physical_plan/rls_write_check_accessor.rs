@@ -75,6 +75,7 @@ impl PhysicalPlan {
                 intent:
                     KvBatchIntent::Put
                     | KvBatchIntent::Upsert
+                    | KvBatchIntent::UpsertPreserve { .. }
                     | KvBatchIntent::Insert
                     | KvBatchIntent::InsertIfAbsent
                     | KvBatchIntent::UpdateIfPresent,

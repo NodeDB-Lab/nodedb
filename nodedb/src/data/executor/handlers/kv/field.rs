@@ -151,7 +151,7 @@ impl CoreLoop {
             rls_filters,
         } = args;
         debug!(core = self.core_id, %collection, field_count = updates.len(), "kv field set");
-        let now_ms = current_ms();
+        let now_ms = self.kv_ttl_now_ms(task);
 
         // Read current value.
         let current = self.kv_engine.get(did, tid, collection, key, now_ms);
@@ -223,16 +223,19 @@ impl CoreLoop {
 
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
-        if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
-            database_id: did,
-            tenant_id: tid,
-            collection,
-            key,
-            value: &computed.new_value,
-            ttl_ms: 0,
-            now_ms,
-            surrogate,
-        }) {
+        if let Err(e) = self.kv_engine.put_with_expiry(
+            crate::engine::kv::KvPutParams {
+                database_id: did,
+                tenant_id: tid,
+                collection,
+                key,
+                value: &computed.new_value,
+                ttl_ms: 0,
+                now_ms,
+                surrogate,
+            },
+            crate::engine::kv::KvWriteExpiry::Preserve,
+        ) {
             return self.response_error(task, e);
         }
         if let Err(response) = self.sync_kv_key_search_or_rollback(task, search_target, key, undo) {

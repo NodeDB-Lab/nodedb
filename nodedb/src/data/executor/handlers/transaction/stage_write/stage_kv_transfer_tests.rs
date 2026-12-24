@@ -127,15 +127,23 @@ fn field_set_and_transfers_clear_prior_staged_ttls_and_respect_rollback() {
         (&ck_c, b"k_fs".as_slice()),
         (&ck_c, b"k_src"),
         (&ck_c, b"k_dst"),
-        (&ck_c, b"k_item_src"),
         (&ck_d, b"k_item_dst"),
     ] {
-        assert_eq!(
-            overlay.get_ttl_by_doc_id(ck, &kv_row_identity(k)).unwrap(),
-            Some(StagedTtl::Persist),
-            "prior ExpireAt on {k:?} must be cleared to Persist"
+        assert!(
+            matches!(
+                overlay.get_ttl_by_doc_id(ck, &kv_row_identity(k)).unwrap(),
+                Some(StagedTtl::ExpireAt(_))
+            ),
+            "prior ExpireAt on {k:?} must be preserved across FieldSet/Transfer/TransferItem"
         );
     }
+    assert_eq!(
+        overlay
+            .get_ttl_by_doc_id(&ck_c, &kv_row_identity(b"k_item_src"))
+            .unwrap(),
+        Some(StagedTtl::Persist),
+        "tombstoned k_item_src must clear prior ExpireAt to Persist"
+    );
 
     // Rollback to savepoint restores ExpireAt on all 5 keys.
     core.txn_overlay_mut(txn_id).rollback_to(sp).unwrap();
@@ -156,7 +164,8 @@ fn field_set_and_transfers_clear_prior_staged_ttls_and_respect_rollback() {
         );
     }
 
-    // Commit Expire + FieldSet/Transfer/TransferItem end-to-end and verify persistence.
+    // Commit Expire + FieldSet/Transfer/TransferItem end-to-end and verify
+    // preserved TTLs survive commit.
     let mut commit_plans = Vec::new();
     for (c_name, k) in [
         ("c", b"k_fs".as_slice()),
@@ -182,6 +191,6 @@ fn field_set_and_transfers_clear_prior_staged_ttls_and_respect_rollback() {
         ("dest", b"k_item_dst"),
     ] {
         let meta = core.kv_engine.get_ttl_meta(did, TID, c_name, k).unwrap();
-        assert!(!meta.has_ttl, "committed key {k:?} must be persistent");
+        assert!(meta.has_ttl, "committed key {k:?} must keep its TTL");
     }
 }

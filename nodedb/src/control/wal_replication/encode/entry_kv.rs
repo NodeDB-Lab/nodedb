@@ -123,6 +123,7 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
             key,
             value,
             ttl_ms,
+            zero_ttl,
             updates,
             surrogate,
             // A follower has no writing identity; decode stamps `already_decided_elsewhere()`.
@@ -137,6 +138,7 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
                 ttl_ms: *ttl_ms,
                 surrogate: surrogate.as_u32(),
             },
+            *zero_ttl,
             updates,
             WireReturning {
                 returning,

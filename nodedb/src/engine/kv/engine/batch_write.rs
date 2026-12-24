@@ -4,6 +4,7 @@ use super::KvEngine;
 use crate::engine::kv::batch_put::KvBatchPutParams;
 use crate::engine::kv::engine_write::{KvPutParams, UnboundKvWrite};
 use crate::engine::kv::entry::NO_EXPIRY;
+use crate::engine::kv::write_expiry::KvWriteExpiry;
 use crate::engine::kv::write_refusal::KvWriteRefusal;
 
 impl KvEngine {
@@ -42,6 +43,55 @@ impl KvEngine {
                 now_ms,
                 surrogate,
             });
+            if !count_new_row(&mut written, put) {
+                break;
+            }
+        }
+        self.close_write_scope(guard);
+        written
+    }
+
+    /// BATCH PUT governed by a per-entry [`KvWriteExpiry`] slice.
+    ///
+    /// Entries beyond `rules.len()` fall back to `KvWriteExpiry::TtlMs(ttl_ms)`.
+    pub fn batch_put_with_expiry(
+        &mut self,
+        params: KvBatchPutParams<'_>,
+        rules: &[KvWriteExpiry],
+    ) -> Result<usize, KvWriteRefusal> {
+        check_batch(&params)?;
+        self.check_collection_identity(params.database_id, params.tenant_id, params.collection)?;
+        let KvBatchPutParams {
+            database_id,
+            tenant_id,
+            collection,
+            entries,
+            entry_ttls_ms,
+            now_ms,
+            surrogates,
+        } = params;
+        // One apply scope: every row of the batch stamps one ordinal.
+        let guard = self.open_write_scope(None);
+        let mut written = Ok(0);
+        for (idx, ((key, value), &surrogate)) in entries.iter().zip(surrogates).enumerate() {
+            let ttl_ms = entry_ttls_ms.get(idx).copied().unwrap_or(0);
+            let rule = rules
+                .get(idx)
+                .copied()
+                .unwrap_or(KvWriteExpiry::TtlMs(ttl_ms));
+            let put = self.put_with_expiry(
+                KvPutParams {
+                    database_id,
+                    tenant_id,
+                    collection,
+                    key: key.as_slice(),
+                    value: value.as_slice(),
+                    ttl_ms,
+                    now_ms,
+                    surrogate,
+                },
+                rule,
+            );
             if !count_new_row(&mut written, put) {
                 break;
             }

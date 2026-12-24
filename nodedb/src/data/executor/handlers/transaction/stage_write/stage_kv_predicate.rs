@@ -150,8 +150,13 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
-            if let Err(e) = self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
-            {
+            if let Err(e) = self.preserve_kv_base_ttl_for_slot(
+                txn_id,
+                &coll_key,
+                row.surrogate,
+                &row.doc_id,
+                &row.key,
+            ) {
                 return self.response_error(task, e);
             }
             let staged_res = match row.wal_surrogate {

@@ -146,6 +146,7 @@ pub fn wal_append_kv_op(
             key,
             value,
             ttl_ms,
+            zero_ttl,
             updates,
             surrogate,
             // Compiled RLS predicate is a session property, not the row's — stays out.
@@ -156,6 +157,15 @@ pub fn wal_append_kv_op(
         } => {
             let (now_ms, expire_at_ms) = resolve_expiry(*ttl_ms, now_override)?;
             resolved_now_ms = now_ms;
+            // `None` means preserve a live key's TTL on replay; `Some(0)` means
+            // explicit `ttl: 0` (clear TTL); `Some(ms)` installs `ms` verbatim.
+            let expire_at_ms = match expire_at_ms {
+                Some(instant) => Some(instant),
+                None if *zero_ttl == nodedb_physical::physical_plan::KvZeroTtl::Clear => {
+                    Some(crate::engine::kv::entry::NO_EXPIRY)
+                }
+                None => None,
+            };
             let entry = encode_kv_insert_on_conflict_update(KvInsertOnConflictRecord {
                 collection: collection.as_str(),
                 key,
