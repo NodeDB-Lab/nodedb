@@ -9,10 +9,12 @@
 //! - [`carry`]: the open streams a group snapshot carries.
 //! - [`leave`]: the drop of a left group's streams.
 //! - [`owed`]: the groups whose replica here owes a snapshot install.
-//! - [`abandon`]: the session streams whose abandon proposal failed.
+//! - [`abandon`]: the session streams whose abandon is still to apply.
+//! - [`abandoned`]: the session streams whose abandon applied.
 //! - [`error`]: why a stream refused an entry.
 
 pub mod abandon;
+mod abandoned;
 pub mod carry;
 pub mod error;
 pub mod leave;

@@ -9,6 +9,7 @@
 //! - [`propose_stream`]: the proposal of a redo whose content arrives in
 //!   parts.
 //! - [`abandon`]: the retry of a failed stream abandon.
+//! - [`abandon_forward`]: the abandon for a group on other nodes only.
 //! - [`sum_targets`]: what the payload derives from the commit's buffered
 //!   plans.
 //! - [`pins`]: the config content the proposer pins for the validate.
@@ -16,6 +17,8 @@
 //!   content, one page at a time.
 
 pub mod abandon;
+mod abandon_forward;
+mod abandon_forward_error;
 pub mod apply;
 pub mod chunks;
 pub(super) mod dp_staged;
