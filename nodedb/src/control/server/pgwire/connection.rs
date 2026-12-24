@@ -4,8 +4,9 @@
 //!
 //! The pgwire crate owns message decoding and protocol handlers. This module
 //! mirrors its public socket orchestration so a panic in one client connection
-//! cannot unwind the listener task. Normal protocol errors retain pgwire's
-//! `process_error` state transitions; only panics get the fixed fatal reply.
+//! cannot unwind the listener task. Protocol errors are sent with pgwire's
+//! `process_error`. A startup error or a `FATAL` is sent alone and ends the
+//! loop. Only panics get the fixed fatal reply.
 
 use std::future::Future;
 use std::io;
@@ -16,7 +17,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::{FutureExt, SinkExt, StreamExt};
 use pgwire::api::{ClientInfo, ErrorHandler, PgWireConnectionState};
-use pgwire::error::ErrorInfo;
+use pgwire::error::{ErrorInfo, PgWireError};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::tokio::server::{MaybeTls, negotiate_tls, process_error, process_message};
 use tokio::net::TcpStream;
@@ -24,6 +25,7 @@ use tracing::warn;
 
 use crate::control::security::tls_policy::TransportSecurity;
 
+use super::closing::drain_and_drop;
 use super::connection_identity::PgConnectionContext;
 use super::factory::NodeDbPgHandlerFactory;
 
@@ -185,11 +187,12 @@ async fn run_inner(
     };
 
     loop {
-        let next = if matches!(
+        let in_startup = matches!(
             socket.state(),
             PgWireConnectionState::AwaitingStartup
                 | PgWireConnectionState::AuthenticationInProgress
-        ) {
+        );
+        let next = if in_startup {
             tokio::select! {
                 _ = &mut startup_timeout => None,
                 result = AssertUnwindSafe(socket.next()).catch_unwind() => {
@@ -268,16 +271,38 @@ async fn run_inner(
             break;
         }
 
-        match AssertUnwindSafe(process_error(&mut socket, error, is_extended_query))
-            .catch_unwind()
-            .await
-        {
+        // Every startup error is `FATAL`, and a `FATAL` ends the connection.
+        // `process_error` would send `ReadyForQuery` after it and leave this
+        // loop reading, so a `FATAL` is sent here and nothing follows it.
+        let mut info = ErrorInfo::from(error);
+        if in_startup {
+            info.severity = "FATAL".to_owned();
+        }
+        let ends_connection = info.is_fatal();
+        let reply = async {
+            if ends_connection {
+                socket
+                    .send(PgWireBackendMessage::ErrorResponse(info.into()))
+                    .await?;
+                socket.close().await
+            } else {
+                let error = PgWireError::UserError(Box::new(info));
+                process_error(&mut socket, error, is_extended_query).await
+            }
+        };
+
+        match AssertUnwindSafe(reply).catch_unwind().await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {
                 recover_from_panic!(&mut socket, &mut panic_response);
                 break;
             }
+        }
+
+        if ends_connection {
+            drain_and_drop(socket.into_inner());
+            break;
         }
     }
 

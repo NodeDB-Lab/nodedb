@@ -12,19 +12,16 @@
 //!
 //! [`StartupSinkGate`] forwards `SASLContinue` and `SASLFinal` immediately and
 //! buffers everything starting at `AuthenticationOk`. On success it flushes the
-//! held burst in order. On a `FATAL` refusal it drops the held burst, sends
-//! `ErrorResponse(FATAL)`, and closes the socket directly so `pgwire`'s
-//! `process_error` cannot append a trailing `ReadyForQuery`.
+//! held burst in order. On a `FATAL` refusal the gate is dropped with the held
+//! burst, and the connection loop sends the refusal and closes.
 
 use std::collections::HashMap;
-use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures::sink::{Sink, SinkExt};
 use pgwire::api::{ClientInfo, PgWireConnectionState, SessionExtensions};
-use pgwire::error::{ErrorInfo, PgWireError};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::ProtocolVersion;
 use pgwire::messages::response::TransactionStatus;
@@ -62,22 +59,6 @@ impl<'a, C> StartupSinkGate<'a, C> {
             self.inner.feed(msg).await?;
         }
         self.inner.flush().await
-    }
-
-    /// Drop held messages, emit `ErrorResponse(FATAL)`, and close the socket
-    /// directly so no `ReadyForQuery` is sent before or after `FATAL`.
-    pub(super) async fn refuse_fatal(&mut self, error: PgWireError) -> Result<(), C::Error>
-    where
-        C: Sink<PgWireBackendMessage> + Unpin,
-        C::Error: Debug,
-    {
-        self.holding = false;
-        self.held.clear();
-        let error_info: ErrorInfo = error.into();
-        self.inner
-            .send(PgWireBackendMessage::ErrorResponse(error_info.into()))
-            .await?;
-        self.inner.close().await
     }
 }
 

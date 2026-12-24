@@ -57,9 +57,7 @@ pub(crate) enum AuthStartup {
 /// A catalog read failure is refused for the same reason — it says nothing
 /// about whether the database exists, so it cannot become a fallback.
 ///
-/// Every refusal is `FATAL`. A non-fatal error leaves the connection open, and
-/// on the SCRAM path, where ReadyForQuery is already sent, the client reads the
-/// error as the reply to its first statement.
+/// Every refusal is `FATAL`.
 fn bind_startup_database<C: pgwire::api::ClientInfo>(
     client: &C,
     session_id: crate::control::server::shared::session::SessionId,
@@ -204,7 +202,8 @@ fn admission_refusal(error: &AdmissionError) -> PgWireError {
     )
 }
 
-/// A `FATAL` startup refusal. pgwire closes the connection after sending it.
+/// A `FATAL` startup refusal. The connection loop closes the connection after
+/// sending it.
 fn startup_refusal(code: &str, message: String) -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new(
         "FATAL".to_owned(),
@@ -241,9 +240,6 @@ impl StartupHandler for AuthStartup {
                     // identities must remain connection-local, including the
                     // empty-store bootstrap identity.
                     let identity = handler.resolve_trust_user(client)?;
-                    handler
-                        .sessions
-                        .set_identity(handler.session_id, identity.clone());
                     // Before AuthenticationOk, for the same reason the trust
                     // user is: once `finish_authentication` announces
                     // ReadyForQuery the client treats the connection as
@@ -255,6 +251,9 @@ impl StartupHandler for AuthStartup {
                     // AuthenticationOk, for the same reason.
                     admit_connection(handler, &identity)?;
                     bind_connection(client, handler, &identity)?;
+                    // Stored only once the session is open: a statement runs
+                    // for a trust connection that has a stored identity.
+                    handler.sessions.set_identity(handler.session_id, identity);
                     pgwire::api::auth::finish_authentication(
                         client,
                         &super::provider::nodedb_parameter_provider(),
@@ -340,10 +339,9 @@ impl StartupHandler for AuthStartup {
                             Ok(()) => {
                                 gate.flush_held().await?;
                             }
-                            Err(fatal) => {
-                                gate.refuse_fatal(fatal).await?;
-                                return Ok(());
-                            }
+                            // The connection loop sends the refusal and
+                            // reads nothing more from this client.
+                            Err(fatal) => return Err(fatal),
                         }
                     }
                     Err(_) if was_in_auth => {
