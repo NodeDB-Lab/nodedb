@@ -97,7 +97,7 @@ fn plan_set_expr(
 ) -> Result<SqlPlan> {
     match expr {
         SetExpr::Select(select) => {
-            // Wrap in a dummy Query to reuse plan_query.
+            // Wrap in a dummy Query to reuse the query planner.
             let query = ast::Query {
                 with: None,
                 body: Box::new(SetExpr::Select(select.clone())),
@@ -113,7 +113,7 @@ fn plan_set_expr(
             if statement_output {
                 super::select::plan_statement_query(&query, catalog, functions, temporal)
             } else {
-                super::select::plan_query(&query, catalog, functions, temporal)
+                super::select::plan_nested_arm(&query, catalog, functions, temporal)
             }
         }
         SetExpr::SetOperation {

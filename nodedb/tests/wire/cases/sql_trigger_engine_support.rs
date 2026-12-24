@@ -158,7 +158,7 @@ async fn each_engine_accepts_the_triggers_its_writes_fire() {
             let name = format!("t_{collection}_{form}");
             let sql = format!(
                 "CREATE TRIGGER {name} {header} ON {collection} FOR EACH ROW {option} \
-                 BEGIN RETURN; END"
+                 BEGIN RETURN NULL; END"
             );
             let accepted = match accepts {
                 Accepts::Every => true,
@@ -195,7 +195,7 @@ async fn a_trigger_on_a_missing_collection_is_undefined() {
 
     refused(
         &server,
-        "CREATE TRIGGER orphan AFTER INSERT ON nowhere FOR EACH ROW BEGIN RETURN; END",
+        "CREATE TRIGGER orphan AFTER INSERT ON nowhere FOR EACH ROW BEGIN RETURN NULL; END",
         "42P01",
         &["'nowhere'"],
     )
@@ -214,7 +214,7 @@ async fn a_block_sees_the_engine_of_its_own_collection() {
     exec(
         &server,
         "CREATE TRIGGER b_docs_before BEFORE INSERT ON b_docs FOR EACH ROW \
-         BEGIN RETURN; END",
+         BEGIN RETURN NULL; END",
     )
     .await;
     exec(&server, "COMMIT").await;
@@ -227,7 +227,7 @@ async fn a_block_sees_the_engine_of_its_own_collection() {
     .await;
     refused(
         &server,
-        "CREATE TRIGGER b_kv_before BEFORE INSERT ON b_kv FOR EACH ROW BEGIN RETURN; END",
+        "CREATE TRIGGER b_kv_before BEFORE INSERT ON b_kv FOR EACH ROW BEGIN RETURN NULL; END",
         "0A000",
         &["'b_kv'", "engine kv"],
     )
@@ -252,12 +252,12 @@ async fn a_conversion_refuses_to_strand_a_trigger() {
     .await;
     exec(
         &server,
-        "CREATE TRIGGER c_keeps AFTER INSERT ON c_docs FOR EACH ROW BEGIN RETURN; END",
+        "CREATE TRIGGER c_keeps AFTER INSERT ON c_docs FOR EACH ROW BEGIN RETURN NULL; END",
     )
     .await;
     exec(
         &server,
-        "CREATE TRIGGER c_lost BEFORE INSERT ON c_docs FOR EACH ROW BEGIN RETURN; END",
+        "CREATE TRIGGER c_lost BEFORE INSERT ON c_docs FOR EACH ROW BEGIN RETURN NULL; END",
     )
     .await;
 

@@ -11,12 +11,14 @@ use nodedb_columnar::pk_index::encode_pk;
 use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
 
+use super::stage_columnar_admission::check_installable_rows;
 use super::stage_columnar_dml::StageColumnarUpdateParams;
 use super::stage_columnar_schema::StageDisplacedPkCheck;
 use crate::bridge::envelope::Response;
 use crate::bridge::scan_filter::decode_scan_filters;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::bitemporal_time::raised_above;
+use crate::data::executor::enforcement::check_constraint::CheckSubqueries;
 use crate::data::executor::handlers::columnar_assignments::ColumnarAssignments;
 use crate::data::executor::handlers::columnar_resolve_dml::{
     ResolvedUpdateEntry, resolved_update_entry,
@@ -55,13 +57,22 @@ pub(super) fn moves_a_row(
 impl CoreLoop {
     /// Report the rows a block's columnar `UPDATE` writes, as
     /// [`ResolvedUpdateEntry`] rows without versions. Stages nothing.
+    ///
+    /// The pass carries no subquery values. The `ResolvedUpdate` it leads to
+    /// stages with them, and that stage judges the same post-images.
     pub(in crate::data::executor) fn execute_columnar_block_resolve(
         &mut self,
         params: StageColumnarUpdateParams<'_>,
     ) -> Response {
         let task = params.task;
         let collection = params.collection;
-        let resolved = match self.resolve_block_columnar_update(params) {
+        let held = std::mem::replace(
+            &mut self.apply_scope.check_subqueries,
+            CheckSubqueries::Judged,
+        );
+        let resolved = self.resolve_block_columnar_update(params);
+        self.apply_scope.check_subqueries = held;
+        let resolved = match resolved {
             Ok(resolved) => resolved,
             Err(resp) => return resp,
         };
@@ -158,13 +169,9 @@ impl CoreLoop {
                 }
             }
         }
-        // Every row is held to the row image limit before the first stages.
-        for (_, row) in &new_rows {
-            if let Err(e) = crate::data::executor::row_image_native::check_columnar_row(
-                collection, &schema, row,
-            ) {
-                return Err(self.response_error(task, e));
-            }
+        let rows = new_rows.iter().map(|(_, row)| row.as_slice());
+        if let Err(e) = check_installable_rows(collection, &schema, rows) {
+            return Err(self.response_error(task, e));
         }
         self.stage_admit_columnar_rows(
             task,

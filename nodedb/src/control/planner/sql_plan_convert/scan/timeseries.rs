@@ -9,7 +9,7 @@ use crate::types::TenantId;
 use nodedb_physical::physical_plan::*;
 
 use super::super::aggregate::{
-    agg_expr_to_pair, extract_computed_columns, extract_projection_names,
+    agg_expr_to_pair, extract_computed_columns, extract_projection_names, keeps_source_key,
 };
 use super::super::expr::convert_sort_keys;
 use super::super::filter::{serialize_filters, serialize_timeseries_filters};
@@ -111,7 +111,9 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_timeseries_scan(
 /// The computed columns of a raw timeseries scan. A raw scan with computed
 /// columns emits only those columns, so a plain column projected beside a
 /// computed one (`SELECT code AS id, score`) rides along as an identity
-/// column under its own name, in SELECT-list order. A projection with no
+/// column under its own name, in SELECT-list order. A renamed column that
+/// keeps its source key (see [`keeps_source_key`]) rides along under that
+/// key too, once. A projection with no
 /// computed column, or with `*`, keeps every stored column as before.
 fn timeseries_computed_columns(
     projection: &[nodedb_sql::types::Projection],
@@ -126,9 +128,18 @@ fn timeseries_computed_columns(
     if !has_computed || has_star {
         return extract_computed_columns(projection, &[], false);
     }
-    let columns: Vec<crate::bridge::expr_eval::ComputedColumn> = projection
+    let mut columns: Vec<crate::bridge::expr_eval::ComputedColumn> = projection
         .iter()
         .filter_map(|p| match p {
+            Projection::Computed {
+                expr: nodedb_sql::types::SqlExpr::Column { name, .. },
+                alias,
+            } if keeps_source_key(projection, alias, false) => {
+                Some(crate::bridge::expr_eval::ComputedColumn {
+                    alias: name.clone(),
+                    expr: crate::bridge::expr_eval::SqlExpr::Column(name.clone()),
+                })
+            }
             Projection::Column(name) => Some(crate::bridge::expr_eval::ComputedColumn {
                 alias: name.clone(),
                 expr: crate::bridge::expr_eval::SqlExpr::Column(name.clone()),
@@ -142,6 +153,8 @@ fn timeseries_computed_columns(
             Projection::CpComputed { .. } | Projection::Star | Projection::QualifiedStar(_) => None,
         })
         .collect();
+    let mut seen = std::collections::HashSet::new();
+    columns.retain(|column| seen.insert(column.alias.clone()));
     zerompk::to_msgpack_vec(&columns).map_err(|e| crate::Error::Internal {
         detail: format!("serialize computed columns: {e}"),
     })

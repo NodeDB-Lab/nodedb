@@ -67,9 +67,10 @@ impl CoreLoop {
         // stages no row. `CalvinResolve` refuses a missing one.
         let marker = self.txn_overlay_mut(txn_id).journal_len();
         let staged = self.stage_calvin_overlay(task, txn_id, tenant_id, plan)?;
-        // The SRID refusal a session statement gets is an abort vote here.
+        // The refusal a session statement gets for a geometry or a vector its
+        // index does not take is an abort vote here.
         let scope = (task.request.database_id, tenant_id);
-        self.check_staged_geometry_srids(txn_id, scope, plan, marker)
+        self.check_staged_index_cells(txn_id, scope, plan, marker)
             .map_err(ErrorCode::from)?;
         let staged = owned_edge_count(task.request.vshard_id, plan, staged, staging)?;
         // A derived plan, such as a graph edge or a guard beside a document

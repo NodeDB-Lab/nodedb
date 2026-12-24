@@ -7,7 +7,6 @@
 //! functions here, so the three can never disagree about which version of a
 //! row is current or how a predicate sees it.
 
-use crate::data::executor::handlers::transaction::overlay::staged_vector_sidecar;
 use std::ops::ControlFlow;
 
 use nodedb_types::{StorageKey, Surrogate, SurrogateBitmap};
@@ -102,22 +101,21 @@ impl CoreLoop {
             format.as_format_ref()
         };
         let identity_column = self.identity_column(database_id.as_u64(), tid, collection);
-        let admits = |key: &StorageKey, bytes: &[u8]| -> crate::Result<bool> {
-            gate.admits(&text_row_image(key, bytes, body_format, &identity_column)?)
+        let admits = |key: &StorageKey,
+                      bytes: &[u8],
+                      format: SparseBodyFormatRef<'_>|
+         -> crate::Result<bool> {
+            gate.admits(&text_row_image(key, bytes, format, &identity_column)?)
         };
         let coll_key = (database_id, tenant, collection.to_string());
-        let overlay = match task.request.txn_id.filter(|_| cut.merge_overlay) {
-            Some(txn_id) => {
-                // Read-your-own-writes refreshes the lease (see the reaper).
-                self.touch_overlay(txn_id);
-                self.txn_overlays.get(&txn_id)
-            }
-            None => None,
-        };
+        let staged_rows = self.search_staged_rows(task, &coll_key, cut)?;
 
         let deadline = DeadlineCheck::for_task(task);
         let mut eligible = SurrogateBitmap::new();
-        if overlay.is_none_or(|o| o.base_visible(&coll_key)) {
+        if staged_rows
+            .as_ref()
+            .is_none_or(|rows| rows.overlay.base_visible(&coll_key))
+        {
             if non_sparse {
                 for (surrogate, bytes) in self.engine_rows_with_surrogates_at(
                     database_id.as_u64(),
@@ -129,7 +127,7 @@ impl CoreLoop {
                         return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
                     }
                     let key = StorageKey::for_surrogate(surrogate);
-                    if admits(&key, &bytes)? {
+                    if admits(&key, &bytes, body_format)? {
                         eligible.insert(surrogate);
                     }
                 }
@@ -146,7 +144,7 @@ impl CoreLoop {
                                         ErrorCode::DeadlineExceeded,
                                     ));
                                 }
-                                if admits(key, bytes)? {
+                                if admits(key, bytes, body_format)? {
                                     eligible.insert(key.surrogate());
                                 }
                                 Ok(ControlFlow::Continue(()))
@@ -158,7 +156,11 @@ impl CoreLoop {
                         // error is held and returned once the scan ends.
                         let failure: std::cell::RefCell<Option<crate::Error>> =
                             std::cell::RefCell::new(None);
-                        let predicate = |key: &StorageKey, bytes: &[u8]| match admits(key, bytes) {
+                        let predicate = |key: &StorageKey, bytes: &[u8]| match admits(
+                            key,
+                            bytes,
+                            body_format,
+                        ) {
                             Ok(admitted) => admitted,
                             Err(e) => {
                                 failure.borrow_mut().get_or_insert(e);
@@ -190,27 +192,21 @@ impl CoreLoop {
                 }
             }
         }
-        if let Some(overlay) = overlay {
-            for item in overlay.iter_for_collection(&coll_key) {
+        if let Some(rows) = staged_rows {
+            for item in rows.overlay.iter_for_collection(&coll_key) {
                 if deadline.expired() {
                     return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
                 }
                 let (surrogate, staged) = item?;
-                let surrogate = Surrogate::new(surrogate);
                 let keep = match &*staged {
-                    // A staged vector-primary put holds its sidecar inside
-                    // the staged row.
-                    Staged::Put(body)
-                        if matches!(body_format, SparseBodyFormatRef::VectorSidecar) =>
-                    {
-                        admits(
-                            &StorageKey::for_surrogate(surrogate),
-                            &staged_vector_sidecar(body)?,
-                        )?
-                    }
-                    Staged::Put(body) => admits(&StorageKey::for_surrogate(surrogate), body)?,
+                    Staged::Put(body) => admits(
+                        &StorageKey::for_surrogate(Surrogate::new(surrogate)),
+                        &rows.row(surrogate, body)?,
+                        rows.format(),
+                    )?,
                     Staged::Tombstone => false,
                 };
+                let surrogate = Surrogate::new(surrogate);
                 if keep {
                     eligible.insert(surrogate);
                 } else {

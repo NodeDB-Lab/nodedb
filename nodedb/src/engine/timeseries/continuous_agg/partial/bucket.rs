@@ -72,14 +72,23 @@ impl PartialAggregate {
 
     /// The final value of `expr` over this bucket. `layout` is the layout
     /// this bucket was built with. A column the bucket has no numeric cell
-    /// for finalizes to NULL, except `COUNT`, which counts rows.
+    /// for finalizes to NULL, except `COUNT`: `COUNT(*)` counts rows, and
+    /// `COUNT(column)` counts the rows whose cell is present.
     pub fn finalize(
         &self,
         expr: &AggregateExpr,
         layout: &ColumnLayout,
     ) -> Result<Value, EvalError> {
         if expr.function == AggFunction::Count {
-            return i64::try_from(self.count)
+            let counted = if expr.source_column == "*" {
+                self.count
+            } else {
+                layout
+                    .slot(&expr.source_column)
+                    .and_then(|slot| self.columns.get(slot))
+                    .map_or(0, |column| column.cells)
+            };
+            return i64::try_from(counted)
                 .map(Value::Integer)
                 .map_err(|_| EvalError::NumericOverflow { function: "count" });
         }

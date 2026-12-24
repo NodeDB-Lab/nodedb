@@ -74,26 +74,23 @@ impl CoreLoop {
             truncate_to,
         } = params;
         let coll_key = (database_id, tid, collection.to_string());
-        // Read-your-own-writes refreshes the lease (see the reaper).
-        self.touch_overlay(txn_id);
-        if let Some(overlay) = self.txn_overlays.get(&txn_id) {
+        if let Some(rows) = self.staged_rows(txn_id, &coll_key)? {
             // A staged TRUNCATE hides every base hit; staged puts re-enter below.
-            if overlay.is_truncated(&coll_key) {
+            if rows.overlay.is_truncated(&coll_key) {
                 hits.clear();
             }
-            let format = self.sparse_body_format(database_id, tid, collection);
             let mut seen: HashMap<HybridFusionKey, usize> = hits
                 .iter()
                 .enumerate()
                 .map(|(idx, h)| (h.id, idx))
                 .collect();
-            for item in overlay.iter_for_collection(&coll_key) {
+            for item in rows.overlay.iter_for_collection(&coll_key) {
                 let (surrogate, staged) = item?;
                 let key = HybridFusionKey::for_surrogate(Surrogate::new(surrogate));
                 let scored = match &*staged {
                     Staged::Tombstone => None,
                     Staged::Put(body) => {
-                        let doc = self.decode_indexed_body(&coll_key, body)?;
+                        let doc = self.staged_indexed_doc(&rows, surrogate, body)?;
                         doc.as_ref()
                             .and_then(|doc| doc.get(field_name))
                             .and_then(serde_json::Value::as_str)
@@ -110,11 +107,7 @@ impl CoreLoop {
                         }
                     }
                     Some((score, body)) => {
-                        let body = crate::data::executor::scan_normalize::sparse_body_to_msgpack(
-                            body,
-                            format.as_format_ref(),
-                        )?
-                        .into_owned();
+                        let body = rows.msgpack(surrogate, body)?;
                         match seen.get(&key).copied() {
                             Some(idx) => {
                                 hits[idx].distance = score;

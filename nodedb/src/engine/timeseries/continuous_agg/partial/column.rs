@@ -32,6 +32,8 @@ pub struct TimedCell {
 /// Partial aggregate state of one source column.
 #[derive(Debug, Default, zerompk::ToMessagePack, zerompk::FromMessagePack)]
 pub struct ColumnPartial {
+    /// The number of present cells added. `COUNT(column)` reads it.
+    pub cells: u64,
     /// Exact SUM / AVG state. Its count is the number of cells added.
     pub sum: ExactSum,
     /// Smallest cell, as added.
@@ -136,6 +138,7 @@ impl ColumnPartial {
     /// Feed the sketches and the extremes with one cell. `hash` is its sketch
     /// identity, `reading` its numeric `f64` reading (absent for non-numeric types).
     fn add_cell(&mut self, ts: i64, cell: Value, hash: u64, reading: Option<f64>) {
+        self.cells += 1;
         if let Some(hll) = &mut self.hll {
             hll.add(hash);
         }
@@ -164,6 +167,7 @@ impl ColumnPartial {
 
     /// Fold `other` into this state without loss.
     pub fn merge(&mut self, other: &ColumnPartial) {
+        self.cells += other.cells;
         self.sum.merge(&other.sum);
         if let Some(min) = &other.min
             && value_replaces(min, self.min.as_ref(), false)

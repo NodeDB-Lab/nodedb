@@ -120,6 +120,10 @@ pub struct CollectionOverlay {
     /// collection previewed to. The next stage-time preview resolves against
     /// it, the chain the COMMIT resolve follows.
     pub(super) ts_preview_schema: Option<ColumnarSchema>,
+    /// Whether the puts are KV values. A KV collection with no committed row
+    /// has no table in the KV engine yet, so the staging write records the
+    /// layout. Excluded from `is_empty`: it describes puts and is not one.
+    pub(super) kv_rows: bool,
 }
 
 impl CollectionOverlay {

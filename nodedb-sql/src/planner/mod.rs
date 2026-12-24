@@ -40,6 +40,7 @@ pub mod index_ddl;
 pub mod join;
 pub mod lateral;
 pub mod merge;
+pub(crate) mod nested_projection;
 pub mod predicate_coerce;
 pub mod predicate_fold;
 pub mod returning;

@@ -42,6 +42,7 @@ use nodedb_columnar::pk_index::encode_pk;
 use nodedb_types::value::Value;
 use nodedb_types::{RowIdentity, Surrogate, value_to_pk_string};
 
+use super::stage_columnar_admission::check_installable_rows;
 use super::stage_columnar_moved_rows::ResolvedStageRow;
 use super::stage_columnar_overlay::{ColumnarSlotTarget, StageColumnarWriteScope};
 use super::stage_returning::StageReturning;
@@ -253,13 +254,9 @@ impl CoreLoop {
             }
         }
 
-        // Every row is held to the row image limit before the first stages.
-        for ResolvedStageRow { new_row: row, .. } in &resolved {
-            if let Err(e) = crate::data::executor::row_image_native::check_columnar_row(
-                collection, &schema, row,
-            ) {
-                return self.response_error(task, e);
-            }
+        let post_images = resolved.iter().map(|row| row.new_row.as_slice());
+        if let Err(e) = check_installable_rows(collection, &schema, post_images) {
+            return self.response_error(task, e);
         }
         // The gate stays on every write path even though `DecidedEarlierInRequest`
         // makes this a no-op — mirrors `execute_columnar_resolved_update`.

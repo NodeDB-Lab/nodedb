@@ -2,7 +2,6 @@
 
 //! Phrase search and BM25-score-scan handlers for the Data Plane CoreLoop.
 
-use crate::data::executor::handlers::transaction::overlay::staged_vector_sidecar;
 use std::ops::ControlFlow;
 
 use tracing::debug;
@@ -20,6 +19,7 @@ use crate::data::executor::handlers::text_score_sink::ScoreScanSink;
 use crate::data::executor::handlers::text_search::HydrateTextHitsParams;
 use crate::data::executor::handlers::transaction::overlay::{Staged, staged_phrase_hits};
 use crate::data::executor::response_codec::DocumentRow;
+use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
 
@@ -226,22 +226,18 @@ impl CoreLoop {
         let non_sparse = self.is_non_sparse_collection(database_id.as_u64(), p.tid, p.collection);
         let format = self.sparse_body_format(database_id, tenant, p.collection);
         let body_format = if non_sparse {
-            crate::data::executor::sparse_body_format::SparseBodyFormatRef::Document
+            SparseBodyFormatRef::Document
         } else {
             format.as_format_ref()
         };
         let identity_column = self.identity_column(database_id.as_u64(), p.tid, p.collection);
         let coll_key = (database_id, tenant, p.collection.to_string());
-        let overlay = match task.request.txn_id.filter(|_| cut.merge_overlay) {
-            Some(txn_id) => {
-                // Read-your-own-writes refreshes the lease (see the reaper).
-                self.touch_overlay(txn_id);
-                self.txn_overlays.get(&txn_id)
-            }
-            None => None,
-        };
+        let staged_rows = self.search_staged_rows(task, &coll_key, cut)?;
 
-        let mut emit = |key: &StorageKey, bytes: &[u8]| -> crate::Result<ControlFlow<()>> {
+        let mut emit = |key: &StorageKey,
+                        bytes: &[u8],
+                        format: SparseBodyFormatRef<'_>|
+         -> crate::Result<ControlFlow<()>> {
             if deadline.expired() {
                 return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
             }
@@ -251,8 +247,8 @@ impl CoreLoop {
             {
                 return Ok(ControlFlow::Continue(()));
             }
-            let image = text_row_image(key, bytes, body_format, &identity_column)?;
-            let value = decode_scanned_row(bytes, Some(image.as_slice()), body_format)?;
+            let image = text_row_image(key, bytes, format, &identity_column)?;
+            let value = decode_scanned_row(bytes, Some(image.as_slice()), format)?;
             sink.push(
                 key.surrogate(),
                 DocumentRow {
@@ -265,12 +261,18 @@ impl CoreLoop {
         let mut stopped = false;
         // A row the transaction staged is emitted from its staged body.
         let staged_row = |key: &StorageKey| -> crate::Result<bool> {
-            Ok(match overlay {
-                Some(o) => o.get(&coll_key, key.surrogate().as_u32())?.is_some(),
+            Ok(match &staged_rows {
+                Some(rows) => rows
+                    .overlay
+                    .get(&coll_key, key.surrogate().as_u32())?
+                    .is_some(),
                 None => false,
             })
         };
-        if overlay.is_none_or(|o| o.base_visible(&coll_key)) {
+        if staged_rows
+            .as_ref()
+            .is_none_or(|rows| rows.overlay.base_visible(&coll_key))
+        {
             if non_sparse {
                 for (surrogate, bytes) in self.engine_rows_with_surrogates_at(
                     database_id.as_u64(),
@@ -285,7 +287,7 @@ impl CoreLoop {
                     if staged_row(&key)? {
                         continue;
                     }
-                    if emit(&key, &bytes)?.is_break() {
+                    if emit(&key, &bytes, body_format)?.is_break() {
                         stopped = true;
                         break;
                     }
@@ -306,7 +308,7 @@ impl CoreLoop {
                                 if staged_row(key)? {
                                     return Ok(ControlFlow::Continue(()));
                                 }
-                                let flow = emit(key, bytes)?;
+                                let flow = emit(key, bytes, body_format)?;
                                 stopped = flow.is_break();
                                 Ok(flow)
                             },
@@ -336,7 +338,7 @@ impl CoreLoop {
                             if staged_row(key)? {
                                 continue;
                             }
-                            if emit(key, bytes)?.is_break() {
+                            if emit(key, bytes, body_format)?.is_break() {
                                 stopped = true;
                                 break;
                             }
@@ -345,10 +347,10 @@ impl CoreLoop {
                 }
             }
         }
-        if let Some(overlay) = overlay
+        if let Some(rows) = &staged_rows
             && !stopped
         {
-            for item in overlay.iter_for_collection(&coll_key) {
+            for item in rows.overlay.iter_for_collection(&coll_key) {
                 if deadline.expired() {
                     return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
                 }
@@ -357,16 +359,7 @@ impl CoreLoop {
                     continue;
                 };
                 let key = StorageKey::for_surrogate(Surrogate::new(surrogate));
-                // A staged vector-primary put holds its sidecar inside the
-                // staged row.
-                let flow = if matches!(
-                    body_format,
-                    crate::data::executor::sparse_body_format::SparseBodyFormatRef::VectorSidecar
-                ) {
-                    emit(&key, &staged_vector_sidecar(body)?)?
-                } else {
-                    emit(&key, body)?
-                };
+                let flow = emit(&key, &rows.row(surrogate, body)?, rows.format())?;
                 if flow.is_break() {
                     break;
                 }

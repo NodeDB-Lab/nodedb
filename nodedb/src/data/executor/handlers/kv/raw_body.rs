@@ -100,6 +100,19 @@ impl KvRawColumn {
         Ok(Value::Object(row))
     }
 
+    /// The column a raw `body` holds, when its value does not fit that
+    /// column's declared type.
+    pub(in crate::data::executor) fn unfit_column(&self, body: &[u8]) -> Option<&str> {
+        let column = self.declared.as_ref()?;
+        let (Value::Object(mut row), KvBodyShape::Raw) = kv_body_to_row(body).ok()? else {
+            return None;
+        };
+        let text = row.remove(RAW_BODY_FIELD)?;
+        coerce_declared(&text, column)
+            .is_err()
+            .then_some(self.name.as_str())
+    }
+
     /// `body` with its field names: a raw body as a one-field map, any other
     /// body as it is.
     pub(crate) fn named_body<'a>(&self, body: &'a [u8]) -> Result<Cow<'a, [u8]>, KvBodyError> {
@@ -138,6 +151,10 @@ impl CoreLoop {
         op: &KvOp,
     ) -> Result<(), ErrorCode> {
         let is_raw = |body: &[u8]| kv_body_shape(body) == KvBodyShape::Raw;
+        // A resolved write carries the body its client supplied.
+        if let KvOp::ResolveWrite(inner) = op {
+            return self.refuse_unnamed_raw_body(database_id, tid, inner);
+        }
         let collection = match op {
             KvOp::Put {
                 collection, value, ..

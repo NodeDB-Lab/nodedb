@@ -88,6 +88,7 @@ impl SessionStore {
             if session.tx_state == TransactionState::InBlock {
                 task.txn_id = session.tx_id;
                 session.tx_vshards.insert(task.vshard_id);
+                session.tx_check_values.forget_written(&task.plan);
                 session.tx_buffer.push(task);
                 session.tx_lease_scopes.push(None);
                 debug_assert_eq!(session.tx_buffer.len(), session.tx_lease_scopes.len());
@@ -108,6 +109,7 @@ impl SessionStore {
             if session.tx_state == TransactionState::InBlock {
                 session.tx_vshards.insert(marker.vshard_id);
                 session.tx_dp_staged.push(marker);
+                session.tx_check_values.clear();
                 true
             } else {
                 false

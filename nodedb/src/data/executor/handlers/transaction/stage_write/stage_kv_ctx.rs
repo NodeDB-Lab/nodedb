@@ -69,7 +69,8 @@ impl CoreLoop {
                 }
             }
         };
-        let mut ctx = StageCtx::new(task, tid, txn_id, collection, doc_id, Surrogate::new(slot));
+        let mut ctx =
+            StageCtx::new(task, tid, txn_id, collection, doc_id, Surrogate::new(slot)).as_kv_row();
         if let Some(ps) = valid_planner {
             ctx = ctx.with_wal_surrogate(ps);
         }

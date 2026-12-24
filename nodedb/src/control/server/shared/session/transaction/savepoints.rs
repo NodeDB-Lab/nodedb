@@ -108,6 +108,7 @@ impl SessionStore {
             session.tx_buffer.truncate(buffer_len);
             session.tx_lease_scopes.truncate(buffer_len);
             session.tx_dp_staged.truncate(dp_staged_len);
+            session.tx_check_values.clear();
             session.tx_body_tasks.retain(|index| *index < buffer_len);
             session
                 .tx_ts_preview_rejected

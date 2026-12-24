@@ -40,6 +40,7 @@ mod window_placement;
 
 pub(crate) use cte_catalog::CteCatalog;
 pub(crate) use derived_output::rekey_join_output;
+pub(crate) use entry::plan_nested_arm;
 pub use entry::{plan_query, plan_statement_query};
 pub(crate) use grouped_scalars::{GroupedScalars, plan_grouped_scalars};
 pub(crate) use helpers::convert_where_to_filters_with_catalog;

@@ -174,12 +174,26 @@ impl CoreLoop {
         }
 
         let attach = any_filter;
+        let coll_key = (db, tenant_id, collection.to_string());
+        let staged_rows = match self.search_staged_rows(task, &coll_key, cut) {
+            Ok(rows) => rows,
+            Err(e) => return self.response_error(task, e),
+        };
+        let with_body = |mut hit: VectorSearchHit| -> crate::Result<VectorSearchHit> {
+            if attach
+                && let Some(body) =
+                    self.fused_hit_body(&coll_key, staged_rows.as_ref(), cut.at, &hit.id)?
+            {
+                hit.body = Some(body);
+            }
+            Ok(hit)
+        };
         let hits: crate::Result<Vec<VectorSearchHit>> = if fields.len() == 1 {
             // Single field: its own ranking.
             fields
                 .into_iter()
                 .flat_map(|f| f.hits)
-                .map(|hit| self.attach_body(database_id, tid, collection, attach, cut.at, hit))
+                .map(&with_body)
                 .collect()
         } else {
             // RRF across fields, fused on each row's surrogate. Every field's
@@ -211,7 +225,7 @@ impl CoreLoop {
                         doc_id: None,
                         body: None,
                     };
-                    self.attach_body(database_id, tid, collection, attach, cut.at, hit)
+                    with_body(hit)
                 })
                 .collect()
         };

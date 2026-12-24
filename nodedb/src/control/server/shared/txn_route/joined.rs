@@ -2,7 +2,7 @@
 
 //! Whether a statement's writes fire a body that joins its transaction.
 
-use nodedb_physical::physical_plan::DocumentOp;
+use nodedb_physical::physical_plan::{ColumnarOp, DocumentOp};
 use nodedb_physical::physical_task::PhysicalTask;
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -65,6 +65,9 @@ pub fn statement_fires_joined_body(state: &SharedState, tasks: &[PhysicalTask]) 
 /// - It stores a row in a collection with a subquery `CHECK`. The subquery's
 ///   values are read at the transaction's snapshot, and COMMIT refuses the
 ///   write when they changed.
+/// - It assigns a primary key in the columnar family and answers
+///   `RETURNING`. The block stage resolves the moved keys and answers the
+///   rows. A Calvin submit of the resolved rows answers none.
 pub fn statement_needs_implicit_txn(
     state: &SharedState,
     tasks: &[PhysicalTask],
@@ -78,6 +81,16 @@ pub fn statement_needs_implicit_txn(
                         | DocumentOp::Merge { .. }
                         | DocumentOp::UpdateFromJoin { .. }
                 )
+            )
+        })
+        || tasks.iter().any(|task| {
+            matches!(
+                &task.plan,
+                PhysicalPlan::Columnar(ColumnarOp::Update {
+                    assigns_key: true,
+                    returning: Some(_),
+                    ..
+                })
             )
         })
         || statement_fires_joined_body(state, tasks)

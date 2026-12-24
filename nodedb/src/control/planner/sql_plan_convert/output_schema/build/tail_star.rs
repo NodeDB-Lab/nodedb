@@ -173,7 +173,7 @@ mod tests {
     fn tail(body_sides: &[StarSide]) -> OutputSchema {
         let types = HashMap::new();
         let body =
-            schema_from_star_sides(&[Projection::Star], ColumnTypes::single(&types), body_sides);
+            schema_from_star_sides(&[Projection::Star], ColumnTypes::single(&types), body_sides, false);
         let list = [
             Projection::QualifiedStar("o".into()),
             Projection::Column("l.v".into()),

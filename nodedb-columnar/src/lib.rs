@@ -51,7 +51,7 @@ pub use format::{
     SegmentHeader, VERSION_MAJOR, VERSION_MINOR,
 };
 pub use materialize_rows::{SegmentRow, materialize_segment_rows};
-pub use memtable::{ColumnarMemtable, IngestValue, MemtableRowIter};
+pub use memtable::{ColumnarMemtable, IngestValue, MemtableRowIter, RowAdmission};
 pub use mutation::{
     BatchConflict, BatchRow, ColumnDataSnapshot, ColumnarEngineSnapshot, InstallRow,
     MutationEngine, SharedSurrogate, StoredVersion, TruncatedRows,

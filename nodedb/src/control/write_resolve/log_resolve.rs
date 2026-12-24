@@ -41,9 +41,30 @@ pub(crate) async fn resolve_for_log(
 /// `tasks` as a sequenced transaction carries them, or `None` when every
 /// task goes on it as it is. Every replica applies a sequenced transaction on
 /// its own, so the submitting node resolves each task first.
+///
+/// No stage ran for `tasks`: a timeseries ingest into a collection with a
+/// subquery `CHECK` is refused. See [`resolve_staged_tasks_for_log`].
 pub(crate) async fn resolve_tasks_for_log(
     state: &SharedState,
     tasks: &[PhysicalTask],
+) -> crate::Result<Option<Vec<PhysicalTask>>> {
+    resolve_all(state, tasks, false).await
+}
+
+/// [`resolve_tasks_for_log`] for the buffered writes a COMMIT flushes. The
+/// stage of each statement judged every subquery `CHECK` of its rows, and a
+/// write to such a collection buffers only through its stage.
+pub(crate) async fn resolve_staged_tasks_for_log(
+    state: &SharedState,
+    tasks: &[PhysicalTask],
+) -> crate::Result<Option<Vec<PhysicalTask>>> {
+    resolve_all(state, tasks, true).await
+}
+
+async fn resolve_all(
+    state: &SharedState,
+    tasks: &[PhysicalTask],
+    subquery_checks_judged: bool,
 ) -> crate::Result<Option<Vec<PhysicalTask>>> {
     let mut bound: Option<Vec<PhysicalTask>> = None;
     for (index, task) in tasks.iter().enumerate() {
@@ -63,7 +84,7 @@ pub(crate) async fn resolve_tasks_for_log(
         }
     }
     let current = bound.as_deref().unwrap_or(tasks);
-    match resolve_ingest_tasks_for_log(state, current).await? {
+    match resolve_ingest_tasks_for_log(state, current, subquery_checks_judged).await? {
         Some(resolved) => Ok(Some(resolved)),
         None => Ok(bound),
     }

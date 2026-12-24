@@ -2,15 +2,20 @@
 
 //! Reads the values a write's subquery `CHECK`s compare against.
 //!
-//! The Control Plane runs each subquery once per staged write, in the write's
-//! transaction: at its snapshot, over its own staged rows, with the writer's
-//! rights and row policies. The read joins the transaction's read set, so a
-//! concurrent change of the rows it read fails COMMIT with `40001`. The Data
-//! Plane then judges every post-image of the write against the values.
+//! The Control Plane runs each subquery in the write's transaction: at its
+//! snapshot, over its own staged rows, with the writer's rights and row
+//! policies. The read joins the transaction's read set, so a concurrent change
+//! of the rows it read fails COMMIT with `40001`. The Data Plane then judges
+//! every post-image of the write against the values.
+//!
+//! One statement runs a subquery once and judges its later rows by the same
+//! values. It runs the subquery again after the transaction wrote a collection
+//! the subquery reads (`session::check_values`).
 
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use nodedb_physical::physical_plan::CheckFacts;
 use nodedb_types::Value;
@@ -28,11 +33,12 @@ use crate::control::server::response_shape::request::MaterializedShapeRequest;
 use crate::control::server::response_shape::types::describe_plan;
 use crate::control::server::shared::ddl::neutral::planning::plan_authorized_sql_with_snapshot;
 use crate::control::server::shared::response_payload::payload_or_typed_error;
+use crate::control::server::shared::session::check_values::CheckSources;
 use crate::control::server::shared::session::record_reads::{
     ResponseReads, record_reads_for_response,
 };
 use crate::control::server::shared::session::txn_snapshot::ensure_txn_snapshot;
-use crate::control::server::shared::session::{SessionId, SessionStore};
+use crate::control::server::shared::session::{SessionId, SessionStore, TxnSnapshotCut};
 use crate::control::server::shared::statement_exec::dispatch::dispatch_statement_task;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
@@ -103,17 +109,48 @@ impl FactsReader<'_> {
         Ok(CheckFacts {
             constraint: check.name.clone(),
             check_sql: check.check_sql.clone(),
-            values: Value::Array(self.read_values(&check.name, subquery).await?),
+            values: Value::Array(self.values_of(&check.name, subquery).await?.to_vec()),
         })
     }
 
-    /// Run the subquery and keep each distinct value once.
+    /// The subquery's values: those the running statement read, else a read.
+    async fn values_of(
+        &self,
+        constraint: &str,
+        subquery: &CheckSubquery,
+    ) -> crate::Result<Arc<[Value]>> {
+        let snapshot = ensure_txn_snapshot(self.sessions, self.session_id, self.state).await?;
+        // Taken before the read, so a catalog change during it leaves the
+        // kept values unread.
+        let key = self.sessions.check_values_key(
+            self.session_id,
+            self.state.schema_version.current(),
+            self.identity,
+            self.database_id,
+            &subquery.values_sql,
+        );
+        if let Some(key) = &key
+            && let Some(values) = self.sessions.kept_check_values(self.session_id, key)
+        {
+            return Ok(values);
+        }
+        let (values, sources) = self.read_values(constraint, subquery, snapshot).await?;
+        let values: Arc<[Value]> = values.into();
+        if let Some(key) = key {
+            self.sessions
+                .keep_check_values(self.session_id, key, sources, Arc::clone(&values));
+        }
+        Ok(values)
+    }
+
+    /// Run the subquery at `snapshot` and keep each distinct value once.
+    /// Also answers the collections it read.
     async fn read_values(
         &self,
         constraint: &str,
         subquery: &CheckSubquery,
-    ) -> crate::Result<Vec<Value>> {
-        let snapshot = ensure_txn_snapshot(self.sessions, self.session_id, self.state).await?;
+        snapshot: Option<TxnSnapshotCut>,
+    ) -> crate::Result<(Vec<Value>, CheckSources)> {
         let (tasks, output_schema, lease_scope) = plan_authorized_sql_with_snapshot(
             self.state,
             self.identity,
@@ -133,10 +170,12 @@ impl FactsReader<'_> {
             self.identity.tenant_id,
         );
         let mut values = DistinctValues::new(constraint);
+        let mut sources = CheckSources::none_read();
         lease_scope
             .guard(async {
                 for mut task in tasks {
                     self.refuse_redacted_values(constraint, subquery, &task.plan)?;
+                    sources.add(&task.plan);
                     task.txn_id = self.sessions.tx_id(self.session_id);
                     let plan = task.plan.clone();
                     let answered = dispatch_statement_task(&shared, self.identity, task).await?;
@@ -200,7 +239,7 @@ impl FactsReader<'_> {
                 Ok::<(), crate::Error>(())
             })
             .await??;
-        Ok(values.values)
+        Ok((values.values, sources))
     }
 
     /// Refuse a subquery whose values a redaction rule hides from the writer.

@@ -3,10 +3,8 @@
 //! The row bodies vector and hybrid searches attach to their hits, at the search's cut.
 
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::transaction::overlay::{Staged, staged_vector_sidecar};
-use crate::data::executor::sparse_body_format::SparseBodyFormat;
-use crate::data::executor::task::ExecutionTask;
-use crate::types::TenantId;
+use crate::data::executor::handlers::transaction::overlay::{StagedRead, StagedRows};
+use crate::types::{DatabaseId, TenantId};
 
 impl CoreLoop {
     /// Fetch the document body via the sparse engine (keyed by
@@ -52,7 +50,7 @@ impl CoreLoop {
     /// The stored body of `key` at `at`, or its current version for `None`.
     /// A current read takes the row at its current version, so a bitemporal
     /// collection attaches.
-    fn row_body_at(
+    pub(in crate::data::executor) fn row_body_at(
         &self,
         database_id: u64,
         tid: u64,
@@ -109,72 +107,37 @@ impl CoreLoop {
         Ok(hit)
     }
 
-    /// Fetch and normalize the document body of one fused hybrid-search hit at
-    /// `cut`, consulting the active transaction's staging overlay when
-    /// `cut.merge_overlay` is set.
+    /// The normalized document body of one fused search hit at `at`, read
+    /// from `staged`, the issuing transaction's staged rows, when it wrote
+    /// the row.
     ///
-    /// Returns `Ok(None)` for a headless hit (no surrogate binding), a staged
-    /// tombstone, or a missing row. A staged vector-primary row unwraps its
-    /// sidecar before normalizing through `sparse_body_to_msgpack`.
-    pub(in crate::data::executor) fn hybrid_hit_body(
+    /// Returns `Ok(None)` for a headless hit (no surrogate binding), a row
+    /// the transaction removed, or a missing row.
+    pub(in crate::data::executor) fn fused_hit_body(
         &self,
-        task: &ExecutionTask,
-        tid: u64,
-        collection: &str,
-        cut: super::search_cut::SearchCut,
+        coll_key: &(DatabaseId, TenantId, String),
+        staged: Option<&StagedRows<'_>>,
+        at: Option<i64>,
         key: &super::hybrid_key::HybridFusionKey,
     ) -> crate::Result<Option<Vec<u8>>> {
         let Some(storage_key) = key.storage_key() else {
             return Ok(None);
         };
-        let database_id = task.request.database_id;
-        let tenant_id = TenantId::new(tid);
-        let format = self.sparse_body_format(database_id, tenant_id, collection);
-
-        let raw_bytes = if let Some(txn_id) = task.request.txn_id.filter(|_| cut.merge_overlay) {
-            self.touch_overlay(txn_id);
-            let coll_key = (database_id, tenant_id, collection.to_string());
-            let overlay_hit = match self.txn_overlays.get(&txn_id) {
-                Some(overlay) => {
-                    let surrogate = storage_key.surrogate().as_u32();
-                    match overlay.get(&coll_key, surrogate)?.as_deref() {
-                        Some(Staged::Put(body)) => {
-                            let bytes = if matches!(format, SparseBodyFormat::VectorSidecar) {
-                                staged_vector_sidecar(body)?
-                            } else {
-                                body.clone()
-                            };
-                            Some(Some(bytes))
-                        }
-                        Some(Staged::Tombstone) => Some(None),
-                        None if overlay.is_truncated(&coll_key) => Some(None),
-                        None => None,
-                    }
-                }
-                None => None,
-            };
-            match overlay_hit {
-                Some(bytes) => bytes,
-                None => self.engine_row_body_at(
-                    database_id.as_u64(),
-                    tid,
-                    collection,
-                    &storage_key,
-                    cut.at,
-                )?,
-            }
-        } else {
-            self.engine_row_body_at(database_id.as_u64(), tid, collection, &storage_key, cut.at)?
+        let read = match staged {
+            Some(rows) => rows.read_msgpack(&storage_key)?,
+            None => StagedRead::Base,
         };
-
-        let Some(bytes) = raw_bytes else {
-            return Ok(None);
-        };
-        let normalized = crate::data::executor::scan_normalize::sparse_body_to_msgpack(
-            &bytes,
-            format.as_format_ref(),
-        )?
-        .into_owned();
-        Ok(Some(normalized))
+        let (database_id, tid, collection) = coll_key;
+        match read {
+            StagedRead::Row(body) => Ok(Some(body)),
+            StagedRead::Hidden => Ok(None),
+            StagedRead::Base => self.engine_row_body_at(
+                database_id.as_u64(),
+                tid.as_u64(),
+                collection,
+                &storage_key,
+                at,
+            ),
+        }
     }
 }

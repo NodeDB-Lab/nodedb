@@ -8,6 +8,7 @@ use sqlparser::ast::{Query, SetExpr};
 
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
+use crate::planner::nested_projection::evaluate_in_nested_rows;
 use crate::planner::select::cte_catalog::CteCatalog;
 use crate::planner::select::rekey_join_output;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
@@ -32,10 +33,24 @@ pub fn plan_statement_query(
     plan_query_at(query, catalog, functions, temporal, true)
 }
 
-/// Plan a nested SELECT query: a subquery, CTE body, UNION branch, derived
-/// table, INSERT source, or MERGE source. Its SELECT list refuses a
-/// sequence accessor over a relation.
+/// Plan a nested SELECT query: a subquery, CTE body, derived table, INSERT
+/// source, or MERGE source. Its SELECT list refuses a sequence accessor over
+/// a relation, and its rows carry the value of every item the list evaluates.
 pub fn plan_query(
+    query: &Query,
+    catalog: &dyn SqlCatalog,
+    functions: &FunctionRegistry,
+    temporal: TemporalScope,
+) -> Result<SqlPlan> {
+    plan_nested_arm(query, catalog, functions, temporal).map(evaluate_in_nested_rows)
+}
+
+/// Plan one arm of a nested set operation or recursive definition.
+///
+/// A set operation evaluates the Control-Plane items of each branch over
+/// that branch's rows, so an arm keeps them. A recursive definition reads the
+/// arm's plan to check its shape only.
+pub(crate) fn plan_nested_arm(
     query: &Query,
     catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,

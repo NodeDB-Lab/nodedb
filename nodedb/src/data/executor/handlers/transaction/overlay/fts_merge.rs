@@ -66,27 +66,25 @@ impl CoreLoop {
         let Some(txn_id) = task.request.txn_id else {
             return Ok(None);
         };
-        // Read-your-own-writes refreshes the lease (see the reaper).
-        self.touch_overlay(txn_id);
-        let Some(overlay) = self.txn_overlays.get(&txn_id) else {
-            return Ok(None);
-        };
         let database_id = task.request.database_id;
         let coll_key = (
             database_id,
             TenantId::new(tid),
             index.collection().to_string(),
         );
-        let hide_all = overlay.is_truncated(&coll_key);
+        let Some(rows) = self.staged_rows(txn_id, &coll_key)? else {
+            return Ok(None);
+        };
+        let hide_all = rows.overlay.is_truncated(&coll_key);
         let mut hidden = SurrogateBitmap::new();
         let mut docs = Vec::new();
-        for item in overlay.iter_for_collection(&coll_key) {
+        for item in rows.overlay.iter_for_collection(&coll_key) {
             let (surrogate, staged) = item?;
             let doc_id = Surrogate::new(surrogate);
             hidden.insert(doc_id);
             if let Staged::Put(body) = &*staged
                 && let Some(tokens) =
-                    self.tokenize_staged_body(database_id.as_u64(), &coll_key, index, body)?
+                    self.tokenize_staged_body(database_id.as_u64(), &rows, index, surrogate, body)?
             {
                 docs.push(StagedDoc { doc_id, tokens });
             }

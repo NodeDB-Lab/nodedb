@@ -32,7 +32,7 @@ fn engine_key(database_id: u64, tid: u64, collection: &str) -> (DatabaseId, Tena
 }
 
 /// Encode a schema-ordered columnar row as a standard MessagePack map.
-fn encode_columnar_row_msgpack(
+pub(in crate::data::executor) fn encode_columnar_row_msgpack(
     schema: &ColumnarSchema,
     values: &[Value],
 ) -> crate::Result<Vec<u8>> {

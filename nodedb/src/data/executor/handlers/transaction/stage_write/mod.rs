@@ -24,6 +24,7 @@ mod stage_bulk_delete;
 mod stage_bulk_dispatch;
 mod stage_bulk_update;
 mod stage_columnar;
+mod stage_columnar_admission;
 mod stage_columnar_base_key;
 mod stage_columnar_dml;
 mod stage_columnar_family;
@@ -64,6 +65,7 @@ mod stage_upsert;
 mod stage_valid;
 mod stage_vector;
 mod stage_vector_targets;
+mod stage_vectors;
 mod staged_ts_body;
 
 pub(in crate::data::executor) use body::{StagedUpdateInput, stored_row_identity};

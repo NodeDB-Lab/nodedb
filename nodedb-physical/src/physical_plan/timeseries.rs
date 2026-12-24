@@ -258,4 +258,10 @@ pub struct TimeseriesResolve {
     /// against the live schema. `None` resolves against the live schema.
     #[serde(default)]
     pub base: Option<Vec<u8>>,
+    /// The stage of the ingest's statement judged every subquery `CHECK` of
+    /// its rows, so the resolve does not judge them again. `false` on every
+    /// ingest no stage ran for. A resolve carries no subquery values, so it
+    /// then refuses a row such a `CHECK` judges.
+    #[serde(default)]
+    pub subquery_checks_judged: bool,
 }

@@ -18,6 +18,7 @@ use super::rls_gate;
 use super::temporal_gate::ingest_origin;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::enforcement::check_constraint::CheckSubqueries;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::timeseries::columnar_memtable::ColumnValue;
 use crate::engine::timeseries::ilp::IlpLine;
@@ -136,14 +137,24 @@ impl CoreLoop {
         ) {
             return self.response_error(task, error);
         }
-        if let Err(error) = self.check_timeseries_ilp_constraints(
+        let held = resolve.subquery_checks_judged.then(|| {
+            std::mem::replace(
+                &mut self.apply_scope.check_subqueries,
+                CheckSubqueries::Judged,
+            )
+        });
+        let checked = self.check_timeseries_ilp_constraints(
             task.request.database_id.as_u64(),
             tid.as_u64(),
             collection.as_str(),
             parsed.lines(),
             time_key.as_deref(),
             now_ms,
-        ) {
+        );
+        if let Some(held) = held {
+            self.apply_scope.check_subqueries = held;
+        }
+        if let Err(error) = checked {
             return self.response_error(task, error);
         }
         // A value a declared DECIMAL, UUID or BOOLEAN column does not take

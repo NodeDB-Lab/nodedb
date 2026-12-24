@@ -71,10 +71,21 @@ async fn assert_join_aliases(engine: &str, key: &str) {
             format!("WITH w AS ({swap} {join}) SELECT b, a FROM w"),
             ["1", "2"],
         ),
-        (format!("SELECT p.a AS s, x.s AS t {lateral}"), ["1", "30"]),
-        (format!("{swap} {lateral}"), ["1", "2"]),
     ] {
         assert_eq!(rows(&srv, &sql).await, want(&[&expected]), "{sql}");
+    }
+
+    // A LATERAL with LIMIT scans its inner relation as documents.
+    let laterals = [
+        (format!("SELECT p.a AS s, x.s AS t {lateral}"), ["1", "30"]),
+        (format!("{swap} {lateral}"), ["1", "2"]),
+    ];
+    for (sql, expected) in laterals {
+        if engine.starts_with("document") {
+            assert_eq!(rows(&srv, &sql).await, want(&[&expected]), "{sql}");
+        } else {
+            srv.expect_error(&sql, "SQLSTATE 42601").await;
+        }
     }
 }
 

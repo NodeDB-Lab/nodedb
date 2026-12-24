@@ -217,7 +217,13 @@ async fn a_block_reads_at_the_snapshot_of_its_unplanned_first_statement() {
         .await;
         let read = format!("SELECT id FROM fs_doc WHERE id = '{key}'");
         assert!(column(a, &read).await.is_empty(), "{first}");
-        exec(a, "COMMIT").await;
+        // The block read a row written after its snapshot, so it cannot commit.
+        let refused = a.simple_query("COMMIT").await.expect_err(first);
+        assert_eq!(
+            refused.code(),
+            Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE),
+            "{first}: {refused:?}"
+        );
         assert_eq!(column(a, &read).await, [key], "{first}");
     }
     drop(b);

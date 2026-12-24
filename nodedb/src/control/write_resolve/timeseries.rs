@@ -72,6 +72,7 @@ impl EngineWriteResolver for TimeseriesWriteResolver {
         PhysicalPlan::Timeseries(TimeseriesOp::ResolveIngest(Box::new(TimeseriesResolve {
             ingest: self.op.clone(),
             base: None,
+            subquery_checks_judged: false,
         })))
     }
 
@@ -190,9 +191,12 @@ pub(super) async fn resolve_ingest_for_log(
 /// core for its task's vShard, or `None` when no task needs a resolve. Every
 /// replica resolves a sequenced transaction on its own, so the submitting
 /// node resolves each ingest before the transaction is sequenced.
+/// `subquery_checks_judged` says a stage judged the subquery `CHECK`s of every
+/// task.
 pub(super) async fn resolve_ingest_tasks_for_log(
     state: &SharedState,
     tasks: &[nodedb_physical::physical_task::PhysicalTask],
+    subquery_checks_judged: bool,
 ) -> crate::Result<Option<Vec<nodedb_physical::physical_task::PhysicalTask>>> {
     if !tasks.iter().any(|task| is_unresolved_ingest(&task.plan)) {
         return Ok(None);
@@ -234,7 +238,10 @@ pub(super) async fn resolve_ingest_tasks_for_log(
                 task.vshard_id,
                 &task.plan,
                 TsDriftPolicy::ApplyByName,
-                base,
+                ResolveOnto {
+                    base,
+                    subquery_checks_judged,
+                },
             )
             .await?;
             task.plan = plan;
@@ -280,22 +287,31 @@ pub(crate) async fn resolve_ingest_plan(
     plan: &PhysicalPlan,
     drift: TsDriftPolicy,
 ) -> crate::Result<PhysicalPlan> {
-    resolve_ingest_onto(state, ctx, vshard_id, plan, drift, None)
+    resolve_ingest_onto(state, ctx, vshard_id, plan, drift, ResolveOnto::default())
         .await
         .map(|(plan, _)| plan)
 }
 
-/// [`resolve_ingest_plan`] against `base`, the encoded [`ResolveBase`] an
-/// earlier ingest of the same transaction into the same collection resolved
-/// to, or against the live schema when `base` is `None`. Also returns the
-/// schema this ingest resolved to, the base of the next one.
+/// What an ingest resolves onto. The default is the live schema, with no
+/// stage behind the ingest.
+#[derive(Default)]
+struct ResolveOnto {
+    /// The encoded [`ResolveBase`] an earlier ingest of the same transaction
+    /// into the same collection resolved to. `None` is the live schema.
+    base: Option<Vec<u8>>,
+    /// See [`TimeseriesResolve::subquery_checks_judged`].
+    subquery_checks_judged: bool,
+}
+
+/// [`resolve_ingest_plan`] onto `onto`. Also returns the schema this ingest
+/// resolved to, the base of the next one.
 async fn resolve_ingest_onto(
     state: &SharedState,
     ctx: WriteResolveContext,
     vshard_id: crate::types::VShardId,
     plan: &PhysicalPlan,
     drift: TsDriftPolicy,
-    base: Option<Vec<u8>>,
+    onto: ResolveOnto,
 ) -> crate::Result<(PhysicalPlan, ResolveBase)> {
     let PhysicalPlan::Timeseries(op @ TimeseriesOp::Ingest { collection, .. }) = plan else {
         return Err(crate::Error::Internal {
@@ -309,7 +325,8 @@ async fn resolve_ingest_onto(
         vshard_id,
         PhysicalPlan::Timeseries(TimeseriesOp::ResolveIngest(Box::new(TimeseriesResolve {
             ingest: op.clone(),
-            base,
+            base: onto.base,
+            subquery_checks_judged: onto.subquery_checks_judged,
         }))),
         None,
         ctx.trace_id,

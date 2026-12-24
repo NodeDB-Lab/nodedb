@@ -9,15 +9,13 @@
 //! so a staged document is tokenized identically whether it is still staged
 //! or already committed.
 
-use super::staged_vector_sidecar;
+use super::StagedRows;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::doc_format::vector_sidecar_to_msgpack_cow;
 use crate::data::executor::fts_text::extract_fts_fields;
-use crate::types::{DatabaseId, TenantId};
 use nodedb_fts::IndexScope;
 
 impl CoreLoop {
-    /// Decode a staged body via the collection's storage mode and analyze the
+    /// Read the staged put `body` of `slot` through `rows` and analyze the
     /// text `index` holds (one field, or the whole document) with the
     /// collection's analyzer.
     ///
@@ -31,30 +29,18 @@ impl CoreLoop {
     pub(in crate::data::executor) fn tokenize_staged_body(
         &self,
         database_id: u64,
-        config_key: &(DatabaseId, TenantId, String),
+        rows: &StagedRows<'_>,
         index: IndexScope<'_>,
+        slot: u32,
         body: &[u8],
     ) -> crate::Result<Option<Vec<String>>> {
         // A staged body holds exactly the text its commit will index: the
         // declared text fields. None declared means no text.
-        let text_fields = self.declared_text_fields_of(config_key);
+        let text_fields = self.declared_text_fields_of(&rows.coll_key);
         if text_fields.is_empty() {
             return Ok(None);
         }
-        // A staged vector-primary put holds its sidecar inside the staged row.
-        let sidecar;
-        let body = if self
-            .doc_configs
-            .get(config_key)
-            .is_some_and(|config| config.vector_primary.is_some())
-        {
-            let staged = staged_vector_sidecar(body)?;
-            sidecar = vector_sidecar_to_msgpack_cow(&staged)?.into_owned();
-            sidecar.as_slice()
-        } else {
-            body
-        };
-        let Some(doc) = self.decode_indexed_body(config_key, body)? else {
+        let Some(doc) = self.staged_indexed_doc(rows, slot, body)? else {
             return Ok(None);
         };
         let fields = extract_fts_fields(&doc, text_fields);
@@ -62,7 +48,7 @@ impl CoreLoop {
         if text.is_empty() {
             return Ok(None);
         }
-        let (_, tid, collection) = config_key;
+        let (_, tid, collection) = &rows.coll_key;
         let tokens = self
             .inverted
             .analyze_for_collection(database_id, *tid, collection, &text)?;

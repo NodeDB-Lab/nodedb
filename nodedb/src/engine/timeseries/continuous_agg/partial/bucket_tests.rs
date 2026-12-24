@@ -73,8 +73,13 @@ fn column_without_cells_is_null() {
     for e in &exprs {
         assert_eq!(p.finalize(e, &layout).unwrap(), Value::Null);
     }
+    // `COUNT(v)` counts present cells. `COUNT(*)` counts rows.
     assert_eq!(
         p.finalize(&expr(AggFunction::Count, "v"), &layout).unwrap(),
+        Value::Integer(0)
+    );
+    assert_eq!(
+        p.finalize(&expr(AggFunction::Count, "*"), &layout).unwrap(),
         Value::Integer(3)
     );
 }

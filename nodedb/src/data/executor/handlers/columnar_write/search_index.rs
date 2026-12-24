@@ -144,7 +144,7 @@ impl CoreLoop {
     /// Only fields with an active registration in `vector_params`,
     /// `index_configs`, or `vector_collections` are returned so collections
     /// without `CREATE VECTOR INDEX` never auto-materialize an index.
-    fn columnar_registered_vector_fields(
+    pub(in crate::data::executor) fn columnar_registered_vector_fields(
         &self,
         database_id: u64,
         tid: u64,
@@ -303,6 +303,51 @@ impl CoreLoop {
         Ok(())
     }
 
+    /// The vector the schema-ordered `values` hold for one registered field,
+    /// or `None` when they hold none. `field_spec` is an entry of
+    /// [`Self::columnar_registered_vector_fields`]. The index write and the
+    /// transaction stage both read a row's vectors here.
+    ///
+    /// # Errors
+    ///
+    /// A cell that is no vector, and a vector whose width differs from the
+    /// field's index, its declared `DIM` or its `VECTOR(n)` column.
+    pub(in crate::data::executor) fn columnar_vector_cell(
+        &self,
+        target: ColumnarSearchTarget<'_>,
+        values: &[Value],
+        (params_key, field_name, col_dim): (&VectorIndexKey, &str, Option<usize>),
+    ) -> crate::Result<Option<Vec<f32>>> {
+        let ColumnarSearchTarget {
+            database_id,
+            tid,
+            collection,
+            schema,
+        } = target;
+        let cell = schema
+            .columns
+            .iter()
+            .zip(values)
+            .find(|(column, _)| column.name == field_name);
+        let Some((column, value)) = cell else {
+            return Ok(None);
+        };
+        let Some(floats) = columnar_cell_floats(collection, column, value)? else {
+            return Ok(None);
+        };
+        let store_key = Self::vector_index_key(database_id, tid, collection, field_name);
+        self.check_vector_width(&store_key, field_name, floats.len())?;
+        if *params_key != store_key {
+            self.check_vector_width(params_key, field_name, floats.len())?;
+        }
+        if let Some(dim) = col_dim
+            && floats.len() != dim
+        {
+            return Err(field_dimension_mismatch(field_name, dim, floats.len()));
+        }
+        Ok(Some(floats))
+    }
+
     /// Index or clear one registered vector field for `row`, recording undo
     /// entries on `local_undo`.
     fn index_columnar_vector_field(
@@ -318,20 +363,11 @@ impl CoreLoop {
             database_id,
             tid,
             collection,
-            schema,
+            ..
         } = target;
         let storage_key = StorageKey::for_surrogate(row.surrogate);
-        let cell = schema
-            .columns
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.name == field_name)
-            .and_then(|(idx, col)| row.values.get(idx).map(|val| (col, val)));
-        let floats = match cell {
-            Some((col, val)) => columnar_cell_floats(collection, col, val)?,
-            None => None,
-        };
-        let Some(floats) = floats else {
+        let field_spec = (params_key, field_name, col_dim);
+        let Some(floats) = self.columnar_vector_cell(target, &row.values, field_spec)? else {
             if let Some(prior) = self.remove_document_vector_index_field(
                 database_id,
                 tid,
@@ -346,15 +382,6 @@ impl CoreLoop {
         };
 
         let store_key = Self::vector_index_key(database_id, tid, collection, field_name);
-        self.check_vector_width(&store_key, field_name, floats.len())?;
-        if *params_key != store_key {
-            self.check_vector_width(params_key, field_name, floats.len())?;
-        }
-        if let Some(dim) = col_dim
-            && floats.len() != dim
-        {
-            return Err(field_dimension_mismatch(field_name, dim, floats.len()));
-        }
         self.ensure_vector_collection_with_undo(&store_key, params_key, floats.len(), local_undo)?;
         let inserted = self.remove_then_insert_vector_field(
             VectorFieldInsert {

@@ -2,7 +2,7 @@
 
 //! Text search handler and shared hydration helper for the Data Plane CoreLoop.
 
-use crate::data::executor::handlers::transaction::overlay::staged_vector_sidecar;
+use crate::data::executor::handlers::transaction::overlay::StagedRead;
 use tracing::debug;
 
 use nodedb_fts::FtsSearchParams;
@@ -228,6 +228,13 @@ impl CoreLoop {
         } else {
             format.as_format_ref()
         };
+        let staged_rows = match txn_id {
+            Some(txn_id) => self.staged_rows(txn_id, &coll_key)?,
+            None => None,
+        };
+        let staged_format = staged_rows
+            .as_ref()
+            .map_or(body_format, |rows| rows.format());
         let identity_column = self.identity_column(database_id, tid, collection);
         let mut rows: Vec<DocumentRow> = Vec::new();
         let mut surrogates: Vec<Surrogate> = Vec::new();
@@ -236,38 +243,22 @@ impl CoreLoop {
                 return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
             }
             let storage_key = nodedb_types::StorageKey::for_surrogate(surrogate);
-            let mut from_base = false;
-            let mut bytes_opt =
-                self.overlay_or_base_body(txn_id, &coll_key, &storage_key, || {
-                    from_base = true;
-                    if non_sparse {
-                        self.engine_row_body_at(database_id, tid, collection, &storage_key, at)
-                    } else {
-                        match at {
-                            None => {
-                                self.current_row_body(database_id, tid, collection, &storage_key)
-                            }
-                            Some(ordinal) => self.sparse.versioned_get_as_of(
-                                database_id,
-                                tid,
-                                collection,
-                                &storage_key,
-                                Some(ordinal),
-                                None,
-                            ),
-                        }
-                    }
-                })?;
-            // A staged vector-primary put holds its sidecar inside the staged row.
-            if !from_base
-                && matches!(
+            let read = match &staged_rows {
+                Some(rows) => rows.read(&storage_key)?,
+                None => StagedRead::Base,
+            };
+            let (bytes_opt, row_format) = match read {
+                StagedRead::Row(bytes) => (Some(bytes), staged_format),
+                StagedRead::Hidden => (None, body_format),
+                StagedRead::Base if non_sparse => (
+                    self.engine_row_body_at(database_id, tid, collection, &storage_key, at)?,
                     body_format,
-                    crate::data::executor::sparse_body_format::SparseBodyFormatRef::VectorSidecar
-                )
-                && let Some(staged) = bytes_opt.as_deref()
-            {
-                bytes_opt = Some(staged_vector_sidecar(staged)?);
-            }
+                ),
+                StagedRead::Base => (
+                    self.row_body_at(database_id, tid, collection, &storage_key, at)?,
+                    body_format,
+                ),
+            };
             // A surrogate with no body was indexed for FTS without a document
             // write (FtsIndex frames synced from Lite). Its row is the
             // surrogate-derived key alone. Under a filter or RLS gate such a
@@ -276,8 +267,8 @@ impl CoreLoop {
                 Some(ref bytes) => {
                     // The image carries the row identity under the identity
                     // column, the same image the document scan returns.
-                    let image = text_row_image(&storage_key, bytes, body_format, &identity_column)?;
-                    decode_scanned_row(bytes, Some(image.as_slice()), body_format)?
+                    let image = text_row_image(&storage_key, bytes, row_format, &identity_column)?;
+                    decode_scanned_row(bytes, Some(image.as_slice()), row_format)?
                 }
                 None => serde_json::Value::Object(serde_json::Map::new()),
             };
