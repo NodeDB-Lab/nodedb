@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 pub mod catalog;
+mod closing;
 pub(crate) mod command_tag;
 pub(crate) mod connection;
 pub(crate) mod connection_identity;

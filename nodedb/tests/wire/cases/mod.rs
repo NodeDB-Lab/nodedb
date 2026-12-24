@@ -388,6 +388,7 @@ mod pgwire_returning_dml_strict;
 mod pgwire_show_dispatch;
 mod pgwire_star_oids_and_vector_479_456;
 mod pgwire_startup_database;
+mod pgwire_startup_refusal;
 mod pgwire_tenant_scoping;
 mod pgwire_txn_control_spellings;
 mod pgwire_txn_discard_544_545_546;
