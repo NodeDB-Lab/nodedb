@@ -39,6 +39,15 @@ impl LateralBody {
         }
     }
 
+    /// The plan of the outer side.
+    pub(super) fn outer(&self) -> &SqlPlan {
+        match self {
+            Self::Join(join) => &join.left,
+            Self::TopK(plan) => &plan.outer,
+            Self::Loop(plan) => &plan.outer,
+        }
+    }
+
     /// The inner SELECT list, the columns the lateral relation exposes.
     pub(super) fn inner_list(&self) -> &[Projection] {
         let inner = match self {
@@ -134,15 +143,6 @@ impl LateralBody {
             distinct: false,
             limit: None,
         }
-    }
-}
-
-/// Whether `entry` evaluates an expression. A renamed column reads a field.
-pub(super) fn is_evaluated(entry: &Projection) -> bool {
-    match entry {
-        Projection::Computed { expr, .. } => !matches!(expr, SqlExpr::Column { .. }),
-        Projection::CpComputed { .. } => true,
-        Projection::Column(_) | Projection::Star | Projection::QualifiedStar(_) => false,
     }
 }
 

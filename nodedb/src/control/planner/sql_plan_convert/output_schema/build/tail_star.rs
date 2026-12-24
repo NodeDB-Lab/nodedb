@@ -24,7 +24,15 @@ use super::super::columns::{StarSide, schema_from_star_sides};
 /// body's star reaches the inner SELECT list alone, never a key the inner
 /// read keeps to match the outer row. A semi join's star reaches its left
 /// relation's keys and shows their bare names.
-pub(super) fn tail_schema(projection: &[Projection], body: OutputSchema) -> OutputSchema {
+///
+/// `merged` holds when the body emits a join's merged rows, which key each
+/// field `qualifier.column`. A qualified star then takes the columns and the
+/// row keys of its own relation.
+pub(super) fn tail_schema(
+    projection: &[Projection],
+    body: OutputSchema,
+    merged: bool,
+) -> OutputSchema {
     let mut types = HashMap::new();
     for column in &body.columns {
         types
@@ -38,11 +46,15 @@ pub(super) fn tail_schema(projection: &[Projection], body: OutputSchema) -> Outp
     let closed = !body.columns.is_empty() && (!body.is_star || body.star.expanded);
     let body_star = whole_star_reach(&body);
     let declared_key = body.declared_key.clone();
-    let side = StarSide::single(body.columns, closed);
+    let sides = if merged && projection.iter().any(is_qualified_star) {
+        relation_sides(projection, &body, closed)
+    } else {
+        vec![StarSide::single(body.columns, closed)]
+    };
     let mut schema = schema_from_star_sides(
         projection,
         ColumnTypes::new(&types, strict),
-        std::slice::from_ref(&side),
+        &sides,
         false,
     );
     if let Some(reach) = body_star {
@@ -56,6 +68,73 @@ pub(super) fn tail_schema(projection: &[Projection], body: OutputSchema) -> Outp
     schema
 }
 
+fn is_qualified_star(entry: &Projection) -> bool {
+    matches!(entry, Projection::QualifiedStar(_))
+}
+
+/// One side per relation of a body that emits merged rows, in body order.
+///
+/// A relation is a qualifier of the body's row keys or of a star of
+/// `projection`. A relation the body announces no column of is open. A side
+/// reaches the row keys the body announces no column for only when a star of
+/// the body reaches them. The last side holds the body's columns that carry
+/// no qualifier, which `*` alone reaches.
+fn relation_sides(projection: &[Projection], body: &OutputSchema, closed: bool) -> Vec<StarSide> {
+    let mut qualifiers: Vec<&str> = Vec::new();
+    let named = body
+        .columns
+        .iter()
+        .filter_map(|c| c.lookup_key.split_once('.').map(|(qualifier, _)| qualifier))
+        .chain(projection.iter().filter_map(|entry| match entry {
+            Projection::QualifiedStar(qualifier) => Some(qualifier.as_str()),
+            Projection::Star
+            | Projection::Column(_)
+            | Projection::Computed { .. }
+            | Projection::CpComputed { .. } => None,
+        }));
+    for qualifier in named {
+        if !qualifiers.contains(&qualifier) {
+            qualifiers.push(qualifier);
+        }
+    }
+    let mut sides: Vec<StarSide> = qualifiers
+        .into_iter()
+        .map(|qualifier| {
+            let columns: Vec<_> = body
+                .columns
+                .iter()
+                .filter(|c| c.lookup_key.split_once('.').map(|(q, _)| q) == Some(qualifier))
+                .cloned()
+                .collect();
+            let reached = body.star.spans.iter().any(|span| match &span.reach {
+                StarReach::WholeRow => true,
+                StarReach::Sides(sides) => sides.iter().any(|side| side == qualifier),
+            });
+            StarSide {
+                names: vec![qualifier.to_string()],
+                qualifier: Some(qualifier.to_string()),
+                unlisted_keys: reached || columns.is_empty(),
+                closed: closed && !columns.is_empty(),
+                columns,
+            }
+        })
+        .collect();
+    let unqualified: Vec<_> = body
+        .columns
+        .iter()
+        .filter(|c| !c.lookup_key.contains('.'))
+        .cloned()
+        .collect();
+    if !unqualified.is_empty() {
+        // No star names an empty qualifier.
+        sides.push(StarSide {
+            names: vec![String::new()],
+            ..StarSide::single(unqualified, closed)
+        });
+    }
+    sides
+}
+
 /// The reach of `body`'s star, when `body` is one star over all its columns.
 fn whole_star_reach(body: &OutputSchema) -> Option<StarReach> {
     if !body.is_star {
@@ -64,5 +143,68 @@ fn whole_star_reach(body: &OutputSchema) -> Option<StarReach> {
     match body.star.spans.as_slice() {
         [span] if span.columns == (0..body.columns.len()) => Some(span.reach.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::server::response_shape::schema::OutputColumn;
+    use crate::control::server::response_shape::types::DdlColType;
+
+    fn column(qualifier: &str, name: &str) -> OutputColumn {
+        OutputColumn {
+            display_name: name.into(),
+            lookup_key: format!("{qualifier}.{name}"),
+            ty: DdlColType::Text,
+        }
+    }
+
+    fn side(name: &str, columns: &[&str]) -> StarSide {
+        StarSide {
+            names: vec![name.into()],
+            qualifier: Some(name.into()),
+            unlisted_keys: true,
+            columns: columns.iter().map(|c| column(name, c)).collect(),
+            closed: true,
+        }
+    }
+
+    fn tail(body_sides: &[StarSide]) -> OutputSchema {
+        let types = HashMap::new();
+        let body =
+            schema_from_star_sides(&[Projection::Star], ColumnTypes::single(&types), body_sides);
+        let list = [
+            Projection::QualifiedStar("o".into()),
+            Projection::Column("l.v".into()),
+        ];
+        tail_schema(&list, body, true)
+    }
+
+    /// `o.*` over closed merged rows lists the columns of `o` alone. One side
+    /// for the whole body lists `id, k, v, v`.
+    #[test]
+    fn a_qualified_star_over_closed_merged_rows_lists_its_own_relation() {
+        let schema = tail(&[side("o", &["id", "k"]), side("l", &["v"])]);
+        let keys: Vec<&str> = schema
+            .columns
+            .iter()
+            .map(|c| c.lookup_key.as_str())
+            .collect();
+        assert_eq!(keys, ["o.id", "o.k", "l.v"]);
+        assert!(schema.star.expanded, "{schema:?}");
+    }
+
+    /// `o.*` over open merged rows reads the keys of `o` alone. A whole-row
+    /// reach lists `l.v` a second time.
+    #[test]
+    fn a_qualified_star_over_open_merged_rows_reads_its_own_keys() {
+        let schema = tail(&[]);
+        assert!(!schema.star.expanded, "{schema:?}");
+        assert_eq!(
+            schema.star.spans[0].reach,
+            StarReach::Sides(vec!["o".into()])
+        );
+        assert_eq!(schema.columns.len(), 1);
     }
 }

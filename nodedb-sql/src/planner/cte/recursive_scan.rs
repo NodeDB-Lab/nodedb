@@ -10,8 +10,10 @@ use crate::functions::registry::FunctionRegistry;
 use crate::reserved::check_ast_identifier;
 use crate::types::*;
 
+use super::recursive_anchor::{ArmContext, ArmOutput, OutputColumn, plan_anchor};
+use super::recursive_arm::{plan_arm, reads_whole_rows};
 use super::recursive_value::plan_recursive_value;
-use super::validate::{count_select_cols, validate_self_ref_count};
+use super::validate::validate_self_ref_count;
 
 /// Default maximum recursion depth for WITH RECURSIVE queries.
 pub const DEFAULT_MAX_RECURSION_DEPTH: usize = 1000;
@@ -78,36 +80,26 @@ pub fn plan_recursive_cte(
 
     let distinct = !matches!(set_quantifier, ast::SetQuantifier::All);
 
-    // Classify value-generating anchors syntactically. Never reinterpret a
-    // planning error as a different CTE shape: doing so would swallow invalid
-    // relation names and other fail-closed planner errors.
-    let SetExpr::Select(anchor_select) = left.as_ref() else {
-        return plan_recursive_value(left, right, &cte_name, &declared_columns, distinct);
-    };
-    if anchor_select.from.is_empty() {
-        return plan_recursive_value(left, right, &cte_name, &declared_columns, distinct);
-    }
-
-    let base = plan_cte_branch(left, catalog, functions, temporal)?;
-    let collection = extract_collection(&base);
-    if collection.is_empty() {
-        return Err(SqlError::Unsupported {
-            detail: "collection-backed recursive CTE anchor did not produce a relation".into(),
-        });
-    }
-    plan_recursive_scan_from_parts(
-        &cte_name,
-        &base,
-        &RecursiveParts {
-            left,
-            right,
-            declared_columns: &declared_columns,
-            distinct,
-        },
+    let ctx = ArmContext {
+        cte_name: &cte_name,
+        declared_columns: &declared_columns,
         catalog,
         functions,
         temporal,
-    )
+    };
+    // Classify value-generating anchors syntactically. Never reinterpret a
+    // planning error as a different CTE shape: doing so would swallow invalid
+    // relation names and other fail-closed planner errors.
+    let anchor_select = match left.as_ref() {
+        SetExpr::Select(select) if !select.from.is_empty() => select,
+        _ => return plan_recursive_value(ctx, left, right, distinct),
+    };
+    let SetExpr::Select(arm_select) = right.as_ref() else {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "the recursive arm of WITH RECURSIVE must be one SELECT".into(),
+        });
+    };
+    plan_recursive_scan(ctx, anchor_select, arm_select, distinct)
 }
 
 fn validate_relation_identifiers(expr: &SetExpr) -> Result<()> {
@@ -163,68 +155,67 @@ fn validate_table_factor(factor: &ast::TableFactor) -> Result<()> {
 
 // ── Collection-backed recursive scan ─────────────────────────────────────────
 
-struct RecursiveParts<'a> {
-    left: &'a SetExpr,
-    right: &'a SetExpr,
-    declared_columns: &'a [String],
+fn plan_recursive_scan(
+    ctx: ArmContext<'_>,
+    anchor_select: &ast::Select,
+    arm_select: &ast::Select,
     distinct: bool,
-}
-
-fn plan_recursive_scan_from_parts(
-    cte_name: &str,
-    base: &SqlPlan,
-    parts: &RecursiveParts<'_>,
-    catalog: &dyn SqlCatalog,
-    functions: &FunctionRegistry,
-    temporal: crate::TemporalScope,
 ) -> Result<SqlPlan> {
-    let RecursiveParts {
-        left,
-        right,
-        declared_columns,
-        distinct,
-    } = parts;
-    let collection = extract_collection(base);
-
-    // Validate column count if columns were declared.
-    if !declared_columns.is_empty() {
-        let anchor_cols = count_select_cols(left);
-        if anchor_cols != 0 && anchor_cols != declared_columns.len() {
-            return Err(SqlError::RecursiveColumnMismatch {
-                cte_name: cte_name.to_owned(),
-                anchor_cols,
-                declared_cols: declared_columns.len(),
-            });
-        }
+    // A recursion reads the versions of one system time. It has no valid-time
+    // column to filter on in the joined row.
+    if !matches!(ctx.temporal.valid_time, crate::ValidTime::Any) {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "FOR VALID_TIME with WITH RECURSIVE is not supported. \
+                     Filter on _ts_valid_from and _ts_valid_until instead"
+                .into(),
+        });
     }
-
-    // The recursive arm contains the working-table self-reference, which is
-    // intentionally absent from the ordinary catalog. Parse that supported
-    // shape directly instead of attempting ordinary planning and swallowing
-    // whichever error happens to occur first.
-    let (recursive_filters, join_link) =
-        super::join_link::extract_recursive_info(right, cte_name, catalog, functions, temporal)?;
-
-    // The anchor plan carries the CTE's resolved output columns; propagate
-    // them so the recursive scan self-describes its output schema.
-    let projection = match base {
-        SqlPlan::Scan { projection, .. } | SqlPlan::Join { projection, .. } => projection.clone(),
-        _ => Vec::new(),
+    // Each step joins one version of a row, so a read of every version has
+    // no state to recurse over.
+    if ctx.temporal.system_time == nodedb_types::SystemTimeScope::AllVersions {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "AS OF SYSTEM TIME NULL with WITH RECURSIVE is not supported. \
+                     Name one system time"
+                .into(),
+        });
+    }
+    let whole_rows = reads_whole_rows(arm_select, ctx.cte_name);
+    let anchor = plan_anchor(ctx, anchor_select, whole_rows)?;
+    let arm = plan_arm(ctx, arm_select, &anchor)?;
+    let projection = match anchor.output {
+        ArmOutput::WholeRows => vec![Projection::Star],
+        ArmOutput::Columns(columns) => columns.into_iter().map(anchor_item).collect(),
     };
-
     Ok(SqlPlan::RecursiveScan(RecursiveScanPlan {
-        collection,
-        base_filters: extract_filters(base),
-        recursive_filters,
-        join_link,
+        collection: anchor.table.name,
+        base_filters: anchor.filters,
+        recursive_filters: arm.collection_filters,
+        join_link: Some(arm.link),
         max_iterations: DEFAULT_MAX_RECURSION_DEPTH,
-        distinct: *distinct,
+        distinct,
         // No LIMIT returns every row of the recursion; an explicit LIMIT
         // overwrites this. The recursion depth is bounded by
         // `max_iterations`, which fails loudly when passed.
         limit: usize::MAX,
         projection,
+        step: arm.step,
+        temporal: ctx.temporal,
     }))
+}
+
+/// The projection entry of an anchor column. A column that keeps its stored
+/// name is a plain column, so its declared type and its redaction rule
+/// follow it.
+fn anchor_item(column: OutputColumn) -> Projection {
+    match &column.expr {
+        SqlExpr::Column { table: None, name } if *name == column.name => {
+            Projection::Column(column.name)
+        }
+        _ => Projection::Computed {
+            expr: column.expr,
+            alias: column.name,
+        },
+    }
 }
 
 /// The recursion reads the definition's body alone, so a clause after the
@@ -249,45 +240,19 @@ fn refuse_definition_clauses(definition: &Query) -> Result<()> {
     })
 }
 
-pub(super) fn plan_cte_branch(
-    expr: &SetExpr,
-    catalog: &dyn SqlCatalog,
-    functions: &FunctionRegistry,
-    temporal: crate::TemporalScope,
-) -> Result<SqlPlan> {
-    match expr {
-        SetExpr::Select(select) => {
-            let query = Query {
-                with: None,
-                body: Box::new(SetExpr::Select(select.clone())),
-                order_by: None,
-                limit_clause: None,
-                fetch: None,
-                locks: Vec::new(),
-                for_clause: None,
-                settings: None,
-                format_clause: None,
-                pipe_operators: Vec::new(),
-            };
-            crate::planner::select::plan_query(&query, catalog, functions, temporal)
-        }
-        _ => Err(SqlError::Unsupported {
-            detail: "CTE branch must be SELECT".into(),
-        }),
-    }
-}
-
-pub(super) fn extract_collection(plan: &SqlPlan) -> String {
-    match plan {
-        SqlPlan::Scan { collection, .. } => collection.clone(),
-        _ => String::new(),
-    }
-}
-
-pub(super) fn extract_filters(plan: &SqlPlan) -> Vec<Filter> {
-    match plan {
-        SqlPlan::Scan { filters, .. } => filters.clone(),
-        _ => Vec::new(),
+/// `select` as a query with no other clause.
+pub(super) fn branch_query(select: &ast::Select) -> Query {
+    Query {
+        with: None,
+        body: Box::new(SetExpr::Select(Box::new(select.clone()))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
     }
 }
 

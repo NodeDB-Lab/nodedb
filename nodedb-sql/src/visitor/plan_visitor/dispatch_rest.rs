@@ -8,8 +8,8 @@
 use super::args::{
     AlterArrayVisitArgs, ArrayAggVisitArgs, ArraySliceVisitArgs, CreateArrayVisitArgs,
     HybridSearchTripleVisitArgs, HybridSearchVisitArgs, LateralLoopVisitArgs, LateralTopKVisitArgs,
-    MergeVisitArgs, RecursiveScanVisitArgs, RecursiveValueVisitArgs, SpatialScanVisitArgs,
-    VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
+    MergeVisitArgs, RecursiveValueVisitArgs, SpatialScanVisitArgs, VectorPrimaryDeleteVisitArgs,
+    VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
 };
 use super::trait_def::PlanVisitor;
 use crate::types::SqlPlan;
@@ -17,7 +17,7 @@ use crate::types::{
     AlterArrayPlan, ArrayAggPlan, ArrayElementwisePlan, ArraySlicePlan, CreateArrayPlan,
     CreateIndexPlan, CtePlan, DeleteArrayPlan, DropIndexPlan, HybridSearchPlan,
     HybridSearchTriplePlan, InsertArrayPlan, LateralLoopPlan, LateralTopKPlan, MergePlan,
-    RecursiveScanPlan, RecursiveValuePlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan,
+    RecursiveValuePlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan,
     VectorPrimaryTruncatePlan, VectorPrimaryUpdatePlan,
 };
 
@@ -113,24 +113,7 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             projection,
             temporal,
         }),
-        SqlPlan::RecursiveScan(RecursiveScanPlan {
-            collection,
-            base_filters,
-            recursive_filters,
-            join_link,
-            max_iterations,
-            distinct,
-            limit,
-            projection: _,
-        }) => visitor.recursive_scan(RecursiveScanVisitArgs {
-            collection,
-            base_filters,
-            recursive_filters,
-            join_link: join_link.as_ref(),
-            max_iterations: *max_iterations,
-            distinct: *distinct,
-            limit: *limit,
-        }),
+        SqlPlan::RecursiveScan(plan) => visitor.recursive_scan(plan),
         SqlPlan::RecursiveValue(RecursiveValuePlan {
             cte_name,
             columns,

@@ -5,6 +5,7 @@
 use nodedb_physical::physical_plan::{JoinProjection, QueryOp};
 
 use super::reads::NodeReads;
+use super::recursive::{self, RecursionParts};
 
 /// The columns `op` reads outside its plain projection. The aggregate check
 /// refuses an aggregate over a stored redacted column.
@@ -112,14 +113,19 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
             base_filters,
             recursive_filters,
             join_link,
+            step,
+            distinct,
             ..
-        } => {
-            out.filter_bytes(base_filters)?;
-            out.filter_bytes(recursive_filters)?;
-            if let Some(link) = join_link {
-                out.join_keys(std::slice::from_ref(link));
-            }
-        }
+        } => recursive::reads(
+            RecursionParts {
+                base_filters,
+                recursive_filters,
+                join_link: join_link.as_ref(),
+                step,
+                distinct: *distinct,
+            },
+            out,
+        )?,
         QueryOp::LateralTopK {
             inner_filters,
             inner_order_by,

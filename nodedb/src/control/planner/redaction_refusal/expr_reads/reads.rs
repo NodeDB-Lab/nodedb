@@ -265,7 +265,10 @@ impl NodeReads {
 
 /// Decode a serialized plan payload. A payload that does not decode fails
 /// the statement: the refusal cannot vouch for reads it cannot see.
-fn decode<'a, T: zerompk::FromMessagePack<'a>>(bytes: &'a [u8], what: &str) -> crate::Result<T> {
+pub(super) fn decode<'a, T: zerompk::FromMessagePack<'a>>(
+    bytes: &'a [u8],
+    what: &str,
+) -> crate::Result<T> {
     zerompk::from_msgpack(bytes).map_err(|e| crate::Error::Internal {
         detail: format!("redaction check: {what} do not decode: {e}"),
     })

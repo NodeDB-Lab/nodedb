@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Resolution of nested-loop and sort-merge joins.
+//! Resolution of nested-loop and sort-merge joins, and of recursive scans.
 //!
-//! Both read each side by collection name in the Data Plane, which sees
+//! Each reads its collections by name in the Data Plane, which sees
 //! current committed rows only. Inside a transaction, or at a scope other
 //! than `Current`, each by-name side is gathered through the collection's
 //! full engine scan at the join's scope instead, so the join sees the
-//! transaction's snapshot and staged writes on either side. The scan applies the side's
+//! transaction's snapshot and staged writes on every side. The scan applies the side's
 //! read policy, so an embedded side carries none of its own.
 
 use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
@@ -170,4 +170,36 @@ pub(super) async fn resolve_by_name_join(
         other => other,
     };
     Ok(Resolved::Plan(Box::new(resolved), Vec::new()))
+}
+
+/// Resolve a `QueryOp::RecursiveScan`: its collection is one by-name side.
+/// Any other plan comes back unchanged.
+pub(super) async fn resolve_recursive_scan(
+    state: &SharedState,
+    ctx: ReadScope<'_>,
+    captures: &mut Vec<DistributedReadCapture>,
+    mut plan: PhysicalPlan,
+) -> crate::Result<Resolved> {
+    if let PhysicalPlan::Query(QueryOp::RecursiveScan {
+        collection,
+        rls_filters,
+        input,
+        system_time,
+        ..
+    }) = &mut plan
+    {
+        *input = resolve_side(
+            state,
+            ctx,
+            captures,
+            Side {
+                collection: collection.as_str(),
+                rls_filters,
+                input: input.take(),
+                system_time: *system_time,
+            },
+        )
+        .await?;
+    }
+    Ok(Resolved::Plan(Box::new(plan), Vec::new()))
 }

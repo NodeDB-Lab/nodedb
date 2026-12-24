@@ -64,7 +64,11 @@ fn an_inner_on_in_subquery_plans_as_a_semi_join_over_the_lateral_rows() {
         };
         assert!(top_k.on_subqueries.is_empty(), "{sql}");
         assert!(!top_k.left_join, "{sql}");
-        assert_eq!(on, [("amount".to_string(), "amount".to_string())], "{sql}");
+        assert_eq!(
+            on,
+            [("x.amount".to_string(), "amount".to_string())],
+            "{sql}"
+        );
     }
 }
 
@@ -87,7 +91,7 @@ fn an_inner_on_exists_and_not_in_plan_as_semi_and_anti_joins() {
     );
     let plan = plan_select_sql(&exists);
     let (_, on, _) = join_of(&plan, JoinType::Semi);
-    assert_eq!(on, [("id".to_string(), "user_id".to_string())]);
+    assert_eq!(on, [("u.id".to_string(), "user_id".to_string())]);
 
     let not_in = format!(
         "SELECT u.id FROM users u JOIN {TOP_2} \

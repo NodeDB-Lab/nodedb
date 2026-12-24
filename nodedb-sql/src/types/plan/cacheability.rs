@@ -5,13 +5,14 @@ use crate::types::query::EngineType;
 use super::SqlPlan;
 use super::variants::{
     CtePlan, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, InsertPlan,
-    KvInsertPlan, LateralLoopPlan, LateralTopKPlan, MergePlan, RangeScanPlan, RecursiveScanPlan,
-    TextSearchPlan, TimeseriesIngestPlan, TimeseriesScanPlan, UpsertPlan, VectorPrimaryDeletePlan,
+    KvInsertPlan, LateralLoopPlan, LateralTopKPlan, MergePlan, RangeScanPlan, TextSearchPlan,
+    TimeseriesIngestPlan, TimeseriesScanPlan, UpsertPlan, VectorPrimaryDeletePlan,
     VectorPrimaryInsertPlan, VectorPrimaryUpdatePlan,
 };
 use super::volatility_scan::{
     aggregates_volatile, assignments_volatile, expr_is_volatile, filters_volatile,
-    merge_clauses_volatile, projection_volatile, sort_keys_volatile, windows_volatile,
+    merge_clauses_volatile, projection_volatile, recursion_volatile, sort_keys_volatile,
+    windows_volatile,
 };
 
 /// Whether a logical plan may be lowered once and reused from the physical-plan cache.
@@ -183,17 +184,7 @@ impl SqlPlan {
             } if filters_volatile(attribute_filters) || projection_volatile(projection) => {
                 DataDependent
             }
-            Self::RecursiveScan(RecursiveScanPlan {
-                base_filters,
-                recursive_filters,
-                projection,
-                ..
-            }) if filters_volatile(base_filters)
-                || filters_volatile(recursive_filters)
-                || projection_volatile(projection) =>
-            {
-                DataDependent
-            }
+            Self::RecursiveScan(plan) if recursion_volatile(plan) => DataDependent,
             Self::Subquery {
                 filters,
                 projection,

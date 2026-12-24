@@ -142,15 +142,16 @@ fn collect_query<'a>(op: &'a QueryOp, out: &mut Vec<&'a str>) {
         }
         | QueryOp::PartialAggregateState {
             collection, input, ..
+        }
+        | QueryOp::RecursiveScan {
+            collection, input, ..
         } => {
             push_unique(out, collection.as_str());
             if let Some(child) = input {
                 collect_into(child, out);
             }
         }
-        QueryOp::PartialAggregate { collection, .. }
-        | QueryOp::FacetCounts { collection, .. }
-        | QueryOp::RecursiveScan { collection, .. } => {
+        QueryOp::PartialAggregate { collection, .. } | QueryOp::FacetCounts { collection, .. } => {
             push_unique(out, collection.as_str());
         }
         QueryOp::LateralTopK {

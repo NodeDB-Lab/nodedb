@@ -82,6 +82,9 @@ impl PlanSpillGuard {
             }
             | QueryOp::PartialAggregateState {
                 input: Some(inner), ..
+            }
+            | QueryOp::RecursiveScan {
+                input: Some(inner), ..
             } => self.collect_from_plan(inner),
             QueryOp::HashJoin {
                 left_input,
@@ -140,7 +143,7 @@ impl PlanSpillGuard {
             | QueryOp::ShuffleJoinConsume { .. }
             | QueryOp::ShuffleAggregateConsume { .. }
             | QueryOp::FacetCounts { .. }
-            | QueryOp::RecursiveScan { .. }
+            | QueryOp::RecursiveScan { input: None, .. }
             | QueryOp::RecursiveValue { .. } => {}
         }
     }

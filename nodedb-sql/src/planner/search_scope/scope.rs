@@ -180,10 +180,12 @@ impl Scope<'_> {
             SqlPlan::RecursiveScan(RecursiveScanPlan {
                 base_filters,
                 recursive_filters,
+                step,
                 ..
             }) => {
                 self.filters(base_filters)?;
-                self.filters(recursive_filters)
+                self.filters(recursive_filters)?;
+                self.filters(&step.filters)
             }
             SqlPlan::Union { inputs, .. } => inputs.iter().try_for_each(|input| self.plan(input)),
             SqlPlan::Intersect { left, right, .. } | SqlPlan::Except { left, right, .. } => {

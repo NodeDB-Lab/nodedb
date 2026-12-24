@@ -25,7 +25,7 @@ use nodedb_sql::types::{
     Projection, SqlPlan, TimeseriesScanPlan, VectorPrimaryDeletePlan, VectorPrimaryUpdatePlan,
 };
 
-use super::rekey::{RowKeys, is_lateral_hash_inner, rekey_lateral_inner};
+use super::rekey::{RowKeys, is_lateral_hash_inner, is_merged_body, rekey_lateral_inner};
 use super::rename::{Renamer, Source};
 use super::sites::Sites;
 
@@ -130,7 +130,13 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
             let qualifier = lateral_alias_of(input);
             let inner = walk(input, definitions);
             let passed = if passes_rows(projection) {
-                inner.keys.clone()
+                let mut keys = inner.keys.clone();
+                // A tail that names its merged-row keys writes each entry it
+                // lists under the entry's own name.
+                if is_merged_body(input) && !holds_whole_star(projection) {
+                    keys.retain(|(output, _)| !lists_output(projection, output));
+                }
+                keys
             } else {
                 RowKeys::new()
             };
@@ -332,6 +338,22 @@ fn passes_rows(projection: &[Projection]) -> bool {
         || projection
             .iter()
             .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+}
+
+/// True when `projection` keeps every key of its input's rows.
+fn holds_whole_star(projection: &[Projection]) -> bool {
+    projection.is_empty() || projection.iter().any(|p| matches!(p, Projection::Star))
+}
+
+/// True when an entry of `projection` other than a star shows `output`.
+fn lists_output(projection: &[Projection], output: &str) -> bool {
+    projection.iter().any(|entry| match entry {
+        Projection::Column(name) => name.rsplit('.').next() == Some(output),
+        Projection::Computed { alias, .. } | Projection::CpComputed { alias, .. } => {
+            alias == output
+        }
+        Projection::Star | Projection::QualifiedStar(_) => false,
+    })
 }
 
 /// One side of a join, walked, with the qualifier its keys carry in a

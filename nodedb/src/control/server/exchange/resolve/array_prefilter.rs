@@ -60,7 +60,9 @@ pub(super) fn resolve_array_prefilters<'a>(
                 }
             }
             PhysicalPlan::Query(
-                QueryOp::Aggregate { input, .. } | QueryOp::PartialAggregateState { input, .. },
+                QueryOp::Aggregate { input, .. }
+                | QueryOp::PartialAggregateState { input, .. }
+                | QueryOp::RecursiveScan { input, .. },
             ) => {
                 if let Some(child) = input.as_deref_mut() {
                     resolve_array_prefilters(state, txn_id, child).await?;
@@ -109,7 +111,6 @@ pub(super) fn resolve_array_prefilters<'a>(
                 | QueryOp::ShuffleJoinConsume { .. }
                 | QueryOp::ShuffleAggregateConsume { .. }
                 | QueryOp::FacetCounts { .. }
-                | QueryOp::RecursiveScan { .. }
                 | QueryOp::RecursiveValue { .. },
             )
             | PhysicalPlan::Graph(_)

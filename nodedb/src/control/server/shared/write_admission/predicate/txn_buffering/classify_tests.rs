@@ -1543,6 +1543,8 @@ fn query_variants_match_oracle() {
             max_iterations: 0,
             distinct: false,
             limit: 0,
+            step: nodedb_physical::physical_plan::RecursiveStep::default(),
+            input: None,
             system_time: nodedb_types::SystemTimeScope::Current,
         }),
         PhysicalPlan::Query(QueryOp::RecursiveValue {

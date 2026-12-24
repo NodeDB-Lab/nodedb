@@ -115,7 +115,11 @@ pub(crate) fn extract_select_list_scalars(
     Ok(Some(SelectListScalars {
         items,
         null_items,
-        joins: rewriter.joins,
+        joins: rewriter
+            .joins
+            .into_iter()
+            .map(|join| join.keyed_on_rows_of(query.outer))
+            .collect(),
         qualifiers: rewriter.qualifiers,
     }))
 }

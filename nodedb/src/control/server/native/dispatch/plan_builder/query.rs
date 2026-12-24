@@ -26,6 +26,8 @@ pub(crate) async fn build_recursive_scan(
         max_iterations: 100,
         distinct: true,
         limit,
+        step: nodedb_physical::physical_plan::RecursiveStep::default(),
+        input: None,
         system_time: nodedb_types::SystemTimeScope::Current,
     }))
 }

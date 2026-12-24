@@ -12,7 +12,7 @@ pub mod correlation;
 mod inner_order;
 mod inner_projection;
 mod inner_scan;
-mod lateral_star;
+pub(crate) mod lateral_star;
 pub mod on_subquery;
 mod outer_bare;
 pub mod outer_clauses;

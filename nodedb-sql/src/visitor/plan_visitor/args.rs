@@ -263,17 +263,6 @@ pub struct SpatialScanVisitArgs<'a> {
     pub temporal: &'a TemporalScope,
 }
 
-/// Parameters for [`super::trait_def::PlanVisitor::recursive_scan`].
-pub struct RecursiveScanVisitArgs<'a> {
-    pub collection: &'a str,
-    pub base_filters: &'a [Filter],
-    pub recursive_filters: &'a [Filter],
-    pub join_link: Option<&'a (String, String)>,
-    pub max_iterations: usize,
-    pub distinct: bool,
-    pub limit: usize,
-}
-
 /// Parameters for [`super::trait_def::PlanVisitor::recursive_value`].
 pub struct RecursiveValueVisitArgs<'a> {
     pub cte_name: &'a str,

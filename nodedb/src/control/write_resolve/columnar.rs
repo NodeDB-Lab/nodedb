@@ -11,11 +11,12 @@
 //! moved rows are read first and the write carries each new surrogate.
 
 use async_trait::async_trait;
-use nodedb_types::{RlsWriteCheck, SystemTimeScope, TxnId, Value};
+use nodedb_types::{RlsWriteCheck, SystemTimeScope, Value};
 
 use crate::bridge::envelope::{PhysicalPlan, Status};
 use crate::control::maintenance::clone_materializer::dispatch_local_traced;
 use crate::control::state::SharedState;
+use crate::types::TxnId;
 use nodedb_physical::physical_plan::{ColumnarOp, ReturningSpec};
 
 use super::moved_rows::{ResolvedUpdateEntry, bind_moved_rows};

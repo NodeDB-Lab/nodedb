@@ -402,6 +402,8 @@ mod tests {
                     max_iterations: 100,
                     distinct: false,
                     limit: usize::MAX,
+                    step: crate::physical_plan::RecursiveStep::default(),
+                    input: None,
                     system_time: nodedb_types::SystemTimeScope::Current,
                 }),
             ),

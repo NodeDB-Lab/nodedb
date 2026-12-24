@@ -20,6 +20,7 @@ use nodedb_sql::types::{
 
 use crate::control::server::response_shape::types::DdlColType;
 
+use super::super::aggregate::has_star;
 use super::columns::{StarSide, column_types_for};
 use super::cte_types::{CatalogRef, CteTypesCatalog};
 use super::star_sides::{collect_star_sides, open_relation_side, outer_star_sides};
@@ -239,8 +240,18 @@ fn collect_sides(
         | SqlPlan::SparseSearch { collection, .. }
         | SqlPlan::TextSearch(TextSearchPlan { collection, .. })
         | SqlPlan::HybridSearch(HybridSearchPlan { collection, .. })
-        | SqlPlan::HybridSearchTriple(HybridSearchTriplePlan { collection, .. })
-        | SqlPlan::RecursiveScan(RecursiveScanPlan { collection, .. }) => out.push(JoinSide {
+        | SqlPlan::HybridSearchTriple(HybridSearchTriplePlan { collection, .. }) => {
+            out.push(JoinSide {
+                collection: collection.clone(),
+                alias: None,
+                types: column_types_for(catalog, database_id, collection)?,
+            })
+        }
+        SqlPlan::RecursiveScan(RecursiveScanPlan {
+            collection,
+            projection,
+            ..
+        }) if has_star(projection) => out.push(JoinSide {
             collection: collection.clone(),
             alias: None,
             types: column_types_for(catalog, database_id, collection)?,
@@ -264,6 +275,7 @@ fn collect_sides(
         | SqlPlan::Union { .. }
         | SqlPlan::Intersect { .. }
         | SqlPlan::Except { .. }
+        | SqlPlan::RecursiveScan(_)
         | SqlPlan::RecursiveValue { .. }
         | SqlPlan::Subquery { .. }
         | SqlPlan::CreateArray { .. }

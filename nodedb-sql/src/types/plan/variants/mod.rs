@@ -29,7 +29,7 @@ pub use lateral::{LateralLoopPlan, LateralTopKPlan};
 pub use lateral_on::{LateralOnKind, LateralOnSubquery};
 pub use merge::MergePlan;
 pub use plan::{DistanceMetric, SqlPlan};
-pub use recursive::{RecursiveScanPlan, RecursiveValuePlan};
+pub use recursive::{RecursiveScanPlan, RecursiveStep, RecursiveValuePlan};
 pub use text::{TextScoreColumn, TextSearchPlan, TextSearchShape};
 pub use timeseries::{
     TIMESERIES_BUCKET_KEY, TimeseriesAggOutput, TimeseriesIngestPlan, TimeseriesScanPlan,

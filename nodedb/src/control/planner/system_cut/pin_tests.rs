@@ -298,6 +298,8 @@ fn a_block_predicate_write_and_by_name_read_take_the_snapshot() {
             max_iterations: 1,
             distinct: false,
             limit: 1,
+            step: nodedb_physical::physical_plan::RecursiveStep::default(),
+            input: None,
             system_time: current,
         }),
         PhysicalPlan::Query(QueryOp::NestedLoopJoin {

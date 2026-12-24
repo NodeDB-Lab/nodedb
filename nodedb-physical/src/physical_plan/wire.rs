@@ -70,7 +70,9 @@ fn check_wire_shippable(plan: &PhysicalPlan, sequencer: bool) -> Result<(), Wire
             }
             Ok(())
         }
-        QueryOp::Aggregate { input, .. } | QueryOp::PartialAggregateState { input, .. } => {
+        QueryOp::Aggregate { input, .. }
+        | QueryOp::PartialAggregateState { input, .. }
+        | QueryOp::RecursiveScan { input, .. } => {
             if let Some(child) = input {
                 check_wire_shippable(child, sequencer)?;
             }
@@ -125,7 +127,6 @@ fn check_wire_shippable(plan: &PhysicalPlan, sequencer: bool) -> Result<(), Wire
         QueryOp::ProviderScan { .. }
         | QueryOp::PartialAggregate { .. }
         | QueryOp::FacetCounts { .. }
-        | QueryOp::RecursiveScan { .. }
         | QueryOp::RecursiveValue { .. } => Ok(()),
     }
 }

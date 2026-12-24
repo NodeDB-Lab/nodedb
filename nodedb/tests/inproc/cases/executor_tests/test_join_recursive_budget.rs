@@ -108,6 +108,8 @@ fn recursive_scan() -> PhysicalPlan {
         max_iterations: 10,
         distinct: true,
         limit: usize::MAX,
+        step: nodedb_physical::physical_plan::RecursiveStep::default(),
+        input: None,
         system_time: nodedb_types::SystemTimeScope::Current,
     })
 }

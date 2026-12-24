@@ -18,6 +18,8 @@ mod index_prefilter;
 #[cfg(test)]
 mod join_columns;
 #[cfg(test)]
+mod joined_subquery_keys;
+#[cfg(test)]
 mod lateral_clauses;
 #[cfg(test)]
 mod lateral_cte;
@@ -27,6 +29,8 @@ mod lateral_mixed_from;
 mod lateral_on_subquery;
 #[cfg(test)]
 mod lateral_outer_names;
+#[cfg(test)]
+mod lateral_star;
 #[cfg(test)]
 mod lateral_temporal;
 mod payload;

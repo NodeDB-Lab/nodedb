@@ -151,6 +151,14 @@ WITH RECURSIVE subordinates AS (
 SELECT * FROM subordinates;
 ```
 
+A subquery over a join compares the column of the relation the query names.
+
+`WITH RECURSIVE` reads document, columnar, KV, timeseries, spatial, vector and graph collections.
+The recursive arm joins the anchor's collection to the CTE by one column equality.
+Other conjuncts filter the joined row. Any other join is refused.
+Each step evaluates the recursive arm's SELECT list.
+Aggregates, window functions, subqueries, DISTINCT and GROUP BY in either arm are refused.
+
 A `WITH RECURSIVE` definition takes no ORDER BY, LIMIT, OFFSET, FETCH or FOR UPDATE.
 Put the clause on the query that reads the definition.
 

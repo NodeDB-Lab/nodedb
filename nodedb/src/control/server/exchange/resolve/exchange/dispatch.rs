@@ -258,6 +258,12 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
             QueryOp::NestedLoopJoin { .. } | QueryOp::SortMergeJoin { .. },
         ) => by_name_join_arm::resolve_by_name_join(state, ctx, captures, join).await,
 
+        // Recursion: inside a transaction the collection reads through its
+        // gathered engine scan.
+        recursion @ PhysicalPlan::Query(QueryOp::RecursiveScan { .. }) => {
+            by_name_join_arm::resolve_recursive_scan(state, ctx, captures, recursion).await
+        }
+
         // LATERAL: an outer side only the coordinator can run is
         // materialized into rows the Data Plane joins in process.
         lateral

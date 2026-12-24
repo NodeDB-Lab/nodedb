@@ -6,6 +6,7 @@ mod document;
 mod kv;
 mod query;
 mod reads;
+mod recursive;
 mod renames;
 mod search;
 mod walk;

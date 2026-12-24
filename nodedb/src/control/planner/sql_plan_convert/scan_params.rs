@@ -42,19 +42,6 @@ pub(super) struct JoinPlanParams<'a> {
     pub ctx: &'a ConvertContext,
 }
 
-/// Parameters for `convert_recursive_scan`.
-pub(super) struct RecursiveScanParams<'a> {
-    pub collection: &'a str,
-    pub base_filters: &'a [Filter],
-    pub recursive_filters: &'a [Filter],
-    pub join_link: &'a Option<(String, String)>,
-    pub max_iterations: &'a usize,
-    pub distinct: &'a bool,
-    pub limit: &'a usize,
-    pub tenant_id: TenantId,
-    pub database_id: crate::types::DatabaseId,
-}
-
 /// Parameters for `convert_recursive_value`.
 pub(super) struct RecursiveValueParams<'a> {
     pub cte_name: &'a str,

@@ -20,10 +20,10 @@ pub use plan::{
     CreateIndexPlan, CtePlan, DeleteArrayPlan, DmlSelectionQuery, DocumentIndexLookupPlan,
     DropIndexPlan, HybridSearchPlan, HybridSearchTriplePlan, IndexProbe, InsertArrayPlan,
     InsertPlan, KvInsertPlan, LateralLoopPlan, LateralOnKind, LateralOnSubquery, LateralTopKPlan,
-    MergePlan, RangeScanPlan, RecursiveScanPlan, RecursiveValuePlan, TextScoreColumn,
-    TextSearchPlan, TextSearchShape, TimeseriesAggOutput, TimeseriesIngestPlan, TimeseriesScanPlan,
-    UpsertPlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan, VectorPrimaryTruncatePlan,
-    VectorPrimaryUpdatePlan,
+    MergePlan, RangeScanPlan, RecursiveScanPlan, RecursiveStep, RecursiveValuePlan,
+    TextScoreColumn, TextSearchPlan, TextSearchShape, TimeseriesAggOutput, TimeseriesIngestPlan,
+    TimeseriesScanPlan, UpsertPlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan,
+    VectorPrimaryTruncatePlan, VectorPrimaryUpdatePlan,
 };
 pub use plan::{
     ArrayPrefilter, DistanceMetric, IndexPrefilter, KvInsertIntent, MergeClauseKind,

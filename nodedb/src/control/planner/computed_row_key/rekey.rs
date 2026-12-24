@@ -216,6 +216,22 @@ pub(in crate::control::planner) fn is_lateral_hash_inner(
         )
 }
 
+/// Whether `plan` emits a join's merged rows, which key each field
+/// `qualifier.column`: a join, a LATERAL join, or a tail over one that keeps
+/// every field.
+pub(in crate::control::planner) fn is_merged_body(plan: &SqlPlan) -> bool {
+    if let SqlPlan::Subquery {
+        input, projection, ..
+    } = plan
+    {
+        return projection.iter().all(|p| matches!(p, Projection::Star)) && is_merged_body(input);
+    }
+    matches!(
+        plan,
+        SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_)
+    )
+}
+
 #[cfg(test)]
 #[path = "rekey_tests.rs"]
 mod tests;

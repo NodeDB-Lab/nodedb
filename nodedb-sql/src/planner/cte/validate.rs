@@ -1,20 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Structural validation for `WITH RECURSIVE` CTEs: self-reference counting
-//! and column-count checks.
+//! Structural validation for `WITH RECURSIVE` CTEs: self-reference counting.
 
 use sqlparser::ast::{self, Query, SetExpr};
 
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::normalize_object_name_checked;
 
-/// Count SELECT projection columns; returns 0 if the expression is not a SELECT.
-pub(super) fn count_select_cols(expr: &SetExpr) -> usize {
-    match expr {
-        SetExpr::Select(s) => s.projection.len(),
-        _ => 0,
-    }
-}
+use super::recursive_clauses::{any_subquery, select_expressions};
 
 /// Validate that the CTE name appears exactly once in the recursive arm and
 /// not inside a subquery, aggregate function, or the nullable side of an outer join.
@@ -51,7 +44,10 @@ pub(super) fn validate_self_ref_count(expr: &SetExpr, cte_name: &str) -> Result<
     }
 
     // Subquery self-references are not permitted.
-    if where_contains_subquery_ref(&select.selection, cte_name) {
+    let in_subquery = select_expressions(select)
+        .into_iter()
+        .any(|expr| any_subquery(expr, &mut |query| query_references_cte(query, cte_name)));
+    if in_subquery {
         return Err(SqlError::InvalidRecursiveSelfRef {
             cte_name: cte_name.to_owned(),
             reason: "self-reference inside a subquery is not permitted".into(),
@@ -85,35 +81,14 @@ pub(super) fn table_ref_matches(factor: &ast::TableFactor, cte_name: &str) -> bo
 
 fn is_nullable_join_side(op: &ast::JoinOperator) -> bool {
     use ast::JoinOperator::*;
-    matches!(op, LeftOuter(_) | RightOuter(_) | FullOuter(_))
+    matches!(
+        op,
+        Left(_) | LeftOuter(_) | Right(_) | RightOuter(_) | FullOuter(_)
+    )
 }
 
-fn where_contains_subquery_ref(selection: &Option<ast::Expr>, cte_name: &str) -> bool {
-    match selection {
-        None => false,
-        Some(e) => expr_contains_subquery_ref(e, cte_name),
-    }
-}
-
-fn expr_contains_subquery_ref(expr: &ast::Expr, cte_name: &str) -> bool {
-    match expr {
-        ast::Expr::InSubquery { subquery, .. } | ast::Expr::Exists { subquery, .. } => {
-            query_references_cte(subquery, cte_name)
-        }
-        ast::Expr::Subquery(q) => query_references_cte(q, cte_name),
-        ast::Expr::BinaryOp { left, right, .. }
-        | ast::Expr::AnyOp { left, right, .. }
-        | ast::Expr::AllOp { left, right, .. } => {
-            expr_contains_subquery_ref(left, cte_name)
-                || expr_contains_subquery_ref(right, cte_name)
-        }
-        ast::Expr::Nested(inner) | ast::Expr::UnaryOp { expr: inner, .. } => {
-            expr_contains_subquery_ref(inner, cte_name)
-        }
-        _ => false,
-    }
-}
-
+/// Whether the FROM clause of `query` itself names the CTE. The visitor calls
+/// this for a nested query on its own.
 fn query_references_cte(query: &Query, cte_name: &str) -> bool {
     match &*query.body {
         SetExpr::Select(s) => s.from.iter().any(|f| {
@@ -125,3 +100,7 @@ fn query_references_cte(query: &Query, cte_name: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "validate_tests.rs"]
+mod tests;

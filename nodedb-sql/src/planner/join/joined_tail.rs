@@ -15,6 +15,7 @@ use sqlparser::ast::{self, Select};
 use super::distinct_on::{DistinctOn, SelectDistinct, plan_distinct_on, select_distinct};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
+use crate::planner::lateral::lateral_star::NarrowedLaterals;
 use crate::planner::subquery::{SelectListQuery, SelectListScalars, extract_select_list_scalars};
 use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::types::*;
@@ -203,20 +204,39 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         None => (plan, filters),
     };
 
-    match select_distinct(select)? {
+    // A tail names the columns a lateral relation exposes, so no star reads
+    // another stored field of it. A star over closed relations lists its
+    // columns from the catalog and needs no tail.
+    let distinct = select_distinct(select)?;
+    let laterals = NarrowedLaterals::of_plan(&plan, &select.from, scope);
+    let in_tail = laterals.read_from_rows(&projection)
+        || !matches!(distinct, SelectDistinct::None)
+        || !window_functions.is_empty();
+    let projection = if in_tail {
+        laterals.list_columns(projection)
+    } else {
+        projection
+    };
+    match distinct {
         SelectDistinct::None => Ok(with_select_list(
             plan,
-            projection,
-            window_functions,
-            filters,
-            false,
+            SelectList {
+                projection,
+                window_functions,
+                filters,
+                distinct: false,
+                in_tail,
+            },
         )),
         SelectDistinct::All => Ok(with_select_list(
             plan,
-            projection,
-            window_functions,
-            filters,
-            true,
+            SelectList {
+                projection,
+                window_functions,
+                filters,
+                distinct: true,
+                in_tail,
+            },
         )),
         SelectDistinct::On(on) => {
             if !window_functions.is_empty() {
@@ -262,19 +282,28 @@ pub(crate) fn with_filters(mut plan: SqlPlan, filters: Vec<Filter>) -> SqlPlan {
     }
 }
 
-/// `plan` with `filters`, the SELECT list `projection` and `distinct`
-/// applied. A join without DISTINCT holds the list itself, unless the list
-/// holds a star beside an evaluated entry. DISTINCT, that list, and any
-/// plan other than a join, take a tail.
-fn with_select_list(
-    mut plan: SqlPlan,
+/// The clauses a SELECT without aggregates applies to its merged rows.
+struct SelectList {
     projection: Vec<Projection>,
     window_functions: Vec<WindowSpec>,
     filters: Vec<Filter>,
     distinct: bool,
-) -> SqlPlan {
-    if window_functions.is_empty()
-        && !distinct
+    /// Whether a tail projects the list even over a join.
+    in_tail: bool,
+}
+
+/// `plan` with the clauses of `list` applied. A join holds the SELECT list
+/// itself, unless the list holds a star beside an evaluated entry or asks
+/// for a tail. Such a list, and any plan other than a join, take a tail.
+fn with_select_list(mut plan: SqlPlan, list: SelectList) -> SqlPlan {
+    let SelectList {
+        projection,
+        window_functions,
+        filters,
+        distinct,
+        in_tail,
+    } = list;
+    if !in_tail
         && !crate::planner::cp_projection::star_beside_evaluated(&projection)
         && let SqlPlan::Join {
             projection: own_projection,

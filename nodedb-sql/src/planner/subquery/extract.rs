@@ -21,7 +21,7 @@ use sqlparser::ast::{self, Expr};
 
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
-use crate::resolver::columns::{ResolvedTable, TableScope};
+use crate::resolver::columns::{ColumnNaming, ResolvedTable, TableScope};
 use crate::types::*;
 
 /// Result of extracting subqueries from a WHERE clause.
@@ -66,6 +66,26 @@ pub struct SubqueryJoin {
     pub condition: Option<SqlExpr>,
 }
 
+impl SubqueryJoin {
+    /// This join, probing with each outer key as the rows of `outer` key it.
+    ///
+    /// Over a join's merged rows two relations can share a column name, so
+    /// the probe names the field of the relation the query names. Over a
+    /// single relation's rows the field is the bare column, while
+    /// `outer_fields` can carry the qualifier as written.
+    pub(super) fn keyed_on_rows_of(mut self, outer: &TableScope) -> Self {
+        match outer.column_naming() {
+            ColumnNaming::JoinRow | ColumnNaming::JoinWriteRow => {
+                for ((key, _), field) in self.on.iter_mut().zip(&self.outer_fields) {
+                    key.clone_from(field);
+                }
+            }
+            ColumnNaming::AsWritten | ColumnNaming::OutputRow => {}
+        }
+        self
+    }
+}
+
 /// Extract subquery predicates from a WHERE clause.
 ///
 /// `outer` is the scope of the enclosing query, so a correlated reference
@@ -103,7 +123,11 @@ pub fn extract_subqueries(
     let scalar_count = extracted.scalar_values.len();
     let where_scope = scalar_value_scope(outer, extracted.scalar_values)?;
     Ok(SubqueryExtraction {
-        joins: extracted.joins,
+        joins: extracted
+            .joins
+            .into_iter()
+            .map(|join| join.keyed_on_rows_of(outer))
+            .collect(),
         remaining_where: remaining,
         where_scope,
         scalar_count,

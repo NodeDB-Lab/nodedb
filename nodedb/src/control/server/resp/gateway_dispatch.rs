@@ -25,7 +25,7 @@ use crate::control::server::shared::session::staging_gate::StagingGateError;
 use crate::control::server::shared::txn_route::commit_single_write;
 use crate::control::server::shared::write_admission::bare_ok_response;
 use crate::control::state::SharedState;
-use crate::types::{DatabaseId, TraceId, VShardId};
+use crate::types::{DatabaseId, RequestId, TraceId, VShardId};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::session::RespSession;
@@ -144,7 +144,7 @@ async fn execute_write(
         return execute_through_gateway(state, session, checked).await;
     };
     let (authorized, _lease) = checked.into_parts();
-    let mut response = bare_ok_response();
+    let mut response = bare_ok_response(RequestId::new(0));
     match commit_single_write(state, identity, &authorized.into_physical_task()).await {
         Ok(payload) => response.payload = Payload::from_vec(payload),
         Err(StagingGateError::Dispatch(error)) => return Err(error),

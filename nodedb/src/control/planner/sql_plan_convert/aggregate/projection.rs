@@ -64,6 +64,34 @@ pub(in crate::control::planner::sql_plan_convert) fn has_star(proj: &[Projection
         .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
 }
 
+/// Whether a star of `proj` keeps the rows' stored fields under their own
+/// names, so a renamed column written beside it can replace a stored field.
+///
+/// `qualified` rows key each field `t.col`. A tail over them keeps the keys
+/// of a `t.*` by its qualifier, and an alias is never such a key.
+fn star_keeps_fields(proj: &[Projection], qualified: bool) -> bool {
+    proj.iter().any(|p| match p {
+        Projection::Star => true,
+        Projection::QualifiedStar(_) => !qualified,
+        Projection::Column(_) | Projection::Computed { .. } | Projection::CpComputed { .. } => {
+            false
+        }
+    })
+}
+
+/// Whether the renamed column `alias` of `proj` stays under its source key.
+/// Every other renamed column is written under its alias.
+///
+/// The Data Plane evaluation, a tail's kept keys and the response schema all
+/// ask this, so each names the same key.
+pub(in crate::control::planner::sql_plan_convert) fn keeps_source_key(
+    proj: &[Projection],
+    alias: &str,
+    qualified: bool,
+) -> bool {
+    star_keeps_fields(proj, qualified) || collides_output_alias(proj, alias, qualified)
+}
+
 fn bare_column_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
@@ -74,11 +102,7 @@ fn qualified_column_name(table: Option<&str>, name: &str) -> String {
 
 /// True when `target_alias` appears more than once as an emitted row key
 /// across `proj` (e.g. `a AS x, b AS x`, or `x, a AS x`).
-pub(in crate::control::planner::sql_plan_convert) fn collides_output_alias(
-    proj: &[Projection],
-    target_alias: &str,
-    qualified: bool,
-) -> bool {
+fn collides_output_alias(proj: &[Projection], target_alias: &str, qualified: bool) -> bool {
     let matches = proj
         .iter()
         .filter(|item| match item {
@@ -243,6 +267,42 @@ pub(in crate::control::planner::sql_plan_convert) fn serialize_column_map(
     encode_computed_columns(computed, "insert-select column map")
 }
 
+/// Encode one arm's SELECT list of a recursive scan. Every column is kept, a
+/// plain one too: the recursion's rows hold exactly these columns. A star
+/// encodes as empty bytes, which keep the row as stored.
+///
+/// `qualified` selects the joined row of the recursive arm. See
+/// [`extract_computed_columns`].
+pub(in crate::control::planner::sql_plan_convert) fn serialize_recursive_columns(
+    projection: &[Projection],
+    qualified: bool,
+) -> crate::Result<Vec<u8>> {
+    if projection.is_empty() || matches!(projection, [Projection::Star]) {
+        return Ok(Vec::new());
+    }
+    let convert = bridge_expr_converter(qualified);
+    let mut computed = Vec::with_capacity(projection.len());
+    for item in projection {
+        let (alias, expr) = match item {
+            Projection::Column(name) => (
+                name.clone(),
+                crate::bridge::expr_eval::SqlExpr::Column(name.clone()),
+            ),
+            Projection::Computed { expr, alias } => (alias.clone(), convert(expr)),
+            Projection::CpComputed { .. } | Projection::Star | Projection::QualifiedStar(_) => {
+                return Err(crate::Error::PlanError {
+                    detail: format!(
+                        "a WITH RECURSIVE arm cannot evaluate {item:?} per row. List the columns, \
+                         and compute it in the query that reads the definition"
+                    ),
+                });
+            }
+        };
+        computed.push(crate::bridge::expr_eval::ComputedColumn { alias, expr });
+    }
+    encode_computed_columns(computed, "recursive scan columns")
+}
+
 /// Encode a computed-column list as its MessagePack payload. `context` names
 /// the caller, so an encode error says which payload failed.
 fn encode_computed_columns(
@@ -276,21 +336,21 @@ fn bridge_expr_converter(qualified: bool) -> fn(&SqlExpr) -> crate::bridge::expr
 /// keeps the stored row, and the response shaper reads the value under the
 /// source column's own key. A Data Plane evaluation writes the alias into
 /// the row, over any stored column of that name. A document or timeseries
-/// scan that evaluates an entry also drops every stored column.
+/// scan that evaluates an entry also drops every stored column. A `t.*` over
+/// merged rows is no such star: see [`keeps_source_key`].
 pub(in crate::control::planner::sql_plan_convert) fn extract_computed_columns(
     proj: &[Projection],
     window_functions: &[WindowSpec],
     qualified: bool,
 ) -> crate::Result<Vec<u8>> {
     let convert = bridge_expr_converter(qualified);
-    let star = has_star(proj);
     let computed: Vec<crate::bridge::expr_eval::ComputedColumn> = proj
         .iter()
         .filter_map(|p| match p {
             Projection::Computed {
                 expr: SqlExpr::Column { .. },
                 alias,
-            } if star || collides_output_alias(proj, alias, qualified) => None,
+            } if keeps_source_key(proj, alias, qualified) => None,
             Projection::Computed { expr, alias }
                 if !window_functions.iter().any(|spec| spec.alias == *alias) =>
             {

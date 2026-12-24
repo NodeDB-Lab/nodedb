@@ -126,6 +126,8 @@ mod tests {
             distinct: false,
             limit: 1,
             projection: Vec::new(),
+            step: crate::types::RecursiveStep::default(),
+            temporal: crate::TemporalScope::default(),
         })
     }
 

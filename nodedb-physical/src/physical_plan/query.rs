@@ -513,31 +513,28 @@ pub enum QueryOp {
         system_time: nodedb_types::SystemTimeScope,
     },
 
-    /// Recursive CTE: iterative fixed-point execution.
-    ///
-    /// Executes the base query once, then repeatedly executes the recursive
-    /// query using the previous iteration's results as the working table,
-    /// until no new rows are produced (fixed point).
+    /// Recursive CTE: run the base once, then join `collection` to the rows
+    /// of the previous iteration until no new rows appear (fixed point).
     RecursiveScan {
-        /// Collection for the recursive scan.
         collection: QualifiedCollection,
-        /// Row-level-security and permission-tree filters applied fail-closed before `base_filters`/`recursive_filters`.
+        /// Row-level-security and permission-tree filters, applied fail-closed before every other filter.
         #[serde(default)]
         rls_filters: Vec<u8>,
-        /// Base query filters (seeded once).
+        /// Base arm filters over the collection row.
         base_filters: Vec<u8>,
-        /// Recursive step filters (applied to working table each iteration).
+        /// Recursive arm filters over the collection row.
         recursive_filters: Vec<u8>,
-        /// Equi-join link for tree-traversal recursion:
-        /// `(collection_field, working_table_field)`.
-        /// Each iteration finds rows where `collection_field` value
-        /// matches a `working_table_field` value from the previous iteration.
+        /// Equi-join link `(collection_field, working_table_field)`.
         join_link: Option<(String, String)>,
-        /// Maximum iterations to prevent infinite loops. Default: 100.
+        /// The iteration bound. Passing it is an error.
         max_iterations: usize,
         /// Whether to deduplicate results (UNION vs UNION ALL).
         distinct: bool,
         limit: usize,
+        /// Joined-row predicates and output columns of the two arms.
+        step: crate::physical_plan::RecursiveStep,
+        /// The collection's rows. Same semantics as `QueryOp::NestedLoopJoin::left_input`.
+        input: Option<Box<crate::physical_plan::PhysicalPlan>>,
         /// The system-time scope `collection` is read at, once for the base
         /// and every recursive step. See `QueryOp::FacetCounts::system_time`.
         #[serde(default)]
