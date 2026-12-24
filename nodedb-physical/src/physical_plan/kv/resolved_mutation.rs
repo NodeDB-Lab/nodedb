@@ -62,6 +62,8 @@ pub enum KvResolvedMutation {
         /// See `Put::expire_at_ms`.
         expire_at_ms: u64,
         precondition: Vec<u8>,
+        /// See `Put::expected_expire_at_ms`.
+        expected_expire_at_ms: Option<u64>,
     },
     /// Remove `key`.
     Delete {
@@ -133,21 +135,28 @@ impl KvResolvedMutation {
                 expected_expire_at_ms,
                 ..
             }
+            | KvResolvedMutation::Rewrite {
+                expected_expire_at_ms,
+                ..
+            }
             | KvResolvedMutation::Delete {
                 expected_expire_at_ms,
                 ..
             } => *expected_expire_at_ms,
-            KvResolvedMutation::Rewrite { .. }
-            | KvResolvedMutation::Expire { .. }
+            KvResolvedMutation::Expire { .. }
             | KvResolvedMutation::Persist { .. }
             | KvResolvedMutation::Reap { .. } => None,
         }
     }
 
     /// The same mutation, also drifting when the stored expiry is no longer
-    /// `expire_at_ms`. Only a `Put` or a `Delete` carries the check.
+    /// `expire_at_ms`. Only a `Put`, a `Rewrite` or a `Delete` carries the check.
     pub fn expecting_expiry(mut self, expire_at_ms: Option<u64>) -> Self {
         if let KvResolvedMutation::Put {
+            expected_expire_at_ms,
+            ..
+        }
+        | KvResolvedMutation::Rewrite {
             expected_expire_at_ms,
             ..
         }

@@ -281,6 +281,7 @@ impl CoreLoop {
                 ttl_ms,
                 expire_at_ms,
                 precondition,
+                expected_expire_at_ms: _,
             } => {
                 let target = KvSearchTarget::new(did, tid, collection.as_str());
                 let prior_entry = self.kv_put_undo_entry(target, key);

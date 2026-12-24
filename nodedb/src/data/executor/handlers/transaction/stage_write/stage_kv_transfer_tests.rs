@@ -20,7 +20,7 @@ fn map_body(bal: i64) -> Vec<u8> {
 }
 
 #[test]
-fn staged_field_set_clears_and_transfers_keep_ttls_and_respect_rollback() {
+fn staged_field_set_and_transfers_keep_ttls_and_respect_rollback() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
     let did = DatabaseId::DEFAULT.as_u64();
@@ -123,13 +123,22 @@ fn staged_field_set_clears_and_transfers_keep_ttls_and_respect_rollback() {
     let ck_c = (DatabaseId::DEFAULT, TenantId::new(TID), "c".to_string());
     let ck_d = (DatabaseId::DEFAULT, TenantId::new(TID), "dest".to_string());
     let overlay = core.txn_overlays.get(&txn_id).unwrap();
-    for (ck, k) in [(&ck_c, b"k_fs".as_slice()), (&ck_c, b"k_item_src")] {
-        assert_eq!(
-            overlay.get_ttl_by_doc_id(ck, &kv_row_identity(k)).unwrap(),
-            Some(StagedTtl::Persist),
-            "prior ExpireAt on {k:?} must be cleared to Persist"
-        );
-    }
+    assert!(
+        matches!(
+            overlay
+                .get_ttl_by_doc_id(&ck_c, &kv_row_identity(b"k_fs"))
+                .unwrap(),
+            Some(StagedTtl::ExpireAt(_))
+        ),
+        "FieldSet must keep the row's expiry"
+    );
+    assert_eq!(
+        overlay
+            .get_ttl_by_doc_id(&ck_c, &kv_row_identity(b"k_item_src"))
+            .unwrap(),
+        Some(StagedTtl::Persist),
+        "the tombstoned source row must carry no expiry"
+    );
     assert_eq!(
         overlay
             .get_ttl_by_doc_id(&ck_c, &kv_row_identity(b"k_item_src"))
@@ -195,8 +204,8 @@ fn staged_field_set_clears_and_transfers_keep_ttls_and_respect_rollback() {
     commit_plans.extend(write_plans);
     let resp = core.commit_plans_for_test(&task, TID, &commit_plans, 91);
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
-    let cleared = core.kv_engine.get_ttl_meta(did, TID, "c", b"k_fs").unwrap();
-    assert!(!cleared.has_ttl, "a field update clears the expiry");
+    let updated = core.kv_engine.get_ttl_meta(did, TID, "c", b"k_fs").unwrap();
+    assert!(updated.has_ttl, "a field update keeps the expiry");
     for k in [b"k_src".as_slice(), b"k_dst"] {
         let meta = core.kv_engine.get_ttl_meta(did, TID, "c", k).unwrap();
         assert!(meta.has_ttl, "a transferred balance keeps its expiry");
@@ -332,4 +341,73 @@ fn staged_transfer_item_gives_the_destination_the_source_expiry() {
             .expect("ttl"),
         None
     );
+}
+
+/// An update inside a transaction judges the row it replaces. Wrong value: `Ok`,
+/// the row passes to the writer. Mutation that turns it red: judge only the new
+/// image in the field set or the predicate update.
+#[test]
+fn staged_updates_judge_the_row_they_replace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let owned_by = |owner: &str| {
+        nodedb_types::json_to_msgpack(&serde_json::json!({ "owner": owner })).expect("encode row")
+    };
+    let bob_only = RlsWriteCheck::Predicate(
+        zerompk::to_msgpack_vec(&vec![crate::bridge::scan_filter::ScanFilter {
+            field: "owner".into(),
+            op: crate::bridge::scan_filter::FilterOp::Eq,
+            value: nodedb_types::Value::String("bob".into()),
+            clauses: Vec::new(),
+            expr: None,
+        }])
+        .expect("encode rls filter"),
+    );
+    core.kv_engine
+        .put(KvPutParams {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            tenant_id: TID,
+            collection: "c",
+            key: b"held",
+            value: &owned_by("alice"),
+            ttl_ms: 0,
+            now_ms: current_ms(),
+            surrogate: Surrogate::new(1),
+        })
+        .expect("seed kv");
+
+    let updates = vec![(
+        "owner".to_string(),
+        UpdateValue::Literal(
+            nodedb_types::value_to_msgpack(&Value::String("bob".into())).expect("literal"),
+        ),
+    )];
+    let ops = [
+        KvOp::FieldSet {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+            declared_columns: KvDeclaredColumns::none(),
+            key: b"held".to_vec(),
+            updates: updates.clone(),
+            surrogate: Surrogate::new(1),
+            if_present: true,
+            rls_write_check: bob_only.clone(),
+            returning: None,
+            rls_filters: Vec::new(),
+        },
+        KvOp::PredicateUpdate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+            declared_columns: KvDeclaredColumns::none(),
+            filters: Vec::new(),
+            updates,
+            rls_write_check: bob_only,
+            returning: None,
+            rls_filters: Vec::new(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+        },
+    ];
+    let task = make_default_task();
+    for (n, op) in ops.iter().enumerate() {
+        let response = core.execute_stage_kv(&task, TID, TxnId::new(60 + n as u64), op);
+        assert_eq!(response.status, Status::Error, "{op:?}");
+    }
 }

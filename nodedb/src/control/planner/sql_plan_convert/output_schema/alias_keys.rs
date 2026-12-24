@@ -112,6 +112,7 @@ mod tests {
                 projection,
                 ColumnTypes::single(&types),
                 &[],
+                false,
             )
         };
         let merged = key_by_alias(schema(&projection), &projection, true);

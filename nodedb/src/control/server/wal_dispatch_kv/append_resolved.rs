@@ -55,6 +55,7 @@ pub(super) fn append_kv_resolved_mutation(
             ttl_ms,
             expire_at_ms,
             precondition: _,
+            expected_expire_at_ms: _,
         } => {
             check_kv_row(collection.as_str(), key, value)?;
             let entry = encode_kv_rewrite(collection.as_str(), key, value, *ttl_ms, *expire_at_ms)?;

@@ -347,7 +347,7 @@ fn a_ttl_change_over_a_kv_row_committed_after_the_snapshot_is_refused() {
             record_type: nodedb_wal::record::RecordType::Put as u32,
             payload: payload.expect("encode"),
         }]);
-        let mut install = |core: &mut CoreLoop, lsn: u64, ordinal: i64| {
+        let install = |core: &mut CoreLoop, lsn: u64, ordinal: i64| {
             core.install_snapshot_redo(
                 &task_at(lsn),
                 TID,

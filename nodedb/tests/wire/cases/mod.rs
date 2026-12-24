@@ -454,6 +454,7 @@ mod scope_grant_conditions;
 mod scope_quota_enforcement;
 mod secret_audit_text;
 mod select_alias_names_stored_column;
+mod self_join_reference_names;
 mod serial_sequence_rollback_no_leak;
 mod session_database_ddl;
 mod session_functions_543;

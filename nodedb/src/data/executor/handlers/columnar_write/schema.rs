@@ -107,9 +107,29 @@ pub(in crate::data::executor) fn row_values_to_user_object(
 ) -> nodedb_types::Value {
     let mut map = std::collections::HashMap::with_capacity(schema.columns.len());
     for (col, val) in schema.columns.iter().zip(row.iter()) {
-        map.insert(col.name.clone(), render_system_ms(&col.name, val));
+        map.insert(col.name.clone(), user_cell(col, val));
     }
     nodedb_types::Value::Object(map)
+}
+
+/// The value a user reads for the stored `cell` of `column`.
+pub(in crate::data::executor) fn user_cell(column: &ColumnDef, cell: &Value) -> Value {
+    match (&column.column_type, cell) {
+        (ColumnType::Vector(_), Value::Bytes(bytes)) => vector_values(bytes),
+        _ => render_system_ms(&column.name, cell),
+    }
+}
+
+/// A staged vector cell holds its little-endian `f32` bytes. A user reads it
+/// as the array a committed row reads.
+fn vector_values(bytes: &[u8]) -> Value {
+    let (cells, _) = bytes.as_chunks::<4>();
+    Value::Array(
+        cells
+            .iter()
+            .map(|cell| Value::Float(f64::from(f32::from_le_bytes(*cell))))
+            .collect(),
+    )
 }
 
 /// The cell a user reads for column `column`. A bitemporal columnar row
@@ -275,3 +295,18 @@ pub(in crate::data::executor) fn prepend_bitemporal_columns(
 #[cfg(test)]
 #[path = "schema_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod user_cell_tests {
+    use super::*;
+
+    #[test]
+    fn a_staged_vector_cell_reads_as_an_array() {
+        let column = ColumnDef::nullable("emb", ColumnType::Vector(2));
+        let bytes = [1.0f32, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        assert_eq!(
+            user_cell(&column, &Value::Bytes(bytes)),
+            Value::Array(vec![Value::Float(1.0), Value::Float(0.0)])
+        );
+    }
+}

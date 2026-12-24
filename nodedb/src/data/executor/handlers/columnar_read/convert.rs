@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use nodedb_types::value::Value;
 
-use crate::data::executor::handlers::columnar_write::render_system_ms;
+use crate::data::executor::handlers::columnar_write::user_cell;
 
 /// Project a decoded columnar row into the scan's response object: column
 /// projection, the forced `_ts_system` audit column, and computed
@@ -25,7 +25,7 @@ use crate::data::executor::handlers::columnar_write::render_system_ms;
 /// `_ts_valid_from`, `_ts_valid_until` columns are declared `Int64` and stay
 /// integers, which `i64::MIN` / `i64::MAX` unbounded sentinels need.
 /// `_ts_system` stores a system-time ordinal and reads as its epoch
-/// millisecond (`render_system_ms`). The valid-time columns hold epoch
+/// millisecond (`user_cell`). The valid-time columns hold epoch
 /// milliseconds.
 ///
 /// A computed column evaluates over the whole stored row. Its expression can
@@ -53,7 +53,7 @@ pub(in crate::data::executor) fn row_to_projected_value(
             continue;
         }
         if let Some(cell) = row.get(i) {
-            obj.insert(col_def.name.clone(), render_system_ms(&col_def.name, cell));
+            obj.insert(col_def.name.clone(), user_cell(col_def, cell));
         }
     }
     if !computed_cols.is_empty() {
@@ -63,8 +63,10 @@ pub(in crate::data::executor) fn row_to_projected_value(
             }
             let idx = schema.columns.iter().rposition(|c| c.name == field)?;
             let cell = row.get(idx)?;
-            if field == nodedb_types::columnar::schema::TS_SYSTEM {
-                Some(Cow::Owned(render_system_ms(field, cell)))
+            let column = schema.columns.get(idx)?;
+            if field == nodedb_types::columnar::schema::TS_SYSTEM || matches!(cell, Value::Bytes(_))
+            {
+                Some(Cow::Owned(user_cell(column, cell)))
             } else {
                 Some(Cow::Borrowed(cell))
             }

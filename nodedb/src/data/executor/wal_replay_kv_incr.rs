@@ -50,11 +50,15 @@ type KvIncrRecord<'a> = (
     KvTtlMode,
 );
 
-/// The instant a replayed `kv_incr` record reads the stored key at: the live
-/// write's own instant, `expire_at_ms - ttl_ms`, for a record with a recorded
-/// expiry. Every other record reads at `replay_now_ms`.
-fn incr_replay_read_ms(ttl_ms: u64, expire_at_ms: Option<u64>, replay_now_ms: u64) -> u64 {
-    expire_at_ms.map_or(replay_now_ms, |at| at.saturating_sub(ttl_ms))
+/// The instant a replayed record reads the stored key at: the live write's own
+/// instant, `expire_at_ms - ttl_ms`, for a record that set a TTL. A record with
+/// no TTL, or with the permanent expiry `0`, carries no instant and reads at
+/// `record_ms`.
+pub(super) fn recorded_write_ms(ttl_ms: u64, expire_at_ms: Option<u64>, record_ms: u64) -> u64 {
+    match expire_at_ms {
+        Some(at) if ttl_ms > 0 && at > 0 => at.saturating_sub(ttl_ms),
+        _ => record_ms,
+    }
 }
 
 impl CoreLoop {
@@ -98,7 +102,7 @@ impl CoreLoop {
             tenant_id,
             collection: &collection,
             key: &key,
-            now_ms: incr_replay_read_ms(ttl_ms, expire_at_ms, now_ms),
+            now_ms: recorded_write_ms(ttl_ms, expire_at_ms, now_ms),
             surrogate: nodedb_types::Surrogate::new(surrogate),
         };
         // Replay re-applies a write the policy already admitted when it was

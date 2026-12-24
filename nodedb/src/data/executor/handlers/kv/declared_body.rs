@@ -2,16 +2,14 @@
 
 //! Re-typing a KV row body to its collection's declared numeric columns.
 //!
-//! A body keeps its shape: a map stays a map, and a raw body stays raw. A raw
-//! body holds the collection's value column. The rule per value is
-//! `strict_format::coerce_declared`, the one the schemaless document path runs.
+//! A body keeps its shape: a map stays a map, and a raw `value` body stays
+//! raw. The rule per value is `strict_format::coerce_declared`, the one the
+//! schemaless document path runs.
 
 use std::borrow::Cow;
 
 use nodedb_physical::physical_plan::{DeclaredColumn, KvDeclaredColumns, KvOp};
-use nodedb_query::msgpack_scan::{
-    KvBodyError, KvBodyShape, RAW_BODY_FIELD, kv_body_to_row, row_to_kv_body,
-};
+use nodedb_query::msgpack_scan::{KvBodyError, kv_body_to_row, row_to_kv_body};
 use nodedb_types::Value;
 
 use crate::bridge::envelope::Response;
@@ -36,13 +34,7 @@ pub(crate) fn coerce_kv_body<'a>(
     };
     let mut changed = false;
     for column in declared {
-        // A raw body holds its column under the one field name it decodes to.
-        let field = if shape == KvBodyShape::Raw && column.raw_body {
-            RAW_BODY_FIELD
-        } else {
-            column.name.as_str()
-        };
-        let Some(slot) = map.get_mut(field) else {
+        let Some(slot) = map.get_mut(&column.name) else {
             continue;
         };
         let coerced = coerce_declared(slot, column)?;

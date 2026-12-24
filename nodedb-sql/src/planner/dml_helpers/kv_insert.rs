@@ -142,18 +142,10 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
             Some((_, value)) => value.clone(),
             None => SqlValue::Null,
         };
-        let row_ttl: Option<u64> =
-            row.iter()
-                .find(|(name, _)| name == "ttl")
-                .and_then(|(_, value)| match value {
-                    SqlValue::Int(n) if *n > 0 => Some(*n as u64),
-                    SqlValue::Int(_) => Some(0),
-                    SqlValue::Float(f) if f.is_finite() && *f >= 1.0 => Some(*f as u64),
-                    SqlValue::Float(f) if f.is_finite() && *f > 0.0 => Some(1),
-                    SqlValue::Float(f) if f.is_finite() => Some(0),
-                    SqlValue::Float(_) | SqlValue::Null => None,
-                    _ => None,
-                });
+        let row_ttl = row
+            .iter()
+            .find(|(name, _)| name == "ttl")
+            .and_then(|(_, value)| ttl_literal_secs(value));
         ttl_secs.push(row_ttl);
         let value_cols: Vec<(String, SqlValue)> = row
             .iter()
@@ -171,6 +163,25 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
         on_conflict_updates,
         volatile_defaults,
     })])
+}
+
+/// The seconds a `ttl` literal names, `0` to clear the expiry. A fraction
+/// under one second rounds up to one. `None` for a value that names no number.
+fn ttl_literal_secs(value: &SqlValue) -> Option<u64> {
+    let seconds = match value {
+        SqlValue::Int(n) => return Some(u64::try_from(*n).unwrap_or(0)),
+        SqlValue::Float(f) => *f,
+        // A literal with a decimal point is an exact decimal.
+        SqlValue::Decimal(d) => rust_decimal::prelude::ToPrimitive::to_f64(d)?,
+        _ => return None,
+    };
+    if !seconds.is_finite() {
+        None
+    } else if seconds >= 1.0 {
+        Some(seconds as u64)
+    } else {
+        Some(u64::from(seconds > 0.0))
+    }
 }
 
 /// The column name a KV collection with no named primary key keys its rows
@@ -439,5 +450,20 @@ mod kv_on_conflict_range_tests {
             panic!("expected KvInsert");
         };
         assert_eq!(plan.ttl_secs, vec![Some(60), None, Some(0), Some(120)]);
+    }
+}
+
+#[cfg(test)]
+mod ttl_literal_tests {
+    use super::*;
+
+    #[test]
+    fn a_decimal_ttl_literal_is_read_as_seconds() {
+        let decimal = |text: &str| SqlValue::Decimal(text.parse().expect("decimal"));
+        assert_eq!(ttl_literal_secs(&decimal("5000.5")), Some(5000));
+        assert_eq!(ttl_literal_secs(&decimal("0.0")), Some(0));
+        assert_eq!(ttl_literal_secs(&decimal("0.5")), Some(1));
+        assert_eq!(ttl_literal_secs(&SqlValue::Int(-3)), Some(0));
+        assert_eq!(ttl_literal_secs(&SqlValue::Null), None);
     }
 }

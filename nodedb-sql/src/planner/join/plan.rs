@@ -350,17 +350,20 @@ fn scan_for_relation(
                 detail: "non-table JOIN target".into(),
             }
         })?;
+    // The scope keys a relation by its alias, else its name. A search by
+    // collection name matches every alias of a collection joined to itself,
+    // and an alias spelled as another collection's name.
+    let reference = rel_alias.as_deref().unwrap_or(&rel_name);
     let table = scope
         .tables
-        .values()
-        .find(|t| t.name == rel_name || t.alias.as_deref() == Some(&rel_name))
+        .get(reference)
         .ok_or_else(|| SqlError::UnknownTable {
             name: rel_name.clone(),
         })?;
     temporal.require_bitemporal(&table.name, table.info.bitemporal)?;
     Ok(SqlPlan::Scan {
         collection: table.name.clone(),
-        alias: rel_alias.or_else(|| table.alias.clone()),
+        alias: rel_alias,
         engine: table.info.engine,
         filters: Vec::new(),
         projection: Vec::new(),

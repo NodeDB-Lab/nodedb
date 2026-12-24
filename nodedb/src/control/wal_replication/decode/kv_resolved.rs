@@ -81,6 +81,7 @@ pub(super) fn resolved_write(
                     ttl_ms,
                     expire_at_ms,
                     precondition,
+                    expected_expire_at_ms,
                 } => M::Rewrite {
                     collection: QualifiedCollection::from_stored(database_id, collection.clone())?,
                     key: key.clone(),
@@ -88,6 +89,7 @@ pub(super) fn resolved_write(
                     ttl_ms: *ttl_ms,
                     expire_at_ms: *expire_at_ms,
                     precondition: precondition.clone(),
+                    expected_expire_at_ms: *expected_expire_at_ms,
                 },
                 W::Delete {
                     collection,

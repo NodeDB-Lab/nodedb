@@ -9,59 +9,74 @@
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_batch_async;
-use crate::control::security::catalog::{IndexBuildState, IndexKind};
+use crate::control::security::catalog::{IndexBuildState, IndexKind, StoredIndex};
 use crate::control::server::shared::session::ddl_effect::SecondaryIndexBuild;
 use crate::control::state::SharedState;
 
 use super::super::super::super::result::DdlError;
 
-/// Backfill `build` on every replica and flip it to `Ready`.
+/// Backfill `build` on every replica and flip it to `Ready`. Autocommit
+/// `CREATE INDEX` and its deferred form at COMMIT both build through here.
 ///
-/// Used by deferred transactional DDL at COMMIT; autocommit `CREATE INDEX`
-/// calls [`backfill_secondary_index`] and [`mark_ready`] directly.
+/// A failed build returns its own error, such as SQLSTATE 23505 for a UNIQUE
+/// duplicate, after the index is removed. When the removal fails too, the
+/// error names both faults and the `DROP INDEX` that finishes the removal.
 pub(crate) async fn build_secondary_index(
     state: &SharedState,
     build: &SecondaryIndexBuild,
 ) -> Result<(), DdlError> {
-    if !backfill_or_rollback(state, build).await? {
+    let Err(failure) = backfill_and_mark_ready(state, build).await else {
+        return Ok(());
+    };
+    let Err(removal) = remove_failed_build(state, build).await else {
+        return Err(failure);
+    };
+    crate::diag::index_rollback_failed(
+        &removal,
+        build.database_id.as_u64(),
+        build.tenant_id.as_u64(),
+        &build.collection,
+        &build.index_name,
+    );
+    let name = &build.index_name;
+    Err(DdlError {
+        message: format!(
+            "{}; removing the failed index '{name}' on '{}' also failed: {removal}; run DROP \
+             INDEX {name} to remove it",
+            failure.message, build.collection
+        ),
+        ..failure
+    })
+}
+
+async fn backfill_and_mark_ready(
+    state: &SharedState,
+    build: &SecondaryIndexBuild,
+) -> Result<(), DdlError> {
+    if !backfill_secondary_index(state, build).await? {
         return Ok(());
     }
+    crate::fail_point_err!("create_index::before_mark_ready", |detail: String| {
+        DdlError::internal(detail)
+    });
     mark_ready(state, build).await
 }
 
-/// Backfill `build` on every replica, rolling back the `Building` catalog
-/// entries if backfill fails.
-pub(crate) async fn backfill_or_rollback(
-    state: &SharedState,
-    build: &SecondaryIndexBuild,
-) -> Result<bool, DdlError> {
-    match backfill_secondary_index(state, build).await {
-        Ok(ran) => Ok(ran),
-        Err(backfill_err) => {
-            if let Err(rollback_err) = rollback_failed_index_build(state, build).await {
-                crate::diag::index_rollback_failed(
-                    &rollback_err,
-                    build.database_id.as_u64(),
-                    build.tenant_id.as_u64(),
-                    &build.collection,
-                    &build.index_name,
-                );
-                return Err(DdlError {
-                    message: format!(
-                        "{}; catalog rollback also failed: {rollback_err}",
-                        backfill_err.message
-                    ),
-                    ..backfill_err
-                });
-            }
-            Err(backfill_err)
-        }
-    }
+/// Whether `coll` holds the `Building` index this statement created: its name
+/// and its spec. An index of the same name with another spec belongs to
+/// another statement.
+fn is_this_build(index: &StoredIndex, build: &SecondaryIndexBuild) -> bool {
+    index.name == build.index_name
+        && index.state == IndexBuildState::Building
+        && index.field == build_path(&build.extraction_path, build.is_array)
+        && index.unique == build.unique
+        && index.case_insensitive == build.case_insensitive
+        && index.predicate == build.predicate
 }
 
-/// Atomically remove a `Building` secondary index, its index record, and its
-/// owner entry when backfill fails.
-async fn rollback_failed_index_build(
+/// Remove the index a failed build left: its engine entries, then its
+/// `StoredIndex` entry, index record and owner row in one catalog batch.
+async fn remove_failed_build(
     state: &SharedState,
     build: &SecondaryIndexBuild,
 ) -> crate::Result<()> {
@@ -75,10 +90,7 @@ async fn rollback_failed_index_build(
         build.database_id,
         build.tenant_id.as_u64(),
         &build.collection,
-    )? && coll
-        .indexes
-        .iter()
-        .any(|i| i.name == build.index_name && i.state == IndexBuildState::Building)
+    )? && coll.indexes.iter().any(|i| is_this_build(i, build))
     {
         super::teardown::purge_secondary_entries(
             state,
@@ -102,11 +114,7 @@ async fn rollback_failed_index_build(
         else {
             return Ok(Vec::new());
         };
-        let Some(pos) = coll
-            .indexes
-            .iter()
-            .position(|i| i.name == build.index_name && i.state == IndexBuildState::Building)
-        else {
+        let Some(pos) = coll.indexes.iter().position(|i| is_this_build(i, build)) else {
             return Ok(Vec::new());
         };
         coll.indexes.remove(pos);
@@ -136,8 +144,8 @@ async fn rollback_failed_index_build(
 /// collection or index no longer exists.
 ///
 /// Backfill failures (including SQLSTATE 23505 UNIQUE violations) are rolled
-/// back by [`backfill_or_rollback`] so no `Building` index remains.
-pub(crate) async fn backfill_secondary_index(
+/// back by [`build_secondary_index`] so no `Building` index remains.
+async fn backfill_secondary_index(
     state: &SharedState,
     build: &SecondaryIndexBuild,
 ) -> Result<bool, DdlError> {
@@ -225,10 +233,7 @@ fn build_path(extraction_path: &str, is_array: bool) -> String {
 /// lock, so a concurrent mutation of the collection is folded in before the
 /// index vector is rewritten. A collection or index dropped meanwhile leaves
 /// nothing to flip.
-pub(super) async fn mark_ready(
-    state: &SharedState,
-    build: &SecondaryIndexBuild,
-) -> Result<(), DdlError> {
+async fn mark_ready(state: &SharedState, build: &SecondaryIndexBuild) -> Result<(), DdlError> {
     propose_catalog_batch_async(state, |catalog| {
         let Some(mut ready_coll) = catalog
             .get_collection(

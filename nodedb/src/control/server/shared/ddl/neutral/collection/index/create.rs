@@ -33,7 +33,7 @@ use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
 use super::super::super::super::result::{DdlError, DdlResult};
-use super::build::mark_ready;
+use super::build::build_secondary_index;
 use super::commit::err;
 
 /// Normalize a user-supplied field reference into the canonical JSON path
@@ -386,8 +386,8 @@ pub async fn create_index(
     if !freshly_created_empty {
         let deferred =
             ddl_buffer::defer_effect(DeferredDdlEffect::SecondaryIndexBuild(build.clone()));
-        if !deferred && super::build::backfill_or_rollback(state, &build).await? {
-            mark_ready(state, &build).await?;
+        if !deferred {
+            build_secondary_index(state, &build).await?;
         }
     }
 

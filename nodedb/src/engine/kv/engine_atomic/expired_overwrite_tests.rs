@@ -25,6 +25,7 @@ fn msgpack_doc(doc: serde_json::Value) -> Vec<u8> {
 }
 
 fn seed_expired_indexed_row(engine: &mut KvEngine, collection: &str, key: &[u8]) {
+    let queued = engine.stats().expiry_queue_depth;
     engine
         .register_index(RegisterIndexParams {
             database_id: 0,
@@ -61,14 +62,14 @@ fn seed_expired_indexed_row(engine: &mut KvEngine, collection: &str, key: &[u8])
             surrogate: row_surrogate(key),
         })
         .expect("seed put");
-    assert_eq!(engine.stats().expiry_queue_depth, 1);
+    assert_eq!(engine.stats().expiry_queue_depth, queued + 1);
     assert_eq!(
         engine.index_lookup_eq(0, 1, collection, "tag", &Value::String("stale".into())),
         vec![key.to_vec()]
     );
     // At t = 2000 the key is expired (expire_at = 1500) and NOT reaped yet.
     assert!(engine.get(0, 1, collection, key, 2000).is_none());
-    assert_eq!(engine.stats().expiry_queue_depth, 1);
+    assert_eq!(engine.stats().expiry_queue_depth, queued + 1);
 }
 
 #[test]
@@ -252,7 +253,8 @@ fn getset_over_live_key_preserves_remaining_ttl_and_updates_index() {
     let key = b"k_live";
     seed_expired_indexed_row(&mut engine, "items", key);
 
-    let updated = msgpack_doc(json!({ "tag": "live2", "score": 20 }));
+    // `GETSET` swaps the string column of a typed row.
+    let updated = b"live2";
     let res = engine
         .getset(
             AtomicKeyCtx {
@@ -263,7 +265,7 @@ fn getset_over_live_key_preserves_remaining_ttl_and_updates_index() {
                 now_ms: 1200,
                 surrogate: row_surrogate(key),
             },
-            &updated,
+            updated,
             &admit_any,
             None,
         )
