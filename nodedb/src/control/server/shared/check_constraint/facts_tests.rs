@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 use super::*;
 
 /// Wrong value: `[1, 1, NULL, NULL]`. Mutation that turns it red: push without

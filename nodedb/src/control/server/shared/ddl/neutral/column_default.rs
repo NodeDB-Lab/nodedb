@@ -190,6 +190,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         SqlError::UngroupedColumn { .. } | SqlError::AggregateInClause { .. } => {
             sqlstate::GROUPING_ERROR
         }
+        SqlError::WindowingError { .. } => sqlstate::WINDOWING_ERROR,
         SqlError::InvalidColumnReference { .. } => sqlstate::INVALID_COLUMN_REFERENCE,
         SqlError::InvalidFromReference { .. } => sqlstate::UNDEFINED_TABLE,
         SqlError::TextColumn { fault, .. } => fault.sqlstate(),

@@ -27,8 +27,13 @@ use nodedb_query::{FrameBound, WINDOW_FUNCTION_NAMES, WindowFrame};
 
 use super::frame::convert_window_frame;
 use super::named::{collect_named_windows, flatten_window_spec, resolve_named_def};
+use super::nested::{lift_window_calls, refuse_window_in_window, whole_window_call};
 
 /// Extract window function specifications from a SELECT's projection.
+///
+/// An item that is a window call gives one spec under the item's own name. A
+/// window call inside an item's expression gives one spec under a working
+/// key, which `convert_windowed_projection` reads.
 pub fn extract_window_functions(
     select: &ast::Select,
     functions: &FunctionRegistry,
@@ -36,7 +41,7 @@ pub fn extract_window_functions(
 ) -> Result<Vec<WindowSpec>> {
     let named = collect_named_windows(&select.named_window)?;
     let mut specs = Vec::new();
-    for item in &select.projection {
+    for (index, item) in select.projection.iter().enumerate() {
         let (expr, alias) = match item {
             // The projection names an unaliased item by `unaliased_item_name`
             // (`select/helpers.rs`). The window spec must carry the same
@@ -45,10 +50,12 @@ pub fn extract_window_functions(
             ast::SelectItem::ExprWithAlias { expr, alias } => (expr, normalize_ident(alias)),
             _ => continue,
         };
-        if let ast::Expr::Function(func) = expr
-            && func.over.is_some()
-        {
+        if let Some(func) = whole_window_call(expr) {
             specs.push(convert_window_spec(func, &alias, functions, &named, scope)?);
+        } else if let Some(lifted) = lift_window_calls(index, expr) {
+            for (key, func) in &lifted.calls {
+                specs.push(convert_window_spec(func, key, functions, &named, scope)?);
+            }
         }
     }
     Ok(specs)
@@ -61,6 +68,7 @@ fn convert_window_spec(
     named: &HashMap<String, &ast::NamedWindowExpr>,
     scope: &TableScope,
 ) -> Result<WindowSpec> {
+    refuse_window_in_window(func)?;
     if func.name.0.len() > 1 {
         let qualified: String = func
             .name

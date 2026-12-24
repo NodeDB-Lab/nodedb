@@ -540,7 +540,7 @@ fn a_block_read_takes_the_null_flags_of_its_rows() {
     assert_eq!(ranges, vec![(0, DEFAULT_BLOCK_SIZE)]);
     for row in 0..cells.len() {
         let stored = row + DEFAULT_BLOCK_SIZE;
-        let expected = (stored % 3 != 0).then_some(stored as i64);
+        let expected = (!stored.is_multiple_of(3)).then_some(stored as i64);
         assert_eq!(cells.as_i64().get(row), Some(expected), "row {stored}");
     }
 }

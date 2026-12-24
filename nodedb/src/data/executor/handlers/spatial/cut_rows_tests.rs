@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 use nodedb_columnar::MutationEngine;
 use nodedb_types::columnar::{ColumnDef, ColumnType};
 use nodedb_types::value::Value;
@@ -49,7 +51,7 @@ fn candidate(core: &CoreLoop, doc_id: &str) -> Option<SpatialRow> {
 
 /// The `n` cell of a row's msgpack map.
 fn n_of(row: &SpatialRow) -> Option<Value> {
-    match nodedb_types::value_from_msgpack(&row.body).expect("row body") {
+    match crate::data::executor::doc_format::decode_document_value(&row.body).expect("row body") {
         Value::Object(fields) => fields.get("n").cloned(),
         other => panic!("not a map: {other:?}"),
     }

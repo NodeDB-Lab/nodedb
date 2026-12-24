@@ -27,7 +27,7 @@ fn equal_decimals_of_any_scale_share_a_code() {
 #[test]
 fn grouped_decimal_aggregates_are_exact() {
     use super::super::super::columnar_memtable::{
-        ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, ColumnarSchema, TimeKind,
+        ColumnType, ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, ColumnarSchema, TimeKind,
     };
     use super::super::{GroupCell, aggregate_memtable};
     use nodedb_types::Value;

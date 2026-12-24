@@ -18,6 +18,7 @@ fn raw_checkpoint(
     let snapshot = RTreeSnapshotRkyv {
         srid: TreeSrid::WGS84.srid.code(),
         planar: false,
+        srid_fixed: false,
         entries,
         live_starts,
         ended,

@@ -7,7 +7,7 @@ use sqlparser::ast::{self, Select};
 use super::array_from::try_plan_array_from;
 use super::derived_from::try_plan_derived_from;
 use super::grouped_scalars::{GroupedScalars, plan_grouped_scalars};
-use super::helpers::{convert_projection, convert_where_to_filters_with_catalog};
+use super::helpers::convert_where_to_filters_with_catalog;
 use super::query_tail::QueryTail;
 use super::subquery_wrap::{wrap_subquery_joins, wrap_where_and_select_joins};
 use super::where_search::{SearchBodyClauses, refuse_dropped_clauses, try_extract_where_search};
@@ -16,6 +16,7 @@ use crate::functions::registry::FunctionRegistry;
 use crate::planner::ast_helpers::{single_table_qualifiers, strip_single_table_qualifiers};
 use crate::planner::join::distinct_on::{SelectDistinct, select_distinct};
 use crate::planner::subquery::{SelectListQuery, SelectListScalars, extract_select_list_scalars};
+use crate::planner::window::convert_windowed_projection;
 use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::temporal::TemporalScope;
 use crate::types::*;
@@ -48,6 +49,7 @@ pub(super) fn plan_select(
     super::aggregate_placement::refuse_pre_group_aggregates(select, functions)?;
     // A window call over groups has no rows to run over.
     super::grouped_windows::refuse_grouped_windows(select, tail.order_by, functions)?;
+    super::window_placement::refuse_misplaced_windows(select, tail.order_by)?;
     // A constant WHERE is boolean, whatever the FROM shape.
     let typed = super::where_type::typed_where(select, catalog, functions)?;
     let select = typed.as_ref();
@@ -184,7 +186,7 @@ pub(super) fn plan_select(
             // Check for search-triggering functions in WHERE. The resolved
             // SELECT target list is threaded through so the search plan
             // self-describes its output columns.
-            let where_projection = convert_projection(&select.projection, &item_scope)?;
+            let where_projection = convert_windowed_projection(&select.projection, &item_scope)?;
             if let Some(plan) =
                 try_extract_where_search(expr, table, catalog, functions, &where_projection)?
             {
@@ -311,7 +313,7 @@ pub(super) fn plan_select(
     // did it in step 5, to avoid converting the same projection twice).
     let projection = match cached_projection {
         Some(p) => p,
-        None => convert_projection(&select.projection, &item_scope)?,
+        None => convert_windowed_projection(&select.projection, &item_scope)?,
     };
 
     // 8. Convert window functions (SELECT with OVER).

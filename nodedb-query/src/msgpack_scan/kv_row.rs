@@ -368,6 +368,7 @@ mod tests {
     fn declared_shape_aliases_raw_map_and_native_rows() {
         use super::{KvRowShape, kv_row_msgpack_with_shape, kv_row_shape_from_schema};
         use nodedb_types::Value;
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
         let schema = StrictSchema::new(vec![
             ColumnDef::required("k", ColumnType::String).with_primary_key(),
             ColumnDef::nullable("v", ColumnType::String),

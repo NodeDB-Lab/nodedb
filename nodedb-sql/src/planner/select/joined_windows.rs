@@ -18,9 +18,8 @@ use super::subquery_wrap::wrap_where_and_select_joins;
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::cp_projection::cp_entries_over_merged_rows;
-use crate::planner::select::convert_projection;
 use crate::planner::subquery::SubqueryJoin;
-use crate::planner::window::extract_window_functions;
+use crate::planner::window::{convert_windowed_projection, extract_window_functions};
 use crate::resolver::columns::{ColumnNaming, ResolvedTable, TableScope};
 use crate::temporal::TemporalScope;
 use crate::types::{Filter, Projection, SqlPlan, WindowSpec};
@@ -108,8 +107,10 @@ pub(super) fn joined_row_clauses(
     scope: &TableScope,
 ) -> Result<JoinedRowClauses> {
     let rows_scope = scope.clone().with_column_naming(ColumnNaming::JoinRow);
-    let projection =
-        cp_entries_over_merged_rows(convert_projection(&select.projection, &rows_scope)?);
+    let projection = cp_entries_over_merged_rows(convert_windowed_projection(
+        &select.projection,
+        &rows_scope,
+    )?);
     let window_functions = extract_window_functions(select, functions, &rows_scope)?;
     Ok(JoinedRowClauses {
         scope: rows_scope,

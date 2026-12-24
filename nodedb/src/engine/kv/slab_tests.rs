@@ -71,7 +71,7 @@ fn large_object_fallback() {
 fn tier_grows_on_demand() {
     let mut slab = SlabAllocator::new();
 
-    // Fill the 64B tier (initial 64 slots).
+    // The 64B tier takes 64 slots, so 100 values double it once.
     let mut handles = Vec::new();
     for i in 0..100u32 {
         let data = i.to_be_bytes();
@@ -94,14 +94,8 @@ fn fragmentation_ratio_is_reasonable() {
         slab.alloc(&i.to_be_bytes());
     }
 
-    // 50 × 4 bytes stored in 64B slots → some waste expected.
-    // Ratio includes all pre-allocated tiers (7 tiers × 64 slots each).
-    let ratio = slab.fragmentation_ratio();
-    assert!(ratio > 1.0); // Some waste expected (4B in 64B slots + pre-alloc'd empty tiers).
-    // With 7 tiers × 64 slots = 28KB pre-allocated, and 50 × 64B = 3.2KB occupied,
-    // the ratio can be up to ~150. This is expected for a freshly-initialized slab
-    // with minimal usage — the pre-allocated tiers amortize across future allocations.
-    assert!(ratio < 200.0);
+    // 50 values of 4 bytes take 50 of the 64 slots of one tier.
+    assert_eq!(slab.fragmentation_ratio(), 64.0 / 50.0);
 }
 
 #[test]
@@ -134,10 +128,29 @@ fn tier_stats_populated() {
 #[test]
 fn used_bytes_and_capacity() {
     let mut slab = SlabAllocator::new();
-    let initial_cap = slab.capacity();
-    assert!(initial_cap > 0); // Pre-allocated tiers.
+    assert_eq!(slab.capacity(), 0, "a new allocator holds no memory");
     assert_eq!(slab.used_bytes(), 0);
 
     slab.alloc(b"test");
     assert_eq!(slab.used_bytes(), 64); // 4 bytes in a 64B slot.
+    assert_eq!(slab.capacity(), 64 * FIRST_SLOTS_PER_TIER);
+}
+
+/// Each size class takes memory on its own first value, and a freed slot of a
+/// grown tier serves the next value. Mutation: build each tier with its first
+/// slots, and the capacity starts at every tier's memory.
+#[test]
+fn a_tier_takes_memory_on_its_first_value() {
+    let mut slab = SlabAllocator::new();
+    let mut expected = 0;
+    for &size in TIER_SIZES {
+        let data = vec![7u8; size];
+        let (handle, len) = slab.alloc(&data);
+        expected += size * FIRST_SLOTS_PER_TIER;
+        assert_eq!(slab.capacity(), expected, "tier {size}");
+        assert_eq!(slab.get(handle, len), &data);
+        slab.free(handle, len);
+        assert_eq!(slab.alloc(&data).0, handle, "tier {size} reuses the slot");
+        assert_eq!(slab.capacity(), expected, "tier {size} does not grow");
+    }
 }

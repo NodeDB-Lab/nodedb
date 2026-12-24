@@ -99,7 +99,7 @@ mod tests {
             80 * 1024 * 1024
         );
         assert_eq!(parsed.timeseries.max_tag_cardinality, 100_000);
-        assert_eq!(parsed.kv.default_capacity, 16_384);
+        assert_eq!(parsed.kv.default_capacity, 256);
         assert_eq!(parsed.kv.rehash_load_factor, 0.75);
         assert_eq!(parsed.kv.expiry_reap_budget, 1024);
         assert_eq!(parsed.bridge.slab_page_size, 64 * 1024);

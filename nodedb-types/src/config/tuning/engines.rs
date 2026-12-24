@@ -291,8 +291,9 @@ fn default_merge_quiet_ms() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KvTuning {
     /// Default initial hash table capacity per collection (number of slots).
-    /// Should be a power of two. Larger values reduce early rehash churn for
-    /// collections that will grow quickly. Default: 16384.
+    /// Should be a power of two. Every collection reserves this many slots on
+    /// its first write, so a large value spends the KV memory budget on
+    /// collections that hold few rows. A table doubles as it fills. Default: 256.
     #[serde(default = "default_kv_capacity")]
     pub default_capacity: usize,
 
@@ -342,7 +343,7 @@ impl Default for KvTuning {
 }
 
 fn default_kv_capacity() -> usize {
-    16_384
+    256
 }
 fn default_kv_rehash_load_factor() -> f32 {
     0.75

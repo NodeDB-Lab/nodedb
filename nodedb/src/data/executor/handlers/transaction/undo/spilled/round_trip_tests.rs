@@ -436,7 +436,7 @@ fn frames() -> crate::engine::sparse::inverted::SyncedTextMark {
 #[test]
 fn every_spilled_variant_round_trips() {
     let entries = plain_entries(frames());
-    assert_eq!(entries.len(), 35, "one entry per plain-data variant");
+    assert_eq!(entries.len(), 36, "one entry per plain-data variant");
     for (index, entry) in entries.into_iter().enumerate() {
         let bytes = encoded(&spilled(entry));
         let decoded: SpilledUndo = zerompk::from_msgpack(&bytes).expect("decode spilled undo");

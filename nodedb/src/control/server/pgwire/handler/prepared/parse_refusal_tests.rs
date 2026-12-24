@@ -9,6 +9,7 @@ fn name_resolution_reports_with_or_without_placeholders() {
         sqlstate::UNDEFINED_FUNCTION,
         sqlstate::GROUPING_ERROR,
         sqlstate::INVALID_COLUMN_REFERENCE,
+        sqlstate::WINDOWING_ERROR,
     ] {
         assert!(reported_at_parse(state, false), "{state}");
         assert!(reported_at_parse(state, true), "{state}");

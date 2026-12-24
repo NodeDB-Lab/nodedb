@@ -26,6 +26,26 @@ fn an_empty_map_passes_the_row_through() {
     );
 }
 
+/// Mutation: encode the row as it is, and the target stores the working key.
+#[test]
+fn a_whole_row_leaves_out_a_working_key() {
+    let shaper = RowShaper::decode(&[]).expect("decode map");
+    let fields = [
+        ("a".to_string(), Value::Integer(1)),
+        ("\0\0window_1_0".to_string(), Value::Integer(9)),
+    ];
+    let shaped = shaper
+        .shape_value(
+            &Value::Object(fields.into_iter().collect()),
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("shape");
+    let Value::Object(map) = decode(&shaped) else {
+        panic!("shaped row is not an object");
+    };
+    assert_eq!(map.keys().collect::<Vec<_>>(), ["a"]);
+}
+
 #[test]
 fn a_map_renames_and_drops_columns() {
     let columns = vec![ComputedColumn {

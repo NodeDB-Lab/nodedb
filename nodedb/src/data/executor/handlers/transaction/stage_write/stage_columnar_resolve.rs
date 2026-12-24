@@ -111,22 +111,16 @@ impl CoreLoop {
         // Column-name -> index resolution needs the schema; the resolver
         // already validates the engine + PK requirement and clones the schema,
         // but fetch it once here for the update application below.
-        let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
-            Ok(s) => s,
-            Err(resp) => return Err(resp),
-        };
+        let schema = self.columnar_engine_schema(task, tid, txn_id, collection)?;
 
-        let affected_rows = match self.columnar_txn_matching_rows(
+        let affected_rows = self.columnar_txn_matching_rows(
             task,
             tid,
             txn_id,
             collection,
             filter_bytes,
             system_as_of,
-        ) {
-            Ok(rows) => rows,
-            Err(resp) => return Err(resp),
-        };
+        )?;
 
         // Resolve every post-image and let the policy decide all of them before
         // the first staged put: the post-image is what the policy governs, and
@@ -172,27 +166,23 @@ impl CoreLoop {
                 return Err(self.response_error(task, e));
             }
         }
-        if let Err(response) = self.stage_admit_columnar_rows(
+        self.stage_admit_columnar_rows(
             task,
             rls_write_check,
             base_rows.iter().map(|(_, row)| row.as_slice()),
             &schema,
             tid,
             collection,
-        ) {
-            return Err(response);
-        }
-        if let Err(response) = self.stage_admit_columnar_rows(
+        )?;
+        self.stage_admit_columnar_rows(
             task,
             rls_write_check,
             new_rows.iter().map(|(_, row)| row.as_slice()),
             &schema,
             tid,
             collection,
-        ) {
-            return Err(response);
-        }
-        if let Err(response) = self.stage_admit_displaced_columnar_pks(StageDisplacedPkCheck {
+        )?;
+        self.stage_admit_displaced_columnar_pks(StageDisplacedPkCheck {
             task,
             rls_write_check,
             txn_id,
@@ -202,9 +192,7 @@ impl CoreLoop {
             new_rows: &new_rows,
             tid,
             collection,
-        }) {
-            return Err(response);
-        }
+        })?;
         for (_, row) in &new_rows {
             if let Err(e) = self.check_columnar_constraints(
                 task.request.database_id.as_u64(),

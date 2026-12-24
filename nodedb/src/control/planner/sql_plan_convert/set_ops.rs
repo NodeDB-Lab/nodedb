@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use nodedb_sql::types::{EngineType, Projection, SortKey, SqlExpr, SqlPlan, SqlValue, WindowSpec};
+use nodedb_sql::types::{EngineType, SortKey, SqlPlan, SqlValue};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -12,6 +12,8 @@ use nodedb_physical::physical_plan::*;
 
 use super::body::convert_body_to_single_plan;
 use super::convert::{ConvertContext, convert_one};
+pub(super) use super::set_ops_projection::lower_subquery_projection;
+use super::set_ops_projection::lower_subquery_sort_keys;
 use super::value::{sql_value_to_nodedb_value, sql_value_to_string};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 use nodedb_types::Value;
@@ -413,87 +415,10 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
 /// expression over the materialized rows and emits the value under that name,
 /// which is the same key the response shaper reads it back by. Every window
 /// alias is kept too, so a window output the SELECT list does not repeat as a
-/// computed entry survives the column pruning.
+/// computed entry survives the column pruning. The working key of a window
+/// call inside an expression is dropped: its entry reads the value before the
+/// pruning runs.
 ///
-/// A Control-Plane-computed item keeps the base columns its expression reads,
-/// not its alias: the Control Plane evaluates it once the tail returns, then
-/// drops those columns.
-///
-/// A `ProviderScan` runs the same tail over its materialized rows, so it
-/// prunes its columns by this list too.
-pub(super) fn lower_subquery_projection(
-    projection: &[Projection],
-    window_functions: &[WindowSpec],
-    merged_doc_body: bool,
-) -> crate::Result<Vec<String>> {
-    let row_key = |name: &str| {
-        if merged_doc_body {
-            name.to_string()
-        } else {
-            name.rsplit('.').next().unwrap_or(name).to_string()
-        }
-    };
-    let mut names = Vec::with_capacity(projection.len() + window_functions.len());
-    for p in projection {
-        match p {
-            Projection::Column(qname) => names.push(row_key(qname)),
-            Projection::QualifiedStar(qualifier) if merged_doc_body => {
-                names.push(format!("{qualifier}.*"));
-            }
-            Projection::Star | Projection::QualifiedStar(_) => return Ok(Vec::new()),
-            // A renamed column no evaluation writes stays under its source key.
-            Projection::Computed {
-                expr: SqlExpr::Column { table, name },
-                alias,
-            } if super::aggregate::keeps_source_key(projection, alias, merged_doc_body) => {
-                names.push(row_key(&nodedb_sql::planner::qualified_name(
-                    table.as_deref(),
-                    name,
-                )));
-            }
-            Projection::Computed { alias, .. } => names.push(alias.clone()),
-            Projection::CpComputed { expr, .. } => {
-                for column in nodedb_sql::types::plan::referenced_columns(expr) {
-                    let key = row_key(&column);
-                    if !names.contains(&key) {
-                        names.push(key);
-                    }
-                }
-            }
-        }
-    }
-    for spec in window_functions {
-        if !names.contains(&spec.alias) {
-            names.push(spec.alias.clone());
-        }
-    }
-    Ok(names)
-}
-
-/// Lower outer ORDER BY keys for the row-post-processing tail.
-///
-/// The tail evaluates each key against the gathered rows, so a computed key
-/// (`ORDER BY 100 / weight`) sorts by its value rather than having to be
-/// projected in the subquery first.
-///
-/// `merged_doc_body` selects the column-naming convention of the rows the tail
-/// will see: a join / lateral body prefixes every column with its table alias,
-/// so its keys must be qualified to resolve. Column references that carry no
-/// table qualifier lower identically either way.
-fn lower_subquery_sort_keys(keys: &[SortKey], merged_doc_body: bool) -> Vec<SortKeySpec> {
-    if merged_doc_body {
-        return keys
-            .iter()
-            .map(|k| SortKeySpec {
-                expr: super::expr::sql_expr_to_bridge_expr_qualified(&k.expr),
-                ascending: k.ascending,
-                nulls_first: k.nulls_first,
-            })
-            .collect();
-    }
-    super::expr::convert_sort_keys(keys)
-}
-
 #[cfg(test)]
 #[path = "set_ops_tests.rs"]
 mod tests;

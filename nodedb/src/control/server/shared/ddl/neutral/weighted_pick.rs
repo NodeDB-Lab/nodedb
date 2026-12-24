@@ -16,6 +16,9 @@
 
 use serde_json::{Map, Value as JsonValue};
 
+#[path = "weighted_pick_args.rs"]
+mod args;
+
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
@@ -29,6 +32,7 @@ use nodedb_physical::physical_plan::KvOp;
 
 use super::super::result::{DdlError, DdlResult};
 use super::read_gate::CollectionReadGate;
+use args::{strip_named_param, unix_epoch_secs, unquote};
 
 /// The most rows one pick draws from, and the most rows it answers.
 const MAX_WEIGHTED_PICK_ROWS: usize = 100_000;
@@ -441,24 +445,6 @@ fn extract_row_weight(
     }
 }
 
-/// Parse a named parameter like "weight => 'col'" or "SEED => 'value'".
-fn strip_named_param(upper: &str, original: &str, name: &str) -> Option<String> {
-    let prefix = format!("{name} =>");
-    let prefix_eq = format!("{name}=>");
-    let prefix_space = format!("{name} ");
-
-    if upper.starts_with(&prefix) {
-        Some(original[prefix.len()..].trim().to_string())
-    } else if upper.starts_with(&prefix_eq) {
-        Some(original[prefix_eq.len()..].trim().to_string())
-    } else if upper.starts_with(&prefix_space) && original.contains("=>") {
-        let after_arrow = original.split("=>").nth(1)?;
-        Some(after_arrow.trim().to_string())
-    } else {
-        None
-    }
-}
-
 /// Columns of the WEIGHTED_PICK result set.
 pub(crate) const WEIGHTED_PICK_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::new("pick_index", DdlColType::Text),
@@ -474,23 +460,6 @@ fn pick_columns() -> Vec<String> {
 /// Empty (no-rows) result set with the WEIGHTED_PICK schema.
 fn empty_pick_rows() -> DdlResult {
     DdlResult::Rows(ShapedRows::text_rows(pick_columns(), Vec::new()))
-}
-
-fn unquote(s: &str) -> String {
-    let t = s.trim();
-    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-        t[1..t.len() - 1].to_string()
-    } else {
-        t.to_string()
-    }
-}
-
-/// Current time as Unix epoch seconds (for audit timestamps).
-fn unix_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {

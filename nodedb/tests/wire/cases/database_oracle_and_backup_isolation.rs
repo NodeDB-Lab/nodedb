@@ -176,6 +176,10 @@ async fn database_ddl_closes_existence_oracle_over_pgwire() {
             "ALTER DATABASE ora_missing SET IDLE_TIMEOUT = 60",
         ),
         (
+            "ALTER DATABASE ora_real SET IDLE_TIMEOUT 60",
+            "ALTER DATABASE ora_missing SET IDLE_TIMEOUT 60",
+        ),
+        (
             "ALTER DATABASE ora_real MATERIALIZE",
             "ALTER DATABASE ora_missing MATERIALIZE",
         ),

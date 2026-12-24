@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 use nodedb_types::RowIdentity;
 use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
 
@@ -28,7 +30,7 @@ fn pk(id: &str) -> Vec<u8> {
 
 /// Stage `values` on `slot` for the committed row whose key is `base`.
 fn stage(overlay: &mut TxnOverlay, slot: u32, base: Option<&str>, values: Vec<Value>) {
-    let identity = RowIdentity::from_user_key(&format!("slot-{slot}"));
+    let identity = RowIdentity::from_user_key(format!("slot-{slot}"));
     let body = nodedb_types::value_to_msgpack(&Value::Array(values)).expect("row body");
     overlay
         .insert_put(coll_key(), slot, &identity, body)

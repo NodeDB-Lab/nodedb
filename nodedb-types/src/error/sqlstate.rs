@@ -220,6 +220,9 @@ pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// `42601` — `syntax_error`
 pub const SYNTAX_ERROR: &str = "42601";
 
+/// `P0001` — `raise_exception`: a `RAISE EXCEPTION` a body ran.
+pub const RAISE_EXCEPTION: &str = "P0001";
+
 /// `42704` — `undefined_object` (a runtime parameter the server does not
 /// carry, e.g. `SET nonsense = 1` or `SHOW nonsense`)
 pub const UNDEFINED_OBJECT: &str = "42704";
@@ -243,6 +246,10 @@ pub const GROUPING_ERROR: &str = "42803";
 /// expression it cannot take, such as `DISTINCT ON` keys that do not match
 /// the leftmost ORDER BY keys.
 pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
+
+/// `42P20` — `windowing_error`: a window call sits where no window value
+/// exists, such as WHERE or another window call.
+pub const WINDOWING_ERROR: &str = "42P20";
 
 /// `42804` — `datatype_mismatch` (a literal the declared column type cannot
 /// represent, such as a column `DEFAULT` refused at `CREATE`)
@@ -502,10 +509,12 @@ mod tests {
             SERIALIZATION_FAILURE,
             INSUFFICIENT_PRIVILEGE,
             SYNTAX_ERROR,
+            RAISE_EXCEPTION,
             UNDEFINED_COLUMN,
             AMBIGUOUS_COLUMN,
             GROUPING_ERROR,
             INVALID_COLUMN_REFERENCE,
+            WINDOWING_ERROR,
             UNDEFINED_OBJECT,
             DATATYPE_MISMATCH,
             WRONG_OBJECT_TYPE,
@@ -574,6 +583,7 @@ mod tests {
         assert_eq!(AMBIGUOUS_COLUMN, "42702");
         assert_eq!(GROUPING_ERROR, "42803");
         assert_eq!(INVALID_COLUMN_REFERENCE, "42P10");
+        assert_eq!(WINDOWING_ERROR, "42P20");
         assert_eq!(UNDEFINED_TABLE, "42P01");
         assert_eq!(INSUFFICIENT_PRIVILEGE, "42501");
         assert_eq!(BAD_COPY_FILE_FORMAT, "22P04");

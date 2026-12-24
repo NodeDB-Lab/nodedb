@@ -121,15 +121,12 @@ pub async fn call_procedure(
     )
     .with_read_only(read_only);
 
+    // Every error keeps its own SQLSTATE and code. A `RAISE EXCEPTION`
+    // carries `P0001` from its statement.
     executor
         .execute_block_with_budget(&block, &bindings, &mut budget)
         .await
-        .map_err(|e| match &e {
-            crate::Error::ReadOnlyTransaction { .. }
-            | crate::Error::RejectedAuthz { .. }
-            | crate::Error::Ddl(_) => DdlError::from_error(&e),
-            _ => DdlError::new("P0001", e.to_string()),
-        })?;
+        .map_err(|e| DdlError::from_error(&e))?;
     // A procedure runs with no cross-shard origin, so it holds no cross-node
     // write, and its `PUBLISH TO` messages committed in its redo record.
 

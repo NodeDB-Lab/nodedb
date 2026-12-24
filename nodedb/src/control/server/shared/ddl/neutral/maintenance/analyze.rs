@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! `ANALYZE collection [(col1, col2)]` — collect column statistics.
+//! `ANALYZE [collection [(col1, col2)]]` — collect column statistics.
 //!
 //! Dispatches a scan query to the Data Plane, collects all rows as JSON,
 //! then passes them to `stats_collector` which uses SIMD kernels for
@@ -8,6 +8,7 @@
 //! DataFusion cost-based optimization.
 
 use nodedb_types::DatabaseId;
+use nodedb_types::error::sqlstate;
 
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::security::catalog::column_stats::StoredColumnStats;
@@ -20,7 +21,77 @@ use crate::types::TraceId;
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::ddl_err;
 
-/// Handle `ANALYZE collection [(col1, col2)]`.
+/// Handle `ANALYZE [collection [(col1, col2)]]`.
+///
+/// With no collection it analyzes every active collection of the identity's
+/// tenant in the session database, in name order.
+pub async fn handle_analyze(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    sql: &str,
+    database_id: DatabaseId,
+) -> Result<Vec<DdlResult>, DdlError> {
+    match parse_target(sql)? {
+        Some((collection, columns)) => {
+            analyze_named(state, identity, database_id, &collection, columns).await?;
+        }
+        None => analyze_all(state, identity, database_id).await?,
+    }
+    Ok(vec![DdlResult::Status {
+        command: "ANALYZE".to_string(),
+        rows_affected: None,
+    }])
+}
+
+/// Analyze every active collection the identity can read.
+///
+/// A collection dropped after the list is read, and one the identity cannot
+/// read, are skipped with a warning. When every collection refuses access,
+/// the first refusal is the answer. Any other error stops the run, and the
+/// statistics stored before it stay.
+async fn analyze_all(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+) -> Result<(), DdlError> {
+    let mut names: Vec<String> = state
+        .credentials
+        .catalog()
+        .load_collections_for_tenant(database_id, identity.tenant_id.as_u64())
+        .map_err(|e| DdlError::from_error_in_context("catalog error", &e))?
+        .into_iter()
+        .filter(|collection| collection.is_active)
+        .map(|collection| collection.name)
+        .collect();
+    names.sort();
+
+    let mut analyzed = 0usize;
+    let mut first_refusal = None;
+    for name in names {
+        match analyze_named(state, identity, database_id, &name, Vec::new()).await {
+            Ok(()) => analyzed += 1,
+            Err(error) if error.sqlstate == sqlstate::UNDEFINED_TABLE => {
+                tracing::warn!(collection = %name, "ANALYZE skips a dropped collection");
+            }
+            Err(error) if error.sqlstate == sqlstate::INSUFFICIENT_PRIVILEGE => {
+                tracing::warn!(
+                    collection = %name,
+                    message = %error.message,
+                    "ANALYZE skips a collection the user cannot read"
+                );
+                first_refusal.get_or_insert(error);
+            }
+            Err(error) => return Err(error.in_context(&format!("ANALYZE of \"{name}\""))),
+        }
+    }
+    match first_refusal {
+        Some(refusal) if analyzed == 0 => Err(refusal),
+        _ => Ok(()),
+    }
+}
+
+/// Analyze one collection by its stored name. An empty `specific_columns`
+/// takes every declared column.
 ///
 /// Scans the collection via the Data Plane, computes per-column statistics
 /// using SIMD-accelerated kernels, and replicates them as one catalog entry.
@@ -28,31 +99,22 @@ use super::support::ddl_err;
 /// The scan reaches every vShard leader, so the numbers describe the whole
 /// collection. The planner runs on whichever node received the query. The
 /// rows go through the metadata raft group, so every node costs alike.
-pub async fn handle_analyze(
+pub(super) async fn analyze_named(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
-    sql: &str,
     database_id: DatabaseId,
-) -> Result<Vec<DdlResult>, DdlError> {
+    collection: &str,
+    specific_columns: Vec<String>,
+) -> Result<(), DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
-    let parts: Vec<&str> = sql.split_whitespace().collect();
-
-    let collection = parse_ident_token(
-        parts
-            .get(1)
-            .ok_or_else(|| ddl_err("42601", "ANALYZE requires a collection name"))?,
-    )?;
-
-    let specific_columns = parse_column_list(sql)?;
-
-    let catalog = state.credentials.catalog();
-
-    let coll = catalog
-        .get_collection(database_id, tenant_id, &collection)
+    let coll = state
+        .credentials
+        .catalog()
+        .get_collection(database_id, tenant_id, collection)
         .map_err(|e| DdlError::from_error_in_context("catalog error", &e))?
         .ok_or_else(|| {
             ddl_err(
-                "42P01",
+                sqlstate::UNDEFINED_TABLE,
                 format!("collection \"{collection}\" does not exist"),
             )
         })?;
@@ -64,7 +126,7 @@ pub async fn handle_analyze(
     };
 
     // Dispatch a scan to the Data Plane to collect all rows.
-    let scan_sql = format!("SELECT * FROM {}", ::nodedb_types::quote_ident(&collection));
+    let scan_sql = format!("SELECT * FROM {}", ::nodedb_types::quote_ident(collection));
     let (tasks, _output_schema, _lease_scope) =
         crate::control::server::shared::ddl::neutral::planning::plan_authorized_sql(
             state,
@@ -106,7 +168,7 @@ pub async fn handle_analyze(
         super::stats_collector::collect_stats_from_rows(
             database_id.as_u64(),
             tenant_id,
-            &collection,
+            collection,
             &columns_to_analyze,
             &rows,
             now,
@@ -124,7 +186,7 @@ pub async fn handle_analyze(
             .map(|column| StoredColumnStats {
                 database_id: database_id.as_u64(),
                 tenant_id,
-                collection: collection.clone(),
+                collection: collection.to_string(),
                 column,
                 row_count: rows.len() as u64,
                 null_count: 0,
@@ -142,7 +204,7 @@ pub async fn handle_analyze(
 
     state
         .dml_counter
-        .reset(database_id.as_u64(), tenant_id, &collection);
+        .reset(database_id.as_u64(), tenant_id, collection);
 
     tracing::info!(
         %collection,
@@ -150,10 +212,7 @@ pub async fn handle_analyze(
         rows_scanned = rows.len(),
         "ANALYZE completed"
     );
-    Ok(vec![DdlResult::Status {
-        command: "ANALYZE".to_string(),
-        rows_affected: None,
-    }])
+    Ok(())
 }
 
 /// Decode one task's scan payload into typed rows, unwrapping scan
@@ -170,24 +229,54 @@ fn push_scan_rows(
     Ok(())
 }
 
-/// Parse optional `(col1, col2)` column list from ANALYZE statement.
+/// Read the target of an ANALYZE statement: `None` for the bare form, else
+/// the collection and its column list, which is empty when absent.
 ///
-/// An empty entry carries no column, so it drops before the identifier check.
-fn parse_column_list(sql: &str) -> Result<Vec<String>, DdlError> {
-    if let Some(paren_start) = sql.find('(')
-        && let Some(paren_end) = sql.rfind(')')
-    {
-        let inner = sql
-            .get(paren_start + 1..paren_end)
-            .ok_or_else(|| DdlError::new("42601", "malformed column list in ANALYZE"))?;
-        return inner
-            .split(',')
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(parse_ident_token)
-            .collect();
+/// An empty column entry carries no column, so it drops before the identifier
+/// check.
+fn parse_target(sql: &str) -> Result<Option<(String, Vec<String>)>, DdlError> {
+    let statement = sql
+        .trim()
+        .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let target = statement
+        .split_once(char::is_whitespace)
+        .map_or("", |(_keyword, rest)| rest.trim());
+    if target.is_empty() {
+        return Ok(None);
     }
-    Ok(Vec::new())
+
+    let mut quoted = false;
+    let open = target.find(|c: char| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        c == '(' && !quoted
+    });
+    let Some((name, list)) = open.and_then(|at| target.split_at_checked(at)) else {
+        return Ok(Some((parse_ident_token(target)?, Vec::new())));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ddl_err(
+            sqlstate::SYNTAX_ERROR,
+            format!("ANALYZE {list}: name the collection before its column list"),
+        ));
+    }
+    let columns = list
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .ok_or_else(|| {
+            ddl_err(
+                sqlstate::SYNTAX_ERROR,
+                format!("malformed column list {list} in ANALYZE: write (col1, col2)"),
+            )
+        })?
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(parse_ident_token)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some((parse_ident_token(name)?, columns)))
 }
 
 fn now_ms() -> u64 {

@@ -1,5 +1,6 @@
 use super::*;
 use nodedb_sql::types::SqlExpr;
+use nodedb_sql::types::{Projection, WindowSpec};
 
 fn bare_ctx() -> ConvertContext {
     ConvertContext {
@@ -250,4 +251,33 @@ fn a_set_tail_sorts_by_the_first_branch_row_key() {
         matches!(&sort_keys[0].expr, nodedb_query::expr::SqlExpr::Column(name) if name == "v"),
         "{sort_keys:?}"
     );
+}
+
+/// The tail prunes the value of a window call inside an expression, and keeps
+/// the value of a whole window item. Mutation: keep every spec's alias.
+#[test]
+fn the_tail_projection_drops_a_lifted_window_value() {
+    let spec = |alias: &str| WindowSpec {
+        function: "row_number".into(),
+        args: Vec::new(),
+        partition_by: Vec::new(),
+        order_by: Vec::new(),
+        alias: alias.into(),
+        frame: Default::default(),
+    };
+    let key = "\0\0window_1_0";
+    assert!(nodedb_sql::planner::window::is_window_value_key(key));
+    let projection = [
+        Projection::Column("g".into()),
+        Projection::Computed {
+            expr: SqlExpr::Column {
+                table: None,
+                name: key.into(),
+            },
+            alias: "z".into(),
+        },
+    ];
+    let names =
+        lower_subquery_projection(&projection, &[spec(key), spec("rn")], false).expect("lowers");
+    assert_eq!(names, ["g", "z", "rn"]);
 }

@@ -21,6 +21,7 @@ pub mod discard;
 pub mod dsl_bind;
 pub mod engine_rules;
 pub mod error;
+mod error_from;
 pub mod fts_types;
 pub mod functions;
 pub mod optimizer;

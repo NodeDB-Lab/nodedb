@@ -7,11 +7,12 @@
 //! so one plan of the inner query serves every outer row.
 
 use nodedb_query::working_field::WORKING_FIELD_MARK;
-use sqlparser::ast::{self, Visit, Visitor};
+use sqlparser::ast;
 
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::ast_helpers::rebuild_and_expr;
+use crate::planner::window::holds_window_call;
 
 use super::correlate::{CorrelatedBody, SubqueryForm};
 
@@ -147,9 +148,7 @@ pub(super) fn refuse_cross_key_shapes(select: &ast::Select, form: SubqueryForm) 
             ),
         });
     }
-    let mut windows = WindowFinder::default();
-    let _ = select.projection.visit(&mut windows);
-    if windows.found {
+    if holds_window_call(&select.projection) {
         return Err(SqlError::FeatureNotSupported {
             detail: format!(
                 "a window function {} that reads the outer query is not supported",
@@ -158,38 +157,6 @@ pub(super) fn refuse_cross_key_shapes(select: &ast::Select, form: SubqueryForm) 
         });
     }
     Ok(())
-}
-
-/// Finds a window call (a call with OVER) outside nested subqueries.
-#[derive(Default)]
-struct WindowFinder {
-    found: bool,
-    query_depth: u32,
-}
-
-impl Visitor for WindowFinder {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, _query: &ast::Query) -> std::ops::ControlFlow<()> {
-        self.query_depth += 1;
-        std::ops::ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &ast::Query) -> std::ops::ControlFlow<()> {
-        self.query_depth = self.query_depth.saturating_sub(1);
-        std::ops::ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> std::ops::ControlFlow<()> {
-        if self.query_depth == 0
-            && let ast::Expr::Function(f) = expr
-            && f.over.is_some()
-        {
-            self.found = true;
-            return std::ops::ControlFlow::Break(());
-        }
-        std::ops::ControlFlow::Continue(())
-    }
 }
 
 /// The row bound of `query`: its LIMIT, or `None` for no LIMIT, and its

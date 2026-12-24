@@ -190,3 +190,16 @@ async fn scheduled_job_refuses_disallowed_ddl() {
         "expected RejectedAuthz (42501), got {err:?}"
     );
 }
+
+/// A raised exception ends the job at its first attempt. A retry repeats the
+/// raise and nothing else. A duplicate key keeps its one retry.
+#[test]
+fn a_raised_exception_is_not_retried() {
+    use crate::control::server::shared::ddl::DdlError;
+    use nodedb_types::error::sqlstate;
+
+    let raised = crate::Error::from(DdlError::new(sqlstate::RAISE_EXCEPTION, "stop"));
+    assert!(repeats_on_retry(&raised));
+    let duplicate = crate::Error::from(DdlError::new(sqlstate::UNIQUE_VIOLATION, "dup"));
+    assert!(!repeats_on_retry(&duplicate));
+}

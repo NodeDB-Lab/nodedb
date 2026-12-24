@@ -5,7 +5,7 @@
 //!
 //! Wired into SharedState and called from the write dispatch path after
 //! each successful DML operation. When the threshold is exceeded,
-//! `record_and_maybe_analyze` runs `handle_analyze` on a background
+//! `record_and_maybe_analyze` runs `analyze_named` on a background
 //! blocking thread to refresh column statistics. The write path never
 //! waits for the collection scan.
 //!
@@ -22,8 +22,6 @@ use crate::control::maintenance::MaintenanceOutcome;
 use crate::control::maintenance::wrapper::with_budget_async;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
-
-use super::super::super::result::DdlError;
 
 /// Duration estimate handed to the maintenance budget pre-screen.
 ///
@@ -168,7 +166,7 @@ pub fn record_and_maybe_analyze(
     collection: &str,
 ) {
     let db = database_id.as_u64();
-    // `handle_analyze` resets the counter under the identity's tenant, so the
+    // `analyze_named` resets the counter under the identity's tenant, so the
     // trigger keys on the same tenant or the reset misses the entry.
     let tenant_id = identity.tenant_id.as_u64();
     let counter = &state.dml_counter;
@@ -246,7 +244,7 @@ async fn run_budgeted_analyze(
         &state.maintenance_budget,
         database_id,
         ANALYZE_ESTIMATED_SECS,
-        analyze(state, identity, database_id, collection),
+        super::analyze::analyze_named(state, identity, database_id, collection, Vec::new()),
     )
     .await;
     match outcome {
@@ -262,20 +260,6 @@ async fn run_budgeted_analyze(
             "auto-ANALYZE failed; column statistics stay stale until the next attempt"
         ),
     }
-}
-
-/// Run ANALYZE on `collection`.
-async fn analyze(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: DatabaseId,
-    collection: &str,
-) -> Result<(), DdlError> {
-    // `handle_analyze` reads the collection name off the second whitespace
-    // token and lowercases it, so the bare name is what it expects.
-    let sql = format!("ANALYZE {collection}");
-    super::analyze::handle_analyze(state, identity, &sql, database_id).await?;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -2,6 +2,8 @@
 
 //! Shaping of one source row into the row an orchestrated write consumes.
 
+use nodedb_query::working_field::is_working_field;
+
 use crate::bridge::expr_eval::ComputedColumn;
 
 /// The column map of a source relation, decoded once per statement.
@@ -47,13 +49,25 @@ impl RowShaper {
     }
 
     /// Shape one decoded source row.
+    ///
+    /// A row passed through whole leaves out every working key a query tail
+    /// keeps, so the write never stores one.
     pub(crate) fn shape_value(
         &self,
         row: &nodedb_types::Value,
         crs: &nodedb_crs::CrsContext<'_>,
     ) -> crate::Result<Vec<u8>> {
         if self.columns.is_empty() {
-            return encode_row(row);
+            return match row {
+                nodedb_types::Value::Object(fields)
+                    if fields.keys().any(|key| is_working_field(key)) =>
+                {
+                    let mut fields = fields.clone();
+                    fields.retain(|key, _| !is_working_field(key));
+                    encode_row(&nodedb_types::Value::Object(fields))
+                }
+                _ => encode_row(row),
+            };
         }
         let mut shaped = std::collections::HashMap::with_capacity(self.columns.len());
         for column in &self.columns {

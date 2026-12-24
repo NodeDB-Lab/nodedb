@@ -7,13 +7,12 @@
 //! in a derived table and applies the window outside. A window inside a
 //! subquery of the clause belongs to that subquery.
 
-use std::ops::ControlFlow;
-
-use sqlparser::ast::{self, Select, Visit, Visitor};
+use sqlparser::ast::{self, Select};
 
 use super::select_stmt::has_aggregation;
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
+use crate::planner::window::holds_window_call;
 
 const REFUSAL: &str = "window functions over a grouped query are not supported; group in a derived table and apply the window outside (SELECT ... OVER (...) FROM (SELECT ... GROUP BY ...) q)";
 
@@ -27,62 +26,16 @@ pub(in crate::planner::select) fn refuse_grouped_windows(
     if !has_aggregation(select, functions) {
         return Ok(());
     }
-    let mut finder = WindowFinder { query_depth: 0 };
-    let in_projection = select.projection.iter().any(|item| match item {
-        ast::SelectItem::UnnamedExpr(expr) | ast::SelectItem::ExprWithAlias { expr, .. } => {
-            expr.visit(&mut finder).is_break()
-        }
-        _ => false,
-    });
-    let in_having = select
-        .having
-        .as_ref()
-        .is_some_and(|expr| expr.visit(&mut finder).is_break());
-    let in_qualify = select
-        .qualify
-        .as_ref()
-        .is_some_and(|expr| expr.visit(&mut finder).is_break());
-    let in_order_by = order_by.is_some_and(|order_by| match &order_by.kind {
-        ast::OrderByKind::Expressions(keys) => keys
-            .iter()
-            .any(|key| key.expr.visit(&mut finder).is_break()),
-        ast::OrderByKind::All(_) => false,
-    });
+    let in_projection = holds_window_call(&select.projection);
+    let in_having = holds_window_call(&select.having);
+    let in_qualify = holds_window_call(&select.qualify);
+    let in_order_by = order_by.is_some_and(|order_by| holds_window_call(&order_by.kind));
     if in_projection || in_having || in_qualify || in_order_by {
         return Err(SqlError::FeatureNotSupported {
             detail: REFUSAL.into(),
         });
     }
     Ok(())
-}
-
-/// Breaks on a function call with an OVER clause that belongs to the walked
-/// clause, not to a subquery inside it.
-struct WindowFinder {
-    query_depth: usize,
-}
-
-impl Visitor for WindowFinder {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
-        self.query_depth += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
-        self.query_depth = self.query_depth.saturating_sub(1);
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-        match expr {
-            ast::Expr::Function(func) if self.query_depth == 0 && func.over.is_some() => {
-                ControlFlow::Break(())
-            }
-            _ => ControlFlow::Continue(()),
-        }
-    }
 }
 
 #[cfg(test)]

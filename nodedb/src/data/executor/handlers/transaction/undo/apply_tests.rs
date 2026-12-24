@@ -58,7 +58,7 @@ fn timeseries_undo_restores_schema_dictionary_lvc_lsn_and_timer() {
     let memory_bytes = memtable.memory_bytes();
     core.columnar_memtables.insert(key.clone(), memtable);
     let mut cache = LastValueCache::new();
-    cache.update(1, 10, 1.0, 1);
+    cache.update(1, 10, Some(1.0), 1);
     core.ts_last_value_caches.insert(key.clone(), cache.clone());
     let mut catalog = nodedb_types::timeseries::SeriesCatalog::new();
     catalog.resolve(&nodedb_types::timeseries::SeriesKey::new(
@@ -95,7 +95,7 @@ fn timeseries_undo_restores_schema_dictionary_lvc_lsn_and_timer() {
     core.ts_last_value_caches
         .get_mut(&key)
         .expect("cache")
-        .update(1, 20, 2.0, 20);
+        .update(1, 20, Some(2.0), 20);
     core.ts_series_catalogs
         .get_mut(&key)
         .expect("catalog")
@@ -128,7 +128,7 @@ fn timeseries_undo_restores_schema_dictionary_lvc_lsn_and_timer() {
             .get(&key)
             .and_then(|cache| cache.get(1))
             .map(|entry| (entry.ts, entry.value)),
-        Some((10, 1.0))
+        Some((10, Some(1.0)))
     );
     assert_eq!(core.last_ts_ingest, Some(prior_timer));
 }

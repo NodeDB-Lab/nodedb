@@ -38,6 +38,7 @@ fn rate_limits_are_429() {
 fn client_errors_take_their_class_status() {
     assert_eq!(sqlstate_to_http_status(sqlstate::SYNTAX_ERROR), 400);
     assert_eq!(sqlstate_to_http_status(sqlstate::DATA_EXCEPTION), 400);
+    assert_eq!(sqlstate_to_http_status(sqlstate::RAISE_EXCEPTION), 400);
     assert_eq!(
         sqlstate_to_http_status(sqlstate::INSUFFICIENT_PRIVILEGE),
         403

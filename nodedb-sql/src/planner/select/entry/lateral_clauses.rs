@@ -104,7 +104,11 @@ fn an_evaluated_inner_entry_is_planned() {
         "SELECT x.dbl FROM users u, LATERAL (SELECT o.amount * 2 AS dbl FROM orders o \
          WHERE o.cust_id = u.id ORDER BY dbl DESC LIMIT 1) x",
     );
-    let SqlPlan::LateralTopK(top_k) = &plan else {
+    // The renamed entry takes a tail over the lateral rows.
+    let SqlPlan::Subquery { input, .. } = &plan else {
+        panic!("expected a tail, got {plan:?}");
+    };
+    let SqlPlan::LateralTopK(top_k) = input.as_ref() else {
         panic!("expected LateralTopK, got {plan:?}");
     };
     assert!(
@@ -138,7 +142,10 @@ fn an_evaluated_inner_entry_without_limit_keeps_the_hash_join() {
         "SELECT x.t FROM users u, LATERAL (SELECT o.amount + u.bonus AS t FROM orders o \
          WHERE o.cust_id = u.id) x",
     );
-    assert!(matches!(plan, SqlPlan::LateralLoop(_)), "{plan:?}");
+    assert!(
+        matches!(&plan, SqlPlan::Subquery { input, .. } if matches!(**input, SqlPlan::LateralLoop(_))),
+        "{plan:?}"
+    );
 }
 
 /// A loop's inner scan keeps the subquery's ORDER BY and LIMIT.
