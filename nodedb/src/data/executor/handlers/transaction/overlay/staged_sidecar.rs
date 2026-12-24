@@ -229,6 +229,20 @@ impl TxnOverlay {
         self.collections.get(coll_key)?.ts_preview_schema.as_ref()
     }
 
+    /// Record that the puts staged into `coll_key` are KV values.
+    pub fn note_kv_rows(&mut self, coll_key: &CollKey) {
+        if let Some(overlay) = self.collections.get_mut(coll_key) {
+            overlay.kv_rows = true;
+        }
+    }
+
+    /// Whether the puts staged into `coll_key` are KV values.
+    pub fn stages_kv_rows(&self, coll_key: &CollKey) -> bool {
+        self.collections
+            .get(coll_key)
+            .is_some_and(|overlay| overlay.kv_rows)
+    }
+
     /// The instant the `ordinal`-th unkeyed ingest into `coll_key` read.
     pub fn unkeyed_ingest_now(&self, coll_key: &CollKey, ordinal: usize) -> Option<i64> {
         self.collections

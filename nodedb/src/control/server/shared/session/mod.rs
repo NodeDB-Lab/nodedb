@@ -3,6 +3,7 @@
 pub mod announced_returning;
 mod array_fanout_stage;
 pub mod audit_context;
+pub(crate) mod check_values;
 pub mod commit;
 mod commit_calvin;
 mod commit_fence;

@@ -180,10 +180,11 @@ fn plan_merge_source(factor: &ast::TableFactor, catalog: &dyn SqlCatalog) -> Res
                 &functions,
                 TemporalScope::default(),
             )?;
-            // Wrap in an alias scan-like node; for Merge we pass the sub-plan
-            // directly. The alias is tracked separately via `source_alias`.
+            // The alias is tracked separately via `source_alias`. ON and WHEN
+            // read the source by its output names, as a derived table's
+            // reader does.
             let _ = alias_name;
-            Ok(plan)
+            Ok(crate::planner::select::rekey_join_output(plan))
         }
         other => Err(SqlError::Unsupported {
             detail: format!(

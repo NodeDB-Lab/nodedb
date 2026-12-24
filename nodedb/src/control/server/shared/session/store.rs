@@ -337,6 +337,7 @@ impl SessionStore {
             session.tx_buffer.clear();
             session.tx_lease_scopes.clear();
             session.tx_dp_staged.clear();
+            session.tx_check_values.clear();
             session.tx_body_tasks.clear();
             session.tx_ts_preview_rejected.clear();
             session.tx_snapshot = None;

@@ -34,8 +34,8 @@ struct StagedShape<'a> {
 
 impl CoreLoop {
     /// Execute a `MetaOp::StageWrite` for an in-transaction point write. A
-    /// statement that stages a geometry in a refused SRID stages nothing and
-    /// fails with `Error::MixedSrid`.
+    /// statement that stages a geometry or a vector its index refuses stages
+    /// nothing and fails with the install's error.
     pub(in crate::data::executor) fn execute_stage_write(
         &mut self,
         task: &ExecutionTask,
@@ -54,7 +54,7 @@ impl CoreLoop {
             return response;
         }
         let scope = (task.request.database_id, TenantId::new(tid));
-        let Err(refusal) = self.check_staged_geometry_srids(txn_id, scope, plan, marker) else {
+        let Err(refusal) = self.check_staged_index_cells(txn_id, scope, plan, marker) else {
             return response;
         };
         match self.txn_overlay_mut(txn_id).rollback_to(marker) {
@@ -65,7 +65,7 @@ impl CoreLoop {
 
     /// Check the geometries `plan` staged at or after journal position
     /// `marker`. Changes nothing.
-    pub(in crate::data::executor) fn check_staged_geometry_srids(
+    pub(super) fn check_staged_geometry_srids(
         &self,
         txn_id: TxnId,
         (database_id, tenant_id): (DatabaseId, TenantId),

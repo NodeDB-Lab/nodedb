@@ -13,7 +13,7 @@ async fn weighted_pick_rejects_a_count_out_of_range() {
         .await
         .unwrap();
     server
-        .exec("INSERT INTO wp_bound { id: 'a', w: 10 }, { id: 'b', w: 20 }")
+        .exec("INSERT INTO wp_bound (id, w) VALUES ('a', 10), ('b', 20)")
         .await
         .unwrap();
 

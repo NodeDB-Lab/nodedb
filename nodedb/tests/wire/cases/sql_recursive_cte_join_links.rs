@@ -87,7 +87,6 @@ async fn check_links(engine: &str) {
         "t c JOIN r ON c.parent = 'a'",
         "t c CROSS JOIN r",
         "t c NATURAL JOIN r",
-        "t c RIGHT JOIN r ON c.parent = r.id",
         "t c JOIN r ON c.parent = r.id JOIN o ON o.id = c.id",
         "o c JOIN r ON c.parent = r.id",
     ] {

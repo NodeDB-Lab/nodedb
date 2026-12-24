@@ -47,6 +47,7 @@ use nodedb_types::Surrogate;
 use nodedb_types::value::Value;
 
 use super::context::StageCtx;
+use super::stage_columnar_admission::check_installable_rows;
 use super::stage_columnar_overlay::{columnar_pk_columns, encode_optional_row_pk};
 use super::stage_columnar_schema::columnar_row_identity;
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -356,13 +357,9 @@ impl CoreLoop {
             resolved.push((surrogate, staged_pk, image));
         }
 
-        // Every row is held to the row image limit before the first stages.
-        for (_, _, row) in &resolved {
-            if let Err(e) = crate::data::executor::row_image_native::check_columnar_row(
-                collection, &schema, row,
-            ) {
-                return self.response_error(task, e);
-            }
+        let rows = resolved.iter().map(|(_, _, row)| row.as_slice());
+        if let Err(e) = check_installable_rows(collection, &schema, rows) {
+            return self.response_error(task, e);
         }
         if let Err(response) = self.stage_admit_columnar_rows(
             task,

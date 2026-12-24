@@ -261,6 +261,15 @@ impl CoreLoop {
             .iter()
             .map(|f| (f.document_id.to_string(), f))
             .collect();
+        let coll_key = (
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        let staged_rows = match self.search_staged_rows(task, &coll_key, cut) {
+            Ok(rows) => rows,
+            Err(e) => return self.response_error(task, e),
+        };
         let mut results = Vec::with_capacity(rendered.len());
         for (doc_id, f) in &rendered {
             let vector_rank = vector_results.iter().position(|r| {
@@ -269,7 +278,12 @@ impl CoreLoop {
             let text_rank = text_results
                 .iter()
                 .position(|r| HybridFusionKey::for_surrogate(r.doc_id) == f.document_id);
-            let body = match self.hybrid_hit_body(task, tid, collection, cut, &f.document_id) {
+            let body = match self.fused_hit_body(
+                &coll_key,
+                staged_rows.as_ref(),
+                cut.at,
+                &f.document_id,
+            ) {
                 Ok(b) => b,
                 Err(e) => return self.response_error(task, e),
             };

@@ -7,7 +7,6 @@ use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::handlers::vector_direct_row::VectorIndexKey;
 use crate::data::executor::vector_string::floats_from_value;
 
-use super::fields::DEFAULT_VECTOR_FIELD;
 use super::types::{VectorFieldInsert, VectorIndexPutParams};
 
 /// A document vector field whose width differs from its index: the
@@ -137,69 +136,23 @@ impl CoreLoop {
         // Schemaless vector indexing: if no strict schema but vector_params exist
         // for this collection, extract matching fields and index them.
         if vector_fields.is_empty() {
-            // Named-field keys have the shape `(DatabaseId, TenantId, "{collection}:{field}")`.
-            // The bare (no-field) key is `(DatabaseId, TenantId, "{collection}")`.
-            let db_key = nodedb_types::DatabaseId::new(database_id);
-            let tid_key = crate::types::TenantId::new(tid);
-            let field_prefix = format!("{collection}:");
-            let bare_key = (db_key, tid_key, collection.to_string());
-            let field_names = self.schemaless_vector_field_names(database_id, tid, collection);
-
-            // Each field name maps back to its `vector_params` map key: the
-            // field-qualified key (if one was registered), the bare key for
-            // the default "embedding" field, or the field-qualified key of a
-            // declared column with no registration (default parameters).
-            let schemaless_keys: Vec<(
-                (nodedb_types::DatabaseId, crate::types::TenantId, String),
-                String,
-            )> = field_names
-                .into_iter()
-                .map(|field| {
-                    let qualified = (db_key, tid_key, format!("{field_prefix}{field}"));
-                    let params_key = if self.vector_params.contains_key(&qualified)
-                        || field != DEFAULT_VECTOR_FIELD
-                    {
-                        qualified
-                    } else {
-                        bare_key.clone()
-                    };
-                    (params_key, field)
-                })
-                .collect();
+            let schemaless_keys = self.schemaless_vector_keys(database_id, tid, collection);
 
             if !schemaless_keys.is_empty()
                 && let Ok(ndb_val) = crate::data::executor::doc_format::decode_document_value(value)
                 && let nodedb_types::Value::Object(ref obj) = ndb_val
             {
                 for (params_key, field_name) in &schemaless_keys {
-                    let floats = match obj.get(field_name) {
-                        Some(v) => match floats_from_value(collection, field_name, v)? {
-                            Some(f) => f,
-                            None => continue,
-                        },
-                        None => continue,
+                    let scope = (database_id, tid, collection);
+                    let Some(floats) =
+                        self.schemaless_vector_cell(scope, params_key, field_name, obj)?
+                    else {
+                        continue;
                     };
                     present.push(field_name.clone());
                     // Use field-qualified key so search can find it.
                     let store_key =
                         Self::vector_index_key(database_id, tid, collection, field_name);
-                    self.check_vector_width(&store_key, field_name, floats.len())?;
-                    // `CREATE VECTOR INDEX ... DIM n` with no field registers the
-                    // width under the bare collection key, which is `params_key`
-                    // for the default field. The first write has no index yet,
-                    // so only this key holds the declared width.
-                    self.check_declared_width(params_key, field_name, floats.len())?;
-                    // A declared `VECTOR(n)` column refuses another width, as
-                    // a strict schema's vector column does.
-                    if let Some(declared) = self.declared_schemaless_vector_dim(
-                        database_id,
-                        tid,
-                        collection,
-                        field_name,
-                    ) && declared != floats.len()
-                    {
-                        return Err(field_dimension_mismatch(field_name, declared, floats.len()));
-                    }
                     let dim = floats.len();
                     // Same stamp gate as the strict arm above.
                     let skip = wal_lsn != 0 && self.vector_replay_skips(wal_lsn);
@@ -282,7 +235,7 @@ impl CoreLoop {
 
     /// Reject a vector whose width differs from the width declared under `key`.
     /// A key with no declaration, or a declared width of 0, accepts any width.
-    fn check_declared_width(
+    pub(super) fn check_declared_width(
         &self,
         key: &(nodedb_types::DatabaseId, crate::types::TenantId, String),
         field_name: &str,

@@ -9,7 +9,9 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::normalize_ident;
 use crate::planner::ast_helpers::{single_table_qualifiers, strip_single_table_qualifiers};
-use crate::planner::select::{convert_projection, convert_where_to_filters, helpers, plan_query};
+use crate::planner::select::{
+    convert_projection, convert_where_to_filters, helpers, plan_nested_arm,
+};
 use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::resolver::derived::{
     infer_subquery_relation_and_star, rename_output_columns, rename_star_columns,
@@ -87,7 +89,7 @@ pub(super) fn plan_anchor(
     // The ordinary planner checks the arm: names, engine rules, and whether
     // a predicate routes to an index search.
     let query = branch_query(select);
-    let plan = plan_query(&query, ctx.catalog, ctx.functions, ctx.temporal)?;
+    let plan = plan_nested_arm(&query, ctx.catalog, ctx.functions, ctx.temporal)?;
     refuse_unscannable(&plan)?;
 
     let scope = TableScope::resolve_from(ctx.catalog, ctx.functions, ctx.temporal, &select.from)?;

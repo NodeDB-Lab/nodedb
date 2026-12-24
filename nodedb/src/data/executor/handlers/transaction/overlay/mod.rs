@@ -18,6 +18,7 @@ mod spatial_merge;
 mod staged;
 mod staged_journal;
 mod staged_read;
+mod staged_rows;
 mod staged_sidecar;
 mod staged_slot_alloc;
 mod staged_slots;
@@ -47,6 +48,7 @@ pub(in crate::data::executor) use spatial_merge::{
     SpatialOverlayMergeParams, decode_staged_spatial_row,
 };
 pub use staged::{CollectionOverlay, Staged, TouchedSlot, TxnOverlay};
+pub(in crate::data::executor) use staged_rows::{StagedRead, StagedRows};
 pub use staged_sidecar::{BitemporalStamp, StagedTtl};
 pub use staged_slots::StagedSlot;
 pub use staged_valid::StagedValidity;

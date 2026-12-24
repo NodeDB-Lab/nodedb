@@ -112,7 +112,7 @@ impl CoreLoop {
     /// Only fields with an active registration in `vector_params`,
     /// `index_configs`, or `vector_collections` are returned so KV collections
     /// without `CREATE VECTOR INDEX` never auto-materialize an index.
-    fn kv_registered_vector_fields(
+    pub(in crate::data::executor) fn kv_registered_vector_fields(
         &self,
         database_id: u64,
         tid: u64,
@@ -291,41 +291,31 @@ impl CoreLoop {
         Ok(())
     }
 
-    /// Index or clear one registered vector field for a KV row, recording undo
-    /// entries on `local_undo`.
-    fn index_kv_vector_field(
-        &mut self,
+    /// The vector the decoded KV row `obj` holds for one registered field, or
+    /// `None` when it holds none. The index write and the transaction stage
+    /// both read a row's vectors here.
+    ///
+    /// # Errors
+    ///
+    /// A field that is no vector, and a vector whose width differs from the
+    /// field's index, its declared `DIM` or its declared `VECTOR(n)` column.
+    pub(in crate::data::executor) fn kv_vector_cell(
+        &self,
         target: KvSearchTarget<'_>,
         obj: &HashMap<String, Value>,
-        row: KvSearchRow<'_>,
-        field_spec: (&VectorIndexKey, &str),
-        local_undo: &mut Vec<UndoEntry>,
-    ) -> crate::Result<Option<VectorIndexKey>> {
+        (params_key, field_name): (&VectorIndexKey, &str),
+    ) -> crate::Result<Option<Vec<f32>>> {
         let KvSearchTarget {
             database_id,
             tid,
             collection,
         } = target;
-        let (params_key, field_name) = field_spec;
-        let storage_key = StorageKey::for_surrogate(row.surrogate);
-        let floats = match obj.get(field_name) {
-            Some(val) => floats_from_value(collection, field_name, val)?,
-            None => None,
-        };
-        let Some(floats) = floats else {
-            if let Some(prior) = self.remove_document_vector_index_field(
-                database_id,
-                tid,
-                collection,
-                field_name,
-                storage_key,
-                row.sys_from,
-            ) {
-                local_undo.push(prior.into_delete_undo());
-            }
+        let Some(value) = obj.get(field_name) else {
             return Ok(None);
         };
-
+        let Some(floats) = floats_from_value(collection, field_name, value)? else {
+            return Ok(None);
+        };
         let store_key = Self::vector_index_key(database_id, tid, collection, field_name);
         self.check_vector_width(&store_key, field_name, floats.len())?;
         if *params_key != store_key {
@@ -343,6 +333,41 @@ impl CoreLoop {
         {
             return Err(field_dimension_mismatch(field_name, declared, floats.len()));
         }
+        Ok(Some(floats))
+    }
+
+    /// Index or clear one registered vector field for a KV row, recording undo
+    /// entries on `local_undo`.
+    fn index_kv_vector_field(
+        &mut self,
+        target: KvSearchTarget<'_>,
+        obj: &HashMap<String, Value>,
+        row: KvSearchRow<'_>,
+        field_spec: (&VectorIndexKey, &str),
+        local_undo: &mut Vec<UndoEntry>,
+    ) -> crate::Result<Option<VectorIndexKey>> {
+        let KvSearchTarget {
+            database_id,
+            tid,
+            collection,
+        } = target;
+        let (params_key, field_name) = field_spec;
+        let storage_key = StorageKey::for_surrogate(row.surrogate);
+        let Some(floats) = self.kv_vector_cell(target, obj, field_spec)? else {
+            if let Some(prior) = self.remove_document_vector_index_field(
+                database_id,
+                tid,
+                collection,
+                field_name,
+                storage_key,
+                row.sys_from,
+            ) {
+                local_undo.push(prior.into_delete_undo());
+            }
+            return Ok(None);
+        };
+
+        let store_key = Self::vector_index_key(database_id, tid, collection, field_name);
         self.ensure_vector_collection_with_undo(&store_key, params_key, floats.len(), local_undo)?;
         let inserted = self.remove_then_insert_vector_field(
             VectorFieldInsert {

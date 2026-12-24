@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use super::backup_support::{drain_backup, push_restore};
-use super::spatial_rows_fixture::{ENGINES, OTHER_SRID, create, insert, run};
+use super::spatial_rows_fixture::{ENGINES, HOME, OTHER_SRID, create, insert, run};
 use crate::harness::TestServer;
 
 const TENANT: u64 = 1;
@@ -144,4 +144,41 @@ async fn a_dropped_column_frees_its_srid() {
     )
     .await;
     run(&server, &other_srid_insert(name, "b")).await;
+}
+
+/// A dropped column releases its SRID. The column that takes its name holds
+/// the SRID of its own first row, and replay after a restart keeps that one.
+/// A replay that re-applies the dropped column's rows refuses the new SRID
+/// or fails boot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_added_after_a_drop_keeps_its_own_srid_over_a_restart() {
+    let server = TestServer::start().await;
+    // Only a strict document collection takes `DROP COLUMN`.
+    let engines = ["document_strict"];
+    for engine in engines {
+        let name = format!("readded_{engine}");
+        create(&server, &name, engine).await;
+        insert(&server, &name, "a", 1).await;
+        run(&server, &format!("ALTER COLLECTION {name} DROP COLUMN loc")).await;
+        run(
+            &server,
+            &format!("ALTER COLLECTION {name} ADD COLUMN loc GEOMETRY SPATIAL_INDEX"),
+        )
+        .await;
+        run(&server, &other_srid_insert(&name, "b")).await;
+    }
+
+    let (server, dir) = server.take_dir();
+    server.graceful_shutdown().await;
+    let (server, _dir) = TestServer::open_on_path(dir).await;
+    for engine in engines {
+        let name = format!("readded_{engine}");
+        run(&server, &other_srid_insert(&name, "c")).await;
+        server
+            .expect_error(
+                &format!("INSERT INTO {name} (id, n, loc) VALUES ('d', 4, {HOME})"),
+                "22000",
+            )
+            .await;
+    }
 }

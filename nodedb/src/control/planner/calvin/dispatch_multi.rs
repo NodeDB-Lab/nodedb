@@ -126,12 +126,14 @@ pub(crate) async fn dispatch_strict_atomic_tasks_to_calvin(
 ) -> crate::Result<Option<Response>> {
     // The Data Plane takes a sequenced write as one its stage judged. A COMMIT
     // flush holds staged writes only.
-    if position != TxnDispatchPosition::CommitFlush {
+    let resolved = if position == TxnDispatchPosition::CommitFlush {
+        crate::control::write_resolve::resolve_staged_tasks_for_log(state, tasks).await?
+    } else {
         for task in tasks {
             refuse_unjudged_write(state, task, "an autocommit write across shards")?;
         }
-    }
-    let resolved = crate::control::write_resolve::resolve_tasks_for_log(state, tasks).await?;
+        crate::control::write_resolve::resolve_tasks_for_log(state, tasks).await?
+    };
     let tasks = resolved.as_deref().unwrap_or(tasks);
     let judged = judge_period_references(state, tasks, reads).await?;
     let reads = judged.as_ref().map_or(reads, JudgedReads::txn_reads);

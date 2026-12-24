@@ -27,6 +27,8 @@ pub(in crate::data::executor) struct StageCtx<'a> {
     /// Durable WAL surrogate when the staging slot was collision-remapped
     /// away from the planner surrogate.
     pub wal_surrogate: Option<Surrogate>,
+    /// Whether the write stages a KV value under its raw key.
+    pub kv_row: bool,
     pub coll_key: CollKey,
 }
 
@@ -56,6 +58,7 @@ impl<'a> StageCtx<'a> {
             document_id,
             surrogate,
             wal_surrogate: None,
+            kv_row: false,
             coll_key,
         }
     }
@@ -66,6 +69,12 @@ impl<'a> StageCtx<'a> {
         wal_surrogate: Surrogate,
     ) -> Self {
         self.wal_surrogate = Some(wal_surrogate);
+        self
+    }
+
+    /// Mark the write as a KV value staged under its raw key.
+    pub(in crate::data::executor) fn as_kv_row(mut self) -> Self {
+        self.kv_row = true;
         self
     }
 

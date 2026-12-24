@@ -71,27 +71,23 @@ async fn drop_collection_preserves_other_collection_and_user_sequences() {
     assert!(after.iter().any(|s| s == "orders_invoice_seq"));
 }
 
-/// The sequence of a column `ALTER ... ADD COLUMN` added belongs to the
-/// collection too, and a block that drops the collection drops it.
+/// One value fills every existing row, so `ADD COLUMN ... SERIAL` is refused.
+/// The refusal leaves no sequence behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_added_serial_column_takes_its_sequence_with_the_collection() {
+async fn a_refused_serial_column_leaves_no_sequence() {
     let server = TestServer::start().await;
-    for sql in [
-        "CREATE COLLECTION tickets (id TEXT PRIMARY KEY) WITH (engine='document_strict')",
-        "ALTER COLLECTION tickets ADD COLUMN n SERIAL",
-        "CREATE SEQUENCE tickets_extra_seq",
-        "BEGIN",
-        "DROP COLLECTION tickets",
-        "COMMIT",
-    ] {
-        server
-            .exec(sql)
-            .await
-            .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    }
+    server
+        .exec("CREATE COLLECTION tickets (id TEXT PRIMARY KEY) WITH (engine='document_strict')")
+        .await
+        .unwrap();
+    server
+        .expect_error(
+            "ALTER COLLECTION tickets ADD COLUMN n SERIAL",
+            "SQLSTATE 0A000",
+        )
+        .await;
     let left = server.query_text("SHOW SEQUENCES").await.unwrap();
     assert!(!left.iter().any(|s| s == "tickets_n_seq"), "{left:?}");
-    assert!(left.iter().any(|s| s == "tickets_extra_seq"), "{left:?}");
 }
 
 /// A SERIAL column does not take over a sequence a user made.

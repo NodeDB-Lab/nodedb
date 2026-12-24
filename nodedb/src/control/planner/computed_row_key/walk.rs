@@ -272,8 +272,18 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
             }
             Children::default()
         }
-        // A write reads its source by output name. The other plans read no
-        // input whose rows carry an output under another key.
+        // A write reads its source by output name. The source rekeys its own
+        // relations, as the same query does when a client reads it.
+        SqlPlan::Merge(merge) => {
+            walk(&mut merge.source, definitions);
+            Children::default()
+        }
+        SqlPlan::InsertSelect { source, .. } => {
+            walk(source, definitions);
+            Children::default()
+        }
+        // The other plans read no input whose rows carry an output under
+        // another key.
         SqlPlan::RangeScan(_)
         | SqlPlan::SpatialScan { .. }
         | SqlPlan::VectorSearch { .. }
@@ -287,7 +297,6 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
         | SqlPlan::Insert { .. }
         | SqlPlan::KvInsert { .. }
         | SqlPlan::Upsert { .. }
-        | SqlPlan::InsertSelect { .. }
         | SqlPlan::UpdateFrom { .. }
         | SqlPlan::Truncate { .. }
         | SqlPlan::VectorPrimaryTruncate { .. }
@@ -303,7 +312,6 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
         | SqlPlan::ArrayElementwise { .. }
         | SqlPlan::ArrayFlush { .. }
         | SqlPlan::ArrayCompact { .. }
-        | SqlPlan::Merge { .. }
         | SqlPlan::VectorPrimaryInsert { .. }
         | SqlPlan::CreateIndex { .. }
         | SqlPlan::DropIndex { .. } => Children::default(),

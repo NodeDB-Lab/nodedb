@@ -23,9 +23,15 @@ const SIGNS: [(&str, &str); 4] = [
 ];
 
 async fn create(server: &TestServer, name: &str, engine: &str) {
+    // The spatial engine refuses a collection without a geometry column.
+    let geometry = if engine == "spatial" {
+        ", loc GEOMETRY SPATIAL_INDEX"
+    } else {
+        ""
+    };
     for sql in [
         format!(
-            "CREATE COLLECTION {name} (id TEXT PRIMARY KEY, n INT, title TEXT, emb VECTOR(2)) \
+            "CREATE COLLECTION {name} (id TEXT PRIMARY KEY, n INT, title TEXT, emb VECTOR(2){geometry}) \
              WITH (engine = '{engine}')"
         ),
         format!("CREATE VECTOR INDEX idx_{name}_v ON {name} (emb) METRIC cosine DIM 2"),
@@ -302,7 +308,7 @@ async fn a_composite_key_change_survives_a_restart() {
     let server = TestServer::start().await;
     run(
         &server,
-        "CREATE COLLECTION ckc_two (region TEXT, id INT, n INT, PRIMARY KEY (region, id)) \
+        "CREATE COLLECTION ckc_two (region TEXT PRIMARY KEY, id INT PRIMARY KEY, n INT) \
          WITH (engine = 'columnar')",
     )
     .await;

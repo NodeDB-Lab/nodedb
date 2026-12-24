@@ -157,14 +157,17 @@ impl CoreLoop {
     /// re-sorting ascending by distance (smaller = closer for every metric
     /// -- see module doc) and truncating to `params.top_k`.
     ///
-    /// A staged put is skipped (contributes no entry, and is removed if
-    /// already present from base) when: the collection is unregistered, it has
-    /// no `field_name` field or that field is not a numeric array, its
-    /// dimensionality does not match `params.query_vector`, it is excluded by
-    /// `params.filter_bitmap`, or it fails `params.payload_filters`. A
+    /// A staged put contributes no entry when the collection is unregistered,
+    /// when it has no numeric `field_name` field, or when that vector's
+    /// dimensionality does not match `params.query_vector`. A staged put that
+    /// `params.filter_bitmap` excludes or that fails `params.payload_filters`
+    /// contributes none either, and its base entry is removed. An admitted
     /// staged put that also appears in `hits` (from base) is re-scored and
     /// replaces the base entry's distance/body (an in-transaction re-insert
     /// should reflect the latest write).
+    ///
+    /// A staged hit carries its body in the shape a base hit's attached body
+    /// has.
     ///
     /// A staged body that will not decode is NOT in that list: the merge exists
     /// so a transaction sees its own writes, so a staged row that would
@@ -187,13 +190,12 @@ impl CoreLoop {
             payload_filters,
         } = params;
         let coll_key = (database_id, tid, collection.to_string());
-        let config_key = (database_id, tid, collection.to_string());
 
         // A vector-primary row stages its vector and sidecar together, not a
         // document body: its merge reads that staged shape instead.
         if self
             .doc_configs
-            .get(&config_key)
+            .get(&coll_key)
             .is_some_and(|config| config.vector_primary.is_some())
         {
             return self.merge_vector_primary_overlay_into_search(
@@ -213,11 +215,9 @@ impl CoreLoop {
             );
         }
 
-        // Read-your-own-writes refreshes the lease (see the reaper).
-        self.touch_overlay(txn_id);
-        if let Some(overlay) = self.txn_overlays.get(&txn_id) {
+        if let Some(rows) = self.staged_rows(txn_id, &coll_key)? {
             // A staged TRUNCATE hides every base hit; staged puts re-enter below.
-            if overlay.is_truncated(&coll_key) {
+            if rows.overlay.is_truncated(&coll_key) {
                 hits.clear();
             }
             let mut seen: HashMap<HybridFusionKey, usize> = hits
@@ -226,56 +226,53 @@ impl CoreLoop {
                 .map(|(idx, h)| (h.id, idx))
                 .collect();
 
-            for item in overlay.iter_for_collection(&coll_key) {
+            for item in rows.overlay.iter_for_collection(&coll_key) {
                 let (surrogate, staged) = item?;
                 let key = HybridFusionKey::for_surrogate(Surrogate::new(surrogate));
-                match &*staged {
-                    Staged::Tombstone => {
-                        if let Some(idx) = seen.remove(&key) {
-                            hits.remove(idx);
-                            reindex_after_removal(&mut seen, idx);
-                        }
-                    }
+                let ranked = match &*staged {
+                    Staged::Tombstone => None,
                     Staged::Put(body) => {
-                        let Some(doc) = self.decode_indexed_body(&config_key, body)? else {
+                        let Some(doc) = self.staged_indexed_doc(&rows, surrogate, body)? else {
                             continue;
                         };
-                        let Some(vector) = extract_vector_field(&doc, field_name) else {
+                        // A caller merges several fields into one hit list, so
+                        // a row without this field keeps the hit another
+                        // field gave it.
+                        let Some(vector) = extract_vector_field(&doc, field_name)
+                            .filter(|vector| vector.len() == query_vector.len())
+                        else {
                             continue;
                         };
-                        if vector.len() != query_vector.len() {
-                            continue;
-                        }
-                        let passes_filter_bitmap =
-                            filter_bitmap.is_none_or(|fb| fb.contains(Surrogate::new(surrogate)));
-                        let passes_payload = payload_filters.is_empty()
-                            || payload_filters
+                        let admitted = filter_bitmap
+                            .is_none_or(|fb| fb.contains(Surrogate::new(surrogate)))
+                            && payload_filters
                                 .iter()
                                 .all(|atom| payload_atom_matches(atom, &|name| doc.get(name)));
-                        if !passes_filter_bitmap || !passes_payload {
-                            if let Some(idx) = seen.remove(&key) {
-                                hits.remove(idx);
-                                reindex_after_removal(&mut seen, idx);
-                            }
-                            continue;
-                        }
-
-                        let dist = nodedb_vector::distance::distance(query_vector, &vector, metric);
-                        match seen.get(&key).copied() {
-                            Some(idx) => {
-                                hits[idx].distance = dist;
-                                hits[idx].body = Some(body.clone());
-                            }
-                            None => {
-                                seen.insert(key, hits.len());
-                                hits.push(VectorSearchHit {
-                                    id: key,
-                                    distance: dist,
-                                    doc_id: None,
-                                    body: Some(body.clone()),
-                                });
-                            }
-                        }
+                        admitted.then_some((vector, body))
+                    }
+                };
+                let Some((vector, body)) = ranked else {
+                    if let Some(idx) = seen.remove(&key) {
+                        hits.remove(idx);
+                        reindex_after_removal(&mut seen, idx);
+                    }
+                    continue;
+                };
+                let dist = nodedb_vector::distance::distance(query_vector, &vector, metric);
+                let body = rows.msgpack(surrogate, body)?;
+                match seen.get(&key).copied() {
+                    Some(idx) => {
+                        hits[idx].distance = dist;
+                        hits[idx].body = Some(body);
+                    }
+                    None => {
+                        seen.insert(key, hits.len());
+                        hits.push(VectorSearchHit {
+                            id: key,
+                            distance: dist,
+                            doc_id: None,
+                            body: Some(body),
+                        });
                     }
                 }
             }

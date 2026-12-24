@@ -26,7 +26,9 @@ pub(crate) use columnar_keys::resolve_block_key_update;
 pub use document::DocumentWriteResolver;
 pub use graph::GraphWriteResolver;
 pub use kv::KvWriteResolver;
-pub(crate) use log_resolve::{resolve_for_log, resolve_tasks_for_log};
+pub(crate) use log_resolve::{
+    resolve_for_log, resolve_staged_tasks_for_log, resolve_tasks_for_log,
+};
 pub use resolved_rows::ResolvedRows;
 pub use resolver::{EngineWriteResolver, WriteResolveContext};
 pub use run::{

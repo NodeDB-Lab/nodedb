@@ -81,7 +81,9 @@ pub(super) async fn run_commit_calvin(
     commit: CalvinCommit<'_>,
 ) -> Option<AbortReason> {
     let resolved =
-        match crate::control::write_resolve::resolve_tasks_for_log(state, commit.buffered).await {
+        match crate::control::write_resolve::resolve_staged_tasks_for_log(state, commit.buffered)
+            .await
+        {
             Ok(resolved) => resolved,
             Err(e) => return Some(AbortReason::Dispatch(e)),
         };
@@ -230,12 +232,14 @@ async fn submit_commit_calvin(
                 // on it before the group installs.
                 // A timeseries ingest resolves to its rows here, before it is
                 // sequenced: every replica resolves a sequenced group on its own.
-                let tasks =
-                    match crate::control::write_resolve::resolve_tasks_for_log(state, &tasks).await
-                    {
-                        Ok(resolved) => resolved.unwrap_or(tasks),
-                        Err(e) => return Err(AbortReason::Dispatch(e)),
-                    };
+                let tasks = match crate::control::write_resolve::resolve_staged_tasks_for_log(
+                    state, &tasks,
+                )
+                .await
+                {
+                    Ok(resolved) => resolved.unwrap_or(tasks),
+                    Err(e) => return Err(AbortReason::Dispatch(e)),
+                };
                 // Each group judges the period-lock reference rows its own
                 // writes name and joins a read of each at the snapshot cut.
                 let group_reads = TxnReads {

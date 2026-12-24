@@ -430,6 +430,14 @@ pub(in crate::data::executor) fn check_kv_constraints_with(
     if checks.is_empty() {
         return Ok(());
     }
+    // A value outside its column's type has no verdict under a `CHECK`.
+    if let Some(column) = names.raw.unfit_column(body) {
+        return Err(ErrorCode::DataException {
+            detail: format!(
+                "the value does not fit column '{column}', which a CHECK constraint judges"
+            ),
+        });
+    }
     let mut row = names
         .raw
         .row_of(body)

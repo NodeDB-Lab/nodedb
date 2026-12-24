@@ -71,14 +71,18 @@ impl CoreLoop {
                 &ctx.document_id,
                 body,
                 wal.0,
-            ),
+            )?,
             None => overlay.insert_put(
                 ctx.coll_key.clone(),
                 ctx.surrogate.0,
                 &ctx.document_id,
                 body,
-            ),
+            )?,
         }
+        if ctx.kv_row {
+            overlay.note_kv_rows(&ctx.coll_key);
+        }
+        Ok(())
     }
 
     pub(super) fn stage_count_response(&self, task: &ExecutionTask, affected: usize) -> Response {

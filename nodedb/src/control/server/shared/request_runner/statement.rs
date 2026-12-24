@@ -64,6 +64,9 @@ pub(super) async fn execute_statements_in_attempt(
             continue;
         }
         let at = StatementAt::of(indexed.index, total);
+        txn_ctx
+            .sessions
+            .end_statement_check_values(txn_ctx.session_id);
         let _audit = AuditScope::statement(req.identity, trimmed);
         let (clean_sql, stmt_scope) = apply_per_query_on_deny(trimmed, req.scope.clone());
 
