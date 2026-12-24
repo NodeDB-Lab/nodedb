@@ -378,3 +378,77 @@ fn a_ttl_change_over_a_kv_row_committed_after_the_snapshot_is_refused() {
         assert_eq!(expiry(&core), expiry_after, "{name}");
     }
 }
+
+/// A transaction that changes only the expiry of a KV row that expired before
+/// the commit is refused, and the row stays expired. The refusal holds before
+/// the reap, when no newer version shows the row is gone.
+#[test]
+fn a_ttl_change_on_a_row_that_expired_before_the_commit_is_refused() {
+    use crate::control::server::wal_dispatch_kv::encode::{encode_kv_expire, encode_kv_persist};
+
+    const EXPIRY_MS: u64 = 1_000;
+    let changes = [
+        ("persist", encode_kv_persist("orders", b"k")),
+        ("expire", encode_kv_expire("orders", b"k", 1, u64::MAX / 2)),
+    ];
+    for (name, payload) in changes {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let scope = core.kv_engine.open_write_scope(Some(100));
+        core.kv_engine
+            .put(crate::engine::kv::KvPutParams {
+                database_id: 0,
+                tenant_id: TID,
+                collection: "orders",
+                key: b"k",
+                value: b"v",
+                ttl_ms: EXPIRY_MS,
+                now_ms: 0,
+                surrogate: Surrogate::new(3),
+            })
+            .expect("put");
+        core.kv_engine.close_write_scope(scope);
+
+        let ops = vec![RedoSubRecord {
+            record_type: nodedb_wal::record::RecordType::Put as u32,
+            payload: payload.expect("encode"),
+        }];
+        let task = task_at(11);
+        for (judged_at_ms, refused) in [
+            (EXPIRY_MS as i64 - 1, false),
+            (EXPIRY_MS as i64, true),
+            (EXPIRY_MS as i64 + 1, true),
+        ] {
+            let verdict = core.check_redo_snapshot(&task, TID, &[], &ops, 100, judged_at_ms);
+            assert_eq!(
+                matches!(verdict, Err(ErrorCode::SerializationConflict { .. })),
+                refused,
+                "{name} at {judged_at_ms}: {verdict:?}"
+            );
+        }
+
+        // The install judges at the wall clock, long past the expiry.
+        let redo = redo_of(ops);
+        let response = core.install_snapshot_redo(
+            &task,
+            TID,
+            CommittedRedo {
+                redo: &redo,
+                collections: &["orders".to_string()],
+                sum_targets: &[],
+                pins: &Default::default(),
+            },
+            RedoOrigin::Commit,
+            RedoSnapshot {
+                reads: &[],
+                ordinal: 100,
+            },
+        );
+        assert!(is_conflict(&response), "{name}: {:?}", response.error_code);
+        assert_eq!(
+            core.kv_engine.get(0, TID, "orders", b"k", EXPIRY_MS + 1),
+            None,
+            "{name}: the row stays expired"
+        );
+    }
+}
