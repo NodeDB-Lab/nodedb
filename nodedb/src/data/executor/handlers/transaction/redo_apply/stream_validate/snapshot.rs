@@ -5,7 +5,8 @@
 //!
 //! `check_redo_snapshot` runs the window check, then the read set, then the
 //! keyed writes: every document row in record order, then every KV row,
-//! then every edge. Each stops at its first row that moved or did not read.
+//! then every edge, and last the TTL changes of expired KV rows. Each stops
+//! at its first row that moved, expired or did not read.
 //! The stream runs the window check once, before the first read, checks the
 //! reads in bounded chunks as they arrive ahead of the ops, and checks each
 //! op's writes in the lane the whole-record check lists them in. Each
@@ -27,7 +28,7 @@ use crate::wal::RedoSubRecord;
 
 use super::super::snapshot_check::{
     read_moved_past_snapshot, snapshot_outside_window, snapshot_store_unreadable,
-    write_moved_past_snapshot,
+    ttl_change_on_expired_row, write_moved_past_snapshot,
 };
 use super::super::write_keys::sub_record_writes;
 use super::verdict::{Rank, WriteLane};
@@ -106,7 +107,8 @@ impl CoreLoop {
         }
     }
 
-    /// Check the keyed rows op `op` writes, each in its lane.
+    /// Check the keyed rows op `op` writes, each in its lane, then the
+    /// expiry of a KV row it changes only the TTL of.
     pub(super) fn check_stream_writes(
         &self,
         walk: &mut StreamWalk,
@@ -117,6 +119,19 @@ impl CoreLoop {
         let Some(snapshot) = input.snapshot else {
             return;
         };
+        let vshard = input.task.request.vshard_id.as_u32();
+        let expired = Rank::ExpiredTtlChange(op);
+        if walk.verdict.admits(&expired)
+            && self.changes_expired_kv_row(
+                input.task.request.database_id.as_u64(),
+                input.tid,
+                sub,
+                input.judged_at_ms,
+            )
+        {
+            walk.verdict
+                .offer(expired, ttl_change_on_expired_row(vshard));
+        }
         if !walk
             .verdict
             .admits(&Rank::SnapshotWrites(WriteLane::Document, op))
@@ -129,7 +144,6 @@ impl CoreLoop {
             (WriteLane::Kv, writes.kv),
             (WriteLane::Edge, writes.edge.into_iter().collect()),
         ];
-        let vshard = input.task.request.vshard_id.as_u32();
         for (lane, rows) in lanes {
             let rank = Rank::SnapshotWrites(lane, op);
             if rows.is_empty() || !walk.verdict.admits(&rank) {

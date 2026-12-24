@@ -19,11 +19,13 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
 use crate::wal::RedoSubRecord;
 
+use super::sub_ops::kv_ttl_change;
 use super::write_keys::redo_writes;
 
 impl CoreLoop {
     /// Refuse a committed redo whose transaction read or replaces a row that
-    /// holds a committed version above `snapshot`.
+    /// holds a committed version above `snapshot`, or changes only the expiry
+    /// of a KV row that expired by `judged_at_ms`, the commit's instant.
     ///
     /// `SerializationConflict` is final on every replica. A store that does
     /// not read is a `RetryableRefusal`: the failure is this node's, not the
@@ -35,6 +37,7 @@ impl CoreLoop {
         reads: &[VersionedReadEntry],
         ops: &[RedoSubRecord],
         snapshot: i64,
+        judged_at_ms: i64,
     ) -> Result<(), ErrorCode> {
         let vshard = task.request.vshard_id.as_u32();
         let unreadable = |error: crate::Error| snapshot_store_unreadable(vshard, error);
@@ -57,7 +60,34 @@ impl CoreLoop {
         {
             return Err(write_moved_past_snapshot(snapshot, vshard));
         }
+        let database_id = task.request.database_id.as_u64();
+        if ops
+            .iter()
+            .any(|sub| self.changes_expired_kv_row(database_id, tid, sub, judged_at_ms))
+        {
+            return Err(ttl_change_on_expired_row(vshard));
+        }
         Ok(())
+    }
+
+    /// Whether `sub` changes only the expiry of a KV row that expired by
+    /// `judged_at_ms`. Every other reader already sees that row as gone, so
+    /// the change must not make it live again. A row the wheel already
+    /// reaped is refused by the write check, which sees the reap's version.
+    pub(super) fn changes_expired_kv_row(
+        &self,
+        database_id: u64,
+        tid: u64,
+        sub: &RedoSubRecord,
+        judged_at_ms: i64,
+    ) -> bool {
+        let Some((collection, key)) = kv_ttl_change(sub) else {
+            return false;
+        };
+        let now_ms = u64::try_from(judged_at_ms).unwrap_or(0);
+        self.kv_engine
+            .get_ttl_meta(database_id, tid, &collection, &key)
+            .is_some_and(|meta| meta.has_ttl && meta.expire_at_ms <= now_ms)
     }
 }
 
@@ -106,6 +136,17 @@ pub(super) fn write_moved_past_snapshot(snapshot: i64, vshard: u32) -> ErrorCode
         detail: format!(
             "a row the transaction writes holds a committed version above its snapshot \
              {snapshot} on vShard {vshard}; retry the transaction"
+        ),
+    }
+}
+
+/// The refusal of a commit that changes only the expiry of a KV row that
+/// expired before the commit.
+pub(super) fn ttl_change_on_expired_row(vshard: u32) -> ErrorCode {
+    ErrorCode::SerializationConflict {
+        detail: format!(
+            "a key whose expiry the transaction changes expired before the commit on vShard \
+             {vshard}; retry the transaction"
         ),
     }
 }

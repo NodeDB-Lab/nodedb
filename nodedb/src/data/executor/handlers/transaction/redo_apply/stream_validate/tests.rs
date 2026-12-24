@@ -315,7 +315,7 @@ fn whole_verdict(
     core.validate_redo_pass(&target, &sum_targets)
         .map_err(|refusal| refusal.into_code())?;
     if let Some(ordinal) = run.snapshot {
-        core.check_redo_snapshot(task, TID, &reads, &redo.ops, ordinal)?;
+        core.check_redo_snapshot(task, TID, &reads, &redo.ops, ordinal, judged_at_ms)?;
     }
     Ok(())
 }
@@ -948,6 +948,59 @@ fn a_snapshot_commit_validates_alike() {
     // A covering snapshot commits.
     let verdict = parity(&mut held.core, &mut held.wal, &content, &run(newest));
     assert!(verdict.is_ok(), "{verdict:?}");
+}
+
+/// A TTL change of a KV row that expired before the commit is refused, and a
+/// write that moved past the snapshot ranks before it.
+#[test]
+fn an_expired_ttl_change_refuses_and_ranks_like_the_whole_record() {
+    use crate::control::server::wal_dispatch_kv::encode::encode_kv_persist;
+
+    let mut held = hold(plain_core);
+    for (key, ordinal) in [(&b"old"[..], 100), (&b"moved"[..], 200)] {
+        let scope = held.core.kv_engine.open_write_scope(Some(ordinal));
+        held.core
+            .kv_engine
+            .put(crate::engine::kv::KvPutParams {
+                database_id: 0,
+                tenant_id: TID,
+                collection: "sessions",
+                key,
+                value: b"v",
+                ttl_ms: 1_000,
+                now_ms: 0,
+                surrogate: nodedb_types::Surrogate::new(3),
+            })
+            .expect("put");
+        held.core.kv_engine.close_write_scope(scope);
+    }
+    let persist = |key: &[u8]| RedoSubRecord {
+        record_type: nodedb_wal::record::RecordType::Put as u32,
+        payload: encode_kv_persist("sessions", key).expect("encode kv_persist"),
+    };
+    let run = Run {
+        snapshot: Some(150),
+        ..Run::commit()
+    };
+
+    let expired = parity(
+        &mut held.core,
+        &mut held.wal,
+        &framed_ops(vec![persist(b"old")]),
+        &run,
+    );
+    assert!(refusal_text(&expired).contains("expired"), "{expired:?}");
+
+    let moved = parity(
+        &mut held.core,
+        &mut held.wal,
+        &framed_ops(vec![persist(b"old"), persist(b"moved")]),
+        &run,
+    );
+    assert!(
+        refusal_text(&moved).contains("above its snapshot"),
+        "{moved:?}"
+    );
 }
 
 // ── Decode and local failures ────────────────────────────────────────────

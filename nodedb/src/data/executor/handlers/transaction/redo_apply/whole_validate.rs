@@ -38,7 +38,7 @@ pub(super) struct WholeValidateInput<'a> {
     pub pins: &'a RedoPins,
     pub origin: RedoOrigin,
     pub snapshot: Option<RedoSnapshot<'a>>,
-    /// The instant retention is judged at, in ms since the Unix epoch.
+    /// The instant retention and KV expiry are judged at, in ms since the Unix epoch.
     pub judged_at_ms: i64,
     /// Whether period-lock checks read the reference row locally.
     pub read_period_row: bool,
@@ -145,7 +145,14 @@ impl CoreLoop {
         // A snapshot transaction commits only while nothing it read or
         // replaces moved past its snapshot. Nothing is written yet.
         if let Some(snapshot) = snapshot {
-            self.check_redo_snapshot(task, tid, snapshot.reads, &redo.ops, snapshot.ordinal)?;
+            self.check_redo_snapshot(
+                task,
+                tid,
+                snapshot.reads,
+                &redo.ops,
+                snapshot.ordinal,
+                judged_at_ms,
+            )?;
         }
         Ok(WholeValidated { doc_ops, record })
     }

@@ -68,6 +68,8 @@ pub(super) enum Rank {
     SnapshotReads,
     /// A written row moved past the snapshot, or a store did not read.
     SnapshotWrites(WriteLane, u64),
+    /// A TTL change of a KV row that expired before the commit.
+    ExpiredTtlChange(u64),
 }
 
 /// The smallest-ranked error offered so far.
@@ -101,7 +103,8 @@ impl Verdict {
             | Rank::Arms
             | Rank::SnapshotWindow
             | Rank::SnapshotReads
-            | Rank::SnapshotWrites(..) => true,
+            | Rank::SnapshotWrites(..)
+            | Rank::ExpiredTtlChange(_) => true,
         }
     }
 
