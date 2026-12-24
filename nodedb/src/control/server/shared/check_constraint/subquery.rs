@@ -32,10 +32,10 @@ pub(crate) struct CheckSubquery {
 /// Lower `check_sql`. `None` when it holds no subquery. The error names the
 /// part of the constraint no write can judge.
 pub(crate) fn lower_subquery_check(check_sql: &str) -> Result<Option<CheckSubquery>, String> {
-    // reconstructed-sql: parser-only, wraps the CHECK expression as one query
     let wrapper = format!("SELECT ({check_sql}) AS _check");
     // Text only the generated-expression parser reads holds no subquery: that
     // parser has none.
+    // reconstructed-sql: parser-only wraps the CHECK expression as one query to find its subquery
     let Ok(statements) = nodedb_sql::parser::statement::parse_sql(&wrapper) else {
         return Ok(None);
     };
