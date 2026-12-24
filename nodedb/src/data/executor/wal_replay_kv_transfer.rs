@@ -282,7 +282,7 @@ impl CoreLoop {
         let dest_expiry_rule = if source_expiry != crate::engine::kv::entry::NO_EXPIRY {
             crate::engine::kv::KvWriteExpiry::Absolute(source_expiry)
         } else {
-            crate::engine::kv::KvWriteExpiry::Preserve
+            crate::engine::kv::KvWriteExpiry::Clear
         };
         self.kv_engine.delete(
             p.database_id,

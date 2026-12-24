@@ -15,7 +15,6 @@ use crate::data::executor::handlers::kv::declared_body::fit_kv_image;
 use crate::data::executor::handlers::kv::transfer::{TransferItemParams, TransferParams};
 use crate::data::executor::handlers::kv::transfer_compute::{TransferError, compute_transfer};
 use crate::data::executor::response_codec;
-use crate::engine::kv::entry::NO_EXPIRY;
 
 impl CoreLoop {
     /// Resolve an atomic fungible `Transfer`.
@@ -185,16 +184,11 @@ impl CoreLoop {
         )?;
         self.check_kv_constraints(did, tid, dest_collection, &dest_data, dest_key)?;
 
-        // The destination is read to pin its drift precondition and to preserve
-        // its live expiry if the moved source item itself has no TTL.
+        // The destination is read to pin its drift precondition. It takes the
+        // moved item's expiry.
         let dest_existing = self.kv_resolve_read(did, tid, dest_collection, dest_key, now_ms);
-        let source_expiry =
+        let dest_expire_at_ms =
             self.kv_resolve_preserved_expiry(did, tid, source_collection, item_key, now_ms);
-        let dest_expire_at_ms = if source_expiry != NO_EXPIRY {
-            source_expiry
-        } else {
-            self.kv_resolve_preserved_expiry(did, tid, dest_collection, dest_key, now_ms)
-        };
 
         let response_payload = response_codec::encode_json_as_msgpack(&serde_json::json!({
             "item_key": String::from_utf8_lossy(item_key),

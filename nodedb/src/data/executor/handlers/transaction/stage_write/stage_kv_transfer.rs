@@ -473,7 +473,7 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
         if let Err(e) =
-            self.stage_put_with_carried_expiry(&dest_ctx, dest_key, source_expiry, dest_bytes)
+            self.stage_put_with_carried_expiry(&dest_ctx, source_expiry, dest_bytes)
         {
             return self.response_error(task, e);
         }

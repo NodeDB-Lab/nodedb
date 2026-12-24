@@ -293,16 +293,15 @@ impl CoreLoop {
         else {
             return self.response_error(task, ErrorCode::NotFound);
         };
-        // Capture the moved item's live expiry before deleting it from source:
-        // a timed item carries its expiry to the destination; an untimed item
-        // preserves any live expiry already on the destination.
+        // The destination takes the moved item's expiry, read before the source
+        // row goes: a permanent item gives a permanent destination.
         let source_expiry =
             self.kv_engine
                 .live_expiry_at(did, tid, source_collection, item_key, now_ms);
         let dest_expiry_rule = if source_expiry != NO_EXPIRY {
             KvWriteExpiry::Absolute(source_expiry)
         } else {
-            KvWriteExpiry::Preserve
+            KvWriteExpiry::Clear
         };
 
         // The row arriving at the destination meets the destination's
