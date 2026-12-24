@@ -29,12 +29,13 @@ pub(super) fn describe_graph(op: &GraphOp) -> PlanKind {
 
         GraphOp::EdgePut { .. } | GraphOp::EdgePutBatch { .. } => PlanKind::DmlResult("INSERT"),
 
-        // `ResolveEdgeDelete` reports the same live/absent verdict as the
-        // delete it wraps, via `response_affected` — matches an edge delete's
-        // tag even though the resolve pass itself writes nothing.
-        GraphOp::EdgeDelete { .. }
-        | GraphOp::EdgeDeleteBatch { .. }
-        | GraphOp::ResolveEdgeDelete(_) => PlanKind::DmlResult("DELETE"),
+        GraphOp::EdgeDelete { .. } | GraphOp::EdgeDeleteBatch { .. } => {
+            PlanKind::DmlResult("DELETE")
+        }
+
+        // Read-only resolve: the payload is the pre-image the policy was
+        // decided against, never a client row.
+        GraphOp::ResolveEdgeDelete(_) => PlanKind::Execution,
 
         GraphOp::SetNodeLabels { .. } | GraphOp::RemoveNodeLabels { .. } => {
             PlanKind::DmlResult("UPDATE")

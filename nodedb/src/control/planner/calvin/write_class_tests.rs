@@ -275,6 +275,7 @@ fn is_write_plan_true_for_graph_edge_put_batch() {
         valid_from_ms: None,
         valid_until_ms: None,
         properties: Vec::new(),
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     };
     let plan = PhysicalPlan::Graph(GraphOp::EdgePutBatch { edges: vec![edge] });
     assert!(
@@ -296,6 +297,7 @@ fn is_write_plan_true_for_graph_edge_delete_batch() {
         valid_from_ms: None,
         valid_until_ms: None,
         properties: Vec::new(),
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     };
     let plan = PhysicalPlan::Graph(GraphOp::EdgeDeleteBatch { edges: vec![edge] });
     assert!(

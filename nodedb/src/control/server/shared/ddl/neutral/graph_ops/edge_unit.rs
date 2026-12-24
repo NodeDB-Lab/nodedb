@@ -13,18 +13,19 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use nodedb_physical::physical_plan::{BatchEdge, GraphOp};
+use nodedb_physical::physical_plan::{BatchEdge, EdgePrecondition, GraphOp};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 use nodedb_types::protocol::edge_batch_over_cap;
 use nodedb_types::{CollectionKey, Surrogate};
 
-use crate::bridge::envelope::PhysicalPlan;
+use crate::bridge::envelope::{ErrorCode, PhysicalPlan};
 use crate::control::planner::calvin::{build_static_tx_class, submit_calvin_routed_write};
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::server::shared::ddl::neutral::read_gate::CollectionReadGate;
 use crate::control::server::shared::session::{DmlTxnCtx, TransactionState};
 use crate::control::server::surrogate_exchange::assign_surrogates_routed;
 use crate::control::state::SharedState;
+use crate::control::write_resolve::is_resolution_drift;
 use crate::types::{DatabaseId, RecordHomes, TenantId, TraceId, VShardId};
 
 use super::super::super::result::DdlError;
@@ -37,9 +38,45 @@ const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
 
 /// An edge ready to write: its `EdgePut` / `EdgeDelete`, after write
 /// policy, and its homes.
+#[derive(Clone)]
 pub(super) struct PreparedEdge {
     pub op: GraphOp,
     pub homes: RecordHomes,
+}
+
+/// Why an edge unit wrote nothing. Both arms carry the error a statement
+/// that stops here answers.
+#[derive(Debug)]
+pub(super) enum EdgeUnitError {
+    /// The unit no longer matched the edges it was decided against. A caller
+    /// that can decide it again may write it again.
+    Drift(DdlError),
+    /// Any other error. A retry of the unit is not safe or does not help.
+    Refused(DdlError),
+}
+
+impl EdgeUnitError {
+    fn from_write(error: &crate::Error) -> Self {
+        let answer = DdlError::from_error(error);
+        if is_resolution_drift(error) {
+            Self::Drift(answer)
+        } else {
+            Self::Refused(answer)
+        }
+    }
+
+    /// The answer of a statement that does not write the unit again.
+    pub(super) fn into_ddl(self) -> DdlError {
+        match self {
+            Self::Drift(error) | Self::Refused(error) => error,
+        }
+    }
+}
+
+impl From<DdlError> for EdgeUnitError {
+    fn from(error: DdlError) -> Self {
+        Self::Refused(error)
+    }
 }
 
 /// Whether a unit inserts or deletes its edges.
@@ -173,14 +210,15 @@ pub(super) async fn stage_edges(
 
 /// Write `prepared` as one unit: a direct write when every edge homes on one
 /// vShard, otherwise one Calvin transaction over the union of the homes.
-/// Returns the Data Plane's affected count.
+/// Returns the Data Plane's affected count. An edge that no longer satisfies
+/// its precondition stops the whole unit on every home.
 pub(super) async fn write_edge_unit(
     state: &SharedState,
     tenant_id: TenantId,
     database_id: DatabaseId,
     kind: EdgeWriteKind,
     mut prepared: Vec<PreparedEdge>,
-) -> Result<u64, DdlError> {
+) -> Result<u64, EdgeUnitError> {
     let mut vshards: Vec<VShardId> = Vec::new();
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     for edge in &prepared {
@@ -191,12 +229,12 @@ pub(super) async fn write_edge_unit(
         }
     }
     let Some(&first_home) = vshards.first() else {
-        return Err(DdlError::internal("an edge write has no home vShard"));
+        return Err(DdlError::internal("an edge write has no home vShard").into());
     };
 
     let op = if prepared.len() == 1 {
         let Some(edge) = prepared.pop() else {
-            return Err(DdlError::internal("an edge write lost its only edge"));
+            return Err(DdlError::internal("an edge write lost its only edge").into());
         };
         edge.op
     } else {
@@ -222,7 +260,7 @@ pub(super) async fn write_edge_unit(
             crate::event::EventSource::User,
         )
         .await
-        .map_err(|e| DdlError::from_error(&e))?
+        .map_err(|e| EdgeUnitError::from_write(&e))?
     } else {
         // Cross-shard: every home commits atomically through Calvin, each
         // running the edges it holds with identical surrogates.
@@ -240,15 +278,21 @@ pub(super) async fn write_edge_unit(
         // answer in its completion ack, so the count arrives on any node.
         submit_calvin_routed_write(state, tx_class)
             .await
-            .map_err(|e| DdlError::from_error(&e))?
+            .map_err(|e| EdgeUnitError::from_write(&e))?
     };
+    if let Some(ErrorCode::OllpRetryRequired) = response.error_code.as_deref() {
+        return Err(EdgeUnitError::from_write(&crate::Error::DataPlane(
+            ErrorCode::OllpRetryRequired,
+        )));
+    }
     response_verdict(&response)?;
-    response_affected(&response)
+    Ok(response_affected(&response)?)
 }
 
 /// The batch form of a resolved `EdgePut` or `EdgeDelete`. A batch delete
 /// carries no write check: the caller decides the policy for every edge
-/// before the unit is built.
+/// before the unit is built. Each edge keeps the precondition its decision
+/// holds for.
 fn batch_edge(op: GraphOp) -> Result<BatchEdge, DdlError> {
     match op {
         GraphOp::EdgePut {
@@ -273,6 +317,7 @@ fn batch_edge(op: GraphOp) -> Result<BatchEdge, DdlError> {
             valid_from_ms,
             valid_until_ms,
             properties,
+            precondition: EdgePrecondition::Unconditional,
         }),
         GraphOp::EdgeDelete {
             collection,
@@ -283,6 +328,7 @@ fn batch_edge(op: GraphOp) -> Result<BatchEdge, DdlError> {
             src_surrogate,
             dst_surrogate,
             rls_write_check,
+            precondition,
         } => {
             if rls_write_check.has_predicate() || rls_write_check.is_pending_injection() {
                 return Err(DdlError::internal(format!(
@@ -301,6 +347,7 @@ fn batch_edge(op: GraphOp) -> Result<BatchEdge, DdlError> {
                 valid_from_ms: None,
                 valid_until_ms: None,
                 properties: Vec::new(),
+                precondition,
             })
         }
         other => Err(DdlError::internal(format!(

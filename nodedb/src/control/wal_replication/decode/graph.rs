@@ -7,7 +7,7 @@
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::DatabaseId;
-use nodedb_physical::physical_plan::{BatchEdge, GraphOp};
+use nodedb_physical::physical_plan::{BatchEdge, EdgePrecondition, GraphOp};
 use nodedb_types::RlsWriteCheck;
 
 /// Fields of the `EdgePut` wire variant, bundled so [`edge_put`] stays under
@@ -43,32 +43,38 @@ pub(super) fn edge_put(database_id: DatabaseId, f: EdgePutFields) -> crate::Resu
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Fields of the `EdgeDelete` wire variant, borrowed from the entry.
+pub(super) struct EdgeDeleteFields<'a> {
+    pub(super) collection: &'a str,
+    pub(super) src_id: &'a str,
+    pub(super) label: &'a str,
+    pub(super) dst_id: &'a str,
+    pub(super) edge_id: &'a str,
+    pub(super) src_surrogate: u32,
+    pub(super) dst_surrogate: u32,
+    pub(super) precondition: &'a EdgePrecondition,
+}
+
 pub(super) fn edge_delete(
     database_id: DatabaseId,
-    collection: &str,
-    src_id: &str,
-    label: &str,
-    dst_id: &str,
-    edge_id: &str,
-    src_surrogate: u32,
-    dst_surrogate: u32,
+    f: EdgeDeleteFields<'_>,
 ) -> crate::Result<PhysicalPlan> {
     Ok(PhysicalPlan::Graph(GraphOp::EdgeDelete {
         collection: nodedb_types::QualifiedCollection::from_stored(
             database_id,
-            collection.to_owned(),
+            f.collection.to_owned(),
         )?,
-        src_id: src_id.to_owned(),
-        label: label.to_owned(),
-        dst_id: dst_id.to_owned(),
-        edge_id: edge_id.to_owned(),
-        src_surrogate: nodedb_types::Surrogate::new(src_surrogate),
-        dst_surrogate: nodedb_types::Surrogate::new(dst_surrogate),
+        src_id: f.src_id.to_owned(),
+        label: f.label.to_owned(),
+        dst_id: f.dst_id.to_owned(),
+        edge_id: f.edge_id.to_owned(),
+        src_surrogate: nodedb_types::Surrogate::new(f.src_surrogate),
+        dst_surrogate: nodedb_types::Surrogate::new(f.dst_surrogate),
         // No predicate here: this node is a follower applying an
         // already-committed write. The writing identity is not available on
         // this node. The leader enforces RLS before proposing the write.
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+        precondition: f.precondition.clone(),
     }))
 }
 
@@ -110,6 +116,7 @@ fn batch_edges(
                 valid_from_ms: e.valid_from_ms,
                 valid_until_ms: e.valid_until_ms,
                 properties: e.properties.clone(),
+                precondition: e.precondition.clone(),
             })
         })
         .collect()

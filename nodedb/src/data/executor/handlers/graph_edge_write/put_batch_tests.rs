@@ -17,6 +17,7 @@ fn edge(src: &str, dst: &str) -> BatchEdge {
         valid_from_ms: None,
         valid_until_ms: None,
         properties: Vec::new(),
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     }
 }
 

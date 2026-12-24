@@ -276,6 +276,7 @@ pub(crate) async fn build_edge_delete(
         // Filled by the RLS injection pass that runs over this plan before
         // dispatch.
         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     }))
 }
 

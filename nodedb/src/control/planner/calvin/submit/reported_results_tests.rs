@@ -308,6 +308,7 @@ fn of_prepared_returns_sum_owned_edges_after_edge_coarsening() {
             valid_from_ms: None,
             valid_until_ms: None,
             properties: Vec::new(),
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         }],
     });
     assert_eq!(

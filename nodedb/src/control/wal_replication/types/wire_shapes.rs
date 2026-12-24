@@ -74,6 +74,9 @@ pub struct ReplicatedBatchEdge {
     /// A delete carries it empty.
     #[serde(default)]
     pub properties: Vec<u8>,
+    /// What a delete requires of the stored edge. A put carries
+    /// `Unconditional`.
+    pub precondition: nodedb_physical::physical_plan::EdgePrecondition,
 }
 
 /// The fields of one `ApplyBalanceDelta`, borrowed from the plan or the wire

@@ -55,6 +55,7 @@ impl CoreLoop {
             src_surrogate,
             dst_surrogate,
             rls_write_check,
+            precondition,
         } = params;
         debug!(core = self.core_id, tid, %collection, %src_id, %label, %dst_id, %edge_id, "edge delete");
         let database_id = task.request.database_id.as_u64();
@@ -87,6 +88,12 @@ impl CoreLoop {
             Ok(properties) => properties,
             Err(e) => return self.response_error(task, ErrorCode::from(e)),
         };
+
+        // The policy was decided against another image of this edge: the
+        // caller resolves again.
+        if !precondition.admits(old_properties.as_deref()) {
+            return self.response_error(task, ErrorCode::OllpRetryRequired);
+        }
 
         if let Err(error) = crate::data::executor::handlers::rls_write_gate::admit_edge_properties(
             rls_write_check,

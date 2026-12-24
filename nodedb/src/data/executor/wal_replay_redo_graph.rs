@@ -40,7 +40,7 @@
 use nodedb_wal::WalRecord;
 use nodedb_wal::record::RecordType;
 
-use nodedb_physical::physical_plan::GraphOp;
+use nodedb_physical::physical_plan::{EdgePrecondition, GraphOp};
 
 use super::core_loop::CoreLoop;
 use super::handlers::graph::EdgePutParams;
@@ -269,6 +269,7 @@ impl CoreLoop {
                         // an already-committed WAL record. The identity that
                         // wrote it is not present at boot.
                         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+                        precondition: EdgePrecondition::Unconditional,
                     }),
                 );
                 self.apply_scope.graph_system_from = system_from;
@@ -290,6 +291,7 @@ impl CoreLoop {
                         // edge when the record was written, and the writing
                         // identity is not present at boot.
                         rls_write_check: &nodedb_types::RlsWriteCheck::already_decided_elsewhere(),
+                        precondition: &EdgePrecondition::Unconditional,
                     },
                     recording.then_some(&mut undo),
                 );

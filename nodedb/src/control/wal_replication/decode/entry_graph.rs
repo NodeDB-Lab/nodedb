@@ -74,15 +74,19 @@ pub(super) fn decode_arm(
             edge_id,
             src_surrogate,
             dst_surrogate,
+            precondition,
         } => graph::edge_delete(
             database_id,
-            collection,
-            src_id,
-            label,
-            dst_id,
-            edge_id,
-            *src_surrogate,
-            *dst_surrogate,
+            graph::EdgeDeleteFields {
+                collection,
+                src_id,
+                label,
+                dst_id,
+                edge_id,
+                src_surrogate: *src_surrogate,
+                dst_surrogate: *dst_surrogate,
+                precondition,
+            },
         ),
         ReplicatedWrite::SetNodeLabels { node_id, labels } => {
             Ok(graph::set_node_labels(node_id, labels))

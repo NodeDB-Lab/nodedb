@@ -305,6 +305,7 @@ pub async fn create_graph_index(
             valid_from_ms: None,
             valid_until_ms: None,
             properties: Vec::new(),
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         });
         total_edges += 1;
     }

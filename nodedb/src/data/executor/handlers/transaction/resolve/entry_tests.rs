@@ -1912,6 +1912,7 @@ fn graph_edge_delete_resolves_and_replay_removes_edge() {
         src_surrogate: Surrogate::new(1),
         dst_surrogate: Surrogate::new(2),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     });
     let resp = src.execute_resolve_txn(&task, TID, txn, &[plan]);
     let redo = decode_redo(&resp);

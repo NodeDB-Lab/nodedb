@@ -3,7 +3,7 @@
 //! The decided row set a governed predicate write resolved to.
 
 use nodedb_physical::physical_plan::{
-    DocumentResolvedMutation, KvResolvedMutation, VectorResolvedMutation,
+    DocumentResolvedMutation, EdgePrecondition, KvResolvedMutation, VectorResolvedMutation,
 };
 use nodedb_types::{Surrogate, Value};
 
@@ -49,7 +49,8 @@ pub enum ResolvedRows {
     /// The encoded `ResolvedTsBatch` a governed ingest resolved to: the exact
     /// rows it stores, every timestamp stamped.
     Timeseries { batch: Vec<u8> },
-    /// The governed edge delete's pre-image satisfied the policy; the delete
-    /// already names its edge in full, so nothing else travels back.
-    GraphEdgeDeleteAdmitted,
+    /// The governed edge delete's pre-image satisfied the policy. The delete
+    /// names its edge in full, so only the pre-image travels back, as the
+    /// precondition the decided delete carries.
+    GraphEdgeDeleteAdmitted { precondition: EdgePrecondition },
 }

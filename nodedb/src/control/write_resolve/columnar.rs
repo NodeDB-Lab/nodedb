@@ -232,7 +232,7 @@ impl EngineWriteResolver for ColumnarWriteResolver {
             | ResolvedRows::Document { .. }
             | ResolvedRows::Vector { .. }
             | ResolvedRows::Timeseries { .. }
-            | ResolvedRows::GraphEdgeDeleteAdmitted => {
+            | ResolvedRows::GraphEdgeDeleteAdmitted { .. } => {
                 return Err(crate::Error::Internal {
                     detail: format!(
                         "columnar write resolver for '{}' was handed another engine's \

@@ -4,7 +4,7 @@
 
 use tracing::debug;
 
-use crate::bridge::envelope::{EdgeImage, Response, WriteSetEntry};
+use crate::bridge::envelope::{EdgeImage, ErrorCode, Response, WriteSetEntry};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::transaction::undo::edge_write::{EdgeTarget, EdgeWriteUndo};
 use crate::data::executor::task::ExecutionTask;
@@ -58,6 +58,25 @@ impl CoreLoop {
             }
         }
         let database_id = task.request.database_id.as_u64();
+        // One edge that changed since its policy was decided refuses the
+        // batch before any tombstone is written. Checking every edge first
+        // keeps an edge the batch names twice from failing on its own
+        // tombstone.
+        for edge in edges.iter().filter(|edge| edge.precondition.is_checked()) {
+            match self.edge_store.get_edge_with_id(
+                database_id,
+                TenantId::new(tid),
+                edge.collection.as_str(),
+                &edge.src_id,
+                &edge.label,
+                &edge.dst_id,
+                &edge.edge_id,
+            ) {
+                Ok(stored) if edge.precondition.admits(stored.as_deref()) => {}
+                Ok(_) => return self.response_error(task, ErrorCode::OllpRetryRequired),
+                Err(e) => return self.response_error(task, ErrorCode::from(e)),
+            }
+        }
         // Each edge's tombstone, at the ordinal decided here, journalled after
         // apply. A tombstone that fails after earlier ones landed takes every
         // landed tombstone back, so the batch writes all of them or none.

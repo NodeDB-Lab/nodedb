@@ -29,6 +29,7 @@ pub use kv::KvWriteResolver;
 pub(crate) use log_resolve::{
     resolve_for_log, resolve_staged_tasks_for_log, resolve_tasks_for_log,
 };
+pub(crate) use propose::is_resolution_drift;
 pub use resolved_rows::ResolvedRows;
 pub use resolver::{EngineWriteResolver, WriteResolveContext};
 pub use run::{

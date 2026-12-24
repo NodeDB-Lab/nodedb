@@ -101,6 +101,18 @@ pub(crate) async fn before_recon_submit(node_id: u64) {
     wait(FailScope::Node(node_id), "recon::before_submit").await;
 }
 
+/// The resolved write gate of node `node_id`: a governed write decided its
+/// policy in a read-only pass and parks before it proposes the decided write.
+/// Named per collection, `write_resolve::before_propose::<collection>`. A
+/// test changes the row the pass read, then releases the gate.
+pub(crate) async fn before_resolved_propose(node_id: u64, collection: &str) {
+    wait(
+        FailScope::Node(node_id),
+        &format!("write_resolve::before_propose::{collection}"),
+    )
+    .await;
+}
+
 /// The reconcile gate of node `node_id`, `reconcile::before_doc_index_delivery`:
 /// a reconcile pass read the catalog and parks before it proposes one
 /// collection's document index steps. A test changes the collection, then

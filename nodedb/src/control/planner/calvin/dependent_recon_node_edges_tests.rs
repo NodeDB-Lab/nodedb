@@ -195,6 +195,7 @@ fn planned_edge_deletes_names_only_edge_deletes() {
             src_surrogate: nodedb_types::Surrogate::new(1),
             dst_surrogate: nodedb_types::Surrogate::new(2),
             rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         })),
         task(PhysicalPlan::Graph(GraphOp::NodeEdgeGuard {
             collection: QualifiedCollection::from_stored(DatabaseId::DEFAULT, "c".to_string())

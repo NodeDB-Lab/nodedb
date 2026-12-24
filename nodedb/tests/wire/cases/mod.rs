@@ -233,6 +233,7 @@ mod graph_dsl_argument_validation;
 mod graph_dsl_handlers;
 mod graph_dsl_label_sets;
 mod graph_edge_batch_authorization;
+mod graph_edge_delete_precondition;
 mod graph_edge_predicate;
 mod graph_edge_write_metrics;
 mod graph_index_grants;

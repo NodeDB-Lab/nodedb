@@ -11,9 +11,12 @@
 //! - Outside a block, every governed edge is decided first by a read-only
 //!   resolve on its source home. One refused edge refuses the whole
 //!   statement before any edge is written. The unit then applies with the
-//!   policy decided, as a governed single-edge delete does.
+//!   policy decided, as a governed single-edge delete does. Each governed
+//!   edge carries the stored properties it was decided against. An edge that
+//!   changed in between stops the unit on every home, and the statement
+//!   decides and writes again.
 
-use nodedb_physical::physical_plan::GraphOp;
+use nodedb_physical::physical_plan::{EdgePrecondition, GraphOp};
 use nodedb_sql::ddl_ast::GraphEdgeKey;
 use nodedb_types::protocol::EdgeKey;
 use nodedb_types::{QualifiedCollection, RlsWriteCheck};
@@ -22,14 +25,16 @@ use crate::bridge::envelope::PhysicalPlan;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::state::SharedState;
-use crate::control::write_resolve::{WriteResolveContext, resolver_for_plan};
+use crate::control::write_resolve::{
+    MAX_WRITE_RESOLVE_RETRIES, WriteResolveContext, resolver_for_plan,
+};
 use crate::types::{DatabaseId, RecordHomes};
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::edge_parse::{validate_edge_id_clause, validate_edge_label, validate_node_id_clause};
 use super::edge_unit::{
-    EdgeWriteKind, PreparedEdge, admit_edge_write, bound_surrogate, endpoint_surrogates,
-    in_transaction_block, stage_edges, write_edge_unit,
+    EdgeUnitError, EdgeWriteKind, PreparedEdge, admit_edge_write, bound_surrogate,
+    endpoint_surrogates, in_transaction_block, stage_edges, write_edge_unit,
 };
 use super::support::ddl_err;
 
@@ -131,6 +136,7 @@ pub async fn delete_edges(
                 src_surrogate,
                 dst_surrogate,
                 rls_write_check: RlsWriteCheck::pending_injection(),
+                precondition: EdgePrecondition::Unconditional,
             },
         )?;
         prepared.push(PreparedEdge { op, homes });
@@ -142,15 +148,7 @@ pub async fn delete_edges(
     let affected = if in_transaction_block(txn_ctx) {
         stage_edges(state, identity, database_id, prepared, txn_ctx).await?
     } else {
-        let decided = decide_edge_policies(state, identity, database_id, prepared).await?;
-        write_edge_unit(
-            state,
-            tenant_id,
-            database_id,
-            EdgeWriteKind::Delete,
-            decided,
-        )
-        .await?
+        decide_and_delete(state, identity, database_id, prepared).await?
     };
 
     Ok(vec![DdlResult::Status {
@@ -159,14 +157,68 @@ pub async fn delete_edges(
     }])
 }
 
+/// Decide the policy of every governed edge in `prepared`, then write the
+/// unit. An edge that changed between the two stops the unit before any home
+/// writes it, and both steps run again, at most
+/// [`MAX_WRITE_RESOLVE_RETRIES`] times. A unit that still drifts answers
+/// SQLSTATE 40001. A unit with no governed edge carries no precondition, so
+/// it is written once.
+async fn decide_and_delete(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    prepared: Vec<PreparedEdge>,
+) -> Result<u64, DdlError> {
+    let mut attempt: u32 = 0;
+    loop {
+        let decided = decide_edge_policies(state, identity, database_id, prepared.clone()).await?;
+        let governed = decided.iter().any(|edge| {
+            matches!(
+                &edge.op,
+                GraphOp::EdgeDelete { precondition, .. } if precondition.is_checked()
+            )
+        });
+        #[cfg(feature = "failpoints")]
+        if governed
+            && let Some(GraphOp::EdgeDelete { collection, .. }) =
+                decided.first().map(|edge| &edge.op)
+        {
+            crate::control::fail_gate::before_resolved_propose(state.node_id, collection.as_str())
+                .await;
+        }
+        let written = write_edge_unit(
+            state,
+            identity.tenant_id,
+            database_id,
+            EdgeWriteKind::Delete,
+            decided,
+        )
+        .await;
+        match written {
+            Ok(affected) => return Ok(affected),
+            Err(EdgeUnitError::Drift(_)) if governed => {
+                attempt += 1;
+                if attempt > MAX_WRITE_RESOLVE_RETRIES {
+                    return Err(DdlError::from_error(&crate::Error::OllpExhausted {
+                        retries: MAX_WRITE_RESOLVE_RETRIES.min(u8::MAX as u32) as u8,
+                        cause: crate::OllpExhaustedCause::PredicateDrift,
+                    }));
+                }
+            }
+            Err(error) => return Err(error.into_ddl()),
+        }
+    }
+}
+
 /// Decide the write policy of every governed edge in `prepared` against its
 /// stored properties, before any edge is written.
 ///
 /// A governed delete cannot be proposed with its predicate: a follower has
 /// no writing identity to decide it. Each governed edge runs the read-only
 /// resolve on its source home, which refuses an edge the policy excludes.
-/// An admitted edge carries the decided check from then on. An ungoverned
-/// edge passes through.
+/// An admitted edge carries the decided check from then on, with the stored
+/// properties it was decided against as its precondition. An ungoverned edge
+/// passes through.
 async fn decide_edge_policies(
     state: &SharedState,
     identity: &AuthenticatedIdentity,

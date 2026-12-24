@@ -2,13 +2,15 @@
 
 //! Read-only resolve pass for a governed `GraphOp::EdgeDelete`. Reads the
 //! edge's stored property object, decides the policy against it, and writes
-//! nothing. Success lets the Control Plane propose the delete with a
-//! decided check; a refusal matches the direct delete's error.
+//! nothing. Success answers the [`EdgePrecondition`] the decision holds for,
+//! and the Control Plane proposes the delete with a decided check and that
+//! precondition. A refusal matches the direct delete's error.
 
-use nodedb_physical::physical_plan::GraphOp;
+use nodedb_physical::physical_plan::{EdgePrecondition, GraphOp};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
 
@@ -38,8 +40,8 @@ impl CoreLoop {
             );
         };
 
-        // A read error is not an absent edge: deciding "no live edge" on it
-        // would report 0 affected for an edge that may exist.
+        // A read error is not an absent edge: the pre-image it answers pins
+        // the delete that follows.
         let stored = match self.edge_store.get_edge_with_id(
             task.request.database_id.as_u64(),
             TenantId::new(tid),
@@ -60,9 +62,10 @@ impl CoreLoop {
             collection.as_str(),
             &self.crs_context(),
         ) {
-            // Same count semantics as `execute_edge_delete`: 1 when a live
-            // edge exists to remove, 0 when it is already absent.
-            Ok(()) => self.response_affected(task, u64::from(stored.is_some())),
+            Ok(()) => match response_codec::encode(&EdgePrecondition::from_stored(stored)) {
+                Ok(payload) => self.response_with_payload(task, payload),
+                Err(error) => self.response_error(task, error),
+            },
             Err(error) => self.response_error(task, error),
         }
     }

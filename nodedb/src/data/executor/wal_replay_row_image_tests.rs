@@ -295,6 +295,7 @@ fn edge_delete(src: (&str, u32), dst: (&str, u32)) -> PhysicalPlan {
         src_surrogate: Surrogate::new(src.1),
         dst_surrogate: Surrogate::new(dst.1),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     })
 }
 

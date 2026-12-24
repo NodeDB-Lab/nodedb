@@ -289,6 +289,7 @@ fn build_node_delete_tasks(
                     // policy on this collection decided that delete before
                     // this task was derived.
                     rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+                    precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
                 }),
                 post_set_op: PostSetOp::None,
                 txn_id: None,
@@ -310,6 +311,7 @@ fn build_node_delete_tasks(
                 valid_from_ms: None,
                 valid_until_ms: None,
                 properties: Vec::new(),
+                precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
             });
         }
         guards.push(PhysicalTask {

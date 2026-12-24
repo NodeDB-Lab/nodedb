@@ -98,6 +98,7 @@ pub(super) fn stage_edge_delete(
             src_surrogate: doc_surrogate(src),
             dst_surrogate: doc_surrogate(dst),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         })),
         check_facts: Vec::new(),
     })
