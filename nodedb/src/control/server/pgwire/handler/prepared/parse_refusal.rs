@@ -63,6 +63,7 @@ pub(super) fn reported_at_parse(state: &str, has_placeholders: bool) -> bool {
                 | sqlstate::UNDEFINED_FUNCTION
                 | sqlstate::GROUPING_ERROR
                 | sqlstate::INVALID_COLUMN_REFERENCE
+                | sqlstate::WINDOWING_ERROR
         );
     }
     if state == sqlstate::INSUFFICIENT_PRIVILEGE {

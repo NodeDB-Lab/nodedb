@@ -55,6 +55,15 @@ enum Arm {
     TreeChildren,
 }
 
+/// The statement's first word is `ANALYZE`. A target after it is optional,
+/// and any white space separates the two.
+fn is_analyze(upper: &str) -> bool {
+    upper
+        .split(|c: char| c.is_ascii_whitespace() || c == ';')
+        .next()
+        == Some("ANALYZE")
+}
+
 fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("CREATE CHECKPOINT ") {
         return Some(Arm::CreateCheckpoint);
@@ -77,7 +86,7 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("COMPACT HISTORY ON ") {
         return Some(Arm::CompactHistory);
     }
-    if upper.starts_with("ANALYZE ") {
+    if is_analyze(upper) {
         return Some(Arm::Analyze);
     }
     if upper.starts_with("COMPACT ") {
@@ -401,88 +410,5 @@ fn alter_vector_index_clause(sql: &str) -> Option<VectorIndexClause> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::server::shared::session::{SessionId, SessionStore};
-
-    #[test]
-    fn at_version_is_routed_on_the_clause_after_the_collection() {
-        assert!(is_select_at_version(
-            "SELECT * FROM docs AT VERSION 'ckpt' WHERE id = 'd1'"
-        ));
-        // The phrase inside a literal is data.
-        assert!(!is_select_at_version(
-            "SELECT * FROM docs WHERE note = 'AT VERSION 3'"
-        ));
-        // A column named `at` aliased `version` is no clause.
-        assert!(!is_select_at_version("SELECT at version FROM docs"));
-    }
-
-    #[test]
-    fn restore_is_routed_on_the_clause_after_the_collection() {
-        assert!(is_restore_set_version(
-            "RESTORE docs SET VERSION = 'ckpt' WHERE id = 'd1'"
-        ));
-        assert!(!is_restore_set_version("RESTORE DATABASE 'set version'"));
-    }
-
-    #[test]
-    fn set_vector_metadata_is_routed_on_the_clause_after_the_collection() {
-        assert!(is_set_vector_metadata(
-            "ALTER COLLECTION docs SET VECTOR METADATA ON emb (model = 'm')"
-        ));
-        assert!(!is_set_vector_metadata(
-            "ALTER COLLECTION docs SET (note = 'SET VECTOR METADATA ON x')"
-        ));
-    }
-
-    #[test]
-    fn vector_index_clauses_are_routed_after_the_target() {
-        assert_eq!(
-            alter_vector_index_clause("ALTER VECTOR INDEX ON docs.emb SEAL"),
-            Some(VectorIndexClause::Seal)
-        );
-        assert_eq!(
-            alter_vector_index_clause("ALTER VECTOR INDEX ON docs.emb COMPACT"),
-            Some(VectorIndexClause::Compact)
-        );
-        assert_eq!(
-            alter_vector_index_clause("ALTER VECTOR INDEX ON docs.emb SET (ef_search = 64)"),
-            Some(VectorIndexClause::Set)
-        );
-        // A collection named `seal` sets parameters; it does not seal.
-        assert_eq!(
-            alter_vector_index_clause("ALTER VECTOR INDEX ON seal.emb SET (ef_search = 64)"),
-            Some(VectorIndexClause::Set)
-        );
-        // A named index routes on the clause after its target too.
-        assert_eq!(
-            alter_vector_index_clause("ALTER VECTOR INDEX idx ON docs SET (m = 32)"),
-            Some(VectorIndexClause::Set)
-        );
-        assert_eq!(
-            alter_vector_index_clause("ALTER VECTOR INDEX idx ON docs.emb SEAL"),
-            Some(VectorIndexClause::Seal)
-        );
-        assert_eq!(
-            alter_vector_index_clause("ALTER VECTOR INDEX idx SEAL"),
-            None
-        );
-    }
-
-    #[test]
-    fn restore_is_forbidden_in_active_or_failed_transactions() {
-        let sessions = SessionStore::new();
-        let addr = "127.0.0.1:5400".parse().expect("test address");
-        sessions.ensure_session(addr);
-        let ctx = DmlTxnCtx {
-            sessions: &sessions,
-            session_id: SessionId::from(&addr),
-        };
-        assert!(!restore_forbidden_in_transaction(&ctx));
-        sessions.begin(addr).expect("begin");
-        assert!(restore_forbidden_in_transaction(&ctx));
-        sessions.fail_transaction(addr);
-        assert!(restore_forbidden_in_transaction(&ctx));
-    }
-}
+#[path = "string_versioning_tests.rs"]
+mod tests;

@@ -29,7 +29,8 @@ use crate::planner::cp_projection::cp_entries_over_merged_rows;
 use crate::planner::join::distinct_on::{
     DistinctOn, SelectDistinct, plan_distinct_on, select_distinct,
 };
-use crate::planner::select::{convert_projection, convert_where_to_filters, has_aggregation};
+use crate::planner::select::{convert_where_to_filters, has_aggregation};
+use crate::planner::window::convert_windowed_projection;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::resolver::expr::convert_expr;
@@ -147,7 +148,7 @@ impl LateralClauses<'_> {
                     input: body.into_plan(Vec::new(), Vec::new()),
                     filters: joined,
                     projection: laterals.list_columns(cp_entries_over_merged_rows(
-                        convert_projection(&self.select.projection, &joined_scope)?,
+                        convert_windowed_projection(&self.select.projection, &joined_scope)?,
                     )),
                     on,
                     order_by: self.order_by,
@@ -185,10 +186,9 @@ impl LateralClauses<'_> {
         }
         // The tail reads the merged rows, so its SELECT list names their
         // fields by qualifier.
-        let projection = laterals.split_stars(cp_entries_over_merged_rows(convert_projection(
-            &self.select.projection,
-            &joined_scope,
-        )?));
+        let projection = laterals.split_stars(cp_entries_over_merged_rows(
+            convert_windowed_projection(&self.select.projection, &joined_scope)?,
+        ));
         let body_projection = projection
             .iter()
             .filter(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))

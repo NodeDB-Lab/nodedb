@@ -10,6 +10,9 @@
 //!
 //! Parse errors are the protocol-neutral [`DdlError`].
 
+use nodedb_types::error::sqlstate;
+use nodedb_types::kv_parsing::{IntervalParseError, parse_interval_to_ms};
+
 use crate::control::security::catalog::procedure_types::{ParamDirection, ProcedureParam};
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 
@@ -149,58 +152,125 @@ fn parse_procedure_params(params_str: &str) -> Result<Vec<ProcedureParam>, DdlEr
     Ok(params)
 }
 
-/// Parse the optional `WITH (MAX_ITERATIONS = N, TIMEOUT = N)` clause.
-/// Returns `(max_iterations, timeout_secs, rest)` where `rest` is the
-/// unconsumed tail of the input.
+/// Loop iterations a procedure runs when `WITH` names no `MAX_ITERATIONS`.
+const DEFAULT_MAX_ITERATIONS: u64 = 1_000_000;
+
+/// Seconds a procedure runs when `WITH` names no `TIMEOUT`.
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
+
+/// Parse the optional `WITH (MAX_ITERATIONS = N, TIMEOUT = <duration>)`
+/// clause. Returns `(max_iterations, timeout_secs, rest)` where `rest` is the
+/// unconsumed tail of the input. Any other option, an option with no `=`, and
+/// an option given twice are refused.
 fn parse_with_clause(s: &str) -> Result<(u64, u64, &str), DdlError> {
+    let defaults = (DEFAULT_MAX_ITERATIONS, DEFAULT_TIMEOUT_SECS, s);
     if !s
         .get(.."WITH".len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("WITH"))
     {
-        return Ok((1_000_000, 60, s));
+        return Ok(defaults);
     }
 
     let after_with = s.get("WITH".len()..).unwrap_or_default().trim_start();
     if !after_with.starts_with('(') {
-        return Ok((1_000_000, 60, s));
+        return Ok(defaults);
     }
 
     let close = after_with
         .find(')')
-        .ok_or_else(|| DdlError::new("42601", "unmatched '(' in WITH clause"))?;
+        .ok_or_else(|| DdlError::new(sqlstate::SYNTAX_ERROR, "unmatched '(' in WITH clause"))?;
     let inner = after_with.get(1..close).unwrap_or_default();
     let rest = after_with.get(close + 1..).unwrap_or_default().trim();
 
-    let mut max_iter = 1_000_000u64;
-    let mut timeout = 60u64;
-
-    for part in inner.split(',') {
-        let kv: Vec<&str> = part.split('=').map(str::trim).collect();
-        if kv.len() != 2 {
+    let mut max_iterations = None;
+    let mut timeout_secs = None;
+    for part in inner.split(',').map(str::trim) {
+        if part.is_empty() {
             continue;
         }
-        match kv[0].to_uppercase().as_str() {
-            "MAX_ITERATIONS" => {
-                max_iter = kv[1]
-                    .parse()
-                    .map_err(|_| DdlError::new("42601", "invalid MAX_ITERATIONS value"))?;
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(DdlError::new(
+                sqlstate::SYNTAX_ERROR,
+                format!("WITH option '{part}' has no value: write <option> = <value>"),
+            ));
+        };
+        let (key, value) = (key.trim().to_ascii_uppercase(), value.trim());
+        let repeated = match key.as_str() {
+            "MAX_ITERATIONS" => max_iterations
+                .replace(parse_max_iterations(value)?)
+                .is_some(),
+            "TIMEOUT" => timeout_secs.replace(parse_timeout_secs(value)?).is_some(),
+            _ => {
+                return Err(DdlError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    format!("unknown WITH option '{key}': expected TIMEOUT or MAX_ITERATIONS"),
+                ));
             }
-            "TIMEOUT" => {
-                timeout = kv[1]
-                    .parse()
-                    .map_err(|_| DdlError::new("42601", "invalid TIMEOUT value"))?;
-                if std::time::Instant::now()
-                    .checked_add(std::time::Duration::from_secs(timeout))
-                    .is_none()
-                {
-                    return Err(DdlError::new("22003", "TIMEOUT value out of range"));
-                }
-            }
-            _ => {}
+        };
+        if repeated {
+            return Err(DdlError::new(
+                sqlstate::SYNTAX_ERROR,
+                format!("WITH option {key} given twice: keep one"),
+            ));
         }
     }
 
-    Ok((max_iter, timeout, rest))
+    Ok((
+        max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
+        timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
+        rest,
+    ))
+}
+
+fn parse_max_iterations(raw: &str) -> Result<u64, DdlError> {
+    raw.parse().map_err(|_| {
+        DdlError::new(
+            sqlstate::SYNTAX_ERROR,
+            format!("invalid MAX_ITERATIONS value {raw}: expected a whole number"),
+        )
+    })
+}
+
+/// A `TIMEOUT` value in whole seconds. A number without a unit counts
+/// seconds, quoted or bare. A duration (`'5s'`, `'2 minutes'`) reads as every
+/// other DDL interval does. Zero is refused: no CALL finishes in it.
+fn parse_timeout_secs(raw: &str) -> Result<u64, DdlError> {
+    let out_of_range = || {
+        DdlError::new(
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            format!("TIMEOUT value {raw} out of range: use a shorter time"),
+        )
+    };
+    let invalid = |reason: &str| {
+        DdlError::new(
+            sqlstate::SYNTAX_ERROR,
+            format!(
+                "invalid TIMEOUT value {raw}: {reason}; write seconds (30) or a duration ('5s')"
+            ),
+        )
+    };
+
+    let number = raw.trim_matches('\'').trim();
+    let secs = if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+        number.parse::<u64>().map_err(|_| out_of_range())?
+    } else {
+        let ms = parse_interval_to_ms(raw).map_err(|error| match error {
+            IntervalParseError::Overflow(_) => out_of_range(),
+            other => invalid(&other.to_string()),
+        })?;
+        if !ms.is_multiple_of(1_000) {
+            return Err(invalid("it is not a whole number of seconds"));
+        }
+        ms / 1_000
+    };
+
+    if secs == 0 {
+        return Err(invalid("it must be at least one second"));
+    }
+    std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(secs))
+        .map(|_| secs)
+        .ok_or_else(out_of_range)
 }
 
 #[cfg(test)]

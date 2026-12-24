@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 use super::*;
 
 fn int_column(name: &str) -> KvRawColumn {

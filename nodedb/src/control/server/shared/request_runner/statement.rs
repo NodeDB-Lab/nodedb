@@ -309,6 +309,9 @@ fn classify_statement_failure(
             | crate::Error::ReadOnlyTransaction { .. }
             | crate::Error::CrdtApplyForbiddenInTransaction
             | crate::Error::BadRequest { .. }
+            // A DDL refusal, or the error of a trigger body that aborted the
+            // statement before its commit.
+            | crate::Error::Ddl(_)
             | crate::Error::RejectedAuthz { .. }
             | crate::Error::RejectedConstraint { .. }
             | crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::RejectedConstraint {

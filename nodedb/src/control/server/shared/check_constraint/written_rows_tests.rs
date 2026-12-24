@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::KvDeclaredColumns;

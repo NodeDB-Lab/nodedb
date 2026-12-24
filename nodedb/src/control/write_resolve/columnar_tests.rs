@@ -92,7 +92,7 @@ fn resolver_preserves_returning_and_rls_filters_on_resolved_ops() {
 fn multicore_merged_resolve_dml_payload_round_trips_update_and_delete() {
     use crate::control::server::payload_merge::merge_msgpack_arrays;
 
-    let expected_rows = vec![
+    let expected_rows = [
         (
             Value::Integer(1),
             vec![Value::Integer(1), Value::String("a".into())],
@@ -102,7 +102,7 @@ fn multicore_merged_resolve_dml_payload_round_trips_update_and_delete() {
             vec![Value::Integer(2), Value::String("b".into())],
         ),
     ];
-    let expected_update_versions = vec![10_i64, 20_i64];
+    let expected_update_versions = [10_i64, 20_i64];
     let update_entries: Vec<ResolvedUpdateEntry> = expected_rows
         .iter()
         .cloned()

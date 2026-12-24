@@ -17,7 +17,6 @@ use nodedb_types::{DatabaseId, TenantId};
 
 use super::KvEngine;
 use crate::engine::kv::entry::KvEntry;
-use crate::engine::kv::slab::SLAB_INITIAL_BYTES;
 use crate::engine::kv::write_refusal::KvMemoryQuotaExceeded;
 
 /// Drift between a table's resident bytes and its charge that triggers a
@@ -98,11 +97,11 @@ impl KvEngine {
     }
 
     /// Initial footprint of a newly allocated `KvHashTable` with this engine's
-    /// configured default capacity.
+    /// configured default capacity: the slot array. The overflow pool of a new
+    /// table holds no memory, and `recharge_table` charges it as it grows.
     pub(in crate::engine::kv) fn initial_table_bytes(&self) -> usize {
         let capacity = self.default_capacity.next_power_of_two().max(4);
-        let slots = capacity.saturating_mul(std::mem::size_of::<Option<KvEntry>>());
-        slots.saturating_add(SLAB_INITIAL_BYTES)
+        capacity.saturating_mul(std::mem::size_of::<Option<KvEntry>>())
     }
 
     /// Whether live new-table creation currently skips quota reservation.

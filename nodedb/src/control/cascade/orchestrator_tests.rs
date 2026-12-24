@@ -19,13 +19,14 @@ fn empty_catalog_has_no_dependents() {
 fn visited_suppresses_duplicates_across_calls() {
     let (c, _t) = cat();
     use crate::control::security::catalog::sequence_types::StoredSequence;
-    c.put_sequence(&StoredSequence::new(
+    let mut sequence = StoredSequence::new(
         DatabaseId::DEFAULT.as_u64(),
         1,
         "users_id_seq".into(),
         "o".into(),
-    ))
-    .unwrap();
+    );
+    sequence.owned_by_collection = Some("users".into());
+    c.put_sequence(&sequence).unwrap();
 
     let mut visited = HashSet::new();
     let first = collect_dependents(&c, DatabaseId::DEFAULT, 1, "users", &mut visited).unwrap();

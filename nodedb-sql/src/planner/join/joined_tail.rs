@@ -79,7 +79,7 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         None => select.projection.as_slice(),
     };
     let projection = crate::planner::cp_projection::cp_entries_over_merged_rows(
-        crate::planner::select::convert_projection(items, &item_scope)?,
+        crate::planner::window::convert_windowed_projection(items, &item_scope)?,
     );
     let window_select;
     let window_source = match &select_scalars {

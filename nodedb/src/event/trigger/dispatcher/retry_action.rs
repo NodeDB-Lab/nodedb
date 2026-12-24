@@ -26,6 +26,11 @@ use crate::types::TenantId;
 use super::identity::trigger_identity;
 use super::single::{FireForOperationParams, fire_for_operation};
 
+/// The record names the trigger that owes a run, so its mode filters nothing.
+/// Both ASYNC and DEFERRED bodies queue here, and a filter on either mode
+/// skips the other and reports the skipped body as done.
+const OWED_MODE: Option<TriggerExecutionMode> = None;
+
 /// Re-run one queued action. Re-queues it on failure, and clears it from the
 /// durable set once it completes.
 pub async fn retry_action(
@@ -117,9 +122,7 @@ async fn run(action: &FailedAction, state: &Arc<SharedState>) -> Result<(), Acti
                 new_fields: new_fields.as_ref(),
                 old_fields: old_fields.as_ref(),
                 cascade_depth: action.context.cascade_depth,
-                // A retry is always ASYNC: the in-transaction modes fire on
-                // the write path and have no queue behind them.
-                mode_filter: Some(TriggerExecutionMode::Async),
+                mode_filter: OWED_MODE,
                 cross_shard_origin: Some(CrossShardOrigin {
                     source_lsn: action.key.source_lsn,
                     source_sequence: action.key.source_sequence,
@@ -149,7 +152,7 @@ async fn run(action: &FailedAction, state: &Arc<SharedState>) -> Result<(), Acti
                 collection: &action.context.collection,
                 event: dml_event,
                 cascade_depth: action.context.cascade_depth,
-                mode_filter: Some(TriggerExecutionMode::Async),
+                mode_filter: OWED_MODE,
                 cross_shard_origin: Some(CrossShardOrigin {
                     source_lsn: action.key.source_lsn,
                     source_sequence: action.key.source_sequence,
@@ -206,3 +209,7 @@ fn dml_event_of(operation: &str) -> Option<crate::control::trigger::DmlEvent> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "retry_action_tests.rs"]
+mod tests;

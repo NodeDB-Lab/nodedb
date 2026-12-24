@@ -22,6 +22,7 @@ pub mod row_source;
 pub mod scan;
 pub mod scan_params;
 pub mod set_ops;
+mod set_ops_projection;
 pub mod surrogate_prefetch;
 #[cfg(test)]
 pub(crate) mod test_support;

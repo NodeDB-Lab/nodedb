@@ -270,6 +270,9 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         // DISTINCT ON keys that do not match the leftmost ORDER BY keys: a
         // non-retriable client error.
         sqlstate::INVALID_COLUMN_REFERENCE => ErrorCode::BAD_REQUEST,
+        // A window call in WHERE, GROUP BY or another window call: a
+        // non-retriable client error.
+        sqlstate::WINDOWING_ERROR => ErrorCode::BAD_REQUEST,
         sqlstate::DATA_EXCEPTION => ErrorCode::DATA_EXCEPTION,
         sqlstate::INVALID_ARGUMENT_FOR_LOGARITHM => ErrorCode::INVALID_ARGUMENT_FOR_LOGARITHM,
         sqlstate::INVALID_ARGUMENT_FOR_POWER_FUNCTION => {
@@ -308,6 +311,8 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         // `42601`; both are non-retriable client errors, so one code covers
         // both without losing anything a client acts on.
         sqlstate::SYNTAX_ERROR => ErrorCode::BAD_REQUEST,
+        // A `RAISE EXCEPTION` a body ran: a non-retriable client error.
+        sqlstate::RAISE_EXCEPTION => ErrorCode::BAD_REQUEST,
         sqlstate::SERIALIZATION_FAILURE => ErrorCode::WRITE_CONFLICT,
         sqlstate::TRANSACTION_ROLLBACK => ErrorCode::TRANSACTION_ROLLBACK,
         sqlstate::ACTIVE_SQL_TRANSACTION => ErrorCode::ACTIVE_SQL_TRANSACTION,

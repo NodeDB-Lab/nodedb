@@ -10,11 +10,11 @@ use super::reserve::ReservedRange;
 
 /// Lock-free handle for a single sequence's counter on this node.
 ///
-/// `nextval` uses `AtomicI64::fetch_add` — zero contention, no mutex.
+/// `nextval` moves the counter with one compare-and-swap, no mutex.
 /// For GAP_FREE mode, the caller must use `GapFreeManager` externally.
 pub struct SequenceHandle {
     /// Current counter value. Starts at `start_value - increment` so the
-    /// first `fetch_add(increment)` returns `start_value`.
+    /// first `nextval` returns `start_value`.
     counter: AtomicI64,
     /// Whether `nextval` has been called at least once.
     called: AtomicBool,
@@ -147,125 +147,76 @@ impl SequenceHandle {
             .clone_into(&mut self.period_key.lock().unwrap_or_else(|p| p.into_inner()));
     }
 
+    /// The value after `value`, or `None` past the bound without CYCLE. With
+    /// CYCLE the bound wraps to the other end.
+    fn following(&self, value: i64) -> Option<i64> {
+        let def = &self.def;
+        let next = value.checked_add(def.increment).filter(|next| {
+            if def.increment > 0 {
+                *next <= def.max_value
+            } else {
+                *next >= def.min_value
+            }
+        });
+        match next {
+            Some(next) => Some(next),
+            None if !def.cycle => None,
+            None if def.increment > 0 => Some(def.min_value),
+            None => Some(def.max_value),
+        }
+    }
+
+    /// Move the counter to the value `next` computes from it, in one atomic
+    /// step: two callers never start from the same counter. `next` gives the
+    /// new counter and the answer. `None` leaves the counter as it is.
+    fn step<T>(&self, next: impl Fn(i64) -> Option<(i64, T)>) -> Result<T, SequenceError> {
+        let mut held = self.counter.load(Ordering::Relaxed);
+        loop {
+            let Some((counter, answer)) = next(held) else {
+                return Err(SequenceError::Exhausted {
+                    name: self.def.name.clone(),
+                });
+            };
+            match self.counter.compare_exchange_weak(
+                held,
+                counter,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.called.store(true, Ordering::Relaxed);
+                    return Ok(answer);
+                }
+                Err(current) => held = current,
+            }
+        }
+    }
+
     /// Advance to the next value (lock-free).
     ///
     /// Returns the new value, or an error if the sequence is exhausted
     /// and CYCLE is not enabled.
     pub fn nextval(&self) -> Result<i64, SequenceError> {
-        let increment = self.def.increment;
-        let prev = self.counter.fetch_add(increment, Ordering::Relaxed);
-        let new_val = prev + increment;
-
-        self.called.store(true, Ordering::Relaxed);
-
-        // Check bounds.
-        if increment > 0 && new_val > self.def.max_value {
-            if self.def.cycle {
-                // Wrap around to min_value.
-                self.counter.store(self.def.min_value, Ordering::Relaxed);
-                return Ok(self.def.min_value);
-            }
-            // Undo the increment.
-            self.counter.store(prev, Ordering::Relaxed);
-            return Err(SequenceError::Exhausted {
-                name: self.def.name.clone(),
-            });
-        }
-        if increment < 0 && new_val < self.def.min_value {
-            if self.def.cycle {
-                self.counter.store(self.def.max_value, Ordering::Relaxed);
-                return Ok(self.def.max_value);
-            }
-            self.counter.store(prev, Ordering::Relaxed);
-            return Err(SequenceError::Exhausted {
-                name: self.def.name.clone(),
-            });
-        }
-
-        Ok(new_val)
+        self.step(|held| self.following(held).map(|value| (value, value)))
     }
 
-    /// Advance the sequence by N values in one atomic operation.
+    /// Advance the sequence by N values in one atomic step.
     ///
-    /// Returns a Vec of N consecutive values. Uses a single `fetch_add`
-    /// for the entire batch — zero contention for bulk inserts.
+    /// Returns the N values `nextval` returns in turn. A batch the bound cuts
+    /// short without CYCLE takes no value.
     pub fn nextval_batch(&self, n: usize) -> Result<Vec<i64>, SequenceError> {
         if n == 0 {
             return Ok(Vec::new());
         }
-
-        let increment = self.def.increment;
-        let total_advance = increment * n as i64;
-        let prev = self.counter.fetch_add(total_advance, Ordering::Relaxed);
-
-        self.called.store(true, Ordering::Relaxed);
-
-        let mut values = Vec::with_capacity(n);
-        for i in 0..n {
-            values.push(prev + increment * (i as i64 + 1));
-        }
-
-        // Check bounds on the last value (n > 0 guaranteed above).
-        let last = values[n - 1];
-        if increment > 0 && last > self.def.max_value {
-            if self.def.cycle {
-                // CAS loop to atomically wrap around — prevents race with concurrent nextval.
-                let new_base = self.def.min_value;
-                let new_counter = new_base + increment * (n as i64 - 1);
-                let overflowed = prev + total_advance;
-                let _ = self.counter.compare_exchange(
-                    overflowed,
-                    new_counter,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                values.clear();
-                for i in 0..n {
-                    values.push(new_base + increment * i as i64);
-                }
-                return Ok(values);
+        self.step(|held| {
+            let mut values = Vec::with_capacity(n);
+            let mut last = held;
+            for _ in 0..n {
+                last = self.following(last)?;
+                values.push(last);
             }
-            // Rollback via CAS (only if no concurrent modification).
-            let _ = self.counter.compare_exchange(
-                prev + total_advance,
-                prev,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
-            return Err(SequenceError::Exhausted {
-                name: self.def.name.clone(),
-            });
-        }
-        if increment < 0 && last < self.def.min_value {
-            if self.def.cycle {
-                let new_base = self.def.max_value;
-                let new_counter = new_base + increment * (n as i64 - 1);
-                let overflowed = prev + total_advance;
-                let _ = self.counter.compare_exchange(
-                    overflowed,
-                    new_counter,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                values.clear();
-                for i in 0..n {
-                    values.push(new_base + increment * i as i64);
-                }
-                return Ok(values);
-            }
-            // Rollback via CAS (only if no concurrent modification).
-            let _ = self.counter.compare_exchange(
-                prev + total_advance,
-                prev,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
-            return Err(SequenceError::Exhausted {
-                name: self.def.name.clone(),
-            });
-        }
-
-        Ok(values)
+            Some((last, values))
+        })
     }
 
     /// Get the last value returned by nextval (for currval).

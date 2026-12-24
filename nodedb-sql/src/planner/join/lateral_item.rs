@@ -159,8 +159,10 @@ pub(super) fn plan_last_lateral(
     let lateral_alias = lateral.alias()?;
     let clauses = lateral.clauses(&lateral_alias);
     let joined = clauses.split_predicates(&mut outer_plan)?;
-    let projection =
-        crate::planner::select::convert_projection(&lateral.select.projection, lateral.scope)?;
+    let projection = crate::planner::window::convert_windowed_projection(
+        &lateral.select.projection,
+        lateral.scope,
+    )?;
     let body = lateral.body(outer_plan, outer, &lateral_alias, projection, on.as_ref())?;
     clauses.finish(body, joined)
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 use super::*;
 
 fn entry(id: i64, version: Option<i64>, new_id: Option<i64>) -> ResolvedUpdateEntry {

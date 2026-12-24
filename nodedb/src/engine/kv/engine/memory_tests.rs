@@ -139,3 +139,70 @@ fn initial_table_bytes_matches_fresh_table_mem_usage() {
     let fresh = crate::engine::kv::hash_table::KvHashTable::new(16, 0.75, 4, 64);
     assert_eq!(e.initial_table_bytes(), fresh.mem_usage());
 }
+
+/// A row's bytes under collection `collection`.
+fn put_in(e: &mut KvEngine, collection: &str, key: &[u8], value: &[u8]) {
+    e.put(KvPutParams {
+        database_id: 0,
+        tenant_id: 1,
+        collection,
+        key,
+        value,
+        ttl_ms: 0,
+        now_ms: 1_000,
+        surrogate: row_surrogate(key),
+    })
+    .unwrap_or_else(|e| panic!("write to {collection}: {e:?}"));
+}
+
+/// One-row tables spend little of the KV budget. The budget is 2% of 1 GiB,
+/// the default share. Mutation: raise the default capacity to 16384 slots, or
+/// give each slab tier its slots at creation, and a table before the 40th is
+/// refused.
+#[test]
+fn forty_one_row_tables_fit_the_default_share_of_one_gib() {
+    let gov = governor((1 << 30) / 50);
+    let tuning = nodedb_types::config::tuning::KvTuning::default();
+    let mut e = KvEngine::from_tuning(1_000, &tuning);
+    e.attach_governor(Arc::clone(&gov));
+    for i in 0..40 {
+        put_in(&mut e, &format!("c{i}"), b"k", b"v");
+    }
+    assert_eq!(e.tables.len(), 40);
+    assert!(!e.is_over_budget());
+}
+
+/// Overflow memory taken after the first write reaches the charge. Mutation:
+/// skip the recharge after a put, and the charge stays at the slot array.
+#[test]
+fn slab_growth_after_the_first_write_is_charged() {
+    let gov = governor(1 << 30);
+    let mut e = KvEngine::new(1_000, 16, 0.75, 4, 64, 1_000, 1_024);
+    e.attach_governor(Arc::clone(&gov));
+    put(&mut e, b"small", b"v");
+    let before = gov.budget(EngineId::Kv).allocated();
+    put(&mut e, b"large", &[7u8; 4096]);
+    let after = gov.budget(EngineId::Kv).allocated();
+    assert!(after >= before + 64 * 4096, "{before} -> {after}");
+}
+
+/// A table at the default capacity doubles past 192 rows and keeps every key,
+/// inline and overflow, through each migration.
+#[test]
+fn a_default_table_reads_every_key_while_it_doubles() {
+    let tuning = nodedb_types::config::tuning::KvTuning::default();
+    let mut e = KvEngine::from_tuning(1_000, &tuning);
+    let value = |i: u32| vec![(i % 251) as u8; if i.is_multiple_of(2) { 8 } else { 300 }];
+    for i in 0..1_000u32 {
+        put(&mut e, &i.to_be_bytes(), &value(i));
+        if [192, 193, 194, 220, 385, 999].contains(&i) {
+            for j in 0..=i {
+                assert_eq!(
+                    e.get(0, 1, "c", &j.to_be_bytes(), 1_000).as_deref(),
+                    Some(value(j).as_slice()),
+                    "key {j} after {i}"
+                );
+            }
+        }
+    }
+}

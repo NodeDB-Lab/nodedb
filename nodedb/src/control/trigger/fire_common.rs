@@ -14,6 +14,7 @@ use crate::control::planner::procedural::executor::core::{
 };
 use crate::control::security::catalog::trigger_types::{StoredTrigger, TriggerSecurity};
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::server::shared::ddl::DdlError;
 use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::state::SharedState;
 use crate::types::TenantId;
@@ -264,6 +265,9 @@ pub async fn fire_triggers(params: FireTriggersParams<'_>) -> FireReport {
     report
 }
 
+/// The error a failed trigger body reports: `detail` as its message, with the
+/// SQLSTATE, code, details and cause of `err`. An authorization refusal passes
+/// through unchanged, so its message names the denied resource alone.
 pub(super) fn preserve_or_wrap_trigger_error(
     detail: impl FnOnce(&crate::Error) -> String,
     err: crate::Error,
@@ -271,9 +275,14 @@ pub(super) fn preserve_or_wrap_trigger_error(
     match &err {
         crate::Error::RejectedAuthz { .. } => err,
         crate::Error::Ddl(ddl) if ddl.sqlstate == "42501" => err,
-        _ => crate::Error::BadRequest {
-            detail: detail(&err),
-        },
+        _ => {
+            let message = detail(&err);
+            let classed = match err {
+                crate::Error::Ddl(ddl) => *ddl,
+                other => DdlError::from_error(&other),
+            };
+            crate::Error::from(DdlError { message, ..classed })
+        }
     }
 }
 

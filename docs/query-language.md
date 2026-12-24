@@ -124,6 +124,8 @@ SELECT id,
 FROM employees;
 ```
 
+A SELECT-list expression can hold a window call: `ROW_NUMBER() OVER (ORDER BY id) + 1`. A window call in `WHERE`, `GROUP BY` or another window call is refused with SQLSTATE `42P20`. `QUALIFY`, a window call in `ORDER BY`, and a window call in a SELECT without `FROM` are refused with `0A000`. To sort on a window value, give the item an alias and name the alias in `ORDER BY`. To filter on one, compute it in a derived table and filter outside.
+
 ### Subqueries & CTEs
 
 ```sql
@@ -1353,7 +1355,7 @@ EXPLAIN SELECT * FROM users WHERE age > 30;
 -- ~10% of rows change, with a floor of `[tuning.maintenance]
 -- auto_analyze_min_mutations` writes (1000 by default).
 ANALYZE orders;
-ANALYZE;             -- all collections
+ANALYZE;             -- all collections; one you cannot read is skipped
 
 -- Session variables
 SET nodedb.consistency = 'eventual';

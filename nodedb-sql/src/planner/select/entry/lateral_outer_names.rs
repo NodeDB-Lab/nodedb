@@ -29,7 +29,12 @@ fn outer(qualified: &str) -> String {
 }
 
 fn top_k(sql: &str) -> LateralTopKPlan {
-    match plan_select_sql(sql) {
+    let mut plan = plan_select_sql(sql);
+    // A renamed or evaluated entry takes a tail over the lateral rows.
+    if let SqlPlan::Subquery { input, .. } = plan {
+        plan = *input;
+    }
+    match plan {
         SqlPlan::LateralTopK(top_k) => top_k,
         plan => panic!("{sql}: expected LateralTopK, got {plan:?}"),
     }

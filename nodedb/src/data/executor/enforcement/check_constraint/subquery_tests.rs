@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{CheckFacts, CheckMembershipWire};

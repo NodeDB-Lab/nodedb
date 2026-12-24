@@ -143,3 +143,38 @@ async fn wal_restart_durability() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], "durable");
 }
+
+/// Forty one-row collections fit the KV share of a 1 GiB node, and a restart
+/// replays every row. Mutation: a default of 16384 slots per table refuses an
+/// INSERT with 53200 before the 40th collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forty_one_row_collections_fit_one_gib() {
+    const MEMORY: usize = 1 << 30;
+    const STRICT_SHARE: f64 = 0.08;
+    let srv = TestServer::start_with_document_strict_budget(MEMORY, STRICT_SHARE, false).await;
+    for i in 0..40 {
+        srv.exec(&format!(
+            "CREATE COLLECTION kv_many_{i} (key TEXT PRIMARY KEY) WITH (engine='kv')"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("create kv_many_{i}: {e}"));
+        srv.exec(&format!(
+            "INSERT INTO kv_many_{i} (key, value) VALUES ('k{i}', 'v{i}')"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("insert into kv_many_{i}: {e}"));
+    }
+
+    let (srv, dir) = srv.take_dir();
+    srv.graceful_shutdown().await;
+    let (srv, _dir) =
+        TestServer::open_on_path_with_document_strict_budget(dir, MEMORY, STRICT_SHARE, false)
+            .await;
+    for i in 0..40 {
+        let rows = srv
+            .query_rows(&format!("SELECT key, value FROM kv_many_{i}"))
+            .await
+            .unwrap_or_else(|e| panic!("read kv_many_{i}: {e}"));
+        assert_eq!(rows, [[format!("k{i}"), format!("v{i}")]]);
+    }
+}

@@ -1,6 +1,7 @@
 //! Single-statement dispatch: matches a `Statement` variant to its handler.
 
 use crate::control::planner::procedural::ast::{RaiseLevel, Statement};
+use crate::control::server::shared::ddl::DdlError;
 
 use super::super::bindings::RowBindings;
 use super::super::fuel::ExecutionBudget;
@@ -72,9 +73,10 @@ impl<'a> StatementExecutor<'a> {
                     let effective = self.effective_bindings(bindings);
                     let msg = effective.substitute(&message.sql);
                     let clean_msg = msg.trim().trim_matches('\'').to_string();
-                    Err(crate::Error::BadRequest {
-                        detail: format!("raised exception: {clean_msg}"),
-                    })
+                    Err(crate::Error::from(DdlError::new(
+                        nodedb_types::error::sqlstate::RAISE_EXCEPTION,
+                        format!("raised exception: {clean_msg}"),
+                    )))
                 }
                 Statement::Raise { .. } => Ok(Flow::Continue),
                 Statement::Declare {

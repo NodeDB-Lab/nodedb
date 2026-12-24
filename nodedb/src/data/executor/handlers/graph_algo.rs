@@ -55,7 +55,7 @@ impl CoreLoop {
         if *algorithm == GraphAlgorithm::Sssp && params.source_node.is_none() {
             return self.response_error(
                 task,
-                ErrorCode::Internal {
+                ErrorCode::BadRequest {
                     detail: "SSSP requires FROM '<source_node>'".into(),
                 },
             );

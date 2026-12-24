@@ -36,6 +36,7 @@ mod text_options;
 pub(crate) mod vector_metric;
 mod where_search;
 mod where_type;
+mod window_placement;
 
 pub(crate) use cte_catalog::CteCatalog;
 pub(crate) use derived_output::rekey_join_output;

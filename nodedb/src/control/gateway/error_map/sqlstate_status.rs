@@ -43,8 +43,9 @@ fn class_status(state: &str) -> u16 {
         // Connection failure, insufficient resources, operator intervention.
         "08" | "53" | "57" => 503,
         // Cardinality violation, data exception, invalid transaction state,
-        // savepoint exception, syntax or access rule, program limit.
-        "21" | "22" | "25" | "3B" | "42" | "54" => 400,
+        // savepoint exception, syntax or access rule, program limit,
+        // procedural exception.
+        "21" | "22" | "25" | "3B" | "42" | "54" | "P0" => 400,
         // Constraint violation, dependent objects, transaction rollback,
         // object not in prerequisite state.
         "23" | "2B" | "40" | "55" => 409,

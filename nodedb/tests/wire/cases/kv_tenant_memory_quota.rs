@@ -2,7 +2,7 @@
 
 //! Per-tenant memory quota enforcement on KV collection creation and writes.
 //!
-//! - A tenant with `max_memory_bytes = 5 MiB` can create and populate only as
+//! - A tenant with `max_memory_bytes = 56 KiB` can create and populate only as
 //!   many KV hash tables as fit in its quota; subsequent new tables are refused
 //!   with SQLSTATE `53200` (backpressure) before allocating.
 //! - Another tenant is unaffected by the first tenant's exhaustion.
@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::harness::TestServer;
 
-const TENANT_A_LIMIT_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
+/// Room for two empty tables of 256 slots, not for six.
+const TENANT_A_LIMIT_BYTES: usize = 56 * 1024;
 const PURGE_WAIT: Duration = Duration::from_secs(45);
 
 fn is_backpressure_53200(err: &tokio_postgres::Error) -> bool {
@@ -85,11 +86,11 @@ async fn kv_tenant_memory_quota_isolates_tenants_and_recovers_after_purge() {
 
     assert!(
         !created_a.is_empty(),
-        "expected at least one KV collection to fit in ta's 5 MiB quota"
+        "expected at least one KV collection to fit in ta's quota"
     );
     assert!(
         rejected_a > 0,
-        "expected at least one KV collection insert to be rejected past ta's 5 MiB quota (created: {created_a:?})"
+        "expected at least one KV collection insert to be rejected past ta's quota (created: {created_a:?})"
     );
 
     // Tenant tb is unaffected by ta's quota exhaustion.

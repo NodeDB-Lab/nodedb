@@ -16,12 +16,8 @@ const TIER_SIZES: &[usize] = &[64, 128, 256, 512, 1024, 2048, 4096];
 /// Maximum slab-managed value size. Larger values use the large-object fallback.
 const MAX_SLAB_SIZE: usize = 4096;
 
-/// Initial slots per tier (grows on demand).
-const INITIAL_SLOTS_PER_TIER: usize = 64;
-
-/// Initial backing memory allocated by [`SlabAllocator::new`] across all tiers.
-pub(in crate::engine::kv) const SLAB_INITIAL_BYTES: usize =
-    (64 + 128 + 256 + 512 + 1024 + 2048 + 4096) * INITIAL_SLOTS_PER_TIER;
+/// Slots a tier takes when its first value arrives. Later growth doubles it.
+const FIRST_SLOTS_PER_TIER: usize = 64;
 
 /// A single slab tier with fixed-size slots.
 #[derive(Debug)]
@@ -39,14 +35,13 @@ struct SlabTier {
 }
 
 impl SlabTier {
-    fn new(slot_size: usize, initial_slots: usize) -> Self {
-        let buf = vec![0u8; slot_size * initial_slots];
-        let free_list: Vec<u32> = (0..initial_slots as u32).rev().collect();
+    /// A tier with no slots and no backing memory. The first value grows it.
+    fn empty(slot_size: usize) -> Self {
         Self {
             slot_size,
-            buf,
-            total_slots: initial_slots,
-            free_list,
+            buf: Vec::new(),
+            total_slots: 0,
+            free_list: Vec::new(),
             occupied: 0,
         }
     }
@@ -70,9 +65,9 @@ impl SlabTier {
         }
     }
 
-    /// Grow the tier by doubling its capacity.
+    /// Grow the tier: the first slots for an empty tier, double for any other.
     fn grow(&mut self) {
-        let new_slots = self.total_slots;
+        let new_slots = self.total_slots.max(FIRST_SLOTS_PER_TIER);
         let old_total = self.total_slots;
         self.total_slots += new_slots;
         self.buf.resize(self.total_slots * self.slot_size, 0);
@@ -139,10 +134,12 @@ pub struct SlabAllocator {
 }
 
 impl SlabAllocator {
+    /// An allocator that holds no backing memory. A tier takes memory when the
+    /// first value of its size class arrives.
     pub fn new() -> Self {
         let tiers = TIER_SIZES
             .iter()
-            .map(|&size| SlabTier::new(size, INITIAL_SLOTS_PER_TIER))
+            .map(|&size| SlabTier::empty(size))
             .collect();
         Self {
             tiers,
@@ -169,7 +166,7 @@ impl SlabAllocator {
                 Some(idx) => idx,
                 None => {
                     tier.grow();
-                    // grow() doubles capacity, guaranteeing free slots exist.
+                    // grow() adds at least one slot, so a free slot exists.
                     // If alloc still fails, it means a logic bug in grow() —
                     // fall back to large-object path rather than panicking.
                     match tier.alloc(data) {

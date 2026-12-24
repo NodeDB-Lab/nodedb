@@ -111,6 +111,12 @@ pub enum SqlError {
     #[error("aggregate functions are not allowed in {clause}")]
     AggregateInClause { clause: &'static str },
 
+    /// A window call sits where no window value exists: in WHERE, in GROUP
+    /// BY, or inside another window call. PostgreSQL rejects the same input
+    /// with SQLSTATE `42P20` (`windowing_error`).
+    #[error("{detail}")]
+    WindowingError { detail: String },
+
     /// A clause takes a value of a type it cannot use, such as a WHERE whose
     /// value is no boolean. PostgreSQL rejects the same input with SQLSTATE
     /// `42804` (`datatype_mismatch`).
@@ -458,49 +464,6 @@ pub enum SqlError {
     /// A write sets valid time or system time the wrong way.
     #[error(transparent)]
     ValidTimeWrite(#[from] crate::valid_time::ValidTimeWriteError),
-}
-
-impl From<crate::catalog::SqlCatalogError> for SqlError {
-    fn from(e: crate::catalog::SqlCatalogError) -> Self {
-        match e {
-            crate::catalog::SqlCatalogError::RetryableSchemaChanged { descriptor } => {
-                Self::RetryableSchemaChanged { descriptor }
-            }
-            crate::catalog::SqlCatalogError::CollectionDeactivated {
-                name,
-                retention_expires_at_ns,
-            } => {
-                let undrop_hint = format!("UNDROP COLLECTION {name}");
-                Self::CollectionDeactivated {
-                    name,
-                    retention_expires_at_ns,
-                    undrop_hint,
-                }
-            }
-            crate::catalog::SqlCatalogError::Unreadable { relation, detail } => {
-                Self::ObjectNotInPrerequisiteState {
-                    object: format!("relation '{relation}'"),
-                    detail: format!("relation '{relation}' could not be read: {detail}"),
-                }
-            }
-        }
-    }
-}
-
-impl From<nodedb_query::expr_parse::ExprParseError> for SqlError {
-    fn from(e: nodedb_query::expr_parse::ExprParseError) -> Self {
-        Self::Parse {
-            detail: e.to_string(),
-        }
-    }
-}
-
-impl From<sqlparser::parser::ParserError> for SqlError {
-    fn from(e: sqlparser::parser::ParserError) -> Self {
-        Self::Parse {
-            detail: e.to_string(),
-        }
-    }
 }
 
 pub type Result<T> = std::result::Result<T, SqlError>;

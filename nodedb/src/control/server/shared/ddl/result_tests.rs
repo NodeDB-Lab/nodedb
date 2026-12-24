@@ -33,6 +33,15 @@ fn statement_class_sqlstates_derive_their_code() {
     );
 }
 
+/// A raised exception is a client error, never an internal one.
+#[test]
+fn a_raised_exception_is_a_bad_request() {
+    assert_eq!(
+        code_for_sqlstate(sqlstate::RAISE_EXCEPTION),
+        ErrorCode::BAD_REQUEST
+    );
+}
+
 /// Transaction-state and dependency SQLSTATEs derive a code whose numeric
 /// rendering keeps their class.
 #[test]

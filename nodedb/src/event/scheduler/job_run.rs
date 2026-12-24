@@ -66,9 +66,7 @@ pub(super) async fn execute_job(
         .await
     {
         Ok(()) => {}
-        Err(first_err @ (crate::Error::RejectedAuthz { .. } | crate::Error::BadRequest { .. })) => {
-            return Err(first_err);
-        }
+        Err(first_err) if repeats_on_retry(&first_err) => return Err(first_err),
         Err(first_err) => {
             tracing::warn!(
                 schedule = %sched.name,
@@ -92,6 +90,16 @@ pub(super) async fn execute_job(
     }
 
     Ok(start.elapsed().as_millis() as u64)
+}
+
+/// Whether a second attempt of the body meets the same error: a refused
+/// authorization, a malformed statement, or a `RAISE EXCEPTION`.
+fn repeats_on_retry(error: &crate::Error) -> bool {
+    match error {
+        crate::Error::RejectedAuthz { .. } | crate::Error::BadRequest { .. } => true,
+        crate::Error::Ddl(ddl) => ddl.sqlstate == nodedb_types::error::sqlstate::RAISE_EXCEPTION,
+        _ => false,
+    }
 }
 
 /// Resolve the schedule owner's live identity from `state.credentials`.
