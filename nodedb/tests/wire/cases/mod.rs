@@ -298,6 +298,7 @@ mod kv_transfer_same_key;
 mod kv_update_bare_value_455;
 mod kv_vector_fts_fusion;
 mod kv_write_preserves_ttl;
+mod kv_write_preserves_ttl_restart;
 mod kv_write_row_level_security;
 mod kv_write_row_level_security_atomics;
 mod last_value_snapshot;

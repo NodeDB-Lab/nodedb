@@ -115,27 +115,22 @@ impl CoreLoop {
         self.stage_put(ctx, bytes)
     }
 
-    /// Stage `bytes` on `ctx`, installing `carried_expiry` when `Some` and
-    /// otherwise preserving any prior staged or live base TTL on `ctx`.
+    /// Stage `bytes` on `ctx` with the expiry of the row they come from: a
+    /// permanent row clears any staged or live TTL on `ctx`.
     pub(super) fn stage_put_with_carried_expiry(
         &mut self,
         ctx: &StageCtx<'_>,
-        key: &[u8],
         carried_expiry: Option<u64>,
         bytes: Vec<u8>,
     ) -> crate::Result<()> {
-        match carried_expiry {
-            Some(expire_at_ms) => {
-                self.txn_overlay_mut(ctx.txn_id).set_ttl(
-                    ctx.coll_key.clone(),
-                    ctx.surrogate.0,
-                    &ctx.document_id,
-                    StagedTtl::ExpireAt(expire_at_ms),
-                )?;
-                self.stage_put(ctx, bytes)
-            }
-            None => self.stage_put_preserving_ttl(ctx, key, bytes),
-        }
+        let ttl = carried_expiry.map_or(StagedTtl::Persist, StagedTtl::ExpireAt);
+        self.txn_overlay_mut(ctx.txn_id).set_ttl(
+            ctx.coll_key.clone(),
+            ctx.surrogate.0,
+            &ctx.document_id,
+            ttl,
+        )?;
+        self.stage_put(ctx, bytes)
     }
 
     /// The live absolute expiry instant of `key` under BASE ∪ OVERLAY at the

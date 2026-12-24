@@ -51,7 +51,9 @@ UPSERT INTO sessions { key: 'sess_abc123', user_id: 'alice', role: 'admin', ttl:
 
 -- TTL preservation rule:
 -- UPDATE, INSERT ... ON CONFLICT DO UPDATE, UPSERT without a ttl (or ttl: NULL),
--- RESP HSET, TRANSFER, and TRANSFER_ITEM keep a live row's expiry.
+-- RESP HSET, and TRANSFER keep a live row's expiry.
+-- TRANSFER_ITEM gives the destination the moved item's expiry. A permanent
+-- item gives a permanent destination.
 -- Supplying a positive ttl sets it. Supplying ttl: 0 clears it (equivalent to PERSIST).
 -- RESP SET and MSET without EX/PX clear an existing TTL.
 
