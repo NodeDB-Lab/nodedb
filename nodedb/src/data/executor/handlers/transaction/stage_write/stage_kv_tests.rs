@@ -150,8 +150,7 @@ fn staged_put_ttl_is_visible_to_a_same_transaction_read() {
     // `execute_kv_get`, not a hand-rolled predicate.
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
-    // Set expiry far in the past so it's already behind wall-clock,
-    // proving the TTL was recorded without sleeping past a real TTL.
+    // The epoch instant stands in for the clock, so no sleep passes a real TTL.
     core.epoch_system_ms = Some(1_000);
 
     let txn_id = TxnId::new(1);
@@ -188,14 +187,25 @@ fn staged_put_ttl_is_visible_to_a_same_transaction_read() {
             system_time: nodedb_types::SystemTimeScope::Current,
         },
     );
+    assert_eq!(resp.status, Status::Ok, "the staged row is live at 1000");
+
+    core.epoch_system_ms = Some(10_000);
+    let resp = core.execute_kv_get(
+        &read_task,
+        KvGetParams {
+            did: DatabaseId::DEFAULT.as_u64(),
+            tid: 1,
+            collection: "cache",
+            key: b"k1",
+            rls_filters: &[],
+            surrogate_ceiling: None,
+            system_time: nodedb_types::SystemTimeScope::Current,
+        },
+    );
     assert_eq!(resp.status, Status::NotFound);
     assert!(
         resp.payload.is_empty(),
-        "the row's staged TTL (expiry far in the past relative to \
-         wall-clock `current_ms()`) must make it read as absent in the \
-         SAME transaction that staged the Put -- before the fix, no \
-         StagedTtl was ever recorded, so this read would incorrectly \
-         return the staged value forever"
+        "a staged TTL past the read instant makes the row read as absent"
     );
 }
 

@@ -73,7 +73,7 @@ impl<'a> StageCtx<'a> {
     }
 
     /// Mark the write as a KV value staged under its raw key.
-    pub(in crate::data::executor) fn as_kv_row(mut self) -> Self {
+    pub(in crate::data::executor) fn into_kv_row(mut self) -> Self {
         self.kv_row = true;
         self
     }

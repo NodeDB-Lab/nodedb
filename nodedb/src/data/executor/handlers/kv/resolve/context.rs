@@ -127,6 +127,7 @@ pub(super) fn rewrite_mutation(
         ttl_ms: rewrite.ttl_ms,
         expire_at_ms: rewrite.expire_at_ms,
         precondition: rewrite.precondition,
+        expected_expire_at_ms: None,
     })
 }
 

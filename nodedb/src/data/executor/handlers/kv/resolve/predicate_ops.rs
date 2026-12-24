@@ -14,6 +14,10 @@ use crate::data::executor::response_codec;
 use nodedb_physical::physical_plan::{DeclaredColumn, KvResolveOutcome, UpdateValue};
 use nodedb_types::DatabaseId;
 
+/// One matched row of a predicate update: key, stored body, new body, and the
+/// absolute expiry the row keeps.
+type MatchedRewrite = (Vec<u8>, Vec<u8>, Vec<u8>, u64);
+
 impl CoreLoop {
     /// Resolve a predicate `UPDATE`. Each matched row's stored body becomes
     /// its mutation's `precondition`, so a moved-past resolution applies nothing.
@@ -37,7 +41,7 @@ impl CoreLoop {
         let crs = self.crs_context();
         let matched = self.kv_predicate_matches(did, tid, collection, filters, now_ms)?;
 
-        let mut writes: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, u64)> = Vec::with_capacity(matched.len());
+        let mut writes: Vec<MatchedRewrite> = Vec::with_capacity(matched.len());
         for (key, body) in matched {
             self.admit_kv_image(rls_write_check, &body, &key, did, tid, collection)?;
             let computed = merge_field_updates(
@@ -88,6 +92,7 @@ impl CoreLoop {
                         precondition: body,
                     },
                 )
+                .map(|mutation| mutation.expecting_expiry(Some(expire_at_ms)))
             })
             .collect::<Result<Vec<_>, ErrorCode>>()?;
         Ok(KvResolveOutcome {

@@ -80,8 +80,9 @@ async fn binding_waits_for_an_open_transaction_that_wrote_the_source() {
         )
         .await
         .expect("create source");
+    let secret = format!("race-{}-{}", std::process::id(), "Pw1!");
     server
-        .exec("CREATE USER ms_race_w PASSWORD 'race-Pw-1!'")
+        .exec(&format!("CREATE USER ms_race_w PASSWORD '{secret}'"))
         .await
         .expect("create user");
     server
@@ -89,7 +90,7 @@ async fn binding_waits_for_an_open_transaction_that_wrote_the_source() {
         .await
         .expect("grant role");
     let (writer, _writer_task) = server
-        .connect_as("ms_race_w", "race-Pw-1!")
+        .connect_as("ms_race_w", &secret)
         .await
         .expect("second connection");
     writer.simple_query("BEGIN").await.expect("begin");

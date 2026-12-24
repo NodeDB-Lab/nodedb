@@ -111,6 +111,17 @@ impl CoreLoop {
         let crs = self.crs_context();
         let mut affected = 0usize;
         for row in matched {
+            // The write policy judges the row the update replaces first.
+            if let Err(e) = self.stage_admit_kv_write(
+                rls_write_check,
+                &row.body,
+                &row.doc_id,
+                did.as_u64(),
+                tid,
+                collection,
+            ) {
+                return self.response_error(task, e);
+            }
             let computed = match merge_field_updates(
                 collection,
                 &row.key,

@@ -251,3 +251,71 @@ fn replay_merges_onto_a_row_live_at_the_write_instant() {
     assert_eq!(row["hp"], 10);
     assert_eq!(row["mana"], 5);
 }
+
+/// A record with no TTL and the permanent expiry `0` merges at its own
+/// instant. Wrong value: `hp = 10, mana = 5`, the merge onto a row that had
+/// expired. Mutation that turns it red: derive the instant as `0 - 0`.
+#[test]
+fn replay_of_a_zero_ttl_record_does_not_merge_onto_an_expired_row() {
+    use crate::control::server::wal_dispatch_kv::encode::{
+        KvInsertOnConflictRecord, encode_kv_insert_on_conflict_update,
+    };
+
+    let did = DatabaseId::DEFAULT.as_u64();
+    let updates = vec![(
+        "mana".to_string(),
+        UpdateValue::Literal(
+            nodedb_types::value_to_msgpack(&Value::Integer(5)).expect("encode literal"),
+        ),
+    )];
+    let excluded = obj_bytes(&[("hp", 1)]);
+    let record = encode_kv_insert_on_conflict_update(KvInsertOnConflictRecord {
+        collection: "players",
+        key: b"p1",
+        value: &excluded,
+        ttl_ms: 0,
+        updates: &updates,
+        expire_at_ms: Some(0),
+        surrogate: 1,
+        declared: &[],
+    })
+    .expect("encode record");
+    let dir = tempfile::tempdir().expect("wal tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+    wal.appender(crate::wal::manager::NO_APPLY_KEY)
+        .with_event_source(crate::event::EventSource::User)
+        .append_put(
+            TenantId::new(TID),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &record,
+        )
+        .expect("append record");
+    wal.sync().expect("wal sync");
+    let records = wal.replay().expect("wal replay read");
+
+    let mut h = make_core();
+    h.core
+        .kv_engine
+        .put(crate::engine::kv::KvPutParams {
+            database_id: did,
+            tenant_id: TID,
+            collection: "players",
+            key: b"p1",
+            value: &obj_bytes(&[("hp", 10)]),
+            ttl_ms: 1_000,
+            now_ms: 1_000,
+            surrogate: Surrogate::new(1),
+        })
+        .expect("seed row");
+    h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+
+    let stored = h
+        .core
+        .kv_engine
+        .get(did, TID, "players", b"p1", 1_999)
+        .expect("row stored");
+    let row = nodedb_types::json_from_msgpack(&stored).expect("decode row");
+    assert_eq!(row["hp"], 1);
+    assert!(row.get("mana").is_none());
+}

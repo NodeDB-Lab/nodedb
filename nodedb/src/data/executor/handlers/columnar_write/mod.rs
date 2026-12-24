@@ -33,8 +33,8 @@ pub(in crate::data::executor) use geometry_remove::{
 pub(in crate::data::executor) use insert::ColumnarInsertParams;
 pub(in crate::data::executor) use restore_ingest::keep_fresh_system_stamp;
 pub(in crate::data::executor) use schema::{
-    coerce_columnar_row, ndb_field_to_value, render_system_ms, row_values_to_object,
-    row_values_to_user_object,
+    coerce_columnar_row, ndb_field_to_value, row_values_to_object, row_values_to_user_object,
+    user_cell,
 };
 pub(in crate::data::executor) use search_index::{ColumnarSearchRow, ColumnarSearchTarget};
 pub(in crate::data::executor) use search_remove::{

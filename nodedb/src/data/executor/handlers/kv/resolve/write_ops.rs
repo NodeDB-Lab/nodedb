@@ -92,6 +92,10 @@ impl CoreLoop {
         let expire_at_ms =
             self.kv_engine
                 .resolve_key_write_expiry(did, tid, collection, key, now_ms, expiry_rule);
+        // A preserved expiry must still be the stored one at apply.
+        let expected_expiry = (existing_bytes.is_some()
+            && matches!(expiry_rule, crate::engine::kv::KvWriteExpiry::Preserve))
+        .then_some(expire_at_ms);
         Ok(one(
             put_mutation(
                 DatabaseId::new(did),
@@ -104,7 +108,8 @@ impl CoreLoop {
                     surrogate,
                     precondition: existing_bytes,
                 },
-            )?,
+            )?
+            .expecting_expiry(expected_expiry),
             response_payload,
         ))
     }
@@ -294,6 +299,10 @@ impl CoreLoop {
                 &serde_json::json!({ "affected": 1, "fields_added": computed.fields_added }),
             )?,
         };
+        // A field update keeps the expiry, which must still be the stored one
+        // at apply.
+        let expire_at_ms = self.kv_resolve_preserved_expiry(did, tid, collection, key, now_ms);
+        let expected_expiry = current.is_some().then_some(expire_at_ms);
         Ok(one(
             put_mutation(
                 DatabaseId::new(did),
@@ -302,12 +311,12 @@ impl CoreLoop {
                     key,
                     value: computed.new_value,
                     ttl_ms: 0,
-                    expire_at_ms: self
-                        .kv_resolve_preserved_expiry(did, tid, collection, key, now_ms),
+                    expire_at_ms,
                     surrogate,
                     precondition: current,
                 },
-            )?,
+            )?
+            .expecting_expiry(expected_expiry),
             response_payload,
         ))
     }

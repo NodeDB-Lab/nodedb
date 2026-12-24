@@ -413,6 +413,7 @@ pub(super) fn resolved_write(
                     ttl_ms,
                     expire_at_ms,
                     precondition,
+                    expected_expire_at_ms,
                 } => W::Rewrite {
                     collection: collection.as_str().to_owned(),
                     key: key.clone(),
@@ -420,6 +421,7 @@ pub(super) fn resolved_write(
                     ttl_ms: *ttl_ms,
                     expire_at_ms: *expire_at_ms,
                     precondition: precondition.clone(),
+                    expected_expire_at_ms: *expected_expire_at_ms,
                 },
                 M::Delete {
                     collection,

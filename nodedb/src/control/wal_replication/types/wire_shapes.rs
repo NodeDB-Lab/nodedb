@@ -182,6 +182,8 @@ pub enum KvResolvedMutationWire {
         /// See `Put::expire_at_ms`.
         expire_at_ms: u64,
         precondition: Vec<u8>,
+        /// See `KvResolvedMutation::Put::expected_expire_at_ms`.
+        expected_expire_at_ms: Option<u64>,
     },
     Delete {
         collection: String,

@@ -7,7 +7,8 @@
 //! through [`KvWriteExpiry`] and [`KvEngine::resolve_write_expiry`].
 
 use super::engine::KvEngine;
-use super::entry::{EntryMeta, NO_EXPIRY};
+use super::entry::NO_EXPIRY;
+use super::hash_table::EntryMeta;
 
 /// How a KV write updates a key's expiry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +157,7 @@ mod tests {
 
     #[test]
     fn put_with_expiry_preserve_keeps_live_ttl_and_drops_expired_ttl() {
-        let mut kv = KvEngine::new();
+        let mut kv = KvEngine::new(0, 16, 0.75, 4, 64, 1000, 1024);
         let params = |value: &'static [u8], now_ms: u64| KvPutParams {
             database_id: 1,
             tenant_id: 1,

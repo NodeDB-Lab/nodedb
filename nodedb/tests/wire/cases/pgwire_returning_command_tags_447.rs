@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Regression guard for NodeDB-Lab/nodedb#447: pgwire simple-query
+//! Regression guard: pgwire simple-query
 //! `RETURNING` statements must emit the DML command tag (`INSERT 0 <n>`,
 //! `UPDATE <n>`, `DELETE <n>`, `UPSERT <n>`) and never emit a trailing `OK`
 //! tag from derived side-effect tasks (such as `MATERIALIZED_SUM` balance

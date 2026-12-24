@@ -17,8 +17,7 @@ use super::encode::{
 use super::expiry::{checked_expire_at, resolve_batch_expiry, resolve_expiry};
 
 /// Outcome of [`wal_append_kv_op`]: the allocated WAL LSN and, for a TTL-bearing
-/// write, the wall-clock instant resolved. `resolved_now_ms` must be the one
-/// value the WAL record and the live apply both use — resolving independently risks a crash shifting a TTL's expiry.
+/// write, the resolved instant: the WAL record and the live apply use this one value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvAppendOutcome {
     /// WAL LSN allocated for this write, or `None` for read-only / non-WAL ops.

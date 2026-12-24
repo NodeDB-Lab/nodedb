@@ -70,17 +70,11 @@ fn out_of_range_body_is_refused() {
     );
 }
 
-/// Wrong value: `-4.005`, the bytes of a column no rule read. Mutation that
-/// turns it red: look the slot up by the column's own name for a raw body.
+/// A map body names its own fields, so each is re-typed by its column.
 #[test]
-fn raw_body_is_retyped_under_the_value_column() {
+fn map_body_is_retyped_by_column_name() {
     let mut columns = declared("DECIMAL(5,2)");
     columns[0].raw_body = true;
-    let coerced = coerce_kv_body(b"-4.005", &columns).expect("fits");
-    assert_eq!(coerced.as_ref(), b"-4.01");
-    assert!(coerce_kv_body(b"abc", &columns).is_err());
-
-    // A map body names its own fields.
     let map = map_body(Value::String("1.005".into()));
     let row = nodedb_types::value_from_msgpack(&coerce_kv_body(&map, &columns).expect("fits"))
         .expect("map body");

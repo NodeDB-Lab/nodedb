@@ -102,7 +102,11 @@ fn qualified_column_name(table: Option<&str>, name: &str) -> String {
 
 /// True when `target_alias` appears more than once as an emitted row key
 /// across `proj` (e.g. `a AS x, b AS x`, or `x, a AS x`).
-fn collides_output_alias(proj: &[Projection], target_alias: &str, qualified: bool) -> bool {
+pub(in crate::control::planner::sql_plan_convert) fn collides_output_alias(
+    proj: &[Projection],
+    target_alias: &str,
+    qualified: bool,
+) -> bool {
     let matches = proj
         .iter()
         .filter(|item| match item {

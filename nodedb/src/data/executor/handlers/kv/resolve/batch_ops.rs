@@ -22,10 +22,7 @@ use crate::data::executor::handlers::kv::batch_put::stored_rows;
 use crate::data::executor::handlers::kv::rls::admit_kv_batch_rows;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::{
-    KvEngine, KvWriteExpiry,
-    entry::{EntryMeta, NO_EXPIRY},
-};
+use crate::engine::kv::{KvEngine, KvWriteExpiry, entry::NO_EXPIRY, hash_table::EntryMeta};
 
 /// A `KvOp::BatchPut` to resolve.
 pub(super) struct ResolveKvBatch<'a> {
@@ -190,6 +187,9 @@ impl CoreLoop {
         let mut slot_of: HashMap<&[u8], usize> = HashMap::with_capacity(rows.len());
         let mut latest_expiry: HashMap<&[u8], u64> = HashMap::with_capacity(rows.len());
         let mut mutations: Vec<KvResolvedMutation> = Vec::with_capacity(rows.len());
+        // The stored expiry a key must still hold at apply, decided by its
+        // first row: only a preserved expiry depends on the stored one.
+        let mut expected_of: HashMap<&[u8], Option<u64>> = HashMap::with_capacity(rows.len());
         for row in &rows {
             let entry_ttl_ms =
                 nodedb_physical::physical_plan::KvOp::batch_entry_ttl_ms(entry_ttls_ms, row.index);
@@ -211,6 +211,11 @@ impl CoreLoop {
                 expire_at_ms: prior_expiry,
             });
             let expire_at_ms = KvEngine::resolve_write_expiry(prior_meta.as_ref(), now_ms, rule);
+            let expected_expiry = *expected_of.entry(row.key).or_insert_with(|| {
+                let preserves = matches!(rule, KvWriteExpiry::Preserve)
+                    && stored_before.get(row.key).is_some_and(Option::is_some);
+                preserves.then_some(prior_expiry)
+            });
             latest_expiry.insert(row.key, expire_at_ms);
             let ttl_ms = match intent {
                 KvBatchIntent::CarryAbsoluteExpiry => u64::from(entry_ttl_ms > 0),
@@ -238,7 +243,8 @@ impl CoreLoop {
                     surrogate,
                     precondition,
                 },
-            )?;
+            )?
+            .expecting_expiry(expected_expiry);
             match slot_of.get(row.key) {
                 Some(&slot) => {
                     if let Some(earlier) = mutations.get_mut(slot) {

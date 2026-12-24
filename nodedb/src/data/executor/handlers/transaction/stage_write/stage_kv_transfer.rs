@@ -196,6 +196,13 @@ impl CoreLoop {
                 Err(e) => self.response_error(ctx.task, e),
             };
         }
+        // The write policy judges the row the update replaces, as autocommit
+        // does, before it judges the new one.
+        if let Some(existing) = current.as_deref()
+            && let Err(e) = self.stage_admit_kv_image(ctx, existing, rls_write_check)
+        {
+            return self.response_error(ctx.task, e);
+        }
         let crs = self.crs_context();
         let computed = match merge_field_updates(
             ctx.collection,

@@ -291,18 +291,6 @@ impl CoreLoop {
         }
         let src_target = KvSearchTarget::new(p.database_id, p.tenant_id, p.source_collection);
         let src_surrogate = self.kv_key_surrogate_for_search(src_target, p.item_key);
-        let source_expiry = self.kv_engine.live_expiry_at(
-            p.database_id,
-            p.tenant_id,
-            p.source_collection,
-            p.item_key,
-            p.now_ms,
-        );
-        let dest_expiry_rule = if source_expiry != crate::engine::kv::entry::NO_EXPIRY {
-            crate::engine::kv::KvWriteExpiry::Absolute(source_expiry)
-        } else {
-            crate::engine::kv::KvWriteExpiry::Clear
-        };
         self.kv_engine.delete(
             p.database_id,
             p.tenant_id,

@@ -5,6 +5,7 @@ mod clock;
 mod counter_refit;
 pub mod engine;
 pub mod engine_atomic;
+mod engine_expiry;
 mod engine_helpers;
 mod engine_index;
 pub mod engine_sorted;

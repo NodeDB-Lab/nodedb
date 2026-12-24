@@ -23,6 +23,7 @@ use tracing::warn;
 
 use super::core_loop::CoreLoop;
 use super::handlers::kv::conflict_merge::merge_kv_conflict_body;
+use super::wal_replay_kv_incr::recorded_write_ms;
 use crate::data::executor::core_loop::write_note::KeyRepr;
 use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use nodedb_physical::physical_plan::{DeclaredColumn, UpdateValue};
@@ -124,8 +125,8 @@ impl CoreLoop {
             surrogate,
             declared,
         } = f;
-        // A record with a recorded expiry merges at the live write's instant.
-        let now_ms = expire_at_ms.map_or(now_ms, |at| at.saturating_sub(ttl_ms));
+        // A record that set a TTL merges at the live write's instant.
+        let now_ms = recorded_write_ms(ttl_ms, expire_at_ms, now_ms);
         let existing_bytes = self
             .kv_engine
             .get(database_id, tenant_id, collection, key, now_ms);

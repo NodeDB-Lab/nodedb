@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Regression guard for NodeDB-Lab/nodedb#448: pgwire extended-query `Parse`
+//! Regression guard: pgwire extended-query `Parse`
 //! must reject multi-statement SQL with SQLSTATE `42601` (`cannot insert
 //! multiple commands into a prepared statement`) before planning or dispatching
 //! any command.
