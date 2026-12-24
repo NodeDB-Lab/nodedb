@@ -24,4 +24,5 @@ pub(crate) use dispatch::{
     dispatch_on_this_node_traced,
 };
 pub(crate) use document::{SourceRow, clone_scope, read_source_row, scan_source_page};
+pub(in crate::control) use kv::parse_materialize_scan_payload;
 pub(crate) use kv::{SourceKey, read_source_key};

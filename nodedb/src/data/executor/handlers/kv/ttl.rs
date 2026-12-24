@@ -11,7 +11,6 @@ use crate::data::executor::handlers::transaction::overlay::{Staged, StagedTtl};
 use crate::data::executor::handlers::transaction::stage_write::kv_row_identity;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 use crate::types::TenantId;
 
 /// The row a TTL mutation targets, plus the policy that decides it.
@@ -118,16 +117,12 @@ impl CoreLoop {
             ..
         } = target;
         debug!(core = self.core_id, %collection, "kv persist");
-        // Unlike `execute_kv_expire`, PERSIST clears a key's TTL outright and
-        // resolves no instant — `KvEngine::persist` takes no `now_ms` at all,
-        // so there is no clock to source from `task` here. The policy check
-        // still needs one to skip already-expired rows, and reads the same
-        // wall clock the engine's own expiry evaluation would.
-        if let Err(e) = self.admit_kv_ttl_target(&target, current_ms()) {
+        let now_ms = self.kv_ttl_now_ms(task);
+        if let Err(e) = self.admit_kv_ttl_target(&target, now_ms) {
             return self.response_error(task, e);
         }
 
-        if self.kv_engine.persist(did, tid, collection, key) {
+        if self.kv_engine.persist(did, tid, collection, key, now_ms) {
             if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
                 return self.response_error(task, e);
             }
@@ -170,7 +165,7 @@ impl CoreLoop {
         key: &[u8],
     ) -> Response {
         debug!(core = self.core_id, %collection, "kv get_ttl");
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
 
         // Read-your-own-writes: an in-transaction GET_TTL consults this
         // transaction's staging overlay -- both the staged VALUE (for

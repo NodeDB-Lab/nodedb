@@ -33,6 +33,7 @@ fn put(key: &[u8], expire_at_ms: u64, surrogate: u32) -> KvResolvedMutation {
         expire_at_ms,
         surrogate: Surrogate::new(surrogate),
         precondition: None,
+        expected_expire_at_ms: None,
     }
 }
 

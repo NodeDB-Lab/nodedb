@@ -148,29 +148,24 @@ pub(in crate::data::executor) fn admit_kv_batch_rows(
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<()> {
     require_kv_injected(rls_write_check, collection)?;
-    let merge_check = match intent {
+    // `check_prior` is set for an intent that replaces a stored row, which the
+    // policy then decides beside the new one.
+    let (merge_check, check_prior) = match intent {
         nodedb_physical::physical_plan::KvBatchIntent::Merge {
             rls_write_check: merge_check,
             ..
         } => {
             require_kv_injected(merge_check, collection)?;
-            Some(merge_check)
+            (Some(merge_check), true)
         }
         nodedb_physical::physical_plan::KvBatchIntent::Put
         | nodedb_physical::physical_plan::KvBatchIntent::Upsert
         | nodedb_physical::physical_plan::KvBatchIntent::UpsertPreserve { .. }
-        | nodedb_physical::physical_plan::KvBatchIntent::Insert
-        | nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent
-        | nodedb_physical::physical_plan::KvBatchIntent::UpdateIfPresent => None,
+        | nodedb_physical::physical_plan::KvBatchIntent::UpdateIfPresent
+        | nodedb_physical::physical_plan::KvBatchIntent::CarryAbsoluteExpiry => (None, true),
+        nodedb_physical::physical_plan::KvBatchIntent::Insert
+        | nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent => (None, false),
     };
-    let check_prior = matches!(
-        intent,
-        nodedb_physical::physical_plan::KvBatchIntent::Put
-            | nodedb_physical::physical_plan::KvBatchIntent::Upsert
-            | nodedb_physical::physical_plan::KvBatchIntent::UpsertPreserve { .. }
-            | nodedb_physical::physical_plan::KvBatchIntent::UpdateIfPresent
-            | nodedb_physical::physical_plan::KvBatchIntent::Merge { .. }
-    );
     for row in rows {
         if check_prior && let Some(prior) = row.prior.as_deref() {
             admit_named_kv_row(rls_write_check, raw, prior, row.key, tid, collection, crs)?;

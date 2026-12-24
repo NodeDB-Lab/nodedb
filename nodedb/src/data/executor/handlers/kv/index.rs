@@ -8,7 +8,6 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 
 /// Parameters for registering a KV secondary index.
 pub(in crate::data::executor) struct KvRegisterIndexParams<'a> {
@@ -35,7 +34,9 @@ impl CoreLoop {
             backfill,
         } = params;
         debug!(core = self.core_id, %collection, %field, "kv register index");
-        let now_ms = current_ms();
+        // A replicated write: every replica backfills at the instant the
+        // record carries.
+        let now_ms = self.kv_ttl_now_ms(task);
         let backfilled =
             match self
                 .kv_engine

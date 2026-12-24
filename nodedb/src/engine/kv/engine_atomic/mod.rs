@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+#[cfg(test)]
+mod expired_overwrite_tests;
 pub mod ops;
 #[cfg(test)]
 mod tests;

@@ -4,6 +4,7 @@ use super::*;
 use crate::bridge::envelope::Status;
 use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
 use crate::data::executor::handlers::kv::atomic::KvAtomicCtx;
+use crate::engine::kv::current_ms;
 
 fn text(len: usize) -> Vec<u8> {
     nodedb_types::value_to_msgpack(&Value::String("x".repeat(len))).expect("encode")

@@ -11,7 +11,7 @@
 
 use nodedb_types::Surrogate;
 
-use super::super::entry::KvEntry;
+use super::super::entry::{KvEntry, NO_EXPIRY};
 use super::super::hash_helpers::{extract_value_from, free_value_from, hash_key, store_value_in};
 use super::types::KvHashTable;
 
@@ -51,6 +51,7 @@ impl KvHashTable {
                 sys_from: prior.sys_from,
             };
             self.entry_bytes += entry.mem_size();
+            self.adjust_ttl_count(NO_EXPIRY, prior.expire_at_ms);
             Self::robin_hood_insert(&mut self.slots, entry);
             self.len += 1;
             self.maybe_start_rehash();
@@ -75,6 +76,7 @@ impl KvHashTable {
         self.surrogate_to_key.remove(&entry.surrogate.0);
         self.len -= 1;
         self.entry_bytes = self.entry_bytes.saturating_sub(entry.mem_size());
+        self.adjust_ttl_count(entry.expire_at_ms, NO_EXPIRY);
         Some(value)
     }
 }

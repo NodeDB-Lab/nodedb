@@ -51,7 +51,9 @@ impl CoreLoop {
             return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         let now_ms = self.kv_ttl_now_ms(task);
-        let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
+        let (current, live_expiry): (Option<Vec<u8>>, Option<u64>) = self
+            .kv_resolve_row(did, tid, collection, key, now_ms)
+            .unzip();
         let ttl_ms = ttl_mode.effective_ttl_ms(ttl_ms, current.is_none());
         let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
         let (new_value, computed) =
@@ -63,10 +65,12 @@ impl CoreLoop {
         self.admit_kv_image(rls_write_check, &new_bytes, key, did, tid, collection)?;
         self.check_kv_constraints(did, tid, collection, &new_bytes, key)?;
 
-        let expire_at_ms = if ttl_ms > 0 {
-            expiry_from_ttl(ttl_ms, now_ms)
+        // An armed TTL replaces the expiry. A preserved one must still be the
+        // stored one at apply.
+        let (expire_at_ms, expected_expiry) = if ttl_ms > 0 {
+            (expiry_from_ttl(ttl_ms, now_ms), None)
         } else {
-            self.kv_resolve_preserved_expiry(did, tid, collection, key, now_ms)
+            (live_expiry.unwrap_or(0), live_expiry)
         };
         let response_payload =
             response_codec::encode_json_as_msgpack(&serde_json::json!({ "value": new_value }))?;
@@ -82,7 +86,8 @@ impl CoreLoop {
                     surrogate,
                     precondition: current,
                 },
-            )?,
+            )?
+            .expecting_expiry(expected_expiry),
             response_payload,
         ))
     }
@@ -109,7 +114,9 @@ impl CoreLoop {
             return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         let now_ms = self.kv_read_now_ms();
-        let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
+        let (current, live_expiry): (Option<Vec<u8>>, Option<u64>) = self
+            .kv_resolve_row(did, tid, collection, key, now_ms)
+            .unzip();
         let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
         let (computed_value, computed) =
             compute::incr_float_with_pk(current.as_deref(), delta, shape, pk_column.as_deref())
@@ -136,12 +143,12 @@ impl CoreLoop {
                     key,
                     value: new_bytes,
                     ttl_ms: 0,
-                    expire_at_ms: self
-                        .kv_resolve_preserved_expiry(did, tid, collection, key, now_ms),
+                    expire_at_ms: live_expiry.unwrap_or(0),
                     surrogate,
                     precondition: current,
                 },
-            )?,
+            )?
+            .expecting_expiry(live_expiry),
             response_payload,
         ))
     }
@@ -169,7 +176,9 @@ impl CoreLoop {
             return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         let now_ms = self.kv_read_now_ms();
-        let current = self.kv_resolve_read(did, tid, collection, key, now_ms);
+        let (current, live_expiry): (Option<Vec<u8>>, Option<u64>) = self
+            .kv_resolve_row(did, tid, collection, key, now_ms)
+            .unzip();
         let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
         let (matches, computed) = compute::cas_with_pk(
             current.as_deref(),
@@ -209,12 +218,12 @@ impl CoreLoop {
                     key,
                     value: write_bytes,
                     ttl_ms: 0,
-                    expire_at_ms: self
-                        .kv_resolve_preserved_expiry(did, tid, collection, key, now_ms),
+                    expire_at_ms: live_expiry.unwrap_or(0),
                     surrogate,
                     precondition: current,
                 },
-            )?,
+            )?
+            .expecting_expiry(live_expiry),
             response_payload,
         ))
     }
@@ -241,7 +250,9 @@ impl CoreLoop {
             return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
         let now_ms = self.kv_read_now_ms();
-        let old = self.kv_resolve_read(did, tid, collection, key, now_ms);
+        let (old, live_expiry): (Option<Vec<u8>>, Option<u64>) = self
+            .kv_resolve_row(did, tid, collection, key, now_ms)
+            .unzip();
         let pk_column = self.kv_row_shape_of(did, tid, collection).declared_pk;
         let computed = compute::getset_with_pk(old.as_deref(), new_value, pk_column.as_deref())
             .map_err(|e| atomic_error_code(e.into(), collection))?;
@@ -273,12 +284,12 @@ impl CoreLoop {
                     key,
                     value: write_bytes,
                     ttl_ms: 0,
-                    expire_at_ms: self
-                        .kv_resolve_preserved_expiry(did, tid, collection, key, now_ms),
+                    expire_at_ms: live_expiry.unwrap_or(0),
                     surrogate,
                     precondition: old,
                 },
-            )?,
+            )?
+            .expecting_expiry(live_expiry),
             response_payload,
         ))
     }

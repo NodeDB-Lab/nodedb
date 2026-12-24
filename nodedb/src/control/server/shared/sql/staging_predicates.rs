@@ -181,7 +181,9 @@ fn kv_write_shape(op: &KvOp) -> Option<StagedWriteShape> {
         // sibling and like the autocommit `describe_plan` arm.
         KvOp::Put { .. }
         | KvOp::BatchPut {
-            intent: KvBatchIntent::Upsert | KvBatchIntent::UpsertPreserve { .. },
+            intent: KvBatchIntent::Upsert
+                | KvBatchIntent::UpsertPreserve { .. }
+                | KvBatchIntent::CarryAbsoluteExpiry,
             ..
         } => Some(StagedWriteShape::Upsert),
         KvOp::Insert { .. }

@@ -101,7 +101,11 @@ impl CoreLoop {
             let staged = self
                 .kv_stage_ctx_resolved(task, tid, txn_id, collection, row.key, planner_surrogate)
                 .and_then(|ctx| {
-                    self.stage_kv_write_ttl(&ctx, row.key, entry_ttl_ms, zero_ttl)?;
+                    if matches!(intent, KvBatchIntent::CarryAbsoluteExpiry) {
+                        self.stage_kv_absolute_expiry(&ctx, entry_ttl_ms)?;
+                    } else {
+                        self.stage_kv_write_ttl(&ctx, row.key, entry_ttl_ms, zero_ttl)?;
+                    }
                     self.stage_put(&ctx, row.stored.to_vec())
                 });
             if let Err(e) = staged {
@@ -117,7 +121,8 @@ impl CoreLoop {
             | KvBatchIntent::Upsert
             | KvBatchIntent::UpsertPreserve { .. }
             | KvBatchIntent::Insert
-            | KvBatchIntent::InsertIfAbsent => {
+            | KvBatchIntent::InsertIfAbsent
+            | KvBatchIntent::CarryAbsoluteExpiry => {
                 match response_codec::encode_count("inserted", rows.len()) {
                     Ok(payload) => self.response_with_payload(task, payload),
                     Err(e) => self.response_error(task, e),

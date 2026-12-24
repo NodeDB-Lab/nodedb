@@ -112,3 +112,61 @@ fn wal_append_kv_op_rejects_ttl_overflow_before_appending() {
     assert_eq!(outcome.resolved_now_ms, Some(u64::MAX - 10));
     assert!(outcome.lsn.is_some());
 }
+
+#[test]
+fn wal_append_kv_op_preserves_now_override_for_delta_and_resolved_writes() {
+    use nodedb_physical::physical_plan::{KvCounterShape, KvResolvedMutation};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("kv_delta.wal")).expect("open wal");
+    let col = QualifiedCollection::new(DatabaseId::DEFAULT, "cache");
+    let tid = TenantId::new(1);
+    let vs = VShardId::new(0);
+    let db = DatabaseId::DEFAULT;
+    let leader_ms = 55_555u64;
+
+    let ops = vec![
+        KvOp::Cas {
+            collection: col.clone(),
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k".to_vec(),
+            expected: b"a".to_vec(),
+            new_value: b"b".to_vec(),
+            surrogate: Surrogate::new(1),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        },
+        KvOp::IncrFloat {
+            collection: col.clone(),
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k".to_vec(),
+            delta: "1.0".into(),
+            surrogate: Surrogate::new(1),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            shape: KvCounterShape::Raw,
+        },
+        KvOp::Persist {
+            collection: col.clone(),
+            key: b"k".to_vec(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        },
+        KvOp::ResolvedWrite {
+            mutations: vec![KvResolvedMutation::Persist {
+                collection: col,
+                key: b"k".to_vec(),
+                precondition: None,
+            }],
+            response_payload: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        },
+    ];
+
+    for op in &ops {
+        let appender = wal
+            .appender(NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User);
+        let outcome =
+            wal_append_kv_op(appender, tid, vs, db, op, Some(leader_ms)).expect("append succeeds");
+        assert!(outcome.lsn.is_some());
+        assert_eq!(outcome.resolved_now_ms, Some(leader_ms));
+    }
+}

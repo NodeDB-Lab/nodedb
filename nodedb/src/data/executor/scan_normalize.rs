@@ -135,7 +135,7 @@ impl CoreLoop {
         // 1. KV engine — TRULY streams row-at-a-time via `scan_for_each`.
         //    Mirrors the materializing path's `if !kv_docs.is_empty()`
         //    early-return: a KV collection with zero live rows falls through.
-        let now_ms = crate::engine::kv::current_ms();
+        let now_ms = self.kv_read_now_ms();
         let kv_shape = self.kv_row_shape_of(did, tid, collection);
         let mut found = false;
         self.kv_engine.scan_for_each(
@@ -205,7 +205,7 @@ impl CoreLoop {
         collection: &str,
         limit: usize,
     ) -> crate::Result<Vec<(String, Vec<u8>)>> {
-        let now_ms = crate::engine::kv::current_ms();
+        let now_ms = self.kv_read_now_ms();
         let kv_shape = self.kv_row_shape_of(did, tid, collection);
         let (entries, _next_cursor) = self.kv_engine.scan(KvScanParams {
             database_id: did,

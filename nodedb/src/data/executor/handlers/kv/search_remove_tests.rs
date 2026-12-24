@@ -585,6 +585,7 @@ fn failing_vector_search_sync_rolls_back_atomic_transfer_and_resolved_write() {
                 expire_at_ms: 0,
                 surrogate: Surrogate::new(130),
                 precondition: None,
+                expected_expire_at_ms: None,
             },
             KvResolvedMutation::Put {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, DEST_COLL),
@@ -594,6 +595,7 @@ fn failing_vector_search_sync_rolls_back_atomic_transfer_and_resolved_write() {
                 expire_at_ms: 0,
                 surrogate: Surrogate::new(131),
                 precondition: None,
+                expected_expire_at_ms: None,
             },
         ],
         &[],

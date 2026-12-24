@@ -19,11 +19,10 @@
 //! forward by the crash-to-restart delay. `ttl_ms == 0` preserves the key's
 //! existing TTL.
 //!
-//! A `KvTtlMode::OnCreate` record arms its TTL only when the key was new at
-//! the live write's instant, `expire_at_ms - ttl_ms`. Replay decides "new"
-//! at that instant, never at the replay clock. At the replay clock, a key
-//! that expired after the write reads as new and takes a TTL and a value the
-//! live write never stored.
+//! A record with a recorded expiry reads the stored key at the live write's
+//! instant, `expire_at_ms - ttl_ms`, never at the replay clock. A key that
+//! expires between that instant and the record's ordinal would otherwise read
+//! as new and take a value the live write never stored.
 //!
 //! Like every KV put-family record, `kv_incr` carries the row's surrogate,
 //! and replay binds the same one.
@@ -51,20 +50,11 @@ type KvIncrRecord<'a> = (
     KvTtlMode,
 );
 
-/// The instant a replayed `kv_incr` record reads the stored key at. An
-/// `OnCreate` record with a recorded expiry reads at the live write's own
-/// instant, `expire_at_ms - ttl_ms`. Every other record reads at
-/// `replay_now_ms`.
-fn incr_replay_read_ms(
-    ttl_mode: KvTtlMode,
-    ttl_ms: u64,
-    expire_at_ms: Option<u64>,
-    replay_now_ms: u64,
-) -> u64 {
-    match (ttl_mode, expire_at_ms) {
-        (KvTtlMode::OnCreate, Some(expire_at_ms)) => expire_at_ms.saturating_sub(ttl_ms),
-        _ => replay_now_ms,
-    }
+/// The instant a replayed `kv_incr` record reads the stored key at: the live
+/// write's own instant, `expire_at_ms - ttl_ms`, for a record with a recorded
+/// expiry. Every other record reads at `replay_now_ms`.
+fn incr_replay_read_ms(ttl_ms: u64, expire_at_ms: Option<u64>, replay_now_ms: u64) -> u64 {
+    expire_at_ms.map_or(replay_now_ms, |at| at.saturating_sub(ttl_ms))
 }
 
 impl CoreLoop {
@@ -108,7 +98,7 @@ impl CoreLoop {
             tenant_id,
             collection: &collection,
             key: &key,
-            now_ms: incr_replay_read_ms(ttl_mode, ttl_ms, expire_at_ms, now_ms),
+            now_ms: incr_replay_read_ms(ttl_ms, expire_at_ms, now_ms),
             surrogate: nodedb_types::Surrogate::new(surrogate),
         };
         // Replay re-applies a write the policy already admitted when it was

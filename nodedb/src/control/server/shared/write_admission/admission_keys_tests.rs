@@ -201,6 +201,7 @@ fn a_resolved_write_locks_the_rows_it_names() {
             expire_at_ms: 0,
             surrogate: Surrogate::new(5),
             precondition: None,
+            expected_expire_at_ms: None,
         }],
         response_payload: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),

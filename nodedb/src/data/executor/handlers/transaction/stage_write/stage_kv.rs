@@ -450,6 +450,9 @@ impl CoreLoop {
         ctx: &StageCtx<'_>,
         key: &[u8],
     ) -> crate::Result<bool> {
+        if self.stage_kv_ttl_expired(ctx.txn_id, &ctx.coll_key, &ctx.document_id)? {
+            return Ok(false);
+        }
         Ok(match self.stage_overlay_pk(ctx)? {
             super::constraint::OverlayPk::Present => true,
             super::constraint::OverlayPk::Absent => false,

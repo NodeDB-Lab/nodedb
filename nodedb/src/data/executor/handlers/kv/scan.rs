@@ -10,7 +10,6 @@ use crate::bridge::scan_filter::{FilterOp, ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 
 /// Parameters for the KV SCAN handler.
 pub(in crate::data::executor) struct KvScanHandlerParams<'a> {
@@ -85,7 +84,7 @@ impl CoreLoop {
             Err(resp) => return resp,
         };
 
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
 
         // A malformed filter payload is an error. Reading it as "no filter"
         // would return every row of the collection.

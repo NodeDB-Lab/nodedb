@@ -45,6 +45,22 @@ impl CoreLoop {
         self.kv_engine
             .live_expiry_at(did, tid, collection, key, now_ms)
     }
+
+    /// The live body of `key` with the absolute expiry it stores, `0` for
+    /// none. An expired row is `None`, so its expiry is never carried. For a
+    /// write that keeps the row's expiry, which `KvEngine::put` does not.
+    pub(super) fn kv_resolve_row(
+        &self,
+        did: u64,
+        tid: u64,
+        collection: &str,
+        key: &[u8],
+        now_ms: u64,
+    ) -> Option<(Vec<u8>, u64)> {
+        let body = self.kv_resolve_read(did, tid, collection, key, now_ms)?;
+        let expire_at_ms = self.kv_engine.stored_expiry_ms(did, tid, collection, key);
+        Some((body, expire_at_ms))
+    }
 }
 
 /// Bundled inputs for [`put_mutation`] — a plain positional list of seven
@@ -73,6 +89,7 @@ pub(super) fn put_mutation(
         expire_at_ms: put.expire_at_ms,
         surrogate: put.surrogate,
         precondition: put.precondition,
+        expected_expire_at_ms: None,
     })
 }
 
@@ -125,6 +142,7 @@ pub(super) fn delete_mutation(
         collection,
         key: key.to_vec(),
         precondition,
+        expected_expire_at_ms: None,
     })
 }
 

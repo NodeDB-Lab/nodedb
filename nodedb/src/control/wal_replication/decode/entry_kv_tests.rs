@@ -547,3 +547,89 @@ fn kv_batch_put_legacy_scalar_frame_decodes_backward_compatibly() {
         other => panic!("expected Kv(BatchPut), got {other:?}"),
     }
 }
+
+#[test]
+fn stamped_delta_kv_entries_inherit_leader_ordinal_as_resolved_now_ms() {
+    use nodedb_types::NANOS_PER_MS;
+
+    let leader_ms = 42_000u64;
+    let leader_ordinal = (leader_ms as i64) * NANOS_PER_MS;
+    let cases: Vec<ReplicatedWrite> = vec![
+        ReplicatedWrite::KvIncr {
+            collection: "c".into(),
+            declared_columns: std::sync::Arc::default(),
+            key: b"k".to_vec(),
+            delta: 1,
+            ttl_ms: 0,
+            surrogate: 1,
+            resolved_now_ms: None,
+            shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+            ttl_mode: nodedb_physical::physical_plan::KvTtlMode::Preserve,
+        },
+        ReplicatedWrite::KvIncrFloat {
+            collection: "c".into(),
+            declared_columns: std::sync::Arc::default(),
+            key: b"k".to_vec(),
+            delta: "1.5".into(),
+            surrogate: 1,
+            shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+        },
+        ReplicatedWrite::KvCas {
+            collection: "c".into(),
+            declared_columns: std::sync::Arc::default(),
+            key: b"k".to_vec(),
+            expected: b"a".to_vec(),
+            new_value: b"b".to_vec(),
+            surrogate: 1,
+        },
+        ReplicatedWrite::KvGetSet {
+            collection: "c".into(),
+            declared_columns: std::sync::Arc::default(),
+            key: b"k".to_vec(),
+            new_value: b"b".to_vec(),
+            surrogate: 1,
+            rls_filters: Vec::new(),
+        },
+        ReplicatedWrite::KvFieldSet {
+            collection: "c".into(),
+            declared_columns: std::sync::Arc::default(),
+            key: b"k".to_vec(),
+            updates: Vec::new(),
+            if_present: true,
+            surrogate: 1,
+            returning: None,
+            rls_filters: Vec::new(),
+        },
+        ReplicatedWrite::KvPersist {
+            collection: "c".into(),
+            key: b"k".to_vec(),
+        },
+    ];
+
+    for write in cases {
+        let mut entry = ReplicatedEntry::new(1, DatabaseId::DEFAULT.as_u64(), 0, write);
+        entry.system_ordinal = leader_ordinal;
+        let (_, _, _, decoded_now) = decode::decode_replicated_entry(&entry.to_bytes())
+            .expect("decode must succeed")
+            .expect("decoded plan present");
+        assert_eq!(decoded_now, Some(leader_ms));
+    }
+
+    // Explicit proposer instant still wins over leader ordinal.
+    let mut explicit = ReplicatedEntry::new(
+        1,
+        DatabaseId::DEFAULT.as_u64(),
+        0,
+        ReplicatedWrite::KvExpire {
+            collection: "c".into(),
+            key: b"k".to_vec(),
+            ttl_ms: 500,
+            resolved_now_ms: Some(99_999),
+        },
+    );
+    explicit.system_ordinal = leader_ordinal;
+    let (_, _, _, decoded_now) = decode::decode_replicated_entry(&explicit.to_bytes())
+        .expect("decode must succeed")
+        .expect("decoded plan present");
+    assert_eq!(decoded_now, Some(99_999));
+}

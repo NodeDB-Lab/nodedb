@@ -82,10 +82,19 @@ pub fn decode_parsed_entry(
     };
     let (plan, resolved_now_ms) = to_physical_plan(&entry.write, &ctx)?;
     // A timeseries ingest stamps the millisecond of its leader's ordinal, the
-    // clock a pinned cut folds into. An entry no leader stamped keeps the
-    // proposer's instant.
+    // clock a pinned cut folds into. Mutating KV entries that carry no explicit
+    // proposer instant likewise inherit the leader ordinal's millisecond so
+    // replicas never diverge on delta KV expiry checks. An entry no leader
+    // stamped keeps the proposer's instant.
     let resolved_now_ms = match (&entry.write, entry.carried_system_ordinal()) {
         (ReplicatedWrite::TimeseriesIngest { .. }, Some(ordinal)) => {
+            u64::try_from(nodedb_types::ordinal_to_ms(ordinal)).ok()
+        }
+        (write, Some(ordinal))
+            if resolved_now_ms.is_none()
+                && write.system_ordinal_span().is_some()
+                && matches!(plan, PhysicalPlan::Kv(_)) =>
+        {
             u64::try_from(nodedb_types::ordinal_to_ms(ordinal)).ok()
         }
         _ => resolved_now_ms,

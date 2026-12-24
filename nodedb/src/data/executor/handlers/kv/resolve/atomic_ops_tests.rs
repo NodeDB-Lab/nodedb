@@ -224,3 +224,126 @@ fn cas_match_resolves_to_one_put() {
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
     assert_eq!(stored(&h.core, COLLECTION, b"slot"), Some(b"next".to_vec()));
 }
+
+/// Store `5` under `key` with the absolute expiry `expire_at_ms`.
+fn seed_counter(core: &mut CoreLoop, key: &[u8], expire_at_ms: u64) {
+    core.kv_engine
+        .put_with_absolute_expiry(
+            crate::engine::kv::KvPutParams {
+                database_id: did(),
+                tenant_id: TID,
+                collection: COLLECTION,
+                key,
+                value: &i64_bytes(5),
+                ttl_ms: 0,
+                now_ms: 1_000,
+                surrogate: crate::engine::kv::test_support::row_surrogate(key),
+            },
+            expire_at_ms,
+        )
+        .expect("a bound row writes");
+}
+
+fn expiry(core: &CoreLoop, key: &[u8]) -> u64 {
+    core.kv_engine.stored_expiry_ms(did(), TID, COLLECTION, key)
+}
+
+/// Every atomic that keeps the row's expiry, each writing over `5` at `key`.
+fn preserving_ops(key: &[u8]) -> [KvOp; 4] {
+    let collection = || QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION);
+    let columns = nodedb_physical::physical_plan::KvDeclaredColumns::none;
+    let check = RlsWriteCheck::already_decided_elsewhere;
+    let surrogate = crate::engine::kv::test_support::row_surrogate(key);
+    [
+        incr_op(key, 1),
+        KvOp::IncrFloat {
+            declared_columns: columns(),
+            collection: collection(),
+            key: key.to_vec(),
+            delta: "1".into(),
+            surrogate,
+            rls_write_check: check(),
+            shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+        },
+        KvOp::Cas {
+            declared_columns: columns(),
+            collection: collection(),
+            key: key.to_vec(),
+            expected: i64_bytes(5),
+            new_value: i64_bytes(6),
+            surrogate,
+            rls_write_check: check(),
+        },
+        KvOp::GetSet {
+            declared_columns: columns(),
+            collection: collection(),
+            key: key.to_vec(),
+            new_value: i64_bytes(6),
+            surrogate,
+            rls_filters: Vec::new(),
+            rls_write_check: check(),
+        },
+    ]
+}
+
+#[test]
+fn an_expired_unreaped_row_lends_no_expiry_to_the_new_one() {
+    let past = crate::engine::kv::current_ms() - 1_000;
+    for mut op in preserving_ops(b"k") {
+        // A CAS on an absent key creates it from an empty `expected`.
+        if let KvOp::Cas { expected, .. } = &mut op {
+            expected.clear();
+        }
+        let mut h = make_core();
+        seed_counter(&mut h.core, b"k", past);
+
+        let outcome = resolve(&h, &op);
+        let resp = apply(&mut h, &outcome);
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        assert!(
+            stored(&h.core, COLLECTION, b"k").is_some(),
+            "the write must be readable after {op:?}"
+        );
+        assert_eq!(expiry(&h.core, b"k"), 0, "{op:?}");
+    }
+}
+
+#[test]
+fn expire_or_persist_between_resolve_and_apply_is_drift() {
+    let collection = || QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION);
+    let ttl_changes = [
+        KvOp::Expire {
+            collection: collection(),
+            key: b"k".to_vec(),
+            ttl_ms: 7_200_000,
+            rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+        },
+        KvOp::Persist {
+            collection: collection(),
+            key: b"k".to_vec(),
+            rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+        },
+    ];
+    for op in preserving_ops(b"k") {
+        for change in &ttl_changes {
+            let mut h = make_core();
+            let at = crate::engine::kv::current_ms() + 3_600_000;
+            seed_counter(&mut h.core, b"k", at);
+            let outcome = resolve(&h, &op);
+
+            let changed = resolve(&h, change);
+            assert_eq!(apply(&mut h, &changed).status, Status::Ok);
+            let changed_at = expiry(&h.core, b"k");
+            assert_ne!(changed_at, at, "{change:?}");
+
+            let resp = apply(&mut h, &outcome);
+            assert_eq!(
+                resp.error_code.as_deref(),
+                Some(&crate::bridge::envelope::ErrorCode::OllpRetryRequired),
+                "{op:?} after {change:?}"
+            );
+            assert_eq!(expiry(&h.core, b"k"), changed_at);
+            assert_eq!(stored(&h.core, COLLECTION, b"k"), Some(i64_bytes(5)));
+        }
+    }
+}

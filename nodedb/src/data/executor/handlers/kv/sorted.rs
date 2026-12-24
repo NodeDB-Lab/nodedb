@@ -9,7 +9,6 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::current_ms;
 
 /// Parameters for `execute_kv_register_sorted_index`.
 pub(in crate::data::executor) struct KvRegisterSortedIndexParams<'a> {
@@ -68,9 +67,12 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
 
+        // A replicated write: every replica backfills at the instant the
+        // record carries.
+        let now_ms = self.kv_ttl_now_ms(task);
         let backfilled = match self
             .kv_engine
-            .register_sorted_index(did, tid, collection, def)
+            .register_sorted_index_at(did, tid, collection, def, now_ms)
         {
             Ok(backfilled) => backfilled,
             Err(e) => return self.response_error(task, e),
@@ -115,7 +117,7 @@ impl CoreLoop {
         primary_key: &[u8],
     ) -> Response {
         debug!(core = self.core_id, %index_name, "kv sorted index rank");
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
 
         let rank = self
             .kv_engine
@@ -132,7 +134,7 @@ impl CoreLoop {
         k: u32,
     ) -> Response {
         debug!(core = self.core_id, %index_name, k, "kv sorted index top_k");
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
 
         match self
             .kv_engine
@@ -156,7 +158,7 @@ impl CoreLoop {
             score_max,
         } = params;
         debug!(core = self.core_id, %index_name, "kv sorted index range");
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
 
         match self
             .kv_engine
@@ -181,7 +183,7 @@ impl CoreLoop {
         index_name: &str,
     ) -> Response {
         debug!(core = self.core_id, %index_name, "kv sorted index count");
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
 
         match self
             .kv_engine
@@ -201,10 +203,11 @@ impl CoreLoop {
         primary_key: &[u8],
     ) -> Response {
         debug!(core = self.core_id, %index_name, "kv sorted index score");
+        let now_ms = self.kv_read_now_ms();
 
         let score = self
             .kv_engine
-            .sorted_index_score(did, tid, index_name, primary_key);
+            .sorted_index_score(did, tid, index_name, primary_key, now_ms);
         self.sorted_score_response(task, score)
     }
 }

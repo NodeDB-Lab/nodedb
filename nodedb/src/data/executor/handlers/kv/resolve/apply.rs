@@ -88,7 +88,17 @@ impl CoreLoop {
                 mutation.key(),
                 now_ms,
             );
-            if current.as_deref() != mutation.precondition() {
+            // A changed expiry is drift too: the mutation carries the
+            // instant the resolve read.
+            let expiry_drifted = mutation.expected_expire_at_ms().is_some_and(|expected| {
+                self.kv_engine.stored_expiry_ms(
+                    did,
+                    tid,
+                    mutation.collection().as_str(),
+                    mutation.key(),
+                ) != expected
+            });
+            if current.as_deref() != mutation.precondition() || expiry_drifted {
                 return self.response_error(task, ErrorCode::OllpRetryRequired);
             }
             // A still-absent key has nothing to expire/persist — same
@@ -229,6 +239,7 @@ impl CoreLoop {
                 expire_at_ms,
                 surrogate,
                 precondition,
+                expected_expire_at_ms: _,
             } => {
                 let target = KvSearchTarget::new(did, tid, collection.as_str());
                 let prior_entry = self.kv_put_undo_entry(target, key);
@@ -301,6 +312,7 @@ impl CoreLoop {
                 collection,
                 key,
                 precondition,
+                expected_expire_at_ms: _,
             } => {
                 let target = KvSearchTarget::new(did, tid, collection.as_str());
                 let prior_entry = self.kv_delete_search_undo(target, key);
@@ -360,7 +372,8 @@ impl CoreLoop {
             } => {
                 let target = KvSearchTarget::new(did, tid, collection.as_str());
                 let prior_entry = self.kv_put_undo_entry(target, key);
-                self.kv_engine.persist(did, tid, collection.as_str(), key);
+                self.kv_engine
+                    .persist(did, tid, collection.as_str(), key, now_ms);
                 undo.push(prior_entry);
                 effects.notes.push((collection.as_str(), key));
             }

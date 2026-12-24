@@ -40,13 +40,14 @@ impl CoreLoop {
     /// Returns `None` when `payload` does not match the discriminator shape
     /// (caller tries the next candidate arm in `wal_replay/kv.rs`), otherwise
     /// `Some(count)` where `count` is the number of entries backfilled by
-    /// `KvEngine::register_sorted_index` (`0` when tombstoned or the record
+    /// `KvEngine::register_sorted_index_at` (`0` when tombstoned or the record
     /// is malformed).
     pub(super) fn try_replay_kv_register_sorted_index(
         &mut self,
         payload: &[u8],
         tenant_id: u64,
         database_id: u64,
+        now_ms: u64,
         record_lsn: u64,
         tombstones: &nodedb_wal::TombstoneSet,
     ) -> Option<usize> {
@@ -103,22 +104,24 @@ impl CoreLoop {
             }
         };
 
-        let backfilled =
-            match self
-                .kv_engine
-                .register_sorted_index(database_id, tenant_id, &collection, def)
-            {
-                Ok(count) => count,
-                Err(error) => {
-                    self.replay_record_unapplied(
-                        "kv",
-                        "register_sorted_index_identity",
-                        record_lsn,
-                        &error.to_string(),
-                    );
-                    return Some(0);
-                }
-            };
+        let backfilled = match self.kv_engine.register_sorted_index_at(
+            database_id,
+            tenant_id,
+            &collection,
+            def,
+            now_ms,
+        ) {
+            Ok(count) => count,
+            Err(error) => {
+                self.replay_record_unapplied(
+                    "kv",
+                    "register_sorted_index_identity",
+                    record_lsn,
+                    &error.to_string(),
+                );
+                return Some(0);
+            }
+        };
         Some(backfilled as usize)
     }
 

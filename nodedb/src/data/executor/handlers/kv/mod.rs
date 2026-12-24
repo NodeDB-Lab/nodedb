@@ -40,6 +40,11 @@ pub(in crate::data::executor) mod field_compute;
 pub(in crate::data::executor) mod transfer_compute;
 
 #[cfg(test)]
+mod read_clock_tests;
+#[cfg(test)]
+mod ttl_resurrection_tests;
+
+#[cfg(test)]
 pub(in crate::data::executor) use scan::KvScanHandlerParams;
 
 pub(in crate::data::executor) use budget::over_budget_refusal;

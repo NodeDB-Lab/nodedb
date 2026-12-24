@@ -47,6 +47,7 @@ mod stage_kv_ctx;
 mod stage_kv_delete;
 mod stage_kv_predicate;
 mod stage_kv_transfer;
+mod stage_kv_transfer_item;
 mod stage_kv_ttl;
 mod stage_kv_ttl_carry;
 mod stage_point_document;
@@ -85,5 +86,7 @@ pub(in crate::data::executor) use stage_document_batch::{
 };
 pub(in crate::data::executor) use stage_graph::GRAPH_LABEL_COLL_KEY;
 pub(in crate::data::executor) use stage_kv::{kv_row_identity, unhex_key};
+#[cfg(test)]
+pub(in crate::data::executor) use stage_kv_ttl::StageKvTtlTarget;
 pub(in crate::data::executor) use stage_spatial::StageSpatialInsertParams;
 pub(in crate::data::executor) use stage_timeseries::StageTimeseriesInsertParams;

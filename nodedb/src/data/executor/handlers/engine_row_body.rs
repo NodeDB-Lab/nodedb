@@ -16,8 +16,8 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_read::flushed_segment::SegmentBlocks;
 use crate::data::executor::handlers::columnar_write::row_values_to_user_object;
 use crate::data::executor::row_shape::{kv_row_to_doc, sparse_body_to_msgpack};
+use crate::engine::kv::KvVersionedScan;
 use crate::engine::kv::entry::NO_EXPIRY;
-use crate::engine::kv::{KvVersionedScan, current_ms};
 use crate::types::{DatabaseId, TenantId};
 
 pub(in crate::data::executor) use super::engine_vector_backfill::EngineVectorBackfill;
@@ -95,7 +95,7 @@ impl CoreLoop {
             return engine.live_row_count() > 0;
         }
         if self.kv_engine.has_collection(database_id, tid, collection) {
-            let now_ms = current_ms();
+            let now_ms = self.kv_read_now_ms();
             return self
                 .kv_engine
                 .export_collection(database_id, tid, collection)
@@ -258,7 +258,7 @@ impl CoreLoop {
         surrogate: Surrogate,
         at: Option<i64>,
     ) -> crate::Result<Option<Vec<u8>>> {
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
         match at {
             None => {
                 let Some(raw_key) =
@@ -316,7 +316,7 @@ impl CoreLoop {
         collection: &str,
         at: Option<i64>,
     ) -> crate::Result<Vec<(Surrogate, i64, Vec<u8>)>> {
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
         let mut out = Vec::new();
         match at {
             None => {

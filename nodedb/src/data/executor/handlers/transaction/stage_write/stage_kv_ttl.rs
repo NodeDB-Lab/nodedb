@@ -77,7 +77,7 @@ impl CoreLoop {
             Ok(false) => return self.response_error(task, ErrorCode::NotFound),
             Err(e) => return self.response_error(task, e),
         }
-        if let Err(e) = self.stage_admit_kv_ttl_target(&ctx, key, rls_write_check) {
+        if let Err(e) = self.stage_admit_kv_current(&ctx, key, rls_write_check) {
             return self.response_error(task, e);
         }
 
@@ -119,7 +119,7 @@ impl CoreLoop {
             Ok(false) => return self.response_error(task, ErrorCode::NotFound),
             Err(e) => return self.response_error(task, e),
         }
-        if let Err(e) = self.stage_admit_kv_ttl_target(&ctx, key, rls_write_check) {
+        if let Err(e) = self.stage_admit_kv_current(&ctx, key, rls_write_check) {
             return self.response_error(task, e);
         }
 
@@ -137,13 +137,10 @@ impl CoreLoop {
         }
     }
 
-    /// Decide the row a staged TTL mutation targets against the write policy.
-    ///
-    /// A TTL change leaves the body untouched, so the current row under
-    /// BASE ∪ OVERLAY is both the pre- and the post-image. Presence was already
-    /// established by the caller, so an image that has since resolved to absent
-    /// leaves nothing to decide.
-    fn stage_admit_kv_ttl_target(
+    /// Decide the current row of `key` under BASE ∪ OVERLAY against the write
+    /// policy: the row a staged TTL change keeps, or a staged write replaces.
+    /// An absent row leaves nothing to decide.
+    pub(super) fn stage_admit_kv_current(
         &self,
         ctx: &super::context::StageCtx<'_>,
         key: &[u8],

@@ -82,16 +82,23 @@ impl CoreLoop {
             return 0;
         };
 
-        let dest_bytes = self
-            .kv_engine
-            .get(
-                p.database_id,
-                p.tenant_id,
-                p.collection,
-                p.dest_key,
-                p.now_ms,
-            )
-            .unwrap_or_default();
+        let dest_live = self.kv_engine.get(
+            p.database_id,
+            p.tenant_id,
+            p.collection,
+            p.dest_key,
+            p.now_ms,
+        );
+        // Each row keeps its own live expiry. A destination with no live row
+        // gets none.
+        let source_expiry =
+            self.kv_engine
+                .stored_expiry_ms(p.database_id, p.tenant_id, p.collection, p.source_key);
+        let dest_expiry = dest_live.as_ref().map_or(0, |_| {
+            self.kv_engine
+                .stored_expiry_ms(p.database_id, p.tenant_id, p.collection, p.dest_key)
+        });
+        let dest_bytes = dest_live.unwrap_or_default();
         let dest_ref = if dest_bytes.is_empty() {
             None
         } else {
@@ -147,10 +154,16 @@ impl CoreLoop {
                 p.source_key,
                 computed.new_source.as_slice(),
                 p.debit_surrogate,
+                source_expiry,
             ),
-            (p.dest_key, computed.new_dest.as_slice(), p.credit_surrogate),
+            (
+                p.dest_key,
+                computed.new_dest.as_slice(),
+                p.credit_surrogate,
+                dest_expiry,
+            ),
         ];
-        for (key, value, surrogate) in writes {
+        for (key, value, surrogate, _) in writes {
             let checked = crate::engine::kv::KvWriteRefusal::check(
                 p.collection,
                 key,
@@ -162,22 +175,21 @@ impl CoreLoop {
                 return 0;
             }
         }
-        for (key, value, surrogate) in writes {
-            if let Err(e) = self.kv_engine.without_table_quota(|kv| {
-                kv.put_with_expiry(
-                    crate::engine::kv::KvPutParams {
-                        database_id: p.database_id,
-                        tenant_id: p.tenant_id,
-                        collection: p.collection,
-                        key,
-                        value,
-                        ttl_ms: 0,
-                        now_ms: p.now_ms,
-                        surrogate: nodedb_types::Surrogate::new(surrogate),
-                    },
-                    crate::engine::kv::KvWriteExpiry::Preserve,
-                )
-            }) {
+        for (key, value, surrogate, expire_at_ms) in writes {
+            let params = crate::engine::kv::KvPutParams {
+                database_id: p.database_id,
+                tenant_id: p.tenant_id,
+                collection: p.collection,
+                key,
+                value,
+                ttl_ms: 0,
+                now_ms: p.now_ms,
+                surrogate: nodedb_types::Surrogate::new(surrogate),
+            };
+            if let Err(e) = self
+                .kv_engine
+                .without_table_quota(|kv| kv.put_with_absolute_expiry(params, expire_at_ms))
+            {
                 self.replay_kv_write_refused("transfer", p.record_lsn, e);
                 return 0;
             }
@@ -231,6 +243,13 @@ impl CoreLoop {
             );
             return (0, 0);
         };
+        // The moved row keeps the source row's absolute expiry.
+        let expire_at_ms = self.kv_engine.stored_expiry_ms(
+            p.database_id,
+            p.tenant_id,
+            p.source_collection,
+            p.item_key,
+        );
         // The row arriving at the destination meets the destination's
         // declared numeric columns. The live move refused a row they refuse,
         // so the record converges to the same no-op. The record holds the
@@ -295,21 +314,20 @@ impl CoreLoop {
             let sys_to = self.bitemporal_ordinal();
             self.remove_kv_row_search_replay(src_target, s, sys_to, p.record_lsn);
         }
-        if let Err(e) = self.kv_engine.without_table_quota(|kv| {
-            kv.put_with_expiry(
-                crate::engine::kv::KvPutParams {
-                    database_id: p.database_id,
-                    tenant_id: p.tenant_id,
-                    collection: p.dest_collection,
-                    key: p.dest_key,
-                    value: &dest_data,
-                    ttl_ms: 0,
-                    now_ms: p.now_ms,
-                    surrogate,
-                },
-                dest_expiry_rule,
-            )
-        }) {
+        let params = crate::engine::kv::KvPutParams {
+            database_id: p.database_id,
+            tenant_id: p.tenant_id,
+            collection: p.dest_collection,
+            key: p.dest_key,
+            value: &dest_data,
+            ttl_ms: 0,
+            now_ms: p.now_ms,
+            surrogate,
+        };
+        if let Err(e) = self
+            .kv_engine
+            .without_table_quota(|kv| kv.put_with_absolute_expiry(params, expire_at_ms))
+        {
             self.replay_kv_write_refused("transfer_item", p.record_lsn, e);
             return (0, 0);
         }

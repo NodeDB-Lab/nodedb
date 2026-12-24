@@ -176,7 +176,8 @@ impl CoreLoop {
                 | KvBatchIntent::UpsertPreserve { .. }
                 | KvBatchIntent::Insert
                 | KvBatchIntent::InsertIfAbsent
-                | KvBatchIntent::UpdateIfPresent => {
+                | KvBatchIntent::UpdateIfPresent
+                | KvBatchIntent::CarryAbsoluteExpiry => {
                     response_codec::encode_affected(rows.len() as u64)
                 }
             },
@@ -192,7 +193,15 @@ impl CoreLoop {
         for row in &rows {
             let entry_ttl_ms =
                 nodedb_physical::physical_plan::KvOp::batch_entry_ttl_ms(entry_ttls_ms, row.index);
-            let rule = KvWriteExpiry::from_op_ttl(entry_ttl_ms, intent.zero_ttl_at(row.index));
+            // A carried entry TTL is the absolute instant itself.
+            let rule = if matches!(intent, KvBatchIntent::CarryAbsoluteExpiry) {
+                match entry_ttl_ms {
+                    0 => KvWriteExpiry::Clear,
+                    instant => KvWriteExpiry::Absolute(instant),
+                }
+            } else {
+                KvWriteExpiry::from_op_ttl(entry_ttl_ms, intent.zero_ttl_at(row.index))
+            };
             let prior_expiry = match latest_expiry.get(row.key).copied() {
                 Some(prev) => prev,
                 None => self.kv_resolve_preserved_expiry(did, tid, collection, row.key, now_ms),
@@ -203,6 +212,10 @@ impl CoreLoop {
             });
             let expire_at_ms = KvEngine::resolve_write_expiry(prior_meta.as_ref(), now_ms, rule);
             latest_expiry.insert(row.key, expire_at_ms);
+            let ttl_ms = match intent {
+                KvBatchIntent::CarryAbsoluteExpiry => u64::from(entry_ttl_ms > 0),
+                _ => entry_ttl_ms,
+            };
             let surrogate = surrogates.get(row.index).copied().ok_or_else(|| {
                 ErrorCode::RejectedPrevalidation {
                     reason: format!(
@@ -220,7 +233,7 @@ impl CoreLoop {
                     collection,
                     key: row.key,
                     value: row.stored.to_vec(),
-                    ttl_ms: entry_ttl_ms,
+                    ttl_ms,
                     expire_at_ms,
                     surrogate,
                     precondition,

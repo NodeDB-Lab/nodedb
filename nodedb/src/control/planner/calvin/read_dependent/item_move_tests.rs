@@ -218,3 +218,10 @@ async fn admit_move_policies_enforces_source_delete_and_dest_write_trees_and_rls
         .expect_err("lapsed cluster lease must fail closed");
     assert!(matches!(behind, Error::AuthorizationStateBehind { .. }));
 }
+
+#[test]
+fn decode_moved_item_payload_propagates_malformed_msgpack_error() {
+    let err = super::super::recon::decode_moved_item_payload(&[0xc1, 0xff, 0x00], b"k")
+        .expect_err("malformed payload must fail loudly instead of stripping TTL");
+    assert!(matches!(err, Error::Serialization { .. }));
+}

@@ -30,6 +30,7 @@ pub(super) fn append_kv_resolved_mutation(
             expire_at_ms,
             surrogate,
             precondition: _,
+            expected_expire_at_ms: _,
         } => {
             check_kv_row(collection.as_str(), key, value)?;
             let entry = encode_kv_put(
@@ -63,6 +64,7 @@ pub(super) fn append_kv_resolved_mutation(
             collection,
             key,
             precondition: _,
+            expected_expire_at_ms: _,
         } => {
             let entry = encode_kv_delete(collection.as_str(), std::slice::from_ref(key))?;
             wal.append_delete(tenant_id, vshard_id, database_id, &entry)

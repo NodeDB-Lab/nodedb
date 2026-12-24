@@ -142,18 +142,27 @@ impl CoreLoop {
             .collect();
         let search_target = KvSearchTarget::new(did, tid, collection);
         let mut undo = self.begin_kv_batch_search_undo(search_target, write_entries);
-        let new_count = match self.kv_engine.batch_put_with_expiry(
-            KvBatchPutParams {
-                database_id: did,
-                tenant_id: tid,
-                collection,
-                entries: write_entries,
-                entry_ttls_ms: write_ttls,
-                now_ms,
-                surrogates: write_surrogates,
-            },
-            &expiry_rules,
-        ) {
+        let batch_params = KvBatchPutParams {
+            database_id: did,
+            tenant_id: tid,
+            collection,
+            entries: write_entries,
+            entry_ttls_ms: write_ttls,
+            now_ms,
+            surrogates: write_surrogates,
+        };
+        // A carried entry TTL is the absolute instant itself.
+        let put_result = if matches!(intent, KvBatchIntent::CarryAbsoluteExpiry) {
+            let abs_expiries: Vec<Option<u64>> = (0..write_entries.len())
+                .map(|idx| write_ttls.get(idx).copied().filter(|&at| at > 0))
+                .collect();
+            self.kv_engine
+                .batch_put_with_absolute_expiry(batch_params, &abs_expiries)
+        } else {
+            self.kv_engine
+                .batch_put_with_expiry(batch_params, &expiry_rules)
+        };
+        let new_count = match put_result {
             Ok(count) => count,
             Err(e) => return self.response_error(task, e),
         };
@@ -220,7 +229,8 @@ impl CoreLoop {
             | KvBatchIntent::UpsertPreserve { .. }
             | KvBatchIntent::Insert
             | KvBatchIntent::InsertIfAbsent
-            | KvBatchIntent::UpdateIfPresent => self.response_affected(task, rows.len() as u64),
+            | KvBatchIntent::UpdateIfPresent
+            | KvBatchIntent::CarryAbsoluteExpiry => self.response_affected(task, rows.len() as u64),
             KvBatchIntent::Merge { .. } => {
                 self.response_affected_with_op(task, rows.len() as u64, merge_batch_verb(&rows))
             }

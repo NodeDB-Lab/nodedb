@@ -45,3 +45,26 @@ fn an_absent_row_still_absent_reports_no_drift() {
 fn a_row_no_passive_returned_reports_drift() {
     assert!(expected_reads_drift(&spec(Some(b"v1")), &BTreeMap::new()).is_some());
 }
+
+/// An expiry changed between the coordinator's read and the passive read is
+/// drift, although the row's bytes are the same.
+#[test]
+fn a_changed_expiry_with_unchanged_bytes_reports_drift() {
+    let expiry_row = PassiveReadKeyId::kv_expiry(
+        QualifiedCollection::from_stored(nodedb_types::DatabaseId::DEFAULT, "items".to_owned())
+            .expect("bare name"),
+        b"alice:sword".to_vec(),
+    );
+    let spec = DependentReadSpec {
+        passive_reads: BTreeMap::new(),
+        expected: BTreeMap::from([
+            (row(), Some(b"v1".to_vec())),
+            (expiry_row.clone(), Some(5_000u64.to_le_bytes().to_vec())),
+        ]),
+    };
+    let injected = BTreeMap::from([
+        (row(), Value::Bytes(b"v1".to_vec())),
+        (expiry_row, Value::Bytes(9_000u64.to_le_bytes().to_vec())),
+    ]);
+    assert!(expected_reads_drift(&spec, &injected).is_some());
+}

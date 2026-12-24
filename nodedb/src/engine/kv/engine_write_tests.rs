@@ -183,7 +183,7 @@ fn persist_removes_ttl() {
         surrogate: row_surrogate(b"k"),
     })
     .expect("a bound row writes");
-    assert!(e.persist(0, 1, "cache", b"k"));
+    assert!(e.persist(0, 1, "cache", b"k", n));
 
     // Should never expire now.
     assert!(e.get(0, 1, "cache", b"k", n + 100_000).is_some());
@@ -403,4 +403,54 @@ fn updates_of_existing_keys_keep_one_entry_each() {
             "key {index}"
         );
     }
+}
+
+#[test]
+fn expire_and_persist_refuse_expired_unreaped_key_and_keep_wheel_intact() {
+    let mut e = make_engine();
+    let n = now();
+
+    e.put(KvPutParams {
+        database_id: 0,
+        tenant_id: 1,
+        collection: "cache",
+        key: b"k",
+        value: b"secret",
+        ttl_ms: 500,
+        now_ms: n,
+        surrogate: row_surrogate(b"k"),
+    })
+    .expect("seed");
+    assert_eq!(e.stats().expiry_queue_depth, 1);
+
+    let after = n + 500;
+    assert!(!e.expire(0, 1, "cache", b"k", 60_000, after));
+    assert!(!e.persist(0, 1, "cache", b"k", after));
+    assert!(e.get(0, 1, "cache", b"k", after).is_none());
+    // Wheel entry must remain scheduled for replicated reap_due.
+    assert_eq!(e.stats().expiry_queue_depth, 1);
+    let due = e.collect_due_expiries(after + 100);
+    assert_eq!(due, 1);
+    assert!(e.reap_due(0, 1, "cache", b"k", n + 500).is_some());
+    assert_eq!(e.collection_len(0, 1, "cache"), 0);
+}
+
+#[test]
+fn persist_for_replay_recovers_committed_persist_after_original_ttl_elapsed() {
+    let mut e = make_engine();
+    let n = now();
+
+    e.put(KvPutParams {
+        database_id: 0,
+        tenant_id: 1,
+        collection: "cache",
+        key: b"k",
+        value: b"v",
+        ttl_ms: 500,
+        now_ms: n,
+        surrogate: row_surrogate(b"k"),
+    })
+    .expect("seed");
+    assert!(e.persist_for_replay(0, 1, "cache", b"k"));
+    assert_eq!(e.get(0, 1, "cache", b"k", n + 100_000), Some(b"v".to_vec()));
 }

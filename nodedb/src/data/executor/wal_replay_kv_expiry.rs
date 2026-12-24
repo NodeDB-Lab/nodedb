@@ -18,8 +18,13 @@
 //! recomputing `now_ms + ttl_ms` at replay time, which would drift the expiry
 //! forward by the crash-to-restart delay.
 //!
-//! `kv_persist` clears a key's expiry outright and involves no clock at all,
-//! so there is no drift hazard to guard against — only the loss.
+//! `kv_persist` clears a key's expiry and records no instant.
+//!
+//! A standalone record is appended before its apply, which refuses a TTL
+//! change of an expired key. Replay judges liveness at the record's instant:
+//! `expire_at_ms - ttl_ms` for `kv_expire`, the system ordinal for
+//! `kv_persist`. A committed record and a record with no ordinal apply
+//! without the check.
 //!
 //! Replay is LSN-ordered and the Control Plane serializes WAL appends per
 //! vshard, so a `Persist` record can never precede the `Put`/`Expire` that
@@ -39,8 +44,9 @@ impl CoreLoop {
     ///
     /// Returns `None` when `payload` does not match the `kv_expire`
     /// discriminator shape (caller tries the next candidate arm), otherwise
-    /// `Some(applied)` — `1` if the expiry was installed, `0` if tombstoned
-    /// or the key was absent at this point in LSN order.
+    /// `Some(applied)` — `1` if the expiry was installed, `0` if tombstoned,
+    /// or the key was absent or expired at this point in LSN order.
+    /// `record_ms` is `Some` for a record whose liveness replay judges.
     ///
     /// An absent key here is not an error: replay is LSN-ordered and writes
     /// to a given key replay in the same order the live system applied them,
@@ -55,6 +61,7 @@ impl CoreLoop {
         database_id: u64,
         record_lsn: u64,
         tombstones: &nodedb_wal::TombstoneSet,
+        record_ms: Option<u64>,
     ) -> Option<usize> {
         let (disc, collection, key, ttl_ms, expire_at_ms) =
             zerompk::from_msgpack::<(&str, String, Vec<u8>, u64, u64)>(payload).ok()?;
@@ -66,6 +73,16 @@ impl CoreLoop {
             return Some(0);
         }
         if self.claim_for_validation() {
+            return Some(0);
+        }
+        let written_ms = record_ms.map(|_| expire_at_ms.saturating_sub(ttl_ms));
+        if self.kv_row_expired_at(database_id, tenant_id, &collection, &key, written_ms) {
+            warn!(
+                core = self.core_id,
+                collection = %collection,
+                key = %String::from_utf8_lossy(&key),
+                "WAL kv_expire replay: key expired at the record's instant, skipping record"
+            );
             return Some(0);
         }
         self.record_kv_ttl_undo(database_id, tenant_id, &collection, &key);
@@ -111,9 +128,9 @@ impl CoreLoop {
     /// Returns `None` when `payload` does not match the `kv_persist`
     /// discriminator shape (caller tries the next candidate arm), otherwise
     /// `Some(applied)` — `1` if the expiry was cleared, `0` if tombstoned or
-    /// the key was absent at this point in LSN order (same no-op rationale
-    /// as `try_replay_kv_expire`; `KvEngine::persist` touches no clock, so
-    /// there is no drift hazard here at all, only the historical loss).
+    /// the key was absent or expired at this point in LSN order (same no-op
+    /// rationale as `try_replay_kv_expire`). `record_ms` is `Some` for a record
+    /// whose liveness replay judges.
     pub(super) fn try_replay_kv_persist(
         &mut self,
         payload: &[u8],
@@ -121,6 +138,7 @@ impl CoreLoop {
         database_id: u64,
         record_lsn: u64,
         tombstones: &nodedb_wal::TombstoneSet,
+        record_ms: Option<u64>,
     ) -> Option<usize> {
         let (disc, collection, key) =
             zerompk::from_msgpack::<(&str, String, Vec<u8>)>(payload).ok()?;
@@ -134,11 +152,20 @@ impl CoreLoop {
         if self.claim_for_validation() {
             return Some(0);
         }
+        if self.kv_row_expired_at(database_id, tenant_id, &collection, &key, record_ms) {
+            warn!(
+                core = self.core_id,
+                collection = %collection,
+                key = %String::from_utf8_lossy(&key),
+                "WAL kv_persist replay: key expired at the record's instant, skipping record"
+            );
+            return Some(0);
+        }
         self.record_kv_ttl_undo(database_id, tenant_id, &collection, &key);
 
         let applied = self
             .kv_engine
-            .persist(database_id, tenant_id, &collection, &key);
+            .persist_for_replay(database_id, tenant_id, &collection, &key);
         if !applied {
             warn!(
                 core = self.core_id,
@@ -160,6 +187,24 @@ impl CoreLoop {
 }
 
 impl CoreLoop {
+    /// Whether the stored row of `key` is expired at `instant_ms`. `false`
+    /// with no instant to judge at.
+    fn kv_row_expired_at(
+        &self,
+        database_id: u64,
+        tenant_id: u64,
+        collection: &str,
+        key: &[u8],
+        instant_ms: Option<u64>,
+    ) -> bool {
+        let Some(instant_ms) = instant_ms else {
+            return false;
+        };
+        self.kv_engine
+            .get_ttl_meta(database_id, tenant_id, collection, key)
+            .is_some_and(|meta| meta.has_ttl && instant_ms >= meta.expire_at_ms)
+    }
+
     /// In the install pass of a committed-redo apply, record the undo that
     /// reverses a TTL change exactly. The change ends the key's live version
     /// into history, so the undo reinstalls the whole stored version at its

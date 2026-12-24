@@ -124,6 +124,8 @@ impl CoreLoop {
             surrogate,
             declared,
         } = f;
+        // A record with a recorded expiry merges at the live write's instant.
+        let now_ms = expire_at_ms.map_or(now_ms, |at| at.saturating_sub(ttl_ms));
         let existing_bytes = self
             .kv_engine
             .get(database_id, tenant_id, collection, key, now_ms);

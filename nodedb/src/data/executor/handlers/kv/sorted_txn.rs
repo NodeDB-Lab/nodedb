@@ -23,9 +23,9 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::write_match_cut::write_match_cut;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
+use crate::engine::kv::KvEngine;
 use crate::engine::kv::sorted_index::SortedIndex;
 use crate::engine::kv::sorted_index::manager::SortedIndexDef;
-use crate::engine::kv::{KvEngine, current_ms};
 use crate::types::{DatabaseId, TenantId};
 
 /// Parameters for `execute_kv_sorted_index_txn_read`.
@@ -62,7 +62,7 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
         // A snapshot read judges expiry at the snapshot's wall time.
-        let now_ms = cut.map_or_else(current_ms, KvEngine::cut_wall_ms);
+        let now_ms = cut.map_or_else(|| self.kv_read_now_ms(), KvEngine::cut_wall_ms);
         let coll_key = (
             DatabaseId::new(did),
             TenantId::new(tid),
@@ -174,7 +174,7 @@ impl CoreLoop {
                 if engine.sorted_index_def(did, tid, index_name).is_none() {
                     return self.response_error(task, ErrorCode::NotFound);
                 }
-                let score = engine.sorted_index_score(did, tid, index_name, primary_key);
+                let score = engine.sorted_index_score(did, tid, index_name, primary_key, now_ms);
                 self.sorted_score_response(task, score)
             }
         }

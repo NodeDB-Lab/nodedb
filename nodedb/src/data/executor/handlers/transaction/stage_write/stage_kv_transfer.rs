@@ -3,7 +3,7 @@
 //! Statement-time staging for the three remaining multi-key/multi-value KV
 //! writes: `FieldSet` (single-key read-modify-write), `Transfer` (atomic
 //! two-key fungible balance move), and `TransferItem` (atomic cross-collection
-//! non-fungible move).
+//! non-fungible move, staged by `stage_kv_transfer_item`).
 //!
 //! Every handler here resolves BASE ∪ OVERLAY current values via
 //! [`CoreLoop::resolve_kv_current`] and computes the new body with the SAME
@@ -16,9 +16,9 @@ use nodedb_physical::physical_plan::{DeclaredColumn, KvOp, UpdateValue};
 use nodedb_types::Surrogate;
 
 use super::context::StageCtx;
+use super::stage_kv_transfer_item::StageTransferItem;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::kv::declared_body::fit_kv_image;
 use crate::data::executor::handlers::kv::field_compute::merge_field_updates;
 use crate::data::executor::handlers::kv::transfer_compute::{TransferError, compute_transfer};
 use crate::data::executor::response_codec;
@@ -28,10 +28,10 @@ use crate::types::TxnId;
 /// The `(task, tenant, txn)` triple every KV transfer stage handler threads
 /// through to build per-key [`StageCtx`]s. Bundled so the multi-key handlers
 /// stay within the argument-count bound without an `#[allow]`.
-struct StageKvTxn<'a> {
-    task: &'a ExecutionTask,
-    tid: u64,
-    txn_id: TxnId,
+pub(super) struct StageKvTxn<'a> {
+    pub task: &'a ExecutionTask,
+    pub tid: u64,
+    pub txn_id: TxnId,
 }
 
 /// The per-statement inputs of a staged fungible transfer, bundled so the
@@ -49,21 +49,6 @@ struct StageTransfer<'a> {
     /// Compiled RLS write predicate for the collection both rows live in.
     rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// The declared columns the plan carries.
-    declared: &'a [DeclaredColumn],
-}
-
-/// The per-statement inputs of a staged cross-collection item move. The two
-/// write predicates stay separate because the two collections carry
-/// independent policies.
-struct StageTransferItem<'a> {
-    source_collection: &'a str,
-    dest_collection: &'a str,
-    item_key: &'a [u8],
-    dest_key: &'a [u8],
-    dest_surrogate: Surrogate,
-    source_rls_write_check: &'a nodedb_types::RlsWriteCheck,
-    dest_rls_write_check: &'a nodedb_types::RlsWriteCheck,
-    /// The destination's declared columns the plan carries.
     declared: &'a [DeclaredColumn],
 }
 
@@ -309,6 +294,20 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
 
+        // Each row keeps its own live expiry under BASE ∪ OVERLAY. A
+        // destination with no live row gets none.
+        let source_expiry = match self.stage_kv_expiry_of(&source_ctx, source_key) {
+            Ok(at) => at,
+            Err(e) => return self.response_error(task, e),
+        };
+        let dest_expiry = match &dest_bytes {
+            Some(_) => match self.stage_kv_expiry_of(&dest_ctx, dest_key) {
+                Ok(at) => at,
+                Err(e) => return self.response_error(task, e),
+            },
+            None => 0,
+        };
+
         let computed = match compute_transfer(
             &source_bytes,
             dest_bytes.as_deref(),
@@ -352,12 +351,16 @@ impl CoreLoop {
             }
         }
 
-        if let Err(e) = self.stage_put_preserving_ttl(&source_ctx, source_key, computed.new_source)
-        {
-            return self.response_error(task, e);
-        }
-        if let Err(e) = self.stage_put_preserving_ttl(&dest_ctx, dest_key, computed.new_dest) {
-            return self.response_error(task, e);
+        for (ctx, bytes, expire_at_ms) in [
+            (&source_ctx, computed.new_source, source_expiry),
+            (&dest_ctx, computed.new_dest, dest_expiry),
+        ] {
+            if let Err(e) = self
+                .stage_kv_absolute_expiry(ctx, expire_at_ms)
+                .and_then(|()| self.stage_put(ctx, bytes))
+            {
+                return self.response_error(task, e);
+            }
         }
 
         let src_str = String::from_utf8_lossy(source_key);
@@ -369,122 +372,6 @@ impl CoreLoop {
             "amount": computed.amount.to_json(),
             "source_balance": computed.source_balance_after.to_json(),
             "dest_balance": computed.dest_balance_after.to_json(),
-        })) {
-            Ok(payload) => self.response_with_payload(task, payload),
-            Err(e) => self.response_error(task, e),
-        }
-    }
-
-    // ── TransferItem: cross-collection tombstone + put ──────────────────
-
-    fn stage_kv_transfer_item(
-        &mut self,
-        cx: &StageKvTxn<'_>,
-        params: StageTransferItem<'_>,
-    ) -> Response {
-        let StageTransferItem {
-            source_collection,
-            dest_collection,
-            item_key,
-            dest_key,
-            dest_surrogate,
-            source_rls_write_check,
-            dest_rls_write_check,
-            declared,
-        } = params;
-        let task = cx.task;
-        let source_ctx = match self.kv_stage_ctx_resolved(
-            task,
-            cx.tid,
-            cx.txn_id,
-            source_collection,
-            item_key,
-            None,
-        ) {
-            Ok(ctx) => ctx,
-            Err(e) => return self.response_error(task, e),
-        };
-        let item_bytes = match self.resolve_kv_current(&source_ctx, item_key) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return self.response_error(task, ErrorCode::NotFound),
-            Err(e) => return self.response_error(task, e),
-        };
-        let mut dest_ctx = match self.kv_stage_ctx_resolved(
-            task,
-            cx.tid,
-            cx.txn_id,
-            dest_collection,
-            dest_key,
-            Some(dest_surrogate),
-        ) {
-            Ok(ctx) => ctx,
-            Err(e) => return self.response_error(task, e),
-        };
-        if let Err(e) = self.disambiguate_dest_kv_ctx(
-            &source_ctx,
-            item_key,
-            &mut dest_ctx,
-            dest_key,
-            dest_surrogate,
-        ) {
-            return self.response_error(task, e);
-        }
-        // The row arriving at the destination meets the destination's
-        // declared numeric columns.
-        let fitted = match fit_kv_image(&item_bytes, declared) {
-            Ok(fitted) => fitted,
-            Err(e) => return self.response_error(task, e),
-        };
-
-        // The row leaving the source and the row arriving at the destination
-        // are two images to two independent policies. Both are decided before
-        // the source is tombstoned, so a rejected move never removes the row
-        // it could not deliver.
-        if let Err(e) = self.stage_admit_kv_image(&source_ctx, &item_bytes, source_rls_write_check)
-        {
-            return self.response_error(task, e);
-        }
-        let dest_bytes = fitted.unwrap_or(item_bytes);
-        if let Err(e) = self.stage_admit_kv_image(&dest_ctx, &dest_bytes, dest_rls_write_check) {
-            return self.response_error(task, e);
-        }
-        if let Err(e) = self.check_kv_constraints(
-            dest_ctx.database_id,
-            cx.tid,
-            dest_collection,
-            &dest_bytes,
-            dest_key,
-        ) {
-            return self.response_error(task, e);
-        }
-        // The arriving row is held to the row limit before the source row is
-        // tombstoned.
-        if let Err(e) =
-            crate::engine::kv::KvRowTooLarge::check(dest_ctx.collection, dest_key, &dest_bytes)
-        {
-            return self.response_error(task, e);
-        }
-
-        let source_expiry = match self.stage_kv_live_expiry(&source_ctx, item_key) {
-            Ok(expiry) => expiry,
-            Err(e) => return self.response_error(task, e),
-        };
-        if let Err(e) = self.stage_tombstone_clearing_ttl(&source_ctx) {
-            return self.response_error(task, e);
-        }
-        if let Err(e) =
-            self.stage_put_with_carried_expiry(&dest_ctx, source_expiry, dest_bytes)
-        {
-            return self.response_error(task, e);
-        }
-
-        let item_str = String::from_utf8_lossy(item_key);
-        let dest_str = String::from_utf8_lossy(dest_key);
-        match response_codec::encode_json_as_msgpack(&serde_json::json!({
-            "item_key": item_str,
-            "dest_key": dest_str,
-            "source_collection": source_collection,
-            "dest_collection": dest_collection,
         })) {
             Ok(payload) => self.response_with_payload(task, payload),
             Err(e) => self.response_error(task, e),

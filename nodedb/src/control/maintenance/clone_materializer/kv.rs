@@ -221,11 +221,13 @@ async fn scan_source_page(state: &SharedState, scan: SourceScan<'_>) -> crate::R
 }
 
 /// The entries of one materialize-scan page and the next cursor.
-type ScanPage = (Vec<SourceKey>, Vec<u8>);
+pub(in crate::control) type ScanPage = (Vec<SourceKey>, Vec<u8>);
 
 /// Parse the msgpack payload emitted by `execute_kv_materialize_scan`:
 ///   `[next_cursor: bin, entries: [[key: bin, value: bin, sys_from, expire_at_ms], ...]]`.
-fn parse_materialize_scan_payload(payload: &[u8]) -> crate::Result<ScanPage> {
+pub(in crate::control) fn parse_materialize_scan_payload(
+    payload: &[u8],
+) -> crate::Result<ScanPage> {
     use nodedb_query::msgpack_scan;
 
     if payload.is_empty() {

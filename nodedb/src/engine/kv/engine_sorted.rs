@@ -3,7 +3,7 @@
 //! KvEngine methods for sorted index lifecycle and query.
 //!
 //! Extends `KvEngine` with:
-//! - `register_sorted_index()` / `drop_sorted_index()` — DDL
+//! - `register_sorted_index_at()` / `drop_sorted_index()` — DDL
 //! - `sorted_index_rank()` / `sorted_index_top_k()` / etc. — query
 //!
 //! Write-time maintenance is NOT here. `KvEngine::put` / `delete` /
@@ -14,6 +14,8 @@
 
 use super::engine::KvEngine;
 use super::engine_helpers::table_key;
+use super::hash_table::KvHashTable;
+use super::sorted_index::SortedIndex;
 use super::sorted_index::manager::SortedIndexDef;
 
 /// Parameters for [`KvEngine::sorted_index_range`].
@@ -28,10 +30,9 @@ pub struct SortedIndexRangeParams<'a> {
 }
 
 impl KvEngine {
-    /// Register a new sorted index with backfill from existing KV data.
-    ///
-    /// Scans the hash table for all entries, extracts sort key columns,
-    /// and populates the order-statistic tree. Returns backfill count.
+    /// [`register_sorted_index_at`](Self::register_sorted_index_at) at the
+    /// wall clock.
+    #[cfg(test)]
     pub fn register_sorted_index(
         &mut self,
         database_id: u64,
@@ -39,8 +40,22 @@ impl KvEngine {
         collection: &str,
         def: SortedIndexDef,
     ) -> Result<u32, super::engine::KvIdentityConflict> {
+        self.register_sorted_index_at(database_id, tenant_id, collection, def, super::current_ms())
+    }
+
+    /// Register a new sorted index with backfill from existing KV data.
+    ///
+    /// Scans the hash table for the rows live at `now_ms`, extracts sort key
+    /// columns, and populates the order-statistic tree. Returns backfill count.
+    pub fn register_sorted_index_at(
+        &mut self,
+        database_id: u64,
+        tenant_id: u64,
+        collection: &str,
+        def: SortedIndexDef,
+        now_ms: u64,
+    ) -> Result<u32, super::engine::KvIdentityConflict> {
         let tkey = table_key(database_id, tenant_id, collection);
-        let now_ms = super::current_ms();
 
         // Name the collection even when it holds no rows yet: the checkpoint
         // writer recovers a collection's identity from these reverse maps, and
@@ -99,6 +114,28 @@ impl KvEngine {
 
     // ── Query methods ──────────────────────────────────────────────────
 
+    /// Resolve the index and its backing hash table when that table currently
+    /// holds any TTL-bearing entries. Persistent collections return `None` for
+    /// the table so queries stay on the O(log N) / O(1) order-statistic path.
+    fn sorted_index_with_ttl_table(
+        &self,
+        database_id: u64,
+        tenant_id: u64,
+        index_name: &str,
+    ) -> Option<(&SortedIndex, Option<&KvHashTable>)> {
+        let index = self
+            .sorted_indexes
+            .get_index(database_id, tenant_id, index_name)?;
+        let collection = &index.def().collection;
+        let tkey = table_key(database_id, tenant_id, collection);
+        let ttl_table = self
+            .tables
+            .get(&tkey)
+            .filter(|_| self.table_identity_matches(tkey, database_id, tenant_id, collection))
+            .filter(|t| t.has_ttl_entries());
+        Some((index, ttl_table))
+    }
+
     pub fn sorted_index_rank(
         &self,
         database_id: u64,
@@ -107,8 +144,15 @@ impl KvEngine {
         primary_key: &[u8],
         now_ms: u64,
     ) -> Option<u32> {
-        self.sorted_indexes
-            .rank(database_id, tenant_id, index_name, primary_key, now_ms)
+        let (index, ttl_table) =
+            self.sorted_index_with_ttl_table(database_id, tenant_id, index_name)?;
+        match ttl_table {
+            Some(table) => {
+                let is_live = |pk: &[u8]| table.is_live(pk, now_ms);
+                index.rank_filtered(primary_key, now_ms, Some(&is_live))
+            }
+            None => index.rank_filtered(primary_key, now_ms, None),
+        }
     }
 
     pub fn sorted_index_top_k(
@@ -119,8 +163,15 @@ impl KvEngine {
         k: u32,
         now_ms: u64,
     ) -> Option<Vec<(u32, Vec<u8>)>> {
-        self.sorted_indexes
-            .top_k(database_id, tenant_id, index_name, k, now_ms)
+        let (index, ttl_table) =
+            self.sorted_index_with_ttl_table(database_id, tenant_id, index_name)?;
+        Some(match ttl_table {
+            Some(table) => {
+                let is_live = |pk: &[u8]| table.is_live(pk, now_ms);
+                index.top_k_filtered(k, now_ms, Some(&is_live))
+            }
+            None => index.top_k_filtered(k, now_ms, None),
+        })
     }
 
     pub fn sorted_index_range(
@@ -135,14 +186,15 @@ impl KvEngine {
             score_max,
             now_ms,
         } = params;
-        self.sorted_indexes.range(
-            database_id,
-            tenant_id,
-            index_name,
-            score_min,
-            score_max,
-            now_ms,
-        )
+        let (index, ttl_table) =
+            self.sorted_index_with_ttl_table(database_id, tenant_id, index_name)?;
+        Some(match ttl_table {
+            Some(table) => {
+                let is_live = |pk: &[u8]| table.is_live(pk, now_ms);
+                index.range_filtered(score_min, score_max, now_ms, Some(&is_live))
+            }
+            None => index.range_filtered(score_min, score_max, now_ms, None),
+        })
     }
 
     pub fn sorted_index_count(
@@ -152,8 +204,15 @@ impl KvEngine {
         index_name: &str,
         now_ms: u64,
     ) -> Option<u32> {
-        self.sorted_indexes
-            .count(database_id, tenant_id, index_name, now_ms)
+        let (index, ttl_table) =
+            self.sorted_index_with_ttl_table(database_id, tenant_id, index_name)?;
+        Some(match ttl_table {
+            Some(table) => {
+                let is_live = |pk: &[u8]| table.is_live(pk, now_ms);
+                index.count_filtered(now_ms, Some(&is_live))
+            }
+            None => index.count_filtered(now_ms, None),
+        })
     }
 
     pub fn sorted_index_score(
@@ -162,9 +221,17 @@ impl KvEngine {
         tenant_id: u64,
         index_name: &str,
         primary_key: &[u8],
+        now_ms: u64,
     ) -> Option<Vec<u8>> {
-        self.sorted_indexes
-            .score(database_id, tenant_id, index_name, primary_key)
+        let (index, ttl_table) =
+            self.sorted_index_with_ttl_table(database_id, tenant_id, index_name)?;
+        match ttl_table {
+            Some(table) => {
+                let is_live = |pk: &[u8]| table.is_live(pk, now_ms);
+                index.score_filtered(primary_key, Some(&is_live))
+            }
+            None => index.score_filtered(primary_key, None),
+        }
     }
 
     pub fn sorted_index_def(
@@ -181,3 +248,7 @@ impl KvEngine {
 #[cfg(test)]
 #[path = "engine_sorted_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine_sorted_ttl_tests.rs"]
+mod ttl_tests;

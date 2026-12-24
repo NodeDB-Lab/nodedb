@@ -144,6 +144,20 @@ impl KvEngine {
         self.tables.get(&tkey)?.get_entry_meta(key)
     }
 
+    /// The absolute expiry instant `key` stores, `0` for none and for an
+    /// absent key. Expiry is not judged: the caller has read the row live.
+    pub fn stored_expiry_ms(
+        &self,
+        database_id: u64,
+        tenant_id: u64,
+        collection: &str,
+        key: &[u8],
+    ) -> u64 {
+        self.get_ttl_meta(database_id, tenant_id, collection, key)
+            .filter(|meta| meta.has_ttl)
+            .map_or(0, |meta| meta.expire_at_ms)
+    }
+
     /// The complete stored state of `key`, or `None` when it is absent or
     /// expired.
     pub fn entry_image(

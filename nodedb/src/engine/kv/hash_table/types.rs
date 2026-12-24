@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use nodedb_types::Surrogate;
 
-use super::super::entry::KvEntry;
+use super::super::entry::{KvEntry, NO_EXPIRY};
 use super::super::hash_helpers::{extract_value_from, read_value_from};
 use super::super::history::KvHistory;
 use super::super::slab::SlabAllocator;
@@ -85,6 +85,12 @@ pub struct KvHashTable {
     /// Sum of [`KvEntry::mem_size`] over every live entry, primary and
     /// rehash source. Maintained by every insert, overwrite, and removal.
     pub(super) entry_bytes: usize,
+
+    /// Count of stored entries (primary + rehash source) whose `expire_at_ms`
+    /// is not [`NO_EXPIRY`]. Maintained on every insert, overwrite, expiry
+    /// update, and removal so sorted-index reads skip table liveness probes on
+    /// persistent collections.
+    pub(super) ttl_entries: usize,
 }
 
 impl KvHashTable {
@@ -112,7 +118,29 @@ impl KvHashTable {
             surrogate_to_key: HashMap::new(),
             history: KvHistory::default(),
             entry_bytes: 0,
+            ttl_entries: 0,
         }
+    }
+
+    /// Update [`Self::ttl_entries`] when a stored entry's expiry changes from
+    /// `old_expire` to `new_expire` (`NO_EXPIRY` for an absent slot).
+    pub(super) fn adjust_ttl_count(&mut self, old_expire: u64, new_expire: u64) {
+        if old_expire == NO_EXPIRY && new_expire != NO_EXPIRY {
+            self.ttl_entries += 1;
+        } else if old_expire != NO_EXPIRY && new_expire == NO_EXPIRY {
+            self.ttl_entries = self.ttl_entries.saturating_sub(1);
+        }
+    }
+
+    /// Whether any stored entry in this table carries a TTL.
+    pub fn has_ttl_entries(&self) -> bool {
+        self.ttl_entries > 0
+    }
+
+    /// Whether `key` is present in this table and not expired at `now_ms`.
+    pub fn is_live(&self, key: &[u8], now_ms: u64) -> bool {
+        self.find_entry(key)
+            .is_some_and(|entry| !entry.is_expired(now_ms))
     }
 
     /// Ended versions of every key in this table.
