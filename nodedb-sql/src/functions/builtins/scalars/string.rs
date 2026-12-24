@@ -5,7 +5,7 @@
 //! The plan-time existence gate rejects any name missing
 //! here, so this list is audited to match every match arm in
 //! `nodedb_query::functions::string::try_eval` exactly: `upper`, `lower`,
-//! `trim`, `ltrim`, `rtrim`, `length` / `char_length` / `character_length`,
+//! `trim`, `btrim`, `ltrim`, `rtrim`, `length` / `char_length` / `character_length`,
 //! `substr` / `substring`, `concat`, `replace`, `reverse`. Before this
 //! audit `ltrim`, `rtrim`, `char_length`, `character_length`, `substr`, and
 //! `reverse` were runtime-only, unreachable from SQL via the gate. Keep both
@@ -51,28 +51,37 @@ pub(super) fn string_functions() -> Vec<FunctionMeta> {
             "trim",
             Scalar,
             1,
-            1,
+            2,
             no_trigger(),
             Some(ColumnType::String),
-            arg_types::STRING_1_ARGS,
+            arg_types::TRIM_ARGS,
+        ),
+        m(
+            "btrim",
+            Scalar,
+            1,
+            2,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::TRIM_ARGS,
         ),
         m(
             "ltrim",
             Scalar,
             1,
-            1,
+            2,
             no_trigger(),
             Some(ColumnType::String),
-            arg_types::STRING_1_ARGS,
+            arg_types::TRIM_ARGS,
         ),
         m(
             "rtrim",
             Scalar,
             1,
-            1,
+            2,
             no_trigger(),
             Some(ColumnType::String),
-            arg_types::STRING_1_ARGS,
+            arg_types::TRIM_ARGS,
         ),
         // `char_length` / `character_length` are SQL-standard aliases for
         // `length` — same `nodedb_query::functions::string::try_eval` match

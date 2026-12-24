@@ -289,9 +289,13 @@ pub(super) fn sql_expr_to_scan_filters(
         SqlExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => {
+            if escape.is_some() {
+                return vec![expr_filter(root)];
+            }
             let field = match expr.as_ref() {
                 SqlExpr::Column { table, name } => qualified_name(table.as_deref(), name),
                 _ => return vec![expr_filter(root)],

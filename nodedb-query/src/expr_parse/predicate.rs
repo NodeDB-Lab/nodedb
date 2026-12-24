@@ -99,10 +99,11 @@ fn in_list(target: SqlExpr, list: Vec<SqlExpr>, negated: bool) -> SqlExpr {
     } else {
         (BinaryOp::Eq, BinaryOp::Or)
     };
-    list.into_iter()
+    let comparisons: Vec<SqlExpr> = list
+        .into_iter()
         .map(|item| binary(target.clone(), compare, item))
-        .reduce(|acc, next| binary(acc, combine, next))
-        .unwrap_or(SqlExpr::Literal(Value::Bool(negated)))
+        .collect();
+    SqlExpr::balanced_binary(comparisons, combine).unwrap_or(SqlExpr::Literal(Value::Bool(negated)))
 }
 
 /// `target BETWEEN low AND high` as `target >= low AND target <= high`.
@@ -234,5 +235,30 @@ mod tests {
         let (_, deps) =
             parse_generated_expr("a LIKE b AND c IN (d, 1) AND e BETWEEN f AND g").expect("parses");
         assert_eq!(deps, vec!["a", "b", "c", "d", "e", "f", "g"]);
+    }
+
+    #[test]
+    fn large_in_list_round_trips_codec_and_evaluates() {
+        let items = (0..256)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!("x IN ({items})");
+        let (expr, _) = parse_generated_expr(&text).expect("parses");
+        let bytes = zerompk::to_msgpack_vec(&expr).expect("encode");
+        let decoded: crate::expr::SqlExpr = zerompk::from_msgpack(&bytes).expect("decode");
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        assert_eq!(
+            decoded
+                .eval(&Value::from(serde_json::json!({"x": 200})), &crs)
+                .expect("eval hit"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            decoded
+                .eval(&Value::from(serde_json::json!({"x": 300})), &crs)
+                .expect("eval miss"),
+            Value::Bool(false)
+        );
     }
 }

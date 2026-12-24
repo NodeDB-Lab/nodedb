@@ -9,7 +9,8 @@
 
 use crate::engine_rules::AggregateParams;
 use crate::types::{
-    AggregateExpr, BinaryOp, ColumnInfo, Filter, FilterExpr, SqlDataType, SqlExpr, UnaryOp,
+    AggregateExpr, BinaryOp, ColumnInfo, Filter, FilterExpr, SqlDataType, SqlExpr,
+    TIMESERIES_BUCKET_KEY, UnaryOp,
 };
 
 /// Aggregate functions the grouped timeseries scan accumulates.
@@ -68,6 +69,15 @@ pub(super) fn native_shape(p: &AggregateParams) -> Option<NativeShape> {
     // A HAVING term over a `time_bucket` key binds to an expression name the
     // grouped scan's `bucket` column does not carry.
     if !p.having.is_empty() && bucket_interval_ms > 0 {
+        return None;
+    }
+    // The grouped scan emits the time bucket under `TIMESERIES_BUCKET_KEY`,
+    // which collides with any GROUP BY column of the same name.
+    if bucket_interval_ms > 0
+        && group_columns
+            .iter()
+            .any(|col| col.eq_ignore_ascii_case(TIMESERIES_BUCKET_KEY))
+    {
         return None;
     }
     p.aggregates
@@ -268,5 +278,80 @@ mod tests {
             }),
         };
         assert!(native_shape(&params(vec![div_expr])).is_none());
+    }
+
+    #[test]
+    fn bucket_group_column_with_time_bucket_falls_back_from_native_shape() {
+        let base_params = |group_by: Vec<SqlExpr>, time_bucket| AggregateParams {
+            collection: "m".into(),
+            alias: None,
+            filters: Vec::new(),
+            group_by,
+            aggregates: vec![AggregateExpr {
+                function: "count".into(),
+                args: vec![SqlExpr::Wildcard],
+                alias: "count".into(),
+                distinct: false,
+                grouping_col_index: None,
+                filter_text: None,
+                arg_text: None,
+            }],
+            having: Vec::new(),
+            limit: usize::MAX,
+            time_bucket,
+            grouping_sets: None,
+            columns: vec![
+                ColumnInfo {
+                    name: "ts".into(),
+                    data_type: SqlDataType::Timestamp,
+                    nullable: false,
+                    is_primary_key: false,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                },
+                ColumnInfo {
+                    name: "bucket".into(),
+                    data_type: SqlDataType::String,
+                    nullable: true,
+                    is_primary_key: false,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                },
+                ColumnInfo {
+                    name: "host".into(),
+                    data_type: SqlDataType::String,
+                    nullable: true,
+                    is_primary_key: false,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                },
+            ],
+            has_auto_tier: true,
+            bitemporal: false,
+            temporal: crate::temporal::TemporalScope::default(),
+            hidden_aggregates: false,
+            input_joins: false,
+            time_key: Some("ts".into()),
+        };
+
+        let col = |name: &str| SqlExpr::Column {
+            table: None,
+            name: name.into(),
+        };
+        let tb = Some(crate::engine_rules::TimeBucketKey {
+            group_index: 1,
+            interval_ms: 3_600_000,
+        });
+
+        assert!(native_shape(&base_params(vec![col("bucket"), bucket("ts")], tb)).is_none());
+        assert!(native_shape(&base_params(vec![col("BUCKET"), bucket("ts")], tb)).is_none());
+        assert!(native_shape(&base_params(vec![col("bucket")], None)).is_some());
+        assert!(native_shape(&base_params(vec![col("host"), bucket("ts")], tb)).is_some());
     }
 }

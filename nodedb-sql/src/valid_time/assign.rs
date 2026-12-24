@@ -7,7 +7,7 @@ use nodedb_crs::CrsContext;
 use super::coerce::{not_a_time, value_to_ms};
 use super::columns::ValidColumn;
 use super::rows::check_ordered;
-use crate::error::Result;
+use crate::error::{Result, SqlError};
 use crate::planner::const_fold::fold_constant_default;
 use crate::types::ValidIntervalAssign;
 use crate::types_expr::SqlExpr;
@@ -25,6 +25,8 @@ pub(crate) fn extract_valid_assign(
     describing: bool,
 ) -> Result<ValidIntervalAssign> {
     let mut assign = ValidIntervalAssign::default();
+    let mut seen_from = false;
+    let mut seen_until = false;
     let mut kept = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments.drain(..) {
         if name.contains(',')
@@ -36,6 +38,17 @@ pub(crate) fn extract_valid_assign(
             kept.push((name, expr));
             continue;
         };
+        let seen = match column {
+            ValidColumn::From => &mut seen_from,
+            ValidColumn::Until => &mut seen_until,
+        };
+        if std::mem::replace(seen, true) {
+            return Err(SqlError::Parse {
+                detail: format!(
+                    "duplicate valid-time column `{name}` for collection '{collection}'"
+                ),
+            });
+        }
         let Some(value) = fold_constant_default(&expr, crs)? else {
             return Err(not_a_time(
                 collection,
@@ -148,5 +161,22 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_bound_set_twice_is_refused() {
+        let mut assignments = vec![
+            (
+                "_ts_valid_from".to_string(),
+                SqlExpr::Literal(crate::types_expr::SqlValue::Int(10)),
+            ),
+            (
+                "_TS_VALID_FROM".to_string(),
+                SqlExpr::Literal(crate::types_expr::SqlValue::Int(20)),
+            ),
+        ];
+        let err = extract_valid_assign("bt", &mut assignments, &crs(), false)
+            .expect_err("a repeated bound is refused");
+        assert!(matches!(err, crate::error::SqlError::Parse { .. }), "{err}");
     }
 }

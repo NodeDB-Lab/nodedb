@@ -1,4 +1,4 @@
-use super::inline_params;
+use super::{bind_request_params, inline_params};
 use crate::bridge::envelope::PhysicalPlan;
 use nodedb_physical::physical_plan::{ColumnarOp, DocumentOp};
 use nodedb_types::Value;
@@ -43,6 +43,35 @@ fn native_params_inline_typed_values_as_typed_literals() {
 fn unbindable_params_are_errors() {
     assert!(inline_params("SELECT 'open $1", &[Value::Integer(1)]).is_err());
     assert!(inline_params("SELECT $3", &[Value::Integer(1)]).is_err());
+}
+
+/// An empty or omitted parameter list still binds, so a placeholder with no
+/// value is refused. A request with no list and no `$` keeps its SQL as sent.
+#[test]
+fn empty_or_omitted_param_list_refuses_unbound_placeholder() {
+    let empty: &[Value] = &[];
+    for params in [None, Some(empty)] {
+        assert!(
+            bind_request_params("SELECT $1", params).is_err(),
+            "{params:?}"
+        );
+        assert!(
+            bind_request_params("UPSERT INTO t (id) VALUES ($1)", params).is_err(),
+            "{params:?}"
+        );
+        assert!(
+            bind_request_params("SEARCH t USING FTS($1)", params).is_err(),
+            "{params:?}"
+        );
+        assert_eq!(
+            bind_request_params("SELECT 'price $1'", params).expect("binds"),
+            Some("SELECT 'price $1'".to_string())
+        );
+    }
+    assert_eq!(
+        bind_request_params("SELECT 1", None).expect("no list"),
+        None
+    );
 }
 
 #[test]

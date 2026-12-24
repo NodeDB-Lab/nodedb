@@ -121,11 +121,17 @@ impl<'a> GroupRow<'a> {
     fn names(&self) -> GroupRowNames {
         GroupRowNames {
             renames: self
-                .key_names
+                .group_by
                 .iter()
+                .zip(&self.key_names)
                 .zip(&self.row_names)
-                .filter(|(from, to)| from != to)
-                .map(|(from, to)| (from.clone(), to.clone()))
+                .map(|((key, from), to)| {
+                    let table = match key {
+                        SqlExpr::Column { table, .. } => table.clone(),
+                        _ => None,
+                    };
+                    ((table, from.clone()), to.clone())
+                })
                 .collect(),
         }
     }

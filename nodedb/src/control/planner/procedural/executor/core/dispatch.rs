@@ -15,7 +15,7 @@ use crate::control::system_txn::{OpenSystemTxn, SystemTxnStatement};
 /// `INSERT` and `UPSERT` go to the planner: the router's object-literal and
 /// `UPSERT INTO` forms fire the target's triggers again.
 fn routes_through_ddl_router(sql: &str) -> bool {
-    let head = sql.trim_start();
+    let head = crate::control::server::shared::request_runner::trim_leading_comments(sql);
     let starts_with = |word: &str| {
         head.get(..word.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))

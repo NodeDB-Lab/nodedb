@@ -146,7 +146,7 @@ pub(super) fn plan_update_from(
     let value_scope = join_scope
         .clone()
         .with_column_naming(ColumnNaming::JoinWriteRow);
-    let (mut assigns, _) = convert_assignments(
+    let (mut assigns, volatile_defaults) = convert_assignments(
         &update.assignments,
         &target_scope,
         &value_scope,
@@ -222,6 +222,7 @@ pub(super) fn plan_update_from(
         assignments: assigns,
         target_filters: split.target_filters,
         returning: None,
+        volatile_defaults,
     })
 }
 
@@ -745,5 +746,52 @@ mod tests {
             side("flag = true"),
             Err(SqlError::AmbiguousColumn { .. })
         ));
+    }
+
+    #[test]
+    fn update_from_with_volatile_default_marks_plan_data_dependent() {
+        struct DefaultCatalog;
+        impl SqlCatalog for DefaultCatalog {
+            fn get_collection(
+                &self,
+                _: DatabaseId,
+                name: &str,
+            ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+                match name {
+                    "t" => {
+                        let mut target = info("t");
+                        target.columns.push(ColumnInfo {
+                            name: "token".into(),
+                            data_type: SqlDataType::String,
+                            nullable: false,
+                            is_primary_key: false,
+                            default: Some("uuid_v4()".into()),
+                            raw_type: None,
+                            int_width: None,
+                            float_width: None,
+                        });
+                        Ok(Some(target))
+                    }
+                    "s" => Ok(Some(info("s"))),
+                    _ => Ok(None),
+                }
+            }
+        }
+
+        let statements =
+            parse_sql("UPDATE t SET token = DEFAULT FROM s WHERE t.id = s.id").expect("parses");
+        let plans = super::super::update_delete::plan_update(&statements[0], &DefaultCatalog)
+            .expect("plans");
+        let SqlPlan::UpdateFrom {
+            volatile_defaults, ..
+        } = &plans[0]
+        else {
+            panic!("expected UpdateFrom, got {:?}", plans[0]);
+        };
+        assert!(*volatile_defaults);
+        assert_eq!(
+            plans[0].cache_eligibility(),
+            PlanCacheEligibility::DataDependent
+        );
     }
 }

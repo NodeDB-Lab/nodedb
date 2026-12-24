@@ -141,7 +141,22 @@ impl TableScope {
         table.info.columns.iter().any(|c| c.name == column)
     }
 
+    fn is_ambiguous_in_table(table: &ResolvedTable, column: &str) -> bool {
+        table
+            .info
+            .columns
+            .iter()
+            .filter(|c| c.name == column)
+            .count()
+            > 1
+    }
+
     fn validate_column(&self, table: &ResolvedTable, column: &str) -> Result<()> {
+        if Self::is_ambiguous_in_table(table, column) {
+            return Err(SqlError::AmbiguousColumn {
+                column: column.into(),
+            });
+        }
         if self.column_exists(table, column) {
             Ok(())
         } else {
@@ -172,7 +187,12 @@ impl TableScope {
         if let Some(tref) = qualifier {
             let tref_lower = tref.to_lowercase();
             return match self.tables.get(&tref_lower) {
-                Some(table) if self.column_exists(table, col) => Some(table),
+                Some(table)
+                    if !Self::is_ambiguous_in_table(table, col)
+                        && self.column_exists(table, col) =>
+                {
+                    Some(table)
+                }
                 Some(_) => None,
                 None => self
                     .outer
@@ -305,6 +325,11 @@ impl TableScope {
             .filter(|table| table.info.columns.iter().any(|c| c.name == col))
             .collect();
         match declared.as_slice() {
+            &[table] if Self::is_ambiguous_in_table(table, col) => {
+                return Err(SqlError::AmbiguousColumn {
+                    column: col.to_string(),
+                });
+            }
             &[table] => return Ok(BareColumn::Relation(table)),
             [] => {}
             _ => {
@@ -374,21 +399,45 @@ impl TableScope {
     }
 
     /// Reject a `USING (column)` key that `right_ref`'s relation or every
-    /// other relation lacks. Both sides of the join must carry it.
+    /// other relation lacks, or that either side declares more than once.
     pub fn check_using_column(&self, right_ref: Option<&str>, column: &str) -> Result<()> {
         let col = column;
         let right_key = right_ref.map(str::to_lowercase);
         let right = right_key.as_deref().and_then(|key| self.tables.get(key));
-        let carriers = self
+        let carriers: Vec<(&str, &ResolvedTable)> = self
             .order
             .iter()
             .filter(|key| !self.qualified_only.contains(*key))
-            .filter(|key| self.column_exists(&self.tables[*key], col));
+            .filter_map(|key| {
+                let table = &self.tables[key];
+                self.column_exists(table, col)
+                    .then_some((key.as_str(), table))
+            })
+            .collect();
         let has_both = match (right, right_key.as_deref()) {
             (Some(right), Some(key)) => {
-                self.column_exists(right, col) && carriers.into_iter().any(|k| k != key)
+                if Self::is_ambiguous_in_table(right, col)
+                    || carriers
+                        .iter()
+                        .any(|(k, t)| *k != key && Self::is_ambiguous_in_table(t, col))
+                {
+                    return Err(SqlError::AmbiguousColumn {
+                        column: col.to_string(),
+                    });
+                }
+                self.column_exists(right, col) && carriers.iter().any(|(k, _)| *k != key)
             }
-            _ => carriers.count() >= 2,
+            _ => {
+                if carriers
+                    .iter()
+                    .any(|(_, t)| Self::is_ambiguous_in_table(t, col))
+                {
+                    return Err(SqlError::AmbiguousColumn {
+                        column: col.to_string(),
+                    });
+                }
+                carriers.len() >= 2
+            }
         };
         if has_both {
             Ok(())
@@ -902,6 +951,51 @@ mod tests {
         assert!(
             matches!(err, SqlError::UnknownColumn { .. }),
             "expected UnknownColumn, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_columns_on_single_relation_are_ambiguous() {
+        let dup = strict_collection("d", vec!["id", "id", "title"]);
+        let single = scope_with(dup.clone());
+        for check in [
+            single.check_name(Some("d"), "id"),
+            single.check_name(None, "id"),
+        ] {
+            let err = check.expect_err("duplicate column must fail");
+            assert!(
+                matches!(err, SqlError::AmbiguousColumn { ref column } if column == "id"),
+                "{err:?}"
+            );
+        }
+        assert!(single.resolve_table_for_column(Some("d"), "id").is_none());
+        assert!(single.resolve_table_for_column(None, "id").is_none());
+        single
+            .check_name(Some("d"), "title")
+            .expect("unique column");
+        assert!(
+            single
+                .resolve_table_for_column(Some("d"), "title")
+                .is_some()
+        );
+
+        let join = join_scope(vec![
+            ("d", dup),
+            ("a", strict_collection("articles", vec!["id", "views"])),
+        ]);
+        let err = join
+            .check_using_column(Some("d"), "id")
+            .expect_err("using duplicate column must fail");
+        assert!(
+            matches!(err, SqlError::AmbiguousColumn { ref column } if column == "id"),
+            "{err:?}"
+        );
+        let err = join
+            .check_using_column(Some("a"), "id")
+            .expect_err("using duplicate column on left must fail");
+        assert!(
+            matches!(err, SqlError::AmbiguousColumn { ref column } if column == "id"),
+            "{err:?}"
         );
     }
 }

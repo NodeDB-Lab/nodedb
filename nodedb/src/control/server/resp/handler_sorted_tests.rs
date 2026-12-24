@@ -47,14 +47,15 @@ fn entry_keeps_an_infinite_score_and_the_member() {
 
 #[test]
 fn large_stop_saturates() {
-    assert_eq!(top_k_for_stop(0), 1);
-    assert_eq!(top_k_for_stop(-1), u32::MAX);
+    assert_eq!(top_k_for_range(0, 0), 1);
+    assert_eq!(top_k_for_range(0, -1), u32::MAX);
+    assert_eq!(top_k_for_range(-2, 1), u32::MAX);
     for stop in [
         i64::from(u32::MAX) - 1,
         i64::from(u32::MAX),
         i64::from(u32::MAX) + 1,
         i64::MAX,
     ] {
-        assert_eq!(top_k_for_stop(stop), u32::MAX);
+        assert_eq!(top_k_for_range(0, stop), u32::MAX);
     }
 }

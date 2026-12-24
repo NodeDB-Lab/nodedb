@@ -104,6 +104,7 @@ pub struct UpdateFromParams {
     /// Filters that apply only to the target.
     pub target_filters: Vec<Filter>,
     pub returning: Option<crate::types::ResolvedReturning>,
+    pub volatile_defaults: bool,
 }
 
 /// Parameters for planning a DELETE operation.

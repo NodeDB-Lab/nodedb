@@ -12,17 +12,16 @@ use super::core::NodeDbPgHandler;
 use super::shape_encode;
 
 impl NodeDbPgHandler {
-    /// Handle FETCH [ALL | FORWARD n | BACKWARD n | n] FROM cursor_name.
+    /// Handle one FETCH statement. See `parse_fetch` for the forms.
     pub(super) fn handle_fetch(
         &self,
         session_id: SessionId,
         sql: &str,
-        upper: &str,
     ) -> PgWireResult<Vec<Response>> {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
+        let parts: Vec<&str> = sql.trim_end_matches(';').split_whitespace().collect();
 
         // Parse fetch direction and count.
-        let (direction, count, cursor_name) = parse_fetch(upper, &parts)?;
+        let (direction, count, cursor_name) = parse_fetch(&parts)?;
 
         let rows = match direction {
             FetchDirection::Forward => {
@@ -54,17 +53,14 @@ impl NodeDbPgHandler {
         Ok(vec![response])
     }
 
-    /// Handle MOVE [FORWARD | BACKWARD] n IN cursor_name.
+    /// Handle one MOVE statement. It takes the forms of `parse_fetch`.
     pub(super) fn handle_move(
         &self,
         session_id: SessionId,
         upper: &str,
     ) -> PgWireResult<Vec<Response>> {
-        let parts: Vec<&str> = upper.split_whitespace().collect();
+        let parts: Vec<&str> = upper.trim_end_matches(';').split_whitespace().collect();
 
-        // MOVE FORWARD n IN cursor_name
-        // MOVE BACKWARD n IN cursor_name
-        // MOVE n IN cursor_name
         let (forward, count, cursor_name) = parse_move(&parts)?;
 
         let moved = self
@@ -82,100 +78,80 @@ enum FetchDirection {
     All,
 }
 
-/// Parse FETCH [ALL | FORWARD n | BACKWARD n | n] FROM cursor_name.
-fn parse_fetch(upper: &str, parts: &[&str]) -> PgWireResult<(FetchDirection, usize, String)> {
-    // FETCH ALL FROM cursor_name
-    if upper.contains(" ALL ") {
-        let from_idx = parts
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case("FROM"))
-            .unwrap_or(parts.len() - 1);
-        let cursor_name = parts.get(from_idx + 1).unwrap_or(&"default").to_lowercase();
-        return Ok((FetchDirection::All, 0, cursor_name));
+/// Parse FETCH or MOVE
+/// [NEXT | PRIOR | ALL | FORWARD [n | ALL] | BACKWARD [n | ALL] | n]
+/// [FROM | IN] cursor_name.
+fn parse_fetch(parts: &[&str]) -> PgWireResult<(FetchDirection, usize, String)> {
+    let verb = parts
+        .first()
+        .map_or_else(String::new, |word| word.to_ascii_uppercase());
+    let mut words = parts.get(1..).unwrap_or(&[]);
+    let is =
+        |word: Option<&&str>, keyword: &str| word.is_some_and(|w| w.eq_ignore_ascii_case(keyword));
+
+    let mut direction = FetchDirection::Forward;
+    // NEXT and PRIOR each name one row, so no count follows them.
+    let mut takes_count = true;
+    if is(words.first(), "NEXT") {
+        takes_count = false;
+        words = &words[1..];
+    } else if is(words.first(), "PRIOR") {
+        takes_count = false;
+        direction = FetchDirection::Backward;
+        words = &words[1..];
+    } else if is(words.first(), "FORWARD") {
+        words = &words[1..];
+    } else if is(words.first(), "BACKWARD") {
+        direction = FetchDirection::Backward;
+        words = &words[1..];
     }
 
-    // FETCH BACKWARD n FROM cursor_name
-    if upper.contains("BACKWARD") {
-        let bw_idx = parts
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case("BACKWARD"))
-            .unwrap_or(1);
-        let count = parts
-            .get(bw_idx + 1)
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let from_idx = parts
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case("FROM"))
-            .unwrap_or(parts.len() - 1);
-        let cursor_name = parts.get(from_idx + 1).unwrap_or(&"default").to_lowercase();
-        return Ok((FetchDirection::Backward, count, cursor_name));
+    let mut count = 1;
+    // A lone word is the cursor name, whatever it spells.
+    if takes_count && words.len() > 1 {
+        let word = words[0];
+        if word.eq_ignore_ascii_case("ALL") {
+            match direction {
+                FetchDirection::Backward => count = usize::MAX,
+                _ => direction = FetchDirection::All,
+            }
+            words = &words[1..];
+        } else if !word.eq_ignore_ascii_case("FROM") && !word.eq_ignore_ascii_case("IN") {
+            count = word
+                .parse::<usize>()
+                .map_err(|_| cursor_syntax_error(&format!("invalid {verb} count '{word}'")))?;
+            words = &words[1..];
+        }
     }
 
-    // FETCH FORWARD n FROM cursor_name
-    if upper.contains("FORWARD") {
-        let fw_idx = parts
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case("FORWARD"))
-            .unwrap_or(1);
-        let count = parts
-            .get(fw_idx + 1)
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let from_idx = parts
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case("FROM"))
-            .unwrap_or(parts.len() - 1);
-        let cursor_name = parts.get(from_idx + 1).unwrap_or(&"default").to_lowercase();
-        return Ok((FetchDirection::Forward, count, cursor_name));
+    if words.len() > 1 && (is(words.first(), "FROM") || is(words.first(), "IN")) {
+        words = &words[1..];
     }
-
-    // FETCH n FROM cursor_name (default: forward)
-    if parts.len() >= 4 && parts[2].eq_ignore_ascii_case("FROM") {
-        let count = parts[1].parse::<usize>().unwrap_or(1);
-        let cursor_name = parts[3].to_lowercase();
-        return Ok((FetchDirection::Forward, count, cursor_name));
+    match words {
+        [name] => Ok((direction, count, name.to_lowercase())),
+        _ => Err(cursor_syntax_error(&format!(
+            "syntax: {verb} [NEXT|PRIOR|FORWARD|BACKWARD] [<count>|ALL] [FROM|IN] <cursor_name>"
+        ))),
     }
-
-    // FETCH FROM cursor_name (1 row forward)
-    if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("FROM") {
-        let cursor_name = parts[2].to_lowercase();
-        return Ok((FetchDirection::Forward, 1, cursor_name));
-    }
-
-    // FETCH cursor_name (1 row forward)
-    let cursor_name = parts.get(1).unwrap_or(&"default").to_lowercase();
-    Ok((FetchDirection::Forward, 1, cursor_name))
 }
 
-/// Parse MOVE [FORWARD | BACKWARD] n IN cursor_name.
+/// Parse a MOVE statement into whether it moves forward, the row count and
+/// the cursor name.
 fn parse_move(parts: &[&str]) -> PgWireResult<(bool, usize, String)> {
-    // MOVE FORWARD n IN cursor_name
-    if parts.len() >= 5 && parts[1].eq_ignore_ascii_case("FORWARD") {
-        let count = parts[2].parse::<usize>().unwrap_or(1);
-        let cursor_name = parts[4].to_lowercase();
-        return Ok((true, count, cursor_name));
-    }
+    let (direction, count, cursor_name) = parse_fetch(parts)?;
+    Ok(match direction {
+        FetchDirection::Forward => (true, count, cursor_name),
+        FetchDirection::Backward => (false, count, cursor_name),
+        FetchDirection::All => (true, usize::MAX, cursor_name),
+    })
+}
 
-    // MOVE BACKWARD n IN cursor_name
-    if parts.len() >= 5 && parts[1].eq_ignore_ascii_case("BACKWARD") {
-        let count = parts[2].parse::<usize>().unwrap_or(1);
-        let cursor_name = parts[4].to_lowercase();
-        return Ok((false, count, cursor_name));
-    }
-
-    // MOVE n IN cursor_name (forward by default)
-    if parts.len() >= 4 && parts[2].eq_ignore_ascii_case("IN") {
-        let count = parts[1].parse::<usize>().unwrap_or(1);
-        let cursor_name = parts[3].to_lowercase();
-        return Ok((true, count, cursor_name));
-    }
-
-    Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+fn cursor_syntax_error(msg: &str) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
         "ERROR".to_owned(),
         "42601".to_owned(),
-        "syntax: MOVE [FORWARD|BACKWARD] <count> IN <cursor_name>".to_owned(),
-    ))))
+        msg.to_owned(),
+    )))
 }
 
 fn cursor_error(msg: &str) -> PgWireError {
@@ -185,3 +161,7 @@ fn cursor_error(msg: &str) -> PgWireError {
         msg.to_owned(),
     )))
 }
+
+#[cfg(test)]
+#[path = "cursor_cmds_tests.rs"]
+mod tests;

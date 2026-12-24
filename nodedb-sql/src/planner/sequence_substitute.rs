@@ -137,11 +137,13 @@ pub(super) fn resolve_sequence_accessors(
         SqlExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => SqlExpr::Like {
             expr: resolve(expr)?,
             pattern: resolve(pattern)?,
+            escape: escape.clone(),
             negated: *negated,
             case_insensitive: *case_insensitive,
         },

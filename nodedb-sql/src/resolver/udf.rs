@@ -225,11 +225,13 @@ fn substitute_params(expr: SqlExpr, bindings: &HashMap<String, SqlExpr>) -> SqlE
         SqlExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => SqlExpr::Like {
             expr: Box::new(substitute_params(*expr, bindings)),
             pattern: Box::new(substitute_params(*pattern, bindings)),
+            escape,
             negated,
             case_insensitive,
         },

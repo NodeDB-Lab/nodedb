@@ -102,7 +102,7 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             1,
             1,
             no_trigger(),
-            Some(ColumnType::String),
+            Some(ColumnType::Timestamptz),
             arg_types::DATETIME_1_ARGS,
         ),
         // `to_datetime` is an alias for `datetime` — same
@@ -114,7 +114,7 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             1,
             1,
             no_trigger(),
-            Some(ColumnType::String),
+            Some(ColumnType::Timestamptz),
             arg_types::DATETIME_1_ARGS,
         ),
         m(
@@ -183,7 +183,7 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             2,
             2,
             no_trigger(),
-            Some(ColumnType::String),
+            Some(ColumnType::Timestamptz),
             arg_types::DATE_PART_ARGS,
         ),
         // `datetrunc` is an alias for `date_trunc` — same match arm
@@ -194,7 +194,7 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             2,
             2,
             no_trigger(),
-            Some(ColumnType::String),
+            Some(ColumnType::Timestamptz),
             arg_types::DATE_PART_ARGS,
         ),
         m(
@@ -203,7 +203,7 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             2,
             2,
             no_trigger(),
-            Some(ColumnType::String),
+            Some(ColumnType::Timestamptz),
             arg_types::DATE_ARITH_ARGS,
         ),
         // `datetime_add` is an alias for `date_add` — same match arm
@@ -214,7 +214,7 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             2,
             2,
             no_trigger(),
-            Some(ColumnType::String),
+            Some(ColumnType::Timestamptz),
             arg_types::DATE_ARITH_ARGS,
         ),
         m(
@@ -223,7 +223,7 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             2,
             2,
             no_trigger(),
-            Some(ColumnType::String),
+            Some(ColumnType::Timestamptz),
             arg_types::DATE_ARITH_ARGS,
         ),
         // `datetime_sub` is an alias for `date_sub` — same match arm
@@ -234,7 +234,7 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             2,
             2,
             no_trigger(),
-            Some(ColumnType::String),
+            Some(ColumnType::Timestamptz),
             arg_types::DATE_ARITH_ARGS,
         ),
         m(
@@ -298,4 +298,30 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             arg_types::DATETIME_1_ARGS,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datetime_returning_scalars_declare_timestamptz() {
+        let fns = datetime_functions();
+        for name in [
+            "datetime",
+            "to_datetime",
+            "date_trunc",
+            "datetrunc",
+            "date_add",
+            "datetime_add",
+            "date_sub",
+            "datetime_sub",
+        ] {
+            let meta = fns
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("missing builtin {name}"));
+            assert_eq!(meta.return_type, Some(ColumnType::Timestamptz), "{name}");
+        }
+    }
 }

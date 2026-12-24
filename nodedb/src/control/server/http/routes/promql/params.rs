@@ -88,7 +88,8 @@ pub fn parse_time_ms(raw: &str) -> Option<i64> {
             return None;
         }
         let ms = (secs * 1000.0).round();
-        if ms < i64::MIN as f64 || ms > i64::MAX as f64 {
+        // i64::MAX rounds up to 2^63 in f64, so exclude the upper boundary itself.
+        if !ms.is_finite() || ms < i64::MIN as f64 || ms >= 9_223_372_036_854_775_808.0 {
             return None;
         }
         return Some(ms as i64);

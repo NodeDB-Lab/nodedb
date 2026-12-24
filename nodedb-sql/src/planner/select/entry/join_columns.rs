@@ -351,3 +351,28 @@ fn a_star_beside_an_evaluated_entry_projects_over_the_join() {
         );
     }
 }
+
+#[test]
+fn derived_duplicate_columns_allow_star_and_refuse_named_references() {
+    let join_body = "SELECT a.id, o.id FROM articles a JOIN orders o ON a.id = o.article_id";
+    let star_plan = plan_select_sql(&format!("SELECT * FROM ({join_body}) b"));
+    assert!(matches!(star_plan, SqlPlan::Cte(_)), "{star_plan:?}");
+
+    assert_ambiguous(&format!("SELECT b.id FROM ({join_body}) b"), "id");
+    assert_ambiguous(&format!("SELECT id FROM ({join_body}) b"), "id");
+    assert_ambiguous(
+        &format!("SELECT * FROM ({join_body}) b WHERE b.id = '1'"),
+        "id",
+    );
+    assert_ambiguous(
+        &format!("SELECT * FROM articles t JOIN ({join_body}) b ON b.id = t.id"),
+        "id",
+    );
+    assert_ambiguous(
+        "SELECT d.x FROM (SELECT id AS x, title AS x FROM articles) d",
+        "x",
+    );
+
+    let aliased = plan_select_sql(&format!("SELECT b.x, b.y FROM ({join_body}) b(x, y)"));
+    assert!(matches!(aliased, SqlPlan::Cte(_)), "{aliased:?}");
+}

@@ -128,10 +128,11 @@ pub enum SqlExpr {
         high: Box<SqlExpr>,
         negated: bool,
     },
-    /// `expr LIKE pattern` / `expr ILIKE pattern`
+    /// `expr LIKE pattern [ESCAPE escape]` / `expr ILIKE pattern [ESCAPE escape]`
     Like {
         expr: Box<SqlExpr>,
         pattern: Box<SqlExpr>,
+        escape: Option<SqlValue>,
         negated: bool,
         /// `true` for ILIKE (case-insensitive match), `false` for LIKE.
         case_insensitive: bool,

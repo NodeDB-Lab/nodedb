@@ -4,7 +4,7 @@
 
 use sqlparser::ast::{CaseWhen, Expr};
 
-use crate::error::Result;
+use crate::error::{Result, SqlError};
 use crate::resolver::ColumnScope;
 use crate::types::*;
 
@@ -58,14 +58,32 @@ pub(super) fn convert_between(
 pub(super) fn convert_like(
     expr: &Expr,
     pattern: &Expr,
+    escape_char: Option<&Expr>,
     negated: bool,
     case_insensitive: bool,
     depth: &mut usize,
     scope: &ColumnScope<'_>,
 ) -> Result<SqlExpr> {
+    let escape = match escape_char {
+        None => None,
+        Some(esc) => match convert_expr_depth(esc, depth, scope)? {
+            SqlExpr::Literal(SqlValue::String(text)) if text.chars().nth(1).is_some() => {
+                return Err(SqlError::InvalidFunction {
+                    detail: format!("LIKE ESCAPE must be empty or one character, got '{text}'"),
+                });
+            }
+            SqlExpr::Literal(val) => Some(val),
+            _ => {
+                return Err(SqlError::Unsupported {
+                    detail: "LIKE ESCAPE must be a literal".into(),
+                });
+            }
+        },
+    };
     Ok(SqlExpr::Like {
         expr: Box::new(convert_expr_depth(expr, depth, scope)?),
         pattern: Box::new(convert_expr_depth(pattern, depth, scope)?),
+        escape,
         negated,
         case_insensitive,
     })
@@ -100,7 +118,7 @@ pub(super) fn convert_case(
 
 #[cfg(test)]
 mod tests {
-    use crate::resolver::expr::convert::entry::tests::where_sql_expr;
+    use crate::resolver::expr::convert::entry::tests::{try_where_sql_expr, where_sql_expr};
     use crate::types::*;
 
     #[test]
@@ -156,14 +174,63 @@ mod tests {
         let expr = where_sql_expr("SELECT * FROM t WHERE name NOT ILIKE 'foo%'");
         match expr {
             SqlExpr::Like {
+                escape,
                 negated,
                 case_insensitive,
                 ..
             } => {
+                assert!(escape.is_none());
                 assert!(negated, "NOT ILIKE should be negated");
                 assert!(case_insensitive, "NOT ILIKE should be case-insensitive");
             }
             other => panic!("expected SqlExpr::Like, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn like_and_ilike_capture_escape_character() {
+        let like_esc = where_sql_expr("SELECT * FROM t WHERE code LIKE '50!%' ESCAPE '!'");
+        match like_esc {
+            SqlExpr::Like {
+                escape,
+                negated,
+                case_insensitive,
+                ..
+            } => {
+                assert_eq!(escape, Some(SqlValue::String("!".into())));
+                assert!(!negated);
+                assert!(!case_insensitive);
+            }
+            other => panic!("expected SqlExpr::Like, got {other:?}"),
+        }
+
+        let ilike_esc = where_sql_expr("SELECT * FROM t WHERE code ILIKE '50!%' ESCAPE '!'");
+        match ilike_esc {
+            SqlExpr::Like {
+                escape,
+                negated,
+                case_insensitive,
+                ..
+            } => {
+                assert_eq!(escape, Some(SqlValue::String("!".into())));
+                assert!(!negated);
+                assert!(case_insensitive);
+            }
+            other => panic!("expected SqlExpr::Like, got {other:?}"),
+        }
+
+        let like_null_esc = where_sql_expr("SELECT * FROM t WHERE code LIKE 'a%' ESCAPE NULL");
+        match like_null_esc {
+            SqlExpr::Like { escape, .. } => {
+                assert_eq!(escape, Some(SqlValue::Null));
+            }
+            other => panic!("expected SqlExpr::Like, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_escape_longer_than_one_character_is_refused() {
+        assert!(try_where_sql_expr("SELECT * FROM t WHERE code LIKE 'a%' ESCAPE '!!'").is_err());
+        assert!(try_where_sql_expr("SELECT * FROM t WHERE code LIKE 'a%' ESCAPE ''").is_ok());
     }
 }

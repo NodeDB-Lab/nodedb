@@ -60,6 +60,22 @@ impl ScanFilter {
             }
         };
         add(&self.field);
+        // A column comparison names its right-hand column in `value`.
+        if matches!(
+            self.op,
+            FilterOp::GtColumn
+                | FilterOp::GteColumn
+                | FilterOp::LtColumn
+                | FilterOp::LteColumn
+                | FilterOp::EqColumn
+                | FilterOp::NeColumn
+        ) && let nodedb_types::Value::String(column) = &self.value
+        {
+            add(column);
+            if let Some((top, _)) = column.split_once('.') {
+                add(top);
+            }
+        }
         if let Some((top, _)) = self.field.split_once('.') {
             add(top);
         }

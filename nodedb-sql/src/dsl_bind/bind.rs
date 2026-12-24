@@ -44,9 +44,6 @@ impl BoundDslSql {
 /// identifiers, comments, and dollar-quoted strings are never
 /// accidentally rewritten — the tokenizer has already classified them.
 pub fn bind_dsl(sql: &str, params: &[ParamValue]) -> Result<BoundDslSql> {
-    if params.is_empty() {
-        return Ok(BoundDslSql(sql.to_owned()));
-    }
     let tokens = tokenize(sql)?;
     let typed = first_word_is(&tokens, "UPSERT");
     let width_at = if typed {
@@ -85,9 +82,6 @@ pub fn bind_dsl(sql: &str, params: &[ParamValue]) -> Result<BoundDslSql> {
 /// Text the tokenizer refuses, and a placeholder with no value, are
 /// [`SqlError::Parse`](crate::error::SqlError::Parse) (SQLSTATE `42601`), never a fallback rewrite.
 pub fn bind_values(sql: &str, values: &[nodedb_types::Value]) -> Result<String> {
-    if values.is_empty() {
-        return Ok(sql.to_owned());
-    }
     let tokens = tokenize(sql)?;
     let typed = !["GRAPH", "MATCH", "OPTIONAL", "SEARCH", "CRDT", "CALL"]
         .iter()
@@ -173,5 +167,30 @@ mod tests {
         let sql = "UPSERT INTO t (id) VALUES ('a')";
         let bound = bind_dsl(sql, &[]).unwrap();
         assert_eq!(bound.as_str(), sql);
+    }
+
+    #[test]
+    fn empty_params_rejects_unbound_placeholder() {
+        let err = bind_dsl("UPSERT INTO t (id) VALUES ($1)", &[]).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("$1"), "expected $1 in error: {msg}");
+    }
+
+    #[test]
+    fn empty_values_rejects_unbound_placeholder() {
+        let err = bind_values("SELECT $1", &[]).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("$1"), "expected $1 in error: {msg}");
+    }
+
+    #[test]
+    fn empty_params_preserves_dollar_in_string_literal() {
+        let sql = "UPSERT INTO t (id, note) VALUES ('a', 'price $1')";
+        let bound = bind_dsl(sql, &[]).unwrap();
+        assert_eq!(bound.as_str(), sql);
+        assert_eq!(
+            bind_values("SELECT 'price $1'", &[]).unwrap(),
+            "SELECT 'price $1'"
+        );
     }
 }

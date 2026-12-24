@@ -102,14 +102,46 @@ fn convert_expr_inner(expr: &Expr, depth: &mut usize, scope: &ColumnScope<'_>) -
             expr,
             pattern,
             negated,
-            ..
-        } => predicates::convert_like(expr, pattern, *negated, false, depth, scope),
+            any,
+            escape_char,
+        } => {
+            if *any {
+                return Err(SqlError::Unsupported {
+                    detail: "LIKE ANY".into(),
+                });
+            }
+            predicates::convert_like(
+                expr,
+                pattern,
+                escape_char.as_deref(),
+                *negated,
+                false,
+                depth,
+                scope,
+            )
+        }
         Expr::ILike {
             expr,
             pattern,
             negated,
-            ..
-        } => predicates::convert_like(expr, pattern, *negated, true, depth, scope),
+            any,
+            escape_char,
+        } => {
+            if *any {
+                return Err(SqlError::Unsupported {
+                    detail: "ILIKE ANY".into(),
+                });
+            }
+            predicates::convert_like(
+                expr,
+                pattern,
+                escape_char.as_deref(),
+                *negated,
+                true,
+                depth,
+                scope,
+            )
+        }
         Expr::Case {
             operand,
             conditions,
@@ -128,7 +160,19 @@ fn convert_expr_inner(expr: &Expr, depth: &mut usize, scope: &ColumnScope<'_>) -
         } => literals::convert_cast(expr, data_type, depth, scope),
         Expr::Array(array) => literals::convert_array(array, depth, scope),
         Expr::Wildcard(_) => literals::convert_wildcard(),
-        Expr::Trim { expr, .. } => builtins::convert_trim(expr, depth, scope),
+        Expr::Trim {
+            expr,
+            trim_where,
+            trim_what,
+            trim_characters,
+        } => builtins::convert_trim(
+            expr,
+            *trim_where,
+            trim_what.as_deref(),
+            trim_characters.as_deref(),
+            depth,
+            scope,
+        ),
         Expr::Ceil { expr, .. } => builtins::convert_ceil(expr, depth, scope),
         Expr::Floor { expr, .. } => builtins::convert_floor(expr, depth, scope),
         Expr::Substring {
@@ -166,7 +210,7 @@ pub(super) mod tests {
     use sqlparser::ast::{Expr, SelectItem, Statement};
 
     use super::convert_expr;
-    use crate::error::SqlError;
+    use crate::error::{Result, SqlError};
     use crate::parser::statement::parse_sql;
     use crate::resolver::ColumnScope;
     use crate::types::*;
@@ -190,6 +234,11 @@ pub(super) mod tests {
     /// Extract and convert the WHERE predicate from a simple
     /// `SELECT * FROM tbl WHERE <expr>` statement.
     pub(in crate::resolver::expr::convert) fn where_sql_expr(sql: &str) -> SqlExpr {
+        try_where_sql_expr(sql).expect("convert_expr failed")
+    }
+
+    /// [`where_sql_expr`] with the conversion error kept.
+    pub(in crate::resolver::expr::convert) fn try_where_sql_expr(sql: &str) -> Result<SqlExpr> {
         let stmts = parse_sql(sql).expect("parse failed");
         let Statement::Query(q) = &stmts[0] else {
             panic!("expected query");
@@ -198,7 +247,7 @@ pub(super) mod tests {
             panic!("expected select body");
         };
         let raw = sel.selection.as_ref().expect("expected WHERE clause");
-        convert_expr(raw, &ColumnScope::Unchecked).expect("convert_expr failed")
+        convert_expr(raw, &ColumnScope::Unchecked)
     }
 
     /// Parses `SELECT <expr> FROM t` and returns the lowered `SqlExpr` for `<expr>`.

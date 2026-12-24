@@ -201,6 +201,7 @@ pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Ou
             assignments,
             target_filters,
             returning,
+            volatile_defaults: _,
         } => visitor.update_from(UpdateFromVisitArgs {
             collection,
             engine: *engine,

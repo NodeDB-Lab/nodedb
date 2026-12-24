@@ -241,6 +241,7 @@ mod tests {
             else_expr: Some(Box::new(SqlExpr::Like {
                 expr: Box::new(column(None, "d")),
                 pattern: Box::new(SqlExpr::Literal(SqlValue::String("x%".into()))),
+                escape: None,
                 negated: false,
                 case_insensitive: false,
             })),

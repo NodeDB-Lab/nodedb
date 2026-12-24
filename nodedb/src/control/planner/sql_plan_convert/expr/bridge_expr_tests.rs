@@ -71,9 +71,10 @@ fn an_array_of_literals_folds_to_one_literal() {
 
 #[test]
 fn like_and_not_like_evaluate_through_the_like_function() {
-    let like = |negated, case_insensitive, pattern: &str| SqlExpr::Like {
+    let like = |negated, case_insensitive, pattern: &str, escape: Option<&str>| SqlExpr::Like {
         expr: Box::new(col("name")),
         pattern: Box::new(SqlExpr::Literal(SqlValue::String(pattern.into()))),
+        escape: escape.map(|e| SqlValue::String(e.into())),
         negated,
         case_insensitive,
     };
@@ -82,10 +83,18 @@ fn like_and_not_like_evaluate_through_the_like_function() {
             .eval(&row(), &nodedb_crs::CrsContext::builtin_only())
             .expect("eval")
     };
-    assert_eq!(eval(like(false, false, "Al%")), Value::Bool(true));
-    assert_eq!(eval(like(true, false, "Al%")), Value::Bool(false));
-    assert_eq!(eval(like(false, true, "al%")), Value::Bool(true));
-    assert_eq!(eval(like(false, false, "al%")), Value::Bool(false));
+    assert_eq!(eval(like(false, false, "Al%", None)), Value::Bool(true));
+    assert_eq!(eval(like(true, false, "Al%", None)), Value::Bool(false));
+    assert_eq!(eval(like(false, true, "al%", None)), Value::Bool(true));
+    assert_eq!(eval(like(false, false, "al%", None)), Value::Bool(false));
+    assert_eq!(
+        eval(like(false, false, "Al!%", Some("!"))),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval(like(false, true, "al!ice", Some("!"))),
+        Value::Bool(true)
+    );
 }
 
 #[test]
@@ -155,5 +164,25 @@ fn quantified_compare_bridges_and_evaluates_3vl() {
             expr: Box::new(miss_with_null),
         }),
         Value::Null
+    );
+}
+
+#[test]
+fn large_in_list_bridges_balanced_and_round_trips_codec() {
+    let list: Vec<SqlExpr> = (0..256)
+        .map(|i| SqlExpr::Literal(SqlValue::Int(i)))
+        .collect();
+    let lowered = sql_expr_to_bridge_expr(&SqlExpr::InList {
+        expr: Box::new(col("n")),
+        list,
+        negated: false,
+    });
+    let bytes = zerompk::to_msgpack_vec(&lowered).expect("encode");
+    let decoded: crate::bridge::expr_eval::SqlExpr = zerompk::from_msgpack(&bytes).expect("decode");
+    assert_eq!(
+        decoded
+            .eval(&row(), &nodedb_crs::CrsContext::builtin_only())
+            .expect("eval"),
+        Value::Bool(true)
     );
 }

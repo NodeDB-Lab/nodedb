@@ -426,7 +426,7 @@ fn histogram_quantile_from_buckets(phi: f64, buckets: &[(f64, f64)]) -> f64 {
         if count >= rank {
             // Linear interpolation within this bucket.
             let bucket_count = count - prev_count;
-            if bucket_count <= 0.0 {
+            if !bucket_count.is_finite() || bucket_count <= 0.0 {
                 return le;
             }
             let fraction = (rank - prev_count) / bucket_count;

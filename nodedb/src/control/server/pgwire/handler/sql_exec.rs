@@ -172,7 +172,7 @@ impl NodeDbPgHandler {
         }
 
         if upper.starts_with("FETCH ") {
-            return self.handle_fetch(session_id, sql_trimmed, upper);
+            return self.handle_fetch(session_id, sql_trimmed);
         }
 
         if upper.starts_with("MOVE ") && !upper.starts_with("MOVE TENANT ") {

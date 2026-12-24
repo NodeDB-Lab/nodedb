@@ -340,6 +340,7 @@ mod tests {
                 "upper",
                 "lower",
                 "trim",
+                "btrim",
                 "ltrim",
                 "rtrim",
                 "length",

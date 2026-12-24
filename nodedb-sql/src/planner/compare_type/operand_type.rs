@@ -367,8 +367,43 @@ fn is_float(t: PgType) -> bool {
     matches!(t.cast, Some(CastType::Float))
 }
 
-/// The type of a CASE: the type every non-NULL branch shares. Branches of
-/// different families, or any branch with no type, give no type.
+/// Widen two types in the same comparison family to their common wider type.
+///
+/// Returns `None` when the two types belong to different families.
+fn widen_pg_type(a: PgType, b: PgType) -> Option<PgType> {
+    if a.class != b.class {
+        return None;
+    }
+    if a == b {
+        return Some(a);
+    }
+    match a.class {
+        CompareClass::Numeric => {
+            let rank = |t: PgType| match t.name {
+                "smallint" => 0u8,
+                "integer" => 1,
+                "bigint" => 2,
+                "numeric" => 3,
+                "real" => 4,
+                "double precision" => 5,
+                _ => 5,
+            };
+            let (ra, rb) = (rank(a), rank(b));
+            // Mixing `real` with `numeric` or `bigint` widens to `double precision`.
+            if (a.name == "real" && (b.name == "numeric" || b.name == "bigint"))
+                || (b.name == "real" && (a.name == "numeric" || a.name == "bigint"))
+            {
+                return Some(PG_FLOAT8);
+            }
+            Some(if ra >= rb { a } else { b })
+        }
+        CompareClass::Instant => Some(PG_TIMESTAMPTZ),
+        _ => Some(a),
+    }
+}
+
+/// The type of a CASE: the widened type shared by every non-NULL branch.
+/// Branches of different families, or any branch with no type, give no type.
 fn case_type<'a>(
     mut branches: impl Iterator<Item = &'a SqlExpr>,
     scope: &ColumnScope<'_>,
@@ -380,7 +415,13 @@ fn case_type<'a>(
         }
         match operand_type(branch, scope) {
             OperandType::Typed(t) => match shared {
-                Some(first) => first.class == t.class,
+                Some(acc) => match widen_pg_type(acc, t) {
+                    Some(widened) => {
+                        shared = Some(widened);
+                        true
+                    }
+                    None => false,
+                },
                 None => {
                     shared = Some(t);
                     true
@@ -396,114 +437,5 @@ fn case_type<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn column(data_type: SqlDataType, is_primary_key: bool) -> ColumnInfo {
-        ColumnInfo {
-            name: "c".into(),
-            data_type,
-            nullable: true,
-            is_primary_key,
-            default: None,
-            raw_type: None,
-            int_width: None,
-            float_width: None,
-        }
-    }
-
-    fn name(t: OperandType) -> &'static str {
-        match t {
-            OperandType::Typed(t) => t.name,
-            OperandType::Untyped => "untyped",
-            OperandType::Unknown => "unknown",
-        }
-    }
-
-    #[test]
-    fn literals_take_their_postgres_types() {
-        assert_eq!(name(literal_type(&SqlValue::Int(5))), "integer");
-        assert_eq!(name(literal_type(&SqlValue::Int(i64::MAX))), "bigint");
-        assert_eq!(name(literal_type(&SqlValue::Bool(true))), "boolean");
-        assert_eq!(
-            name(literal_type(&SqlValue::Decimal(rust_decimal::Decimal::ONE))),
-            "numeric"
-        );
-        assert_eq!(
-            literal_type(&SqlValue::String("x".into())),
-            OperandType::Untyped
-        );
-        assert_eq!(literal_type(&SqlValue::Null), OperandType::Unknown);
-    }
-
-    #[test]
-    fn declared_columns_take_their_declared_types() {
-        assert_eq!(
-            name(column_type(&column(SqlDataType::Int64, false))),
-            "bigint"
-        );
-        assert_eq!(
-            name(column_type(&column(SqlDataType::String, false))),
-            "text"
-        );
-        assert_eq!(
-            name(column_type(&column(SqlDataType::Timestamptz, false))),
-            "timestamp with time zone"
-        );
-        assert_eq!(
-            name(column_type(&column(SqlDataType::Json, false))),
-            "unknown"
-        );
-    }
-
-    /// A text primary key compares by the text its key renders to.
-    #[test]
-    fn a_text_primary_key_carries_no_type() {
-        assert_eq!(
-            column_type(&column(SqlDataType::String, true)),
-            OperandType::Unknown
-        );
-        assert_eq!(
-            name(column_type(&column(SqlDataType::Int64, true))),
-            "bigint"
-        );
-    }
-
-    #[test]
-    fn casts_take_their_target_types() {
-        assert_eq!(name(cast_target_type("TEXT")), "text");
-        assert_eq!(name(cast_target_type("SMALLINT")), "smallint");
-        assert_eq!(name(cast_target_type("NUMERIC(5,2)")), "numeric");
-        assert_eq!(name(cast_target_type("BYTEA")), "bytea");
-        assert_eq!(name(cast_target_type("GEOMETRY")), "unknown");
-    }
-
-    #[test]
-    fn expressions_take_the_type_their_operators_give() {
-        let scope = ColumnScope::Unchecked;
-        let lit = |v: SqlValue| Box::new(SqlExpr::Literal(v));
-        let sum = SqlExpr::BinaryOp {
-            left: lit(SqlValue::Float(1.5)),
-            op: BinaryOp::Add,
-            right: lit(SqlValue::Int(1)),
-        };
-        assert_eq!(name(operand_type(&sum, &scope)), "double precision");
-        let cmp = SqlExpr::BinaryOp {
-            left: lit(SqlValue::Int(1)),
-            op: BinaryOp::Lt,
-            right: lit(SqlValue::Int(2)),
-        };
-        assert_eq!(name(operand_type(&cmp, &scope)), "boolean");
-        let concat = SqlExpr::BinaryOp {
-            left: lit(SqlValue::String("a".into())),
-            op: BinaryOp::Concat,
-            right: lit(SqlValue::String("b".into())),
-        };
-        assert_eq!(name(operand_type(&concat, &scope)), "text");
-        let column = SqlExpr::Column {
-            table: None,
-            name: "x".into(),
-        };
-        assert_eq!(operand_type(&column, &scope), OperandType::Unknown);
-    }
-}
+#[path = "operand_type_tests.rs"]
+mod tests;

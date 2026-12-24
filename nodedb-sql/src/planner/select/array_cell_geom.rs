@@ -16,7 +16,7 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{self, Select};
+use sqlparser::ast::{self, Select, Visit, VisitMut, Visitor, VisitorMut};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
@@ -66,17 +66,45 @@ pub(in crate::planner::select) fn rewrite_cell_read_query(
     rewrite_cell_geometry(select, order_by, &view, &qualifier)
 }
 
-/// Whether `select` or `order_by` holds a cell geometry call.
+/// Whether `select` or `order_by` holds a cell geometry call in the current
+/// query level (without descending into nested subqueries).
 fn mentions_cell_geometry(select: &Select, order_by: Option<&ast::OrderBy>) -> bool {
-    let has_call = |e: &ast::Expr| match cell_geom_kind(e) {
-        Some(_) => ControlFlow::Break(()),
-        None => ControlFlow::Continue(()),
-    };
-    ast::visit_expressions(select, has_call).is_break()
-        || order_by.is_some_and(|o| ast::visit_expressions(o, has_call).is_break())
+    struct LocalCellGeomFinder {
+        query_depth: usize,
+    }
+    impl Visitor for LocalCellGeomFinder {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<Self::Break> {
+            self.query_depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<Self::Break> {
+            self.query_depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<Self::Break> {
+            if self.query_depth == 0 && cell_geom_kind(expr).is_some() {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut finder = LocalCellGeomFinder { query_depth: 0 };
+    if Visit::visit(select, &mut finder).is_break() {
+        return true;
+    }
+    order_by.is_some_and(|o| {
+        let mut finder = LocalCellGeomFinder { query_depth: 0 };
+        Visit::visit(o, &mut finder).is_break()
+    })
 }
 
-/// Rewrite the cell geometry calls in `select` and `order_by`.
+/// Rewrite the cell geometry calls in `select` and `order_by` at the current
+/// query level (without descending into nested subqueries).
 ///
 /// `qualifier` names the cell relation in the SELECT. Returns `None` when
 /// neither clause holds a call.
@@ -89,27 +117,61 @@ pub(super) fn rewrite_cell_geometry(
     if !mentions_cell_geometry(select, order_by) {
         return Ok(None);
     }
-    let mut rewrite = |expr: &mut ast::Expr| -> ControlFlow<SqlError> {
-        let Some(kind) = cell_geom_kind(expr) else {
-            return ControlFlow::Continue(());
-        };
-        match check_call(expr, kind).and_then(|()| replacement(kind, view, qualifier)) {
-            Ok(new) => {
-                *expr = new;
-                ControlFlow::Continue(())
-            }
-            Err(e) => ControlFlow::Break(e),
+    struct LocalCellGeomRewriter<'a> {
+        query_depth: usize,
+        view: &'a ArrayCatalogView,
+        qualifier: &'a ast::Ident,
+    }
+    impl VisitorMut for LocalCellGeomRewriter<'_> {
+        type Break = SqlError;
+
+        fn pre_visit_query(&mut self, _query: &mut ast::Query) -> ControlFlow<Self::Break> {
+            self.query_depth += 1;
+            ControlFlow::Continue(())
         }
-    };
+
+        fn post_visit_query(&mut self, _query: &mut ast::Query) -> ControlFlow<Self::Break> {
+            self.query_depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<Self::Break> {
+            if self.query_depth != 0 {
+                return ControlFlow::Continue(());
+            }
+            let Some(kind) = cell_geom_kind(expr) else {
+                return ControlFlow::Continue(());
+            };
+            match check_call(expr, kind).and_then(|()| replacement(kind, self.view, self.qualifier))
+            {
+                Ok(new) => {
+                    *expr = new;
+                    ControlFlow::Continue(())
+                }
+                Err(e) => ControlFlow::Break(e),
+            }
+        }
+    }
+
     let mut select = select.clone();
-    if let ControlFlow::Break(e) = ast::visit_expressions_mut(&mut select, &mut rewrite) {
+    let mut rewriter = LocalCellGeomRewriter {
+        query_depth: 0,
+        view,
+        qualifier,
+    };
+    if let ControlFlow::Break(e) = VisitMut::visit(&mut select, &mut rewriter) {
         return Err(e);
     }
     let mut order_by = order_by.cloned();
-    if let Some(order) = order_by.as_mut()
-        && let ControlFlow::Break(e) = ast::visit_expressions_mut(order, &mut rewrite)
-    {
-        return Err(e);
+    if let Some(order) = order_by.as_mut() {
+        let mut rewriter = LocalCellGeomRewriter {
+            query_depth: 0,
+            view,
+            qualifier,
+        };
+        if let ControlFlow::Break(e) = VisitMut::visit(order, &mut rewriter) {
+            return Err(e);
+        }
     }
     Ok(Some(CellGeomRewrite { select, order_by }))
 }
@@ -436,5 +498,47 @@ mod tests {
         let err = plan("SELECT ARRAY_CELL_POINT(row) FROM ARRAY_SLICE('img', '{row: [0, 3]}')")
             .expect_err("refused");
         assert!(matches!(err, SqlError::Unsupported { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn nested_subquery_cell_geom_calls_are_not_touched() {
+        let stmts = parse_sql(
+            "SELECT ARRAY_CELL_POINT(), \
+             (SELECT ARRAY_CELL_POINT() FROM ARRAY_SLICE('world', '{row: [0, 1]}')) \
+             FROM ARRAY_SLICE('img', '{row: [0, 3]}') AS t",
+        )
+        .unwrap();
+        let sqlparser::ast::Statement::Query(q) = &stmts[0] else {
+            panic!("not a query");
+        };
+        let ast::SetExpr::Select(select) = q.body.as_ref() else {
+            panic!("not a select");
+        };
+        let view = GeoCatalog.lookup_array("img").unwrap();
+        let out = rewrite_cell_geometry(select, q.order_by.as_ref(), &view, &ast::Ident::new("t"))
+            .unwrap()
+            .expect("rewritten");
+        // Outer projection item 0 is rewritten, inner subquery item 1 keeps its own call intact.
+        let outer_item = out.select.projection[0].to_string();
+        let inner_item = out.select.projection[1].to_string();
+        assert!(outer_item.contains("ST_SetSRID(ST_Point("), "{outer_item}");
+        assert!(
+            inner_item.to_ascii_lowercase().contains("array_cell_point"),
+            "{inner_item}"
+        );
+
+        // Query whose ONLY cell-geometry call is inside a subquery reports false.
+        let sub_only = parse_sql(
+            "SELECT b1 FROM ARRAY_SLICE('img', '{row: [0, 3]}') \
+             WHERE EXISTS (SELECT ARRAY_CELL_POINT() FROM ARRAY_SLICE('world', '{row: [0, 1]}'))",
+        )
+        .unwrap();
+        let sqlparser::ast::Statement::Query(q2) = &sub_only[0] else {
+            panic!("not a query");
+        };
+        let ast::SetExpr::Select(select2) = q2.body.as_ref() else {
+            panic!("not a select");
+        };
+        assert!(!mentions_cell_geometry(select2, q2.order_by.as_ref()));
     }
 }

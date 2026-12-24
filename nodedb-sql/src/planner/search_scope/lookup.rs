@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which functions are index-owned, and which plans serve a score column.
+//! Which functions are index-owned.
 
 use crate::functions::registry::{FunctionRegistry, SearchTrigger};
-use crate::types::SqlPlan;
-use crate::types::{CtePlan, LateralLoopPlan, LateralTopKPlan};
 use crate::types_expr::SqlExpr;
 
 /// Whether the search trigger `trigger` names a function that reads an
@@ -78,65 +76,5 @@ pub(super) fn first_search_function<'e>(
         SqlExpr::Column { .. } | SqlExpr::Literal(_) | SqlExpr::Subquery(_) | SqlExpr::Wildcard => {
             None
         }
-    }
-}
-
-/// Whether `plan` is, or wraps, a search plan that serves a score column.
-pub(super) fn has_search_plan(plan: &SqlPlan) -> bool {
-    match plan {
-        SqlPlan::VectorSearch { .. }
-        | SqlPlan::MultiVectorSearch { .. }
-        | SqlPlan::SparseSearch { .. }
-        | SqlPlan::TextSearch { .. }
-        | SqlPlan::HybridSearch { .. }
-        | SqlPlan::HybridSearchTriple { .. } => true,
-        SqlPlan::Subquery { input, .. } | SqlPlan::Aggregate { input, .. } => {
-            has_search_plan(input)
-        }
-        SqlPlan::Join { left, right, .. } => has_search_plan(left) || has_search_plan(right),
-        SqlPlan::LateralTopK(LateralTopKPlan { outer, .. }) => has_search_plan(outer),
-        SqlPlan::LateralLoop(LateralLoopPlan { outer, inner, .. }) => {
-            has_search_plan(outer) || has_search_plan(inner)
-        }
-        SqlPlan::Union { inputs, .. } => inputs.iter().any(has_search_plan),
-        SqlPlan::Intersect { left, right, .. } | SqlPlan::Except { left, right, .. } => {
-            has_search_plan(left) || has_search_plan(right)
-        }
-        SqlPlan::Cte(CtePlan { outer, .. }) => has_search_plan(outer),
-        SqlPlan::ConstantResult { .. }
-        | SqlPlan::Scan { .. }
-        | SqlPlan::PointGet { .. }
-        | SqlPlan::DocumentIndexLookup { .. }
-        | SqlPlan::RangeScan { .. }
-        | SqlPlan::Insert { .. }
-        | SqlPlan::KvInsert { .. }
-        | SqlPlan::Upsert { .. }
-        | SqlPlan::InsertSelect { .. }
-        | SqlPlan::Update { .. }
-        | SqlPlan::UpdateFrom { .. }
-        | SqlPlan::Delete { .. }
-        | SqlPlan::Truncate { .. }
-        | SqlPlan::TimeseriesScan { .. }
-        | SqlPlan::TimeseriesIngest { .. }
-        | SqlPlan::SpatialScan { .. }
-        | SqlPlan::RecursiveScan { .. }
-        | SqlPlan::RecursiveValue { .. }
-        | SqlPlan::CreateArray { .. }
-        | SqlPlan::DropArray { .. }
-        | SqlPlan::AlterArray { .. }
-        | SqlPlan::InsertArray { .. }
-        | SqlPlan::DeleteArray { .. }
-        | SqlPlan::ArraySlice { .. }
-        | SqlPlan::ArrayAgg { .. }
-        | SqlPlan::ArrayElementwise { .. }
-        | SqlPlan::ArrayFlush { .. }
-        | SqlPlan::ArrayCompact { .. }
-        | SqlPlan::Merge { .. }
-        | SqlPlan::VectorPrimaryInsert { .. }
-        | SqlPlan::VectorPrimaryDelete { .. }
-        | SqlPlan::VectorPrimaryTruncate { .. }
-        | SqlPlan::VectorPrimaryUpdate { .. }
-        | SqlPlan::CreateIndex { .. }
-        | SqlPlan::DropIndex { .. } => false,
     }
 }

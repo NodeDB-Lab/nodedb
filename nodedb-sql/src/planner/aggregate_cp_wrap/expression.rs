@@ -8,9 +8,8 @@ use crate::types::SqlExpr;
 
 /// How an expression over the input relations reads a finalized group row.
 pub(super) struct GroupRowNames {
-    /// `(key name, row name)` of each GROUP BY key the row carries under
-    /// another name: an aliased key carries its alias.
-    pub renames: Vec<(String, String)>,
+    /// `((table qualifier, key name), row name)` of each GROUP BY key.
+    pub renames: Vec<((Option<String>, String), String)>,
 }
 
 /// `expr` read from a finalized group row.
@@ -32,13 +31,28 @@ pub(super) fn group_row_columns(expr: SqlExpr, names: &GroupRowNames) -> SqlExpr
             table: Some(table),
             name,
         },
-        SqlExpr::Column { name, .. } => {
-            let name = names
-                .renames
-                .iter()
-                .find(|(from, _)| *from == name)
-                .map_or(name, |(_, to)| to.clone());
-            SqlExpr::Column { table: None, name }
+        SqlExpr::Column { table, name } => {
+            let renamed = table
+                .as_ref()
+                .and_then(|req_table| {
+                    names
+                        .renames
+                        .iter()
+                        .find(|((t, k), _)| t.as_deref() == Some(req_table.as_str()) && k == &name)
+                        .map(|(_, to)| to.clone())
+                })
+                .or_else(|| {
+                    names
+                        .renames
+                        .iter()
+                        .find(|((t, k), _)| k == &name && (table.is_none() || t.is_none()))
+                        .map(|(_, to)| to.clone())
+                })
+                .unwrap_or(name);
+            SqlExpr::Column {
+                table: None,
+                name: renamed,
+            }
         }
         SqlExpr::Function {
             name,
@@ -112,15 +126,48 @@ pub(super) fn group_row_columns(expr: SqlExpr, names: &GroupRowNames) -> SqlExpr
         SqlExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => SqlExpr::Like {
             expr: go_box(expr),
             pattern: go_box(pattern),
+            escape,
             negated,
             case_insensitive,
         },
         SqlExpr::ArrayLiteral(items) => SqlExpr::ArrayLiteral(items.into_iter().map(go).collect()),
         SqlExpr::Literal(_) | SqlExpr::Subquery(_) | SqlExpr::Wildcard => expr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qualified_group_keys_match_table_before_bare_name() {
+        let names = GroupRowNames {
+            renames: vec![
+                ((Some("a".into()), "id".into()), "aid".into()),
+                ((Some("b".into()), "id".into()), "bid".into()),
+            ],
+        };
+        let col_a = SqlExpr::Column {
+            table: Some("a".into()),
+            name: "id".into(),
+        };
+        let col_b = SqlExpr::Column {
+            table: Some("b".into()),
+            name: "id".into(),
+        };
+        assert!(matches!(
+            group_row_columns(col_a, &names),
+            SqlExpr::Column { table: None, name } if name == "aid"
+        ));
+        assert!(matches!(
+            group_row_columns(col_b, &names),
+            SqlExpr::Column { table: None, name } if name == "bid"
+        ));
     }
 }

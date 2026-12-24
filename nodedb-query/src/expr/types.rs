@@ -65,6 +65,27 @@ pub enum SqlExpr {
     },
 }
 
+impl SqlExpr {
+    /// Fold `exprs` with `op` into a balanced binary tree of depth
+    /// `ceil(log2(exprs.len())) + 1`, returning `None` when `exprs` is empty.
+    pub fn balanced_binary(mut exprs: Vec<SqlExpr>, op: BinaryOp) -> Option<SqlExpr> {
+        match exprs.len() {
+            0 => None,
+            1 => exprs.pop(),
+            n => {
+                let right_exprs = exprs.split_off(n / 2);
+                let left = Self::balanced_binary(exprs, op)?;
+                let right = Self::balanced_binary(right_exprs, op)?;
+                Some(SqlExpr::BinaryOp {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                })
+            }
+        }
+    }
+}
+
 /// Binary operators.
 #[derive(
     Debug,

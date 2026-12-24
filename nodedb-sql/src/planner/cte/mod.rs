@@ -15,4 +15,5 @@ mod validate;
 
 pub use inline::inline_cte;
 pub use inline_scan::reads_cte_body_unchanged;
+pub(crate) use recursive_clauses::join_constraint;
 pub use recursive_scan::{DEFAULT_MAX_RECURSION_DEPTH, plan_recursive_cte};

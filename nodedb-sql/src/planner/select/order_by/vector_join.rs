@@ -267,11 +267,13 @@ fn rewrite_expr_for_scan(
         SqlExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => Some(SqlExpr::Like {
             expr: Box::new(rewrite(expr)?),
             pattern: Box::new(rewrite(pattern)?),
+            escape: escape.clone(),
             negated: *negated,
             case_insensitive: *case_insensitive,
         }),
