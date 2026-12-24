@@ -10,6 +10,7 @@
 
 mod cut_rows;
 mod full_scan;
+mod kv_rows;
 mod prefilter;
 mod rtree_scan;
 
