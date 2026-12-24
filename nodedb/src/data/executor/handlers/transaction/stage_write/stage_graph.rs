@@ -11,7 +11,7 @@
 //! (`TxnOverlay::note_row`), so a trigger body's graph write commits under
 //! `Trigger` per row.
 
-use nodedb_physical::physical_plan::{BatchEdge, GraphOp};
+use nodedb_physical::physical_plan::{BatchEdge, EdgePrecondition, GraphOp};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -25,6 +25,14 @@ use nodedb_types::RowIdentity;
 /// argument. The leading NUL makes it un-nameable by any CDC subscriber; the
 /// nameable twin is [`crate::event::graph_cdc::GRAPH_LABEL_STREAM`].
 pub(in crate::data::executor) const GRAPH_LABEL_COLL_KEY: &str = "\0__graph_node_labels__";
+
+/// What a staged edge delete must satisfy before it stages.
+struct EdgeDeleteGate<'a> {
+    /// Decided against the image the transaction sees.
+    rls_write_check: &'a nodedb_types::RlsWriteCheck,
+    /// Checked against the stored edge.
+    precondition: &'a EdgePrecondition,
+}
 
 /// The refusal of an edge write with an endpoint under `Surrogate::ZERO`, as
 /// the autocommit handlers refuse it. One unbound endpoint refuses a whole
@@ -153,6 +161,7 @@ impl CoreLoop {
                 dst_id,
                 edge_id,
                 rls_write_check,
+                precondition,
                 ..
             } => {
                 if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(edge_id) {
@@ -165,7 +174,10 @@ impl CoreLoop {
                     txn_id,
                     coll_key,
                     (collection.as_str(), src_id, label, dst_id, edge_id),
-                    rls_write_check,
+                    EdgeDeleteGate {
+                        rls_write_check,
+                        precondition,
+                    },
                 ) {
                     Ok(existed) => self.stage_count_response(task, usize::from(existed)),
                     Err(e) => self.response_error(task, e),
@@ -356,7 +368,10 @@ impl CoreLoop {
                     &edge.dst_id,
                     &edge.edge_id,
                 ),
-                &batch_check,
+                EdgeDeleteGate {
+                    rls_write_check: &batch_check,
+                    precondition: &edge.precondition,
+                },
             ) {
                 Ok(true) => removed += 1,
                 Ok(false) => {}
@@ -366,8 +381,16 @@ impl CoreLoop {
         self.stage_count_response(task, removed)
     }
 
-    /// Stage one edge delete after enforcing `rls_write_check` against the
-    /// visible pre-image (`overlay` if staged, else `edge_store`).
+    /// Stage one edge delete after enforcing `gate`. The write check is
+    /// decided against the visible pre-image (`overlay` if staged, else
+    /// `edge_store`).
+    ///
+    /// The precondition is checked against `edge_store` alone, because the
+    /// resolve pass read it there. An edge a batch names twice therefore
+    /// passes twice. A mismatch answers `OllpRetryRequired`. A Calvin
+    /// participant votes abort on it, so no home applies the delete. The
+    /// stage holds the edge's lock, after every lower writer of the edge
+    /// flushed, so every replica gives the same answer.
     fn stage_one_edge_delete(
         &mut self,
         task: &ExecutionTask,
@@ -375,7 +398,7 @@ impl CoreLoop {
         txn_id: TxnId,
         coll_key: GraphCollKey,
         (collection, src, label, dst, edge_id): (&str, &str, &str, &str, &str),
-        rls_write_check: &nodedb_types::RlsWriteCheck,
+        gate: EdgeDeleteGate<'_>,
     ) -> crate::Result<bool> {
         let (staged_presence, pre_image) = match self.graph_txn_overlays.get(&txn_id) {
             Some(overlay) => {
@@ -390,9 +413,8 @@ impl CoreLoop {
             }
             None => (None, None),
         };
-        let pre_image = match staged_presence {
-            Some(_) => pre_image,
-            None => self.edge_store.get_edge_with_id(
+        let stored = if staged_presence.is_none() || gate.precondition.is_checked() {
+            self.edge_store.get_edge_with_id(
                 task.request.database_id.as_u64(),
                 TenantId::new(tid),
                 collection,
@@ -400,10 +422,19 @@ impl CoreLoop {
                 label,
                 dst,
                 edge_id,
-            )?,
+            )?
+        } else {
+            None
+        };
+        if !gate.precondition.admits(stored.as_deref()) {
+            return Err(crate::Error::DataPlane(ErrorCode::OllpRetryRequired));
+        }
+        let pre_image = match staged_presence {
+            Some(_) => pre_image,
+            None => stored,
         };
         crate::data::executor::handlers::rls_write_gate::admit_edge_properties(
-            rls_write_check,
+            gate.rls_write_check,
             pre_image.as_deref(),
             tid,
             collection,

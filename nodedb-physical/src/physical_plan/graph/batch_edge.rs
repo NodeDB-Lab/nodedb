@@ -4,6 +4,8 @@
 
 use nodedb_types::{QualifiedCollection, Surrogate};
 
+use super::edge_precondition::EdgePrecondition;
+
 /// One edge in an `EdgePutBatch` / `EdgeDeleteBatch`.
 ///
 /// `src_surrogate` / `dst_surrogate` carry the global row identity for the
@@ -35,4 +37,7 @@ pub struct BatchEdge {
     /// MessagePack image of the edge's properties. Empty for an edge with
     /// none. A delete ignores it.
     pub properties: Vec<u8>,
+    /// What a delete requires of the stored edge. A put carries
+    /// `Unconditional`.
+    pub precondition: EdgePrecondition,
 }

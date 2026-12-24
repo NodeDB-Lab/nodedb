@@ -80,8 +80,8 @@ pub use exchange::{ExchangeMode, ExchangeOp};
 pub use gathered_source::{GatheredSource, RenamedColumn};
 pub use graph::{
     ALL_VERSIONS_REFUSED, AlgoEdge, AlgoStage, BatchEdge, BspSuperstepPlan, BspSuperstepResult,
-    GraphOp, GraphReadScope, GraphSystemCut, RagBindingRow, RagLegs, RagStage, RagTextHit,
-    RagVectorHit, WccSuperstepPlan, WccSuperstepResult,
+    EdgePrecondition, GraphOp, GraphReadScope, GraphSystemCut, RagBindingRow, RagLegs, RagStage,
+    RagTextHit, RagVectorHit, WccSuperstepPlan, WccSuperstepResult,
 };
 pub use join_type::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_CROSS_JOIN, SCALAR_LEFT_JOIN};
 pub use kv::{

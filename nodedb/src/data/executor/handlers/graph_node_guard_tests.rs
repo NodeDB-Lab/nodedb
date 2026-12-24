@@ -43,6 +43,7 @@ fn batch_edge(src: &str, dst: &str) -> BatchEdge {
         valid_from_ms: None,
         valid_until_ms: None,
         properties: Vec::new(),
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     }
 }
 
@@ -129,6 +130,7 @@ fn delete_at(
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),
             rls_write_check: &check,
+            precondition: &nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         },
     );
     core.apply_scope.graph_system_from = None;

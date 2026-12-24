@@ -88,6 +88,7 @@ pub(super) async fn push_edge_delete(
             // identity that decided it is live and known here, which is what
             // separates this from a follower or replay path.
             rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         }),
         post_set_op: PostSetOp::None,
         txn_id: None,

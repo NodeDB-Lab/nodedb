@@ -767,6 +767,7 @@ fn graph_variants_match_oracle() {
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         }),
         PhysicalPlan::Graph(GraphOp::EdgeDeleteBatch {
             edges: Vec::<BatchEdge>::new(),

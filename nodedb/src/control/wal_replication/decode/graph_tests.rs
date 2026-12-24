@@ -104,6 +104,7 @@ fn every_edge_and_label_write_entry_yields_its_plan_for_calvin() {
         valid_from_ms: None,
         valid_until_ms: None,
         properties: vec![0x81, 0xa1, b'w', 0x01],
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     };
     for plan in [
         PhysicalPlan::Graph(GraphOp::EdgePutBatch {
@@ -128,5 +129,64 @@ fn every_edge_and_label_write_entry_yields_its_plan_for_calvin() {
             .expect("decode")
             .expect("an edge or label write runs as a Calvin transaction");
         assert_eq!(carried, plan);
+    }
+}
+
+/// The propose seams rebuild an edge delete from its replicated form, so the
+/// form keeps the precondition of a single delete and of each batched edge.
+#[test]
+fn an_edge_delete_entry_keeps_its_precondition() {
+    let tenant = TenantId::new(1);
+    let vshard = VShardId::new(0);
+    for precondition in [
+        EdgePrecondition::Unconditional,
+        EdgePrecondition::Absent,
+        EdgePrecondition::Holds(Vec::new()),
+        EdgePrecondition::Holds(vec![0x81, 0xa1, b'w', 0x01]),
+    ] {
+        let single = PhysicalPlan::Graph(GraphOp::EdgeDelete {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "graph"),
+            src_id: "alice".into(),
+            label: "knows".into(),
+            dst_id: "bob".into(),
+            edge_id: String::new(),
+            src_surrogate: nodedb_types::Surrogate::new(11),
+            dst_surrogate: nodedb_types::Surrogate::new(22),
+            rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
+            precondition: precondition.clone(),
+        });
+        let batch = PhysicalPlan::Graph(GraphOp::EdgeDeleteBatch {
+            edges: vec![BatchEdge {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "graph"),
+                src_id: "alice".into(),
+                label: "knows".into(),
+                dst_id: "bob".into(),
+                edge_id: String::new(),
+                src_surrogate: nodedb_types::Surrogate::new(11),
+                dst_surrogate: nodedb_types::Surrogate::new(22),
+                valid_from_ms: None,
+                valid_until_ms: None,
+                properties: Vec::new(),
+                precondition: precondition.clone(),
+            }],
+        });
+        for plan in [single, batch] {
+            let bytes = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
+                .expect("encode")
+                .expect("an edge delete has a replicated form")
+                .to_bytes();
+            let entry = ReplicatedEntry::from_bytes(&bytes).expect("decode the entry");
+            let carried = decode::sequenced_graph_write_plan(DatabaseId::DEFAULT, &entry.write)
+                .expect("decode")
+                .expect("an edge delete runs as a Calvin transaction");
+            let kept = match carried {
+                PhysicalPlan::Graph(GraphOp::EdgeDelete { precondition, .. }) => precondition,
+                PhysicalPlan::Graph(GraphOp::EdgeDeleteBatch { mut edges }) => {
+                    edges.remove(0).precondition
+                }
+                other => panic!("expected an edge delete, got {other:?}"),
+            };
+            assert_eq!(kept, precondition);
+        }
     }
 }

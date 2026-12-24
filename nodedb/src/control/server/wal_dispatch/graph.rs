@@ -68,6 +68,7 @@ pub(super) fn wal_append_graph_op(
             src_surrogate,
             dst_surrogate,
             rls_write_check: _,
+            precondition: _,
         } => {
             let entry = encode_edge_delete(EdgeDeleteRedo {
                 collection: collection.to_string(),

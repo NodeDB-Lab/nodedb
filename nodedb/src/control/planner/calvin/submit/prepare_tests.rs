@@ -76,6 +76,7 @@ fn edge(i: usize) -> BatchEdge {
         valid_from_ms: None,
         valid_until_ms: None,
         properties: Vec::new(),
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     }
 }
 
@@ -443,6 +444,7 @@ async fn large_edge_put_batch_slices_coarsens_and_folds_sum_owned_edges() {
             valid_from_ms: None,
             valid_until_ms: None,
             properties: Vec::new(),
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         })
         .collect();
 

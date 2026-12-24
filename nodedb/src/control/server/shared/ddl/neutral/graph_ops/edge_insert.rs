@@ -24,8 +24,8 @@ use super::edge_parse::{
     validate_node_id_clause,
 };
 use super::edge_unit::{
-    EdgeWriteKind, PreparedEdge, admit_edge_write, bound_surrogate, endpoint_surrogates,
-    in_transaction_block, stage_edges, write_edge_unit,
+    EdgeUnitError, EdgeWriteKind, PreparedEdge, admit_edge_write, bound_surrogate,
+    endpoint_surrogates, in_transaction_block, stage_edges, write_edge_unit,
 };
 use super::support::ddl_err;
 
@@ -163,7 +163,8 @@ pub async fn insert_edges(
             EdgeWriteKind::Insert,
             prepared,
         )
-        .await?
+        .await
+        .map_err(EdgeUnitError::into_ddl)?
     };
 
     Ok(vec![DdlResult::Status {

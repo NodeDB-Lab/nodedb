@@ -39,7 +39,8 @@ pub(super) fn graph_write(op: &GraphOp) -> Option<ReplicatedWrite> {
             valid_until_ms: *valid_until_ms,
         }),
         // The compiled write predicate is already decided before replication,
-        // so it is not carried on the wire.
+        // so it is not carried on the wire. The pre-image it was decided
+        // against is.
         GraphOp::EdgeDelete {
             collection,
             src_id,
@@ -49,15 +50,17 @@ pub(super) fn graph_write(op: &GraphOp) -> Option<ReplicatedWrite> {
             src_surrogate,
             dst_surrogate,
             rls_write_check: _,
-        } => graph::edge_delete(
-            collection.as_str(),
+            precondition,
+        } => graph::edge_delete(graph::EdgeDeleteEncode {
+            collection: collection.as_str(),
             src_id,
             label,
             dst_id,
             edge_id,
-            src_surrogate.as_u32(),
-            dst_surrogate.as_u32(),
-        ),
+            src_surrogate: src_surrogate.as_u32(),
+            dst_surrogate: dst_surrogate.as_u32(),
+            precondition,
+        }),
         GraphOp::SetNodeLabels { node_id, labels } => graph::set_node_labels(node_id, labels),
         GraphOp::RemoveNodeLabels { node_id, labels } => graph::remove_node_labels(node_id, labels),
         GraphOp::EdgePutBatch { edges } => graph::edge_put_batch(edges),

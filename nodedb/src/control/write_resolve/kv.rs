@@ -222,7 +222,7 @@ impl EngineWriteResolver for KvWriteResolver {
             | ResolvedRows::Document { .. }
             | ResolvedRows::Vector { .. }
             | ResolvedRows::Timeseries { .. }
-            | ResolvedRows::GraphEdgeDeleteAdmitted => Err(crate::Error::Internal {
+            | ResolvedRows::GraphEdgeDeleteAdmitted { .. } => Err(crate::Error::Internal {
                 detail: format!(
                     "kv write resolver for '{}' was handed another engine's resolution; \
                          resolver_for_plan dispatched the wrong engine",

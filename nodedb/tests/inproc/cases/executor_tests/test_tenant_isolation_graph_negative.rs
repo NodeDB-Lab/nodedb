@@ -164,6 +164,7 @@ fn graph_cross_tenant_edge_delete_does_not_affect_owner() {
             src_surrogate: doc_surrogate("alpha"),
             dst_surrogate: doc_surrogate("beta"),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         }),
     );
     // Ok (edge not present in B's namespace) or Error — both are acceptable.

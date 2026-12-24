@@ -207,6 +207,7 @@ fn edge_delete_updates_csr() {
             src_surrogate: doc_surrogate("x"),
             dst_surrogate: doc_surrogate("y"),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         }),
     );
 

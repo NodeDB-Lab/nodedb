@@ -123,11 +123,24 @@ fn outcome_of(
             };
             Ok(ProposeOutcome::Applied(response))
         }
-        Err(crate::Error::DataPlane(ErrorCode::OllpRetryRequired)) => {
-            Ok(ProposeOutcome::RetryRequired)
-        }
+        Err(e) if is_resolution_drift(&e) => Ok(ProposeOutcome::RetryRequired),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `error` says a resolved write no longer matches the state it was
+/// resolved against. The write applied nothing, so a new resolve and a new
+/// write are safe.
+///
+/// A write that applies on one group reports the Data Plane's
+/// `OllpRetryRequired`. A write that runs as a Calvin transaction, as every
+/// edge write does, reports the abort its participants voted.
+pub(crate) fn is_resolution_drift(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::DataPlane(ErrorCode::OllpRetryRequired)
+            | crate::Error::CalvinSerializationConflict
+    )
 }
 
 #[cfg(test)]

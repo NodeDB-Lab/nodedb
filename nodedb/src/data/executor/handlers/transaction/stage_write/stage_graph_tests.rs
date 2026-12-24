@@ -117,6 +117,7 @@ fn a_body_edge_is_tagged_beside_the_clients_edge() {
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         }),
         EventSource::Trigger,
         txn,
@@ -211,6 +212,7 @@ fn edge_delete_plan(dst: &str, rls_write_check: nodedb_types::RlsWriteCheck) -> 
         src_surrogate: Surrogate::new(1),
         dst_surrogate: Surrogate::new(2),
         rls_write_check,
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     })
 }
 
@@ -334,4 +336,105 @@ fn staged_edge_delete_enforces_rls_against_durable_and_staged_pre_images() {
         EventSource::User,
         txn,
     );
+}
+
+fn seed_owned_edge(core: &mut CoreLoop, dst: &str, owner: &str, system_from: i64) {
+    core.edge_store
+        .put_edge_versioned(
+            crate::engine::graph::edge_store::EdgeRef::new(
+                DatabaseId::DEFAULT,
+                TenantId::new(1),
+                "social",
+                "a",
+                "KNOWS",
+                dst,
+            ),
+            &owner_edge_props(owner),
+            system_from,
+            0,
+            i64::MAX,
+        )
+        .expect("seed edge");
+}
+
+fn pinned_delete(dst: &str, owner: &str) -> BatchEdge {
+    BatchEdge {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "social"),
+        src_id: "a".into(),
+        label: "KNOWS".into(),
+        dst_id: dst.into(),
+        edge_id: String::new(),
+        src_surrogate: Surrogate::new(1),
+        dst_surrogate: Surrogate::new(2),
+        valid_from_ms: None,
+        valid_until_ms: None,
+        properties: Vec::new(),
+        precondition: EdgePrecondition::Holds(owner_edge_props(owner)),
+    }
+}
+
+/// The single and the batch form of a decided delete of `a -> b`.
+fn pinned_deletes(owner: &str) -> [PhysicalPlan; 2] {
+    let edge = pinned_delete("b", owner);
+    [
+        PhysicalPlan::Graph(GraphOp::EdgeDelete {
+            collection: edge.collection.clone(),
+            src_id: edge.src_id.clone(),
+            label: edge.label.clone(),
+            dst_id: edge.dst_id.clone(),
+            edge_id: edge.edge_id.clone(),
+            src_surrogate: edge.src_surrogate,
+            dst_surrogate: edge.dst_surrogate,
+            rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+            precondition: edge.precondition.clone(),
+        }),
+        PhysicalPlan::Graph(GraphOp::EdgeDeleteBatch { edges: vec![edge] }),
+    ]
+}
+
+/// Both homes of an edge stage the same delete under their own vShard. An
+/// edge that changed since the decision refuses on each of them, so every
+/// participant votes abort. An unchanged edge stages on each of them.
+#[test]
+fn both_homes_give_a_pinned_delete_the_same_answer() {
+    let homes = [
+        VShardId::from_key("a".as_bytes()),
+        VShardId::from_key("b".as_bytes()),
+    ];
+    assert_ne!(homes[0], homes[1], "the edge has two homes");
+    let mut next_txn = 20;
+    for (stored, stages) in [("bob", false), ("alice", true)] {
+        for home in homes {
+            // Each home holds the edge in its own store.
+            let (mut core, _dir) = make_core();
+            seed_owned_edge(&mut core, "b", "alice", 1);
+            seed_owned_edge(&mut core, "b", stored, 2);
+            for plan in pinned_deletes("alice") {
+                next_txn += 1;
+                let mut task = stage_task(&plan, EventSource::User, TxnId::new(next_txn));
+                task.request.vshard_id = home;
+                let response = core.execute_stage_write(&task, 1, &plan);
+                if stages {
+                    assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
+                } else {
+                    assert_eq!(
+                        response.error_code.as_deref(),
+                        Some(&ErrorCode::OllpRetryRequired)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// An edge a batch names twice is checked against the stored edge both
+/// times, never against the batch's own staged delete.
+#[test]
+fn a_pinned_edge_named_twice_stages() {
+    let (mut core, _dir) = make_core();
+    seed_owned_edge(&mut core, "b", "alice", 1);
+    let batch = PhysicalPlan::Graph(GraphOp::EdgeDeleteBatch {
+        edges: vec![pinned_delete("b", "alice"), pinned_delete("b", "alice")],
+    });
+    stage(&mut core, batch, EventSource::User, TxnId::new(40));
 }

@@ -68,6 +68,7 @@ fn star_batch(n: u32) -> PhysicalPlan {
             valid_from_ms: None,
             valid_until_ms: None,
             properties: Vec::new(),
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         })
         .collect();
     PhysicalPlan::Graph(GraphOp::EdgePutBatch { edges })

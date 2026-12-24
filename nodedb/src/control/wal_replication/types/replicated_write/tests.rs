@@ -141,6 +141,7 @@ fn all_write_variants_serialize() {
             edge_id: String::new(),
             src_surrogate: 10,
             dst_surrogate: 20,
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Holds(vec![0x80]),
         },
         ReplicatedWrite::ArrayOp {
             array: "genome".into(),

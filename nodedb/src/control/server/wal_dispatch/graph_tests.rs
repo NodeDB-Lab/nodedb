@@ -14,6 +14,7 @@ fn edge(collection: &str, src: &str, label: &str, dst: &str) -> BatchEdge {
         valid_from_ms: None,
         valid_until_ms: None,
         properties: Vec::new(),
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     }
 }
 
@@ -239,6 +240,7 @@ fn edge_records_carry_endpoint_identity_and_refuse_unbound() {
             src_surrogate: Surrogate::new(5),
             dst_surrogate: dst,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         })
     };
     assert!(

@@ -55,6 +55,7 @@ fn an_edge_batch_spans_rows() {
             valid_from_ms: None,
             valid_until_ms: None,
             properties: Vec::new(),
+            precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
         }],
     });
     assert!(matches!(row_write_scope(&plan), Some(WriteScope::Rows)));

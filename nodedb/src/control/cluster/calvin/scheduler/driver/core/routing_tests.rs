@@ -70,6 +70,7 @@ fn plan_vshard_routes_edge_batch_to_union_of_endpoints() {
         valid_from_ms: None,
         valid_until_ms: None,
         properties: Vec::new(),
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     };
 
     // Two edges over the same endpoint pair: the union must dedupe.

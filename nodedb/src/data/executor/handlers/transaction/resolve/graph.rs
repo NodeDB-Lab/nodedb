@@ -419,6 +419,7 @@ pub(super) fn classify_graph_op(
             src_surrogate,
             dst_surrogate,
             rls_write_check,
+            precondition: _,
         } => {
             collections.insert(collection.to_string());
             let key = edge_identity_key(collection.as_str(), src_id, label, dst_id, edge_id);

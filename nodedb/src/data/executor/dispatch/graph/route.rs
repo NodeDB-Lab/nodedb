@@ -65,6 +65,7 @@ impl CoreLoop {
                 src_surrogate,
                 dst_surrogate,
                 rls_write_check,
+                precondition,
             } => self.execute_edge_delete(
                 task,
                 crate::data::executor::handlers::graph::EdgeDeleteParams {
@@ -77,6 +78,7 @@ impl CoreLoop {
                     src_surrogate: *src_surrogate,
                     dst_surrogate: *dst_surrogate,
                     rls_write_check,
+                    precondition,
                 },
             ),
 

@@ -64,6 +64,8 @@ pub(in crate::data::executor) struct EdgeDeleteParams<'a> {
     pub dst_surrogate: nodedb_types::Surrogate,
     /// Compiled RLS write-policy filters the plan carried.
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
+    /// What the delete requires of the stored edge.
+    pub precondition: &'a nodedb_physical::physical_plan::EdgePrecondition,
 }
 
 impl CoreLoop {

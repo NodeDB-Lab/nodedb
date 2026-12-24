@@ -12,9 +12,9 @@ use nodedb_physical::physical_plan::document::MergeClauseOp;
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::{
-    ColumnarInsertIntent, CrdtWriteVerb, DeclaredColumn, KvBatchIntent, KvCounterShape, KvTtlMode,
-    RowSource, UpdateValue, ValidTimeBounds, ValidTimeChange, VectorDirectWriteIntent,
-    VectorResolvedMutation,
+    ColumnarInsertIntent, CrdtWriteVerb, DeclaredColumn, EdgePrecondition, KvBatchIntent,
+    KvCounterShape, KvTtlMode, RowSource, UpdateValue, ValidTimeBounds, ValidTimeChange,
+    VectorDirectWriteIntent, VectorResolvedMutation,
 };
 use nodedb_types::{PayloadIndexKind, Surrogate, VectorQuantization, VectorStorageDtype};
 
@@ -365,6 +365,9 @@ pub enum ReplicatedWrite {
         /// Leader-assigned global surrogate for the destination node (binding
         /// key = `dst_id.as_bytes()`).
         dst_surrogate: u32,
+        /// What the delete requires of the stored edge. The policy is decided
+        /// before the entry is proposed, and holds for this pre-image only.
+        precondition: EdgePrecondition,
     },
     SetNodeLabels {
         node_id: String,

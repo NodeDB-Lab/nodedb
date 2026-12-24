@@ -127,6 +127,7 @@ fn edge_delete() -> GraphOp {
         src_surrogate: Surrogate::new(1),
         dst_surrogate: Surrogate::new(2),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        precondition: nodedb_physical::physical_plan::EdgePrecondition::Unconditional,
     }
 }
 

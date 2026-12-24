@@ -8,6 +8,7 @@ use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate, SurrogateBitma
 use super::algo_stage::AlgoStage;
 use super::batch_edge::BatchEdge;
 use super::bsp::BspSuperstepPlan;
+use super::edge_precondition::EdgePrecondition;
 use super::rag_stage::RagStage;
 use super::read_scope::GraphReadScope;
 use super::wcc::WccSuperstepPlan;
@@ -70,12 +71,16 @@ pub enum GraphOp {
         /// evaluates it against the pre-image it reads back — as a document
         /// DELETE does.
         rls_write_check: RlsWriteCheck,
+        /// What the delete requires of the stored edge. A delete whose policy
+        /// was decided in an earlier pass carries the pre-image that pass read.
+        precondition: EdgePrecondition,
     },
 
     /// Read-only resolve pass for a governed [`GraphOp::EdgeDelete`]. A
     /// follower can't judge a live `RlsWriteCheck::Predicate`, so this reads
     /// the edge's property object and decides the policy without writing.
-    /// Success means the wrapped delete may be proposed with a decided check.
+    /// The answer is the [`EdgePrecondition`] the decision holds for. The
+    /// wrapped delete is proposed with a decided check and that precondition.
     ResolveEdgeDelete(Box<GraphOp>),
 
     /// Batched edge delete: used to revert a partial `EdgePutBatch` on

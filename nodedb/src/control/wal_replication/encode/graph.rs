@@ -3,7 +3,7 @@
 //! Encode `PhysicalPlan::Graph` variants into `ReplicatedWrite`.
 
 use super::super::types::{ReplicatedBatchEdge, ReplicatedWrite};
-use nodedb_physical::physical_plan::BatchEdge;
+use nodedb_physical::physical_plan::{BatchEdge, EdgePrecondition};
 
 /// The fields of a `GraphOp::EdgePut`, borrowed from the plan.
 pub(super) struct EdgePutEncode<'a> {
@@ -34,23 +34,28 @@ pub(super) fn edge_put(f: EdgePutEncode<'_>) -> ReplicatedWrite {
     }
 }
 
-pub(super) fn edge_delete(
-    collection: &str,
-    src_id: &str,
-    label: &str,
-    dst_id: &str,
-    edge_id: &str,
-    src_surrogate: u32,
-    dst_surrogate: u32,
-) -> ReplicatedWrite {
+/// The fields of a `GraphOp::EdgeDelete`, borrowed from the plan.
+pub(super) struct EdgeDeleteEncode<'a> {
+    pub(super) collection: &'a str,
+    pub(super) src_id: &'a str,
+    pub(super) label: &'a str,
+    pub(super) dst_id: &'a str,
+    pub(super) edge_id: &'a str,
+    pub(super) src_surrogate: u32,
+    pub(super) dst_surrogate: u32,
+    pub(super) precondition: &'a EdgePrecondition,
+}
+
+pub(super) fn edge_delete(f: EdgeDeleteEncode<'_>) -> ReplicatedWrite {
     ReplicatedWrite::EdgeDelete {
-        collection: collection.to_owned(),
-        src_id: src_id.to_owned(),
-        label: label.to_owned(),
-        dst_id: dst_id.to_owned(),
-        edge_id: edge_id.to_owned(),
-        src_surrogate,
-        dst_surrogate,
+        collection: f.collection.to_owned(),
+        src_id: f.src_id.to_owned(),
+        label: f.label.to_owned(),
+        dst_id: f.dst_id.to_owned(),
+        edge_id: f.edge_id.to_owned(),
+        src_surrogate: f.src_surrogate,
+        dst_surrogate: f.dst_surrogate,
+        precondition: f.precondition.clone(),
     }
 }
 
@@ -82,6 +87,7 @@ fn to_replicated_batch_edges(edges: &[BatchEdge]) -> Vec<ReplicatedBatchEdge> {
             valid_from_ms: e.valid_from_ms,
             valid_until_ms: e.valid_until_ms,
             properties: e.properties.clone(),
+            precondition: e.precondition.clone(),
         })
         .collect()
 }
