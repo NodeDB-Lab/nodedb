@@ -123,6 +123,28 @@ pub(super) fn kv_op(sub: &RedoSubRecord) -> Option<RedoKvOp> {
     }
 }
 
+type KvExpire = (String, String, Vec<u8>, u64, u64);
+type KvPersist = (String, String, Vec<u8>);
+
+/// The collection and key whose expiry `sub` changes with no new value,
+/// `None` for any other sub-record. [`kv_op`] leaves it out: it publishes no
+/// row value.
+pub(super) fn kv_ttl_change(sub: &RedoSubRecord) -> Option<(String, Vec<u8>)> {
+    if RecordType::from_raw(sub.record_type) != Some(RecordType::Put) {
+        return None;
+    }
+    zerompk::from_msgpack::<KvExpire>(&sub.payload)
+        .ok()
+        .filter(|(disc, ..)| disc == "kv_expire")
+        .map(|(_, collection, key, ..)| (collection, key))
+        .or_else(|| {
+            zerompk::from_msgpack::<KvPersist>(&sub.payload)
+                .ok()
+                .filter(|(disc, ..)| disc == "kv_persist")
+                .map(|(_, collection, key)| (collection, key))
+        })
+}
+
 /// The live row of a restored KV key, as the put its install publishes. A
 /// key the backup holds deleted publishes nothing, and neither does a clone
 /// copy.

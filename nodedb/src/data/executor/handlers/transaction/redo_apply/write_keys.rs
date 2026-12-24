@@ -2,9 +2,10 @@
 
 //! The keyed rows a committed redo record writes, for the
 //! first-committer-wins check of a single-shard commit: document rows by
-//! surrogate, KV rows by key, and edges by `(src, label, dst)`. A
-//! sub-record with no per-key identity (columnar, timeseries, array, a
-//! truncate) lists nothing: the transaction's predicate reads validate it.
+//! surrogate, KV rows by key (a TTL change included), and edges by
+//! `(src, label, dst)`. A sub-record with no per-key identity (columnar,
+//! timeseries, array, a truncate) lists nothing: the transaction's predicate
+//! reads validate it.
 
 use nodedb_wal::record::RecordType;
 
@@ -12,7 +13,7 @@ use crate::data::executor::core_loop::txn_validate::TxnWrite;
 use crate::types::KeyRepr;
 use crate::wal::RedoSubRecord;
 
-use super::sub_ops::{RedoKvOp, document_op, kv_op};
+use super::sub_ops::{RedoKvOp, document_op, kv_op, kv_ttl_change};
 
 /// The edge `sub` writes, `None` for any sub-record that is no edge put or
 /// delete.
@@ -80,7 +81,14 @@ pub(super) fn sub_record_writes(sub: &RedoSubRecord) -> SubRecordWrites {
                 key: KeyRepr::KvKey(key.into_boxed_slice()),
             })
             .collect(),
-        None => Vec::new(),
+        // A TTL change writes a new version of its row.
+        None => kv_ttl_change(sub)
+            .map(|(collection, key)| TxnWrite {
+                collection,
+                key: KeyRepr::KvKey(key.into_boxed_slice()),
+            })
+            .into_iter()
+            .collect(),
     };
     SubRecordWrites {
         document,

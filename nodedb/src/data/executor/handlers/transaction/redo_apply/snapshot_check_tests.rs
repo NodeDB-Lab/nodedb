@@ -304,3 +304,77 @@ fn replicas_with_the_same_records_reach_one_verdict() {
         assert_eq!(verdicts[0], snapshot >= newest);
     }
 }
+
+/// A transaction that changes only the expiry of a KV row a later commit
+/// wrote is refused, and the row keeps its expiry. One whose snapshot covers
+/// that commit installs.
+#[test]
+fn a_ttl_change_over_a_kv_row_committed_after_the_snapshot_is_refused() {
+    use crate::control::server::wal_dispatch_kv::encode::{encode_kv_expire, encode_kv_persist};
+
+    let far = u64::MAX / 2;
+    let changes = [
+        ("persist", encode_kv_persist("orders", b"k"), 0),
+        ("expire", encode_kv_expire("orders", b"k", 1, far), far),
+    ];
+    for (name, payload, expiry_after) in changes {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let scope = core.kv_engine.open_write_scope(Some(100));
+        core.kv_engine
+            .put(crate::engine::kv::KvPutParams {
+                database_id: 0,
+                tenant_id: TID,
+                collection: "orders",
+                key: b"k",
+                value: b"v",
+                ttl_ms: far - 1,
+                now_ms: 0,
+                surrogate: Surrogate::new(3),
+            })
+            .expect("put");
+        core.kv_engine.close_write_scope(scope);
+        let expiry = |core: &CoreLoop| {
+            core.kv_engine
+                .get_ttl_meta(0, TID, "orders", b"k")
+                .expect("the key is stored")
+                .expire_at_ms
+        };
+        let seeded = expiry(&core);
+        assert_ne!(seeded, expiry_after, "{name}");
+
+        let redo = redo_of(vec![RedoSubRecord {
+            record_type: nodedb_wal::record::RecordType::Put as u32,
+            payload: payload.expect("encode"),
+        }]);
+        let mut install = |core: &mut CoreLoop, lsn: u64, ordinal: i64| {
+            core.install_snapshot_redo(
+                &task_at(lsn),
+                TID,
+                CommittedRedo {
+                    redo: &redo,
+                    collections: &["orders".to_string()],
+                    sum_targets: &[],
+                    pins: &Default::default(),
+                },
+                RedoOrigin::Commit,
+                RedoSnapshot {
+                    reads: &[],
+                    ordinal,
+                },
+            )
+        };
+        let refused = install(&mut core, 11, 99);
+        assert!(is_conflict(&refused), "{name}: {:?}", refused.error_code);
+        assert_eq!(expiry(&core), seeded, "{name}: nothing was written");
+
+        let installed = install(&mut core, 12, 100);
+        assert_eq!(
+            installed.status,
+            Status::Ok,
+            "{name}: {:?}",
+            installed.error_code
+        );
+        assert_eq!(expiry(&core), expiry_after, "{name}");
+    }
+}
