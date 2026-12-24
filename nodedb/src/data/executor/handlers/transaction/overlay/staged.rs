@@ -20,7 +20,7 @@
 //! and the row-sized part of its undo journal. No overlay size is refused.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_types::RowIdentity;
 use zerompk::{Read, Write};
@@ -196,6 +196,9 @@ pub struct TxnOverlay {
     /// of the marker. A truncated collection hides every base row that has
     /// no newer overlay entry.
     pub(super) truncated: HashMap<CollKey, usize>,
+    /// Collections a KV write of this transaction staged a row for. A read
+    /// learns the engine of a collection with no committed row from here.
+    key_value: HashSet<CollKey>,
     /// The undo journal: each slot's hot state before a staged mutation, each
     /// truncate marker and each tag change. `journal_len` reads its length
     /// (the savepoint marker). `rollback_to` rewinds to a marker.
@@ -227,6 +230,7 @@ impl TxnOverlay {
         Self {
             collections: HashMap::new(),
             truncated: HashMap::new(),
+            key_value: HashSet::new(),
             journal: OverlayJournal::default(),
             lease: LeaseStamp::default(),
             row_tags: super::row_tags::RowTags::default(),
@@ -341,6 +345,17 @@ impl TxnOverlay {
     /// Whether `coll_key` is truncated in this transaction.
     pub fn is_truncated(&self, coll_key: &CollKey) -> bool {
         self.truncated.contains_key(coll_key)
+    }
+
+    /// Record that `coll_key` is a KV collection. A rollback keeps the
+    /// record, since a collection's engine does not change.
+    pub(in crate::data::executor) fn mark_key_value(&mut self, coll_key: CollKey) {
+        self.key_value.insert(coll_key);
+    }
+
+    /// Whether a KV write of this transaction named `coll_key`.
+    pub(in crate::data::executor) fn holds_key_value(&self, coll_key: &CollKey) -> bool {
+        self.key_value.contains(coll_key)
     }
 
     /// Whether this transaction staged anything for `coll_key`: a value, a

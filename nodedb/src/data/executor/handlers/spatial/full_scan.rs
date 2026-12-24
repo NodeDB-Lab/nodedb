@@ -17,6 +17,7 @@ use nodedb_physical::physical_plan::SpatialPredicate;
 use nodedb_spatial::Metric;
 use nodedb_types::SurrogateBitmap;
 
+use super::cut_rows::SpatialRowRead;
 use super::prefilter::prefilter_admits;
 use crate::data::executor::handlers::search_cut::SearchCut;
 
@@ -66,26 +67,33 @@ impl CoreLoop {
 
         let deadline = DeadlineCheck::for_task(task);
 
+        let database_id = task.request.database_id.as_u64();
+        // The issuing transaction's staged writes merge into a current read
+        // and a read at its own snapshot.
+        let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
+        // A KV read folds them in itself, by user key.
+        let key_value = self.spatial_reads_kv(database_id, tid, collection, overlay_txn);
+
         // The predicate is evaluated after the read, so the read cannot stop
         // at a multiple of the limit: a match past that prefix would be
         // silently missed. Every row is read under the scan byte budget, and
         // a collection past it fails loudly.
-        let entries = match self.spatial_scan_rows(
-            task.request.database_id.as_u64(),
+        let entries = match self.spatial_scan_rows(SpatialRowRead {
+            database_id,
             tid,
             collection,
-            self.effective_scan_budget_bytes(),
-            cut.at,
-            &deadline,
-        ) {
+            budget_bytes: self.effective_scan_budget_bytes(),
+            at: cut.at,
+            overlay_txn,
+            deadline: &deadline,
+        }) {
             Ok(e) => e,
             Err(e) => {
                 return self.response_error(task, ErrorCode::from(e));
             }
         };
 
-        let identity_column =
-            self.identity_column(task.request.database_id.as_u64(), tid, collection);
+        let identity_column = self.identity_column(database_id, tid, collection);
         let coll_key = (
             task.request.database_id,
             crate::types::TenantId::new(tid),
@@ -93,8 +101,8 @@ impl CoreLoop {
         );
         // The scan stops at the LIMIT only when no staged row merges into its
         // result.
-        let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
-        let stop_at = if self.overlay_stages_collection(overlay_txn, &coll_key) {
+        let merge_txn = overlay_txn.filter(|_| !key_value);
+        let stop_at = if self.overlay_stages_collection(merge_txn, &coll_key) {
             usize::MAX
         } else {
             limit
@@ -159,9 +167,7 @@ impl CoreLoop {
             ));
         }
 
-        // The issuing transaction's staged writes merge into a current read
-        // and a read at its own snapshot.
-        if let Some(txn_id) = overlay_txn
+        if let Some(txn_id) = merge_txn
             && let Err(e) = self.merge_overlay_into_spatial_scan(
                 SpatialOverlayMergeParams {
                     txn_id,

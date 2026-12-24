@@ -89,14 +89,15 @@ fn a_full_read_past_its_budget_is_refused() {
     install_rows(&mut core);
     let deadline = DeadlineCheck::for_task(&make_default_task());
     let read = |budget: usize| {
-        core.spatial_scan_rows(
-            DatabaseId::DEFAULT.as_u64(),
-            1,
-            COLL,
-            budget,
-            None,
-            &deadline,
-        )
+        core.spatial_scan_rows(SpatialRowRead {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            tid: 1,
+            collection: COLL,
+            budget_bytes: budget,
+            at: None,
+            overlay_txn: None,
+            deadline: &deadline,
+        })
     };
     assert_eq!(read(0).expect("no bound").len(), 2);
     let refused = read(1).map(|rows| rows.len());

@@ -6,9 +6,11 @@
 //! A document collection keeps its rows in the sparse store, keyed by the
 //! hex surrogate the R-tree reverse map records. A columnar-family
 //! collection keeps them in columnar, keyed by the primary key
-//! (`columnar_spatial_doc_id`). Both forms normalise to standard msgpack
-//! maps.
+//! (`columnar_spatial_doc_id`). A KV collection keeps them in the KV engine,
+//! keyed by the user key, and has no R-tree. All forms normalise to standard
+//! msgpack maps.
 
+use nodedb_types::Surrogate;
 use nodedb_types::columnar::ColumnarSchema;
 
 use crate::bridge::envelope::ErrorCode;
@@ -21,16 +23,18 @@ use crate::data::executor::handlers::scan_budget_rows::BudgetedScan;
 use crate::data::executor::row_shape::sparse_row_to_native_doc;
 use crate::data::executor::scan_normalize::columnar_row_to_doc;
 use crate::engine::sparse::btree_versioned::VersionedScanParams;
+use crate::types::TxnId;
 
 /// One row a spatial read refines.
 pub(super) struct SpatialRow {
     /// The row's surrogate, `None` for a row that carries none.
     pub surrogate: Option<u32>,
     /// The identity the row renders when it lacks its identity column: a
-    /// document row's storage key. `None` for a columnar-family row.
+    /// document row's storage key, or a KV row's user key. `None` for a
+    /// columnar-family row.
     pub identity: Option<String>,
-    /// A columnar-family row's encoded primary key. `None` for a document
-    /// row, which its surrogate names.
+    /// A columnar-family row's encoded primary key. `None` for a document or
+    /// KV row, which its surrogate names.
     pub pk: Option<Vec<u8>>,
     /// The row as a msgpack map.
     pub body: Vec<u8>,
@@ -42,6 +46,17 @@ impl SpatialRow {
         Self {
             surrogate: nodedb_types::StorageKey::parse(&doc_id).map(|key| key.surrogate().as_u32()),
             identity: Some(doc_id),
+            pk: None,
+            body,
+        }
+    }
+
+    /// A row its store keys by a user value. The text of `id` is never read
+    /// as a surrogate.
+    pub(super) fn user_keyed(id: String, surrogate: Option<Surrogate>, body: Vec<u8>) -> Self {
+        Self {
+            surrogate: surrogate.map(|s| s.as_u32()),
+            identity: Some(id),
             pk: None,
             body,
         }
@@ -66,6 +81,22 @@ impl SpatialRow {
     }
 }
 
+/// Inputs of [`CoreLoop::spatial_scan_rows`].
+#[derive(Clone, Copy)]
+pub(super) struct SpatialRowRead<'a> {
+    pub database_id: u64,
+    pub tid: u64,
+    pub collection: &'a str,
+    /// The scan byte budget. `0` disables the bound.
+    pub budget_bytes: usize,
+    /// The system-time ordinal the read sees. `None` reads the current
+    /// version.
+    pub at: Option<i64>,
+    /// The transaction whose staged KV writes the read folds in.
+    pub overlay_txn: Option<TxnId>,
+    pub deadline: &'a DeadlineCheck,
+}
+
 /// Which rows the candidates of one spatial read name.
 #[derive(Clone, Copy)]
 pub(super) struct CandidateRead<'a> {
@@ -78,24 +109,34 @@ pub(super) struct CandidateRead<'a> {
 }
 
 impl CoreLoop {
-    /// The rows of `collection` a full spatial scan reads: every row at its
-    /// current version, or at its version visible at `at`.
+    /// The rows of `read.collection` a full spatial scan reads: every row at
+    /// its current version, or at its version visible at `read.at`.
     ///
     /// Each kept row charges its key bytes plus its row bytes to
-    /// `budget_bytes`. A total past it is `ResourcesExhausted`, never a
+    /// `read.budget_bytes`. A total past it is `ResourcesExhausted`, never a
     /// prefix. `0` disables the bound.
     ///
     /// A timeseries collection reads the rows whose `_ts_system` ordinal is
-    /// at or below `at`.
+    /// at or below `read.at`.
+    ///
+    /// Only a KV read folds staged writes in. The caller merges them for
+    /// every other engine.
     pub(super) fn spatial_scan_rows(
         &self,
-        database_id: u64,
-        tid: u64,
-        collection: &str,
-        budget_bytes: usize,
-        at: Option<i64>,
-        deadline: &DeadlineCheck,
+        read: SpatialRowRead<'_>,
     ) -> crate::Result<Vec<SpatialRow>> {
+        let SpatialRowRead {
+            database_id,
+            tid,
+            collection,
+            budget_bytes,
+            at,
+            overlay_txn,
+            deadline,
+        } = read;
+        if self.spatial_reads_kv(database_id, tid, collection, overlay_txn) {
+            return self.spatial_kv_rows(&read);
+        }
         let mut budget = RowBudget::new(budget_bytes);
         let engine_key = (
             nodedb_types::DatabaseId::new(database_id),
@@ -134,7 +175,13 @@ impl CoreLoop {
             })?;
             return Ok(rows
                 .into_iter()
-                .map(|(id, body)| SpatialRow::stored(id, body))
+                .map(|(id, body)| {
+                    if timeseries {
+                        SpatialRow::user_keyed(id, None, body)
+                    } else {
+                        SpatialRow::stored(id, body)
+                    }
+                })
                 .collect());
         };
         // The timeseries read at a cut materializes its rows whole, so the
@@ -147,7 +194,7 @@ impl CoreLoop {
                     budget
                         .charge_row(&id, &body)
                         .map_err(crate::Error::DataPlane)?;
-                    Ok(SpatialRow::stored(id, body))
+                    Ok(SpatialRow::user_keyed(id, None, body))
                 })
                 .collect();
         }

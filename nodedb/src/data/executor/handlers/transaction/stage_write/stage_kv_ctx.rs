@@ -2,6 +2,7 @@
 
 //! Collision-free slot and planner-surrogate resolution for KV staging.
 
+use nodedb_physical::physical_plan::KvOp;
 use nodedb_types::Surrogate;
 
 use super::context::StageCtx;
@@ -75,6 +76,34 @@ impl CoreLoop {
             ctx = ctx.with_wal_surrogate(ps);
         }
         Ok(ctx)
+    }
+
+    /// Record the KV collections `op` names in the overlay it staged into, so
+    /// a read finds the engine of a collection with no committed row. An op
+    /// that staged nothing opens no overlay.
+    pub(super) fn mark_staged_kv_collections(
+        &mut self,
+        task: &ExecutionTask,
+        tid: u64,
+        txn_id: TxnId,
+        op: &KvOp,
+    ) {
+        let Some(overlay) = self.txn_overlays.get_mut(&txn_id) else {
+            return;
+        };
+        let destination = match op {
+            KvOp::TransferItem {
+                dest_collection, ..
+            } => Some(dest_collection.as_str()),
+            _ => None,
+        };
+        for collection in op.collection().into_iter().chain(destination) {
+            overlay.mark_key_value((
+                task.request.database_id,
+                TenantId::new(tid),
+                collection.to_string(),
+            ));
+        }
     }
 
     /// Reallocate `dest`'s staging slot when staging two distinct keys from the

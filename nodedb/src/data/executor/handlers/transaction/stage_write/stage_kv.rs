@@ -62,7 +62,7 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
         let op = coerced.as_ref().unwrap_or(op);
-        match op {
+        let response = match op {
             KvOp::Put {
                 collection,
                 key,
@@ -297,7 +297,9 @@ impl CoreLoop {
             // committed state and proposes directly, never through staging.
             | KvOp::ResolveWrite(_)
             | KvOp::ResolvedWrite { .. } => self.stage_not_point_write(task),
-        }
+        };
+        self.mark_staged_kv_collections(task, tid, txn_id, op);
+        response
     }
 
     // ── Put: upsert, checks incoming and replaced row under RLS ─────────────
