@@ -145,7 +145,7 @@ async fn execute_write(
     };
     let (authorized, _lease) = checked.into_parts();
     let mut response = bare_ok_response(RequestId::new(0));
-    match commit_single_write(state, identity, &authorized.into_physical_task()).await {
+    match commit_single_write(state, identity, &authorized.into_staging_task()).await {
         Ok(payload) => response.payload = Payload::from_vec(payload),
         Err(StagingGateError::Dispatch(error)) => return Err(error),
         Err(StagingGateError::Rejected { code }) => {
