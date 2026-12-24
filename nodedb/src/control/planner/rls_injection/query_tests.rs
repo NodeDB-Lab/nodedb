@@ -20,6 +20,8 @@ fn recursive_scan_filters_every_round() {
         max_iterations: 10,
         distinct: false,
         limit: 0,
+        step: nodedb_physical::physical_plan::RecursiveStep::default(),
+        input: None,
         system_time: nodedb_types::SystemTimeScope::Current,
     });
     assert!(inject(&mut plan, &store).is_ok());

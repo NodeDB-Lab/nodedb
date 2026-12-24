@@ -93,6 +93,19 @@ async fn lateral_reads_every_inner_row(inner: &str, tail: &str) {
     );
     assert_eq!(sorted_rows(&server, &top_k).await, pairs(1..=4), "{top_k}");
 
+    // A star lists the inner SELECT list. An inner scan that answers the
+    // client itself shows the unselected `note` and `grp`.
+    let star = format!(
+        "SELECT * FROM ipr_outer o, \
+         LATERAL (SELECT a.v FROM {inner} a WHERE a.id <> o.k) l"
+    );
+    assert_eq!(sorted_rows(&server, &star).await, pairs(1..=5), "{star}");
+    assert_eq!(
+        server.query_column_names(&star).await.expect("columns"),
+        ["k", "v"],
+        "{star}"
+    );
+
     let left_join = format!(
         "SELECT o.k, l.v FROM ipr_outer o \
          LEFT JOIN LATERAL (SELECT a.v FROM {inner} a WHERE a.id <> o.k) l ON true"

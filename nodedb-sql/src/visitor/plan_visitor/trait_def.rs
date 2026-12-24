@@ -9,17 +9,16 @@ use super::args::{
     AggregateVisitArgs, AlterArrayVisitArgs, ArrayAggVisitArgs, ArraySliceVisitArgs,
     CreateArrayVisitArgs, DocumentIndexLookupVisitArgs, HybridSearchTripleVisitArgs,
     HybridSearchVisitArgs, InsertVisitArgs, JoinVisitArgs, LateralLoopVisitArgs,
-    LateralTopKVisitArgs, MergeVisitArgs, RecursiveScanVisitArgs, RecursiveValueVisitArgs,
-    ScanVisitArgs, SpatialScanVisitArgs, SubqueryVisitArgs, TextSearchVisitArgs,
-    TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpdateVisitArgs, UpsertVisitArgs,
-    VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
-    VectorSearchVisitArgs,
+    LateralTopKVisitArgs, MergeVisitArgs, RecursiveValueVisitArgs, ScanVisitArgs,
+    SpatialScanVisitArgs, SubqueryVisitArgs, TextSearchVisitArgs, TimeseriesScanVisitArgs,
+    UpdateFromVisitArgs, UpdateVisitArgs, UpsertVisitArgs, VectorPrimaryDeleteVisitArgs,
+    VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs, VectorSearchVisitArgs,
 };
 use crate::temporal::TemporalScope;
 use crate::types::filter::Filter;
 use crate::types::plan::KvInsertIntent;
 use crate::types::query::EngineType;
-use crate::types::{SqlPlan, ValidInterval};
+use crate::types::{RecursiveScanPlan, SqlPlan, ValidInterval};
 use crate::types_array::{ArrayBinaryOpAst, ArrayCoordLiteral, ArrayInsertRow};
 use crate::types_expr::{SqlExpr, SqlValue};
 
@@ -213,10 +212,7 @@ pub trait PlanVisitor {
     ) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::RecursiveScan`].
-    fn recursive_scan(
-        &mut self,
-        args: RecursiveScanVisitArgs<'_>,
-    ) -> Result<Self::Output, Self::Error>;
+    fn recursive_scan(&mut self, plan: &RecursiveScanPlan) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::RecursiveValue`].
     fn recursive_value(

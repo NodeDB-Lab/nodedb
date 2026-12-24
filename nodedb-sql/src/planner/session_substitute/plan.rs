@@ -287,11 +287,14 @@ pub(crate) fn resolve_session_in_plan_mut(
             base_filters,
             recursive_filters,
             projection,
+            step,
             ..
         }) => {
             resolve_filters(base_filters, session, crs)
                 | resolve_filters(recursive_filters, session, crs)
                 | resolve_projections(projection, session, crs)
+                | resolve_filters(&mut step.filters, session, crs)
+                | resolve_projections(&mut step.projection, session, crs)
         }
         SqlPlan::RecursiveValue(rv) => resolve_recursive_value(rv, session, crs),
         SqlPlan::Cte(CtePlan { definitions, outer }) => {

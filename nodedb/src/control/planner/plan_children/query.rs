@@ -11,9 +11,9 @@ pub(super) fn children(op: &QueryOp) -> Vec<&PhysicalPlan> {
         QueryOp::UnbudgetedScan(inner) => vec![&**inner],
         QueryOp::PostProcess { input, .. } => vec![&**input],
         QueryOp::SetOp { inputs, .. } => inputs.iter().collect(),
-        QueryOp::Aggregate { input, .. } | QueryOp::PartialAggregateState { input, .. } => {
-            input.iter().map(|child| &**child).collect()
-        }
+        QueryOp::Aggregate { input, .. }
+        | QueryOp::PartialAggregateState { input, .. }
+        | QueryOp::RecursiveScan { input, .. } => input.iter().map(|child| &**child).collect(),
         QueryOp::HashJoin {
             left_input,
             right_input,
@@ -56,7 +56,6 @@ pub(super) fn children(op: &QueryOp) -> Vec<&PhysicalPlan> {
         | QueryOp::ShuffleJoinConsume { .. }
         | QueryOp::ShuffleAggregateConsume { .. }
         | QueryOp::FacetCounts { .. }
-        | QueryOp::RecursiveScan { .. }
         | QueryOp::RecursiveValue { .. } => Vec::new(),
     }
 }
@@ -68,7 +67,9 @@ pub(super) fn children_mut(op: &mut QueryOp) -> Vec<&mut PhysicalPlan> {
         QueryOp::UnbudgetedScan(inner) => vec![&mut **inner],
         QueryOp::PostProcess { input, .. } => vec![&mut **input],
         QueryOp::SetOp { inputs, .. } => inputs.iter_mut().collect(),
-        QueryOp::Aggregate { input, .. } | QueryOp::PartialAggregateState { input, .. } => {
+        QueryOp::Aggregate { input, .. }
+        | QueryOp::PartialAggregateState { input, .. }
+        | QueryOp::RecursiveScan { input, .. } => {
             input.iter_mut().map(|child| &mut **child).collect()
         }
         QueryOp::HashJoin {
@@ -113,7 +114,6 @@ pub(super) fn children_mut(op: &mut QueryOp) -> Vec<&mut PhysicalPlan> {
         | QueryOp::ShuffleJoinConsume { .. }
         | QueryOp::ShuffleAggregateConsume { .. }
         | QueryOp::FacetCounts { .. }
-        | QueryOp::RecursiveScan { .. }
         | QueryOp::RecursiveValue { .. } => Vec::new(),
     }
 }

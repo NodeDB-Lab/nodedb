@@ -17,6 +17,7 @@ use nodedb_sql::types::{
 
 use crate::control::server::response_shape::schema::OutputColumn;
 
+use super::super::aggregate::has_star;
 use super::columns::{StarSide, storage_columns_for_scope};
 use super::join_types::{emits_right_rows, relation_read};
 use super::lateral_star::{LateralInner, projected_side};
@@ -79,10 +80,14 @@ pub(super) fn collect_star_sides(
         | SqlPlan::SparseSearch { collection, .. }
         | SqlPlan::TextSearch(TextSearchPlan { collection, .. })
         | SqlPlan::HybridSearch(HybridSearchPlan { collection, .. })
-        | SqlPlan::HybridSearchTriple(HybridSearchTriplePlan { collection, .. })
-        | SqlPlan::RecursiveScan(RecursiveScanPlan { collection, .. }) => {
+        | SqlPlan::HybridSearchTriple(HybridSearchTriplePlan { collection, .. }) => {
             (collection, None, &[], false)
         }
+        SqlPlan::RecursiveScan(RecursiveScanPlan {
+            collection,
+            projection,
+            ..
+        }) if has_star(projection) => (collection, None, &[], false),
         // A derived table's rows carry the keys its body emits, which need
         // not be the names the body announces. Every other plan reads no
         // single stored relation.
@@ -102,6 +107,7 @@ pub(super) fn collect_star_sides(
         | SqlPlan::Union { .. }
         | SqlPlan::Intersect { .. }
         | SqlPlan::Except { .. }
+        | SqlPlan::RecursiveScan(_)
         | SqlPlan::RecursiveValue { .. }
         | SqlPlan::Subquery { .. }
         | SqlPlan::CreateArray { .. }

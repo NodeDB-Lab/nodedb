@@ -18,7 +18,8 @@
 
 use sqlparser::ast;
 
-use super::body::{LateralBody, is_evaluated};
+use super::body::LateralBody;
+use super::lateral_star::NarrowedLaterals;
 use super::predicate_walk::{
     conjuncts, filter_holds_subquery, filter_reads_relation, holds_subquery,
 };
@@ -129,6 +130,8 @@ impl LateralClauses<'_> {
                 sort_keys: Vec::new(),
             });
         }
+        let laterals =
+            NarrowedLaterals::of_body(&body, self.lateral_alias, &self.select.from, self.scope);
         let distinct = match select_distinct(self.select)? {
             SelectDistinct::None => false,
             SelectDistinct::All => true,
@@ -143,19 +146,25 @@ impl LateralClauses<'_> {
                 return plan_distinct_on(DistinctOn {
                     input: body.into_plan(Vec::new(), Vec::new()),
                     filters: joined,
-                    projection: cp_entries_over_merged_rows(convert_projection(
-                        &self.select.projection,
-                        &joined_scope,
-                    )?),
+                    projection: laterals.list_columns(cp_entries_over_merged_rows(
+                        convert_projection(&self.select.projection, &joined_scope)?,
+                    )),
                     on,
                     order_by: self.order_by,
                     scope: &joined_scope,
                 });
             }
         };
-        let evaluates = body.projection().iter().any(is_evaluated);
         // A join holds its own merged-row filters and evaluates its own
-        // SELECT list. A LATERAL plan with neither keeps its SELECT list.
+        // SELECT list. A top-k or loop plan does neither, and its rows keep
+        // each column under its merged-row key. So an entry that is renamed
+        // or evaluated takes a tail, which writes it under its output name.
+        let names_output = body.projection().iter().any(|p| {
+            matches!(
+                p,
+                Projection::Computed { .. } | Projection::CpComputed { .. }
+            )
+        });
         // An inner entry that is renamed or evaluated reads a key other than
         // its name. A join projection emits it under its bare alias, where a
         // reader over the join's rows never finds it, so a tail projects it.
@@ -165,28 +174,27 @@ impl LateralClauses<'_> {
             .any(|p| matches!(p, Projection::Computed { .. }));
         let direct = match &body {
             LateralBody::Join(_) => !renames_inner,
-            LateralBody::TopK(_) | LateralBody::Loop(_) => !evaluates && joined.is_empty(),
+            LateralBody::TopK(_) | LateralBody::Loop(_) => {
+                !names_output && !renames_inner && joined.is_empty()
+            }
         };
-        if !distinct && direct && window_functions.is_empty() {
+        let reads_rows = laterals.read_from_rows(body.projection());
+        if !distinct && direct && !reads_rows && window_functions.is_empty() {
             let projection = body.projection().to_vec();
             return Ok(body.into_plan(projection, joined));
         }
         // The tail reads the merged rows, so its SELECT list names their
         // fields by qualifier.
-        let projection = cp_entries_over_merged_rows(convert_projection(
+        let projection = laterals.split_stars(cp_entries_over_merged_rows(convert_projection(
             &self.select.projection,
             &joined_scope,
-        )?);
+        )?));
         let body_projection = projection
             .iter()
             .filter(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
             .cloned()
             .collect();
-        let projection = super::lateral_star::expand_lateral_star(
-            projection,
-            self.lateral_alias,
-            body.inner_list(),
-        );
+        let projection = laterals.list_columns(projection);
         let input = body.into_plan(body_projection, Vec::new());
         Ok(SqlPlan::Subquery {
             input: Box::new(input),

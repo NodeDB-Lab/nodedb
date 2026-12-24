@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use nodedb_sql::types::{EngineType, Projection, SortKey, SqlPlan, SqlValue, WindowSpec};
+use nodedb_sql::types::{EngineType, Projection, SortKey, SqlExpr, SqlPlan, SqlValue, WindowSpec};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -441,6 +441,16 @@ pub(super) fn lower_subquery_projection(
                 names.push(format!("{qualifier}.*"));
             }
             Projection::Star | Projection::QualifiedStar(_) => return Ok(Vec::new()),
+            // A renamed column no evaluation writes stays under its source key.
+            Projection::Computed {
+                expr: SqlExpr::Column { table, name },
+                alias,
+            } if super::aggregate::keeps_source_key(projection, alias, merged_doc_body) => {
+                names.push(row_key(&nodedb_sql::planner::qualified_name(
+                    table.as_deref(),
+                    name,
+                )));
+            }
             Projection::Computed { alias, .. } => names.push(alias.clone()),
             Projection::CpComputed { expr, .. } => {
                 for column in nodedb_sql::types::plan::referenced_columns(expr) {

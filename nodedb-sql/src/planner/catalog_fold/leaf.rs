@@ -119,15 +119,18 @@ pub(super) fn fold_leaf(
             base_filters,
             recursive_filters,
             projection,
+            step,
             ..
         }) => {
-            for filter in base_filters {
-                fold_filter(filter, catalog, database_id, tenant_id);
-            }
-            for filter in recursive_filters {
+            for filter in base_filters
+                .iter_mut()
+                .chain(recursive_filters)
+                .chain(&mut step.filters)
+            {
                 fold_filter(filter, catalog, database_id, tenant_id);
             }
             fold_projection(projection, catalog, database_id, tenant_id);
+            fold_projection(&mut step.projection, catalog, database_id, tenant_id);
         }
         SqlPlan::MultiVectorSearch { projection, .. }
         | SqlPlan::SparseSearch { projection, .. } => {

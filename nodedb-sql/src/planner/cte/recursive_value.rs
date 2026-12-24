@@ -8,19 +8,33 @@ use crate::error::{Result, SqlError};
 use crate::parser::normalize::normalize_ident;
 use crate::types::*;
 
+use super::recursive_anchor::ArmContext;
+use super::recursive_clauses::{Arm, refuse, refuse_unread_clauses};
 use super::recursive_scan::DEFAULT_MAX_RECURSION_DEPTH;
+use super::validate::table_ref_matches;
 
 /// Plan a value-generating WITH RECURSIVE CTE (no collection reference).
 ///
 /// Produces a `SqlPlan::RecursiveValue` that carries the anchor and step
 /// expressions as raw SQL text for evaluation in the Data Plane.
 pub(super) fn plan_recursive_value(
+    ctx: ArmContext<'_>,
     left: &SetExpr,
     right: &SetExpr,
-    cte_name: &str,
-    declared_columns: &[String],
     distinct: bool,
 ) -> Result<SqlPlan> {
+    let ArmContext {
+        cte_name,
+        declared_columns,
+        functions,
+        ..
+    } = ctx;
+    for (body, arm) in [(left, Arm::Anchor), (right, Arm::Recursive)] {
+        if let SetExpr::Select(select) = body {
+            refuse_unread_clauses(select, arm, functions)?;
+        }
+    }
+    refuse_joined_step(right, cte_name)?;
     let anchor_items = extract_anchor_items(left).ok_or_else(|| SqlError::Parse {
         detail: "WITH RECURSIVE anchor must be a SELECT".into(),
     })?;
@@ -39,6 +53,17 @@ pub(super) fn plan_recursive_value(
         extract_step_exprs_and_condition(right).ok_or_else(|| SqlError::Parse {
             detail: "WITH RECURSIVE step must be a SELECT".into(),
         })?;
+
+    if step_exprs.len() != init_exprs.len() {
+        return Err(SqlError::Arity {
+            detail: format!(
+                "WITH RECURSIVE CTE '{cte_name}': the anchor arm returns {} column(s) and the \
+                 recursive arm returns {}. Return the same columns in both arms",
+                init_exprs.len(),
+                step_exprs.len()
+            ),
+        });
+    }
 
     // Infer column names from the anchor when the query declares none, the way
     // PostgreSQL does. The recursive step resolves its own column references
@@ -76,6 +101,31 @@ pub(super) fn plan_recursive_value(
         max_depth: DEFAULT_MAX_RECURSION_DEPTH,
         distinct,
     }))
+}
+
+/// Refuse a step that reads a relation besides the CTE.
+///
+/// A value recursion evaluates the step over the CTE's rows alone, so a
+/// collection in the step's FROM clause is never read.
+fn refuse_joined_step(step: &SetExpr, cte_name: &str) -> Result<()> {
+    let SetExpr::Select(select) = step else {
+        return Ok(());
+    };
+    let other = select
+        .from
+        .iter()
+        .flat_map(|from| {
+            std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+        })
+        .find(|factor| !table_ref_matches(factor, cte_name));
+    match other {
+        None => Ok(()),
+        Some(factor) => Err(refuse(
+            Arm::Recursive,
+            &format!("the relation '{factor}' after an anchor arm with no FROM clause"),
+            "Read the collection in the anchor arm too",
+        )),
+    }
 }
 
 /// One anchor projection item: the expression as SQL text, plus the output

@@ -6,12 +6,11 @@
 
 use nodedb_physical::physical_plan::ColumnarOp;
 use nodedb_physical::physical_task::PhysicalTask;
-use nodedb_types::TxnId;
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::planner::calvin::predicate::predicate_class_for_filters;
 use crate::control::state::SharedState;
-use crate::types::TraceId;
+use crate::types::{TraceId, TxnId};
 
 use super::columnar::{ResolveView, columnar_resolver};
 use super::resolver::{EngineWriteResolver, WriteResolveContext};

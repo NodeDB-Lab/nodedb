@@ -20,6 +20,8 @@ use nodedb_sql::types::{
     UpsertPlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan, VectorPrimaryUpdatePlan,
 };
 
+use crate::control::planner::computed_row_key::is_merged_body;
+use crate::control::planner::sql_plan_convert::aggregate::has_star;
 use crate::control::planner::sql_plan_convert::output_schema_types::ColumnTypes;
 use crate::control::server::response_shape::schema::{
     OutputColumn, OutputSchema, sql_data_type_to_ddl_col_type_with_width,
@@ -126,8 +128,18 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             collection,
             projection,
             ..
-        })
-        | SqlPlan::VectorSearch {
+        }) => {
+            let mut schema =
+                super::whole_row::collection_star(collection, projection, catalog, database_id)?;
+            // The recursion writes each listed column under its output name.
+            if !has_star(projection) {
+                for column in &mut schema.columns {
+                    column.lookup_key.clone_from(&column.display_name);
+                }
+            }
+            schema
+        }
+        SqlPlan::VectorSearch {
             collection,
             projection,
             ..
@@ -196,8 +208,13 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                 )?,
                 ..schema_from_star_sides(projection, ColumnTypes::join(&types), &sides, false)
             };
-            // The join writes a renamed column under its alias.
-            key_by_alias(schema, projection, true)
+            // The join writes a renamed column under its alias. A join with a
+            // star keeps its merged rows as they are and writes none.
+            if has_star(projection) {
+                schema
+            } else {
+                key_by_alias(schema, projection, true)
+            }
         }
         SqlPlan::ConstantResult {
             columns,
@@ -294,12 +311,9 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                 body
             } else {
                 // The rows of a join body keep their table prefix.
-                let qualified = matches!(
-                    input.as_ref(),
-                    SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_)
-                );
+                let qualified = is_merged_body(input);
                 key_by_alias(
-                    super::tail_star::tail_schema(projection, body),
+                    super::tail_star::tail_schema(projection, body, qualified),
                     projection,
                     qualified,
                 )

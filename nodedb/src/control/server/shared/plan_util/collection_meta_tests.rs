@@ -115,6 +115,8 @@ fn query_row_ops_name_their_collection() {
                 max_iterations: 1,
                 distinct: false,
                 limit: 0,
+                step: nodedb_physical::physical_plan::RecursiveStep::default(),
+                input: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
             }),
         ],

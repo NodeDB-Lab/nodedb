@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The rows of one side of a nested-loop or sort-merge join: the side's
-//! resolved input when the coordinator set one, else a local scan of the
+//! The rows of one side of a nested-loop or sort-merge join, or of a recursive
+//! scan's collection: the side's resolved input when the coordinator set one, else a local scan of the
 //! side's collection.
 
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -13,7 +13,7 @@ use crate::data::executor::handlers::scan_budget_rows::BudgetedScan;
 use crate::data::executor::task::ExecutionTask;
 
 /// One join side as the plan names it.
-pub(super) struct JoinSideSource<'a> {
+pub(in crate::data::executor::handlers) struct JoinSideSource<'a> {
     pub collection: &'a str,
     /// The coordinator-resolved rows, set inside a transaction so the side
     /// reads its staged writes. The child carries the side's read policy.
@@ -37,7 +37,7 @@ impl CoreLoop {
     /// so this read never answers current rows for a snapshot or a cut.
     ///
     /// A child error response is returned unchanged.
-    pub(super) fn join_side_rows(
+    pub(in crate::data::executor::handlers) fn join_side_rows(
         &mut self,
         task: &ExecutionTask,
         tid: u64,

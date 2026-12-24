@@ -3,33 +3,46 @@
 //! Recursive (CTE-style) scan converters.
 
 use crate::bridge::envelope::PhysicalPlan;
-use crate::types::VShardId;
+use crate::types::{DatabaseId, TenantId, VShardId};
 use nodedb_physical::physical_plan::*;
+use nodedb_sql::types::RecursiveScanPlan;
 
-use super::super::filter::serialize_filters;
-use super::super::scan_params::{RecursiveScanParams, RecursiveValueParams};
+use super::super::aggregate::serialize_recursive_columns;
+use super::super::filter::{serialize_filters, serialize_join_post_filters};
+use super::super::scan_params::RecursiveValueParams;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 pub(in crate::control::planner::sql_plan_convert) fn convert_recursive_scan(
-    p: RecursiveScanParams<'_>,
+    plan: &RecursiveScanPlan,
+    tenant_id: TenantId,
+    database_id: DatabaseId,
 ) -> crate::Result<Vec<PhysicalTask>> {
-    let collection_key = nodedb_types::CollectionKey::from_bare(p.database_id, p.collection);
-    let qualified_collection = nodedb_types::QualifiedCollection::new(p.database_id, p.collection);
+    let collection_key = nodedb_types::CollectionKey::from_bare(database_id, &plan.collection);
+    let collection = nodedb_types::QualifiedCollection::new(database_id, &plan.collection);
     let vshard = collection_key.vshard();
+    let step = RecursiveStep {
+        collection_alias: plan.step.collection_alias.clone(),
+        working_alias: plan.step.working_alias.clone(),
+        filters: serialize_join_post_filters(&plan.step.filters)?,
+        base_columns: serialize_recursive_columns(&plan.projection, false)?,
+        step_columns: serialize_recursive_columns(&plan.step.projection, true)?,
+    };
     Ok(vec![PhysicalTask {
-        tenant_id: p.tenant_id,
+        tenant_id,
         vshard_id: vshard,
-        database_id: p.database_id,
+        database_id,
         plan: PhysicalPlan::Query(QueryOp::RecursiveScan {
-            collection: qualified_collection,
+            collection,
             rls_filters: Vec::new(),
-            base_filters: serialize_filters(p.base_filters)?,
-            recursive_filters: serialize_filters(p.recursive_filters)?,
-            join_link: p.join_link.clone(),
-            max_iterations: *p.max_iterations,
-            distinct: *p.distinct,
-            limit: *p.limit,
-            system_time: nodedb_types::SystemTimeScope::Current,
+            base_filters: serialize_filters(&plan.base_filters)?,
+            recursive_filters: serialize_filters(&plan.recursive_filters)?,
+            join_link: plan.join_link.clone(),
+            max_iterations: plan.max_iterations,
+            distinct: plan.distinct,
+            limit: plan.limit,
+            step,
+            input: None,
+            system_time: plan.temporal.system_time,
         }),
         post_set_op: PostSetOp::None,
         txn_id: None,

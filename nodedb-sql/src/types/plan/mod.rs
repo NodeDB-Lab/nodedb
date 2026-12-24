@@ -30,10 +30,10 @@ pub use variants::{
     CreateIndexPlan, CtePlan, DeleteArrayPlan, DmlSelectionQuery, DocumentIndexLookupPlan,
     DropIndexPlan, HybridSearchPlan, HybridSearchTriplePlan, IndexProbe, InsertArrayPlan,
     InsertPlan, KvInsertPlan, LateralLoopPlan, LateralOnKind, LateralOnSubquery, LateralTopKPlan,
-    MergePlan, RangeScanPlan, RecursiveScanPlan, RecursiveValuePlan, TextScoreColumn,
-    TextSearchPlan, TextSearchShape, TimeseriesAggOutput, TimeseriesIngestPlan, TimeseriesScanPlan,
-    UpsertPlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan, VectorPrimaryTruncatePlan,
-    VectorPrimaryUpdatePlan,
+    MergePlan, RangeScanPlan, RecursiveScanPlan, RecursiveStep, RecursiveValuePlan,
+    TextScoreColumn, TextSearchPlan, TextSearchShape, TimeseriesAggOutput, TimeseriesIngestPlan,
+    TimeseriesScanPlan, UpsertPlan, VectorPrimaryDeletePlan, VectorPrimaryInsertPlan,
+    VectorPrimaryTruncatePlan, VectorPrimaryUpdatePlan,
 };
 pub use variants::{DistanceMetric, SqlPlan, TIMESERIES_BUCKET_KEY};
 pub use vector_opts::{ArrayPrefilter, IndexPrefilter, VectorAnnOptions, VectorQuantization};

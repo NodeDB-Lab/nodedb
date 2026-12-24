@@ -192,3 +192,60 @@ fn join_with_duplicate_computed_aliases_rekeys_each_entry() {
         Projection::Computed { alias, .. } if *alias == computed_row_key(1, "exists")
     ));
 }
+
+/// A tail with `t.*` over merged rows writes the renamed inner column under
+/// its alias `w`, so an outer reader keeps the name `w`. Passing the inner key
+/// on points the reader at `v`, which the tail's rows do not hold.
+#[test]
+fn a_tail_that_lists_a_lateral_column_carries_it_under_its_own_name() {
+    let renamed = |table: Option<&str>| Projection::Computed {
+        expr: col(table, "v"),
+        alias: "w".into(),
+    };
+    let lateral = SqlPlan::Join {
+        left: Box::new(bare_scan("o", None, Vec::new(), None)),
+        right: Box::new(bare_scan("i", Some("l"), vec![renamed(None)], None)),
+        on: vec![("k".into(), "k".into())],
+        join_type: JoinType::Inner,
+        condition: None,
+        limit: None,
+        projection: Vec::new(),
+        filters: Vec::new(),
+    };
+    let tail = |input: SqlPlan, projection: Vec<Projection>| SqlPlan::Subquery {
+        input: Box::new(input),
+        filters: Vec::new(),
+        projection,
+        window_functions: Vec::new(),
+        sort_keys: Vec::new(),
+        offset: 0,
+        distinct: false,
+        limit: None,
+    };
+    let listed = tail(
+        lateral,
+        vec![
+            Projection::QualifiedStar("o".into()),
+            Projection::Column("l.w".into()),
+        ],
+    );
+    let plan = rekey_statement_output(tail(listed, vec![Projection::Column("w".into())]));
+    let SqlPlan::Subquery {
+        input, projection, ..
+    } = &plan
+    else {
+        unreachable!()
+    };
+    assert!(
+        matches!(projection.as_slice(), [Projection::Column(name)] if name == "w"),
+        "{projection:?}"
+    );
+    let SqlPlan::Subquery { projection, .. } = input.as_ref() else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&projection[1], Projection::Computed { expr: SqlExpr::Column { name, .. }, alias }
+            if name == "v" && alias == "w"),
+        "{projection:?}"
+    );
+}

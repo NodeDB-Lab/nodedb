@@ -2,6 +2,7 @@
 
 //! Recursive CTE plan payloads.
 
+use crate::temporal::TemporalScope;
 use crate::types::filter::Filter;
 use crate::types::query::Projection;
 
@@ -19,7 +20,27 @@ pub struct RecursiveScanPlan {
     pub max_iterations: usize,
     pub distinct: bool,
     pub limit: usize,
-    /// Resolved SELECT target list, for output-schema derivation.
+    /// The anchor arm's SELECT list under the CTE's column names. A single
+    /// star returns the collection's rows as stored.
+    pub projection: Vec<Projection>,
+    /// What the recursive arm evaluates over each joined row.
+    pub step: RecursiveStep,
+    /// The versions the collection is read at.
+    pub temporal: TemporalScope,
+}
+
+/// The part of a recursive arm that reads the joined row of one collection
+/// row and one CTE row. The row is keyed `alias.column`.
+#[derive(Debug, Clone, Default)]
+pub struct RecursiveStep {
+    /// The arm's name for the collection.
+    pub collection_alias: String,
+    /// The arm's name for the CTE.
+    pub working_alias: String,
+    /// Conjuncts that read a CTE column.
+    pub filters: Vec<Filter>,
+    /// The arm's SELECT list under the CTE's column names. Empty when the
+    /// step returns the collection row as stored.
     pub projection: Vec<Projection>,
 }
 

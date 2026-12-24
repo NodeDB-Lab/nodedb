@@ -32,6 +32,7 @@ pub mod meta_snapshot;
 pub mod meta_version_purge;
 pub mod plan;
 pub mod query;
+mod recursive_step;
 pub mod redo_origin;
 pub mod redo_pins;
 pub mod redo_stream_page;
@@ -98,6 +99,7 @@ pub use meta_snapshot::{CutCaptureRequest, DepartedCollection, SnapshotClearTarg
 pub use meta_version_purge::{MirrorHistoryFloor, PURGE_REMAINING_KEY, RetainedHistory};
 pub use plan::PhysicalPlan;
 pub use query::{AggregateSpec, GroupKeySpec, JoinProjection, QueryOp};
+pub use recursive_step::RecursiveStep;
 pub use redo_origin::RedoOrigin;
 pub use redo_pins::{ConfigPin, ConfigPinKey, CrsPin, PinnedWrite, RedoPins, pin_digest};
 pub use redo_stream_page::{RedoStreamPage, RedoStreamSection};

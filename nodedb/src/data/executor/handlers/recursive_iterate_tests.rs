@@ -1,3 +1,5 @@
+use nodedb_query::expr::{BinaryOp, SqlExpr};
+
 use super::*;
 
 fn row(id: &str, fields: &[(&str, Value)]) -> RecursiveRow {
@@ -25,13 +27,15 @@ fn native_link_and_distinct_preserve_rich_values() {
     let base = [eq_filter("id", id)];
     let link = ("parent".into(), "id".into());
     let spec = RecursionSpec {
-        rls_preds: &[],
         base_preds: &base,
         recursive_preds: &[],
         join_link: Some(&link),
         max_iterations: 5,
         distinct: true,
+        step: &StepWork::default(),
         limit: usize::MAX,
+        budget_bytes: 0,
+        deadline: &DeadlineCheck::none(),
     };
     let result = iterate(&rows, &spec, &nodedb_crs::CrsContext::builtin_only()).expect("iterate");
     assert_eq!(result.len(), 2);
@@ -77,13 +81,15 @@ fn a_tree_walk_past_ten_thousand_rows_returns_every_row() {
     let base = [eq_filter("id", Value::Integer(0))];
     let link = ("parent".to_string(), "id".to_string());
     let spec = RecursionSpec {
-        rls_preds: &[],
         base_preds: &base,
         recursive_preds: &[],
         join_link: Some(&link),
         max_iterations: 20_000,
         distinct: true,
+        step: &StepWork::default(),
         limit: usize::MAX,
+        budget_bytes: 0,
+        deadline: &DeadlineCheck::none(),
     };
     assert_eq!(
         iterate(&rows, &spec, &nodedb_crs::CrsContext::builtin_only())
@@ -99,13 +105,15 @@ fn the_iteration_bound_fails_loudly() {
     let base = [eq_filter("id", Value::Integer(0))];
     let link = ("parent".to_string(), "id".to_string());
     let spec = RecursionSpec {
-        rls_preds: &[],
         base_preds: &base,
         recursive_preds: &[],
         join_link: Some(&link),
         max_iterations: 10,
         distinct: true,
+        step: &StepWork::default(),
         limit: usize::MAX,
+        budget_bytes: 0,
+        deadline: &DeadlineCheck::none(),
     };
     assert!(matches!(
         iterate(&rows, &spec, &nodedb_crs::CrsContext::builtin_only()),
@@ -119,13 +127,15 @@ fn an_explicit_limit_stops_the_recursion() {
     let base = [eq_filter("id", Value::Integer(0))];
     let link = ("parent".to_string(), "id".to_string());
     let spec = RecursionSpec {
-        rls_preds: &[],
         base_preds: &base,
         recursive_preds: &[],
         join_link: Some(&link),
         max_iterations: 10,
         distinct: true,
+        step: &StepWork::default(),
         limit: 5,
+        budget_bytes: 0,
+        deadline: &DeadlineCheck::none(),
     };
     assert_eq!(
         iterate(&rows, &spec, &nodedb_crs::CrsContext::builtin_only())
@@ -158,13 +168,15 @@ fn a_filter_only_union_all_returns_each_base_row_once() {
     }
     let base = [eq_filter("id", Value::String("root".into()))];
     let spec = RecursionSpec {
-        rls_preds: &[],
         base_preds: &base,
         recursive_preds: &[],
         join_link: None,
         max_iterations: 10,
         distinct: false,
+        step: &StepWork::default(),
         limit: usize::MAX,
+        budget_bytes: 0,
+        deadline: &DeadlineCheck::none(),
     };
     let results = iterate(&rows, &spec, &nodedb_crs::CrsContext::builtin_only()).expect("iterate");
     let roots = results
@@ -197,13 +209,15 @@ fn a_linked_union_all_returns_the_root_once() {
     let base = [eq_filter("id", Value::String("root".into()))];
     let link = ("parent".to_string(), "id".to_string());
     let spec = RecursionSpec {
-        rls_preds: &[],
         base_preds: &base,
         recursive_preds: &[],
         join_link: Some(&link),
         max_iterations: 10,
         distinct: false,
+        step: &StepWork::default(),
         limit: usize::MAX,
+        budget_bytes: 0,
+        deadline: &DeadlineCheck::none(),
     };
     assert_eq!(
         iterate(&rows, &spec, &nodedb_crs::CrsContext::builtin_only())
@@ -230,13 +244,15 @@ fn the_link_matches_by_where_equality() {
     let base = [eq_filter("id", Value::Integer(0))];
     let link = ("parent".to_string(), "id".to_string());
     let spec = RecursionSpec {
-        rls_preds: &[],
         base_preds: &base,
         recursive_preds: &[],
         join_link: Some(&link),
         max_iterations: 10,
         distinct: true,
+        step: &StepWork::default(),
         limit: usize::MAX,
+        budget_bytes: 0,
+        deadline: &DeadlineCheck::none(),
     };
     assert_eq!(
         iterate(&rows, &spec, &nodedb_crs::CrsContext::builtin_only())
@@ -244,4 +260,128 @@ fn the_link_matches_by_where_equality() {
             .len(),
         2
     );
+}
+
+fn column(alias: &str, field: &str) -> ComputedColumn {
+    ComputedColumn {
+        alias: alias.into(),
+        expr: SqlExpr::Column(field.into()),
+    }
+}
+
+/// `SELECT id, 0 AS depth` then `SELECT e.id, r.depth + 1`.
+fn depth_step(filters: Vec<ScanFilter>) -> StepWork {
+    StepWork {
+        collection_alias: "e".into(),
+        working_alias: "r".into(),
+        filters,
+        base_columns: vec![
+            column("id", "id"),
+            ComputedColumn {
+                alias: "depth".into(),
+                expr: SqlExpr::Literal(Value::Integer(0)),
+            },
+        ],
+        step_columns: vec![
+            column("id", "e.id"),
+            ComputedColumn {
+                alias: "depth".into(),
+                expr: SqlExpr::BinaryOp {
+                    left: Box::new(SqlExpr::Column("r.depth".into())),
+                    op: BinaryOp::Add,
+                    right: Box::new(SqlExpr::Literal(Value::Integer(1))),
+                },
+            },
+        ],
+    }
+}
+
+fn walk(
+    rows: &[RecursiveRow],
+    step: &StepWork,
+    distinct: bool,
+    budget_bytes: usize,
+) -> Result<Vec<Vec<u8>>, RecursionError> {
+    let base = [eq_filter("id", Value::Integer(0))];
+    let link = ("parent".to_string(), "id".to_string());
+    let spec = RecursionSpec {
+        base_preds: &base,
+        recursive_preds: &[],
+        join_link: Some(&link),
+        step,
+        max_iterations: 100,
+        distinct,
+        limit: usize::MAX,
+        budget_bytes,
+        deadline: &DeadlineCheck::none(),
+    };
+    iterate(rows, &spec, &nodedb_crs::CrsContext::builtin_only())
+}
+
+fn depths(rows: &[Vec<u8>]) -> Vec<Option<Value>> {
+    rows.iter()
+        .map(|row| field_value(row, "depth").expect("depth"))
+        .collect()
+}
+
+/// Each step evaluates its SELECT list over the row before it. Wrong value:
+/// every `depth` is NULL, the stored row's.
+/// Mutation: return `collection_row` from `StepWork::row`.
+#[test]
+fn a_step_evaluates_its_select_list() {
+    let result = walk(&chain(4), &depth_step(Vec::new()), false, 0).expect("walk");
+    assert_eq!(
+        depths(&result),
+        (0..4)
+            .map(|depth| Some(Value::Integer(depth)))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A predicate over the CTE column stops the walk. Wrong value: four rows.
+/// Mutation: skip the `all_match_binary` test in `StepWork::row`.
+#[test]
+fn a_joined_row_predicate_stops_the_walk() {
+    let mut below_one = eq_filter("r.depth", Value::Integer(1));
+    below_one.op = crate::bridge::scan_filter::FilterOp::Lt;
+    let result = walk(&chain(4), &depth_step(vec![below_one]), false, 0).expect("walk");
+    assert_eq!(result.len(), 2);
+}
+
+/// A row two parents reach is two rows under UNION ALL and one under UNION.
+/// Wrong value: one row under UNION ALL.
+/// Mutation: dedup `pairs` by collection row in `linked_pairs`.
+#[test]
+fn union_all_keeps_one_row_per_joined_pair() {
+    let rows = vec![
+        row("a", &[("id", Value::Integer(0))]),
+        row(
+            "b",
+            &[("id", Value::Integer(0)), ("tag", Value::Integer(1))],
+        ),
+        row(
+            "c",
+            &[("id", Value::Integer(1)), ("parent", Value::Integer(0))],
+        ),
+    ];
+    let children = |distinct: bool| {
+        walk(&rows, &StepWork::default(), distinct, 0)
+            .expect("walk")
+            .iter()
+            .filter(|body| field_value(body, "id").expect("id") == Some(Value::Integer(1)))
+            .count()
+    };
+    assert_eq!((children(false), children(true)), (2, 1));
+}
+
+/// Result rows past the byte budget fail. Wrong value: a prefix, or no bound.
+/// Mutation: drop the `charge` call in the step loop.
+#[test]
+fn result_rows_past_the_budget_fail() {
+    let rows = chain(50);
+    let one_row = rows[0].body.len();
+    assert!(matches!(
+        walk(&rows, &StepWork::default(), false, one_row * 10),
+        Err(RecursionError::OverBudget(ErrorCode::ResourcesExhausted))
+    ));
 }

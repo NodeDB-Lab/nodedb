@@ -8,7 +8,7 @@
 use crate::planner::const_fold::default_registry;
 use crate::types::filter::{Filter, FilterExpr};
 use crate::types::query::{AggregateExpr, Projection, SortKey, WindowSpec};
-use crate::types::{MergePlanAction, MergePlanClause};
+use crate::types::{MergePlanAction, MergePlanClause, RecursiveScanPlan};
 use crate::types_expr::SqlExpr;
 
 /// Whether any filter predicate contains a volatile function call.
@@ -34,6 +34,19 @@ pub(super) fn projection_volatile(projection: &[Projection]) -> bool {
             }
             Projection::Column(_) | Projection::Star | Projection::QualifiedStar(_) => false,
         })
+}
+
+/// Whether either arm of a recursive scan holds a volatile call.
+pub(super) fn recursion_volatile(plan: &RecursiveScanPlan) -> bool {
+    [
+        &plan.base_filters,
+        &plan.recursive_filters,
+        &plan.step.filters,
+    ]
+    .into_iter()
+    .any(|filters| filters_volatile(filters))
+        || projection_volatile(&plan.projection)
+        || projection_volatile(&plan.step.projection)
 }
 
 pub(super) fn sort_keys_volatile(keys: &[SortKey]) -> bool {

@@ -125,31 +125,9 @@ macro_rules! impl_scan_read_arms_for_convert_visitor {
 
         fn recursive_scan(
             &mut self,
-            args: nodedb_sql::RecursiveScanVisitArgs<'_>,
+            plan: &nodedb_sql::types::RecursiveScanPlan,
         ) -> crate::Result<Vec<nodedb_physical::physical_task::PhysicalTask>> {
-            let nodedb_sql::RecursiveScanVisitArgs {
-                collection,
-                base_filters,
-                recursive_filters,
-                join_link,
-                max_iterations,
-                distinct,
-                limit,
-            } = args;
-            let join_link_owned: Option<(String, String)> = join_link.cloned();
-            super::super::scan::convert_recursive_scan(
-                super::super::scan_params::RecursiveScanParams {
-                    collection,
-                    base_filters,
-                    recursive_filters,
-                    join_link: &join_link_owned,
-                    max_iterations: &max_iterations,
-                    distinct: &distinct,
-                    limit: &limit,
-                    tenant_id: self.tenant_id,
-                    database_id: self.ctx.database_id,
-                },
-            )
+            super::super::scan::convert_recursive_scan(plan, self.tenant_id, self.ctx.database_id)
         }
 
         fn recursive_value(

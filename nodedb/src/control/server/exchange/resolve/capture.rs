@@ -69,6 +69,7 @@ pub(in crate::control::server::exchange::resolve) fn unmaterialized_probe_collec
         PhysicalPlan::Query(
             QueryOp::Aggregate { input: Some(_), .. }
             | QueryOp::PartialAggregateState { input: Some(_), .. }
+            | QueryOp::RecursiveScan { input: Some(_), .. }
             | QueryOp::ProviderScan { .. },
         ) => None,
         other => other

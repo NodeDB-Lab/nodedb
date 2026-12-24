@@ -4,6 +4,7 @@
 
 use nodedb_types::columnar::StrictSchema;
 
+use crate::physical_plan::document::CheckMembershipWire;
 pub use crate::physical_plan::document::UpdateValue;
 
 /// Storage encoding mode for a document collection.
