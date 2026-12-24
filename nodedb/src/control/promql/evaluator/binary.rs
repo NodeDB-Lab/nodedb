@@ -65,6 +65,19 @@ fn eval_vector_binop(
     let mut result = Vec::new();
     for l in left {
         let key = match_key(&l.labels);
+        // A set operator picks left samples and keeps each with its labels.
+        if op.is_set_op() {
+            let matched = right_map.contains_key(&key);
+            let kept = match op {
+                BinOp::And => matched,
+                BinOp::Unless => !matched,
+                _ => true,
+            };
+            if kept {
+                result.push(l.clone());
+            }
+            continue;
+        }
         if let Some(r) = right_map.get(&key) {
             let val = apply_binop(op, l.value, r.value, return_bool);
             if !val.is_nan() || !op.is_comparison() || return_bool {
@@ -76,8 +89,6 @@ fn eval_vector_binop(
                     timestamp_ms: ts,
                 });
             }
-        } else if op.is_set_op() && matches!(op, BinOp::Or) {
-            result.push(l.clone());
         }
     }
 
@@ -119,5 +130,44 @@ fn bool_result(cond: bool, return_bool: bool, original: f64) -> f64 {
         original
     } else {
         f64::NAN
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(name: &str, host: &str, value: f64) -> InstantSample {
+        InstantSample {
+            labels: BTreeMap::from([
+                ("__name__".to_string(), name.to_string()),
+                ("host".to_string(), host.to_string()),
+            ]),
+            value,
+            timestamp_ms: 1,
+        }
+    }
+
+    /// The `name@host=value` of each result sample.
+    fn eval(op: BinOp) -> Vec<String> {
+        let left = Value::Vector(vec![sample("l", "a", 1.0), sample("l", "b", 2.0)]);
+        let right = Value::Vector(vec![sample("r", "b", 9.0), sample("r", "c", 8.0)]);
+        let Value::Vector(out) = eval_binary_op(op, left, right, false, 1).expect("evaluates")
+        else {
+            panic!("a set operator answers a vector");
+        };
+        out.iter()
+            .map(|s| {
+                let name = s.labels.get("__name__").map_or("", String::as_str);
+                format!("{name}@{}={}", s.labels["host"], s.value)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn set_operators_keep_the_samples_with_their_labels() {
+        assert_eq!(eval(BinOp::And), ["l@b=2"]);
+        assert_eq!(eval(BinOp::Unless), ["l@a=1"]);
+        assert_eq!(eval(BinOp::Or), ["l@a=1", "l@b=2", "r@c=8"]);
     }
 }

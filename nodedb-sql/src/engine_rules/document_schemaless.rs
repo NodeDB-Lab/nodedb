@@ -117,6 +117,7 @@ impl EngineRules for SchemalessRules {
             assignments: p.assignments,
             target_filters: p.target_filters,
             returning: p.returning,
+            volatile_defaults: p.volatile_defaults,
         }])
     }
 
@@ -159,6 +160,7 @@ impl EngineRules for SchemalessRules {
     }
 
     fn plan_aggregate(&self, p: AggregateParams) -> Result<SqlPlan> {
+        p.temporal.require_bitemporal(&p.collection, p.bitemporal)?;
         let base_scan = SqlPlan::Scan {
             collection: p.collection,
             alias: p.alias,
@@ -201,3 +203,7 @@ impl EngineRules for SchemalessRules {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "document_schemaless_tests.rs"]
+mod tests;

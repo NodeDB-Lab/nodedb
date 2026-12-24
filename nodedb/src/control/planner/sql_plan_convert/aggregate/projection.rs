@@ -96,7 +96,10 @@ fn bare_column_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
-fn qualified_column_name(table: Option<&str>, name: &str) -> String {
+pub(in crate::control::planner::sql_plan_convert) fn qualified_column_name(
+    table: Option<&str>,
+    name: &str,
+) -> String {
     table.map_or_else(|| name.to_string(), |t| format!("{t}.{name}"))
 }
 

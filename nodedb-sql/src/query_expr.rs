@@ -186,23 +186,37 @@ fn convert<E: From<SqlError>>(
             } else {
                 (QBinaryOp::Eq, QBinaryOp::Or)
             };
-            let mut lowered: Option<QExpr> = None;
-            for item in list {
-                let test = QExpr::BinaryOp {
-                    left: Box::new(target.clone()),
-                    op: eq_op,
-                    right: Box::new(convert(item, source_refs, qualified, resolve)?),
-                };
-                lowered = Some(match lowered {
-                    None => test,
-                    Some(acc) => QExpr::BinaryOp {
-                        left: Box::new(acc),
-                        op: combine_op,
-                        right: Box::new(test),
-                    },
-                });
+            let mut nodes: Vec<QExpr> = list
+                .iter()
+                .map(|item| {
+                    Ok(QExpr::BinaryOp {
+                        left: Box::new(target.clone()),
+                        op: eq_op,
+                        right: Box::new(convert(item, source_refs, qualified, resolve)?),
+                    })
+                })
+                .collect::<Result<Vec<_>, E>>()?;
+            if nodes.is_empty() {
+                return Ok(QExpr::Literal(nodedb_types::Value::Bool(*negated)));
             }
-            Ok(lowered.unwrap_or(QExpr::Literal(nodedb_types::Value::Bool(*negated))))
+            // Pair adjacent comparisons bottom-up so tree depth stays O(log N)
+            // while preserving left-to-right item order.
+            while nodes.len() > 1 {
+                let mut next = Vec::with_capacity(nodes.len().div_ceil(2));
+                let mut iter = nodes.into_iter();
+                while let Some(left) = iter.next() {
+                    match iter.next() {
+                        Some(right) => next.push(QExpr::BinaryOp {
+                            left: Box::new(left),
+                            op: combine_op,
+                            right: Box::new(right),
+                        }),
+                        None => next.push(left),
+                    }
+                }
+                nodes = next;
+            }
+            Ok(nodes.pop().expect("non-empty IN list"))
         }
 
         SExpr::Between {
@@ -237,16 +251,21 @@ fn convert<E: From<SqlError>>(
         SExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => {
             let name = if *case_insensitive { "ilike" } else { "like" };
+            let mut args = vec![
+                convert(expr, source_refs, qualified, resolve)?,
+                convert(pattern, source_refs, qualified, resolve)?,
+            ];
+            if let Some(esc) = escape {
+                args.push(QExpr::Literal(sql_value_to_value(esc)?));
+            }
             let call = QExpr::Function {
                 name: name.into(),
-                args: vec![
-                    convert(expr, source_refs, qualified, resolve)?,
-                    convert(pattern, source_refs, qualified, resolve)?,
-                ],
+                args,
             };
             Ok(if *negated {
                 QExpr::Negate(Box::new(call))
@@ -384,5 +403,76 @@ mod tests {
         assert_eq!(not_of(SqlValue::Bool(true)), Value::Bool(false));
         assert_eq!(not_of(SqlValue::Bool(false)), Value::Bool(true));
         assert_eq!(not_of(SqlValue::Int(5)), Value::Bool(false));
+    }
+
+    fn combine_depth(expr: &QExpr) -> usize {
+        match expr {
+            QExpr::BinaryOp {
+                left,
+                op: QBinaryOp::Or | QBinaryOp::And,
+                right,
+            } => 1 + combine_depth(left).max(combine_depth(right)),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn in_list_lowers_to_balanced_binary_tree() {
+        let items: Vec<SExpr> = (0..1000)
+            .map(|i| SExpr::Literal(SqlValue::Int(i)))
+            .collect();
+        let expr = SExpr::InList {
+            expr: Box::new(SExpr::Column {
+                table: None,
+                name: "x".into(),
+            }),
+            list: items,
+            negated: false,
+        };
+        let lowered = convert_sql_expr(&expr).expect("in list lowers");
+        // ceil(log2(1000)) == 10
+        assert_eq!(combine_depth(&lowered), 10);
+    }
+
+    #[test]
+    fn like_with_escape_lowers_to_three_arg_call_and_evaluates() {
+        let eval_like =
+            |value: &str, pattern: &str, escape: Option<&str>, case_insensitive: bool| {
+                let expr = SExpr::Like {
+                    expr: Box::new(SExpr::Literal(SqlValue::String(value.into()))),
+                    pattern: Box::new(SExpr::Literal(SqlValue::String(pattern.into()))),
+                    escape: escape.map(|e| SqlValue::String(e.into())),
+                    negated: false,
+                    case_insensitive,
+                };
+                let lowered = convert_sql_expr(&expr).expect("like lowers");
+                match &lowered {
+                    QExpr::Function { args, .. } => {
+                        assert_eq!(args.len(), if escape.is_some() { 3 } else { 2 });
+                    }
+                    other => panic!("expected Function, got {other:?}"),
+                }
+                let doc = Value::Object(Default::default());
+                lowered
+                    .eval(&doc, &nodedb_crs::CrsContext::builtin_only())
+                    .expect("eval")
+            };
+
+        assert_eq!(
+            eval_like("50%", "50!%", Some("!"), false),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_like("500", "50!%", Some("!"), false),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval_like("50!%", "50!%", Some("!"), false),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval_like("FIFTY%", "fifty!%", Some("!"), true),
+            Value::Bool(true)
+        );
     }
 }

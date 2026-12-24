@@ -9,6 +9,7 @@ fn like_expr(case_insensitive: bool, negated: bool) -> SqlExpr {
             name: "name".into(),
         }),
         pattern: Box::new(SqlExpr::Literal(SqlValue::String("foo%".into()))),
+        escape: None,
         negated,
         case_insensitive,
     }
@@ -98,4 +99,29 @@ fn logical_not_lowers_to_filter_op_not() {
     assert_eq!(lowered[0].op, FilterOp::Not);
     assert_eq!(lowered[0].clauses.len(), 1);
     assert_eq!(lowered[0].clauses[0][0].op, FilterOp::In);
+}
+
+#[test]
+fn like_with_escape_falls_back_to_expr_filter() {
+    for case_insensitive in [false, true] {
+        let expr = SqlExpr::Like {
+            expr: Box::new(SqlExpr::Column {
+                table: None,
+                name: "name".into(),
+            }),
+            pattern: Box::new(SqlExpr::Literal(SqlValue::String("50!%".into()))),
+            escape: Some(SqlValue::String("!".into())),
+            negated: false,
+            case_insensitive,
+        };
+        let filters = sql_expr_to_scan_filters(&expr);
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0].op, FilterOp::Expr);
+        let Some(crate::bridge::expr_eval::SqlExpr::Function { args, .. }) =
+            filters[0].expr.as_ref()
+        else {
+            panic!("expected Function expr filter");
+        };
+        assert_eq!(args.len(), 3);
+    }
 }

@@ -224,6 +224,8 @@ pub static TYPEOF_ARGS: &[ArgTypeSpec] = &[any("expr")];
 
 pub static STRING_1_ARGS: &[ArgTypeSpec] = &[typed("expr", TEXT)];
 
+pub static TRIM_ARGS: &[ArgTypeSpec] = &[typed("expr", TEXT), typed("chars", TEXT)];
+
 pub static LENGTH_ARGS: &[ArgTypeSpec] = &[typed("expr", TEXT)];
 
 pub static SUBSTRING_ARGS: &[ArgTypeSpec] = &[

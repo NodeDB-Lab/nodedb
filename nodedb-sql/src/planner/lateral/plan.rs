@@ -118,6 +118,12 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         }
     };
 
+    if written.distinct.is_some() {
+        return Err(SqlError::Unsupported {
+            detail: "LATERAL subquery with DISTINCT is not supported".into(),
+        });
+    }
+
     // The join evaluates the inner SELECT list once per stored row, so no
     // group state exists. A grouped subquery would answer row by row.
     let grouped = !matches!(
@@ -401,4 +407,52 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<LateralBody> {
         left_join,
         temporal,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::catalog::SqlCatalogError;
+    use crate::error::SqlError;
+    use crate::types::{CollectionInfo, EngineType, SqlCatalog};
+    use nodedb_types::DatabaseId;
+
+    struct TwoTables;
+
+    impl SqlCatalog for TwoTables {
+        fn get_collection(
+            &self,
+            _database_id: DatabaseId,
+            name: &str,
+        ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+            if matches!(name, "a" | "b") {
+                Ok(Some(CollectionInfo {
+                    name: name.into(),
+                    engine: EngineType::DocumentSchemaless,
+                    columns: Vec::new(),
+                    primary_key: Some("id".into()),
+                    indexes: Vec::new(),
+                    has_auto_tier: false,
+                    bitemporal: false,
+                    primary: nodedb_types::PrimaryEngine::Document,
+                    vector_primary: None,
+                    partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                    open_schema: true,
+                    text_indexes: None,
+                    vector_indexes: None,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn lateral_subquery_with_distinct_is_refused() {
+        let err = crate::plan_sql(
+            "SELECT a.id, l.x FROM a CROSS JOIN LATERAL (SELECT DISTINCT b.x FROM b WHERE b.a_id = a.id) AS l",
+            &TwoTables,
+        )
+        .expect_err("DISTINCT in LATERAL must be refused");
+        assert!(matches!(err, SqlError::Unsupported { .. }), "{err:?}");
+    }
 }

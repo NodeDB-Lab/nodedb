@@ -17,12 +17,10 @@ fn eval_inner(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
             .map(|opt| opt.map_or(Value::Null, |s| Value::String(s.to_uppercase()))),
         "lower" => req_text_arg(args, 0, "lower")
             .map(|opt| opt.map_or(Value::Null, |s| Value::String(s.to_lowercase()))),
-        "trim" => req_text_arg(args, 0, "trim")
-            .map(|opt| opt.map_or(Value::Null, |s| Value::String(s.trim().to_string()))),
-        "ltrim" => req_text_arg(args, 0, "ltrim")
-            .map(|opt| opt.map_or(Value::Null, |s| Value::String(s.trim_start().to_string()))),
-        "rtrim" => req_text_arg(args, 0, "rtrim")
-            .map(|opt| opt.map_or(Value::Null, |s| Value::String(s.trim_end().to_string()))),
+        "trim" => eval_trim("trim", args),
+        "btrim" => eval_trim("btrim", args),
+        "ltrim" => eval_trim("ltrim", args),
+        "rtrim" => eval_trim("rtrim", args),
         "length" => eval_char_length("length", args),
         "char_length" => eval_char_length("char_length", args),
         "character_length" => eval_char_length("character_length", args),
@@ -37,6 +35,29 @@ fn eval_inner(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
         _ => return None,
     };
     Some(r)
+}
+
+fn eval_trim(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
+    let Some(s) = req_text_arg(args, 0, function)? else {
+        return Ok(Value::Null);
+    };
+    let trimmed = if args.len() >= 2 {
+        let Some(chars) = req_text_arg(args, 1, function)? else {
+            return Ok(Value::Null);
+        };
+        match function {
+            "ltrim" => s.trim_start_matches(|c| chars.contains(c)),
+            "rtrim" => s.trim_end_matches(|c| chars.contains(c)),
+            _ => s.trim_matches(|c| chars.contains(c)),
+        }
+    } else {
+        match function {
+            "ltrim" => s.trim_start(),
+            "rtrim" => s.trim_end(),
+            _ => s.trim(),
+        }
+    };
+    Ok(Value::String(trimmed.to_string()))
 }
 
 fn eval_char_length(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
@@ -177,5 +198,63 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn trim_variants_support_optional_characters_argument() {
+        assert_eq!(
+            try_eval("trim", &[Value::String("  hi  ".into())])
+                .unwrap()
+                .unwrap(),
+            Value::String("hi".into())
+        );
+        assert_eq!(
+            try_eval(
+                "trim",
+                &[Value::String("xyhixy".into()), Value::String("xy".into())]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::String("hi".into())
+        );
+        assert_eq!(
+            try_eval(
+                "ltrim",
+                &[Value::String("xxhi".into()), Value::String("x".into())]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::String("hi".into())
+        );
+        assert_eq!(
+            try_eval(
+                "rtrim",
+                &[Value::String("hixx".into()), Value::String("x".into())]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::String("hi".into())
+        );
+        assert_eq!(
+            try_eval(
+                "btrim",
+                &[Value::String("xyhiyx".into()), Value::String("xy".into())]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::String("hi".into())
+        );
+        assert_eq!(
+            try_eval("btrim", &[Value::String("  hi  ".into())])
+                .unwrap()
+                .unwrap(),
+            Value::String("hi".into())
+        );
+        assert_eq!(
+            try_eval("trim", &[Value::String("hi".into()), Value::Null])
+                .unwrap()
+                .unwrap(),
+            Value::Null
+        );
     }
 }

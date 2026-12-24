@@ -77,21 +77,18 @@ async fn handle_sql_inner(
     // substitution invariant in one place so the DDL router, planner,
     // and transaction buffer all see the same SQL shape regardless of
     // whether the caller sent params or inlined values directly.
-    let substituted = match sql_params.filter(|params| !params.is_empty()) {
-        Some(params) => match inline_params(sql, params) {
-            Ok(bound) => Some(bound),
-            // A statement whose parameters do not bind is refused with the
-            // syntax class pgwire gives a DSL bind failure, never run with
-            // its placeholders rewritten some other way.
-            Err(error) => {
-                return resp(sqlstate_error(
-                    seq,
-                    nodedb_types::error::sqlstate::SYNTAX_ERROR,
-                    format!("parameter bind: {error}"),
-                ));
-            }
-        },
-        None => None,
+    let substituted = match bind_request_params(sql, sql_params) {
+        Ok(bound) => bound,
+        // A statement whose parameters do not bind is refused with the
+        // syntax class pgwire gives a DSL bind failure, never run with
+        // its placeholders rewritten some other way.
+        Err(error) => {
+            return resp(sqlstate_error(
+                seq,
+                nodedb_types::error::sqlstate::SYNTAX_ERROR,
+                format!("parameter bind: {error}"),
+            ));
+        }
     };
     let sql = substituted.as_deref().unwrap_or(sql);
     let sql_trimmed = sql.trim();
@@ -287,6 +284,22 @@ pub(super) fn resp(r: NativeResponse) -> SqlOutcome {
 /// or a placeholder with no parameter, is an error.
 fn inline_params(sql: &str, params: &[Value]) -> Result<String, nodedb_sql::SqlError> {
     nodedb_sql::dsl_bind::bind_values(sql, params)
+}
+
+/// Bind a request's parameters into `sql`.
+///
+/// A present list binds, an empty one too. With no list, SQL that holds a
+/// `$` binds against no values. A placeholder with no value is an error
+/// either way. `Ok(None)` leaves SQL with no list and no `$` as sent.
+fn bind_request_params(
+    sql: &str,
+    sql_params: Option<&[Value]>,
+) -> Result<Option<String>, nodedb_sql::SqlError> {
+    match sql_params {
+        Some(params) => inline_params(sql, params).map(Some),
+        None if sql.contains('$') => inline_params(sql, &[]).map(Some),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

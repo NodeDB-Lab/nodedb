@@ -31,8 +31,14 @@ const UNNAMED_PUBLISH_OWNER: &str = "procedure";
 fn block_sql(statements: &[String]) -> String {
     let mut sql = String::from("BEGIN\n");
     for statement in statements {
-        sql.push_str(statement.trim().trim_end_matches(';').trim_end());
-        sql.push_str(";\n");
+        let statement = statement.trim().trim_end_matches(';').trim_end();
+        sql.push_str(statement);
+        // A `;` on a line that ends in a comment is part of the comment.
+        let commented = statement
+            .lines()
+            .last()
+            .is_some_and(|line| line.contains("--"));
+        sql.push_str(if commented { "\n;\n" } else { ";\n" });
     }
     sql.push_str("END;");
     sql

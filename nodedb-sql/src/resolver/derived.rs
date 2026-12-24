@@ -7,6 +7,7 @@ use sqlparser::ast::{self, Expr, SelectItem, SelectItemQualifiedWildcardKind, Se
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
+use crate::planner::cte::join_constraint;
 use crate::resolver::columns::TableScope;
 use crate::resolver::star::relation_star;
 use crate::temporal::TemporalScope;
@@ -49,11 +50,18 @@ pub fn infer_subquery_relation_and_star(
     functions: &FunctionRegistry,
     temporal: TemporalScope,
 ) -> Result<(CollectionInfo, Vec<ColumnInfo>)> {
-    let (mut columns, open_schema) = infer_projection(catalog, query, functions, temporal)?;
-    for col in &mut columns {
-        col.is_primary_key = false;
+    let (mut projected, open_schema) = infer_projection(catalog, query, functions, temporal)?;
+    for column in &mut projected {
+        column.info.is_primary_key = false;
     }
-    let star = columns.clone();
+    let star: Vec<ColumnInfo> = projected.iter().map(|c| c.info.clone()).collect();
+    // `USING (k)` makes one `k` of the two, so the name is not ambiguous. The
+    // star keeps both cells, as the body's rows do.
+    let mut columns: Vec<ColumnInfo> = projected
+        .into_iter()
+        .filter(|c| !c.using_copy)
+        .map(|c| c.info)
+        .collect();
     // A search-shaped plan answers with the source columns plus two synthetic
     // cells: `distance` (Float64) and `_surrogate`, the internal row id
     // resolved to the user primary key. Neither is a declared column of a
@@ -169,6 +177,40 @@ pub fn rename_output_columns(mut info: CollectionInfo, names: &[String]) -> Coll
     info
 }
 
+/// One column a query projects.
+struct ProjectedColumn {
+    info: ColumnInfo,
+    /// Whether a star lists it as the right side's copy of a `USING` column.
+    using_copy: bool,
+}
+
+impl ProjectedColumn {
+    fn named(info: ColumnInfo) -> Self {
+        Self {
+            info,
+            using_copy: false,
+        }
+    }
+}
+
+/// The columns each right side of a `JOIN ... USING` shares with the relations
+/// before it, by the name the right side is referenced by.
+fn using_columns(from: &[ast::TableWithJoins]) -> Result<Vec<(String, String)>> {
+    let mut shared = Vec::new();
+    for join in from.iter().flat_map(|twj| &twj.joins) {
+        let (Some(ast::JoinConstraint::Using(columns)), Some(right)) = (
+            join_constraint(&join.join_operator),
+            factor_reference_name(&join.relation),
+        ) else {
+            continue;
+        };
+        for column in columns {
+            shared.push((right.clone(), normalize_object_name_checked(column)?));
+        }
+    }
+    Ok(shared)
+}
+
 /// The columns a query projects, and whether a name outside them resolves
 /// against it.
 fn infer_projection(
@@ -176,7 +218,7 @@ fn infer_projection(
     query: &ast::Query,
     functions: &FunctionRegistry,
     temporal: TemporalScope,
-) -> Result<(Vec<ColumnInfo>, bool)> {
+) -> Result<(Vec<ProjectedColumn>, bool)> {
     infer_body(catalog, &query.body, functions, temporal)
 }
 
@@ -185,7 +227,7 @@ fn infer_body(
     body: &SetExpr,
     functions: &FunctionRegistry,
     temporal: TemporalScope,
-) -> Result<(Vec<ColumnInfo>, bool)> {
+) -> Result<(Vec<ProjectedColumn>, bool)> {
     match body {
         SetExpr::Select(select) => infer_select_projection(catalog, select, functions, temporal),
         SetExpr::Query(query) => infer_projection(catalog, query, functions, temporal),
@@ -207,7 +249,7 @@ fn infer_select_projection(
     select: &ast::Select,
     functions: &FunctionRegistry,
     temporal: TemporalScope,
-) -> Result<(Vec<ColumnInfo>, bool)> {
+) -> Result<(Vec<ProjectedColumn>, bool)> {
     let scope = TableScope::resolve_from(catalog, functions, temporal, &select.from)?;
     let mut columns = Vec::new();
     let mut open = false;
@@ -215,8 +257,14 @@ fn infer_select_projection(
     for item in &select.projection {
         match item {
             SelectItem::Wildcard(_) => {
+                let shared = using_columns(&select.from)?;
                 for table in scope.tables_in_order() {
-                    columns.extend(relation_star(catalog, table));
+                    columns.extend(relation_star(catalog, table).into_iter().map(|info| {
+                        let using_copy = shared
+                            .iter()
+                            .any(|(right, name)| right == table.ref_name() && *name == info.name);
+                        ProjectedColumn { info, using_copy }
+                    }));
                     open |= table.info.open_schema;
                 }
             }
@@ -234,7 +282,11 @@ fn infer_select_projection(
                 };
                 match scope.table_by_ref(&table_ref) {
                     Some(table) => {
-                        columns.extend(relation_star(catalog, table));
+                        columns.extend(
+                            relation_star(catalog, table)
+                                .into_iter()
+                                .map(ProjectedColumn::named),
+                        );
                         open |= table.info.open_schema;
                     }
                     // The qualifier names a relation of an enclosing query.
@@ -242,9 +294,13 @@ fn infer_select_projection(
                 }
             }
             SelectItem::ExprWithAlias { alias, .. } => {
-                columns.push(synthetic_column(&normalize_ident(alias)));
+                columns.push(ProjectedColumn::named(synthetic_column(&normalize_ident(
+                    alias,
+                ))));
             }
-            SelectItem::UnnamedExpr(expr) => columns.push(unnamed_column(&scope, expr)),
+            SelectItem::UnnamedExpr(expr) => {
+                columns.push(ProjectedColumn::named(unnamed_column(&scope, expr)));
+            }
             SelectItem::ExprWithAliases { aliases, .. } => {
                 return Err(SqlError::Unsupported {
                     detail: format!(
@@ -465,6 +521,32 @@ mod tests {
         let names: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b"]);
         assert!(!info.open_schema);
+    }
+
+    /// A `USING` column has one name over both sides, so the derived relation
+    /// resolves it. A column both sides declare without `USING` stays
+    /// ambiguous.
+    #[test]
+    fn a_star_over_a_using_join_resolves_the_shared_column_once() {
+        let info = infer("SELECT * FROM src x JOIN src y USING (a)");
+        let names: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "b"]);
+
+        let plan = |sql: &str| {
+            crate::planner::select::plan_query(
+                &parse_query(sql),
+                &TestCatalog,
+                &crate::functions::registry::FunctionRegistry::new(),
+                TemporalScope::default(),
+            )
+        };
+        plan("SELECT a FROM (SELECT * FROM src x JOIN src y USING (a)) d").expect("one a");
+        plan("WITH d AS (SELECT * FROM src x JOIN src y USING (a)) SELECT a FROM d")
+            .expect("one a in a CTE");
+        assert!(matches!(
+            plan("SELECT b FROM (SELECT * FROM src x JOIN src y USING (a)) d"),
+            Err(SqlError::AmbiguousColumn { .. })
+        ));
     }
 
     #[test]

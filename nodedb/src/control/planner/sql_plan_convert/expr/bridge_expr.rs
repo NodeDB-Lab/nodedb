@@ -205,18 +205,15 @@ fn convert_expr_inner(expr: &SqlExpr, mode: QualifierMode) -> crate::bridge::exp
                     crate::bridge::expr_eval::BinaryOp::Or,
                 )
             };
-            list.iter()
+            let comparisons = list
+                .iter()
                 .map(|item| BExpr::BinaryOp {
                     left: Box::new(target.clone()),
                     op: eq_op,
                     right: Box::new(convert_expr_inner(item, mode)),
                 })
-                .reduce(|acc, next| BExpr::BinaryOp {
-                    left: Box::new(acc),
-                    op: combine_op,
-                    right: Box::new(next),
-                })
-                // Unreachable: `list.is_empty()` returns early above.
+                .collect();
+            BExpr::balanced_binary(comparisons, combine_op)
                 .unwrap_or(BExpr::Literal(nodedb_types::Value::Bool(*negated)))
         }
 
@@ -225,16 +222,21 @@ fn convert_expr_inner(expr: &SqlExpr, mode: QualifierMode) -> crate::bridge::exp
         SqlExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => {
             let fn_name = if *case_insensitive { "ilike" } else { "like" };
+            let mut args = vec![
+                convert_expr_inner(expr, mode),
+                convert_expr_inner(pattern, mode),
+            ];
+            if let Some(esc) = escape {
+                args.push(BExpr::Literal(sql_value_to_nodedb_value(esc)));
+            }
             let call = BExpr::Function {
                 name: fn_name.into(),
-                args: vec![
-                    convert_expr_inner(expr, mode),
-                    convert_expr_inner(pattern, mode),
-                ],
+                args,
             };
             if *negated {
                 BExpr::Negate(Box::new(call))

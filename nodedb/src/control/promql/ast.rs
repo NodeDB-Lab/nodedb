@@ -94,13 +94,13 @@ impl Duration {
                     's' => 1000,
                     _ => return None,
                 };
-                total_ms += (n * multiplier as f64) as i64;
+                total_ms = total_ms.checked_add((n * multiplier as f64) as i64)?;
             }
         }
         // Bare number without suffix = seconds.
         if !num_buf.is_empty() {
             let n: f64 = num_buf.parse().ok()?;
-            total_ms += (n * 1000.0) as i64;
+            total_ms = total_ms.checked_add((n * 1000.0) as i64)?;
         }
 
         if total_ms > 0 {

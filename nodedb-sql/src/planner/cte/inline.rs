@@ -145,6 +145,7 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
             assignments,
             target_filters,
             returning,
+            volatile_defaults,
         } => SqlPlan::UpdateFrom {
             collection: collection.clone(),
             engine: *engine,
@@ -155,6 +156,7 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
             assignments: assignments.clone(),
             target_filters: target_filters.clone(),
             returning: returning.clone(),
+            volatile_defaults: *volatile_defaults,
         },
         SqlPlan::Merge(merge) => {
             let mut merge = merge.clone();

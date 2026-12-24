@@ -178,6 +178,7 @@ pub(super) fn walk_plan(
             mut assignments,
             mut target_filters,
             returning,
+            volatile_defaults,
         } => {
             for (_, expr) in &mut assignments {
                 let owned = std::mem::replace(expr, SqlExpr::Wildcard);
@@ -196,6 +197,7 @@ pub(super) fn walk_plan(
                 assignments,
                 target_filters,
                 returning,
+                volatile_defaults,
             }
         }
 

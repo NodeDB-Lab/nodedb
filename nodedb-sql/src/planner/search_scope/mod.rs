@@ -11,10 +11,6 @@
 //! assignment or aggregate argument. The row evaluator has no index and no
 //! value for it, so this pass refuses the statement at plan time. The
 //! refusal does not depend on whether the collection holds rows.
-//!
-//! A wrapper plan (a subquery tail, aggregate, join or lateral join) over a
-//! search plan is not checked for its own expressions: its projection names
-//! the score column the search plan serves.
 
 mod expressions;
 mod lookup;

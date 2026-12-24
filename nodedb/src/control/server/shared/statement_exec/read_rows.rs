@@ -77,6 +77,9 @@ pub(crate) async fn collect_read_rows(
         )
         .await
         .map_err(StatementError::Error)?;
+        if response.status == crate::bridge::envelope::Status::Error {
+            return Err(StatementError::Response(Box::new(response)));
+        }
 
         let sequences = read.sequences.in_database(database_id);
         let shaper = StatementShaper {

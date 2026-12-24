@@ -281,3 +281,48 @@ fn the_tail_projection_drops_a_lifted_window_value() {
         lower_subquery_projection(&projection, &[spec(key), spec("rn")], false).expect("lowers");
     assert_eq!(names, ["g", "z", "rn"]);
 }
+
+#[test]
+fn lower_subquery_projection_preserves_colliding_column_source_keys() {
+    let join_proj = vec![
+        Projection::Computed {
+            expr: SqlExpr::Column {
+                table: Some("o".into()),
+                name: "id".into(),
+            },
+            alias: "id".into(),
+        },
+        Projection::Computed {
+            expr: SqlExpr::Column {
+                table: Some("a".into()),
+                name: "id".into(),
+            },
+            alias: "id".into(),
+        },
+    ];
+    assert_eq!(
+        lower_subquery_projection(&join_proj, &[], true).expect("join projection"),
+        vec!["o.id", "a.id"]
+    );
+
+    let single_proj = vec![
+        Projection::Computed {
+            expr: SqlExpr::Column {
+                table: None,
+                name: "a".into(),
+            },
+            alias: "x".into(),
+        },
+        Projection::Computed {
+            expr: SqlExpr::Column {
+                table: None,
+                name: "b".into(),
+            },
+            alias: "x".into(),
+        },
+    ];
+    assert_eq!(
+        lower_subquery_projection(&single_proj, &[], false).expect("single projection"),
+        vec!["a", "b"]
+    );
+}

@@ -19,7 +19,7 @@ use super::types::{BinaryOp, CastType, SqlExpr};
 /// Maximum recursion depth allowed when decoding [`SqlExpr`] from MessagePack.
 const MAX_EXPR_DEPTH: usize = 128;
 /// Maximum child collection length (`Function.args`, `Coalesce`, `Case.when_thens`).
-const MAX_EXPR_COLLECTION_LEN: usize = 4_096;
+pub const MAX_EXPR_COLLECTION_LEN: usize = 4_096;
 
 impl zerompk::ToMessagePack for SqlExpr {
     fn write<W: zerompk::Write>(&self, writer: &mut W) -> zerompk::Result<()> {

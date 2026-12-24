@@ -47,7 +47,7 @@ pub(super) fn bind_tokens(
     let mut depth = 0usize;
     let mut out = String::with_capacity(sql.len());
     let mut copied = 0usize;
-    for tok in tokens {
+    for (at, tok) in tokens.iter().enumerate() {
         match &tok.token {
             Token::LBrace => depth += 1,
             Token::RBrace => depth = depth.saturating_sub(1),
@@ -56,7 +56,7 @@ pub(super) fn bind_tokens(
         let Token::Placeholder(p) = &tok.token else {
             continue;
         };
-        if !p.starts_with('$') {
+        if !p.starts_with('$') || is_session_reference(tokens, at) {
             continue;
         }
         let form = if object_braces && depth > 0 {
@@ -97,6 +97,14 @@ pub(super) fn bind_tokens(
     }
     out.push_str(&sql[copied..]);
     Ok(out)
+}
+
+/// Whether the placeholder at `at` starts a `$auth.<field>` session reference.
+/// A row policy reads it from the session of each request, so no parameter
+/// binds it.
+fn is_session_reference(tokens: &[TokenWithSpan], at: usize) -> bool {
+    matches!(&tokens[at].token, Token::Placeholder(p) if p.eq_ignore_ascii_case("$auth"))
+        && matches!(tokens.get(at + 1), Some(next) if next.token == Token::Period)
 }
 
 /// Append a spliced `literal` to `out`.
@@ -206,6 +214,23 @@ mod tests {
             msg.contains("$2") && msg.to_lowercase().contains("placeholder"),
             "error must name the unresolved placeholder: {msg}"
         );
+    }
+
+    /// A session reference stays as written, with parameters and without.
+    #[test]
+    fn a_session_reference_is_no_parameter() {
+        let policy = "CREATE RLS POLICY p ON t FOR READ USING (shard = $auth.database_id)";
+        assert_eq!(bind_dsl(policy, &[]).unwrap().as_str(), policy);
+        assert_eq!(bind_values(policy, &[]).unwrap(), policy);
+        assert_eq!(
+            bind_values(
+                "SELECT * FROM t WHERE owner = $auth.id AND n = $1",
+                &[nodedb_types::Value::Integer(7)],
+            )
+            .unwrap(),
+            "SELECT * FROM t WHERE owner = $auth.id AND n = 7"
+        );
+        assert!(bind_values("SELECT $auth", &[]).is_err());
     }
 
     #[test]

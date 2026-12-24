@@ -130,7 +130,7 @@ pub(super) fn select_expressions(select: &ast::Select) -> Vec<&ast::Expr> {
 }
 
 /// The constraint `operator` carries, when it has one.
-pub(super) fn join_constraint(operator: &ast::JoinOperator) -> Option<&ast::JoinConstraint> {
+pub(crate) fn join_constraint(operator: &ast::JoinOperator) -> Option<&ast::JoinConstraint> {
     use ast::JoinOperator::*;
     match operator {
         Join(c) | Inner(c) | Left(c) | LeftOuter(c) | Right(c) | RightOuter(c) | FullOuter(c)

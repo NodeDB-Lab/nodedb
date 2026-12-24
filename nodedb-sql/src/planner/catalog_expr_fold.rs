@@ -260,11 +260,13 @@ pub(super) fn fold_expr(
         SqlExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => SqlExpr::Like {
             expr: Box::new(fold_expr(*expr, catalog, database_id, tenant_id)),
             pattern: Box::new(fold_expr(*pattern, catalog, database_id, tenant_id)),
+            escape,
             negated,
             case_insensitive,
         },

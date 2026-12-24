@@ -15,7 +15,7 @@ use sqlparser::ast;
 
 use super::inner_projection::{evaluated_alias, unqualify_inner_columns};
 use super::outer_ref::marked_qualifier;
-use crate::error::Result;
+use crate::error::{Result, SqlError};
 use crate::planner::sort::{sort_ascending, sort_nulls_first};
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
@@ -27,7 +27,7 @@ use crate::types::{Projection, SortKey, SqlExpr};
 /// `inner_projection` is the inner SELECT list. A bare key that names one of
 /// its evaluated entries sorts by the entry's expression. `inner_names` are
 /// the names the inner relation goes by inside the subquery. `ORDER BY ALL`
-/// and no ORDER BY give no key.
+/// is refused.
 pub(super) fn inner_order_by(
     subquery: &ast::Query,
     inner_scope: &TableScope,
@@ -39,7 +39,11 @@ pub(super) fn inner_order_by(
     };
     let exprs = match &order_by.kind {
         ast::OrderByKind::Expressions(exprs) => exprs,
-        ast::OrderByKind::All(_) => return Ok(Vec::new()),
+        ast::OrderByKind::All(_) => {
+            return Err(SqlError::FeatureNotSupported {
+                detail: "ORDER BY ALL is not supported; list the sort columns explicitly".into(),
+            });
+        }
     };
     exprs
         .iter()
@@ -92,4 +96,33 @@ fn renamed_column(projection: &[Projection], alias: &str) -> Option<SqlExpr> {
         | Projection::Star
         | Projection::QualifiedStar(_) => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::statement::parse_sql;
+    use sqlparser::ast::Statement;
+
+    #[test]
+    fn order_by_all_in_lateral_is_refused() {
+        let stmts = parse_sql("SELECT x FROM t").unwrap();
+        let Statement::Query(query) = &stmts[0] else {
+            panic!("expected query");
+        };
+        let mut query = (**query).clone();
+        query.order_by = Some(ast::OrderBy {
+            kind: ast::OrderByKind::All(ast::OrderByOptions {
+                sort: None,
+                nulls_first: None,
+            }),
+            interpolate: None,
+        });
+        let scope = TableScope::new();
+        let err = inner_order_by(&query, &scope, &[], &["t"]).unwrap_err();
+        assert!(
+            matches!(err, SqlError::FeatureNotSupported { .. }),
+            "{err:?}"
+        );
+    }
 }

@@ -163,6 +163,8 @@ pub enum SqlPlan {
         /// Filters that apply only to the target collection.
         target_filters: Vec<Filter>,
         returning: Option<crate::types::ResolvedReturning>,
+        /// Whether any `SET col = DEFAULT` evaluated a volatile default at plan time.
+        volatile_defaults: bool,
     },
     Delete {
         returning: Option<crate::types::ResolvedReturning>,

@@ -83,6 +83,10 @@ fn decode_hex_literal(s: &str) -> Result<Vec<u8>> {
 /// failure reason as a fragment; callers wrap it into their own contextual
 /// `SqlError` variant.
 pub(crate) fn parse_hex_bytes(s: &str) -> std::result::Result<Vec<u8>, &'static str> {
+    // `from_str_radix` takes a leading sign, so each byte is checked first.
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("contains an invalid hex digit");
+    }
     if !s.len().is_multiple_of(2) {
         return Err("must have an even number of digits");
     }
@@ -195,5 +199,38 @@ mod tests {
     fn parse_interval_invalid() {
         assert_eq!(parse_interval_to_micros(""), None);
         assert_eq!(parse_interval_to_micros("abc"), None);
+    }
+
+    #[test]
+    fn parse_hex_bytes_rejects_non_ascii_without_panicking() {
+        assert_eq!(parse_hex_bytes("aéa"), Err("contains an invalid hex digit"));
+        assert_eq!(parse_hex_bytes("é"), Err("contains an invalid hex digit"));
+        assert_eq!(parse_hex_bytes("0aFF"), Ok(vec![0x0a, 0xff]));
+    }
+
+    #[test]
+    fn hex_literal_rejects_a_sign_and_non_hex_digits() {
+        for bad in ["+1", "-1", "zz", "€"] {
+            let err = convert_value(&Value::HexStringLiteral(bad.into())).unwrap_err();
+            assert!(
+                matches!(err, SqlError::Parse { ref detail } if detail.contains("contains an invalid hex digit")),
+                "expected invalid hex digit error for {bad:?}, got {err:?}"
+            );
+        }
+
+        let odd_err = convert_value(&Value::HexStringLiteral("abc".into())).unwrap_err();
+        assert!(
+            matches!(odd_err, SqlError::Parse { ref detail } if detail.contains("must have an even number of digits")),
+            "expected even-digits error, got {odd_err:?}"
+        );
+
+        assert_eq!(
+            convert_value(&Value::HexStringLiteral("01aF".into())).unwrap(),
+            SqlValue::Bytes(vec![0x01, 0xaf])
+        );
+        assert_eq!(
+            convert_value(&Value::HexStringLiteral(String::new())).unwrap(),
+            SqlValue::Bytes(Vec::new())
+        );
     }
 }

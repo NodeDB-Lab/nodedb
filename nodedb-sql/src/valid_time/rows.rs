@@ -5,7 +5,7 @@
 use super::coerce::value_to_ms;
 use super::columns::ValidColumn;
 use super::error::ValidTimeWriteError;
-use crate::error::Result;
+use crate::error::{Result, SqlError};
 use crate::planner::dml_helpers::ValuesCell;
 use crate::types::ValidInterval;
 use crate::types_expr::SqlValue;
@@ -57,11 +57,21 @@ fn extract_valid_row_by<T>(
 ) -> Result<Option<ValidInterval>> {
     let mut from_ms = None;
     let mut until_ms = None;
+    let mut seen_from = false;
+    let mut seen_until = false;
     let mut saw_null_bound = false;
     let mut kept = Vec::with_capacity(row.len());
     for (name, value) in row.drain(..) {
         match ValidColumn::of(&name) {
             Some(column @ ValidColumn::From) => {
+                if seen_from {
+                    return Err(SqlError::Parse {
+                        detail: format!(
+                            "duplicate valid-time column `{name}` for collection '{collection}'"
+                        ),
+                    });
+                }
+                seen_from = true;
                 let sql_val = to_sql_value(value);
                 if describing && matches!(sql_val, SqlValue::Null) {
                     saw_null_bound = true;
@@ -70,6 +80,14 @@ fn extract_valid_row_by<T>(
                 }
             }
             Some(column @ ValidColumn::Until) => {
+                if seen_until {
+                    return Err(SqlError::Parse {
+                        detail: format!(
+                            "duplicate valid-time column `{name}` for collection '{collection}'"
+                        ),
+                    });
+                }
+                seen_until = true;
                 let sql_val = to_sql_value(value);
                 if describing && matches!(sql_val, SqlValue::Null) {
                     saw_null_bound = true;
@@ -236,5 +254,23 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn duplicate_valid_time_columns_are_rejected_case_insensitively() {
+        let mut dup_from = vec![vec![
+            ("_ts_valid_from".to_string(), SqlValue::Int(10)),
+            ("_TS_VALID_FROM".to_string(), SqlValue::Int(20)),
+        ]];
+        let err = extract_valid_rows("bt", &mut dup_from).expect_err("duplicate from");
+        assert!(matches!(err, SqlError::Parse { .. }), "{err:?}");
+
+        let mut dup_until = vec![vec![
+            ("_ts_valid_from".to_string(), SqlValue::Int(10)),
+            ("_ts_valid_until".to_string(), SqlValue::Int(20)),
+            ("_TS_VALID_UNTIL".to_string(), SqlValue::Int(30)),
+        ]];
+        let err = extract_valid_rows("bt", &mut dup_until).expect_err("duplicate until");
+        assert!(matches!(err, SqlError::Parse { .. }), "{err:?}");
     }
 }

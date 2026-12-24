@@ -238,8 +238,8 @@ pub(super) async fn handle_zrange(
 
     // Fetch enough entries to cover the range.
     // ZRANGE uses 0-based inclusive indices; negative means from end.
-    // We'll fetch top_k with k = stop + 1 (or all if stop is negative).
-    let k = top_k_for_stop(stop);
+    // An index from the end needs the member count, so it fetches every entry.
+    let k = top_k_for_range(start, stop);
 
     let plan = PhysicalPlan::Kv(KvOp::SortedIndexTopK {
         index_name: session.collection.clone(),
@@ -267,12 +267,16 @@ pub(super) async fn handle_zrange(
             let total = rows.len() as i64;
 
             let actual_start = if start < 0 {
-                (total + start).max(0) as usize
+                total.saturating_add(start).max(0) as usize
             } else {
                 start as usize
             };
             let actual_stop = if stop < 0 {
-                (total + stop).max(0) as usize
+                let s = total.saturating_add(stop);
+                if s < 0 {
+                    return RespValue::array(vec![]);
+                }
+                s as usize
             } else {
                 (stop as usize).min(rows.len().saturating_sub(1))
             };
@@ -360,10 +364,10 @@ pub(super) async fn handle_zscore(
     }
 }
 
-/// The number of leading entries an inclusive ZRANGE `stop` needs. A negative
-/// stop counts from the end, so it needs every entry.
-fn top_k_for_stop(stop: i64) -> u32 {
-    if stop < 0 {
+/// The number of leading entries an inclusive ZRANGE `start stop` needs. A
+/// negative index counts from the end, so it needs every entry.
+fn top_k_for_range(start: i64, stop: i64) -> u32 {
+    if start < 0 || stop < 0 {
         return u32::MAX;
     }
     u32::try_from(stop.saturating_add(1)).unwrap_or(u32::MAX)

@@ -273,8 +273,12 @@ impl SqlPlan {
             Self::UpdateFrom {
                 assignments,
                 target_filters,
+                volatile_defaults,
                 ..
-            } if assignments_volatile(assignments) || filters_volatile(target_filters) => {
+            } if *volatile_defaults
+                || assignments_volatile(assignments)
+                || filters_volatile(target_filters) =>
+            {
                 DataDependent
             }
             Self::Merge(MergePlan { clauses, .. }) if merge_clauses_volatile(clauses) => {

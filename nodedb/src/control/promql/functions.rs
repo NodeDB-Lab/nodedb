@@ -17,7 +17,7 @@ pub fn rate(samples: &[Sample]) -> Option<f64> {
     let first = samples.first()?;
     let last = samples.last()?;
     let dt_secs = (last.timestamp_ms - first.timestamp_ms) as f64 / 1000.0;
-    if dt_secs <= 0.0 {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
         return None;
     }
     // Sum increases, handling counter resets.
@@ -42,7 +42,7 @@ pub fn irate(samples: &[Sample]) -> Option<f64> {
     let prev = &samples[samples.len() - 2];
     let last = &samples[samples.len() - 1];
     let dt_secs = (last.timestamp_ms - prev.timestamp_ms) as f64 / 1000.0;
-    if dt_secs <= 0.0 {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
         return None;
     }
     let delta = if last.value >= prev.value {
