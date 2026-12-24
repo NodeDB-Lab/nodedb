@@ -500,6 +500,7 @@ fn put_with_zero_ttl_and_delete_insert_clear_prior_staged_ttl_and_rollback() {
         key: b"k3".to_vec(),
         value: b"u1".to_vec(),
         ttl_ms: 30_000,
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Clear,
         updates: Vec::new(),
         surrogate: Surrogate::new(3),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
@@ -507,18 +508,52 @@ fn put_with_zero_ttl_and_delete_insert_clear_prior_staged_ttl_and_rollback() {
         rls_filters: Vec::new(),
     });
     let upsert_clear = PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
-        collection: coll,
+        collection: coll.clone(),
         declared_columns: KvDeclaredColumns::none(),
         key: b"k3".to_vec(),
         value: b"u2".to_vec(),
         ttl_ms: 0,
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Clear,
         updates: Vec::new(),
         surrogate: Surrogate::new(3),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
     });
-    for plan in [&batch_ttl, &batch_clear, &upsert_ttl, &upsert_clear] {
+    let upsert_keep_seed = PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
+        collection: coll.clone(),
+        declared_columns: KvDeclaredColumns::none(),
+        key: b"k4".to_vec(),
+        value: b"u1".to_vec(),
+        ttl_ms: 30_000,
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
+        updates: Vec::new(),
+        surrogate: Surrogate::new(4),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+    });
+    let upsert_keep = PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
+        collection: coll,
+        declared_columns: KvDeclaredColumns::none(),
+        key: b"k4".to_vec(),
+        value: b"u2".to_vec(),
+        ttl_ms: 0,
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
+        updates: Vec::new(),
+        surrogate: Surrogate::new(4),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+    });
+    for plan in [
+        &batch_ttl,
+        &batch_clear,
+        &upsert_ttl,
+        &upsert_clear,
+        &upsert_keep_seed,
+        &upsert_keep,
+    ] {
         let PhysicalPlan::Kv(op) = plan else {
             unreachable!();
         };
@@ -529,8 +564,9 @@ fn put_with_zero_ttl_and_delete_insert_clear_prior_staged_ttl_and_rollback() {
     }
     assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k2"), -1);
     assert_eq!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k3"), -1);
+    assert!(kv_ttl_ms(&core, Some(txn_id), "cache", b"k4") > 0);
 
-    // Commit end-to-end and verify all committed keys are persistent.
+    // Commit end-to-end and verify k1..k3 are persistent while k4 keeps TTL.
     let commit_plans = vec![
         put_ttl,
         put_clear,
@@ -540,6 +576,8 @@ fn put_with_zero_ttl_and_delete_insert_clear_prior_staged_ttl_and_rollback() {
         batch_clear,
         upsert_ttl,
         upsert_clear,
+        upsert_keep_seed,
+        upsert_keep,
     ];
     let resp = core.commit_plans_for_test(&stage_task, 1, &commit_plans, 77);
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
@@ -547,4 +585,9 @@ fn put_with_zero_ttl_and_delete_insert_clear_prior_staged_ttl_and_rollback() {
         let meta = core.kv_engine.get_ttl_meta(did, 1, "cache", k).unwrap();
         assert!(!meta.has_ttl, "committed key {k:?} must be persistent");
     }
+    let k4_meta = core.kv_engine.get_ttl_meta(did, 1, "cache", b"k4").unwrap();
+    assert!(
+        k4_meta.has_ttl,
+        "committed k4 with Preserve zero_ttl must keep its TTL"
+    );
 }

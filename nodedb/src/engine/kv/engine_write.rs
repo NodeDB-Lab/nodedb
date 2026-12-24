@@ -9,6 +9,7 @@ use super::engine_helpers::{
     decode_document, expiry_key, extract_all_field_values_from_msgpack, table_key,
 };
 use super::entry::NO_EXPIRY;
+use super::write_expiry::KvWriteExpiry;
 use super::write_refusal::{KvRowTooLarge, KvWriteRefusal};
 
 /// Parameters for [`KvEngine::put`].
@@ -92,12 +93,22 @@ impl KvEngine {
     /// or a key and value over the row limit, is refused with
     /// [`KvWriteRefusal`] and writes nothing.
     pub fn put(&mut self, params: KvPutParams<'_>) -> Result<Option<Vec<u8>>, KvWriteRefusal> {
-        let expire_at = if params.ttl_ms > 0 {
-            params.now_ms.saturating_add(params.ttl_ms)
-        } else {
-            NO_EXPIRY
-        };
-        self.put_resolved(params, expire_at)
+        let rule = KvWriteExpiry::TtlMs(params.ttl_ms);
+        self.put_with_expiry(params, rule)
+    }
+
+    /// PUT governed by [`KvWriteExpiry`].
+    ///
+    /// Single engine write entry point for live writes that preserve a live
+    /// row's expiry, clear it, arm a relative TTL, or install an absolute
+    /// expiry instant. `params.ttl_ms` is unused here: `rule` determines the
+    /// resulting expiry.
+    pub fn put_with_expiry(
+        &mut self,
+        params: KvPutParams<'_>,
+        rule: KvWriteExpiry,
+    ) -> Result<Option<Vec<u8>>, KvWriteRefusal> {
+        self.put_resolved(params, rule)
     }
 
     /// PUT installing an already-resolved absolute expiry instant.
@@ -115,7 +126,7 @@ impl KvEngine {
         params: KvPutParams<'_>,
         expire_at_ms: u64,
     ) -> Result<Option<Vec<u8>>, KvWriteRefusal> {
-        self.put_resolved(params, expire_at_ms)
+        self.put_resolved(params, KvWriteExpiry::Absolute(expire_at_ms))
     }
 
     /// Replace the value and expiry of a row the table already holds, keeping
@@ -128,17 +139,20 @@ impl KvEngine {
         params: KvRewriteParams<'_>,
         expire_at_ms: u64,
     ) -> Result<Option<Vec<u8>>, KvWriteRefusal> {
-        self.write_resolved(params, RowIdentity::KeepExisting, expire_at_ms)
+        self.write_resolved(
+            params,
+            RowIdentity::KeepExisting,
+            KvWriteExpiry::Absolute(expire_at_ms),
+        )
     }
 
-    /// Shared PUT body: insert/update the key with an already-resolved absolute
-    /// `expire_at` (or [`NO_EXPIRY`]), maintaining the expiry wheel and both
-    /// secondary and sorted indexes. `params.ttl_ms` is intentionally unused
-    /// here — expiry is fully determined by `expire_at`.
+    /// Shared PUT body: insert/update the key under `rule`, maintaining the
+    /// expiry wheel and both secondary and sorted indexes. `params.ttl_ms` is
+    /// intentionally unused here — expiry is fully determined by `rule`.
     fn put_resolved(
         &mut self,
         params: KvPutParams<'_>,
-        expire_at: u64,
+        rule: KvWriteExpiry,
     ) -> Result<Option<Vec<u8>>, KvWriteRefusal> {
         let KvPutParams {
             database_id,
@@ -162,7 +176,7 @@ impl KvEngine {
                 now_ms,
             },
             RowIdentity::Bind(surrogate),
-            expire_at,
+            rule,
         )
     }
 
@@ -172,7 +186,7 @@ impl KvEngine {
         &mut self,
         params: KvRewriteParams<'_>,
         identity: RowIdentity,
-        expire_at: u64,
+        rule: KvWriteExpiry,
     ) -> Result<Option<Vec<u8>>, KvWriteRefusal> {
         let KvRewriteParams {
             database_id,
@@ -189,11 +203,13 @@ impl KvEngine {
         // Check identity before inspecting any existing row metadata or
         // mutating the expiry wheel / ordinal clock.
         self.check_table_identity(tkey, database_id, tenant_id, collection)?;
-        // One probe serves both the rewrite's presence check and the old expiry.
+        // One probe serves the rewrite's presence check, old expiry cancellation,
+        // and `KvWriteExpiry::Preserve` resolution.
         let old_meta = self.tables.get(&tkey).and_then(|t| t.get_entry_meta(key));
         if matches!(identity, RowIdentity::KeepExisting) && old_meta.is_none() {
             return Ok(None);
         }
+        let expire_at = Self::resolve_write_expiry(old_meta.as_ref(), now_ms, rule);
         // Pre-reserve memory for a brand-new table before cancelling any old
         // expiry or mutating `hash_to_*` / `write_epochs` / `tables`.
         if !self.bypass_quota() {

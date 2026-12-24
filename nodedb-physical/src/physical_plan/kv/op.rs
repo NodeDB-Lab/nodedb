@@ -10,7 +10,7 @@ use super::declared_columns::KvDeclaredColumns;
 use super::resolved_mutation::KvResolvedMutation;
 use super::sorted_read::{SortedIndexRead, SortedIndexSpec};
 use super::transfer_amount::TransferAmount;
-use super::ttl_mode::KvTtlMode;
+use super::ttl_mode::{KvTtlMode, KvZeroTtl};
 use crate::physical_plan::document::{ReturningSpec, UpdateValue};
 
 /// KV engine physical operations.
@@ -136,6 +136,11 @@ pub enum KvOp {
         key: Vec<u8>,
         value: Vec<u8>,
         ttl_ms: u64,
+        /// How `ttl_ms == 0` treats an existing live key's TTL: `Preserve`
+        /// (no `ttl` or `ttl: NULL`) keeps it, `Clear` (explicit `ttl: 0`)
+        /// removes it.
+        #[serde(default)]
+        zero_ttl: KvZeroTtl,
         updates: Vec<(String, crate::physical_plan::document::UpdateValue)>,
         /// Stable cross-engine identity. Never `Surrogate::ZERO`.
         surrogate: Surrogate,

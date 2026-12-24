@@ -157,6 +157,7 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
             intent:
                 KvBatchIntent::Put
                 | KvBatchIntent::Upsert
+                | KvBatchIntent::UpsertPreserve { .. }
                 | KvBatchIntent::Insert
                 | KvBatchIntent::InsertIfAbsent
                 | KvBatchIntent::UpdateIfPresent,

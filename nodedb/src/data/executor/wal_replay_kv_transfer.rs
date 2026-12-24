@@ -164,16 +164,19 @@ impl CoreLoop {
         }
         for (key, value, surrogate) in writes {
             if let Err(e) = self.kv_engine.without_table_quota(|kv| {
-                kv.put(crate::engine::kv::KvPutParams {
-                    database_id: p.database_id,
-                    tenant_id: p.tenant_id,
-                    collection: p.collection,
-                    key,
-                    value,
-                    ttl_ms: 0,
-                    now_ms: p.now_ms,
-                    surrogate: nodedb_types::Surrogate::new(surrogate),
-                })
+                kv.put_with_expiry(
+                    crate::engine::kv::KvPutParams {
+                        database_id: p.database_id,
+                        tenant_id: p.tenant_id,
+                        collection: p.collection,
+                        key,
+                        value,
+                        ttl_ms: 0,
+                        now_ms: p.now_ms,
+                        surrogate: nodedb_types::Surrogate::new(surrogate),
+                    },
+                    crate::engine::kv::KvWriteExpiry::Preserve,
+                )
             }) {
                 self.replay_kv_write_refused("transfer", p.record_lsn, e);
                 return 0;
@@ -269,6 +272,18 @@ impl CoreLoop {
         }
         let src_target = KvSearchTarget::new(p.database_id, p.tenant_id, p.source_collection);
         let src_surrogate = self.kv_key_surrogate_for_search(src_target, p.item_key);
+        let source_expiry = self.kv_engine.live_expiry_at(
+            p.database_id,
+            p.tenant_id,
+            p.source_collection,
+            p.item_key,
+            p.now_ms,
+        );
+        let dest_expiry_rule = if source_expiry != crate::engine::kv::entry::NO_EXPIRY {
+            crate::engine::kv::KvWriteExpiry::Absolute(source_expiry)
+        } else {
+            crate::engine::kv::KvWriteExpiry::Preserve
+        };
         self.kv_engine.delete(
             p.database_id,
             p.tenant_id,
@@ -281,16 +296,19 @@ impl CoreLoop {
             self.remove_kv_row_search_replay(src_target, s, sys_to, p.record_lsn);
         }
         if let Err(e) = self.kv_engine.without_table_quota(|kv| {
-            kv.put(crate::engine::kv::KvPutParams {
-                database_id: p.database_id,
-                tenant_id: p.tenant_id,
-                collection: p.dest_collection,
-                key: p.dest_key,
-                value: &dest_data,
-                ttl_ms: 0,
-                now_ms: p.now_ms,
-                surrogate,
-            })
+            kv.put_with_expiry(
+                crate::engine::kv::KvPutParams {
+                    database_id: p.database_id,
+                    tenant_id: p.tenant_id,
+                    collection: p.dest_collection,
+                    key: p.dest_key,
+                    value: &dest_data,
+                    ttl_ms: 0,
+                    now_ms: p.now_ms,
+                    surrogate,
+                },
+                dest_expiry_rule,
+            )
         }) {
             self.replay_kv_write_refused("transfer_item", p.record_lsn, e);
             return (0, 0);

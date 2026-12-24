@@ -2,6 +2,29 @@
 
 //! How a KV counter `INCR` treats its `ttl_ms`.
 
+/// How a KV write treats an entry with `ttl_ms == 0` on a live key.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub enum KvZeroTtl {
+    /// Keep a live key's existing expiry (`expire_at_ms > now_ms`).
+    /// An absent or already-expired key gets no expiry.
+    Preserve,
+    /// Clear any existing expiry (make persistent). Used for explicit
+    /// `ttl: 0` or Redis `SET`/`MSET` semantics.
+    #[default]
+    Clear,
+}
+
 /// The TTL rule `KvOp::Incr` applies to its key.
 ///
 /// The engine decides it on the core that owns the key, in the same pass

@@ -128,6 +128,7 @@ pub(super) fn insert(
 
 pub(super) fn insert_on_conflict_update(
     row: WirePut<'_>,
+    zero_ttl: nodedb_physical::physical_plan::KvZeroTtl,
     updates: &[(String, UpdateValue)],
     returning: WireReturning<'_>,
 ) -> ReplicatedWrite {
@@ -144,6 +145,7 @@ pub(super) fn insert_on_conflict_update(
         key: key.to_vec(),
         value: value.to_vec(),
         ttl_ms,
+        zero_ttl,
         updates: updates.to_vec(),
         surrogate,
         resolved_now_ms: resolve_now_ms(ttl_ms),

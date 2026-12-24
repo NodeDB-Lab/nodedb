@@ -256,6 +256,7 @@ fn kv_insert_on_conflict_update_returning_and_rls_filters_roundtrip() {
         key: b"a1".to_vec(),
         value: b"v1".to_vec(),
         ttl_ms: 0,
+        zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Preserve,
         updates: vec![("balance".into(), UpdateValue::Literal(b"100".to_vec()))],
         surrogate: Surrogate::new(2),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
@@ -271,10 +272,15 @@ fn kv_insert_on_conflict_update_returning_and_rls_filters_roundtrip() {
         .expect("decode_replicated_entry returned None");
     match decoded_plan {
         PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
+            zero_ttl,
             returning,
             rls_filters,
             ..
         }) => {
+            assert_eq!(
+                zero_ttl,
+                nodedb_physical::physical_plan::KvZeroTtl::Preserve
+            );
             assert_eq!(
                 returning,
                 Some(spec),

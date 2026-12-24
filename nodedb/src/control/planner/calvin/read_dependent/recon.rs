@@ -46,3 +46,35 @@ pub(super) async fn read_kv_row(
         .next()
         .filter(|bytes| !bytes.is_empty()))
 }
+
+/// Remaining TTL in milliseconds of key-value row `key` of `collection` on its
+/// vShard owner, or `0` when the row is absent or persistent.
+pub(super) async fn read_kv_ttl_ms(
+    state: &SharedState,
+    tenant_id: TenantId,
+    database_id: DatabaseId,
+    collection: &QualifiedCollection,
+    key: &[u8],
+) -> crate::Result<u64> {
+    let plan = PhysicalPlan::Kv(KvOp::GetTtl {
+        collection: collection.clone(),
+        key: key.to_vec(),
+    });
+    let gateway = state.installed_gateway()?;
+    let ctx = crate::control::gateway::core::QueryContext {
+        tenant_id,
+        trace_id: TraceId::ZERO,
+        database_id,
+        txn_id: None,
+        linearizable: true,
+    };
+    let payloads = gateway.execute_internal(&ctx, plan).await?;
+    let Some(bytes) = payloads.into_iter().next().filter(|b| !b.is_empty()) else {
+        return Ok(0);
+    };
+    let ttl_ms = nodedb_types::json_from_msgpack(&bytes)
+        .ok()
+        .and_then(|v| v.get("ttl_ms").and_then(|n| n.as_i64()))
+        .unwrap_or(-1);
+    Ok(u64::try_from(ttl_ms).unwrap_or(0))
+}

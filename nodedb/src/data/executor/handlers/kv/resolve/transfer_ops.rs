@@ -15,7 +15,7 @@ use crate::data::executor::handlers::kv::declared_body::fit_kv_image;
 use crate::data::executor::handlers::kv::transfer::{TransferItemParams, TransferParams};
 use crate::data::executor::handlers::kv::transfer_compute::{TransferError, compute_transfer};
 use crate::data::executor::response_codec;
-use crate::engine::kv::current_ms;
+use crate::engine::kv::entry::NO_EXPIRY;
 
 impl CoreLoop {
     /// Resolve an atomic fungible `Transfer`.
@@ -40,7 +40,7 @@ impl CoreLoop {
             return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
 
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
         let Some(source_bytes) = self.kv_resolve_read(did, tid, collection, source_key, now_ms)
         else {
             return Err(ErrorCode::NotFound);
@@ -85,8 +85,10 @@ impl CoreLoop {
         self.check_kv_constraints(did, tid, collection, &computed.new_source, source_key)?;
         self.check_kv_constraints(did, tid, collection, &computed.new_dest, dest_key)?;
 
-        // `execute_kv_transfer` puts both rows with `ttl_ms: 0`, clearing any
-        // TTL either held. Preserved verbatim.
+        let source_expire_at_ms =
+            self.kv_resolve_preserved_expiry(did, tid, collection, source_key, now_ms);
+        let dest_expire_at_ms =
+            self.kv_resolve_preserved_expiry(did, tid, collection, dest_key, now_ms);
         let debit = put_mutation(
             DatabaseId::new(did),
             ResolvedPut {
@@ -94,7 +96,7 @@ impl CoreLoop {
                 key: source_key,
                 value: computed.new_source,
                 ttl_ms: 0,
-                expire_at_ms: 0,
+                expire_at_ms: source_expire_at_ms,
                 surrogate: debit_surrogate,
                 precondition: Some(source_bytes),
             },
@@ -106,7 +108,7 @@ impl CoreLoop {
                 key: dest_key,
                 value: computed.new_dest,
                 ttl_ms: 0,
-                expire_at_ms: 0,
+                expire_at_ms: dest_expire_at_ms,
                 surrogate: credit_surrogate,
                 precondition: dest_bytes,
             },
@@ -157,7 +159,7 @@ impl CoreLoop {
             return Err(ErrorCode::from(e));
         }
 
-        let now_ms = current_ms();
+        let now_ms = self.kv_read_now_ms();
         let Some(item_data) = self.kv_resolve_read(did, tid, source_collection, item_key, now_ms)
         else {
             return Err(ErrorCode::NotFound);
@@ -183,9 +185,16 @@ impl CoreLoop {
         )?;
         self.check_kv_constraints(did, tid, dest_collection, &dest_data, dest_key)?;
 
-        // The destination is read only to pin its drift precondition: the live
-        // handler overwrites whatever is there, and so does the apply.
+        // The destination is read to pin its drift precondition and to preserve
+        // its live expiry if the moved source item itself has no TTL.
         let dest_existing = self.kv_resolve_read(did, tid, dest_collection, dest_key, now_ms);
+        let source_expiry =
+            self.kv_resolve_preserved_expiry(did, tid, source_collection, item_key, now_ms);
+        let dest_expire_at_ms = if source_expiry != NO_EXPIRY {
+            source_expiry
+        } else {
+            self.kv_resolve_preserved_expiry(did, tid, dest_collection, dest_key, now_ms)
+        };
 
         let response_payload = response_codec::encode_json_as_msgpack(&serde_json::json!({
             "item_key": String::from_utf8_lossy(item_key),
@@ -209,7 +218,7 @@ impl CoreLoop {
                         key: dest_key,
                         value: dest_data,
                         ttl_ms: 0,
-                        expire_at_ms: 0,
+                        expire_at_ms: dest_expire_at_ms,
                         surrogate,
                         precondition: dest_existing,
                     },

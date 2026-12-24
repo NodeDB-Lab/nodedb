@@ -26,7 +26,7 @@ use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 use nodedb_types::{CollectionKey, QualifiedCollection, RlsWriteCheck, Surrogate};
 
-use super::recon::read_kv_row;
+use super::recon::{read_kv_row, read_kv_ttl_ms};
 use crate::Error;
 use crate::bridge::envelope::ErrorCode;
 use crate::control::cluster::calvin::executor::ollp::error::OllpError;
@@ -102,7 +102,7 @@ pub async fn move_item_across_shards(
         post_set_op: PostSetOp::None,
         txn_id: None,
     };
-    let put_task = |value: Vec<u8>| PhysicalTask {
+    let put_task = |value: Vec<u8>, ttl_ms: u64| PhysicalTask {
         tenant_id: mv.tenant_id,
         vshard_id: dest_vshard,
         database_id: mv.database_id,
@@ -112,7 +112,7 @@ pub async fn move_item_across_shards(
             declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
             key: mv.dest_key.clone(),
             value,
-            ttl_ms: 0,
+            ttl_ms,
             surrogate: mv.surrogate,
             rls_write_check: RlsWriteCheck::pending_injection(),
             returning: None,
@@ -123,7 +123,11 @@ pub async fn move_item_across_shards(
         txn_id: None,
     };
     // The Data Plane takes a sequenced write as one its stage judged.
-    refuse_unjudged_write(state, &put_task(Vec::new()), "TRANSFER_ITEM across shards")?;
+    refuse_unjudged_write(
+        state,
+        &put_task(Vec::new(), 0),
+        "TRANSFER_ITEM across shards",
+    )?;
     let passive_keys = BTreeMap::from([(
         source_vshard.as_u32(),
         vec![EngineKeySet::Kv {
@@ -140,7 +144,7 @@ pub async fn move_item_across_shards(
     let source = &mv;
     // Copy: it captures only references.
     let read_item = move || async move {
-        read_kv_row(
+        let bytes = read_kv_row(
             state,
             source.tenant_id,
             source.database_id,
@@ -148,15 +152,24 @@ pub async fn move_item_across_shards(
             &source.item_key,
         )
         .await?
-        .ok_or(Error::DataPlane(ErrorCode::NotFound))
+        .ok_or(Error::DataPlane(ErrorCode::NotFound))?;
+        let ttl_ms = read_kv_ttl_ms(
+            state,
+            source.tenant_id,
+            source.database_id,
+            &source.source_collection,
+            &source.item_key,
+        )
+        .await?;
+        Ok((bytes, ttl_ms))
     };
 
-    let submit = |item: &Vec<u8>| {
-        let item = item.clone();
+    let submit = |item: &(Vec<u8>, u64)| {
+        let (bytes, ttl_ms) = item.clone();
         let mut delete_task = delete_task.clone();
         let passive_keys = passive_keys.clone();
         let item_row = item_row.clone();
-        let mut put = put_task(item.clone());
+        let mut put = put_task(bytes.clone(), ttl_ms);
         async move {
             admit_move_policies(state, identity, &mut delete_task, &mut put)
                 .await
@@ -178,7 +191,7 @@ pub async fn move_item_across_shards(
             .collect();
             let reads = PassiveReads {
                 keys: passive_keys,
-                expected: BTreeMap::from([(item_row, Some(item))]),
+                expected: BTreeMap::from([(item_row, Some(bytes))]),
             };
             orchestrator
                 .submit_with_retry_via(
@@ -227,7 +240,7 @@ pub async fn move_item_across_shards(
     // reads only the plans' collections and kinds.
     finish_committed(
         state,
-        &[delete_task, put_task(Vec::new())],
+        &[delete_task, put_task(Vec::new(), 0)],
         txn_id,
         &ack_results,
     )

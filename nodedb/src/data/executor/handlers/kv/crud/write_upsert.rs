@@ -28,6 +28,7 @@ impl CoreLoop {
             key,
             value,
             ttl_ms,
+            zero_ttl,
             updates,
             surrogate,
             rls_write_check,
@@ -83,16 +84,20 @@ impl CoreLoop {
 
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
-        if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
-            database_id: did,
-            tenant_id: tid,
-            collection,
-            key,
-            value: &stored_bytes,
-            ttl_ms,
-            now_ms,
-            surrogate,
-        }) {
+        let expiry_rule = crate::engine::kv::KvWriteExpiry::from_op_ttl(ttl_ms, zero_ttl);
+        if let Err(e) = self.kv_engine.put_with_expiry(
+            crate::engine::kv::KvPutParams {
+                database_id: did,
+                tenant_id: tid,
+                collection,
+                key,
+                value: &stored_bytes,
+                ttl_ms,
+                now_ms,
+                surrogate,
+            },
+            expiry_rule,
+        ) {
             return self.response_error(task, e);
         }
         if let Err(response) = self.sync_kv_key_search_or_rollback(task, search_target, key, undo) {

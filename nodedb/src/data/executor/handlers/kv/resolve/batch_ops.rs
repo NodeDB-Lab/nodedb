@@ -14,7 +14,7 @@ use nodedb_physical::physical_plan::{
 };
 use nodedb_types::{DatabaseId, Surrogate};
 
-use super::context::{ResolveResult, ResolvedPut, expiry_from_ttl, put_mutation};
+use super::context::{ResolveResult, ResolvedPut, put_mutation};
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::batch_plan::{merge_batch_verb, plan_kv_batch};
@@ -22,6 +22,10 @@ use crate::data::executor::handlers::kv::batch_put::stored_rows;
 use crate::data::executor::handlers::kv::rls::admit_kv_batch_rows;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
+use crate::engine::kv::{
+    KvEngine, KvWriteExpiry,
+    entry::{EntryMeta, NO_EXPIRY},
+};
 
 /// A `KvOp::BatchPut` to resolve.
 pub(super) struct ResolveKvBatch<'a> {
@@ -169,6 +173,7 @@ impl CoreLoop {
                     rows.iter().filter(|row| !row.updated()).count(),
                 )?,
                 KvBatchIntent::Upsert
+                | KvBatchIntent::UpsertPreserve { .. }
                 | KvBatchIntent::Insert
                 | KvBatchIntent::InsertIfAbsent
                 | KvBatchIntent::UpdateIfPresent => {
@@ -178,15 +183,26 @@ impl CoreLoop {
         };
 
         // One mutation per key. A key the batch writes twice stores its last
-        // row's body (and its last row's TTL), and its precondition is the
-        // body stored before the batch: the apply checks every precondition
-        // before it applies any.
+        // row's body (and composes its TTL sequentially across rows of the
+        // same key), and its precondition is the body stored before the batch:
+        // the apply checks every precondition before it applies any.
         let mut slot_of: HashMap<&[u8], usize> = HashMap::with_capacity(rows.len());
+        let mut latest_expiry: HashMap<&[u8], u64> = HashMap::with_capacity(rows.len());
         let mut mutations: Vec<KvResolvedMutation> = Vec::with_capacity(rows.len());
         for row in &rows {
             let entry_ttl_ms =
                 nodedb_physical::physical_plan::KvOp::batch_entry_ttl_ms(entry_ttls_ms, row.index);
-            let expire_at_ms = expiry_from_ttl(entry_ttl_ms, now_ms);
+            let rule = KvWriteExpiry::from_op_ttl(entry_ttl_ms, intent.zero_ttl_at(row.index));
+            let prior_expiry = match latest_expiry.get(row.key).copied() {
+                Some(prev) => prev,
+                None => self.kv_resolve_preserved_expiry(did, tid, collection, row.key, now_ms),
+            };
+            let prior_meta = (prior_expiry != NO_EXPIRY).then_some(EntryMeta {
+                has_ttl: true,
+                expire_at_ms: prior_expiry,
+            });
+            let expire_at_ms = KvEngine::resolve_write_expiry(prior_meta.as_ref(), now_ms, rule);
+            latest_expiry.insert(row.key, expire_at_ms);
             let surrogate = surrogates.get(row.index).copied().ok_or_else(|| {
                 ErrorCode::RejectedPrevalidation {
                     reason: format!(

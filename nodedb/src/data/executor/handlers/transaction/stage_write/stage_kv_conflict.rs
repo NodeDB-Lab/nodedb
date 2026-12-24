@@ -30,7 +30,7 @@ impl CoreLoop {
         key: &[u8],
         value: &[u8],
         updates: &[(String, UpdateValue)],
-        ttl_ms: u64,
+        (ttl_ms, zero_ttl): (u64, nodedb_physical::physical_plan::KvZeroTtl),
         (rls_write_check, declared): super::stage_kv_atomic::ImageRules<'_>,
     ) -> Response {
         let existing = match self.resolve_kv_current(ctx, key) {
@@ -87,12 +87,8 @@ impl CoreLoop {
         {
             return self.response_error(ctx.task, e);
         }
-        // `ttl_ms` applies unconditionally, on both the insert and the
-        // update branch above -- mirrors `execute_kv_insert_on_conflict_update`,
-        // which passes `ttl_ms` straight into `kv_engine.put(..)` regardless
-        // of whether `existing_bytes` was `None` or `Some`.
         if let Err(e) = self
-            .stage_kv_ttl_side_effect(ctx, ttl_ms)
+            .stage_kv_write_ttl(ctx, key, ttl_ms, zero_ttl)
             .and_then(|()| self.stage_put(ctx, stored_bytes))
         {
             return self.response_error(ctx.task, e);

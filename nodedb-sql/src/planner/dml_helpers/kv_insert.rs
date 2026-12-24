@@ -142,14 +142,18 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
             Some((_, value)) => value.clone(),
             None => SqlValue::Null,
         };
-        let mut row_ttl: u64 = 0;
-        if let Some((_, value)) = row.iter().find(|(name, _)| name == "ttl") {
-            match value {
-                SqlValue::Int(n) if *n > 0 => row_ttl = *n as u64,
-                SqlValue::Float(f) if *f > 0.0 => row_ttl = *f as u64,
-                _ => {}
-            }
-        }
+        let row_ttl: Option<u64> =
+            row.iter()
+                .find(|(name, _)| name == "ttl")
+                .and_then(|(_, value)| match value {
+                    SqlValue::Int(n) if *n > 0 => Some(*n as u64),
+                    SqlValue::Int(_) => Some(0),
+                    SqlValue::Float(f) if f.is_finite() && *f >= 1.0 => Some(*f as u64),
+                    SqlValue::Float(f) if f.is_finite() && *f > 0.0 => Some(1),
+                    SqlValue::Float(f) if f.is_finite() => Some(0),
+                    SqlValue::Float(_) | SqlValue::Null => None,
+                    _ => None,
+                });
         ttl_secs.push(row_ttl);
         let value_cols: Vec<(String, SqlValue)> = row
             .iter()
@@ -434,6 +438,6 @@ mod kv_on_conflict_range_tests {
         let SqlPlan::KvInsert(plan) = &plans[0] else {
             panic!("expected KvInsert");
         };
-        assert_eq!(plan.ttl_secs, vec![60, 0, 0, 120]);
+        assert_eq!(plan.ttl_secs, vec![Some(60), None, Some(0), Some(120)]);
     }
 }

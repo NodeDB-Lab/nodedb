@@ -39,7 +39,7 @@ impl CoreLoop {
         let mut puts = 0usize;
         let mut deletes = 0usize;
 
-        let now_ms = crate::engine::kv::current_ms();
+        let replay_now_ms = crate::engine::kv::current_ms();
 
         // Each record replays in its own KV apply scope, fixed at the
         // system-time ordinal the record carries: the one its live apply
@@ -82,6 +82,7 @@ impl CoreLoop {
             let database_id = record.header.database_id;
             let record_lsn = record.header.lsn;
             let tombstones = &tombstones.for_database(database_id);
+            let now_ms = kv_replay_record_now_ms(record, replay_now_ms);
 
             crate::fail_point!(self.fail_scope, "replay::kv_mid_pass");
             record_scope = Some(self.kv_engine.open_write_scope(record.system_ordinal()));
@@ -419,4 +420,20 @@ impl CoreLoop {
             );
         }
     }
+}
+
+/// The wall-clock millisecond a KV WAL record's write ran at.
+///
+/// Production writes stamp `record.header.system_ordinal` before WAL append
+/// (and replicate it across Raft). Judging expiry at that instant during
+/// replay ensures a TTL that ended between the write and recovery does not
+/// hide a row that was live when a delta record (`kv_transfer`,
+/// `kv_transfer_item`, `kv_field_set`, `kv_insert_on_conflict_update`,
+/// `kv_cas`, `kv_incr_float`, `kv_getset`, `kv_incr`) originally ran.
+/// Records without a `system_ordinal` fall back to `replay_now_ms`.
+fn kv_replay_record_now_ms(record: &nodedb_wal::WalRecord, replay_now_ms: u64) -> u64 {
+    record
+        .system_ordinal()
+        .and_then(|ordinal| u64::try_from(nodedb_types::ordinal_to_ms(ordinal)).ok())
+        .unwrap_or(replay_now_ms)
 }

@@ -30,20 +30,20 @@ impl CoreLoop {
         self.kv_engine.get(did, tid, collection, key, now_ms)
     }
 
-    /// The absolute expiry instant `key` currently carries, or `0` for none.
-    /// `atomic_put` preserves an existing TTL where `KvEngine::put` clears
-    /// it, so a resolved `Put` must read it here, not infer from `ttl_ms == 0`.
+    /// The live absolute expiry instant `key` carries at `now_ms`, or `0` when
+    /// the key is absent, persistent, or already expired at `now_ms`.
+    /// Delegates to [`crate::engine::kv::KvEngine::live_expiry_at`] so every
+    /// resolved write shares the engine's single write-expiry rule.
     pub(super) fn kv_resolve_preserved_expiry(
         &self,
         did: u64,
         tid: u64,
         collection: &str,
         key: &[u8],
+        now_ms: u64,
     ) -> u64 {
-        match self.kv_engine.get_ttl_meta(did, tid, collection, key) {
-            Some(meta) if meta.has_ttl => meta.expire_at_ms,
-            _ => 0,
-        }
+        self.kv_engine
+            .live_expiry_at(did, tid, collection, key, now_ms)
     }
 }
 

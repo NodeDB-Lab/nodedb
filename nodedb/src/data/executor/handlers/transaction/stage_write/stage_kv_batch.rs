@@ -97,10 +97,11 @@ impl CoreLoop {
         for row in &rows {
             let planner_surrogate = surrogates.get(row.index).copied();
             let entry_ttl_ms = KvOp::batch_entry_ttl_ms(entry_ttls_ms, row.index);
+            let zero_ttl = intent.zero_ttl_at(row.index);
             let staged = self
                 .kv_stage_ctx_resolved(task, tid, txn_id, collection, row.key, planner_surrogate)
                 .and_then(|ctx| {
-                    self.stage_kv_ttl_side_effect(&ctx, entry_ttl_ms)?;
+                    self.stage_kv_write_ttl(&ctx, row.key, entry_ttl_ms, zero_ttl)?;
                     self.stage_put(&ctx, row.stored.to_vec())
                 });
             if let Err(e) = staged {
@@ -114,6 +115,7 @@ impl CoreLoop {
             KvBatchIntent::UpdateIfPresent => self.response_affected(task, rows.len() as u64),
             KvBatchIntent::Put
             | KvBatchIntent::Upsert
+            | KvBatchIntent::UpsertPreserve { .. }
             | KvBatchIntent::Insert
             | KvBatchIntent::InsertIfAbsent => {
                 match response_codec::encode_count("inserted", rows.len()) {

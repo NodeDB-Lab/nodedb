@@ -14,7 +14,7 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::KvBatchPutParams;
+use crate::engine::kv::{KvBatchPutParams, KvWriteExpiry};
 
 /// Parameters for [`CoreLoop::execute_kv_batch_put`].
 ///
@@ -133,17 +133,27 @@ impl CoreLoop {
                 written_ttls.as_slice(),
             )
         };
+        let expiry_rules: Vec<KvWriteExpiry> = rows
+            .iter()
+            .map(|row| {
+                let ttl_ms = KvOp::batch_entry_ttl_ms(entry_ttls_ms, row.index);
+                KvWriteExpiry::from_op_ttl(ttl_ms, intent.zero_ttl_at(row.index))
+            })
+            .collect();
         let search_target = KvSearchTarget::new(did, tid, collection);
         let mut undo = self.begin_kv_batch_search_undo(search_target, write_entries);
-        let new_count = match self.kv_engine.batch_put(KvBatchPutParams {
-            database_id: did,
-            tenant_id: tid,
-            collection,
-            entries: write_entries,
-            entry_ttls_ms: write_ttls,
-            now_ms,
-            surrogates: write_surrogates,
-        }) {
+        let new_count = match self.kv_engine.batch_put_with_expiry(
+            KvBatchPutParams {
+                database_id: did,
+                tenant_id: tid,
+                collection,
+                entries: write_entries,
+                entry_ttls_ms: write_ttls,
+                now_ms,
+                surrogates: write_surrogates,
+            },
+            &expiry_rules,
+        ) {
             Ok(count) => count,
             Err(e) => return self.response_error(task, e),
         };
@@ -207,6 +217,7 @@ impl CoreLoop {
             },
             // One count per row written, as one point op per row reports.
             KvBatchIntent::Upsert
+            | KvBatchIntent::UpsertPreserve { .. }
             | KvBatchIntent::Insert
             | KvBatchIntent::InsertIfAbsent
             | KvBatchIntent::UpdateIfPresent => self.response_affected(task, rows.len() as u64),

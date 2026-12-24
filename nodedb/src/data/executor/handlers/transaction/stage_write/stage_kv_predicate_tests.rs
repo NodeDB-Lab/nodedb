@@ -290,7 +290,7 @@ fn predicate_dml_at_the_snapshot_ignores_a_later_commit_and_sees_staged_rows() {
 }
 
 #[test]
-fn predicate_update_and_delete_clear_prior_staged_ttls_and_respect_rollback() {
+fn predicate_update_preserves_and_delete_clears_prior_staged_ttls_and_respects_rollback() {
     use crate::data::executor::handlers::transaction::overlay::StagedTtl;
     use nodedb_physical::physical_plan::{KvOp, UpdateValue};
     use nodedb_types::QualifiedCollection;
@@ -335,6 +335,15 @@ fn predicate_update_and_delete_clear_prior_staged_ttls_and_respect_rollback() {
     });
     assert_eq!(upd_resp.status, Status::Ok);
     assert_eq!(count_field(&upd_resp, "affected"), 1);
+    assert_eq!(
+        core.txn_overlays
+            .get(&txn_id)
+            .unwrap()
+            .get_ttl_by_doc_id(&coll_key(), &kv_row_identity(b"b"))
+            .unwrap(),
+        Some(StagedTtl::ExpireAt(1_050_000)),
+        "predicate update must preserve prior staged ExpireAt on matched row"
+    );
 
     let del_resp = core.stage_kv_predicate_delete(StageKvPredicateDeleteParams {
         task: &task,

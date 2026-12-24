@@ -241,7 +241,7 @@ impl CoreLoop {
         {
             return self.response_error(ctx.task, e);
         }
-        if let Err(e) = self.stage_put_clearing_ttl(ctx, computed.new_value) {
+        if let Err(e) = self.stage_put_preserving_ttl(ctx, key, computed.new_value) {
             return self.response_error(ctx.task, e);
         }
         match response_codec::encode_json_as_msgpack(&serde_json::json!({
@@ -352,10 +352,11 @@ impl CoreLoop {
             }
         }
 
-        if let Err(e) = self.stage_put_clearing_ttl(&source_ctx, computed.new_source) {
+        if let Err(e) = self.stage_put_preserving_ttl(&source_ctx, source_key, computed.new_source)
+        {
             return self.response_error(task, e);
         }
-        if let Err(e) = self.stage_put_clearing_ttl(&dest_ctx, computed.new_dest) {
+        if let Err(e) = self.stage_put_preserving_ttl(&dest_ctx, dest_key, computed.new_dest) {
             return self.response_error(task, e);
         }
 
@@ -464,11 +465,16 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
+        let source_expiry = match self.stage_kv_live_expiry(&source_ctx, item_key) {
+            Ok(expiry) => expiry,
+            Err(e) => return self.response_error(task, e),
+        };
         if let Err(e) = self.stage_tombstone_clearing_ttl(&source_ctx) {
             return self.response_error(task, e);
         }
-
-        if let Err(e) = self.stage_put_clearing_ttl(&dest_ctx, dest_bytes) {
+        if let Err(e) =
+            self.stage_put_with_carried_expiry(&dest_ctx, dest_key, source_expiry, dest_bytes)
+        {
             return self.response_error(task, e);
         }
 
