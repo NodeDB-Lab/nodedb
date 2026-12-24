@@ -75,9 +75,16 @@ pub async fn create_synonym_group(
     let guard = CreateGuard::new("synonym group", name, {
         let name = name.to_string();
         move |state| {
-            Ok(state
-                .synonym_registry
-                .exists(database_id_u64, tenant_id_u64, &name))
+            Ok(crate::control::catalog_overlay::exists_in_block(
+                &crate::control::catalog_entry::incarnation::RowKey::SynonymGroup(
+                    database_id_u64,
+                    tenant_id_u64,
+                    &name,
+                ),
+                state
+                    .synonym_registry
+                    .exists(database_id_u64, tenant_id_u64, &name),
+            ))
         }
     });
     let created = propose_if_free(state, entry, guard).await?;
