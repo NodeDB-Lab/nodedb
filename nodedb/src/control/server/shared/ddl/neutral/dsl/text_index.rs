@@ -20,7 +20,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::index_create::{IndexCreate, propose_new_index};
+use super::super::index_create::{IndexCreate, KindCheck, propose_new_index};
 use super::options::{
     ColumnMode, HeaderSpec, IndexStatement, NameMode, OptionSpec, parse_index_statement,
 };
@@ -194,7 +194,7 @@ async fn create_text_index(
         record,
         &identity.username,
         Vec::new(),
-        || {
+        KindCheck::AtStatement(Box::new(|| {
             let records = catalog
                 .list_index_records_for_collection(
                     database_id.as_u64(),
@@ -213,7 +213,7 @@ async fn create_text_index(
                 Some(conflict) => Err(ddl_err("0A000", format!("{command}: {conflict}"))),
                 None => Ok(false),
             }
-        },
+        })),
         command,
     )
     .await?;

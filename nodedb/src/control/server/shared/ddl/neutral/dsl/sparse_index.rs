@@ -11,7 +11,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::index_create::{IndexCreate, propose_new_index};
+use super::super::index_create::{IndexCreate, KindCheck, propose_new_index};
 use super::options::{ColumnMode, HeaderSpec, IndexStatement, NameMode, parse_index_statement};
 use super::support::ddl_err;
 
@@ -94,7 +94,7 @@ pub async fn create_sparse_index(
         index_record_entry(&registration),
         &identity.username,
         Vec::new(),
-        || Ok(false),
+        KindCheck::None,
         CONTEXT,
     )
     .await?

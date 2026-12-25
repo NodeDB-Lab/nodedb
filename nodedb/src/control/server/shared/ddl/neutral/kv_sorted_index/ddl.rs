@@ -24,7 +24,7 @@ use super::super::super::index_registry::{
     IndexRegistration, index_name_holder, index_record_entry, propose_delete_index_record,
 };
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::index_create::{IndexCreate, propose_new_index};
+use super::super::index_create::{IndexCreate, KindCheck, propose_new_index};
 use super::super::refuse_gate::RefusingReadGate;
 use super::dispatch::{SortedIndexTarget, drop_in_engine, register_in_engine};
 use super::gate::owning_collection;
@@ -215,7 +215,7 @@ pub async fn create_sorted_index(
         index_record_entry(&registration),
         &identity.username,
         Vec::new(),
-        || Ok(false),
+        KindCheck::None,
         "CREATE SORTED INDEX",
     )
     .await?

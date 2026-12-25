@@ -27,6 +27,7 @@ use crate::control::server::shared::ddl::index_registry::{
     IndexRegistration, index_name_holder, index_record_entry,
 };
 use crate::control::server::shared::ddl::owner::owner_entry;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::{DeferredDdlEffect, SecondaryIndexBuild};
 use crate::control::state::SharedState;
@@ -106,6 +107,37 @@ fn existing_index_ok(
         ));
     }
     Ok(create_index_ok())
+}
+
+/// A COMMIT check that `collection`'s committed record is still the one this
+/// statement read.
+fn unchanged_collection_guard(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    collection: &str,
+) -> Result<CreateGuard, DdlError> {
+    let name = collection.to_string();
+    let version = move |state: &SharedState| {
+        state
+            .credentials
+            .catalog()
+            .get_collection(database_id, tenant_id.as_u64(), &name)
+            .map(|record| record.map(|record| record.descriptor_version))
+            .map_err(|e| DdlError::from_error(&e))
+    };
+    let seen = ddl_buffer::without_overlay(|| version(state))?;
+    CreateGuard::new("collection", collection, move |state| {
+        Ok(version(state)? != seen)
+    })
+    .refusing_with(
+        "40001",
+        format!(
+            "collection '{collection}' changed after CREATE INDEX in this transaction; \
+             retry the transaction"
+        ),
+    )
+    .observe_committed(state)
 }
 
 /// CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON <collection> (<field>) [WHERE condition]
@@ -307,6 +339,30 @@ pub async fn create_index(
         &index_owner,
     ));
 
+    // The entry below holds the whole collection record. Inside a transaction
+    // COMMIT refuses it when another commit changed the record meanwhile.
+    let guard = if ddl_buffer::is_active() {
+        Some(unchanged_collection_guard(
+            state,
+            database_id,
+            tenant_id,
+            collection,
+        )?)
+    } else {
+        None
+    };
+
+    // Another block can commit the same name on another collection meanwhile.
+    let name_guard = if ddl_buffer::is_active() {
+        let name = index_name.clone();
+        let guard = CreateGuard::new("index", index_name.clone(), move |state| {
+            Ok(index_name_holder(state, database_id, tenant_id, &name, "CREATE INDEX")?.is_some())
+        });
+        Some(guard.observe_committed(state)?)
+    } else {
+        None
+    };
+
     let phase1 = propose_catalog_batch_async(state, |catalog| {
         let Some(mut current) = catalog
             .get_collection(database_id, tenant_id.as_u64(), collection)?
@@ -346,6 +402,16 @@ pub async fn create_index(
     })
     .await
     .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+
+    if phase1.outcome == BatchOutcome::Buffered {
+        // The batch holds the collection record first, then the index record.
+        if let Some(guard) = guard {
+            ddl_buffer::attach_create_guard(phase1.entries.len(), guard);
+        }
+        if let Some(guard) = name_guard {
+            ddl_buffer::attach_create_guard(phase1.entries.len() - 1, guard);
+        }
+    }
 
     if phase1.outcome == BatchOutcome::Empty {
         let current = catalog

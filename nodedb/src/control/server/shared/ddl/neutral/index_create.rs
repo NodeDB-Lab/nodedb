@@ -14,6 +14,18 @@ use crate::control::state::SharedState;
 use super::super::result::DdlError;
 use super::create_propose::{Created, propose_all_if_free};
 
+type OnceCheck<'a> = Box<dyn FnOnce() -> Result<bool, DdlError> + Send + 'a>;
+type RepeatCheck = Box<dyn Fn(&SharedState) -> Result<bool, DdlError> + Send + Sync>;
+
+/// The check an index kind adds to the name check.
+pub(super) enum KindCheck<'a> {
+    None,
+    /// Runs at the statement only.
+    AtStatement(OnceCheck<'a>),
+    /// Runs at the statement, and again at COMMIT inside a transaction.
+    AlsoAtCommit(RepeatCheck),
+}
+
 /// What [`propose_new_index`] did.
 #[derive(Debug)]
 pub(super) enum IndexCreate {
@@ -29,20 +41,22 @@ pub(super) enum IndexCreate {
 /// Propose `record`, the index record `registration` declares, with its
 /// owner and the `extra` entries, as one batch.
 ///
-/// The name check and `blocked` run under the DDL preparation lock, so two
+/// The name check and `check` run under the DDL preparation lock, so two
 /// creates that both passed the early check cannot both commit.
-pub(super) async fn propose_new_index<F>(
+pub(super) async fn propose_new_index(
     state: &SharedState,
     registration: &IndexRegistration<'_>,
     record: CatalogEntry,
     owner: &str,
     extra: Vec<CatalogEntry>,
-    blocked: F,
+    check: KindCheck<'_>,
     command: &str,
-) -> Result<IndexCreate, DdlError>
-where
-    F: FnOnce() -> Result<bool, DdlError>,
-{
+) -> Result<IndexCreate, DdlError> {
+    let (at_statement, at_commit) = match check {
+        KindCheck::None => (None, None),
+        KindCheck::AtStatement(check) => (Some(check), None),
+        KindCheck::AlsoAtCommit(check) => (None, Some(check)),
+    };
     let mut entries = extra;
     entries.push(record);
     entries.push(owner_entry(
@@ -56,10 +70,21 @@ where
         let (database_id, tenant_id) = (registration.database_id, registration.tenant_id);
         let (name, command) = (registration.name.to_string(), command.to_string());
         move |state| {
-            Ok(index_name_holder(state, database_id, tenant_id, &name, &command)?.is_some())
+            let named = index_name_holder(state, database_id, tenant_id, &name, &command)?;
+            Ok(named.is_some() || at_commit.as_ref().map_or(Ok(false), |check| check(state))?)
         }
-    });
-    let created = propose_all_if_free(state, entries, guard, blocked).await?;
+    })
+    .refusing_with(
+        "42710",
+        format!(
+            "index \"{}\" conflicts with an index another transaction committed",
+            registration.name
+        ),
+    );
+    let created = propose_all_if_free(state, entries, guard, || {
+        at_statement.map_or(Ok(false), |check| check())
+    })
+    .await?;
     if created != Created::Taken {
         return Ok(IndexCreate::Created);
     }
