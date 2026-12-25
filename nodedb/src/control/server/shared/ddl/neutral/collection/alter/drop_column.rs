@@ -19,7 +19,7 @@ use super::column_dependents::{
     ColumnChange, ColumnOperation, owned_sequence_drop_entries, refuse_if_column_has_dependents,
 };
 use super::strict_schema::{
-    load_strict_collection, persist_schema_change_with, remove_field, write_schema_back,
+    load_strict_collection, remove_field, rewrite_schema, stored_strict_schema, write_schema_back,
 };
 use super::support::{err, status};
 use super::vector_model::vector_model_drop_entries;
@@ -34,60 +34,64 @@ pub(super) async fn alter_collection_drop_column(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id;
 
-    let (coll, mut schema) =
+    let (seen, _) =
         load_strict_collection(state, database_id, tenant_id.as_u64(), name, "DROP COLUMN")?;
 
-    let idx = schema
-        .columns
-        .iter()
-        .position(|c| c.name.eq_ignore_ascii_case(column_name))
-        .ok_or_else(|| {
-            err(
-                "42703",
-                format!("column '{column_name}' does not exist on '{name}'"),
-            )
-        })?;
+    rewrite_schema(state, &seen, |coll| {
+        let mut schema = stored_strict_schema(&coll)?;
+        let idx = schema
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(column_name))
+            .ok_or_else(|| {
+                err(
+                    "42703",
+                    format!("column '{column_name}' does not exist on '{name}'"),
+                )
+            })?;
 
-    if schema.columns[idx].primary_key {
-        return Err(err(
-            "42601",
-            format!("cannot drop primary key column '{column_name}'"),
-        ));
-    }
+        if schema.columns[idx].primary_key {
+            return Err(err(
+                "42601",
+                format!("cannot drop primary key column '{column_name}'"),
+            ));
+        }
 
-    let change = ColumnChange {
-        database_id,
-        tenant_id: tenant_id.as_u64(),
-        coll: &coll,
-        schema: &schema,
-        column: column_name,
-        operation: ColumnOperation::Drop,
-    };
-    refuse_if_column_has_dependents(state, &change)?;
-    // A `SERIAL` column takes its sequence with it.
-    let sequence_drops = owned_sequence_drop_entries(state, &change)?;
+        let change = ColumnChange {
+            database_id,
+            tenant_id: tenant_id.as_u64(),
+            coll: &coll,
+            schema: &schema,
+            column: column_name,
+            operation: ColumnOperation::Drop,
+        };
+        refuse_if_column_has_dependents(state, &change)?;
+        // A `SERIAL` column takes its sequence with it.
+        let sequence_drops = owned_sequence_drop_entries(state, &change)?;
 
-    let dropped_def = schema.columns.remove(idx);
-    let new_version = schema.version.saturating_add(1);
-    schema
-        .dropped_columns
-        .push(nodedb_types::columnar::DroppedColumn {
-            def: dropped_def,
-            position: idx,
-            dropped_at_version: new_version,
-        });
-    schema.version = new_version;
+        let dropped_def = schema.columns.remove(idx);
+        let new_version = schema.version.saturating_add(1);
+        schema
+            .dropped_columns
+            .push(nodedb_types::columnar::DroppedColumn {
+                def: dropped_def,
+                position: idx,
+                dropped_at_version: new_version,
+            });
+        schema.version = new_version;
 
-    let mut updated = coll;
-    write_schema_back(&mut updated, schema)?;
-    remove_field(&mut updated, column_name);
-    // The embedding-model row is keyed by column name and outlives the column
-    // otherwise. A re-added column then inherits the old dimensions and
-    // `strict_dimensions`.
-    let mut companions =
-        vector_model_drop_entries(state, database_id, tenant_id.as_u64(), name, column_name)?;
-    companions.extend(sequence_drops);
-    persist_schema_change_with(state, &updated, companions).await?;
+        let mut updated = coll;
+        write_schema_back(&mut updated, schema)?;
+        remove_field(&mut updated, column_name);
+        // The embedding-model row is keyed by column name and outlives the column
+        // otherwise. A re-added column then inherits the old dimensions and
+        // `strict_dimensions`.
+        let mut companions =
+            vector_model_drop_entries(state, database_id, tenant_id.as_u64(), name, column_name)?;
+        companions.extend(sequence_drops);
+        Ok((updated, companions))
+    })
+    .await?;
 
     state.audit_record(
         AuditEvent::AdminAction,
