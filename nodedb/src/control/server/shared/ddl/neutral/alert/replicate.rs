@@ -8,7 +8,6 @@
 
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::state::SharedState;
-use crate::event::alert::types::AlertDef;
 
 use super::super::super::result::DdlError;
 use super::super::replicate::propose_and_apply_async;
