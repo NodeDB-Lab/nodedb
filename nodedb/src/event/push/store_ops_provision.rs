@@ -4,10 +4,10 @@
 //! default RLS policies via the metadata Raft proposer, cached per `SharedState`.
 
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::{propose_catalog_batch_async, propose_catalog_entry_async};
 use crate::control::planner::sql_plan_convert::convert::db_qualified;
 use crate::control::security::catalog::{
-    IndexBuildState, StoredCollection, StoredIndex, StoredRlsPolicy,
+    IndexBuildState, StoredCollection, StoredIndex, StoredRlsPolicy, SystemCatalog,
 };
 use crate::control::security::deny::DenyMode;
 use crate::control::security::predicate::{CompareOp, PolicyMode, PredicateValue, RlsPredicate};
@@ -43,6 +43,25 @@ fn collection_indexes(name: &str) -> Vec<StoredIndex> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Propose `entry` unless `exists` finds its row under the DDL preparation
+/// lock. Two nodes can provision one scope at once, and the entry replaces
+/// the row it finds.
+async fn put_if_missing(
+    state: &SharedState,
+    entry: CatalogEntry,
+    exists: impl FnOnce(&SystemCatalog) -> crate::Result<bool>,
+) -> crate::Result<()> {
+    propose_catalog_batch_async(state, |catalog| {
+        Ok(if exists(catalog)? {
+            Vec::new()
+        } else {
+            vec![entry]
+        })
+    })
+    .await?;
+    Ok(())
 }
 
 async fn attach_default_rls_policies(
@@ -99,7 +118,12 @@ async fn attach_default_rls_policies(
         };
         let stored = StoredRlsPolicy::from_runtime(&policy, database_id, predicate_text)?;
         let entry = CatalogEntry::PutRlsPolicy(Box::new(stored));
-        propose_catalog_entry_async(state, &entry).await?;
+        put_if_missing(state, entry, |_| {
+            Ok(state
+                .rls
+                .policy_exists(tid, &policy.collection, policy_name))
+        })
+        .await?;
     }
     Ok(())
 }
@@ -176,7 +200,12 @@ pub async fn ensure_push_outbox_stream(
             modification_hlc: nodedb_types::Hlc::ZERO,
         };
         let entry = CatalogEntry::PutChangeStream(Box::new(def));
-        propose_catalog_entry_async(state, &entry).await?;
+        put_if_missing(state, entry, |catalog| {
+            Ok(catalog
+                .get_change_stream(database_id, tid, PUSH_OUTBOX_STREAM)?
+                .is_some())
+        })
+        .await?;
     }
     let group_name = format!("_push:{tid}");
     if state
@@ -198,3 +227,7 @@ pub async fn ensure_push_outbox_stream(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "store_ops_provision_tests.rs"]
+mod tests;
