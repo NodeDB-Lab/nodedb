@@ -136,3 +136,16 @@ fn two_users_in_same_org_do_not_leak_into_each_other() {
     // user_2's membership is untouched.
     assert_eq!(store.orgs_for_user("user_2"), vec!["acme"]);
 }
+
+/// A second create leaves the stored org as the operator set it.
+#[test]
+fn creating_an_existing_org_changes_nothing() {
+    let store = OrgStore::new();
+    assert!(store.create_org("acme", "Acme", 2).unwrap());
+    store.set_status("acme", "suspended").unwrap();
+    assert!(!store.create_org("acme", "Other", 3).unwrap());
+    let org = store.get("acme").unwrap();
+    assert_eq!(org.status, "suspended");
+    assert_eq!(org.tenant_id, 2);
+    assert_eq!(org.name, "Acme");
+}
