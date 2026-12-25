@@ -192,9 +192,7 @@ impl EdgeStore {
                 }
             }
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit node label versions", e))?;
+        self.commit_txn(write_txn, "commit node label versions")?;
         Ok(LabelVersionsPut {
             replaced,
             mark_before,
@@ -222,9 +220,7 @@ impl EdgeStore {
                     .map_err(|e| redb_err("write node label lsn", e))?;
             }
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit node label lsn", e))
+        self.commit_txn(write_txn, "commit node label lsn")
     }
 
     /// The ordinal of `node`'s newest label version, `None` when it has none.
@@ -316,9 +312,7 @@ impl EdgeStore {
                 .remove((db.as_u64(), tid.as_u64(), key.as_str()))
                 .map_err(|e| redb_err("remove node label version", e))?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit node label version removal", e))
+        self.commit_txn(write_txn, "commit node label version removal")
     }
 
     /// Every node of `(db, tid)` whose newest label version at or below

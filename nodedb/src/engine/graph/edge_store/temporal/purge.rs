@@ -109,9 +109,7 @@ impl EdgeStore {
             }
         }
         delta.apply(&write_txn, EDGE_COUNTER)?;
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit purge", e))?;
+        self.commit_txn(write_txn, "commit purge")?;
         Ok(EdgePurgeCount {
             versions: victims.len(),
             cuts: cuts.len(),

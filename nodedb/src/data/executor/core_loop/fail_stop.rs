@@ -176,6 +176,18 @@ impl CoreLoop {
         })
     }
 
+    /// Stop the core when a graph edge commit left its outcome unknown.
+    /// Returns whether one did.
+    pub(in crate::data::executor) fn stop_on_edge_commit_fault(&mut self) -> bool {
+        let Some(detail) = self.edge_store.commit_fault() else {
+            return false;
+        };
+        let detail = format!("edge commit outcome is unknown: {detail}");
+        self.seal_journalled();
+        self.fail_stop_core(FailStopCause::WriteSetUnpersisted, &detail);
+        true
+    }
+
     /// Fail-stop the core when `response` reports a failed rollback.
     pub(in crate::data::executor) fn fail_stop_on_rollback_failure(&mut self, response: &Response) {
         if let Some(code) = response.error_code.as_deref() {

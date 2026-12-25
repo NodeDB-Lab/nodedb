@@ -115,9 +115,7 @@ impl EdgeStore {
         if !install.flips.is_empty() {
             install.prior_summary = mark_summary_for_scan(&write_txn, d, t, collection)?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit edge cut", e))?;
+        self.commit_txn(write_txn, "commit edge cut")?;
         Ok(install)
     }
 
@@ -155,9 +153,7 @@ impl EdgeStore {
                     .map_err(|e| redb_err("restore graph summary", e))?;
             }
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit edge cut removal", e))
+        self.commit_txn(write_txn, "commit edge cut removal")
     }
 }
 

@@ -214,7 +214,7 @@ impl EdgeStore {
             )?;
         }
         delta.apply(&write_txn, EDGE_COUNTER)?;
-        write_txn.commit().map_err(|e| redb_err("commit edge", e))?;
+        self.commit_txn(write_txn, "commit edge")?;
         Ok(())
     }
 
@@ -241,9 +241,7 @@ impl EdgeStore {
             cuts.insert((db, tid.as_u64(), key.as_str()), ())
                 .map_err(|e| redb_err("insert edge cut", e))?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit edge cut", e))
+        self.commit_txn(write_txn, "commit edge cut")
     }
 
     /// Insert a raw applied ordinal for the version under `composite_key`
@@ -278,9 +276,7 @@ impl EdgeStore {
             )?;
         }
         delta.apply(&write_txn, EDGE_COUNTER)?;
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit edge applied ordinal", e))
+        self.commit_txn(write_txn, "commit edge applied ordinal")
     }
 
     /// Get a simple edge's (`edge_id = ""`) current-state properties. `None` if no live version.

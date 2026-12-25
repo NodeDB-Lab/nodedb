@@ -110,7 +110,7 @@ impl EdgeStore {
                 .remove((db.as_u64(), tid.as_u64(), collection, node))
                 .map_err(|e| redb_err("remove node surrogate", e))?;
         }
-        write_txn.commit().map_err(|e| redb_err("commit", e))?;
+        self.commit_txn(write_txn, "commit")?;
         Ok(())
     }
 
@@ -139,7 +139,7 @@ impl EdgeStore {
                 .insert((db.as_u64(), tid.as_u64(), collection, node), raw)
                 .map_err(|e| redb_err("insert node surrogate", e))?;
         }
-        write_txn.commit().map_err(|e| redb_err("commit", e))?;
+        self.commit_txn(write_txn, "commit")?;
         Ok(())
     }
 }

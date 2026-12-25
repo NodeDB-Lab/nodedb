@@ -122,9 +122,7 @@ impl EdgeStore {
                 removed += 1;
             }
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit homed node label purge", e))?;
+        self.commit_txn(write_txn, "commit homed node label purge")?;
         Ok(removed)
     }
 
@@ -175,9 +173,7 @@ impl EdgeStore {
             )?;
         }
         delta.apply(&write_txn, EDGE_COUNTER)?;
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit edge purge by home", e))?;
+        self.commit_txn(write_txn, "commit edge purge by home")?;
         Ok(removed)
     }
 
@@ -243,9 +239,7 @@ impl EdgeStore {
             drain_range(&mut stats, range, "tenant graph stats purge")?;
         }
         delta.apply(&write_txn, EDGE_COUNTER)?;
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit tenant edge purge by home", e))?;
+        self.commit_txn(write_txn, "commit tenant edge purge by home")?;
         Ok(removed)
     }
 
@@ -282,9 +276,7 @@ impl EdgeStore {
                 removed += 1;
             }
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit tenant node label purge by home", e))?;
+        self.commit_txn(write_txn, "commit tenant node label purge by home")?;
         Ok(removed)
     }
 
@@ -380,9 +372,7 @@ impl EdgeStore {
         };
         retire_edge_bytes(&write_txn, dropped)?;
 
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit collection purge", e))?;
+        self.commit_txn(write_txn, "commit collection purge")?;
         Ok(removed)
     }
 }

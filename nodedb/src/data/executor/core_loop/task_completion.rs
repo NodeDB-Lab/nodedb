@@ -69,6 +69,14 @@ impl CoreLoop {
             !is_park_placeholder(&resp),
             "a parked install's placeholder response reached its task's end"
         );
+        // An edge commit with an unknown outcome stops the core before the
+        // journal ends, so nothing of the task is stored after it.
+        if self.stop_on_edge_commit_fault() && resp.status == Status::Ok {
+            resp.status = Status::Error;
+            resp.error_code = Some(Box::new(ErrorCode::Internal {
+                detail: "a graph edge commit has an unknown outcome".into(),
+            }));
+        }
         // Every engine's next checkpoint, flush or manifest stamps what
         // this core applied, so a record applied here is noted whichever
         // engine applied it. A refused record carries a durable abort
