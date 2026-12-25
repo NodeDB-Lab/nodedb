@@ -105,6 +105,16 @@ impl SpatialHistory {
         self.ended.len()
     }
 
+    /// The newest end ordinal of an ended entry `id` with `bbox`. Scans the
+    /// history: only an undo asks.
+    pub(crate) fn newest_end(&self, id: EntryId, bbox: &BoundingBox) -> Option<i64> {
+        self.ended
+            .values()
+            .filter(|entry| entry.entry_id == id && entry.bbox == *bbox)
+            .map(|entry| entry.sys_to)
+            .max()
+    }
+
     /// Record that live entry `id` starts at `sys_from`.
     pub(crate) fn record_live(&mut self, id: EntryId, sys_from: i64) {
         if sys_from == UNVERSIONED {
