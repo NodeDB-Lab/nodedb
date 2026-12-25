@@ -15,8 +15,9 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
-use super::create::{emit_function_put, function_exists, function_taken, propose_function};
+use super::create::{emit_function_put, propose_function};
 use super::parse::parse_function_header;
+use super::replace::{FunctionKind, FunctionName, check_create};
 
 /// Handle `CREATE [OR REPLACE] FUNCTION ... LANGUAGE WASM AS '<base64>'`
 pub async fn create_wasm_function(
@@ -30,9 +31,18 @@ pub async fn create_wasm_function(
     let parsed = parse_wasm_create(sql)?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    if !parsed.or_replace && function_exists(state, database_id, tenant_id, &parsed.name)? {
-        return Err(function_taken(&parsed.name));
-    }
+    let catalog = state.credentials.catalog();
+
+    check_create(
+        catalog,
+        FunctionName {
+            database_id,
+            tenant_id,
+            name: &parsed.name,
+        },
+        FunctionKind::WasmScalar,
+        parsed.or_replace,
+    )?;
 
     // Decode base64 binary.
     use base64::Engine;

@@ -13,6 +13,7 @@ use crate::control::state::SharedState;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
 use super::parse::validate_identifier;
+use super::replace::{FunctionName, refuse_dependents};
 
 /// Handle `DROP FUNCTION [IF EXISTS] <name>`
 ///
@@ -49,22 +50,15 @@ pub async fn drop_function(
     }
 
     // Check dependencies: block DROP if other objects depend on this function.
-    let dependents = catalog
-        .find_dependents(database_id, tenant_id, "function", &name)
-        .map_err(|e| DdlError::from_error_in_context("dependency check", &e))?;
-    if !dependents.is_empty() {
-        let dep_list: Vec<String> = dependents
-            .iter()
-            .map(|(t, n)| format!("{t} '{n}'"))
-            .collect();
-        return Err(DdlError::new(
-            "2BP01",
-            format!(
-                "cannot drop function '{name}': depended on by {}",
-                dep_list.join(", ")
-            ),
-        ));
-    }
+    refuse_dependents(
+        catalog,
+        FunctionName {
+            database_id,
+            tenant_id,
+            name: &name,
+        },
+        "drop",
+    )?;
 
     // Delete function definition (including its dependencies) + ownership.
     // Replicate the deletion through the metadata raft group;
