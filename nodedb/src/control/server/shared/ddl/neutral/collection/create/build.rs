@@ -24,7 +24,6 @@ use crate::control::propose_outcome::ProposeOutcome;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::ddl::catalog::propose_batch_and_apply_async;
 use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
@@ -38,6 +37,7 @@ use super::engine_option::validate_engine_name;
 use super::request::CreateCollectionRequest;
 
 use super::super::super::create_propose::{Created, propose_all_if_free};
+use super::super::super::relation_taken::{RelationKind, held_by_another_kind};
 use super::build_columns::refuse_unsupported_composite_key;
 pub(in crate::control::server::shared::ddl::neutral::collection) use super::build_columns::schemaless_generated_fields;
 use super::build_flags::{
@@ -138,43 +138,16 @@ pub async fn build_and_persist(
 
     let tenant_id = identity.tenant_id;
 
-    // A materialized-view definition durably owns its same-name target even if
-    // a crash occurred between definition and target registration.
+    // Collections, views, aggregates and arrays share one relation namespace.
     let catalog = state.credentials.catalog();
-    if catalog
-        .get_materialized_view(database_id.as_u64(), tenant_id.as_u64(), name)
-        .map_err(|error| DdlError::from_error(&error))?
-        .is_some()
-    {
-        return Err(err(
-            "42P07",
-            format!("materialized view '{name}' already owns this collection name"),
-        ));
-    }
-
-    // Collections and continuous aggregates share one relation namespace.
-    if catalog
-        .get_continuous_aggregate(database_id.as_u64(), tenant_id.as_u64(), name)
-        .map_err(|error| DdlError::from_error(&error))?
-        .is_some()
-    {
-        return Err(err(
-            "42P07",
-            format!("relation '{name}' already exists as a continuous aggregate"),
-        ));
-    }
-
-    // Arrays and collections bind surrogates in one scope namespace keyed by
-    // name, so a shared name would alias their bindings.
-    if catalog
-        .get_array_in_database(tenant_id, database_id, name)
-        .map_err(|error| DdlError::from_error(&error))?
-        .is_some()
-    {
-        return Err(err(
-            "42P07",
-            format!("relation '{name}' already exists as an array"),
-        ));
+    if let Some(taken) = held_by_another_kind(
+        catalog,
+        database_id,
+        tenant_id.as_u64(),
+        name,
+        RelationKind::Collection,
+    )? {
+        return Err(taken);
     }
 
     // Check if the object already exists. A catalog-read fault must abort the
@@ -393,40 +366,47 @@ pub async fn build_and_persist(
     let mut entries = vec![collection_entry];
     entries.extend(sequences.iter().cloned());
     let in_transaction = crate::control::server::shared::session::ddl_buffer::is_active();
-    let outcome = if absent_only && in_transaction {
-        propose_batch_and_apply_async(state, entries).await?
-    } else {
-        let guard = CreateGuard::new(variant.label, name, {
-            let name = name.to_string();
-            move |state| {
-                Ok(state
-                    .credentials
-                    .catalog()
-                    .get_collection(database_id, tenant_id.as_u64(), &name)
-                    .map_err(|error| DdlError::from_error(&error))?
+    // A buffered `PutCollectionIfAbsent` keeps a collection that commits first,
+    // so its COMMIT refuses a relation of another kind only.
+    let absorbed_at_commit = absent_only && in_transaction;
+    let guard = CreateGuard::new(variant.label, name, {
+        let name = name.to_string();
+        move |state| {
+            let catalog = state.credentials.catalog();
+            let tenant = tenant_id.as_u64();
+            let own = RelationKind::Collection;
+            if held_by_another_kind(catalog, database_id, tenant, &name, own)?.is_some() {
+                return Ok(true);
+            }
+            Ok(!absorbed_at_commit
+                && catalog
+                    .get_collection(database_id, tenant, &name)?
                     .is_some_and(|existing| existing.is_active))
-            }
-        });
-        let created = propose_all_if_free(state, entries, guard, || {
-            let types_now = resolve_custom_type_columns(
-                &expanded_columns,
-                state,
-                database_id.as_u64(),
-                tenant_id.as_u64(),
-            );
-            if types_now != resolved_columns {
-                return Err(err(
-                    "40001",
-                    format!("a type that '{name}' uses changed during the CREATE; retry it"),
-                ));
-            }
-            refuse_taken_sequences(state, &sequences).map(|()| false)
-        })
-        .await?;
-        let Created::Proposed(outcome) = created else {
-            return name_exists(variant, if_not_exists, coll);
+        }
+    });
+    let created = propose_all_if_free(state, entries, guard, || {
+        let types_now = resolve_custom_type_columns(
+            &expanded_columns,
+            state,
+            database_id.as_u64(),
+            tenant_id.as_u64(),
+        );
+        if types_now != resolved_columns {
+            return Err(err(
+                "40001",
+                format!("a type that '{name}' uses changed during the CREATE; retry it"),
+            ));
+        }
+        refuse_taken_sequences(state, &sequences).map(|()| false)
+    })
+    .await?;
+    let Created::Proposed(outcome) = created else {
+        let own = RelationKind::Collection;
+        let other = held_by_another_kind(catalog, database_id, tenant_id.as_u64(), name, own)?;
+        return match other {
+            Some(taken) => Err(taken),
+            None => name_exists(variant, if_not_exists, coll),
         };
-        outcome
     };
     if matches!(outcome, ProposeOutcome::Buffered) && !if_not_exists && !replacing_dropped {
         crate::control::server::shared::session::ddl_buffer::mark_collection_create_must_be_absent(

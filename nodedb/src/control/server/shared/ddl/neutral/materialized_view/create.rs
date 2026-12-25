@@ -21,9 +21,10 @@ use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_asyn
 use crate::control::propose_outcome::ProposeOutcome;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::relation_taken::{RelationKind, held_by_another_kind};
 use super::create_streaming::create_streaming_mv;
 
-/// The refusal for a view name that a view or a collection already holds, or
+/// The refusal for a view name that a view or another relation holds, or
 /// `None` when the name is free. A catalog-read fault is an error: a create
 /// must not go on when an existence check failed.
 fn name_taken(
@@ -49,7 +50,13 @@ fn name_taken(
             format!("collection '{name}' already exists"),
         )));
     }
-    Ok(None)
+    Ok(held_by_another_kind(
+        catalog,
+        database_id,
+        tenant_id,
+        name,
+        RelationKind::View,
+    )?)
 }
 
 /// Whether a materialized view of this name exists, which `IF NOT EXISTS`
@@ -143,17 +150,6 @@ pub async fn create_materialized_view(
                 }]);
             }
             return Err(taken);
-        }
-        // The view's target is a collection, which shares no name with an array.
-        if catalog
-            .get_array_in_database(tenant_id, database_id, &name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some()
-        {
-            return Err(err(
-                "42P07",
-                format!("relation '{name}' already exists as an array"),
-            ));
         }
     }
 
