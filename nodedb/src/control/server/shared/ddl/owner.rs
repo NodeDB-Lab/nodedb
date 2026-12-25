@@ -63,34 +63,9 @@ pub fn owner_delete_entry(
     }
 }
 
-/// Propose `PutOwner`.
-///
-/// `database_id` must name the database the object lives in. The owner row is
-/// keyed by it, and every authorization check looks it up database-scoped.
-pub async fn propose_owner(
-    state: &SharedState,
-    object_type: &str,
-    database_id: u64,
-    tenant_id: TenantId,
-    object_name: &str,
-    owner_username: &str,
-) -> Result<(), DdlError> {
-    let entry = owner_entry(
-        object_type,
-        database_id,
-        tenant_id,
-        object_name,
-        owner_username,
-    );
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    Ok(())
-}
-
 /// Propose `DeleteOwner`.
 ///
-/// `database_id` must match the value the matching [`propose_owner`] wrote.
+/// `database_id` must match the value the matching [`owner_entry`] carried.
 pub async fn propose_delete_owner(
     state: &SharedState,
     object_type: &str,
