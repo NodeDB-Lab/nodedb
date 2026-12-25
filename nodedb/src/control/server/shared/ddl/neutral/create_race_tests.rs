@@ -223,18 +223,29 @@ pub(super) async fn race_pair(
     first: (&'static str, &'static str),
     second: (&'static str, &'static str),
 ) -> (Result<(), String>, Result<(), String>) {
+    let statement = |(user, sql): (&'static str, &'static str)| {
+        let state = Arc::clone(state);
+        async move { run_as(&state, &superuser_named(user), sql).await }
+    };
+    race_tasks(state, statement(first), statement(second)).await
+}
+
+/// [`race_pair`] for two tasks that each propose once, such as a background
+/// writer.
+pub(super) async fn race_tasks<A, B>(
+    state: &SharedState,
+    first: A,
+    second: B,
+) -> (A::Output, B::Output)
+where
+    A: Future<Output: Send> + Send + 'static,
+    B: Future<Output: Send> + Send + 'static,
+{
     let requests = Arc::new(AtomicUsize::new(0));
     let guard = lock_ddl_preparation_async(state).await;
-    let start = |(user, sql): (&'static str, &'static str)| {
-        let state = Arc::clone(state);
-        let requests = Arc::clone(&requests);
-        tokio::spawn(LOCK_REQUESTS.scope(requests, async move {
-            run_as(&state, &superuser_named(user), sql).await
-        }))
-    };
-    let a = start(first);
+    let a = tokio::spawn(LOCK_REQUESTS.scope(Arc::clone(&requests), first));
     wait_for_requests(&requests, 1).await;
-    let b = start(second);
+    let b = tokio::spawn(LOCK_REQUESTS.scope(Arc::clone(&requests), second));
     wait_for_requests(&requests, 2).await;
     drop(guard);
     (
