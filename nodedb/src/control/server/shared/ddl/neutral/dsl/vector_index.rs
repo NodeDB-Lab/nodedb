@@ -16,6 +16,7 @@
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_entry::post_apply::{rebuild_plan, set_params_plan};
 use crate::control::security::catalog::IndexKind;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::index_registry::{
@@ -164,7 +165,7 @@ pub async fn create_vector_index(
         return name_taken(&stmt, index_name, &taken);
     }
 
-    let set_params_plan = PhysicalPlan::Vector(VectorOp::SetParams {
+    let install_plan = PhysicalPlan::Vector(VectorOp::SetParams {
         collection: nodedb_types::QualifiedCollection::new(database_id, collection),
         field_name: field_name.clone(),
         dim: params.dim,
@@ -177,20 +178,27 @@ pub async fn create_vector_index(
         ivf_nprobe: params.ivf_nprobe,
     });
 
-    // The engine refuses to reconfigure an index that has already
-    // materialized, and a row whose vector does not fit. Post-apply cannot
-    // propagate that refusal to the client, so the statement installs the
-    // parameters itself, before anything is durable. The install runs under
-    // the preparation lock once the name is free, so a create that loses its
-    // name leaves the winner's parameters alone. The post-apply dispatch that
-    // follows re-installs the same parameters, which changes nothing.
+    // The engine checks the stored rows against the new parameters, and a row
+    // it cannot index refuses the statement before anything is durable. The
+    // build can take long, so it runs before the DDL preparation lock. A create
+    // that then loses the name puts the winner's parameters back.
     //
     // Inside an explicit transaction the parameters install at COMMIT from
-    // the buffered catalog row, so the statement changes nothing: only a
+    // the buffered catalog row, so the pre-flight changes nothing: only a
     // vector-primary index (which does not backfill document rows) probes for
     // a materialized index and refuses the same way.
     let in_transaction = ddl_buffer::is_active();
-    if in_transaction && is_vector_primary {
+    if !in_transaction {
+        crate::control::server::shared::ddl::engine_apply::apply_in_engine(
+            state,
+            tenant_id,
+            database_id,
+            collection,
+            install_plan,
+            CONTEXT,
+        )
+        .await?;
+    } else if is_vector_primary {
         crate::control::server::shared::ddl::engine_apply::refuse_materialized_vector_index(
             state,
             tenant_id,
@@ -249,33 +257,19 @@ pub async fn create_vector_index(
                 .is_some())
         }
     });
-    let check = if in_transaction {
-        KindCheck::AlsoAtCommit(params_exist_now)
-    } else {
-        KindCheck::ThenInstall(
-            params_exist_now,
-            Box::pin(
-                crate::control::server::shared::ddl::engine_apply::apply_in_engine(
-                    state,
-                    tenant_id,
-                    database_id,
-                    collection,
-                    set_params_plan,
-                    CONTEXT,
-                ),
-            ),
-        )
-    };
     let created = propose_new_index(
         state,
         &registration,
         index_record_entry(&registration),
         &identity.username,
         vec![CatalogEntry::PutVectorIndexParams(Box::new(stored))],
-        check,
+        KindCheck::AlsoAtCommit(params_exist_now),
         CONTEXT,
     )
     .await?;
+    if !in_transaction && !matches!(created, IndexCreate::Created) {
+        reinstall_committed_params(state, database_id, tenant_id, collection, &field_name).await;
+    }
     match created {
         IndexCreate::Created => {}
         IndexCreate::NameTaken(taken) => return name_taken(&stmt, index_name, &taken),
@@ -303,6 +297,52 @@ pub async fn create_vector_index(
     );
 
     Ok(vec![status()])
+}
+
+/// Put the committed parameters of `field_name` back on the core that took
+/// the ones of a create that lost. The core keeps only one of the two plans:
+/// it takes the parameters while its index is unbuilt, and reshapes a built one.
+async fn reinstall_committed_params(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    collection: &str,
+    field_name: &str,
+) {
+    let row = state.credentials.catalog().get_vector_index_params(
+        database_id.as_u64(),
+        tenant_id.as_u64(),
+        collection,
+        field_name,
+    );
+    let row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(collection, field_name, %error, "read committed vector index params");
+            return;
+        }
+    };
+    for plan in [set_params_plan(&row), rebuild_plan(&row)] {
+        let installed = crate::control::server::shared::ddl::engine_apply::apply_in_engine(
+            state,
+            tenant_id,
+            database_id,
+            collection,
+            plan,
+            CONTEXT,
+        )
+        .await;
+        match installed {
+            Ok(()) => return,
+            Err(error) => tracing::warn!(
+                collection,
+                field_name,
+                error = %error.message,
+                "the core refused the committed vector index params"
+            ),
+        }
+    }
 }
 
 /// Resolve every option to a value the engine will accept, or fail.
