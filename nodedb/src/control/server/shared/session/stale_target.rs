@@ -20,6 +20,9 @@ pub fn committed_target(
     catalog: &SystemCatalog,
 ) -> crate::Result<Option<Vec<u8>>> {
     let prior = match entry {
+        // It writes only when the name is still free, so a collection another
+        // commit created since is kept, not replaced.
+        CatalogEntry::PutCollectionIfAbsent(_) => return Ok(None),
         CatalogEntry::PutUser(stored) => user(catalog, &stored.username)?,
         CatalogEntry::DropUser { username } => user(catalog, username)?,
         CatalogEntry::PutRole(stored) => role(catalog, &stored.name)?,

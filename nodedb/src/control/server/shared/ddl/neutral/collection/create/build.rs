@@ -24,6 +24,7 @@ use crate::control::propose_outcome::ProposeOutcome;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::ddl::catalog::propose_batch_and_apply_async;
 use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
