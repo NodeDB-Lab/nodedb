@@ -173,6 +173,7 @@ async fn superuser_can_grant_and_revoke_cluster_admin() {
 
 #[tokio::test]
 async fn revoke_role_from_role_sees_buffered_parent_in_transaction() {
+    use crate::control::catalog_entry::CatalogEntry;
     use crate::control::security::catalog::StoredRole;
     use crate::control::server::shared::session::{conn_scope, ddl_buffer};
 

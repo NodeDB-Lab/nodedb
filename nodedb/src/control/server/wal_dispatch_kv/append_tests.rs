@@ -195,6 +195,7 @@ fn resolved_write_validates_all_mutations_before_appending() {
                 expire_at_ms: 0,
                 surrogate: Surrogate::new(1),
                 precondition: None,
+                expected_expire_at_ms: None,
             },
             KvResolvedMutation::Put {
                 collection: col,
@@ -204,6 +205,7 @@ fn resolved_write_validates_all_mutations_before_appending() {
                 expire_at_ms: 0,
                 surrogate: Surrogate::new(2),
                 precondition: None,
+                expected_expire_at_ms: None,
             },
         ],
         response_payload: Vec::new(),
