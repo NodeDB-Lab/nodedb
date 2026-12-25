@@ -223,10 +223,12 @@ pub async fn run_commit(
     .await
 }
 
-/// Validate every deferred UNIQUE secondary index build under the local DDL
-/// preparation lock before any catalog entry finalizes or buffered DML
-/// dispatches. The lock drops before returning so `begin_ddl` can acquire it
-/// without deadlocking.
+/// Validate every deferred UNIQUE secondary index build before any catalog
+/// entry finalizes or buffered DML dispatches. Runs without holding the local
+/// DDL preparation lock so an unbounded table scan does not block unrelated
+/// node DDL; the Data Plane `BackfillIndex` step remains the authoritative
+/// final uniqueness gate if a concurrent write races between this pre-check
+/// and backfill.
 async fn validate_deferred_unique_indexes(
     state: &SharedState,
     sessions: &SessionStore,
@@ -248,7 +250,6 @@ async fn validate_deferred_unique_indexes(
         return Ok(());
     }
     let txn_id = sessions.tx_id(session_id);
-    let _local_guard = crate::control::metadata_proposer::lock_ddl_preparation_async(state).await;
     for build in unique_builds {
         crate::control::server::shared::ddl::neutral::collection::index::build::validate_unique_index_candidates(
             state, build, txn_id,
