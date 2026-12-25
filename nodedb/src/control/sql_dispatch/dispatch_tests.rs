@@ -1,4 +1,4 @@
-use super::parse_payload;
+use super::{parse_payload, split_topic};
 
 #[test]
 fn plain_quoted() {
@@ -57,4 +57,12 @@ fn publish_prefix_matches_body_allowlist_comments_and_whitespace() {
         ),
         Some("alerts 'ok'")
     );
+}
+
+#[test]
+fn a_comment_before_the_payload_is_not_part_of_it() {
+    for rest in ["t 'a'", "t /* c */ 'a'", "t -- c\n 'a'"] {
+        let (topic, payload) = split_topic(rest).unwrap();
+        assert_eq!((topic, payload), ("t", "'a'"), "{rest}");
+    }
 }
