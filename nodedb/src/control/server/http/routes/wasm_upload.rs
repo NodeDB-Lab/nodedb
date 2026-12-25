@@ -9,6 +9,10 @@
 //! authorized before any catalog or module-blob access, ensuring the caller's
 //! identity — not a hardcoded literal — governs which function is updated.
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::security::catalog::function_types::FunctionLanguage;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
+use crate::control::server::shared::ddl::result::DdlError;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -69,7 +73,7 @@ pub async fn upload_wasm(
     let catalog = state.shared.credentials.catalog();
 
     // Verify the function exists and is a WASM function.
-    let mut func = match catalog.get_function_in_database(database_id, tenant_id, &name) {
+    let func = match catalog.get_function_in_database(database_id, tenant_id, &name) {
         Ok(Some(f)) => f,
         Ok(None) => {
             return Ok((
@@ -87,7 +91,7 @@ pub async fn upload_wasm(
         }
     };
 
-    if func.language != crate::control::security::catalog::function_types::FunctionLanguage::Wasm {
+    if func.language != FunctionLanguage::Wasm {
         return Ok((
             StatusCode::BAD_REQUEST,
             format!("function '{name}' is not a WASM function"),
@@ -106,21 +110,35 @@ pub async fn upload_wasm(
         }
     };
 
-    func.wasm_hash = Some(hash.clone());
-    func.wasm_module = Some(body.to_vec());
-    // `func` was fetched using `database_id`; retaining that descriptor in
-    // the proposal keeps the update within the authenticated database scope.
-    let entry = crate::control::catalog_entry::CatalogEntry::PutFunction(Box::new(func));
+    // The new module goes onto the record read under the lock, so a
+    // concurrent ALTER FUNCTION stays.
+    let replace_module = propose_rewrite(
+        &state.shared,
+        |catalog| catalog.get_function_in_database(database_id, tenant_id, &name),
+        DdlError::new("42883", format!("function '{name}' does not exist")),
+        |func| {
+            if func.language != FunctionLanguage::Wasm {
+                return Err(DdlError::new(
+                    "42809",
+                    format!("function '{name}' is not a WASM function"),
+                ));
+            }
+            func.wasm_hash = Some(hash.clone());
+            func.wasm_module = Some(body.to_vec());
+            Ok(Vec::new())
+        },
+        |func| CatalogEntry::PutFunction(Box::new(func)),
+    );
     let proposed = crate::control::server::shared::session::audit_context::with_action_context(
         &identity,
         format!("UPLOAD WASM MODULE FOR FUNCTION {name} (hash: {hash})"),
-        crate::control::metadata_proposer::propose_catalog_entry_async(&state.shared, &entry),
+        replace_module,
     )
     .await;
     if let Err(e) = proposed {
         return Ok((
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("metadata propose error: {e}"),
+            format!("metadata propose error: {}", e.message),
         )
             .into_response());
     }

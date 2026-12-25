@@ -30,7 +30,7 @@ use super::super::super::super::result::DdlError;
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::DeferredDdlEffect;
 
-use super::commit::commit_collection_mutation;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 
 /// Remove every piece of engine and catalog state belonging to `record`,
 /// except the registry and ownership rows the caller removes afterwards.
@@ -93,7 +93,7 @@ async fn secondary(
     tenant_id: TenantId,
 ) -> Result<(), DdlError> {
     let catalog = state.credentials.catalog();
-    let Some(mut coll) = catalog
+    let Some(coll) = catalog
         .get_collection(database_id, tenant_id.as_u64(), &record.collection)
         .map_err(|e| DdlError::from_error(&e))?
     else {
@@ -103,13 +103,17 @@ async fn secondary(
         return Ok(());
     };
 
-    let dropped_field = coll
-        .indexes
-        .iter()
-        .find(|i| i.name == record.name)
-        .map(|i| i.field.clone());
-    coll.indexes.retain(|i| i.name != record.name);
-    commit_collection_mutation(state, &coll).await?;
+    let mut dropped_field = None;
+    rewrite_collection(state, &coll, |coll| {
+        dropped_field = coll
+            .indexes
+            .iter()
+            .find(|i| i.name == record.name)
+            .map(|i| i.field.clone());
+        coll.indexes.retain(|i| i.name != record.name);
+        Ok(Vec::new())
+    })
+    .await?;
 
     // Purge existing index entries from the sparse engine so stale rows
     // cannot leak into lookups on a re-created index of the same name.
