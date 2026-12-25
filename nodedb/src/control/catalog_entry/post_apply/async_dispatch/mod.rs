@@ -38,3 +38,4 @@ pub mod vector;
 mod vector_plans;
 
 pub use dispatcher::run_post_apply_async_side_effects;
+pub(crate) use vector_plans::{rebuild_plan, set_params_plan};
