@@ -15,7 +15,9 @@ use crate::types::{DatabaseId, TraceId};
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::read_gate::CollectionReadGate;
-use super::helpers::{err, scan_rows, single_result, value_text, value_to_decimal};
+use super::helpers::{
+    err, refuse_error_status, scan_rows, single_result, value_text, value_to_decimal,
+};
 
 /// `SELECT VERIFY_BALANCE('collection', 'column')`
 ///
@@ -90,6 +92,7 @@ pub async fn verify_balance(
         TraceId::ZERO,
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error_in_context("target scan failed", &e))?;
     // `scan_rows` unwraps the `{"id", "data"}` scan envelope so matching
     // reads the stored fields, typed, not the wire wrapper.
@@ -127,6 +130,7 @@ pub async fn verify_balance(
         TraceId::ZERO,
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error_in_context("source scan failed", &e))?;
     // `scan_rows` unwraps the `{"id", "data"}` scan envelope so matching and
     // `value_expr` evaluation read the stored fields, typed.

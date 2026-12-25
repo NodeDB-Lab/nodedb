@@ -17,7 +17,7 @@ use crate::types::{DatabaseId, TraceId};
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::read_gate::CollectionReadGate;
-use super::helpers::{empty_result, scan_rows, single_result, value_text};
+use super::helpers::{empty_result, refuse_error_status, scan_rows, single_result, value_text};
 
 pub async fn temporal_lookup(
     state: &SharedState,
@@ -66,6 +66,7 @@ pub async fn temporal_lookup(
         TraceId::ZERO,
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error_in_context("scan failed", &e))?;
 
     // The raw document-scan codec wraps each row as `{"id": .., "data": {..}}`;

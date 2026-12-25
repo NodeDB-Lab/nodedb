@@ -9,6 +9,8 @@
 use nodedb_types::Value;
 use serde_json::{Map, Value as JsonValue};
 
+use crate::bridge::envelope::Response;
+use crate::control::local_dispatch::reject_data_plane_error;
 use crate::control::server::response_shape::project::push_flat_rows;
 use crate::control::server::response_shape::types::{ShapedRow, ShapedRows};
 use crate::data::executor::response_codec::{RowContext, decode_row_payload_value};
@@ -70,6 +72,15 @@ pub fn single_result(value: &str) -> Vec<DdlResult> {
         vec!["result".to_string()],
         vec![row],
     ))]
+}
+
+/// The response, unless the Data Plane answered an error status.
+///
+/// Such a response carries no rows, so its empty payload would read as an
+/// absent row or an empty collection. `NotFound` does name an absent row.
+pub fn refuse_error_status(response: Response) -> crate::Result<Response> {
+    reject_data_plane_error(&response)?;
+    Ok(response)
 }
 
 /// Decode a `DocumentOp::Scan` payload into typed rows, with each row's
