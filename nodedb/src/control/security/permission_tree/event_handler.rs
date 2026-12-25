@@ -122,8 +122,9 @@ struct RowImages {
 
 impl RowImages {
     /// `None` when the event does not carry every image its operation needs:
-    /// an image that did not render or does not decode, or an update without
-    /// both images. Only a reload can tell what such a write changed.
+    /// an image that did not render or does not decode, an update without
+    /// both images, an insert without the new one or a delete without the old
+    /// one. Only a reload can tell what such a write changed.
     fn of(event: &WriteEvent) -> Option<Self> {
         if event.image_fault.is_some() {
             return None;
@@ -132,7 +133,13 @@ impl RowImages {
             old: decode_image(event.old_value.as_deref())?,
             new: decode_image(event.new_value.as_deref())?,
         };
-        if matches!(event.op, WriteOp::Update) && (images.old.is_none() || images.new.is_none()) {
+        let lacks_an_image = match event.op {
+            WriteOp::Insert => images.new.is_none(),
+            WriteOp::Delete => images.old.is_none(),
+            WriteOp::Update => images.old.is_none() || images.new.is_none(),
+            _ => false,
+        };
+        if lacks_an_image {
             return None;
         }
         Some(images)

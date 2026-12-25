@@ -324,6 +324,28 @@ async fn an_update_without_its_old_row_marks_a_reload() {
     assert_eq!(guard.tenant_version(TENANT), version_before + 1);
 }
 
+/// A delete whose old row is absent does not say which grant it drops.
+#[tokio::test]
+async fn a_delete_without_its_old_row_marks_a_reload() {
+    let cache = cache_with_grant().await;
+    let version_before = cache.read().await.tenant_version(TENANT);
+    apply_row(&cache, "grants", 2, WriteOp::Delete, None, None).await;
+    let guard = cache.read().await;
+    assert!(guard.progress().is_stale());
+    assert_eq!(guard.tenant_version(TENANT), version_before + 1);
+}
+
+/// An insert whose new row is absent does not say which grant it gives.
+#[tokio::test]
+async fn an_insert_without_its_new_row_marks_a_reload() {
+    let cache = cache_with_grant().await;
+    let version_before = cache.read().await.tenant_version(TENANT);
+    apply_row(&cache, "grants", 2, WriteOp::Insert, None, None).await;
+    let guard = cache.read().await;
+    assert!(guard.progress().is_stale());
+    assert_eq!(guard.tenant_version(TENANT), version_before + 1);
+}
+
 /// An old image that does not decode is treated as an absent one.
 #[tokio::test]
 async fn an_update_with_an_undecodable_old_row_marks_a_reload() {
