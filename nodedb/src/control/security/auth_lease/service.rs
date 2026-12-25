@@ -409,7 +409,7 @@ fn describe_shortfall(
                     {
                         format!("unsettled_ack({ack})")
                     } else {
-                        format!("applied_lag(applied={applied},floor={floor})")
+                        "coverage_stale_or_settled".to_string()
                     }
                 }
                 Some(_) => "coverage_below_floor".to_string(),

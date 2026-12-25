@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
+use nodedb_cluster::METADATA_GROUP_ID;
 use nodedb_cluster::calvin::SEQUENCER_GROUP_ID;
 
 use crate::control::security::auth_fence::AuthorizationFence;
@@ -126,6 +127,15 @@ pub async fn await_planning_admitted(
 /// sequencer groups.
 fn sample_progress(state: &SharedState) -> BTreeMap<u64, u64> {
     let mut marks = BTreeMap::new();
+    let meta_applied = state
+        .applied_index_watcher(METADATA_GROUP_ID)
+        .current()
+        .max(
+            state
+                .raft_group_status(METADATA_GROUP_ID)
+                .map_or(0, |s| s.last_applied),
+        );
+    marks.insert(METADATA_GROUP_ID, meta_applied);
     let seq_applied = state
         .applied_index_watcher(SEQUENCER_GROUP_ID)
         .current()
