@@ -184,11 +184,6 @@ pub async fn send_publish(state: &SharedState, publish: &PreparedPublish) -> cra
     }
 }
 
-/// Decode a SQL-literal payload or pass through a bare payload.
-///
-/// If the input is single-quoted, strip the outer quotes and unescape doubled
-/// quotes (`''` → `'`) per SQL string-literal rules. Reject unterminated
-/// quotes rather than silently treating them as bare payloads.
 /// The topic name and the payload text behind it. Whitespace and comments
 /// between the two belong to neither.
 fn split_topic(rest: &str) -> crate::Result<(&str, &str)> {
@@ -200,6 +195,11 @@ fn split_topic(rest: &str) -> crate::Result<(&str, &str)> {
     Ok((topic, skip_ws_and_comments(payload).trim_end()))
 }
 
+/// Decode a SQL-literal payload or pass through a bare payload.
+///
+/// If the input is single-quoted, strip the outer quotes and unescape doubled
+/// quotes (`''` → `'`) per SQL string-literal rules. Reject unterminated
+/// quotes rather than silently treating them as bare payloads.
 fn parse_payload(input: &str) -> crate::Result<String> {
     if input.is_empty() {
         return Err(crate::Error::BadRequest {
