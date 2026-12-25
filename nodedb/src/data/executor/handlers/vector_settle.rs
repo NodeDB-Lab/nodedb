@@ -21,6 +21,10 @@ use crate::engine::vector::hnsw::HnswParams;
 use crate::engine::vector::index_config::{IndexConfig, IndexType};
 
 /// Build an [`IndexConfig`] from a collection's [`VectorPrimaryConfig`].
+///
+/// `vp.quantization` lives on [`VectorCollection::set_quantization`] rather
+/// than [`IndexConfig`]; callers that instantiate a `VectorCollection` apply it
+/// directly (see [`CoreLoop::ensure_vector_collection`]).
 fn index_config_from_vector_primary(vp: &VectorPrimaryConfig) -> IndexConfig {
     let m = usize::from(vp.m);
     IndexConfig {
@@ -128,15 +132,25 @@ impl CoreLoop {
         }
         let config = self.effective_vector_index_config(config_key);
         check_ivf_dim(&config, dim)?;
+        let vp_quantization = if self.index_configs.contains_key(config_key) {
+            None
+        } else {
+            self.vector_primary_for_key(config_key)
+                .map(|vp| vp.quantization)
+        };
         Ok(self
             .vector_collections
             .entry(key.clone())
             .or_insert_with(|| {
-                VectorCollection::with_seal_threshold_and_config(
+                let mut coll = VectorCollection::with_seal_threshold_and_config(
                     dim,
                     config,
                     self.vector_tuning.seal_threshold.max(1),
-                )
+                );
+                if let Some(q) = vp_quantization {
+                    coll.set_quantization(q);
+                }
+                coll
             }))
     }
 
@@ -232,8 +246,8 @@ impl CoreLoop {
 #[cfg(test)]
 mod tests {
     use nodedb_types::{
-        DatabaseId, VectorPrimaryConfig, vector_distance::DistanceMetric,
-        vector_dtype::VectorStorageDtype,
+        DatabaseId, VectorPrimaryConfig, vector_ann::VectorQuantization,
+        vector_distance::DistanceMetric, vector_dtype::VectorStorageDtype,
     };
 
     use super::*;
@@ -245,6 +259,7 @@ mod tests {
         VectorPrimaryConfig {
             vector_field: "emb".into(),
             dim: 2,
+            quantization: VectorQuantization::Binary,
             m: 32,
             ef_construction: 400,
             metric,
@@ -327,6 +342,7 @@ mod tests {
         assert_eq!(coll.params().m, 32);
         assert_eq!(coll.params().m0, 64);
         assert_eq!(coll.params().ef_construction, 400);
+        assert_eq!(coll.codec_plan().quantization(), VectorQuantization::Binary);
 
         let other_coll = core
             .ensure_vector_collection(&other_key, &other_key, 2)
@@ -334,6 +350,10 @@ mod tests {
         assert_eq!(other_coll.params().metric, DistanceMetric::Cosine);
         assert_eq!(other_coll.params().m, 16);
         assert_eq!(other_coll.params().ef_construction, 200);
+        assert_eq!(
+            other_coll.codec_plan().quantization(),
+            VectorQuantization::default()
+        );
 
         // InnerProduct on a separate vector-primary collection.
         let mut ip_cfg = CollectionConfig::new("vip");

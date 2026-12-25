@@ -111,9 +111,20 @@ impl CoreLoop {
         }
         let config = self.effective_vector_index_config(&index_key);
         check_ivf_dim(&config, dim).map_err(ErrorCode::from)?;
+        let vp_quantization = if self.index_configs.contains_key(&index_key) {
+            None
+        } else {
+            self.vector_primary_for_key(&index_key)
+                .map(|vp| vp.quantization)
+        };
         debug!(core = core_id, dim, index_type = ?config.index_type, "creating vector collection");
         Ok(self.vector_collections.entry(index_key).or_insert_with(|| {
-            VectorCollection::with_seal_threshold_and_config(dim, config, seal_threshold)
+            let mut coll =
+                VectorCollection::with_seal_threshold_and_config(dim, config, seal_threshold);
+            if let Some(q) = vp_quantization {
+                coll.set_quantization(q);
+            }
+            coll
         }))
     }
 
