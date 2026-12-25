@@ -76,8 +76,7 @@ pub async fn create_alert(
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id, collection)
-        .ok()
-        .flatten()
+        .map_err(|e| DdlError::from_error_in_context("catalog error", &e))?
         .is_none()
     {
         return Err(err(
