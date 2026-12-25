@@ -151,16 +151,17 @@ pub(super) fn try_extract_sort_search(
         }
         _ => {}
     }
-    let (collection, filters, array_prefilter, scan_limit) = match trigger {
+    let (collection, filters, array_prefilter, scan_limit, scan_offset) = match trigger {
         SearchTrigger::VectorSearch => match plan {
             SqlPlan::Scan {
                 collection,
                 filters,
                 limit,
+                offset,
                 ..
-            } => (collection.clone(), filters.clone(), None, *limit),
+            } => (collection.clone(), filters.clone(), None, *limit, *offset),
             SqlPlan::Join { limit, .. } => match extract_vector_join_target(plan) {
-                Some(t) => (t.vector_collection, t.filters, t.array_prefilter, *limit),
+                Some(t) => (t.vector_collection, t.filters, t.array_prefilter, *limit, 0),
                 None => return Ok(None),
             },
             _ => return Ok(None),
@@ -173,8 +174,9 @@ pub(super) fn try_extract_sort_search(
                 collection,
                 filters,
                 limit,
+                offset,
                 ..
-            } => (collection.clone(), filters.clone(), None, *limit),
+            } => (collection.clone(), filters.clone(), None, *limit, *offset),
             _ => return Ok(None),
         },
         _ => return Ok(None),
@@ -246,16 +248,23 @@ pub(super) fn try_extract_sort_search(
             }
             let vector = extract_float_array(query_arg)?;
             let ann_options = parse_ann_options(raw_func_args)?;
-            let ef_search = ann_options
-                .ef_search_override
-                .unwrap_or_else(|| scan_limit.map_or(0, |k| k * DEFAULT_EF_SEARCH_MULTIPLIER));
+            let fetch_k = scan_limit.map(|k| {
+                if k == 0 {
+                    0
+                } else {
+                    k.saturating_add(scan_offset)
+                }
+            });
+            let ef_search = ann_options.ef_search_override.unwrap_or_else(|| {
+                fetch_k.map_or(0, |k| k.saturating_mul(DEFAULT_EF_SEARCH_MULTIPLIER))
+            });
             let metric = resolve_vector_search_metric(&name, &field, table);
             let temporal = search_temporal(plan, &collection);
             Ok(Some(SortSearch::Ranked(SqlPlan::VectorSearch {
                 collection,
                 field,
                 query_vector: vector,
-                top_k: scan_limit,
+                top_k: fetch_k,
                 ef_search,
                 metric,
                 filters,
@@ -276,24 +285,37 @@ pub(super) fn try_extract_sort_search(
             if args.len() < 2 {
                 return Ok(None);
             }
-            let field = extract_column_name(&args[0])?;
+            let field = match table {
+                Some(table) => {
+                    resolve_table_column(&args[0], table)?.ok_or_else(|| SqlError::Unsupported {
+                        detail: format!("expected column name, got: {}", args[0]),
+                    })?
+                }
+                None => extract_column_name(&args[0])?,
+            };
             let literal = extract_string_literal(&args[1])?;
             // Parse `'{dim: weight, ...}'` into sorted `(dimension, weight)`
-            // entries. `top_k` is applied later by `apply_limit` from the
-            // query's `LIMIT` clause (mirrors VectorSearch — plan_select seeds
-            // `Scan::limit` as None, so this default is only a fallback).
+            // entries. Fetch `limit + offset` candidates so a post-processing
+            // OFFSET tail does not drop rows.
             let query_entries = nodedb_types::SparseVector::parse_literal(&literal)
                 .map_err(|e| SqlError::InvalidFunction {
                     detail: format!("invalid sparse query vector in sparse_score(...): {e}"),
                 })?
                 .entries()
                 .to_vec();
+            let fetch_k = scan_limit.map_or(10, |k| {
+                if k == 0 {
+                    0
+                } else {
+                    k.saturating_add(scan_offset)
+                }
+            });
             let temporal = search_temporal(plan, &collection);
             Ok(Some(SortSearch::Ranked(SqlPlan::SparseSearch {
                 collection,
                 field,
                 query_entries,
-                top_k: scan_limit.unwrap_or(10),
+                top_k: fetch_k,
                 // The scan's WHERE narrows the candidates before the cut.
                 filters,
                 projection: source_projection(plan),

@@ -333,7 +333,10 @@ fn extract_search_call_expr(
             if has_named_args(raw_args) || args.len() != 2 {
                 return None;
             }
-            let field = extract_column_name(&args[0]).ok()?;
+            let field = match table {
+                Some(t) => resolve_table_column(&args[0], t).ok().flatten()?,
+                None => extract_column_name(&args[0]).ok()?,
+            };
             let lit = extract_string_literal(&args[1]).ok()?;
             let parsed = nodedb_types::SparseVector::parse_literal(&lit).ok()?;
             Some(SelectSearchCall::Sparse {
@@ -427,9 +430,7 @@ fn extract_hybrid_call(
         let (k1, k2) = (rrf_k_at(args, 2)?, rrf_k_at(args, 3)?);
         Some(SelectSearchCall::Hybrid(
             base,
-            HybridMode::Two {
-                vector_weight: k2 as f32 / (k1 as f32 + k2 as f32),
-            },
+            HybridMode::Two { rrf_k: (k1, k2) },
         ))
     } else {
         None
@@ -1450,7 +1451,16 @@ mod tests {
             "SELECT id, rrf_score({legs}, 30, 10) AS s FROM docs LIMIT 5"
         ));
         let hybrid = hybrid_plan(&plan);
-        assert!((hybrid.vector_weight - 0.25).abs() < f32::EPSILON);
+        assert_eq!(hybrid.rrf_k, (30.0, 10.0));
+
+        let small = plan_select_sql(&format!(
+            "SELECT id, rrf_score({legs}, 1, 1) AS s FROM docs LIMIT 5"
+        ));
+        let large = plan_select_sql(&format!(
+            "SELECT id, rrf_score({legs}, 1000, 1000) AS s FROM docs LIMIT 5"
+        ));
+        assert_eq!(hybrid_plan(&small).rrf_k, (1.0, 1.0));
+        assert_eq!(hybrid_plan(&large).rrf_k, (1000.0, 1000.0));
     }
 
     #[test]
@@ -1687,6 +1697,96 @@ mod tests {
                 } if name == "rrf_score" && alias == "s"
             )),
             "non-equivalent hybrid weights must not bind to score key: {projection:?}"
+        );
+    }
+
+    #[test]
+    fn vector_and_sparse_limit_offset_fetch_limit_plus_offset_candidates() {
+        let vec_plan = plan_select_sql(
+            "SELECT id FROM embeddings \
+             ORDER BY vector_distance(embedding, ARRAY[0.0, 0.0]) LIMIT 2 OFFSET 2",
+        );
+        let SqlPlan::Subquery {
+            input,
+            limit,
+            offset,
+            ..
+        } = vec_plan
+        else {
+            panic!("expected Subquery tail for vector LIMIT+OFFSET");
+        };
+        assert_eq!(limit, Some(2));
+        assert_eq!(offset, 2);
+        let SqlPlan::VectorSearch {
+            top_k, ef_search, ..
+        } = *input
+        else {
+            panic!("expected VectorSearch under OFFSET tail");
+        };
+        assert_eq!(top_k, Some(4));
+        assert_eq!(ef_search, 8);
+
+        let zero_plan = plan_select_sql(
+            "SELECT id FROM embeddings \
+             ORDER BY vector_distance(embedding, ARRAY[0.0, 0.0]) LIMIT 0 OFFSET 2",
+        );
+        let SqlPlan::Subquery { input, limit, .. } = zero_plan else {
+            panic!("expected Subquery tail for vector LIMIT 0 OFFSET 2");
+        };
+        assert_eq!(limit, Some(0));
+        assert!(matches!(
+            *input,
+            SqlPlan::VectorSearch {
+                top_k: Some(0),
+                ef_search: 0,
+                ..
+            }
+        ));
+
+        let sparse_plan = plan_select_sql(
+            "SELECT id FROM embeddings \
+             ORDER BY sparse_score(terms, '{1: 1.0}') DESC LIMIT 2 OFFSET 2",
+        );
+        let SqlPlan::Subquery {
+            input,
+            limit,
+            offset,
+            ..
+        } = sparse_plan
+        else {
+            panic!("expected Subquery tail for sparse LIMIT+OFFSET");
+        };
+        assert_eq!(limit, Some(2));
+        assert_eq!(offset, 2);
+        assert!(matches!(*input, SqlPlan::SparseSearch { top_k: 4, .. }));
+    }
+
+    #[test]
+    fn sparse_score_strips_table_and_alias_qualifiers() {
+        for sql in [
+            "SELECT id FROM embeddings ORDER BY sparse_score(embeddings.terms, '{1: 1.0}') DESC LIMIT 3",
+            "SELECT e.id FROM embeddings e ORDER BY sparse_score(e.terms, '{1: 1.0}') DESC LIMIT 3",
+            "SELECT id, sparse_score(embeddings.terms, '{1: 1.0}') AS score FROM embeddings ORDER BY score DESC LIMIT 3",
+        ] {
+            let plan = plan_select_sql(sql);
+            let field = match &plan {
+                SqlPlan::SparseSearch { field, .. } => field,
+                SqlPlan::Subquery { input, .. } => match input.as_ref() {
+                    SqlPlan::SparseSearch { field, .. } => field,
+                    other => panic!("{sql}: expected SparseSearch under Subquery, got {other:?}"),
+                },
+                other => panic!("{sql}: expected SparseSearch, got {other:?}"),
+            };
+            assert_eq!(field, "terms", "{sql}: qualifier must be stripped");
+        }
+
+        let err = try_plan_select_sql(
+            "SELECT id FROM embeddings ORDER BY sparse_score(other.terms, '{1: 1.0}') DESC LIMIT 3",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SqlError::UnknownTable { ref name } if name == "other"),
+            "expected UnknownTable for mismatched qualifier, got {err:?}"
         );
     }
 }
