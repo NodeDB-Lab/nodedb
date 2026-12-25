@@ -61,16 +61,21 @@ fn read_raw(state: &SharedState) -> RawCoverage {
 
 /// The sequencer index this node's Calvin replicas cover.
 fn sequencer_coverage(state: &SharedState) -> u64 {
-    let hosts_sequencer = state.raft_group_status(SEQUENCER_GROUP_ID).is_some();
+    let status = state.raft_group_status(SEQUENCER_GROUP_ID);
     let Some(registry) = state.calvin_completion_registry.get() else {
         return u64::MAX;
     };
-    if !hosts_sequencer {
+    let Some(status) = status else {
         // No sequencer replica runs here, so no local scheduler applies a
         // Calvin write and none can be planned against.
         return u64::MAX;
-    }
-    let applied = state.applied_index_watcher(SEQUENCER_GROUP_ID).current();
+    };
+    let watcher_applied = state.applied_index_watcher(SEQUENCER_GROUP_ID).current();
+    // `MultiRaft::advance_applied` runs on the same tick thread right after
+    // `SequencerStateMachine::apply` returns and before `group_watchers.bump`.
+    // Using the max prevents a cold or lagged watcher from reporting `0` when
+    // the sequencer Raft group already applied entries.
+    let applied = watcher_applied.max(status.last_applied);
     let fence = &state.authorization_fence;
     fence
         .calvin_acks()

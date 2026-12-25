@@ -194,3 +194,84 @@ fn a_pin_from_an_earlier_term_does_not_count() {
     let status = lease_status_of(&fence, || Some(TERM + 1), NODE, starved);
     assert!(!status.admits_planning());
 }
+
+/// Active coverage progress keeps `admitted_with_progress` open past a single
+/// stall window until a renewal grants the lease.
+#[tokio::test]
+async fn admission_wait_resets_deadline_while_progress_advances() {
+    let fence = Arc::new(fence());
+    assert!(fence.install_timing(timing()));
+    let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ticker_progress = Arc::clone(&progress);
+    let renewer = Arc::clone(&fence);
+    let task = tokio::spawn(async move {
+        for step in 1..=5u64 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ticker_progress.store(step, std::sync::atomic::Ordering::Release);
+            renewer.holder().record_attempt(RenewAttempt::Withheld {
+                leader_id: NODE,
+                coverage: vec![GroupCoverage {
+                    group_id: SEQUENCER_GROUP_ID,
+                    through: step,
+                }],
+            });
+        }
+        renewer
+            .holder()
+            .install(Instant::now() + Duration::from_secs(5));
+        renewer
+            .holder()
+            .record_attempt(RenewAttempt::Granted { leader_id: NODE });
+    });
+
+    let stall = Duration::from_millis(80);
+    let ok = admitted_with_progress(
+        &fence,
+        || None,
+        NODE,
+        stall,
+        Duration::from_millis(15),
+        || {
+            let mut m = BTreeMap::new();
+            m.insert(
+                SEQUENCER_GROUP_ID,
+                progress.load(std::sync::atomic::Ordering::Acquire),
+            );
+            m
+        },
+    )
+    .await;
+    task.await.expect("ticker");
+    assert!(ok, "progressing catch-up must not time out");
+}
+
+/// With zero progress across `stall_timeout`, `admitted_with_progress` fails.
+#[tokio::test]
+async fn admission_wait_fails_after_stall_with_no_progress() {
+    let fence = fence();
+    assert!(fence.install_timing(timing()));
+    fence.holder().record_attempt(RenewAttempt::Withheld {
+        leader_id: NODE,
+        coverage: vec![GroupCoverage {
+            group_id: SEQUENCER_GROUP_ID,
+            through: 0,
+        }],
+    });
+    let stall = Duration::from_millis(60);
+    let started = Instant::now();
+    let ok = admitted_with_progress(
+        &fence,
+        || None,
+        NODE,
+        stall,
+        Duration::from_millis(15),
+        || {
+            let mut m = BTreeMap::new();
+            m.insert(SEQUENCER_GROUP_ID, 0);
+            m
+        },
+    )
+    .await;
+    assert!(!ok, "stalled admission must fail");
+    assert!(started.elapsed() >= stall);
+}

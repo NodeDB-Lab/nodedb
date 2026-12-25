@@ -100,4 +100,38 @@ fn a_ledger_rebuilt_from_saved_state_settles_replayed_acks() {
         19,
         "every replayed ack settles against the rebuilt ledger"
     );
+    assert_eq!(coverage.unsettled_head(), None);
+}
+
+#[test]
+fn unsettled_head_reports_missing_ledger_and_clears_when_settled() {
+    let registry = CalvinCompletionRegistry::new_detached();
+    registry.applied_acks.enable();
+    let ledgers = CalvinAppliedLedgers::default();
+    let coverage = CalvinAckCoverage::default();
+
+    registry.applied_acks.record(ack(4, 2, 7));
+    assert_eq!(
+        coverage.covered_through(&registry, &ledgers, 10, |_| true),
+        3
+    );
+    assert_eq!(
+        coverage.unsettled_head(),
+        Some(UnsettledAck {
+            index: 4,
+            vshard_id: 7,
+            epoch: 2,
+            position: 0,
+            has_ledger: false,
+        })
+    );
+
+    let ledger = ledgers.install(7, 2, BTreeSet::new());
+    // Epoch 2 is covered by fully_applied_epoch == 2.
+    assert!(ledger.is_applied(2, 0));
+    assert_eq!(
+        coverage.covered_through(&registry, &ledgers, 10, |_| true),
+        10
+    );
+    assert_eq!(coverage.unsettled_head(), None);
 }

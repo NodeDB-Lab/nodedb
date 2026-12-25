@@ -20,13 +20,45 @@ use nodedb_cluster::calvin::{AppliedCompletionAck, CalvinCompletionRegistry};
 
 use crate::control::cluster::calvin::scheduler::CalvinAppliedLedgers;
 
+/// The earliest completion ack currently blocking sequencer coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsettledAck {
+    pub index: u64,
+    pub vshard_id: u32,
+    pub epoch: u64,
+    pub position: u32,
+    /// Whether this node holds a [`crate::control::cluster::calvin::scheduler::CalvinAppliedLedger`]
+    /// for `vshard_id`.
+    pub has_ledger: bool,
+}
+
+impl std::fmt::Display for UnsettledAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "index {} vshard {} txn ({}, {}) ledger={}",
+            self.index, self.vshard_id, self.epoch, self.position, self.has_ledger
+        )
+    }
+}
+
 /// Acks taken from the sequencer log and not yet settled.
 #[derive(Debug, Default)]
 pub struct CalvinAckCoverage {
     pending: Mutex<VecDeque<AppliedCompletionAck>>,
+    unsettled_head: Mutex<Option<UnsettledAck>>,
 }
 
 impl CalvinAckCoverage {
+    /// The earliest unsettled ack recorded by the most recent
+    /// [`Self::covered_through`] call, or `None` when all acks settled.
+    pub fn unsettled_head(&self) -> Option<UnsettledAck> {
+        *self
+            .unsettled_head
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// The sequencer index this node covers, given that it applied the
     /// sequencer log through `applied`, read before this call.
     ///
@@ -42,17 +74,33 @@ impl CalvinAckCoverage {
     ) -> u64 {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         pending.extend(registry.applied_acks.drain());
+        let mut head = None;
         while let Some(ack) = pending.front() {
-            let settled = !replicates(ack.vshard_id)
-                || ledgers
-                    .get(ack.vshard_id)
-                    .is_some_and(|ledger| ledger.is_applied(ack.txn.epoch, ack.txn.position));
+            if !replicates(ack.vshard_id) {
+                pending.pop_front();
+                continue;
+            }
+            let ledger = ledgers.get(ack.vshard_id);
+            let settled = ledger
+                .as_ref()
+                .is_some_and(|l| l.is_applied(ack.txn.epoch, ack.txn.position));
             if !settled {
+                head = Some(UnsettledAck {
+                    index: ack.index,
+                    vshard_id: ack.vshard_id,
+                    epoch: ack.txn.epoch,
+                    position: ack.txn.position,
+                    has_ledger: ledger.is_some(),
+                });
                 break;
             }
             pending.pop_front();
         }
-        match pending.front() {
+        *self
+            .unsettled_head
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = head;
+        match head {
             Some(ack) => applied.min(ack.index.saturating_sub(1)),
             None => applied,
         }

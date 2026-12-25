@@ -7,12 +7,16 @@
 //! renews. It still serves every other path, so readiness reports it as
 //! degraded, with the reason, for as long as it holds no valid lease.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
+
+use nodedb_cluster::calvin::SEQUENCER_GROUP_ID;
 
 use crate::control::security::auth_fence::AuthorizationFence;
 use crate::control::state::SharedState;
 
+use super::holder::RenewAttempt;
 use super::leadership::sole_voter_term;
 
 /// Whether this node can plan permission-checked statements now.
@@ -80,24 +84,140 @@ pub(crate) fn lease_status_of(
     }
 }
 
+/// Poll interval for checking progress while waiting for the first lease.
+const ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
 /// Wait until this node can plan permission-checked statements, or refuse
-/// once `timeout` passes.
+/// once `stall_timeout` passes with no coverage or applied-index progress.
 ///
-/// `timeout` is a hard deadline on the first lease grant, not the metadata
-/// group's stall bound. The two waits end differently: the stall bound resets
-/// every time the group applies an entry, and this one never does, so a caller
-/// that has no reason of its own passes its own constant rather than the one
-/// the group uses.
-pub async fn await_planning_admitted(state: &SharedState, timeout: Duration) -> crate::Result<()> {
-    if planning_admitted_within(state, timeout).await {
+/// The deadline resets whenever any tracked group advances its reported
+/// coverage or local applied index, so a node actively catching up is allowed
+/// to finish. When it stalls, the error names the last renewal attempt, the
+/// lagging sequencer state (if any), and the remediation to check.
+pub async fn await_planning_admitted(
+    state: &SharedState,
+    stall_timeout: Duration,
+) -> crate::Result<()> {
+    let ok = admitted_with_progress(
+        &state.authorization_fence,
+        || sole_voter_term(state),
+        state.node_id,
+        stall_timeout,
+        ADMISSION_POLL_INTERVAL,
+        || sample_progress(state),
+    )
+    .await;
+    if ok {
         return Ok(());
     }
+    let last_attempt = state.authorization_fence.holder().last_attempt();
+    let seq_diag = sequencer_diagnostic(state);
     Err(crate::Error::AuthorizationStateBehind {
         detail: format!(
-            "no authorization lease was granted within {timeout:?}; last renewal: {}",
-            state.authorization_fence.holder().last_attempt()
+            "no authorization lease was granted after {stall_timeout:?} without progress; \
+             last renewal: {last_attempt}{seq_diag}; check peer quorum, Raft log replay, and \
+             Calvin scheduler catch-up for the lagging group"
         ),
     })
+}
+
+/// Snapshot of monotonic progress marks per group: reported coverage from the
+/// last withheld renewal plus local applied indexes for the metadata and
+/// sequencer groups.
+fn sample_progress(state: &SharedState) -> BTreeMap<u64, u64> {
+    let mut marks = BTreeMap::new();
+    let seq_applied = state
+        .applied_index_watcher(SEQUENCER_GROUP_ID)
+        .current()
+        .max(
+            state
+                .raft_group_status(SEQUENCER_GROUP_ID)
+                .map_or(0, |s| s.last_applied),
+        );
+    marks.insert(SEQUENCER_GROUP_ID, seq_applied);
+    if let RenewAttempt::Withheld { coverage, .. } =
+        state.authorization_fence.holder().last_attempt()
+    {
+        for report in coverage {
+            if report.through != u64::MAX {
+                let entry = marks.entry(report.group_id).or_insert(0);
+                *entry = (*entry).max(report.through);
+            }
+        }
+    }
+    marks
+}
+
+/// Extra diagnostic suffix naming the sequencer applied index and any
+/// unsettled Calvin completion ack.
+fn sequencer_diagnostic(state: &SharedState) -> String {
+    let Some(status) = state.raft_group_status(SEQUENCER_GROUP_ID) else {
+        return String::new();
+    };
+    let watcher_applied = state.applied_index_watcher(SEQUENCER_GROUP_ID).current();
+    let head = state.authorization_fence.calvin_acks().unsettled_head();
+    match head {
+        Some(ack) => format!(
+            "; sequencer applied={watcher_applied}/{} commit={} unsettled_ack=({ack})",
+            status.last_applied, status.commit_index
+        ),
+        None => format!(
+            "; sequencer applied={watcher_applied}/{} commit={} unsettled_ack=none",
+            status.last_applied, status.commit_index
+        ),
+    }
+}
+
+/// Wait until planning is admitted or `stall_timeout` passes with no group in
+/// `sample` advancing past its highest previously observed mark.
+pub(crate) async fn admitted_with_progress(
+    fence: &AuthorizationFence,
+    sole_voter_term: impl Fn() -> Option<u64>,
+    node_id: u64,
+    stall_timeout: Duration,
+    poll_interval: Duration,
+    sample: impl Fn() -> BTreeMap<u64, u64>,
+) -> bool {
+    let admitted =
+        || lease_status_of(fence, &sole_voter_term, node_id, Instant::now()).admits_planning();
+    if admitted() {
+        return true;
+    }
+    let mut best: BTreeMap<u64, u64> = sample();
+    let mut last_progress = tokio::time::Instant::now();
+    // Subscribed before the next check, so no round between the two is missed.
+    let mut rounds = fence.holder().subscribe_rounds();
+    loop {
+        if admitted() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        let current = sample();
+        let mut progressed = false;
+        for (group_id, mark) in current {
+            let entry = best.entry(group_id).or_insert(mark);
+            if mark > *entry {
+                *entry = mark;
+                progressed = true;
+            }
+        }
+        if progressed {
+            last_progress = now;
+        }
+        let deadline = last_progress + stall_timeout;
+        if now >= deadline {
+            return false;
+        }
+        let wake = (now + poll_interval).min(deadline);
+        tokio::select! {
+            changed = rounds.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep_until(wake).await;
+                }
+            }
+            _ = tokio::time::sleep_until(wake) => {}
+        }
+    }
 }
 
 /// Wait at most `within` until this node can plan permission-checked

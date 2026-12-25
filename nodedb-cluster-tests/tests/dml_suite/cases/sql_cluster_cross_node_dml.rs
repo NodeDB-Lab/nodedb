@@ -9,6 +9,8 @@
 //!
 //! Tests are split by concern in `sql_cluster_cross_node_dml_tests/`.
 
+#[path = "../../sql_cluster_cross_node_dml_tests/auth_lease_restart_after_solo_boot.rs"]
+mod auth_lease_restart_after_solo_boot;
 #[path = "../../sql_cluster_cross_node_dml_tests/auth_objects.rs"]
 mod auth_objects;
 #[path = "../../sql_cluster_cross_node_dml_tests/calvin_read_failover_cross_node.rs"]
