@@ -87,10 +87,14 @@ pub fn validate(
                 stored.tenant_id,
                 &stored.name,
             )?;
+            // The row never holds the module its entry carries. The hash
+            // identifies it.
+            let mut incoming = stored.as_ref().clone();
+            incoming.wasm_module = None;
             validate_one(
                 &stored.name,
                 stored.descriptor_version,
-                stored.as_ref(),
+                &incoming,
                 current.as_ref(),
                 current.as_ref().map_or(0, |value| value.descriptor_version),
                 stored.modification_hlc,
