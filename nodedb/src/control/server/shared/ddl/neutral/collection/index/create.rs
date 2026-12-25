@@ -34,6 +34,7 @@ use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
 use super::super::super::super::result::{DdlError, DdlResult};
+use super::super::super::rewrite_propose::refuse_new_owner;
 use super::build::{build_secondary_index, validate_unique_index_candidates};
 use super::commit::err;
 
@@ -321,6 +322,7 @@ pub async fn create_index(
         None
     };
 
+    let mut refused = None;
     let phase1 = propose_catalog_batch_async(state, |catalog| {
         let Some(mut current) = catalog
             .get_collection(database_id, tenant_id.as_u64(), collection)?
@@ -328,6 +330,10 @@ pub async fn create_index(
         else {
             return Ok(Vec::new());
         };
+        if let Err(error) = refuse_new_owner(&current, &coll) {
+            refused = Some(error);
+            return Ok(Vec::new());
+        }
         if current.indexes.iter().any(|i| i.name == index_name) {
             return Ok(Vec::new());
         }
@@ -360,6 +366,10 @@ pub async fn create_index(
     })
     .await
     .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+
+    if let Some(error) = refused {
+        return Err(error);
+    }
 
     if let (BatchOutcome::Buffered, Some(guard)) = (phase1.outcome, name_guard) {
         // The batch holds the collection record first, then the index record.
