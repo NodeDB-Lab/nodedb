@@ -260,13 +260,14 @@ impl LeaderLeaseService {
                 .withheld_warnings
                 .should_warn(req.node_id, Instant::now())
         {
-            // Each entry: (group_id, floor, reported coverage or None).
+            let reasons = describe_shortfall(&state, req.node_id, &shortfall);
+            // Each entry: (group_id, floor, reported coverage or None, reason).
             tracing::warn!(
                 node_id = req.node_id,
                 term,
-                short_groups = ?shortfall,
+                short_groups = ?reasons,
                 "authorization lease: renewal withheld: the node's coverage is below the floor \
-                 of each group listed as (group_id, floor, reported)"
+                 of each group listed"
             );
         }
         self.changed.notify_waiters();
@@ -379,6 +380,43 @@ impl LeaderLeaseService {
             }
         }
     }
+}
+
+/// Classify each short group as missing, applied lag, or unsettled Calvin ack.
+fn describe_shortfall(
+    state: &SharedState,
+    node_id: u64,
+    shortfall: &[(u64, u64, Option<u64>)],
+) -> Vec<(u64, u64, Option<u64>, String)> {
+    shortfall
+        .iter()
+        .map(|&(group_id, floor, reported)| {
+            let reason = match reported {
+                None => "missing_from_report".to_string(),
+                Some(_) if group_id == SEQUENCER_GROUP_ID && node_id == state.node_id => {
+                    let applied = state
+                        .applied_index_watcher(SEQUENCER_GROUP_ID)
+                        .current()
+                        .max(
+                            state
+                                .raft_group_status(SEQUENCER_GROUP_ID)
+                                .map_or(0, |s| s.last_applied),
+                        );
+                    if applied < floor {
+                        format!("applied_lag(applied={applied},floor={floor})")
+                    } else if let Some(ack) =
+                        state.authorization_fence.calvin_acks().unsettled_head()
+                    {
+                        format!("unsettled_ack({ack})")
+                    } else {
+                        format!("applied_lag(applied={applied},floor={floor})")
+                    }
+                }
+                Some(_) => "coverage_below_floor".to_string(),
+            };
+            (group_id, floor, reported, reason)
+        })
+        .collect()
 }
 
 /// Time left until `reply_by`, zero once it passed.

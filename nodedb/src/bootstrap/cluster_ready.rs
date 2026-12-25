@@ -388,13 +388,12 @@ async fn close_replayed_groups(
 /// How often the stall check samples the applied index while waiting.
 const RAFT_READY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long boot waits for the first authorization lease before refusing to
-/// open the gateway.
+/// How long boot waits without progress for the first authorization lease
+/// before refusing to open the gateway.
 ///
-/// Not the metadata group's stall bound, and not configurable with it: this is
-/// a hard deadline on one grant, and it does not reset. The lease loop runs from
-/// Raft start, so by the time boot reaches it every input of a grant is live;
-/// 30 seconds is generous for a grant that is going to arrive at all.
+/// Resets whenever any tracked group's applied index or reported coverage
+/// advances, so a node actively catching up is allowed to finish. Fails only
+/// when no progress occurs for this window.
 const PLANNING_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wait until the metadata raft group applies its first entry, and fail

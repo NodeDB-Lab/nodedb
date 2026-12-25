@@ -65,9 +65,20 @@ pub(super) async fn build_hooks(
         ),
     );
     if sequencer_snapshots.restore_at_boot(multi_raft)? {
+        let restored_applied = sequencer_state_machine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current_committed_index();
+        if let Some(applied) = restored_applied
+            && applied > 0
+        {
+            handle
+                .group_watchers
+                .bump(nodedb_cluster::calvin::SEQUENCER_GROUP_ID, applied);
+        }
         info!(
             node_id = handle.node_id,
-            "restored the sequencer state machine from its installed snapshot"
+            restored_applied, "restored the sequencer state machine from its installed snapshot"
         );
     }
 
