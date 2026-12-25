@@ -2,9 +2,9 @@
 
 //! Protocol-neutral `ALTER SCHEDULE` DDL handler.
 //!
-//! The registry lookup, the `propose_and_apply` catalog write, and the
-//! in-memory registry update run here. The result is the protocol-neutral
-//! [`DdlResult`] / [`DdlError`].
+//! The catalog rewrite runs here. Each node's post-apply updates the
+//! in-memory registry in log order, this node's included. The result is the
+//! protocol-neutral [`DdlResult`] / [`DdlError`].
 //!
 //! Supports: ENABLE, DISABLE, SET CRON 'expr'.
 
@@ -12,7 +12,6 @@ use crate::control::catalog_entry::CatalogEntry;
 use crate::control::catalog_overlay::visible_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
-use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 use crate::event::scheduler::cron::CronExpr;
 
@@ -42,7 +41,7 @@ pub async fn alter_schedule(
     // The definition is rebuilt from the catalog row read under the lock and
     // proposed through the metadata raft group, which also writes its OWNERS
     // row.
-    let (_, def) = propose_rewrite(
+    propose_rewrite(
         state,
         |catalog| {
             let committed = catalog.get_schedule_in_database(database_id, tenant_id, name)?;
@@ -99,11 +98,6 @@ pub async fn alter_schedule(
         |def| CatalogEntry::PutSchedule(Box::new(def)),
     )
     .await?;
-
-    // COMMIT updates the registry for a change made inside a transaction.
-    if !ddl_buffer::is_active() {
-        state.schedule_registry.update(def);
-    }
 
     Ok(status("ALTER SCHEDULE"))
 }
