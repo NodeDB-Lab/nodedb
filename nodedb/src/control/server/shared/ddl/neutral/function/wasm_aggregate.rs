@@ -47,20 +47,6 @@ pub async fn create_wasm_aggregate(
     let hash = wasm::store::validate_wasm_binary(&wasm_bytes, config.max_binary_size)
         .map_err(|e| DdlError::new("42601", e.to_string()))?;
 
-    let contract = wasm::validate::ModuleContract {
-        function: parsed.name.clone(),
-        parameter_types: parsed
-            .parameters
-            .iter()
-            .map(|p| p.data_type.clone())
-            .collect(),
-        return_type: parsed.return_type.clone(),
-        aggregate: true,
-    };
-    wasm::validate::check_module(wasm_bytes.clone(), contract)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
-
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| DdlError::internal("system clock"))?
@@ -87,6 +73,10 @@ pub async fn create_wasm_aggregate(
         descriptor_version: 0,
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
+
+    wasm::validate::check_function(&stored)
+        .await
+        .map_err(|e| DdlError::from_error(&e))?;
 
     propose_function(state, database_id, &stored, parsed.or_replace).await?;
     emit_function_put(state, &stored);

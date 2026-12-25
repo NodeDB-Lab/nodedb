@@ -22,6 +22,7 @@ use super::super::admission::admit_without_rate_limit;
 use super::super::auth::{ApiError, AppState, ResolvedIdentity, require_tenant_admin_for_database};
 use super::super::peer::PeerAddr;
 use crate::control::planner::wasm;
+use crate::control::security::catalog::StoredFunction;
 
 /// Largest accepted raw WASM upload body (10 MiB).
 ///
@@ -73,7 +74,7 @@ pub async fn upload_wasm(
     let catalog = state.shared.credentials.catalog();
 
     // Verify the function exists and is a WASM function.
-    let func = match catalog.get_function_in_database(database_id, tenant_id, &name) {
+    let mut func = match catalog.get_function_in_database(database_id, tenant_id, &name) {
         Ok(Some(f)) => f,
         Ok(None) => {
             return Ok((
@@ -110,22 +111,23 @@ pub async fn upload_wasm(
         }
     };
 
-    let contract = wasm::validate::ModuleContract {
-        function: name.clone(),
-        parameter_types: func
-            .parameters
-            .iter()
-            .map(|p| p.data_type.clone())
-            .collect(),
-        return_type: func.return_type.clone(),
-        aggregate: func.body_sql == wasm::wit::AGGREGATE_BODY,
-    };
-    if let Err(e) = wasm::validate::check_module(body.to_vec(), contract).await {
-        return Ok((StatusCode::BAD_REQUEST, format!("invalid WASM module: {e}")).into_response());
+    func.wasm_hash = Some(hash.clone());
+    func.wasm_module = Some(body.to_vec().into());
+    wasm::validate::check_function(&func).await?;
+
+    // Compiling takes seconds. The proposal writes the whole row, so it goes
+    // out only over the row the module was checked against.
+    let current = catalog.get_function_in_database(database_id, tenant_id, &name)?;
+    if !is_same_definition(&func, current.as_ref()) {
+        return Err(ApiError::HttpStatus(
+            StatusCode::CONFLICT.as_u16(),
+            format!("function '{name}' changed during the upload; upload the module again"),
+        ));
     }
 
     // The new module goes onto the record read under the lock, so a
     // concurrent ALTER FUNCTION stays.
+    let checked = func.clone();
     let replace_module = propose_rewrite(
         &state.shared,
         |catalog| catalog.get_function_in_database(database_id, tenant_id, &name),
@@ -135,6 +137,14 @@ pub async fn upload_wasm(
                 return Err(DdlError::new(
                     "42809",
                     format!("function '{name}' is not a WASM function"),
+                ));
+            }
+            if !is_same_definition(&checked, Some(func)) {
+                return Err(DdlError::new(
+                    "40001",
+                    format!(
+                        "function '{name}' changed during the upload; upload the module again"
+                    ),
                 ));
             }
             func.wasm_hash = Some(hash.clone());
@@ -149,17 +159,26 @@ pub async fn upload_wasm(
         replace_module,
     )
     .await;
-    if let Err(e) = proposed {
-        return Ok((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("metadata propose error: {}", e.message),
-        )
-            .into_response());
-    }
+    let updated = match proposed {
+        Ok(updated) => updated,
+        Err(e) if e.sqlstate == "40001" => {
+            return Err(ApiError::HttpStatus(
+                StatusCode::CONFLICT.as_u16(),
+                e.message,
+            ));
+        }
+        Err(e) => {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("metadata propose error: {}", e.message),
+            )
+                .into_response());
+        }
+    };
 
     crate::control::server::shared::ddl::neutral::function::create::emit_function_put(
         &state.shared,
-        &func,
+        &updated,
     );
 
     state.shared.audit_record_with_db(
@@ -175,6 +194,14 @@ pub async fn upload_wasm(
         serde_json::json!({"hash": hash}).to_string(),
     )
         .into_response())
+}
+
+/// Whether `current` is the definition `checked` was read from.
+fn is_same_definition(checked: &StoredFunction, current: Option<&StoredFunction>) -> bool {
+    current.is_some_and(|row| {
+        row.descriptor_version == checked.descriptor_version
+            && row.modification_hlc == checked.modification_hlc
+    })
 }
 
 /// Enforce the module size again after extraction so direct handler calls and
