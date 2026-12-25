@@ -8,6 +8,7 @@
 //! the record into live enforcement on every node: the admission registry's
 //! tenant connection cap and the memory governor's tenant byte ceiling.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use nodedb_sql::ddl_ast::AlterTenantOperation;
 use nodedb_types::QuotaRecord;
 
@@ -17,7 +18,6 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::replicate::propose_and_apply_async;
 use super::support::{authorize_and_resolve_tenant_in_database, status};
 
 /// Handle `ALTER TENANT <name> IN DATABASE <db> SET QUOTA (...)`.
@@ -39,28 +39,34 @@ pub async fn handle_alter_tenant_quota(
     let catalog = state.credentials.catalog();
     let AlterTenantOperation::SetQuota(spec) = operation;
 
-    // Load existing record (or DEFAULT) and keep a verbatim copy so the audit
-    // entry records the exact before/after; the catalog layer enforces the
-    // sum-of-tenant-quotas ≤ database-quota invariant on `check_tenant_quota`.
-    let before = catalog
-        .get_tenant_quota(db_id, tenant_id)
-        .map_err(|e| DdlError::from_error_in_context("quota read failed", &e))?
-        .unwrap_or(QuotaRecord::DEFAULT);
-    let mut record = before.clone();
-    record.merge(spec);
-
-    catalog
-        .check_tenant_quota(db_id, tenant_id, &record)
-        .map_err(|e| DdlError::from_error(&e))?;
-
-    // Replicated: every node writes the row and installs the quota in its live
-    // enforcement components via post-apply.
-    propose_and_apply_async(
+    // The record is merged under the lock, so two SET QUOTA statements of
+    // different fields both stay. `before` is the row the merge started from.
+    // The catalog layer enforces the sum-of-tenant-quotas <= database-quota
+    // invariant in `check_tenant_quota`. Every node writes the row and installs
+    // the quota in its live enforcement components via post-apply.
+    let mut before = QuotaRecord::DEFAULT;
+    let (_, record) = propose_rewrite(
         state,
-        &CatalogEntry::PutTenantQuota {
+        |catalog| {
+            Ok(Some(
+                catalog
+                    .get_tenant_quota(db_id, tenant_id)?
+                    .unwrap_or(QuotaRecord::DEFAULT),
+            ))
+        },
+        DdlError::internal("quota read planned no row"),
+        |record| {
+            before = record.clone();
+            record.merge(spec);
+            catalog
+                .check_tenant_quota(db_id, tenant_id, record)
+                .map_err(|e| DdlError::from_error(&e))?;
+            Ok(Vec::new())
+        },
+        |record| CatalogEntry::PutTenantQuota {
             db_id: db_id.as_u64(),
             tenant_id: tenant_id.as_u64(),
-            record: Box::new(record.clone()),
+            record: Box::new(record),
         },
     )
     .await?;
