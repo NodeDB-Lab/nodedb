@@ -26,6 +26,7 @@
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::catalog_overlay::visible_in_block;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use crate::control::server::shared::session::ddl_buffer;
 use nodedb_types::DatabaseId;
 
@@ -228,29 +229,35 @@ pub async fn alter_type_add_value(
     require_tenant_admin(identity, "alter custom types")?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    let mut stored = visible_type(state, database_id.as_u64(), tenant_id, type_name)
-        .ok_or_else(|| err("42704", &format!("type '{type_name}' does not exist")))?;
+    let database_id = database_id.as_u64();
+    propose_rewrite(
+        state,
+        |_| Ok(visible_type(state, database_id, tenant_id, type_name)),
+        err("42704", &format!("type '{type_name}' does not exist")),
+        |stored| {
+            let labels = match &mut stored.def {
+                CustomTypeDef::Enum { labels } => labels,
+                CustomTypeDef::Composite { .. } => {
+                    return Err(err(
+                        "42809",
+                        &format!("type '{type_name}' is not an enum type"),
+                    ));
+                }
+            };
 
-    let labels = match &mut stored.def {
-        CustomTypeDef::Enum { labels } => labels,
-        CustomTypeDef::Composite { .. } => {
-            return Err(err(
-                "42809",
-                &format!("type '{type_name}' is not an enum type"),
-            ));
-        }
-    };
+            if labels.iter().any(|l| l == label) {
+                return Err(err(
+                    "42710",
+                    &format!("enum label '{label}' already exists in type '{type_name}'"),
+                ));
+            }
 
-    if labels.iter().any(|l| l == label) {
-        return Err(err(
-            "42710",
-            &format!("enum label '{label}' already exists in type '{type_name}'"),
-        ));
-    }
-
-    labels.push(label.to_string());
-
-    persist_and_register(state, stored).await?;
+            labels.push(label.to_string());
+            Ok(Vec::new())
+        },
+        |stored| CatalogEntry::PutCustomType(Box::new(stored)),
+    )
+    .await?;
 
     Ok(status("ALTER TYPE"))
 }
@@ -295,23 +302,6 @@ pub fn show_types(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
-
-/// Persist the entry to catalog and register in the in-memory registry.
-///
-/// The registry takes the record the catalog wrote, never `stored`: the
-/// catalog assigns the OID and `stored` does not carry it. The post-apply lane
-/// registers the written record on every node, this one included, so the
-/// handler registers nothing.
-async fn persist_and_register(
-    state: &SharedState,
-    stored: StoredCustomType,
-) -> Result<(), DdlError> {
-    let entry = crate::control::catalog_entry::CatalogEntry::PutCustomType(Box::new(stored));
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    Ok(())
-}
 
 /// Propose a new custom type, refused with 42710 when a type of that name is
 /// visible under the DDL preparation lock.
