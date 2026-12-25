@@ -161,7 +161,7 @@ fn replicate_verdict(state: &SharedState, verdict: StoredAuthUser, log_id: Strin
         if let Err(e) = propose_verdict(&owner, verdict).await {
             warn!(
                 user_id = %log_id,
-                error = %e,
+                error = %e.message,
                 "escalation verdict persisted locally but could not be replicated"
             );
         }

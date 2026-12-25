@@ -21,12 +21,11 @@ pub async fn update_collection(
         let current = catalog
             .get_collection(seen.database_id, seen.tenant_id, &seen.name)?
             .filter(|row| row.incarnation == seen.incarnation && row.is_active == seen.is_active);
-        Ok(match current {
-            Some(mut row) if edit(&mut row) => {
-                vec![CatalogEntry::PutCollection(Box::new(row))]
-            }
-            _ => Vec::new(),
-        })
+        let changed = current.and_then(|mut row| edit(&mut row).then_some(row));
+        Ok(changed
+            .map(|row| CatalogEntry::PutCollection(Box::new(row)))
+            .into_iter()
+            .collect())
     })
     .await?;
     Ok(())
