@@ -170,6 +170,13 @@ pub fn make_sequence(name: &str) -> StoredSequence {
     )
 }
 
+/// The sequence a `SERIAL` column of `collection` creates.
+pub fn make_owned_sequence(name: &str, collection: &str) -> StoredSequence {
+    let mut sequence = make_sequence(name);
+    sequence.owned_by_collection = Some(collection.into());
+    sequence
+}
+
 pub fn make_schedule(name: &str) -> ScheduleDef {
     ScheduleDef {
         tenant_id: TENANT,

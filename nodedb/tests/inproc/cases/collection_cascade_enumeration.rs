@@ -18,7 +18,8 @@ use nodedb::event::cdc::stream_def::ChangeStreamDef;
 use nodedb::types::DatabaseId;
 
 use super::catalog_integrity_helpers::{
-    TENANT, make_catalog, make_mv_sourced, make_schedule, make_sequence, make_stream, make_trigger,
+    TENANT, make_catalog, make_mv_sourced, make_owned_sequence, make_schedule, make_stream,
+    make_trigger,
 };
 
 fn put_rls(catalog: &nodedb::control::security::catalog::SystemCatalog, name: &str, coll: &str) {
@@ -70,13 +71,13 @@ fn orchestrator_enumerates_every_kind() {
     // Implicit sequences for `users.id`, `users.created_at`, plus one
     // unrelated sequence for a sibling collection.
     catalog
-        .put_sequence(&make_sequence("users_id_seq"))
+        .put_sequence(&make_owned_sequence("users_id_seq", "users"))
         .unwrap();
     catalog
-        .put_sequence(&make_sequence("users_created_at_seq"))
+        .put_sequence(&make_owned_sequence("users_created_at_seq", "users"))
         .unwrap();
     catalog
-        .put_sequence(&make_sequence("orders_id_seq"))
+        .put_sequence(&make_owned_sequence("orders_id_seq", "orders"))
         .unwrap();
 
     // Triggers — two on users, one on orders (ignored).
@@ -143,7 +144,7 @@ fn orchestrator_enumerates_every_kind() {
 fn per_kind_finders_match_orchestrator() {
     let (_tmp, catalog) = make_catalog();
     catalog
-        .put_sequence(&make_sequence("books_id_seq"))
+        .put_sequence(&make_owned_sequence("books_id_seq", "books"))
         .unwrap();
     catalog
         .put_trigger(&make_trigger("t_books_ins", "books"))
@@ -212,7 +213,7 @@ fn empty_catalog_has_no_dependents() {
 fn visited_set_suppresses_duplicates_across_calls() {
     let (_tmp, catalog) = make_catalog();
     catalog
-        .put_sequence(&make_sequence("users_id_seq"))
+        .put_sequence(&make_owned_sequence("users_id_seq", "users"))
         .unwrap();
 
     let mut visited = HashSet::new();
@@ -236,7 +237,7 @@ fn cross_tenant_dependents_are_ignored() {
 
     // Tenant 1 (TENANT): one of each kind on "users".
     catalog
-        .put_sequence(&make_sequence("users_id_seq"))
+        .put_sequence(&make_owned_sequence("users_id_seq", "users"))
         .unwrap();
     catalog
         .put_trigger(&make_trigger("t_users", "users"))
@@ -244,7 +245,7 @@ fn cross_tenant_dependents_are_ignored() {
 
     // Tenant 2 fixtures — identical names. These must not leak
     // into the cascade report for tenant 1.
-    let mut other_seq = make_sequence("users_id_seq");
+    let mut other_seq = make_owned_sequence("users_id_seq", "users");
     other_seq.tenant_id = 2;
     catalog.put_sequence(&other_seq).unwrap();
     let mut other_trig = make_trigger("t_users", "users");
@@ -298,7 +299,9 @@ fn mv_cycle_detection_returns_cascade_cycle_error() {
 #[test]
 fn dependents_error_variant_carries_structured_payload() {
     let (_tmp, catalog) = make_catalog();
-    catalog.put_sequence(&make_sequence("logs_id_seq")).unwrap();
+    catalog
+        .put_sequence(&make_owned_sequence("logs_id_seq", "logs"))
+        .unwrap();
     catalog
         .put_trigger(&make_trigger("t_logs", "logs"))
         .unwrap();
