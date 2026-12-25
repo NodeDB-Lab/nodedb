@@ -93,6 +93,9 @@ async fn propose_and_apply_locally(
     // descriptor receive distinct versions in commit order.
     // A buffered entry runs its data-log steps when its COMMIT finalizes.
     if crate::control::server::shared::session::ddl_buffer::try_buffer(entry.clone()) {
+        crate::control::server::shared::session::ddl_buffer::observe_targets(
+            shared.credentials.catalog(),
+        )?;
         return Ok((ProposeOutcome::Buffered, DataLogTargets::default()));
     }
 

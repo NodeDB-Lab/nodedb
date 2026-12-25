@@ -112,6 +112,7 @@ where
         for entry in &entries {
             ddl_buffer::try_buffer(entry.clone());
         }
+        ddl_buffer::observe_targets(shared.credentials.catalog())?;
         return Ok(CatalogBatch {
             outcome: BatchOutcome::Buffered,
             entries,

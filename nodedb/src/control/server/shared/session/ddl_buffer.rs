@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::catalog::StoredCollection;
+use crate::control::security::catalog::SystemCatalog;
 
 use super::audit_context::AuditCtx;
 use super::create_guard::CreateGuard;
@@ -48,6 +49,9 @@ pub struct BufferedDdl {
     /// The name check COMMIT repeats for a create, set by
     /// [`attach_create_guard`].
     pub guard: Option<CreateGuard>,
+    /// The committed record the entry targets, as its statement left it. Set
+    /// by [`observe_targets`].
+    pub seen: Option<Option<Vec<u8>>>,
 }
 
 /// Unstamped DDL entries buffered during a transaction.
@@ -128,6 +132,7 @@ pub fn try_buffer(entry: CatalogEntry) -> bool {
             effects: Vec::new(),
             create_must_be_absent: false,
             guard: None,
+            seen: None,
         });
         true
     })
@@ -194,6 +199,28 @@ pub fn attach_create_guard(from_end: usize, guard: CreateGuard) -> bool {
             _ => false,
         }
     })
+}
+
+/// Record the committed target of every entry buffered without one.
+pub fn observe_targets(catalog: &SystemCatalog) -> crate::Result<()> {
+    let pending: Vec<(usize, CatalogEntry)> = with_slot(Vec::new(), |b| {
+        b.borrow()
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, item)| item.seen.is_none())
+            .map(|(at, item)| (at, item.entry.clone()))
+            .collect()
+    });
+    for (at, entry) in pending {
+        let seen = without_overlay(|| super::stale_target::committed_target(&entry, catalog))?;
+        with_slot((), |b| {
+            if let Some(item) = b.borrow_mut().as_mut().and_then(|buf| buf.get_mut(at)) {
+                item.seen = Some(seen);
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Run `f` with this connection's open DDL buffer set aside, so a read sees
