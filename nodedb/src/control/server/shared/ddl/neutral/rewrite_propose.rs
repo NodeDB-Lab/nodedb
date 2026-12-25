@@ -26,7 +26,7 @@ pub(crate) async fn propose_rewrite<R: Clone + Send>(
     read: impl FnOnce(&SystemCatalog) -> crate::Result<Option<R>> + Send,
     gone: DdlError,
     edit: impl FnOnce(&mut R) -> Result<Vec<CatalogEntry>, DdlError> + Send,
-    entry: fn(R) -> CatalogEntry,
+    entry: impl FnOnce(R) -> CatalogEntry + Send,
 ) -> Result<(ProposeOutcome, R), DdlError> {
     let mut planned = None;
     let mut refused = None;
