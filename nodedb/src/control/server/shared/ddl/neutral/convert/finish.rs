@@ -35,6 +35,9 @@ pub(super) fn finish_conversion(
         changed.push("its columns".to_string());
     }
     let to_schemaless = converted.collection_type.is_schemaless();
+    if !to_schemaless {
+        changed.extend(changed_columns(&seen.fields, &row.fields));
+    }
     // A schemaless target records the fields the row lists, unless they name
     // columns the re-encoded rows do not hold.
     if !to_schemaless || columns_changed {
@@ -67,6 +70,20 @@ fn changed_guards(before: &[TypeGuardFieldDef], after: &[TypeGuardFieldDef]) -> 
         .filter(|guard| !before.contains(guard))
         .chain(dropped)
         .map(|guard| format!("the type guard on '{}'", guard.field))
+        .collect()
+}
+
+/// The columns added, retyped or dropped between `before` and `after`. A
+/// schemaless collection records them in its field list alone.
+fn changed_columns(before: &[(String, String)], after: &[(String, String)]) -> Vec<String> {
+    let dropped = before
+        .iter()
+        .filter(|(name, _)| after.iter().all(|(other, _)| other != name));
+    after
+        .iter()
+        .filter(|field| !before.contains(field))
+        .chain(dropped)
+        .map(|(name, _)| format!("the column '{name}'"))
         .collect()
 }
 
