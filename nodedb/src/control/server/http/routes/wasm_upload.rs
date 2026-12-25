@@ -138,7 +138,7 @@ pub async fn upload_wasm(
                 ));
             }
             func.wasm_hash = Some(hash.clone());
-            func.wasm_module = Some(body.to_vec());
+            func.wasm_module = Some(body.to_vec().into());
             Ok(Vec::new())
         },
         |func| CatalogEntry::PutFunction(Box::new(func)),

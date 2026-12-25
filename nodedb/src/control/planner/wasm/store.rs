@@ -8,7 +8,10 @@
 //! function metadata catalog (which maps `(tenant_id, function_name)` to
 //! `hash`). Do not delete a hash while any tenant's function references it.
 
+use super::config::WasmConfig;
 use super::runtime::sha256_hex;
+use crate::control::security::catalog::types::SystemCatalog;
+use crate::control::security::catalog::{FunctionLanguage, StoredFunction};
 
 /// Validate a WASM binary and return its content-addressed SHA-256 hash.
 pub fn validate_wasm_binary(wasm_bytes: &[u8], max_size: usize) -> crate::Result<String> {
@@ -41,7 +44,7 @@ pub fn validate_wasm_binary(wasm_bytes: &[u8], max_size: usize) -> crate::Result
 /// The hash is used as the key for deduplication and cache lookup.
 #[cfg(test)]
 pub fn store_wasm_binary(
-    catalog: &crate::control::security::catalog::types::SystemCatalog,
+    catalog: &SystemCatalog,
     wasm_bytes: &[u8],
     max_size: usize,
 ) -> crate::Result<String> {
@@ -58,10 +61,7 @@ pub fn store_wasm_binary(
 }
 
 /// Return whether a local content-addressed WASM binary exists.
-pub fn wasm_binary_exists(
-    catalog: &crate::control::security::catalog::types::SystemCatalog,
-    hash: &str,
-) -> crate::Result<bool> {
+pub fn wasm_binary_exists(catalog: &SystemCatalog, hash: &str) -> crate::Result<bool> {
     let key = format!("wasm_module:{hash}");
     catalog
         .get_raw(key.as_bytes())
@@ -72,10 +72,7 @@ pub fn wasm_binary_exists(
 }
 
 /// Load a WASM binary from the system catalog by its content hash.
-pub fn load_wasm_binary(
-    catalog: &crate::control::security::catalog::types::SystemCatalog,
-    hash: &str,
-) -> crate::Result<Vec<u8>> {
+pub fn load_wasm_binary(catalog: &SystemCatalog, hash: &str) -> crate::Result<Vec<u8>> {
     let key = format!("wasm_module:{hash}");
     catalog
         .get_raw(key.as_bytes())
@@ -91,7 +88,7 @@ pub fn load_wasm_binary(
 /// content hash and current size/magic constraints. This is used before a
 /// metadata reproposal so an ALTER cannot replicate a payloadless WASM entry.
 pub fn load_verified_wasm_binary(
-    catalog: &crate::control::security::catalog::types::SystemCatalog,
+    catalog: &SystemCatalog,
     hash: &str,
     max_size: usize,
 ) -> crate::Result<Vec<u8>> {
@@ -104,3 +101,27 @@ pub fn load_verified_wasm_binary(
     }
     Ok(bytes)
 }
+
+/// Load the module of `function` from `catalog` into its transport field.
+///
+/// A catalog row holds only the hash. Every entry built from a row that leaves
+/// this node or outlives the row carries the module itself. A SQL function has
+/// none, and a module already attached stays.
+pub fn attach_module(function: &mut StoredFunction, catalog: &SystemCatalog) -> crate::Result<()> {
+    if function.language != FunctionLanguage::Wasm || function.wasm_module.is_some() {
+        return Ok(());
+    }
+    let hash = function
+        .wasm_hash
+        .as_deref()
+        .ok_or_else(|| crate::Error::Internal {
+            detail: format!("WASM function '{}' has no module hash", function.name),
+        })?;
+    let bytes = load_verified_wasm_binary(catalog, hash, WasmConfig::default().max_binary_size)?;
+    function.wasm_module = Some(bytes.into());
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

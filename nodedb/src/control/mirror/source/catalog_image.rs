@@ -14,6 +14,7 @@ use nodedb_types::DatabaseId;
 
 use crate::Error;
 use crate::control::catalog_entry::{self, CatalogEntry};
+use crate::control::planner::wasm::store::attach_module;
 use crate::control::security::catalog::SystemCatalog;
 
 /// The entries that name one database, in the order a mirror installs them.
@@ -73,7 +74,13 @@ pub(super) fn catalog_image(
         CatalogEntry::PutIndexRecord,
     );
     image.push_all(catalog.load_all_owners()?, CatalogEntry::PutOwner);
-    image.push_all(catalog.load_all_functions()?, CatalogEntry::PutFunction);
+    for mut function in catalog.load_all_functions()? {
+        // The mirror holds none of this cluster's modules.
+        if function.database_id == database {
+            attach_module(&mut function, catalog)?;
+            image.push(CatalogEntry::PutFunction(Box::new(function)));
+        }
+    }
     image.push_all(catalog.load_all_procedures()?, CatalogEntry::PutProcedure);
     image.push_all(catalog.load_all_triggers()?, CatalogEntry::PutTrigger);
     image.push_all(catalog.load_all_schedules()?, CatalogEntry::PutSchedule);

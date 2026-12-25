@@ -78,7 +78,7 @@ pub async fn create_wasm_aggregate(
         security: FunctionSecurity::Invoker,
         language: FunctionLanguage::Wasm,
         wasm_hash: Some(hash),
-        wasm_module: Some(wasm_bytes),
+        wasm_module: Some(wasm_bytes.into()),
         dependencies: vec![],
         wasm_fuel: parsed.limits.fuel.unwrap_or(config.default_fuel),
         wasm_memory: parsed.limits.memory.unwrap_or(config.default_memory_bytes),

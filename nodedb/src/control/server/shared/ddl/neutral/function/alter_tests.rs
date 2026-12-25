@@ -1,35 +1,9 @@
 use super::*;
 use crate::control::planner::wasm::store::{store_wasm_binary, validate_wasm_binary};
-use crate::control::security::catalog::{
-    FunctionLanguage, FunctionParam, FunctionSecurity, FunctionVolatility, StoredFunction,
-    SystemCatalog,
-};
+use crate::control::security::catalog::{StoredFunction, SystemCatalog};
 
 fn wasm_function(hash: String) -> StoredFunction {
-    StoredFunction {
-        tenant_id: 1,
-        database_id: nodedb_types::DatabaseId::DEFAULT,
-        name: "f".into(),
-        parameters: vec![FunctionParam {
-            name: "x".into(),
-            data_type: "INT".into(),
-        }],
-        return_type: "INT".into(),
-        body_sql: String::new(),
-        compiled_body_sql: None,
-        volatility: FunctionVolatility::Volatile,
-        security: FunctionSecurity::Invoker,
-        language: FunctionLanguage::Wasm,
-        wasm_hash: Some(hash),
-        wasm_module: None,
-        dependencies: vec![],
-        wasm_fuel: 1,
-        wasm_memory: 1,
-        owner: "admin".into(),
-        created_at: 0,
-        descriptor_version: 0,
-        modification_hlc: nodedb_types::Hlc::ZERO,
-    }
+    StoredFunction::wasm_for_test("f", Some(hash), None)
 }
 
 #[test]

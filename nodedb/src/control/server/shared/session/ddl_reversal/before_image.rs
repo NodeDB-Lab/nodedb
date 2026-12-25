@@ -4,6 +4,7 @@
 
 use crate::control::catalog_entry::incarnation::target::delete_key;
 use crate::control::catalog_entry::{self, CatalogEntry};
+use crate::control::planner::wasm::store::attach_module;
 use crate::control::security::catalog::SystemCatalog;
 use crate::types::DatabaseId;
 
@@ -40,17 +41,15 @@ pub(in crate::control::server::shared::session) fn committed_before_image(
         } => catalog
             .get_committed_materialized_view(*database_id, *tenant_id, name)?
             .map(|prior| CatalogEntry::PutMaterializedView(Box::new(prior))),
-        CatalogEntry::PutFunction(stored) => catalog
-            .get_committed_function_in_database(stored.database_id, stored.tenant_id, &stored.name)?
-            .map(|prior| CatalogEntry::PutFunction(Box::new(prior))),
+        CatalogEntry::PutFunction(stored) => {
+            function_image(catalog, stored.database_id, stored.tenant_id, &stored.name)?
+        }
         CatalogEntry::DeleteFunction {
             database_id,
             tenant_id,
             name,
             ..
-        } => catalog
-            .get_committed_function_in_database(*database_id, *tenant_id, name)?
-            .map(|prior| CatalogEntry::PutFunction(Box::new(prior))),
+        } => function_image(catalog, *database_id, *tenant_id, name)?,
         CatalogEntry::PutProcedure(stored) => catalog
             .get_committed_procedure_in_database(
                 stored.database_id,
@@ -292,6 +291,23 @@ pub(in crate::control::server::shared::session) fn committed_before_image(
         | CatalogEntry::DeletePushProvider { .. } => None,
     };
     prior.as_ref().map(catalog_entry::encode).transpose()
+}
+
+/// The committed function with its module. The entry this image reverses can
+/// remove the last reference to the module, and the catalog then drops it.
+fn function_image(
+    catalog: &SystemCatalog,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> crate::Result<Option<CatalogEntry>> {
+    let Some(mut prior) =
+        catalog.get_committed_function_in_database(database_id, tenant_id, name)?
+    else {
+        return Ok(None);
+    };
+    attach_module(&mut prior, catalog)?;
+    Ok(Some(CatalogEntry::PutFunction(Box::new(prior))))
 }
 
 /// Whether the catalog still holds exactly what `last` left behind: the row it

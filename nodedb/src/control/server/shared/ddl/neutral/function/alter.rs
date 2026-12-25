@@ -7,6 +7,7 @@
 //! protocol-neutral [`DdlResult`] / [`DdlError`].
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::planner::wasm::store::attach_module;
 use crate::control::planner::wasm::{WasmConfig, limits::WasmLimits, limits::parse_limits};
 use crate::control::security::catalog::{StoredFunction, SystemCatalog};
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -23,28 +24,15 @@ fn attach_wasm_payload_for_reproposal(
     func: &mut crate::control::security::catalog::StoredFunction,
     catalog: &crate::control::security::catalog::SystemCatalog,
 ) -> Result<(), DdlError> {
-    if func.language != crate::control::security::catalog::FunctionLanguage::Wasm {
-        return Ok(());
-    }
-    let hash = func.wasm_hash.as_deref().ok_or_else(|| {
-        DdlError::new("55000", "WASM function metadata is missing its module hash")
-    })?;
-    func.wasm_module = Some(
-        crate::control::planner::wasm::store::load_verified_wasm_binary(
-            catalog,
-            hash,
-            crate::control::planner::wasm::WasmConfig::default().max_binary_size,
+    attach_module(func, catalog).map_err(|error| {
+        DdlError::new(
+            "55000",
+            format!(
+                "cannot alter WASM function '{}': its module is unavailable or invalid: {error}",
+                func.name
+            ),
         )
-        .map_err(|error| {
-            DdlError::new(
-                "55000",
-                format!(
-                    "cannot alter WASM function: local module '{hash}' is unavailable or invalid: {error}"
-                ),
-            )
-        })?,
-    );
-    Ok(())
+    })
 }
 
 /// Handle `ALTER FUNCTION <name> OWNER TO <new_owner>`
