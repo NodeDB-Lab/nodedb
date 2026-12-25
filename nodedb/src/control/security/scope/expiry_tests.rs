@@ -1,5 +1,6 @@
 use super::*;
 use crate::control::cluster::test_one_node;
+use crate::control::security::scope::grant::replication::propose_grant;
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
