@@ -21,7 +21,9 @@ use nodedb_types::{CollectionType, DatabaseId, DocumentMode};
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::collection::crdt_generated::refuse_crdt_generated_field;
-use crate::control::server::shared::ddl::neutral::collection::create::build_post_create::serial_sequence_entries;
+use crate::control::server::shared::ddl::neutral::collection::create::build_post_create::{
+    refuse_taken_sequences, serial_sequence_entries,
+};
 use crate::control::server::shared::ddl::neutral::collection::helpers::parse_origin_column_def;
 use crate::control::server::shared::ddl::neutral::column_default::{
     DeclaredColumn, validate_column_default,
@@ -131,6 +133,7 @@ pub(super) async fn alter_table_add_column(
     // The entry replicates through the metadata raft group and registers on
     // every core in its post-apply, exactly as a CREATE's entry does.
     rewrite_schema(state, &seen, |coll| {
+        refuse_taken_sequences(state, &sequences)?;
         refuse_crdt_generated_field(coll.crdt, &column.name, column.generated_expr.is_some())?;
 
         // Exhaustive, so a new collection type is a compile error here.
