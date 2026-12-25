@@ -18,6 +18,7 @@
 //! guard lives at the call site in `neutral::router`, not here, because the
 //! typed AST claims the `IN DATABASE` form first.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use nodedb_types::QuotaRecord;
 
 use crate::control::catalog_entry::entry::CatalogEntry;
@@ -27,7 +28,6 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::replicate::propose_and_apply_async;
 use super::support::{ddl_err, resolve_tenant_ref, status, tenant_exists};
 
 pub async fn alter_tenant(
@@ -89,45 +89,47 @@ pub async fn alter_tenant(
 
     // Start from the stored record so an unset field keeps the value the
     // operator set on an earlier statement.
-    let before = catalog
-        .get_tenant_quota(database_id, tenant_id)
-        .map_err(|e| DdlError::from_error_in_context("quota read failed", &e))?
-        .unwrap_or(QuotaRecord::DEFAULT);
-    let mut record = before.clone();
-    match field.as_str() {
-        "max_memory_bytes" => record.max_memory_bytes = value,
-        "max_storage_bytes" => record.max_storage_bytes = value,
-        "max_spill_bytes" => record.max_spill_bytes = value,
-        "max_concurrent_requests" => record.max_concurrent_requests = quota_u32(&field, value)?,
-        "max_qps" => record.max_qps = quota_u32(&field, value)?,
-        "max_vector_dim" => record.max_vector_dim = quota_u32(&field, value)?,
-        "max_graph_depth" => record.max_graph_depth = quota_u32(&field, value)?,
-        "deactivated_collection_retention_days" => {
-            record.deactivated_collection_retention_days = Some(quota_u32(&field, value)?);
-        }
-        other => {
-            return Err(ddl_err(
-                "42601",
-                format!(
-                    "unknown quota field: {other}. Valid: max_memory_bytes, max_storage_bytes, max_spill_bytes, max_concurrent_requests, max_qps, max_vector_dim, max_graph_depth, deactivated_collection_retention_days"
-                ),
-            ));
-        }
-    }
-
-    // The catalog enforces the sum-of-tenant-quotas ≤ database-quota ceiling.
-    catalog
-        .check_tenant_quota(database_id, tenant_id, &record)
-        .map_err(|e| DdlError::from_error(&e))?;
-
-    // Replicated: every node writes the row and installs the cap in its live
-    // enforcement components via post-apply.
-    propose_and_apply_async(
+    // The record is changed under the lock, so two SET QUOTA statements of
+    // different fields both stay. The catalog enforces the
+    // sum-of-tenant-quotas <= database-quota ceiling. Every node writes the row
+    // and installs the cap in its live enforcement components via post-apply.
+    let mut before = QuotaRecord::DEFAULT;
+    let (_, record) = propose_rewrite(
         state,
-        &CatalogEntry::PutTenantQuota {
+        |catalog| Ok(Some(catalog
+            .get_tenant_quota(database_id, tenant_id)?.unwrap_or(QuotaRecord::DEFAULT))),
+        DdlError::internal("quota read planned no row"),
+        |record| {
+        before = record.clone();
+        match field.as_str() {
+            "max_memory_bytes" => record.max_memory_bytes = value,
+            "max_storage_bytes" => record.max_storage_bytes = value,
+            "max_spill_bytes" => record.max_spill_bytes = value,
+            "max_concurrent_requests" => record.max_concurrent_requests = quota_u32(&field, value)?,
+            "max_qps" => record.max_qps = quota_u32(&field, value)?,
+            "max_vector_dim" => record.max_vector_dim = quota_u32(&field, value)?,
+            "max_graph_depth" => record.max_graph_depth = quota_u32(&field, value)?,
+            "deactivated_collection_retention_days" => {
+                record.deactivated_collection_retention_days = Some(quota_u32(&field, value)?);
+            }
+            other => {
+                return Err(ddl_err(
+                    "42601",
+                    format!(
+                        "unknown quota field: {other}. Valid: max_memory_bytes, max_storage_bytes, max_spill_bytes, max_concurrent_requests, max_qps, max_vector_dim, max_graph_depth, deactivated_collection_retention_days"
+                    ),
+                ));
+            }
+        }
+        catalog
+            .check_tenant_quota(database_id, tenant_id, record)
+            .map_err(|e| DdlError::from_error(&e))?;
+            Ok(Vec::new())
+        },
+        |record| CatalogEntry::PutTenantQuota {
             db_id: database_id.as_u64(),
             tenant_id: tenant_id.as_u64(),
-            record: Box::new(record.clone()),
+            record: Box::new(record),
         },
     )
     .await?;

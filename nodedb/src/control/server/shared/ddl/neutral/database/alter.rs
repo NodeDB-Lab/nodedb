@@ -7,6 +7,7 @@
 //! The result is the protocol-neutral [`DdlResult`]. `MATERIALIZE` and
 //! `PROMOTE` delegate to the `materialize` / `mirror::promote` handlers.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use nodedb_sql::ddl_ast::AlterDatabaseOperation;
 use nodedb_types::{DatabaseId, QuotaRecord};
 
@@ -17,7 +18,6 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::replicate::propose_and_apply_async;
 use super::descriptor_propose::{
     Landed, already_exists, landed, name_held_by_other, propose_descriptor_change,
 };
@@ -119,30 +119,34 @@ pub async fn alter_database(
                 &format!("ALTER DATABASE {name} SET QUOTA"),
             )?;
             let (db_id, _descriptor) = resolve_descriptor(catalog, name, db_id)?;
-            // Load existing record (or DEFAULT) — kept verbatim for the audit
-            // before/after diff so operators can reconstruct what changed.
-            let before = catalog
-                .get_database_quota(db_id)
-                .map_err(|e| DdlError::from_error_in_context("quota read failed", &e))?
-                .unwrap_or(QuotaRecord::DEFAULT);
-            let mut record = before.clone();
-            record.merge(spec);
-
-            // Snapshot the live cluster-wide ceiling configured at startup
-            // from `[server]` config; the catalog layer enforces the
+            // The record is merged under the lock, so two SET QUOTA statements
+            // of different fields both stay. `before` is the row the merge
+            // started from, for the audit diff. The ceiling is the live
+            // `[server]` one, and the catalog layer enforces the
             // sum-of-database-quotas invariant against it.
             let ceiling = state.quota_ceiling_snapshot();
-            catalog
-                .check_database_quota(db_id, &record, &ceiling)
-                .map_err(|e| DdlError::from_error(&e))?;
-
-            // Replicated: every node writes the row and installs the quota in
-            // its live enforcement components via post-apply.
-            propose_and_apply_async(
+            let mut before = QuotaRecord::DEFAULT;
+            let (_, record) = propose_rewrite(
                 state,
-                &CatalogEntry::PutDatabaseQuota {
+                |catalog| {
+                    Ok(Some(
+                        catalog
+                            .get_database_quota(db_id)?
+                            .unwrap_or(QuotaRecord::DEFAULT),
+                    ))
+                },
+                DdlError::internal("quota read planned no row"),
+                |record| {
+                    before = record.clone();
+                    record.merge(spec);
+                    catalog
+                        .check_database_quota(db_id, record, &ceiling)
+                        .map_err(|e| DdlError::from_error(&e))?;
+                    Ok(Vec::new())
+                },
+                |record| CatalogEntry::PutDatabaseQuota {
                     db_id: db_id.as_u64(),
-                    record: Box::new(record.clone()),
+                    record: Box::new(record),
                 },
             )
             .await?;
