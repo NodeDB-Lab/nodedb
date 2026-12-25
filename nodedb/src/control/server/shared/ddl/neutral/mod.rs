@@ -93,6 +93,8 @@ mod relation_taken;
 pub mod replicate;
 pub mod retention_policy;
 pub(crate) mod rewrite_propose;
+#[cfg(test)]
+mod rewrite_race_tests;
 pub mod rls;
 pub mod role;
 mod role_checks;
