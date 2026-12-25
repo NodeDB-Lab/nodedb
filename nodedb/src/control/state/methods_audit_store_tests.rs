@@ -34,17 +34,19 @@ fn chain_verdict(state: &SharedState) -> Option<u64> {
         .broken_at
 }
 
-/// A flush moves and prunes entries, so it waits for a running
-/// verification to finish its scan.
+/// A long scan never holds up a flush, and the entries that flush moves and
+/// prunes do not disturb the verdict.
 #[cfg(feature = "failpoints")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_flush_waits_for_a_running_chain_verification() {
+async fn a_flush_runs_beside_a_chain_verification() {
     use std::time::{Duration, Instant};
 
     use crate::fail_point::{FailAction, FailGuard};
 
     let (state, _dir) = test_state();
-    record(&state, "row", 3);
+    record(&state, "persisted", 3);
+    assert!(state.flush_audit_log(), "the first rows reach the catalog");
+    record(&state, "buffered", 3);
     let _pause = FailGuard::install(
         "audit::verify::after_snapshot",
         FailAction::Sleep(Duration::from_secs(2)),
@@ -58,12 +60,16 @@ async fn a_flush_waits_for_a_running_chain_verification() {
     let started = Instant::now();
     let flusher = {
         let state = Arc::clone(&state);
-        tokio::task::spawn_blocking(move || state.flush_audit_log())
+        tokio::task::spawn_blocking(move || {
+            let committed = state.flush_audit_log();
+            state.prune_audit_by_count(2);
+            committed
+        })
     };
     assert!(flusher.await.expect("flush task"), "the flush commits");
     assert!(
-        started.elapsed() >= Duration::from_millis(1000),
-        "the flush ran inside the verification scan"
+        started.elapsed() < Duration::from_millis(1000),
+        "the flush waited for the verification scan"
     );
     assert_eq!(verifier.await.expect("verify task"), None);
 }

@@ -160,9 +160,10 @@ impl SharedState {
     /// Returns the report and the highest seq the log holds in that range.
     /// The scan holds one catalog or WAL entry at a time, plus a copy of the bounded buffer.
     /// It ends at the seq the tail hash belongs to, so a later record changes nothing.
-    /// The flush gate stays held during the scan so neither retention pruning
-    /// nor WAL truncation moves entries between snapshotting the buffer and
-    /// reading the catalog.
+    /// The flush gate covers the buffer snapshot and the opening of the catalog view,
+    /// so no flush or prune moves entries between the two.
+    /// The catalog scan runs without the gate, so a long log never holds up a flush.
+    /// Only a WAL-only range keeps the gate, because a flush truncates the WAL it reads.
     pub fn verify_audit_chain(
         &self,
         from_seq: u64,
@@ -170,7 +171,7 @@ impl SharedState {
     ) -> crate::Result<(ChainReport, Option<u64>)> {
         crate::control::security::audit::log_commit::hand_off_worker(|| {
             let control = self.lock_audit().flush_control();
-            let _gate = control.serialize();
+            let gate = control.serialize();
             let (buffered, wal_only, last_seq, tail_hash) = {
                 let log = self.lock_audit();
                 (
@@ -181,6 +182,9 @@ impl SharedState {
                 )
             };
 
+            let persisted = self.credentials.catalog().begin_audit_scan()?;
+            let _gate = wal_only.is_some().then_some(gate);
+
             crate::fail_point!("audit::verify::after_snapshot");
 
             let mut feed = ChainFeed {
@@ -188,12 +192,10 @@ impl SharedState {
                 last_fed: 0,
                 last_seq,
             };
-            self.credentials
-                .catalog()
-                .scan_audit_entries(last_seq, |entry| {
-                    feed.push(&entry);
-                    Ok(())
-                })?;
+            persisted.visit(last_seq, |entry| {
+                feed.push(&entry);
+                Ok(())
+            })?;
             let mut buffered = buffered.iter().peekable();
             if let Some(range) = wal_only {
                 self.visit_wal_only(range, |entry| {
