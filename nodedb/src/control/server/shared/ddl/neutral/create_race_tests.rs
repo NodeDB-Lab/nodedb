@@ -216,7 +216,8 @@ async fn wait_for_requests(requests: &AtomicUsize, want: usize) {
 /// Run two statements, each as the superuser it names, so that both read the
 /// catalog before either commits, and return the two outcomes.
 ///
-/// The preparation lock is held until both asked for it.
+/// The preparation lock is held until both asked for it. `first` asks first,
+/// and the lock is fair, so `first` commits first.
 pub(super) async fn race_pair(
     state: &Arc<SharedState>,
     first: (&'static str, &'static str),
@@ -231,7 +232,9 @@ pub(super) async fn race_pair(
             run_as(&state, &superuser_named(user), sql).await
         }))
     };
-    let (a, b) = (start(first), start(second));
+    let a = start(first);
+    wait_for_requests(&requests, 1).await;
+    let b = start(second);
     wait_for_requests(&requests, 2).await;
     drop(guard);
     (
