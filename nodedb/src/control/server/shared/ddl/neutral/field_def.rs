@@ -13,6 +13,7 @@
 //!
 //! Handlers build [`DdlResult`] directly and carry no pgwire wire types.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_types::DatabaseId;
 
 use crate::control::security::audit::{
@@ -93,38 +94,32 @@ pub async fn define_field(
     {
         let catalog = state.credentials.catalog();
         match catalog.get_collection(database_id, tenant_id.as_u64(), &collection) {
-            Ok(Some(mut coll)) => {
-                // Remove existing definition for this field if any.
-                coll.field_defs.retain(|f| f.name != field_name);
+            Ok(Some(coll)) => {
+                rewrite_collection(state, &coll, |coll| {
+                    // Remove existing definition for this field if any.
+                    coll.field_defs.retain(|f| f.name != field_name);
 
-                // `fields` is the canonical schema-structure source read by
-                // `catalog/schema.rs`, `maintenance/analyze.rs`,
-                // `collection/describe.rs`, `collection/insert.rs`,
-                // `create/register.rs`, and `ilp_listener.rs`. `field_defs`
-                // carries field behavior (defaults, asserts, generated). Both
-                // must stay in sync.
-                let resolved_type = if def.field_type.is_empty() {
-                    nodedb_types::columnar::UNTYPED_DECLARED_TYPE.to_string()
-                } else {
-                    def.field_type.clone()
-                };
-                coll.field_defs.push(def);
+                    // `fields` is the canonical schema-structure source read by
+                    // `catalog/schema.rs`, `maintenance/analyze.rs`,
+                    // `collection/describe.rs`, `collection/insert.rs`,
+                    // `create/register.rs`, and `ilp_listener.rs`. `field_defs`
+                    // carries field behavior (defaults, asserts, generated). Both
+                    // must stay in sync.
+                    let resolved_type = if def.field_type.is_empty() {
+                        nodedb_types::columnar::UNTYPED_DECLARED_TYPE.to_string()
+                    } else {
+                        def.field_type.clone()
+                    };
+                    coll.field_defs.push(def);
 
-                if let Some(entry) = coll.fields.iter_mut().find(|(n, _)| n == &field_name) {
-                    entry.1 = resolved_type;
-                } else {
-                    coll.fields.push((field_name.clone(), resolved_type));
-                }
-
-                // Replicated path, not a bare local write: the descriptor is
-                // replicated catalog state, and an in-place local mutation
-                // both diverges peers and breaks the version/bytes invariant
-                // the metadata applier enforces on replay after a restart.
-                if let Err(e) =
-                    crate::control::catalog_entry::persist_collection_replicated(state, &coll).await
-                {
-                    return Err(DdlError::from_error_in_context("save collection", &e));
-                }
+                    if let Some(entry) = coll.fields.iter_mut().find(|(n, _)| n == &field_name) {
+                        entry.1 = resolved_type;
+                    } else {
+                        coll.fields.push((field_name.clone(), resolved_type));
+                    }
+                    Ok(Vec::new())
+                })
+                .await?;
             }
             _ => {
                 return Err(err(
@@ -222,18 +217,13 @@ pub async fn define_event(
     {
         let catalog = state.credentials.catalog();
         match catalog.get_collection(database_id, tenant_id.as_u64(), &collection) {
-            Ok(Some(mut coll)) => {
-                coll.event_defs.retain(|e| e.name != event_name);
-                coll.event_defs.push(def);
-                // Replicated path, not a bare local write: the descriptor is
-                // replicated catalog state, and an in-place local mutation
-                // both diverges peers and breaks the version/bytes invariant
-                // the metadata applier enforces on replay after a restart.
-                if let Err(e) =
-                    crate::control::catalog_entry::persist_collection_replicated(state, &coll).await
-                {
-                    return Err(DdlError::from_error_in_context("save collection", &e));
-                }
+            Ok(Some(coll)) => {
+                rewrite_collection(state, &coll, |coll| {
+                    coll.event_defs.retain(|e| e.name != event_name);
+                    coll.event_defs.push(def);
+                    Ok(Vec::new())
+                })
+                .await?;
             }
             _ => {
                 return Err(err(
@@ -296,7 +286,7 @@ pub async fn remove_event(
     .map_err(|error| err("42501", &format!("permission denied: {}", error.resource())))?;
 
     let catalog = state.credentials.catalog();
-    let mut coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &collection) {
+    let coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &collection) {
         Ok(Some(coll)) => coll,
         Ok(None) => {
             return Err(err(
@@ -306,17 +296,18 @@ pub async fn remove_event(
         }
         Err(e) => return Err(DdlError::from_error_in_context("read collection", &e)),
     };
-    let before = coll.event_defs.len();
-    coll.event_defs.retain(|e| e.name != event_name);
-    if coll.event_defs.len() == before {
-        return Err(err(
-            "42704",
-            &format!("event '{event_name}' on '{collection}' does not exist"),
-        ));
-    }
-    crate::control::catalog_entry::persist_collection_replicated(state, &coll)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("save collection", &e))?;
+    rewrite_collection(state, &coll, |coll| {
+        let before = coll.event_defs.len();
+        coll.event_defs.retain(|e| e.name != event_name);
+        if coll.event_defs.len() == before {
+            return Err(err(
+                "42704",
+                &format!("event '{event_name}' on '{collection}' does not exist"),
+            ));
+        }
+        Ok(Vec::new())
+    })
+    .await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
