@@ -10,11 +10,9 @@
 
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 
-use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::{IndexKind, StoredIndexRecord};
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::ddl::owner::owner_delete_entry;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::server::shared::session::create_guard::ParentCollection;
 use crate::control::server::shared::session::ddl_buffer;
@@ -25,8 +23,7 @@ use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
 
 use super::super::super::index_registry::{
-    IndexRegistration, index_name_holder, index_record_delete_entry, index_record_entry,
-    propose_delete_index_record,
+    IndexRegistration, index_name_holder, index_record_entry, propose_index_removal,
 };
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::index_create::{IndexCreate, KindCheck, propose_new_index, unexpected_block};
@@ -261,37 +258,17 @@ pub async fn create_sorted_index(
 async fn remove_unbuilt_records(state: &SharedState, registration: &IndexRegistration<'_>) {
     // The build can fail on the statement's own deadline.
     let _cleanup = deadline::enter_cleanup(state.tuning.network.default_deadline_secs);
-    let (database_id, tenant_id) = (registration.database_id, registration.tenant_id);
-    let removed = propose_catalog_batch_async(state, |catalog| {
-        let current = catalog.get_index_record(
-            database_id.as_u64(),
-            tenant_id.as_u64(),
-            registration.name,
-        )?;
-        let ours = current.is_some_and(|record| {
+    let removed = propose_index_removal(
+        state,
+        registration.database_id,
+        registration.tenant_id,
+        registration.name,
+        |record| {
             record.kind == registration.kind
                 && record.collection == registration.collection
                 && record.fields == registration.fields
-        });
-        if !ours {
-            return Ok(Vec::new());
-        }
-        Ok(vec![
-            index_record_delete_entry(
-                database_id,
-                tenant_id,
-                registration.name,
-                registration.collection,
-                registration.kind,
-            ),
-            owner_delete_entry(
-                registration.kind.owner_object_type(),
-                database_id.as_u64(),
-                tenant_id,
-                registration.name,
-            ),
-        ])
-    })
+        },
+    )
     .await;
     if let Err(error) = removed {
         tracing::warn!(
@@ -371,22 +348,9 @@ pub async fn drop_sorted_index(
         drop_in_engine(state, &target, &index_name).await?;
     }
 
-    propose_delete_index_record(
-        state,
-        database_id,
-        tenant_id,
-        &index_name,
-        &collection,
-        IndexKind::Sorted,
-    )
-    .await?;
-    crate::control::server::shared::ddl::owner::propose_delete_owner(
-        state,
-        IndexKind::Sorted.owner_object_type(),
-        database_id.as_u64(),
-        tenant_id,
-        &index_name,
-    )
+    propose_index_removal(state, database_id, tenant_id, &index_name, |record| {
+        record.kind == IndexKind::Sorted && record.collection == collection
+    })
     .await?;
 
     if in_transaction

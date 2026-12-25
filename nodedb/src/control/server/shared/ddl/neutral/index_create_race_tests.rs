@@ -11,6 +11,7 @@ use nodedb_physical::physical_plan::{KvOp, PhysicalPlan, VectorOp};
 
 use crate::control::cluster::test_one_node::{OneNodeCluster, boot_with_core};
 use crate::control::security::catalog::IndexKind;
+use crate::control::server::shared::ddl::index_registry::propose_index_removal;
 use crate::control::state::test_core::acknowledge_and_observe;
 use crate::types::{DatabaseId, TenantId};
 
@@ -169,4 +170,48 @@ async fn the_loser_of_a_vector_index_race_leaves_the_parameters_and_the_owner_al
         installed.iter().all(|seen| seen == metric),
         "the engine saw {installed:?}, the catalog says {metric}"
     );
+}
+
+/// A drop takes the record and the owner row together, and only while the
+/// record is still the index the caller means.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_removal_takes_the_record_and_its_owner_or_neither() {
+    let (cluster, _seen) = recording_cluster().await;
+    let state = Arc::clone(&cluster.state);
+    for statement in [
+        "CREATE COLLECTION race_sp (id TEXT PRIMARY KEY, terms TEXT)",
+        "CREATE SPARSE INDEX race_spi ON race_sp(terms)",
+    ] {
+        run(&state, statement).await.expect("setup");
+    }
+    let held = || {
+        let record = state
+            .credentials
+            .catalog()
+            .get_index_record(DatabaseId::DEFAULT.as_u64(), 1, "race_spi")
+            .expect("read record");
+        let owner = owner_of(&cluster, IndexKind::Sparse, "race_spi");
+        (record.is_some(), owner.is_some())
+    };
+    let remove = |ours: bool| {
+        propose_index_removal(
+            &state,
+            DatabaseId::DEFAULT,
+            TenantId::new(1),
+            "race_spi",
+            move |_| ours,
+        )
+    };
+
+    let kept = remove(false).await.expect("removal");
+    let after_refusal = held();
+    let removed = remove(true).await.expect("removal");
+    let after_removal = held();
+    drop(state);
+    cluster.shutdown().await;
+
+    assert!(!kept);
+    assert_eq!(after_refusal, (true, true));
+    assert!(removed);
+    assert_eq!(after_removal, (false, false));
 }
