@@ -9,7 +9,7 @@ use super::outcome::{ApplyOutcome, ApplyRefusal};
 
 /// Write the user, unless an active user names a role that is neither built
 /// in nor defined in its tenant at this log position, or another identity
-/// already owns the username (different `user_id` or `tenant_id`).
+/// already owns the username (see [`same_account`]).
 ///
 /// Updates to an existing user (`ALTER USER`, `GRANT`/`REVOKE ROLE`,
 /// `ALTER SERVICE ACCOUNT`) carry the existing `(user_id, tenant_id)` and
@@ -19,7 +19,7 @@ pub fn put(stored: &StoredUser, catalog: &SystemCatalog) -> crate::Result<ApplyO
     if let Some(existing) = catalog
         .get_user(&stored.username)
         .map_err(|e| catalog_err(&format!("get_user '{}'", stored.username), e))?
-        && (existing.user_id != stored.user_id || existing.tenant_id != stored.tenant_id)
+        && !same_account(&existing, stored)
     {
         let detail = format!(
             "user '{}' already exists (user_id {}, tenant {})",
@@ -51,6 +51,16 @@ pub fn put(stored: &StoredUser, catalog: &SystemCatalog) -> crate::Result<ApplyO
         .put_user_advancing_next_user_id(stored)
         .map_err(|e| catalog_err(&format!("put_user '{}'", stored.username), e))?;
     Ok(ApplyOutcome::Applied)
+}
+
+/// Whether `stored` updates `existing`. The bootstrap superuser takes its id
+/// from each node's own counter, so two nodes can hold it under two ids. An
+/// update of a superuser, a demotion included, then lands on both, and they
+/// agree on one id. A second create of the name never gets here: it checks
+/// the name under the DDL preparation lock.
+fn same_account(existing: &StoredUser, stored: &StoredUser) -> bool {
+    existing.tenant_id == stored.tenant_id
+        && (existing.user_id == stored.user_id || existing.is_superuser)
 }
 
 /// Fully remove the user record and its direct permission grants from redb.

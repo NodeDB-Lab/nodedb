@@ -146,3 +146,31 @@ fn put_user_refuses_conflicting_identity_while_allowing_same_user_updates() {
     ));
     assert_eq!(catalog.get_user("alice").unwrap().unwrap().user_id, 10);
 }
+
+/// The bootstrap superuser can have another id on this node. Its update applies.
+#[test]
+fn an_update_of_a_superuser_with_another_local_id_applies() {
+    let catalog = SystemCatalog::open_in_memory().expect("open catalog");
+    let superuser = |user_id: u64, password_hash: &str| StoredUser {
+        is_superuser: true,
+        roles: vec!["superuser".to_string()],
+        password_hash: password_hash.to_string(),
+        ..replicated_user(user_id, "nodedb")
+    };
+    put(&superuser(1, "old"), &catalog).expect("bootstrap row");
+    let outcome = put(&superuser(7, "new"), &catalog).expect("apply");
+    assert_eq!(outcome, ApplyOutcome::Applied);
+    let stored = catalog.get_user("nodedb").unwrap().expect("user");
+    assert_eq!((stored.user_id, stored.password_hash.as_str()), (7, "new"));
+
+    let demoted = replicated_user(9, "nodedb");
+    let outcome = put(&demoted, &catalog).expect("apply");
+    assert_eq!(outcome, ApplyOutcome::Applied, "a demotion lands too");
+    assert!(
+        !catalog
+            .get_user("nodedb")
+            .unwrap()
+            .expect("user")
+            .is_superuser
+    );
+}
