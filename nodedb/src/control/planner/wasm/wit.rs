@@ -49,11 +49,6 @@ pub fn resolve_scalar_export(module: &wasmtime::Module, func_name: &str) -> crat
     })
 }
 
-/// Validate that a WASM module exports the required scalar UDF function.
-pub fn validate_scalar_exports(module: &wasmtime::Module, func_name: &str) -> crate::Result<()> {
-    resolve_scalar_export(module, func_name).map(|_| ())
-}
-
 /// `StoredFunction::body_sql` of a WASM aggregate. It tells the upload route
 /// which exports a replacement module must have.
 pub const AGGREGATE_BODY: &str = "AGGREGATE";
