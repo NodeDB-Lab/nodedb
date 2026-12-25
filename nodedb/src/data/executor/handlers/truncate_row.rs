@@ -103,15 +103,16 @@ impl CoreLoop {
             },
         )
         .map_err(|e| refusal_after_rows(progress.truncated, e))?;
-        row_txn.commit().map_err(|e| {
-            refuse(
-                progress.truncated,
-                crate::Error::Storage {
-                    engine: "sparse".into(),
-                    detail: format!("truncate commit: {e}"),
-                },
-            )
-        })?;
+        self.commit_or_stop(row_txn, "truncate_row::commit")
+            .map_err(|e| {
+                refuse(
+                    progress.truncated,
+                    crate::Error::Storage {
+                        engine: "sparse".into(),
+                        detail: format!("truncate commit: {e}"),
+                    },
+                )
+            })?;
 
         let surrogate = storage_key.surrogate();
         // The identity INSERT minted for this row: the declared primary key
