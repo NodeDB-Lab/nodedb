@@ -134,3 +134,23 @@ fn load_from_catalog_propagates_state_read_error_instead_of_resetting() {
         "failed catalog load must not install a reset sequence counter"
     );
 }
+
+/// `ALTER SEQUENCE ... FORMAT` changes the definition a node uses, and the
+/// counter goes on.
+#[tokio::test]
+async fn a_redefined_sequence_keeps_its_counter() {
+    let registry = SequenceRegistry::new();
+    let mut def = StoredSequence::new(4, 1, "inv_seq".into(), "alice".into());
+    assert!(!registry.redefine(&def), "nothing is registered yet");
+    registry.create(def.clone()).unwrap();
+    registry.nextval(4, 1, "inv_seq").unwrap();
+    registry.nextval(4, 1, "inv_seq").unwrap();
+
+    def.format_template =
+        Some(crate::control::sequence::format::parse_format_template("INV-{SEQ}").unwrap());
+    assert!(registry.redefine(&def));
+
+    let shown = registry.get_def(4, 1, "inv_seq").expect("definition");
+    assert!(shown.format_template.is_some());
+    assert_eq!(registry.nextval(4, 1, "inv_seq").unwrap(), 3);
+}

@@ -20,6 +20,9 @@ pub fn put(stored: StoredSequence, shared: Arc<SharedState>) {
         &stored.owner,
         &shared,
     );
+    if shared.sequence_registry.redefine(&stored) {
+        return;
+    }
     // A capture's image installs the counter row ahead of its definition.
     let held = shared
         .credentials
