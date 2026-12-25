@@ -6,11 +6,13 @@
 //! (FUEL/MEMORY), plus the `audit_record` calls) runs here. The result is the
 //! protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::security::catalog::{StoredFunction, SystemCatalog};
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 
-use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_owner_candidate, require_tenant_admin, status};
 
@@ -79,28 +81,14 @@ pub async fn alter_function(
     let new_owner = parts[5].trim_end_matches(';').to_string();
 
     let tenant_id = identity.tenant_id.as_u64();
-    let catalog = state.credentials.catalog();
-
-    let mut func = catalog
-        .get_function_in_database(database_id, tenant_id, &name)
-        .map_err(|e| DdlError::from_error(&e))?
-        .ok_or_else(|| DdlError::new("42883", format!("function '{name}' does not exist")))?;
-
     require_owner_candidate(state, identity, &new_owner)?;
 
-    let old_owner = func.owner.clone();
-    func.owner = new_owner.clone();
-    attach_wasm_payload_for_reproposal(&mut func, catalog)?;
-    // Route through the same metadata-raft propose path every other
-    // parent-replicated ALTER uses. The applier's
-    // `owner::put_parent_owner` companion write rebinds the OWNERS
-    // table to the new owner cluster-wide — without this, an
-    // ALTER FUNCTION OWNER TO updated only the function row's
-    // in-band `owner` field and the OWNERS table still resolved the
-    // function to the previous owner, silently breaking permission
-    // transfer.
-    let entry = crate::control::catalog_entry::CatalogEntry::PutFunction(Box::new(func.clone()));
-    propose_and_apply_async(state, &entry).await?;
+    let mut old_owner = String::new();
+    rewrite_function(state, database_id, tenant_id, &name, |func, catalog| {
+        old_owner = std::mem::replace(&mut func.owner, new_owner.clone());
+        attach_wasm_payload_for_reproposal(func, catalog)
+    })
+    .await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -121,43 +109,37 @@ async fn alter_function_limits(
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
-    let catalog = state.credentials.catalog();
 
-    let mut func = catalog
-        .get_function_in_database(database_id, tenant_id, name)
-        .map_err(|e| DdlError::from_error(&e))?
-        .ok_or_else(|| DdlError::new("42883", format!("function '{name}' does not exist")))?;
-
-    // Parse SET (...) from remaining parts.
-    let rest = parts[4..].join(" ");
-    let rest = rest
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim_end_matches(';');
-    for part in rest.split(',') {
-        let kv: Vec<&str> = part.split('=').map(str::trim).collect();
-        if kv.len() != 2 {
-            continue;
-        }
-        match kv[0].to_uppercase().as_str() {
-            "FUEL" => {
-                if let Ok(v) = kv[1].parse::<u64>() {
-                    func.wasm_fuel = v;
-                }
+    let func = rewrite_function(state, database_id, tenant_id, name, |func, catalog| {
+        // Parse SET (...) from remaining parts.
+        let rest = parts[4..].join(" ");
+        let rest = rest
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim_end_matches(';');
+        for part in rest.split(',') {
+            let kv: Vec<&str> = part.split('=').map(str::trim).collect();
+            if kv.len() != 2 {
+                continue;
             }
-            "MEMORY" => {
-                if let Ok(v) = kv[1].parse::<usize>() {
-                    func.wasm_memory = v;
+            match kv[0].to_uppercase().as_str() {
+                "FUEL" => {
+                    if let Ok(v) = kv[1].parse::<u64>() {
+                        func.wasm_fuel = v;
+                    }
                 }
+                "MEMORY" => {
+                    if let Ok(v) = kv[1].parse::<usize>() {
+                        func.wasm_memory = v;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-
-    attach_wasm_payload_for_reproposal(&mut func, catalog)?;
-    let entry = crate::control::catalog_entry::CatalogEntry::PutFunction(Box::new(func.clone()));
-    propose_and_apply_async(state, &entry).await?;
+        attach_wasm_payload_for_reproposal(func, catalog)
+    })
+    .await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -170,6 +152,26 @@ async fn alter_function_limits(
     );
 
     Ok(status("ALTER FUNCTION"))
+}
+
+/// Rewrite the function `name` from the row read under the lock.
+async fn rewrite_function(
+    state: &SharedState,
+    database_id: crate::types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+    edit: impl FnOnce(&mut StoredFunction, &SystemCatalog) -> Result<(), DdlError> + Send,
+) -> Result<StoredFunction, DdlError> {
+    let catalog = state.credentials.catalog();
+    let (_, planned) = propose_rewrite(
+        state,
+        |catalog| catalog.get_function_in_database(database_id, tenant_id, name),
+        DdlError::new("42883", format!("function '{name}' does not exist")),
+        |func| edit(func, catalog).map(|()| Vec::new()),
+        |func| CatalogEntry::PutFunction(Box::new(func)),
+    )
+    .await?;
+    Ok(planned)
 }
 
 #[cfg(test)]

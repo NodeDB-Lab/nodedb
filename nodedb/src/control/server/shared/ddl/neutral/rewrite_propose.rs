@@ -12,45 +12,41 @@ use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::{
     BatchOutcome, ProposeOutcome, propose_catalog_batch_async,
 };
-use crate::control::security::catalog::StoredCollection;
+use crate::control::security::catalog::{StoredCollection, SystemCatalog};
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
 
-/// Rewrite the collection record `seen` names.
+/// Rewrite the record `read` returns.
 ///
-/// `edit` gets the current row and returns the other rows the change needs.
-/// Its refusals run against that row. A collection dropped or recreated since
-/// `seen` was read is refused. Returns the row proposed.
-pub(crate) async fn rewrite_collection(
+/// `edit` gets the current record and returns the other rows the change needs.
+/// Its refusals run against that record. `gone` answers when there is none.
+/// Returns the record proposed.
+pub(crate) async fn propose_rewrite<R: Clone + Send>(
     state: &SharedState,
-    seen: &StoredCollection,
-    edit: impl FnOnce(&mut StoredCollection) -> Result<Vec<CatalogEntry>, DdlError> + Send,
-) -> Result<(ProposeOutcome, StoredCollection), DdlError> {
+    read: impl FnOnce(&SystemCatalog) -> crate::Result<Option<R>> + Send,
+    gone: DdlError,
+    edit: impl FnOnce(&mut R) -> Result<Vec<CatalogEntry>, DdlError> + Send,
+    entry: fn(R) -> CatalogEntry,
+) -> Result<(ProposeOutcome, R), DdlError> {
     let mut planned = None;
     let mut refused = None;
     let batch = propose_catalog_batch_async(state, |catalog| {
-        let current = catalog
-            .get_collection(seen.database_id, seen.tenant_id, &seen.name)?
-            .filter(|row| row.incarnation == seen.incarnation && row.is_active == seen.is_active);
-        let Some(mut row) = current else {
-            refused = Some(DdlError::new(
-                "42P01",
-                format!("collection '{}' does not exist", seen.name),
-            ));
+        let Some(mut row) = read(catalog)? else {
+            refused = Some(gone);
             return Ok(Vec::new());
         };
-        let companions = match edit(&mut row) {
-            Ok(companions) => companions,
+        match edit(&mut row) {
+            Ok(companions) => {
+                planned = Some(row.clone());
+                let mut entries = vec![entry(row)];
+                entries.extend(companions);
+                Ok(entries)
+            }
             Err(error) => {
                 refused = Some(error);
-                return Ok(Vec::new());
+                Ok(Vec::new())
             }
-        };
-        let entry = CatalogEntry::PutCollection(Box::new(row.clone()));
-        planned = Some(row);
-        let mut entries = vec![entry];
-        entries.extend(companions);
-        Ok(entries)
+        }
     })
     .await
     .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
@@ -65,4 +61,30 @@ pub(crate) async fn rewrite_collection(
     };
     let planned = planned.ok_or_else(|| DdlError::internal("rewrite planned no row"))?;
     Ok((outcome, planned))
+}
+
+/// [`propose_rewrite`] for the collection record `seen` names. A collection
+/// dropped or recreated since `seen` was read is refused.
+pub(crate) async fn rewrite_collection(
+    state: &SharedState,
+    seen: &StoredCollection,
+    edit: impl FnOnce(&mut StoredCollection) -> Result<Vec<CatalogEntry>, DdlError> + Send,
+) -> Result<(ProposeOutcome, StoredCollection), DdlError> {
+    propose_rewrite(
+        state,
+        |catalog| {
+            Ok(catalog
+                .get_collection(seen.database_id, seen.tenant_id, &seen.name)?
+                .filter(|row| {
+                    row.incarnation == seen.incarnation && row.is_active == seen.is_active
+                }))
+        },
+        DdlError::new(
+            "42P01",
+            format!("collection '{}' does not exist", seen.name),
+        ),
+        edit,
+        |row| CatalogEntry::PutCollection(Box::new(row)),
+    )
+    .await
 }
