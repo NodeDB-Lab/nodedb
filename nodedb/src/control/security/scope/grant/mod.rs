@@ -13,6 +13,6 @@ pub mod replication;
 pub mod store;
 pub mod types;
 
-pub use replication::RenewOutcome;
+pub use replication::{RenewOutcome, renew_stored};
 pub use store::ScopeGrantStore;
 pub use types::{ScopeGrant, ScopeGrantParams, ScopeStatus};

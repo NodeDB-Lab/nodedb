@@ -13,6 +13,7 @@ use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::server::shared::session::commit_test_support::commit_buffered_ddl;
 use crate::control::server::shared::session::{conn_scope, ddl_buffer};
 use crate::control::state::SharedState;
+use crate::types::{DatabaseId, TenantId};
 
 use super::create_race_tests::run;
 
@@ -178,4 +179,66 @@ async fn a_restart_of_a_dropped_sequence_refuses() {
     drop(state);
     cluster.shutdown().await;
     assert_eq!(committed, Err("40001".to_string()));
+}
+
+/// Two changes of one record in one transaction both stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_change_in_a_block_starts_from_the_first() {
+    let cluster = boot().await;
+    let state = Arc::clone(&cluster.state);
+    let id = seed_auth_user(&state);
+    for statement in [
+        "CREATE DATABASE stale_db",
+        "CREATE TENANT stale_tenant ID 9",
+        "GRANT SCOPE 'reports' TO USER 'u1' EXPIRES '4000000000'",
+    ] {
+        run(&state, statement).await.expect("setup");
+    }
+    let suspend = format!("ALTER AUTH USER '{id}' SET STATUS suspended");
+    let statements = [
+        "ALTER DATABASE stale_db SET QUOTA (max_qps = 10)",
+        "ALTER DATABASE stale_db SET QUOTA (max_memory_bytes = 1000000)",
+        "ALTER TENANT 9 SET QUOTA max_qps = 7",
+        "ALTER TENANT 9 SET QUOTA max_vector_dim = 8",
+        "RENEW SCOPE 'reports' FOR USER 'u1' EXTEND BY 1d",
+        "RENEW SCOPE 'reports' FOR USER 'u1' EXTEND BY 1d",
+        suspend.as_str(),
+    ];
+
+    let committed = conn_scope::scoped(async {
+        ddl_buffer::activate();
+        for statement in statements {
+            run(&state, statement)
+                .await
+                .unwrap_or_else(|e| panic!("`{statement}`: {e}"));
+        }
+        commit_buffered_ddl(&state)
+            .await
+            .map_err(|e| DdlError::from_error(&e).sqlstate)
+    })
+    .await;
+
+    let catalog = state.credentials.catalog();
+    let db_id = catalog
+        .get_database_id_by_name("stale_db")
+        .expect("read database")
+        .expect("database");
+    let database = catalog.get_database_quota(db_id).expect("read quota");
+    let tenant = catalog
+        .get_tenant_quota(DatabaseId::DEFAULT, TenantId::new(9))
+        .expect("read quota");
+    let grants = catalog
+        .load_scope_grants_for("user", "u1")
+        .expect("read grants");
+    drop(state);
+    cluster.shutdown().await;
+    assert_eq!(committed, Ok(()));
+    let database = database.expect("database quota");
+    assert_eq!(
+        (database.max_qps, database.max_memory_bytes),
+        (10, 1_000_000)
+    );
+    let tenant = tenant.expect("tenant quota");
+    assert_eq!((tenant.max_qps, tenant.max_vector_dim), (7, 8));
+    assert_eq!(grants[0].expires_at, 4_000_000_000 + 2 * 86_400);
 }
