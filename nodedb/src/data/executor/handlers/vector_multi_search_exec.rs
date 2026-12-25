@@ -310,13 +310,7 @@ impl CoreLoop {
                 None => {
                     let config_key =
                         self.vector_field_config_key(database_id, tid, collection, &f.field);
-                    super::vector_settle::vector_index_config_for(
-                        &self.index_configs,
-                        &self.vector_params,
-                        &config_key,
-                    )
-                    .hnsw
-                    .metric
+                    self.effective_vector_index_config(&config_key).hnsw.metric
                 }
             };
             self.merge_vector_overlay_into_search(

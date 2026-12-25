@@ -272,3 +272,97 @@ async fn per_collection_arenas_reported_in_stats() {
         let _ = stats_rows;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vector_primary_honors_metric_m_and_ef_construction_across_seal() {
+    use std::time::{Duration, Instant};
+
+    let server = TestServer::start().await;
+
+    server
+        .exec(
+            "CREATE COLLECTION vp_params (id TEXT PRIMARY KEY, emb VECTOR(2)) \
+             WITH (engine='vector', primary='vector', vector_field='emb', dim=2, \
+                   metric='l2', m=32, ef_construction=400)",
+        )
+        .await
+        .unwrap();
+
+    let mut values = Vec::with_capacity(100);
+    for y in 1..=10usize {
+        for x in 1..=10usize {
+            values.push(format!("('{x}_{y}', ARRAY[{x}.0, {y}.0])"));
+        }
+    }
+    server
+        .exec(&format!(
+            "INSERT INTO vp_params (id, emb) VALUES {}",
+            values.join(", ")
+        ))
+        .await
+        .unwrap();
+
+    let status_rows = server
+        .query_rows("SHOW VECTOR INDEX status ON vp_params.emb")
+        .await
+        .unwrap();
+    let prop = |name: &str| -> String {
+        status_rows
+            .iter()
+            .find(|r| r[0] == name)
+            .map(|r| r[1].clone())
+            .unwrap_or_else(|| panic!("SHOW VECTOR INDEX must report {name}: {status_rows:?}"))
+    };
+    assert_eq!(prop("metric"), "l2");
+    assert_eq!(prop("hnsw_m"), "32");
+    assert_eq!(prop("hnsw_ef_construction"), "400");
+
+    let query = "SELECT id FROM vp_params ORDER BY vector_distance(emb, ARRAY[5.2, 5.1]) LIMIT 5";
+    let before: Vec<String> = server
+        .query_rows(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
+    assert_eq!(before, vec!["5_5", "6_5", "5_6", "5_4", "4_5"]);
+
+    server
+        .exec("ALTER VECTOR INDEX ON vp_params.emb SEAL")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let rows = server
+            .query_rows("SHOW VECTOR INDEX status ON vp_params.emb")
+            .await
+            .unwrap();
+        let num = |name: &str| -> u64 {
+            rows.iter()
+                .find(|r| r[0] == name)
+                .and_then(|r| r[1].parse().ok())
+                .unwrap_or(0)
+        };
+        if num("sealed_segments") >= 1
+            && num("building_segments") == 0
+            && num("builds_queued") == 0
+            && num("builds_completed") >= 1
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for sealed HNSW build: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let after: Vec<String> = server
+        .query_rows(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
+    assert_eq!(after, before);
+}
