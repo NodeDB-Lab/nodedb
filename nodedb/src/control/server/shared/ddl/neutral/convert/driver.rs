@@ -14,7 +14,7 @@
 //! are rejected here. A conversion that leaves a trigger unable to fire on the
 //! target engine is refused.
 
-use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_incarnation;
 use nodedb_types::DatabaseId;
 use std::time::Duration;
 
@@ -298,7 +298,7 @@ pub async fn convert_collection(
     // always takes the converted type. A refusal here leaves rows that a retry
     // with other columns cannot convert.
     let mut changed = Vec::new();
-    let (outcome, converted_row) = rewrite_collection(state, &seen, |row| {
+    let (outcome, converted_row) = rewrite_incarnation(state, &seen, |row| {
         changed = finish_conversion(row, &seen, coll);
         Ok(Vec::new())
     })

@@ -63,8 +63,24 @@ pub(crate) async fn propose_rewrite<R: Clone + Send>(
 }
 
 /// [`propose_rewrite`] for the collection record `seen` names. A collection
-/// dropped or recreated since `seen` was read is refused.
+/// dropped or recreated since `seen` was read is refused. The caller checked
+/// its rights against the owner in `seen`, so a new owner refuses the
+/// statement with `40001`, and a retry checks again.
 pub(crate) async fn rewrite_collection(
+    state: &SharedState,
+    seen: &StoredCollection,
+    edit: impl FnOnce(&mut StoredCollection) -> Result<Vec<CatalogEntry>, DdlError> + Send,
+) -> Result<(ProposeOutcome, StoredCollection), DdlError> {
+    rewrite_incarnation(state, seen, |row| {
+        refuse_new_owner(row, seen)?;
+        edit(row)
+    })
+    .await
+}
+
+/// [`rewrite_collection`] whoever owns the collection by now, for a statement
+/// that already changed the collection's rows and must finish its record.
+pub(crate) async fn rewrite_incarnation(
     state: &SharedState,
     seen: &StoredCollection,
     edit: impl FnOnce(&mut StoredCollection) -> Result<Vec<CatalogEntry>, DdlError> + Send,
@@ -86,4 +102,21 @@ pub(crate) async fn rewrite_collection(
         |row| CatalogEntry::PutCollection(Box::new(row)),
     )
     .await
+}
+
+/// Refuse a statement planned for the owner in `seen` when `row` has another.
+pub(crate) fn refuse_new_owner(
+    row: &StoredCollection,
+    seen: &StoredCollection,
+) -> Result<(), DdlError> {
+    if row.owner == seen.owner {
+        return Ok(());
+    }
+    Err(DdlError::new(
+        "40001",
+        format!(
+            "the owner of collection '{}' changed during the statement; retry it",
+            seen.name
+        ),
+    ))
 }
