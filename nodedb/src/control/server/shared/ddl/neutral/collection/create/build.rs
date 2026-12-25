@@ -181,36 +181,23 @@ pub async fn build_and_persist(
     let existing = catalog
         .get_collection(database_id, tenant_id.as_u64(), name)
         .map_err(|error| DdlError::from_error(&error))?;
-    let replacing_dropped = match existing {
-        Some(ref existing) if existing.is_active => {
-            if if_not_exists {
-                return Ok(CreatedCollection {
-                    results: vec![DdlResult::Status {
-                        command: variant.response_tag.to_string(),
-                        rows_affected: None,
-                    }],
-                    outcome: ProposeOutcome::Buffered,
-                    collection: existing.clone(),
-                    already_existed: true,
-                });
-            }
-            return Err(err(
-                "42P07",
-                format!("{} '{name}' already exists", variant.label),
-            ));
+    let dropped = match existing {
+        Some(existing) if existing.is_active => {
+            return name_exists(variant, if_not_exists, existing);
         }
-        Some(ref existing) => {
+        Some(existing) => {
             authorize_dropped_collection_replace(
                 state,
                 identity,
                 database_id,
-                existing,
+                &existing,
                 variant.label,
             )?;
-            true
+            Some(existing)
         }
-        None => false,
+        None => None,
     };
+    let replacing_dropped = dropped.is_some();
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -377,8 +364,12 @@ pub async fn build_and_persist(
     let sequences =
         serial_sequence_entries(state, identity, database_id, name, &serial_fields, now)?;
 
-    if replacing_dropped {
-        purge_dropped(state, identity, database_id, name, variant.label).await?;
+    // A collection created or restored under the name since the read above is
+    // kept: the purge takes the dropped incarnation only.
+    if let Some(dropped) = &dropped
+        && let Some(live) = purge_dropped(state, identity, dropped, variant.label).await?
+    {
+        return name_exists(variant, if_not_exists, live);
     }
 
     // The apply of a new incarnation clears the name's storage before the
@@ -413,8 +404,7 @@ pub async fn build_and_persist(
         });
         let created = propose_all_if_free(state, entries, guard, || Ok(false)).await?;
         let Created::Proposed(outcome) = created else {
-            let label = variant.label;
-            return Err(err("42P07", format!("{label} '{name}' already exists")));
+            return name_exists(variant, if_not_exists, coll);
         };
         outcome
     };
@@ -443,6 +433,30 @@ pub async fn build_and_persist(
         outcome,
         collection: coll,
         already_existed: false,
+    })
+}
+
+/// The answer for a name that a live collection holds: a skip under
+/// `IF NOT EXISTS`, else `42P07`.
+fn name_exists(
+    variant: &Variant,
+    if_not_exists: bool,
+    collection: StoredCollection,
+) -> Result<CreatedCollection, DdlError> {
+    if !if_not_exists {
+        return Err(err(
+            "42P07",
+            format!("{} '{}' already exists", variant.label, collection.name),
+        ));
+    }
+    Ok(CreatedCollection {
+        results: vec![DdlResult::Status {
+            command: variant.response_tag.to_string(),
+            rows_affected: None,
+        }],
+        outcome: ProposeOutcome::Buffered,
+        collection,
+        already_existed: true,
     })
 }
 
