@@ -36,3 +36,32 @@ fn an_unsent_metadata_forward_waits_for_a_leader() {
         metadata_propose_error(ClusterError::Raft(RaftError::LeadershipTransferInProgress));
     assert!(matches!(moving, Error::MetadataLeaderUnavailable));
 }
+
+#[test]
+fn an_entry_no_peer_can_receive_is_refused() {
+    check_entry_size(MAX_METADATA_ENTRY_BYTES).expect("fits");
+    assert!(matches!(
+        check_entry_size(MAX_METADATA_ENTRY_BYTES + 1),
+        Err(Error::ExecutionLimitExceeded { .. })
+    ));
+}
+
+/// A replaced module of the largest size travels twice: the new one, and the
+/// old one in the image that restores it. Both fit one entry.
+#[test]
+fn a_replaced_module_of_the_largest_size_fits_one_entry() {
+    use crate::control::catalog_entry::{self, CatalogEntry};
+    use crate::control::planner::wasm::WasmConfig;
+    use crate::control::security::catalog::StoredFunction;
+    use nodedb_cluster::{MetadataEntry, encode_entry};
+
+    // Every byte is 0x80 or above, the widest form in an integer array.
+    let module = vec![0xff; WasmConfig::default().max_binary_size];
+    let function = StoredFunction::wasm_for_test("f", Some("hash".into()), Some(module));
+    let payload = catalog_entry::encode(&CatalogEntry::PutFunction(Box::new(function)))
+        .expect("encode the function");
+    let one = MetadataEntry::CatalogDdl { payload };
+    let entries = vec![one.clone(), one];
+    let encoded = encode_entry(&MetadataEntry::Batch { entries }).expect("encode the batch");
+    check_entry_size(encoded.len()).expect("fits");
+}

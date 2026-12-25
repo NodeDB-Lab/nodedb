@@ -5,10 +5,15 @@
 use std::sync::{Arc, Weak};
 
 use nodedb_cluster::ClusterError;
+use nodedb_cluster::rpc_codec::MAX_RPC_PAYLOAD_SIZE;
 use nodedb_raft::RaftError;
 
 use crate::error::Error;
 use crate::types::RequestId;
+
+/// Largest encoded metadata entry. The rest of the frame holds the append
+/// request around it.
+const MAX_METADATA_ENTRY_BYTES: usize = MAX_RPC_PAYLOAD_SIZE as usize - 1024 * 1024;
 
 /// Type-erased handle for proposing to the metadata raft group.
 ///
@@ -86,6 +91,7 @@ impl RaftLoopProposerHandle {
 impl MetadataRaftHandle for RaftLoopProposerHandle {
     fn propose_async<'a>(&'a self, bytes: Vec<u8>) -> ProposeFuture<'a> {
         Box::pin(async move {
+            check_entry_size(bytes.len())?;
             let raft_loop = self.live_loop()?;
             raft_loop
                 .propose_stamped_to_metadata_group_via_leader(bytes)
@@ -93,6 +99,21 @@ impl MetadataRaftHandle for RaftLoopProposerHandle {
                 .map_err(metadata_propose_error)
         })
     }
+}
+
+/// Refuse an entry no peer can receive. A peer drops a frame past
+/// [`MAX_RPC_PAYLOAD_SIZE`], so a leader that appended one could never
+/// replicate it or anything after it.
+fn check_entry_size(len: usize) -> Result<(), Error> {
+    if len <= MAX_METADATA_ENTRY_BYTES {
+        return Ok(());
+    }
+    Err(Error::ExecutionLimitExceeded {
+        detail: format!(
+            "the DDL encodes to {len} bytes, over the limit of {MAX_METADATA_ENTRY_BYTES} bytes \
+             of one metadata entry; commit its statements in smaller transactions"
+        ),
+    })
 }
 
 /// The error a metadata proposal returns for a cluster error.
