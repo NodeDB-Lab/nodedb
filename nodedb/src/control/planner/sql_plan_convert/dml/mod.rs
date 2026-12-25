@@ -2,6 +2,7 @@
 
 mod balanced_gate;
 mod crdt_gate;
+mod generated_cols;
 mod insert;
 mod key_assignment;
 mod kv_insert;
@@ -15,6 +16,9 @@ mod write_checks;
 
 pub(super) use balanced_gate::document_collection_write_gates;
 pub(super) use crdt_gate::document_collection_is_crdt;
+pub(super) use generated_cols::{
+    generated_eval_order, generated_specs_for, materialize_generated_row_with_pk,
+};
 pub(super) use insert::{
     ConvertInsertArgs, convert_insert, declared_key_columns_of, declared_primary_key_name,
 };
@@ -34,6 +38,4 @@ pub(super) use vector_primary::{
     convert_vector_primary_delete, convert_vector_primary_insert, convert_vector_primary_truncate,
     convert_vector_primary_update,
 };
-pub(super) use write_checks::{
-    check_not_null_rows, generated_specs_for, materialize_generated_row,
-};
+pub(super) use write_checks::check_not_null_rows;

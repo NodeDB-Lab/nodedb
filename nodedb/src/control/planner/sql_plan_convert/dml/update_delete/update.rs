@@ -61,12 +61,9 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     let vshard = collection_key.vshard();
     let filter_bytes = serialize_filters(filters)?;
     let mut updates = assignments_to_update_values(assignments)?;
-    let gen_specs = super::super::write_checks::generated_specs_for(ctx, user_collection)?;
-    if matches!(
-        engine,
-        EngineType::KeyValue | EngineType::Columnar | EngineType::Spatial
-    ) {
-        super::super::write_checks::append_generated_updates(
+    let gen_specs = super::super::generated_cols::generated_specs_for(ctx, user_collection)?;
+    if matches!(engine, EngineType::KeyValue) {
+        super::super::generated_cols::append_generated_updates(
             user_collection,
             &gen_specs,
             &mut updates,
@@ -178,7 +175,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         let mut updates = assignments_to_update_values(
             &nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time),
         )?;
-        super::super::write_checks::append_generated_updates(
+        super::super::generated_cols::append_generated_updates(
             user_collection,
             &gen_specs,
             &mut updates,

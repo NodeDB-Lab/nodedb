@@ -235,21 +235,12 @@ pub(in super::super::super) fn convert_insert(
     }
 
     if !columnar_rows.is_empty() {
-        let gen_specs = super::super::write_checks::generated_specs_for(ctx, user_collection)?;
-        let materialized_columnar: Vec<Vec<(String, SqlValue)>> = if gen_specs.is_empty() {
-            Vec::new()
-        } else {
-            columnar_rows
-                .iter()
-                .map(|row| {
-                    super::super::write_checks::materialize_generated_row(
-                        user_collection,
-                        &gen_specs,
-                        row,
-                    )
-                })
-                .collect::<crate::Result<_>>()?
-        };
+        let gen_specs = super::super::generated_cols::generated_specs_for(ctx, user_collection)?;
+        let materialized_columnar = super::super::generated_cols::materialize_generated_rows(
+            user_collection,
+            &gen_specs,
+            &columnar_rows,
+        )?;
         let payload = if gen_specs.is_empty() {
             rows_to_msgpack_array(&columnar_rows)?
         } else {

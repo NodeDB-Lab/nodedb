@@ -56,37 +56,6 @@ pub(super) fn add_columnar_column(
     }
 
     let mut updated = coll;
-    if let Some(ref expr_json) = column.generated_expr {
-        let declared_names: Vec<&str> = updated
-            .fields
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        let registry = nodedb_sql::functions::FunctionRegistry::new();
-        super::super::generated_validate::validate_one_generated_expr(
-            state,
-            identity,
-            updated.database_id,
-            &column.name,
-            expr_json,
-            &column.generated_deps,
-            Some(&declared_names),
-            &registry,
-        )?;
-        updated
-            .field_defs
-            .push(crate::control::security::catalog::FieldDefinition {
-                name: column.name.clone(),
-                field_type: String::new(),
-                default_expr: String::new(),
-                value_expr: expr_json.clone(),
-                assert_expr: String::new(),
-                readonly: false,
-                sequence_name: None,
-                is_generated: true,
-                generated_deps: column.generated_deps.clone(),
-            });
-    }
     let version = updated.columnar_schema_version().saturating_add(1);
     add_field(&mut updated, &column.name, declared_type);
     let added = schema_column(&updated, &column.name, version, backfill.as_ref())?;
@@ -214,6 +183,17 @@ fn refuse_unaddable(
                 "ALTER ADD COLUMN '{}': {engine} collection '{}' declares no columns; \
                  declare its columns at CREATE",
                 column.name, coll.name
+            ),
+        ));
+    }
+    if column.generated_expr.is_some() {
+        return Err(err(
+            "0A000",
+            format!(
+                "ALTER ADD COLUMN '{}': a GENERATED column cannot be added to a {engine} \
+                 collection because existing stored rows are not backfilled with row-wise \
+                 expression evaluation",
+                column.name
             ),
         ));
     }

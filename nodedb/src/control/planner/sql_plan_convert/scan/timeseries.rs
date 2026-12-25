@@ -170,12 +170,15 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_timeseries_ingest(
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
     super::super::dml::check_not_null_rows(ctx, collection, rows)?;
     let gen_specs = super::super::dml::generated_specs_for(ctx, collection)?;
+    let gen_order = super::super::dml::generated_eval_order(collection, &gen_specs)?;
     let vshard = collection_key.vshard();
     let mut payload = Vec::with_capacity(rows.len() * 128);
     write_msgpack_array_header(&mut payload, rows.len());
     let mut surrogates: Vec<nodedb_types::Surrogate> = Vec::with_capacity(rows.len());
     for row in rows {
-        let row = super::super::dml::materialize_generated_row(collection, &gen_specs, row)?;
+        let row = super::super::dml::materialize_generated_row_with_pk(
+            collection, &gen_specs, &gen_order, None, row,
+        )?;
         // A declared `TIMESTAMP` / `TIMESTAMPTZ` value travels as the typed
         // instant ext: the ingest decoder takes it on the same arm a restore
         // reissue's typed cell takes, so both spellings converge there.
