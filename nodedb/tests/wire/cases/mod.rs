@@ -29,6 +29,7 @@ mod array_geotiff_multi_source;
 mod array_geotiff_refusals;
 mod array_geotiff_window;
 mod array_having;
+mod array_insert_grant;
 mod array_named_database_txn;
 mod array_narrow_attrs;
 mod array_reducers;

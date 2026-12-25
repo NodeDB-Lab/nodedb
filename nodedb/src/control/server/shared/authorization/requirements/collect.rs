@@ -298,6 +298,18 @@ fn collect_requirements(plan: &PhysicalPlan, out: &mut Vec<AuthorizationRequirem
                 | KvOp::PredicateUpdate { .. }
                 | KvOp::PredicateDelete { .. },
             ) => add_general_requirements(plan, out),
+            // An array write is judged on the array it writes, so a grant on that
+            // array decides it. The general extractor names no array, and an empty
+            // set falls back to the tenant-wide check, which a grant on one array
+            // never satisfies. A collection cannot hold the name of an array.
+            PhysicalPlan::Array(
+                nodedb_physical::physical_plan::ArrayOp::Put { array_id, .. }
+                | nodedb_physical::physical_plan::ArrayOp::Delete { array_id, .. },
+            )
+            | PhysicalPlan::ClusterArray(
+                nodedb_physical::physical_plan::ClusterArrayOp::Put { array_id, .. }
+                | nodedb_physical::physical_plan::ClusterArrayOp::Delete { array_id, .. },
+            ) => add_collection_requirement(&array_id.name, required_permission(plan), out),
             PhysicalPlan::Document(_)
             | PhysicalPlan::Graph(_)
             | PhysicalPlan::Text(_)

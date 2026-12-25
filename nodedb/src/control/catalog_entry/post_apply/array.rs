@@ -12,6 +12,7 @@
 use nodedb_types::config::retention::BitemporalRetention;
 
 use crate::control::array_catalog::ArrayCatalogEntry;
+use crate::control::security::permission::collection_target;
 use crate::control::state::SharedState;
 use crate::engine::bitemporal::BitemporalEngineKind;
 use crate::types::{DatabaseId, TenantId};
@@ -99,5 +100,12 @@ pub fn remove_or_move(
         .unregister(database_id, tenant_id, name);
     if let Some(moved) = moved {
         register_retention(&moved, shared);
+    }
+    if to.is_none() {
+        // The catalog rows went with the array. A live grant left behind opens
+        // a later array of the same name.
+        shared
+            .permissions
+            .remove_grants_for_target(&collection_target(database_id, tenant_id, name));
     }
 }

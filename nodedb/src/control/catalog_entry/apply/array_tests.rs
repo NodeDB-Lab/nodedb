@@ -170,3 +170,32 @@ fn moving_delete_roundtrips_through_the_log_codec() {
         })
     );
 }
+
+/// A grant on a dropped array must not open the next array of that name.
+#[test]
+fn a_drop_removes_the_grants_on_the_array() {
+    use crate::control::security::catalog::StoredPermission;
+
+    let (store, _tmp) = make_catalog();
+    let catalog = store.catalog();
+    put(&array("grid", Hlc::new(10, 0)), catalog).expect("seed array");
+    let grant = |name: &str| StoredPermission {
+        target: collection_target(DatabaseId::DEFAULT, TenantId::new(1), name),
+        grantee: "user:bob".into(),
+        permission: "write".into(),
+        granted_by: "admin".into(),
+        granted_at: 0,
+    };
+    catalog.put_permission(&grant("grid")).expect("grant");
+    catalog.put_permission(&grant("other")).expect("grant");
+
+    delete(DatabaseId::DEFAULT.as_u64(), 1, "grid", None, catalog).expect("drop");
+
+    let left: Vec<String> = catalog
+        .load_all_permissions()
+        .expect("permissions")
+        .into_iter()
+        .map(|permission| permission.target)
+        .collect();
+    assert_eq!(left, [grant("other").target]);
+}

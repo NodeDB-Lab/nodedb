@@ -6,6 +6,7 @@ use nodedb_array::types::ArrayId;
 
 use crate::control::array_catalog::{ArrayCatalogEntry, persist};
 use crate::control::security::catalog::{SystemCatalog, catalog_err};
+use crate::control::security::permission::collection_target;
 use crate::types::{DatabaseId, TenantId};
 
 /// Apply `PutArray`: write the full stored definition.
@@ -24,7 +25,8 @@ pub fn put(entry: &ArrayCatalogEntry, catalog: &SystemCatalog) -> crate::Result<
 }
 
 /// Apply `DeleteArray`: remove the row and its surrogate bindings in one
-/// transaction. A move carries the bindings to `moved_to` instead.
+/// transaction, then the grants on the array. A move carries the bindings to
+/// `moved_to` instead and leaves the grants.
 pub fn delete(
     database_id: u64,
     tenant_id: u64,
@@ -43,7 +45,16 @@ pub fn delete(
             &format!("delete_array '{name}' (database {database_id}, tenant {tenant_id})"),
             e,
         )
-    })
+    })?;
+    if moved_to.is_none() {
+        // A grant row left behind opens a later array of the same name.
+        catalog.delete_permissions_for_target(&collection_target(
+            DatabaseId::new(database_id),
+            TenantId::new(tenant_id),
+            name,
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -109,6 +109,12 @@ pub fn enforce_statement_enum_labels(
 /// Extract the collection name and operation type from an INSERT or UPDATE SQL
 /// statement. Returns `None` for any other statement kind.
 fn extract_collection_from_sql(sql: &str) -> Option<(String, bool)> {
+    // `INSERT INTO ARRAY <name>` writes cells, not collection rows: no CHECK
+    // constraint or enum column applies, and the plan is authorized against the
+    // array name. The prefix matches the one the array statement parser takes.
+    if strip_prefix_ascii_case_insensitive(sql.trim_start(), "INSERT INTO ARRAY ").is_some() {
+        return None;
+    }
     if let Some(after) = strip_prefix_ascii_case_insensitive(sql, "INSERT INTO ") {
         let after = after.trim_start();
         let end = after
@@ -303,6 +309,20 @@ mod tests {
     fn extract_update_fields_with_unicode_before_set_preserves_original_offsets() {
         let fields = extract_update_fields("UPDATE tǰ SET x = 10 WHERE id = '1'").unwrap();
         assert_eq!(fields.get("x"), Some(&nodedb_types::Value::Integer(10)));
+    }
+
+    #[test]
+    fn an_array_insert_names_no_collection() {
+        for sql in [
+            "INSERT INTO ARRAY grid COORDS (1) VALUES (1.0)",
+            "  insert into array Grid coords (1) values (1.0)",
+        ] {
+            assert_eq!(extract_collection_from_sql(sql), None, "{sql}");
+        }
+        assert_eq!(
+            extract_collection_from_sql("INSERT INTO array(id) VALUES (1)"),
+            Some(("array".to_string(), true))
+        );
     }
 
     #[test]
