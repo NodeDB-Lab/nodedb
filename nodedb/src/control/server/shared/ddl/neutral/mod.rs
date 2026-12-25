@@ -24,6 +24,8 @@ pub mod chunk_text;
 pub mod cluster;
 pub mod collection;
 mod column_default;
+#[cfg(test)]
+mod commit_stale_tests;
 pub mod conflict_policy;
 pub mod constraint;
 pub mod consumer_group;
