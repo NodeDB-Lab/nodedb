@@ -8,6 +8,8 @@
 //! - `CREATE USER ... PASSWORD '<password>'`.
 //! - `ALTER USER ... SET PASSWORD '<password>'`.
 //!
+//! A WASM function records its header without the module.
+//!
 //! A secret-bearing statement that does not parse keeps only its leading
 //! keywords, so a malformed one never carries its secret either.
 
@@ -17,8 +19,8 @@ use crate::ddl_ast::statement::{AuthStmt, NodedbStatement, TenantSelector};
 
 const REDACTED: &str = "'<redacted>'";
 
-/// The redacted audit text of `sql`, or `None` when `sql` carries no secret
-/// and its own text is the audit text.
+/// The audit text of `sql`, or `None` when `sql` carries no secret and no
+/// module and its own text is the audit text.
 pub fn audit_text_for(sql: &str) -> Option<String> {
     let trimmed = sql.trim();
     let upper = trimmed.to_uppercase();
@@ -26,6 +28,12 @@ pub fn audit_text_for(sql: &str) -> Option<String> {
         return Some(text);
     }
     if let Some(text) = push_audit_text(trimmed) {
+        return Some(text);
+    }
+    if upper.starts_with("CREATE ")
+        && upper.contains("WASM")
+        && let Some(text) = wasm_module_audit_text(trimmed)
+    {
         return Some(text);
     }
     let create = upper.starts_with("CREATE USER ");
@@ -70,6 +78,35 @@ pub fn audit_text_for(sql: &str) -> Option<String> {
         Err(_) if create => Some("CREATE USER <redacted>".to_string()),
         Err(_) => Some("ALTER USER <redacted>".to_string()),
     }
+}
+
+/// The text of a `CREATE [AGGREGATE] FUNCTION ... LANGUAGE WASM AS '<base64>'`
+/// up to its module. The catalog entry beside it carries the module and its
+/// hash, so the text does not repeat megabytes of base64.
+fn wasm_module_audit_text(trimmed: &str) -> Option<String> {
+    use crate::parser::preprocess::lex::{SqlSegment, keyword_position_outside_literals, segments};
+
+    // The header ends at the first AS. A SQL function has its body there, so
+    // LANGUAGE WASM inside a body never matches.
+    let header_end = keyword_position_outside_literals(trimmed, "AS")?;
+    let header = trimmed.get(..header_end)?;
+    let header_segments = segments(header);
+    let words: Vec<&str> = header_segments
+        .iter()
+        .filter_map(|segment| match segment {
+            SqlSegment::Text(text) => Some(*text),
+            _ => None,
+        })
+        .flat_map(str::split_whitespace)
+        .collect();
+    let creates = words
+        .iter()
+        .take(5)
+        .any(|word| word.eq_ignore_ascii_case("FUNCTION"));
+    let is_wasm = words.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case("LANGUAGE") && pair[1].eq_ignore_ascii_case("WASM")
+    });
+    (creates && is_wasm).then(|| format!("{header}AS '<module>'"))
 }
 
 fn is_safe_provider_name(tok: &str) -> bool {
@@ -216,6 +253,29 @@ fn push_audit_text(trimmed: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::audit_text_for;
+
+    #[test]
+    fn a_wasm_function_records_its_header_without_the_module() {
+        assert_eq!(
+            audit_text_for(
+                "CREATE OR REPLACE AGGREGATE FUNCTION f(x INT) RETURNS INT language wasm \
+                 WITH (FUEL = 5) AS 'AGFzbQ=='"
+            )
+            .as_deref(),
+            Some(
+                "CREATE OR REPLACE AGGREGATE FUNCTION f(x INT) RETURNS INT language wasm \
+                 WITH (FUEL = 5) AS '<module>'"
+            )
+        );
+        for sql in [
+            "CREATE FUNCTION f(x INT) RETURNS TEXT AS 'LANGUAGE WASM AS'",
+            "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE SQL AS $$ x + 1 $$",
+            "SELECT 'CREATE FUNCTION LANGUAGE WASM' AS x",
+            "CREATE FUNCTION f(x INT) RETURNS INT /* LANGUAGE WASM */ AS $$ x + 1 $$",
+        ] {
+            assert_eq!(audit_text_for(sql), None, "{sql}");
+        }
+    }
 
     #[test]
     fn push_provider_and_test_token_are_redacted() {
