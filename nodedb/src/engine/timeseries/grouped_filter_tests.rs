@@ -249,3 +249,20 @@ fn missing_symbol_dict_evaluates_as_unknown() {
     );
     assert!(eval_filters_to_bitmask(&[tag_gt], &schema, &cols, &no_sym, 2).is_err());
 }
+
+/// A stored symbol with no dictionary is an error, never an unmatched row.
+#[test]
+fn a_stored_symbol_without_its_dictionary_is_refused() {
+    let schema = vec![("tag".to_string(), ColumnType::Symbol)];
+    let tag_col = ColumnData::Symbol(vec![NULL_SYMBOL_ID, 0]);
+    let cols = vec![Some(&tag_col)];
+    let tag_eq = ScanFilter {
+        field: "tag".into(),
+        op: FilterOp::Eq,
+        value: Value::String("a".into()),
+        clauses: Vec::new(),
+        expr: None,
+    };
+    let no_sym = |_: usize| None;
+    assert!(eval_filters_to_bitmask(&[tag_eq], &schema, &cols, &no_sym, 2).is_err());
+}
