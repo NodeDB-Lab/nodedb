@@ -58,13 +58,9 @@ pub async fn persist_collection_replicated(
 /// the merge a real descriptor version, which is both replicated to every node
 /// and replay-safe.
 ///
-/// Read-modify-propose is not atomic the way a single redb transaction was, so
-/// two ingest flushes inferring different new fields can race and one union can
-/// be lost. That is self-healing rather than a durability hole: every ILP batch
-/// re-supplies the full field set for its measurement, so the next batch
-/// carrying the dropped field merges it again. Trading that for a descriptor
-/// that is byte-stable at a given version is the right side of the deal — the
-/// alternative loses the whole node.
+/// The union is made on the record read under the preparation lock, so two
+/// flushes that infer different fields both stay, and a concurrent ALTER is
+/// not reverted.
 pub async fn merge_collection_fields_replicated(
     state: &SharedState,
     database_id: DatabaseId,
@@ -73,21 +69,31 @@ pub async fn merge_collection_fields_replicated(
     time_column: Option<&(String, String)>,
     inferred_fields: &[(String, String)],
 ) -> crate::Result<bool> {
-    let Some(mut coll) =
-        state
-            .credentials
-            .catalog()
-            .get_collection(database_id, tenant_id, name)?
+    let Some(coll) = state
+        .credentials
+        .catalog()
+        .get_collection(database_id, tenant_id, name)?
     else {
         return Ok(false);
     };
+    // Nothing to add is the common case on a steady stream, and it takes no
+    // lock.
     if !crate::control::security::catalog::merge_inferred_fields(
-        &mut coll,
+        &mut coll.clone(),
         time_column,
         inferred_fields,
     ) {
         return Ok(false);
     }
-    persist_collection_replicated(state, &coll).await?;
-    Ok(true)
+    let mut merged = false;
+    crate::control::metadata_proposer::update_collection(state, &coll, |row| {
+        merged = crate::control::security::catalog::merge_inferred_fields(
+            row,
+            time_column,
+            inferred_fields,
+        );
+        merged
+    })
+    .await?;
+    Ok(merged)
 }

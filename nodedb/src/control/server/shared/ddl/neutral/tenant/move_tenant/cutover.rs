@@ -21,11 +21,14 @@
 //!    reclaims the source-keyed collection storage on each of its cores, in
 //!    post-apply.
 
+use std::collections::BTreeMap;
+
 use crate::control::backup::restore::reissue_into_database;
 use crate::control::backup::verify::destination::verify_destination;
 use crate::control::backup::verify::expect::expect_capture;
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_batch_async;
+use crate::control::security::catalog::StoredCollection;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 use nodedb_types::NodeDbError;
@@ -112,7 +115,16 @@ pub async fn run(
     // rekeys exactly the arrays the catalog holds when it is proposed. Its apply rekeyed the arrays and
     // reclaimed the source storage in post-apply on every node, this one
     // included, before the proposal returned.
+    // The cutover writes the captured rows whole, and they were checked
+    // against the captured data. A collection changed since the snapshot
+    // refuses the move.
+    let mut changed = None;
     propose_catalog_batch_async(state, |catalog| {
+        let current = catalog.load_all_collections(source_db_id)?;
+        changed = changed_since(&moved_collections, &current);
+        if changed.is_some() {
+            return Ok(Vec::new());
+        }
         let mut entries =
             super::arrays::rekey_entries(catalog, tenant_id, source_db_id, target_db_id)?;
         entries.push(CatalogEntry::MoveTenantCutover {
@@ -126,5 +138,32 @@ pub async fn run(
     .await
     .map_err(|e| failed(format!("Raft proposal failed: {e}")))?;
 
+    if let Some(name) = changed {
+        return Err(failed(format!(
+            "collection '{name}' changed during MOVE TENANT; run MOVE TENANT again"
+        )));
+    }
     Ok(())
+}
+
+/// The first collection that differs between the snapshot and `current`.
+fn changed_since(captured: &[StoredCollection], current: &[StoredCollection]) -> Option<String> {
+    let versions = |rows: &[StoredCollection]| {
+        rows.iter()
+            .filter(|row| row.is_active)
+            .map(|row| {
+                (
+                    (row.tenant_id, row.name.clone()),
+                    (row.incarnation, row.descriptor_version),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = versions(captured);
+    let after = versions(current);
+    before
+        .keys()
+        .chain(after.keys())
+        .find(|key| before.get(*key) != after.get(*key))
+        .map(|(_, name)| name.clone())
 }
