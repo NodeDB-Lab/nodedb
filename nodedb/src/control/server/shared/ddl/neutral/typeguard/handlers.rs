@@ -30,6 +30,7 @@
 //! SHOW TYPEGUARDS;
 //! ```
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use nodedb_types::{DatabaseId, TypeGuardFieldDef};
 
@@ -37,7 +38,6 @@ use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::control::catalog_entry::persist_collection_replicated;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
@@ -115,11 +115,14 @@ fn refuse_crdt_injection(
 
 /// Replicate the changed guards, register them on this node's Data Plane, and
 /// bump the schema version.
-async fn persist_guards(state: &SharedState, coll: &StoredCollection) -> Result<(), DdlError> {
-    let outcome = persist_collection_replicated(state, coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
-    super::super::collection::register_proposed_collection(state, outcome, coll)
+async fn persist_guards(
+    state: &SharedState,
+    seen: &StoredCollection,
+    edit: impl FnOnce(&mut StoredCollection) -> Result<(), DdlError> + Send,
+) -> Result<(), DdlError> {
+    let (outcome, planned) =
+        rewrite_collection(state, seen, |row| edit(row).map(|()| Vec::new())).await?;
+    super::super::collection::register_proposed_collection(state, outcome, &planned)
         .await
         .map_err(|e| DdlError::from_error(&e))?;
     state.schema_version.bump();
@@ -155,23 +158,27 @@ pub async fn create_typeguard(
         ));
     }
 
-    let mut coll = load_collection(state, identity, database_id, &coll_name)?;
-    require_schemaless(&coll, &coll_name)?;
-    for guard in &guards {
-        refuse_crdt_injection(&coll, guard)?;
-    }
+    let coll = load_collection(state, identity, database_id, &coll_name)?;
 
-    if !or_replace && !coll.type_guards.is_empty() {
-        return Err(err(
-            "42710",
-            &format!(
-                "type guards already exist on '{coll_name}'; use CREATE OR REPLACE TYPEGUARD to overwrite"
-            ),
-        ));
-    }
+    persist_guards(state, &coll, |coll| {
+        require_schemaless(&coll, &coll_name)?;
+        for guard in &guards {
+            refuse_crdt_injection(&coll, guard)?;
+        }
 
-    coll.type_guards = guards;
-    persist_guards(state, &coll).await?;
+        if !or_replace && !coll.type_guards.is_empty() {
+            return Err(err(
+                "42710",
+                &format!(
+                    "type guards already exist on '{coll_name}'; use CREATE OR REPLACE TYPEGUARD to overwrite"
+                ),
+            ));
+        }
+
+        coll.type_guards = guards;
+        Ok(())
+    })
+    .await?;
 
     Ok(status("CREATE TYPEGUARD"))
 }
@@ -200,22 +207,26 @@ pub async fn alter_typeguard_add(
 
     let guard = parse_single_field(after_add)?;
 
-    let mut coll = load_collection(state, identity, database_id, &coll_name)?;
-    require_schemaless(&coll, &coll_name)?;
-    refuse_crdt_injection(&coll, &guard)?;
+    let coll = load_collection(state, identity, database_id, &coll_name)?;
 
-    if coll.type_guards.iter().any(|g| g.field == guard.field) {
-        return Err(err(
-            "42710",
-            &format!(
-                "type guard for field '{}' already exists on '{coll_name}'",
-                guard.field
-            ),
-        ));
-    }
+    persist_guards(state, &coll, |coll| {
+        require_schemaless(&coll, &coll_name)?;
+        refuse_crdt_injection(&coll, &guard)?;
 
-    coll.type_guards.push(guard);
-    persist_guards(state, &coll).await?;
+        if coll.type_guards.iter().any(|g| g.field == guard.field) {
+            return Err(err(
+                "42710",
+                &format!(
+                    "type guard for field '{}' already exists on '{coll_name}'",
+                    guard.field
+                ),
+            ));
+        }
+
+        coll.type_guards.push(guard);
+        Ok(())
+    })
+    .await?;
 
     Ok(status("ALTER TYPEGUARD"))
 }
@@ -246,19 +257,21 @@ pub async fn alter_typeguard_drop(
         return Err(err("42601", "ALTER TYPEGUARD DROP requires a field name"));
     }
 
-    let mut coll = load_collection(state, identity, database_id, &coll_name)?;
+    let coll = load_collection(state, identity, database_id, &coll_name)?;
 
-    let before_len = coll.type_guards.len();
-    coll.type_guards.retain(|g| g.field != field_name);
+    persist_guards(state, &coll, |coll| {
+        let before_len = coll.type_guards.len();
+        coll.type_guards.retain(|g| g.field != field_name);
 
-    if coll.type_guards.len() == before_len {
-        return Err(err(
-            "42704",
-            &format!("type guard for field '{field_name}' not found on '{coll_name}'"),
-        ));
-    }
-
-    persist_guards(state, &coll).await?;
+        if coll.type_guards.len() == before_len {
+            return Err(err(
+                "42704",
+                &format!("type guard for field '{field_name}' not found on '{coll_name}'"),
+            ));
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(status("ALTER TYPEGUARD"))
 }
@@ -304,20 +317,27 @@ pub async fn drop_typeguard(
         "change type guards",
     )?;
 
-    let mut coll = load_collection(state, identity, database_id, &coll_name)?;
+    let coll = load_collection(state, identity, database_id, &coll_name)?;
 
-    if coll.type_guards.is_empty() {
-        if if_exists {
-            return Ok(status("DROP TYPEGUARD"));
-        }
-        return Err(err(
-            "42704",
-            &format!("no type guards defined on '{coll_name}'"),
-        ));
+    if coll.type_guards.is_empty() && if_exists {
+        return Ok(status("DROP TYPEGUARD"));
     }
 
-    coll.type_guards.clear();
-    persist_guards(state, &coll).await?;
+    persist_guards(state, &coll, |coll| {
+        if coll.type_guards.is_empty() {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(err(
+                "42704",
+                &format!("no type guards defined on '{coll_name}'"),
+            ));
+        }
+
+        coll.type_guards.clear();
+        Ok(())
+    })
+    .await?;
 
     Ok(status("DROP TYPEGUARD"))
 }

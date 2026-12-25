@@ -17,10 +17,10 @@
 //! effects run here. The result is the protocol-neutral [`DdlResult`] with its
 //! SQLSTATE codes, messages, and command tags.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_sql::parser::preprocess::lex::keyword_position_outside_literals;
 use nodedb_types::DatabaseId;
 
-use crate::control::catalog_entry::persist_collection_replicated;
 use crate::control::security::catalog::PeriodLockDef;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
@@ -105,16 +105,16 @@ pub async fn add_period_lock(
     // Load the collection, update, and re-persist.
     let catalog = state.credentials.catalog();
 
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id, &name)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", format!("collection '{name}' not found")))?;
 
-    coll.period_lock = Some(def);
-
-    persist_collection_replicated(state, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
+    rewrite_collection(state, &coll, |coll| {
+        coll.period_lock = Some(def);
+        Ok(Vec::new())
+    })
+    .await?;
 
     state.schema_version.bump();
 
@@ -156,16 +156,16 @@ pub async fn drop_period_lock(
 
     let catalog = state.credentials.catalog();
 
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id, &name)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", format!("collection '{name}' not found")))?;
 
-    coll.period_lock = None;
-
-    persist_collection_replicated(state, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
+    rewrite_collection(state, &coll, |coll| {
+        coll.period_lock = None;
+        Ok(Vec::new())
+    })
+    .await?;
 
     state.schema_version.bump();
 

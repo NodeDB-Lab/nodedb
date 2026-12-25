@@ -15,10 +15,10 @@
 //! Both statements act on the named collection of the session's database.
 //! The permission table resolves in that same database.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use nodedb_types::DatabaseId;
 
-use crate::control::catalog_entry::persist_collection_replicated;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::permission_tree::TreeKey;
 use crate::control::security::permission_tree::types::PermissionTreeDef;
@@ -91,7 +91,7 @@ pub async fn set_permission_tree(
 
     // Verify collection exists.
     let catalog = state.credentials.catalog();
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id.as_u64(), &collection)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", format!("collection '{collection}' does not exist")))?;
@@ -142,10 +142,11 @@ pub async fn set_permission_tree(
     // Serialize and persist.
     let def_json = sonic_rs::to_string(&def)
         .map_err(|e| DdlError::internal(format!("serialize PERMISSION_TREE: {e}")))?;
-    coll.permission_tree_def = Some(def_json);
-    persist_collection_replicated(state, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
+    rewrite_collection(state, &coll, |coll| {
+        coll.permission_tree_def = Some(def_json);
+        Ok(Vec::new())
+    })
+    .await?;
 
     let key = TreeKey::new(database_id, tenant_id.as_u64(), collection.clone());
     let sources = [
@@ -234,15 +235,16 @@ pub async fn drop_permission_tree(
     let tenant_id = identity.tenant_id;
 
     let catalog = state.credentials.catalog();
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id.as_u64(), &collection)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", format!("collection '{collection}' does not exist")))?;
 
-    coll.permission_tree_def = None;
-    persist_collection_replicated(state, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
+    rewrite_collection(state, &coll, |coll| {
+        coll.permission_tree_def = None;
+        Ok(Vec::new())
+    })
+    .await?;
 
     // Update in-memory cache.
     state
