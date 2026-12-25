@@ -93,7 +93,13 @@ pub async fn create_spatial_index(
     let field = stmt.header.column();
     let tenant_id = identity.tenant_id;
 
-    super::dsl::ensure_index_target_supported(state, database_id, tenant_id, collection, CONTEXT)?;
+    let parent = super::dsl::ensure_index_target_supported(
+        state,
+        database_id,
+        tenant_id,
+        collection,
+        CONTEXT,
+    )?;
 
     // The parser substitutes a placeholder when the name is omitted; a
     // tenant-global placeholder will collide across collections and leave
@@ -115,6 +121,7 @@ pub async fn create_spatial_index(
         collection,
         fields: vec![field.to_string()],
         state: crate::control::security::catalog::IndexRecordState::Ready,
+        parent,
     };
     match propose_new_index(
         state,

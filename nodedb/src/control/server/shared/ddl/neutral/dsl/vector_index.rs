@@ -120,7 +120,7 @@ pub async fn create_vector_index(
     let field_name = stmt.header.column().to_string();
     let tenant_id = identity.tenant_id;
 
-    super::support::ensure_index_target_supported(
+    let parent = super::support::ensure_index_target_supported(
         state,
         database_id,
         tenant_id,
@@ -231,6 +231,7 @@ pub async fn create_vector_index(
         collection,
         fields: vec![field_name.clone()],
         state: crate::control::security::catalog::IndexRecordState::Ready,
+        parent,
     };
     let params_exist_now = Box::new({
         let (collection, field_name) = (collection.to_string(), field_name.clone());

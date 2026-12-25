@@ -22,7 +22,7 @@
 use nodedb_types::{DatabaseId, quote_ident, quote_literal};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::DeferredDdlEffect;
 use crate::control::state::SharedState;
@@ -131,6 +131,7 @@ pub async fn create_retention_policy(
     let parsed = parse_create_retention_policy(&reconstructed)?;
     let tenant_id = identity.tenant_id.as_u64();
 
+    let parent = ParentCollection::read(state, database_id, tenant_id, &parsed.collection)?;
     // Validate collection exists and is timeseries.
     {
         let catalog = state.credentials.catalog();
@@ -198,7 +199,8 @@ pub async fn create_retention_policy(
                     .is_some(),
             )
         }
-    });
+    })
+    .on_collection(parent);
     let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
         let conflict = policy_conflict(

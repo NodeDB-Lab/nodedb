@@ -15,12 +15,78 @@
 
 use std::sync::Arc;
 
+use nodedb_types::Hlc;
+
+use crate::control::security::catalog::StoredCollection;
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
+use crate::types::DatabaseId;
 
 use super::ddl_buffer::{self, BufferedDdl};
 
 type Check = Arc<dyn Fn(&SharedState) -> Result<bool, DdlError> + Send + Sync>;
+
+/// The collection a create depends on, as its statement read it: the source
+/// of a view or an alert, the target of a trigger, a policy or an index.
+///
+/// Read it before the statement validates the collection. The guard then
+/// refuses the create when that collection was dropped or created again by
+/// the time the create applies.
+#[derive(Debug, Clone, Default)]
+pub struct ParentCollection(Option<ParentKey>);
+
+#[derive(Debug, Clone)]
+struct ParentKey {
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: String,
+    incarnation: Hlc,
+}
+
+impl ParentCollection {
+    /// The live collection `name`. A name with none holds nothing to check:
+    /// the statement's own validation answers for it.
+    pub fn read(
+        state: &SharedState,
+        database_id: DatabaseId,
+        tenant_id: u64,
+        name: &str,
+    ) -> Result<Self, DdlError> {
+        let row = state
+            .credentials
+            .catalog()
+            .get_collection(database_id, tenant_id, name)
+            .map_err(|e| DdlError::from_error(&e))?;
+        Ok(row
+            .filter(|row| row.is_active)
+            .map_or_else(Self::default, |row| Self::of(&row)))
+    }
+
+    /// The collection `row`. One that this transaction created has no
+    /// incarnation before COMMIT, and no other session can drop it.
+    pub fn of(row: &StoredCollection) -> Self {
+        Self((row.incarnation != Hlc::ZERO).then(|| ParentKey {
+            database_id: row.database_id,
+            tenant_id: row.tenant_id,
+            name: row.name.clone(),
+            incarnation: row.incarnation,
+        }))
+    }
+
+    /// The name of the collection, when it is no longer the one read.
+    fn gone(&self, state: &SharedState) -> crate::Result<Option<&str>> {
+        let Some(key) = &self.0 else {
+            return Ok(None);
+        };
+        let row = state.credentials.catalog().get_collection(
+            key.database_id,
+            key.tenant_id,
+            &key.name,
+        )?;
+        let same = row.is_some_and(|row| row.is_active && row.incarnation == key.incarnation);
+        Ok((!same).then_some(key.name.as_str()))
+    }
+}
 
 /// Reports whether an object of one create's name exists.
 #[derive(Clone)]
@@ -32,6 +98,8 @@ pub struct CreateGuard {
     refusal: Option<(&'static str, String)>,
     /// Whether a committed row held the name when the statement buffered.
     held_at_statement: bool,
+    /// The collection the create depends on.
+    parent: ParentCollection,
 }
 
 impl std::fmt::Debug for CreateGuard {
@@ -59,6 +127,28 @@ impl CreateGuard {
             check: Arc::new(taken),
             refusal: None,
             held_at_statement: false,
+            parent: ParentCollection::default(),
+        }
+    }
+
+    /// Refuse the create once `parent` is gone, in the plan and at COMMIT.
+    pub fn on_collection(mut self, parent: ParentCollection) -> Self {
+        self.parent = parent;
+        self
+    }
+
+    /// Refuse with `42P01` when the collection the create depends on is not
+    /// the one its statement read.
+    pub fn check_parent(&self, state: &SharedState) -> Result<(), DdlError> {
+        match self.parent.gone(state)? {
+            Some(name) => Err(DdlError::new(
+                "42P01",
+                format!(
+                    "collection '{name}' was dropped while {} \"{}\" was created",
+                    self.kind, self.name
+                ),
+            )),
+            None => Ok(()),
         }
     }
 
@@ -93,12 +183,15 @@ impl CreateGuard {
 }
 
 /// Refuse the batch when a buffered create's name was free at its statement
-/// and a committed row holds it now, or when a record the batch writes changed
-/// since its statement.
+/// and a committed row holds it now, when the collection it depends on is
+/// gone, or when a record the batch writes changed since its statement.
 pub fn check_batch(buffered: &[BufferedDdl], state: &SharedState) -> crate::Result<()> {
     for guard in buffered.iter().filter_map(|item| item.guard.as_ref()) {
         if !guard.held_at_statement && guard.taken(state)? {
             return Err(guard.duplicate().into());
+        }
+        if guard.parent.gone(state)?.is_some() {
+            return Err(super::stale_target::changed_since().into());
         }
     }
     super::stale_target::check_unchanged(buffered, state.credentials.catalog())?;

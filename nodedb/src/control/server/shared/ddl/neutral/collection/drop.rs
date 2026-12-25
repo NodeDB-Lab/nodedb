@@ -28,7 +28,10 @@
 
 use nodedb_types::DatabaseId;
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::security::audit::AuditEvent;
+use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
@@ -70,6 +73,129 @@ pub async fn drop_collection(
     identity: &AuthenticatedIdentity,
     req: &DropCollectionRequest<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    let DropCollectionRequest {
+        name,
+        purge,
+        database_id,
+        ..
+    } = *req;
+    let tenant_id = identity.tenant_id;
+    let done = || {
+        vec![DdlResult::Status {
+            command: "DROP COLLECTION".to_string(),
+            rows_affected: None,
+        }]
+    };
+    if decide(state, identity, req)? == Decision::AlreadyGone {
+        return Ok(done());
+    }
+
+    // Best-effort operator trail: this row is buffered and can be lost in a
+    // crash. The durable record is the proposer's `ActionIntent` row, which
+    // syncs before the propose below and refuses the statement if it fails.
+    let action = if purge {
+        format!("requested purge of collection '{name}'")
+    } else {
+        format!("requested drop of collection '{name}'")
+    };
+    state.audit_record(
+        AuditEvent::AdminAction,
+        Some(tenant_id),
+        &identity.username,
+        &action,
+    );
+
+    // Propose the drop through the metadata raft group. The applier
+    // on every node decodes the entry, performs the appropriate
+    // mutation, and (for PurgeCollection) triggers the async
+    // storage-reclaim dispatch on every node symmetrically.
+    let entry = if purge {
+        CatalogEntry::PurgeCollection {
+            database_id: database_id.as_u64(),
+            tenant_id: tenant_id.as_u64(),
+            name: name.to_string(),
+            // Frozen by the proposer's stamp.
+            target_descriptor_version: 0,
+            target_hlc: nodedb_types::Hlc::ZERO,
+        }
+    } else {
+        CatalogEntry::DeactivateCollection {
+            database_id: database_id.as_u64(),
+            tenant_id: tenant_id.as_u64(),
+            name: name.to_string(),
+            // Sentinel: the proposer freezes the real version and HLC through
+            // `descriptor_stamp::stamp` before the entry is replicated.
+            descriptor_version: 0,
+            modification_hlc: nodedb_types::Hlc::ZERO,
+        }
+    };
+    // The checks run again under the DDL preparation lock: a trigger or a view
+    // created since the check above refuses the drop. The sequences of the
+    // collection's SERIAL columns leave in the same batch.
+    let mut stopped: Option<Result<Decision, DdlError>> = None;
+    let batch = propose_catalog_batch_async(state, |catalog| match decide(state, identity, req) {
+        Ok(Decision::Drop) => {
+            let mut entries = vec![entry];
+            entries.extend(owned_sequence_deletes(
+                catalog,
+                database_id,
+                tenant_id.as_u64(),
+                name,
+            )?);
+            Ok(entries)
+        }
+        other => {
+            stopped = Some(other);
+            Ok(Vec::new())
+        }
+    })
+    .await
+    .map_err(|error| DdlError::from_error(&error))?;
+    match stopped {
+        Some(Err(refusal)) => return Err(refusal),
+        Some(Ok(_)) => return Ok(done()),
+        None => {}
+    }
+    let log_index = match batch.outcome {
+        BatchOutcome::Replicated { log_index } => log_index,
+        BatchOutcome::Buffered | BatchOutcome::Empty => 0,
+    };
+
+    // Emit a second audit record with the completion status so the
+    // intent + outcome pair is visible to auditors. If the process
+    // dies after propose returned but before this line, the pre-propose
+    // intent record alone is enough to reconstruct the history.
+    let completion = if purge {
+        format!("purged collection '{name}' (log_index={log_index})")
+    } else {
+        format!("dropped collection '{name}' (log_index={log_index})")
+    };
+    state.audit_record(
+        AuditEvent::AdminAction,
+        Some(tenant_id),
+        &identity.username,
+        &completion,
+    );
+
+    Ok(done())
+}
+
+/// What a `DROP COLLECTION` does to its target.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    /// The target is dropped or purged.
+    Drop,
+    /// The target is gone already, and the statement succeeds.
+    AlreadyGone,
+}
+
+/// Every check of the statement, on the catalog as it stands. The caller runs
+/// it for the fast answer, and again under the DDL preparation lock.
+fn decide(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    req: &DropCollectionRequest<'_>,
+) -> Result<Decision, DdlError> {
     let DropCollectionRequest {
         name,
         if_exists,
@@ -127,7 +253,7 @@ pub async fn drop_collection(
     };
 
     // Implicit SERIAL/BIGSERIAL sequences (`{collection}_{field}_seq`)
-    // are auto-dropped by the post-propose sweep below and therefore
+    // are dropped in the batch that drops the collection and therefore
     // never become orphans — they don't block a bare DROP. Every
     // other dependent kind (triggers, RLS policies, MVs, change
     // streams, schedules) CAN be orphaned by a bare DROP, so those
@@ -219,119 +345,42 @@ pub async fn drop_collection(
             ));
         }
         match catalog.get_collection(database_id, tenant_id.as_u64(), name) {
-            Ok(Some(coll)) if coll.is_active => {}
-            Ok(Some(_)) if purge => {}
-            Ok(Some(_)) => {
-                return Ok(vec![DdlResult::Status {
-                    command: "DROP COLLECTION".to_string(),
-                    rows_affected: None,
-                }]);
-            }
-            Ok(None) if purge || if_exists => {
-                return Ok(vec![DdlResult::Status {
-                    command: "DROP COLLECTION".to_string(),
-                    rows_affected: None,
-                }]);
-            }
-            _ => {
-                return Err(err("42P01", format!("collection '{name}' does not exist")));
-            }
+            Ok(Some(coll)) if coll.is_active => Ok(Decision::Drop),
+            Ok(Some(_)) if purge => Ok(Decision::Drop),
+            Ok(Some(_)) => Ok(Decision::AlreadyGone),
+            Ok(None) if purge || if_exists => Ok(Decision::AlreadyGone),
+            _ => Err(err("42P01", format!("collection '{name}' does not exist"))),
         }
     }
+}
 
-    // Best-effort operator trail: this row is buffered and can be lost in a
-    // crash. The durable record is the proposer's `ActionIntent` row, which
-    // syncs before the propose below and refuses the statement if it fails.
-    let action = if purge {
-        format!("requested purge of collection '{name}'")
-    } else {
-        format!("requested drop of collection '{name}'")
-    };
-    state.audit_record(
-        AuditEvent::AdminAction,
-        Some(tenant_id),
-        &identity.username,
-        &action,
-    );
-
-    // Propose the drop through the metadata raft group. The applier
-    // on every node decodes the entry, performs the appropriate
-    // mutation, and (for PurgeCollection) triggers the async
-    // storage-reclaim dispatch on every node symmetrically.
-    let entry = if purge {
-        crate::control::catalog_entry::CatalogEntry::PurgeCollection {
-            database_id: database_id.as_u64(),
-            tenant_id: tenant_id.as_u64(),
-            name: name.to_string(),
-            // Frozen by the proposer's stamp.
-            target_descriptor_version: 0,
-            target_hlc: nodedb_types::Hlc::ZERO,
-        }
-    } else {
-        crate::control::catalog_entry::CatalogEntry::DeactivateCollection {
-            database_id: database_id.as_u64(),
-            tenant_id: tenant_id.as_u64(),
-            name: name.to_string(),
-            // Sentinel: the proposer freezes the real version and HLC through
-            // `descriptor_stamp::stamp` before the entry is replicated.
-            descriptor_version: 0,
-            modification_hlc: nodedb_types::Hlc::ZERO,
-        }
-    };
-    let outcome = crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|error| DdlError::from_error(&error))?;
-
-    // Cascade: drop the sequences the collection's SERIAL / BIGSERIAL columns
-    // created. Each delete replicates, so every node's catalog
-    // and sequence registry lose it. Merge uncommitted buffered sequences so a
-    // table created and dropped in the same transaction drops its implicit
-    // sequence too.
-    let catalog = state.credentials.catalog();
-    let committed_seqs = catalog
-        .load_sequences_for_tenant(database_id.as_u64(), tenant_id.as_u64())
-        .map_err(|e| DdlError::from_error_in_context("failed to list sequences", &e))?;
-    let seqs = crate::control::catalog_overlay::resolve_tenant_sequences(
+/// The delete of each sequence a `SERIAL` / `BIGSERIAL` column of `collection`
+/// created. Each replicates, so every node's catalog and sequence registry
+/// lose it. A sequence this transaction buffered counts, so a table created
+/// and dropped in one transaction drops its implicit sequence too.
+fn owned_sequence_deletes(
+    catalog: &SystemCatalog,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    collection: &str,
+) -> crate::Result<Vec<CatalogEntry>> {
+    let committed = catalog.load_sequences_for_tenant(database_id.as_u64(), tenant_id)?;
+    let visible = crate::control::catalog_overlay::resolve_tenant_sequences(
         database_id.as_u64(),
-        tenant_id.as_u64(),
-        committed_seqs,
+        tenant_id,
+        committed,
     );
-    for sequence in crate::control::cascade::sequences::owned_by(seqs, name) {
-        let entry = crate::control::catalog_entry::CatalogEntry::DeleteSequence {
-            database_id: database_id.as_u64(),
-            tenant_id: tenant_id.as_u64(),
-            name: sequence,
-            // Frozen by the proposer's stamp.
-            target_descriptor_version: 0,
-            target_hlc: nodedb_types::Hlc::ZERO,
-        };
-        super::super::replicate::propose_and_apply_async(state, &entry).await?;
-    }
-
-    // Emit a second audit record with the completion status so the
-    // intent + outcome pair is visible to auditors. If the process
-    // dies after propose returned but before this line, the pre-propose
-    // intent record alone is enough to reconstruct the history.
-    let completion = if purge {
-        format!(
-            "purged collection '{name}' (log_index={})",
-            outcome.log_index()
-        )
-    } else {
-        format!(
-            "dropped collection '{name}' (log_index={})",
-            outcome.log_index()
-        )
-    };
-    state.audit_record(
-        AuditEvent::AdminAction,
-        Some(tenant_id),
-        &identity.username,
-        &completion,
-    );
-
-    Ok(vec![DdlResult::Status {
-        command: "DROP COLLECTION".to_string(),
-        rows_affected: None,
-    }])
+    Ok(
+        crate::control::cascade::sequences::owned_by(visible, collection)
+            .into_iter()
+            .map(|name| CatalogEntry::DeleteSequence {
+                database_id: database_id.as_u64(),
+                tenant_id,
+                name,
+                // Frozen by the proposer's stamp.
+                target_descriptor_version: 0,
+                target_hlc: nodedb_types::Hlc::ZERO,
+            })
+            .collect(),
+    )
 }

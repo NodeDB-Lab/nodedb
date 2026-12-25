@@ -12,7 +12,7 @@ use nodedb_types::DatabaseId;
 use crate::control::catalog_entry::incarnation::RowKey;
 use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
 use crate::control::state::SharedState;
 use crate::event::alert::types::{AlertCondition, AlertDef, CompareOp, NotifyTarget};
 
@@ -73,6 +73,7 @@ pub async fn create_alert(
 
     let tenant_id = identity.tenant_id.as_u64();
 
+    let parent = ParentCollection::read(state, database_id, tenant_id, collection)?;
     // Validate collection exists.
     if state
         .credentials
@@ -102,7 +103,8 @@ pub async fn create_alert(
                     .is_some(),
             ))
         }
-    });
+    })
+    .on_collection(parent);
     if guard.taken(state)? {
         return Err(duplicate());
     }

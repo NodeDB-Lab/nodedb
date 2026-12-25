@@ -13,7 +13,7 @@ use nodedb_types::DatabaseId;
 
 use crate::control::security::catalog::{StoredCollection, StoredMaterializedView};
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 
@@ -118,6 +118,7 @@ pub async fn create_materialized_view(
     )?;
     crate::control::relation_name::check_relation_name("materialized view", &name)?;
 
+    let parent = ParentCollection::read(state, database_id, tenant_id.as_u64(), &source)?;
     // Validate source collection exists.
     {
         let catalog = state.credentials.catalog();
@@ -248,7 +249,8 @@ pub async fn create_materialized_view(
     let guard = CreateGuard::new("materialized view", name.clone(), {
         let name = name.clone();
         move |state| Ok(name_taken(state, database_id, tenant_id.as_u64(), &name)?.is_some())
-    });
+    })
+    .on_collection(parent);
     let mut refused: Option<DdlError> = None;
     let mut observed: Option<CreateGuard> = None;
     let batch = propose_catalog_batch_async(state, |_catalog| {
@@ -261,9 +263,13 @@ pub async fn create_materialized_view(
                 }
             }
         }
-        match name_taken(state, database_id, tenant_id.as_u64(), &name) {
-            Ok(None) => Ok(entries),
-            Ok(Some(err)) | Err(err) => {
+        let checked = match name_taken(state, database_id, tenant_id.as_u64(), &name) {
+            Ok(None) => guard.check_parent(state),
+            Ok(Some(err)) | Err(err) => Err(err),
+        };
+        match checked {
+            Ok(()) => Ok(entries),
+            Err(err) => {
                 refused = Some(err);
                 Ok(Vec::new())
             }

@@ -10,6 +10,7 @@ use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::catalog::{IndexKind, IndexRecordState, StoredIndexRecord};
+use crate::control::server::shared::session::create_guard::ParentCollection;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
@@ -25,6 +26,8 @@ pub struct IndexRegistration<'a> {
     pub fields: Vec<String>,
     /// `Building` for a full-text index whose rebuild has not run yet.
     pub state: IndexRecordState,
+    /// The collection as the statement read it.
+    pub parent: ParentCollection,
 }
 
 /// Build a [`CatalogEntry::PutIndexRecord`] for `registration` without

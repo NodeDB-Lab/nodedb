@@ -113,6 +113,7 @@ where
             if guard.taken(state)? {
                 return Ok(true);
             }
+            guard.check_parent(state)?;
             blocked()
         };
         let refused = match plan_create(entries, check) {

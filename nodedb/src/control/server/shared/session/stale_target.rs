@@ -307,18 +307,22 @@ fn tenant(catalog: &SystemCatalog, tenant_id: u64) -> crate::Result<Option<Catal
         .map(|prior| CatalogEntry::PutTenant(Box::new(prior))))
 }
 
+/// The refusal of a COMMIT whose statement read a record that changed since.
+pub(super) fn changed_since() -> DdlError {
+    DdlError::new(
+        "40001",
+        "another transaction changed an object this transaction writes; \
+         retry the transaction",
+    )
+}
+
 /// Refuse the batch when a target changed after its statement.
 pub fn check_unchanged(buffered: &[BufferedDdl], catalog: &SystemCatalog) -> crate::Result<()> {
     for item in buffered {
         let Some(seen) = &item.seen else { continue };
         let now = ddl_buffer::without_overlay(|| committed_target(&item.entry, catalog))?;
         if now != *seen {
-            return Err(DdlError::new(
-                "40001",
-                "another transaction changed an object this transaction writes; \
-                 retry the transaction",
-            )
-            .into());
+            return Err(changed_since().into());
         }
     }
     Ok(())
