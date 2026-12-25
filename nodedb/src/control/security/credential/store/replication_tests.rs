@@ -79,6 +79,28 @@ fn a_replicated_role_change_leaves_sessions_open() {
     assert_eq!(*kill.borrow(), KillReason::Alive);
 }
 
+/// The bootstrap superuser can hold another id here than in the entry.
+#[test]
+fn a_replicated_deactivation_under_another_id_ends_the_local_sessions() {
+    let store = CredentialStore::new().expect("in-memory credential store");
+    let user_id = store
+        .create_user(
+            "rekeyed",
+            "password",
+            TenantId::new(9),
+            vec![Role::Superuser],
+        )
+        .expect("create user");
+    let kill = registered(&store, user_id);
+    let mut stored = store.get_user("rekeyed").expect("user exists").to_stored();
+    stored.user_id = user_id + 6;
+    stored.is_active = false;
+
+    store.install_replicated_user(&stored, None);
+
+    assert_eq!(*kill.borrow(), KillReason::UserDropped);
+}
+
 #[test]
 fn a_replicated_drop_ends_the_users_sessions() {
     let store = CredentialStore::new().expect("in-memory credential store");
