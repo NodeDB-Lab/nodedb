@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! A failed `CREATE INDEX` leaves no index: not listed, not enforced, and its
-//! name is free. A failed build in a block does not stop the other builds of
-//! its COMMIT.
+//! name is free. Inside a transaction block, a failed `CREATE UNIQUE INDEX`
+//! fails fast with `23505` and rolls back the whole block atomically.
 
 use crate::harness::TestServer;
 
@@ -96,15 +96,14 @@ async fn a_failed_build_at_commit_leaves_no_index() {
     for (coll, shape) in DOCUMENT_ENGINES {
         seed(&server, coll, shape).await;
         let ix = format!("{coll}_email");
-        run(
-            &server,
-            &[
-                "BEGIN",
+        run(&server, &["BEGIN"]).await;
+        server
+            .expect_error(
                 &format!("CREATE UNIQUE INDEX {ix} ON {coll} (email)"),
-            ],
-        )
-        .await;
-        server.expect_error("COMMIT", "23505").await;
+                "23505",
+            )
+            .await;
+        run(&server, &["ROLLBACK"]).await;
         assert!(!lists(&server, &ix).await, "{ix} is still listed");
         insert(&server, coll, "r3", "dup@x", "c3").await;
     }
@@ -117,17 +116,35 @@ async fn a_failed_build_in_a_block_does_not_stop_the_next_build() {
         seed(&server, coll, shape).await;
         let failed = format!("{coll}_email");
         let built = format!("{coll}_code");
+        run(&server, &["BEGIN"]).await;
+        server
+            .expect_error(
+                &format!("CREATE UNIQUE INDEX {failed} ON {coll} (email)"),
+                "23505",
+            )
+            .await;
+        server
+            .expect_error(
+                &format!("CREATE UNIQUE INDEX {built} ON {coll} (code)"),
+                "25P02",
+            )
+            .await;
+        run(&server, &["ROLLBACK"]).await;
+        assert!(!lists(&server, &failed).await, "{failed} is still listed");
+        assert!(
+            !lists(&server, &built).await,
+            "{built} must be rolled back with the aborted block"
+        );
+
         run(
             &server,
             &[
                 "BEGIN",
-                &format!("CREATE UNIQUE INDEX {failed} ON {coll} (email)"),
                 &format!("CREATE UNIQUE INDEX {built} ON {coll} (code)"),
+                "COMMIT",
             ],
         )
         .await;
-        server.expect_error("COMMIT", "23505").await;
-        assert!(!lists(&server, &failed).await, "{failed} is still listed");
         assert!(lists(&server, &built).await, "{built} is not listed");
         server
             .expect_error(
@@ -146,14 +163,21 @@ async fn a_failed_build_on_a_collection_of_the_same_block_leaves_no_index() {
         run(&server, &["BEGIN"]).await;
         seed(&server, coll, shape).await;
         let ix = format!("{coll}_email");
-        run(
-            &server,
-            &[&format!("CREATE UNIQUE INDEX {ix} ON {coll} (email)")],
-        )
-        .await;
-        server.expect_error("COMMIT", "23505").await;
+        server
+            .expect_error(
+                &format!("CREATE UNIQUE INDEX {ix} ON {coll} (email)"),
+                "23505",
+            )
+            .await;
+        run(&server, &["ROLLBACK"]).await;
         assert!(!lists(&server, &ix).await, "{ix} is still listed");
-        insert(&server, coll, "r3", "dup@x", "c3").await;
+        assert!(
+            server
+                .exec(&format!("SELECT id FROM {coll}"))
+                .await
+                .is_err(),
+            "{coll} must not exist after ROLLBACK of the failed block"
+        );
     }
 }
 
