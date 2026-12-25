@@ -459,5 +459,5 @@ fn raft_snapshot_rebuilds_last_value_cache_for_non_default_scope() {
         .get(&key)
         .expect("last-value cache rebuilt for non-default scope");
     let entries: Vec<_> = lvc.all().map(|(_, e)| (e.ts, e.value)).collect();
-    assert_eq!(entries, vec![(1_700_000_000_000, 42.5)]);
+    assert_eq!(entries, vec![(1_700_000_000_000, Some(42.5))]);
 }
