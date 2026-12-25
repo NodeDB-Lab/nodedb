@@ -14,12 +14,12 @@
 //! are rejected here. A conversion that leaves a trigger unable to fire on the
 //! target engine is refused.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_types::DatabaseId;
 use std::time::Duration;
 
 use sonic_rs;
 
-use crate::control::catalog_entry::persist_collection_replicated;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::pgwire::types::error_to_sqlstate;
 use crate::control::server::shared::write_admission::{check_mirror_writable, check_wal_writable};
@@ -104,6 +104,9 @@ pub async fn convert_collection(
             ),
         ));
     }
+    // The record the conversion is planned from.
+    let seen = coll.clone();
+
     if coll.hash_chain {
         let refusal =
             crate::control::server::shared::ddl::neutral::collection::enforcement::EnforcementDeclError::HashChainConvert {
@@ -311,16 +314,31 @@ pub async fn convert_collection(
         coll.type_guards.clear();
     }
 
-    let outcome = persist_collection_replicated(state, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
+    // The converted record and its data conversion follow from the record read
+    // above. A record changed since then refuses the statement.
+    let (outcome, converted_row) = rewrite_collection(state, &seen, |row| {
+        if row.descriptor_version != seen.descriptor_version {
+            return Err(err(
+                "40001",
+                format!(
+                    "collection '{}' changed during CONVERT; retry the statement",
+                    seen.name
+                ),
+            ));
+        }
+        *row = coll;
+        Ok(Vec::new())
+    })
+    .await?;
 
     // Refresh this node's Data Plane `doc_configs` entry to the NEW storage
     // mode. Without this, every later read of the collection resolves its
     // body format from the pre-conversion entry until the process restarts.
     // A durable apply refreshed it in its post-apply.
     crate::control::server::shared::ddl::neutral::collection::register_proposed_collection(
-        state, outcome, &coll,
+        state,
+        outcome,
+        &converted_row,
     )
     .await
     .map_err(|e| DdlError::from_error(&e))?;
