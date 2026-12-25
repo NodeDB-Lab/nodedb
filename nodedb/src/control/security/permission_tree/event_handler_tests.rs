@@ -442,6 +442,7 @@ async fn update_clearing_parent_id_removes_stale_edge_and_bulk_marks_reload() {
 async fn apply_graph_edge(
     cache: &Arc<tokio::sync::RwLock<PermissionCache>>,
     collection: &str,
+    sequence: u64,
     op: WriteOp,
     new_value: Option<Arc<[u8]>>,
 ) {
@@ -456,7 +457,7 @@ async fn apply_graph_edge(
             "links",
         ),
         new_value,
-        ..row_event(DatabaseId::DEFAULT, collection, 2, op, None, None)
+        ..row_event(DatabaseId::DEFAULT, collection, sequence, op, None, None)
     };
     apply_ring_events(0, &[event], cache, &tokio::sync::Notify::new()).await;
 }
@@ -470,7 +471,7 @@ async fn a_graph_edge_without_properties_marks_no_reload() {
     ] {
         let cache = cache_with_tree();
         let version_before = cache.read().await.tenant_version(TENANT);
-        apply_graph_edge(&cache, "docs", op, image).await;
+        apply_graph_edge(&cache, "docs", 1, op, image).await;
         let guard = cache.read().await;
         assert!(!guard.progress().is_stale(), "{op:?}");
         assert_eq!(guard.tenant_version(TENANT), version_before, "{op:?}");
@@ -482,9 +483,9 @@ async fn a_graph_edge_without_properties_marks_no_reload() {
 async fn graph_edge_properties_are_not_read_as_a_row() {
     let cache = cache_with_grant().await;
     let hierarchy = serde_json::json!({"id": "child", "parent_id": "root"});
-    apply_graph_edge(&cache, "docs", WriteOp::Insert, Some(image(&hierarchy))).await;
+    apply_graph_edge(&cache, "docs", 2, WriteOp::Insert, Some(image(&hierarchy))).await;
     let grant = grant_row("d2", "role_a", Some("viewer"));
-    apply_graph_edge(&cache, "grants", WriteOp::Insert, Some(image(&grant))).await;
+    apply_graph_edge(&cache, "grants", 3, WriteOp::Insert, Some(image(&grant))).await;
     let guard = cache.read().await;
     assert_eq!(guard.get_parent(SCOPE, "child"), None);
     assert_eq!(guard.get_grant(SCOPE, "d2", "role_a"), None);
