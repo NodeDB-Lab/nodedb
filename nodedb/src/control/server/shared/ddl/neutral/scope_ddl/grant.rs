@@ -168,7 +168,13 @@ pub async fn renew_scope(
     let scope_name = parts[2].trim_matches('\'');
     let grantee_type = parts[4].to_lowercase();
     let grantee_id = parts[5].trim_matches('\'');
-    let duration_str = parts[7];
+    // `BY` can be left out.
+    let duration_at = if parts[7].eq_ignore_ascii_case("BY") {
+        8
+    } else {
+        7
+    };
+    let duration_str = parts.get(duration_at).copied().unwrap_or_default();
     let extend_secs =
         crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(
             duration_str,
