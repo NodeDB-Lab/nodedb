@@ -10,7 +10,7 @@ use std::path::Path;
 
 use nodedb_query::simd_filter;
 
-use super::super::columnar_memtable::{ColumnData, ColumnarMemtable};
+use super::super::columnar_memtable::{ColumnData, ColumnarMemtable, NULL_SYMBOL_ID};
 use super::super::columnar_segment::{ColumnarSegmentReader, column_file_name, symbol_file_name};
 use super::super::grouped_filter::{self, UnsupportedPredicate};
 use super::super::schema_evolution;
@@ -239,11 +239,26 @@ pub fn aggregate_partition(p: PartitionAggParams<'_>) -> crate::Result<Option<Gr
     }
 
     // A `.sym` file is written only for a symbol or text column that has a
-    // dictionary, so an absent one is no dictionary. A present one that does
-    // not read is corruption.
+    // dictionary. An absent one is no dictionary when every cell is NULL, and
+    // a lost file when a cell holds a symbol. A present one that does not read
+    // is corruption.
     for (i, (name, ty)) in schema.columns[..held].iter().enumerate() {
         let needed = p.needed_columns.is_empty() || p.needed_columns.iter().any(|n| n == name);
-        if !ty.is_dictionary() || !needed || !dir.join(symbol_file_name(name)).exists() {
+        if !ty.is_dictionary() || !needed {
+            continue;
+        }
+        if !dir.join(symbol_file_name(name)).exists() {
+            let holds_symbol = col_data[i]
+                .as_ref()
+                .is_some_and(|cells| cells.as_symbols().iter().any(|id| *id != NULL_SYMBOL_ID));
+            if holds_symbol {
+                return Err(partition_corrupt(
+                    dir,
+                    "symbol_dict",
+                    SITE,
+                    format!("column '{name}' holds symbols and its dictionary file is absent"),
+                ));
+            }
             continue;
         }
         let dict = ColumnarSegmentReader::read_symbol_dict(dir, name, kek)
