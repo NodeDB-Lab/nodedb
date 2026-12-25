@@ -33,7 +33,7 @@ use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
 use super::super::super::super::result::{DdlError, DdlResult};
-use super::build::build_secondary_index;
+use super::build::{build_secondary_index, validate_unique_index_candidates};
 use super::commit::err;
 
 /// Normalize a user-supplied field reference into the canonical JSON path
@@ -256,6 +256,25 @@ pub async fn create_index(
         tenant_id.as_u64(),
         collection,
     );
+    let build = SecondaryIndexBuild {
+        tenant_id,
+        database_id,
+        collection: collection.to_string(),
+        index_name: index_name.clone(),
+        extraction_path,
+        is_array,
+        unique: is_unique,
+        case_insensitive,
+        predicate: where_condition.clone(),
+    };
+    // Inside an explicit transaction, pre-validate UNIQUE against committed
+    // rows plus this transaction's staged overlay before buffering any DDL
+    // descriptor. PostgreSQL fail-fast semantics: duplicates abort with 23505
+    // at statement time rather than after COMMIT flushes sibling writes.
+    if is_unique && !freshly_created_empty && ddl_buffer::is_active() {
+        let txn_id = crate::control::server::shared::session::read_scope::current_txn_id();
+        validate_unique_index_candidates(state, &build, txn_id).await?;
+    }
     let mut building_index = Some(StoredIndex {
         name: index_name.clone(),
         field: canonical_field.clone(),
@@ -372,17 +391,6 @@ pub async fn create_index(
     // Phase 2 and 3: backfill on every node, then flip the index to `Ready`.
     // Inside an explicit transaction the build waits for COMMIT after the
     // buffered entries land; a ROLLBACK discards all three together.
-    let build = SecondaryIndexBuild {
-        tenant_id,
-        database_id,
-        collection: collection.to_string(),
-        index_name: index_name.clone(),
-        extraction_path,
-        is_array,
-        unique: is_unique,
-        case_insensitive,
-        predicate: where_condition.clone(),
-    };
     if !freshly_created_empty {
         let deferred =
             ddl_buffer::defer_effect(DeferredDdlEffect::SecondaryIndexBuild(build.clone()));

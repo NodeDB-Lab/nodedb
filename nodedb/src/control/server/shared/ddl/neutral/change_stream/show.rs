@@ -9,6 +9,8 @@ use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::{RowChange, resolve_rows};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
@@ -36,9 +38,28 @@ pub fn show_change_streams(
 
     let columns = ColumnSpec::names(SHOW_CHANGE_STREAMS_COLUMNS);
 
-    let streams = state
-        .stream_registry
-        .list_for_database_tenant(database_id, tenant_id);
+    let streams = resolve_rows(
+        state
+            .stream_registry
+            .list_for_database_tenant(database_id, tenant_id),
+        |stream| stream.name.clone(),
+        |entry| match entry {
+            CatalogEntry::PutChangeStream(def)
+                if def.database_id == database_id && def.tenant_id == tenant_id =>
+            {
+                Some(RowChange::Put((**def).clone()))
+            }
+            CatalogEntry::DeleteChangeStream {
+                database_id: db,
+                tenant_id: tid,
+                name,
+                ..
+            } if *db == database_id.as_u64() && *tid == tenant_id => {
+                Some(RowChange::Delete(name.clone()))
+            }
+            _ => None,
+        },
+    );
 
     let mut rows = Vec::with_capacity(streams.len());
     for s in &streams {

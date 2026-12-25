@@ -181,8 +181,11 @@ pub(super) async fn finish_committed<D: TxnDataPlane>(txn: CommittedTxn<'_, D>) 
     drop(lease_scopes);
 
     // Index DDL's engine work follows its catalog entries: backfills, index
-    // teardown, analyzer bindings and sorted-index trees. A failure after the
-    // catalog landed reports as an abort.
+    // teardown, analyzer bindings and sorted-index trees. Pre-commit UNIQUE
+    // validation in `index/create.rs` and `session/commit/run.rs` catches
+    // pre-existing and concurrent duplicates before DDL finalizes or sibling
+    // DML commits; an error here is post-durability (either an unexpected
+    // engine/I/O fault or a narrow post-validation race).
     if let Err(error) =
         crate::control::server::shared::ddl::neutral::deferred_effects::run_deferred_effects(
             state,
@@ -190,6 +193,12 @@ pub(super) async fn finish_committed<D: TxnDataPlane>(txn: CommittedTxn<'_, D>) 
         )
         .await
     {
+        let is_constraint = matches!(error, crate::Error::RejectedConstraint { .. });
+        tracing::error!(
+            %error,
+            post_durability_io_error = !is_constraint,
+            "deferred index DDL effect failed after buffered DML was already durable"
+        );
         super::super::ddl_buffer::discard();
         let _ = super::super::pending_shard_reads::take();
         let _ = sessions.take_pending_field_inference(session_id);

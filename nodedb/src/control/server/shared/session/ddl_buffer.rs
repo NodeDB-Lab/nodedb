@@ -38,6 +38,12 @@ pub struct BufferedDdl {
     pub entry: CatalogEntry,
     pub audit: Option<AuditCtx>,
     pub effects: Vec<DeferredDdlEffect>,
+    /// True when this entry came from a plain `CREATE COLLECTION` /
+    /// `CREATE TABLE` (without `IF NOT EXISTS` and not replacing a dropped
+    /// collection). At COMMIT, `ddl_flush::reserve_buffered` rejects it with
+    /// SQLSTATE `42P07` if the collection already exists in the committed
+    /// catalog without a preceding drop in the same batch.
+    pub create_must_be_absent: bool,
 }
 
 /// Unstamped DDL entries buffered during a transaction.
@@ -116,9 +122,37 @@ pub fn try_buffer(entry: CatalogEntry) -> bool {
             entry,
             audit: super::audit_context::current(),
             effects: Vec::new(),
+            create_must_be_absent: false,
         });
         true
     })
+}
+
+/// Mark the most recently buffered `PutCollection` entry for
+/// `(database_id, tenant_id, name)` as a create that must fail at COMMIT with
+/// SQLSTATE `42P07` if the collection already exists.
+pub fn mark_collection_create_must_be_absent(
+    database_id: nodedb_types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) {
+    with_slot((), |b| {
+        let mut guard = b.borrow_mut();
+        let Some(buf) = guard.as_mut() else {
+            return;
+        };
+        if let Some(item) = buf.iter_mut().rev().find(|item| {
+            matches!(
+                &item.entry,
+                CatalogEntry::PutCollection(stored)
+                    if stored.database_id == database_id
+                        && stored.tenant_id == tenant_id
+                        && stored.name == name
+            )
+        }) {
+            item.create_must_be_absent = true;
+        }
+    });
 }
 
 /// Attach an engine side effect to the entry buffered last, to run at

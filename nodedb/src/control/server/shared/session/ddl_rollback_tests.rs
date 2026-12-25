@@ -9,6 +9,7 @@ fn buffered(entry: CatalogEntry) -> BufferedDdl {
         entry,
         audit: None,
         effects: Vec::new(),
+        create_must_be_absent: false,
     }
 }
 

@@ -54,10 +54,13 @@ pub async fn create_consumer_group(
     // Re-resolve after taking the topic lock so a completed DROP cannot leave
     // this CREATE targeting its removed topic incarnation.
     stream_name = canonical_stream_name(state, database_id, tenant_id, &requested_stream_name);
-    let is_stream = state
-        .stream_registry
-        .get(database_id, tenant_id, &requested_stream_name)
-        .is_some();
+    let is_stream = exists_in_block(
+        &RowKey::ChangeStream(database_id.as_u64(), tenant_id, &requested_stream_name),
+        state
+            .stream_registry
+            .get(database_id, tenant_id, &requested_stream_name)
+            .is_some(),
+    );
     let is_topic = stream_name.starts_with("topic:");
     if !is_stream && !is_topic {
         return Err(DdlError::new(
