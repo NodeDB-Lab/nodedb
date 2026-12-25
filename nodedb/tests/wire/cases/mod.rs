@@ -44,6 +44,7 @@ mod bitemporal_index_convert;
 mod bitemporal_predicate_writes;
 mod bitemporal_statement_cut;
 mod bitemporal_valid_time_range;
+mod block_create_index_race;
 mod block_drop_create_same_name;
 mod block_recreate_compensation;
 mod block_recreate_events;

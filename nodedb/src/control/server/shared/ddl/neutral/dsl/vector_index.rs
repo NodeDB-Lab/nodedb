@@ -27,7 +27,7 @@ use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::VectorOp;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::index_create::{IndexCreate, propose_new_index};
+use super::super::index_create::{IndexCreate, KindCheck, propose_new_index};
 use super::options::{
     ColumnMode, HeaderSpec, NameMode, OptionSpec, ParsedOptions, closed_set, parse_index_statement,
 };
@@ -251,24 +251,28 @@ pub async fn create_vector_index(
         fields: vec![field_name.clone()],
         state: crate::control::security::catalog::IndexRecordState::Ready,
     };
-    let catalog = state.credentials.catalog();
     let created = propose_new_index(
         state,
         &registration,
         index_record_entry(&registration),
         &identity.username,
         vec![CatalogEntry::PutVectorIndexParams(Box::new(stored))],
-        || {
-            Ok(catalog
-                .get_vector_index_params(
-                    database_id.as_u64(),
-                    tenant_id.as_u64(),
-                    collection,
-                    &field_name,
-                )
-                .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?
-                .is_some())
-        },
+        KindCheck::AlsoAtCommit(Box::new({
+            let (collection, field_name) = (collection.to_string(), field_name.clone());
+            move |state: &SharedState| {
+                Ok(state
+                    .credentials
+                    .catalog()
+                    .get_vector_index_params(
+                        database_id.as_u64(),
+                        tenant_id.as_u64(),
+                        &collection,
+                        &field_name,
+                    )
+                    .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?
+                    .is_some())
+            }
+        })),
         CONTEXT,
     )
     .await?;
