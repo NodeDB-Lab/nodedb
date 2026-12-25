@@ -20,7 +20,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::index_create::{IndexCreate, KindCheck, propose_new_index};
+use super::super::index_create::{IndexCreate, KindCheck, propose_new_index, unexpected_block};
 use super::options::{
     ColumnMode, HeaderSpec, IndexStatement, NameMode, OptionSpec, parse_index_statement,
 };
@@ -222,7 +222,7 @@ async fn create_text_index(
         IndexCreate::NameTaken(taken) => {
             return name_taken(&stmt, command, &index_name, &taken);
         }
-        IndexCreate::Blocked => unreachable!("the analysis check refuses with an error"),
+        IndexCreate::Blocked => return Err(unexpected_block(command, &index_name)),
     }
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

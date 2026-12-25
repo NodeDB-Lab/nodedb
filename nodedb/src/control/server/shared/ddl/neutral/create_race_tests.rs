@@ -168,9 +168,14 @@ pub(super) const CASES: &[Case] = &[
 ];
 
 pub(super) fn superuser() -> AuthenticatedIdentity {
+    superuser_named("race")
+}
+
+/// A superuser called `name`, for a race between two identities.
+pub(super) fn superuser_named(name: &str) -> AuthenticatedIdentity {
     AuthenticatedIdentity::new_internal_service(
         1,
-        "race",
+        name,
         TenantId::new(1),
         Vec::new(),
         true,
@@ -181,8 +186,17 @@ pub(super) fn superuser() -> AuthenticatedIdentity {
 
 /// Run `sql` and report its outcome as `Ok` or the SQLSTATE of the refusal.
 pub(super) async fn run(state: &SharedState, sql: &str) -> Result<(), String> {
+    run_as(state, &superuser(), sql).await
+}
+
+/// [`run`] as `identity`.
+pub(super) async fn run_as(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    sql: &str,
+) -> Result<(), String> {
     let scope = DetachedTxnScope::new();
-    match ddl::dispatch(state, &superuser(), sql, DatabaseId::DEFAULT, &scope.ctx()).await {
+    match ddl::dispatch(state, identity, sql, DatabaseId::DEFAULT, &scope.ctx()).await {
         None => Err("unrecognized".to_string()),
         Some(Ok(_)) => Ok(()),
         Some(Err(DdlError {
@@ -199,6 +213,33 @@ async fn wait_for_requests(requests: &AtomicUsize, want: usize) {
     }
 }
 
+/// Run two statements, each as the superuser it names, so that both read the
+/// catalog before either commits, and return the two outcomes.
+///
+/// The preparation lock is held until both asked for it.
+pub(super) async fn race_pair(
+    state: &Arc<SharedState>,
+    first: (&'static str, &'static str),
+    second: (&'static str, &'static str),
+) -> (Result<(), String>, Result<(), String>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let guard = lock_ddl_preparation_async(state).await;
+    let start = |(user, sql): (&'static str, &'static str)| {
+        let state = Arc::clone(state);
+        let requests = Arc::clone(&requests);
+        tokio::spawn(LOCK_REQUESTS.scope(requests, async move {
+            run_as(&state, &superuser_named(user), sql).await
+        }))
+    };
+    let (a, b) = (start(first), start(second));
+    wait_for_requests(&requests, 2).await;
+    drop(guard);
+    (
+        a.await.expect("first statement task"),
+        b.await.expect("second statement task"),
+    )
+}
+
 /// Run `case.sql` twice with both statements past their early name check
 /// before either commits, and return the two outcomes.
 async fn race_outcomes(case: &Case) -> Result<(Result<(), String>, Result<(), String>), String> {
@@ -209,20 +250,7 @@ async fn race_outcomes(case: &Case) -> Result<(Result<(), String>, Result<(), St
             .await
             .map_err(|e| format!("setup `{statement}` refused: {e}"))?;
     }
-    let requests = Arc::new(AtomicUsize::new(0));
-    let guard = lock_ddl_preparation_async(&state).await;
-    let start = |sql: &'static str| {
-        let state = Arc::clone(&state);
-        let requests = Arc::clone(&requests);
-        tokio::spawn(LOCK_REQUESTS.scope(requests, async move { run(&state, sql).await }))
-    };
-    let (a, b) = (start(case.sql), start(case.sql));
-    wait_for_requests(&requests, 2).await;
-    drop(guard);
-    let (a, b) = (
-        a.await.expect("first create task"),
-        b.await.expect("second create task"),
-    );
+    let (a, b) = race_pair(&state, ("race", case.sql), ("race", case.sql)).await;
     cluster.shutdown().await;
     Ok((a, b))
 }

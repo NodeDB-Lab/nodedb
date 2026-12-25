@@ -16,7 +16,7 @@
 //! [`CreateGuard`], and COMMIT runs it again under the preparation lease.
 
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async_plan};
 use crate::control::propose_outcome::ProposeOutcome;
 use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::server::shared::session::ddl_buffer;
@@ -84,9 +84,28 @@ pub(crate) async fn propose_all_if_free<B>(
 where
     B: FnOnce() -> Result<bool, DdlError>,
 {
+    propose_all_if_free_after(state, entries, guard, blocked, std::future::ready(Ok(()))).await
+}
+
+/// [`propose_all_if_free`] for a create with an engine step the engine can
+/// refuse. `install` runs under the preparation lock once every check passed,
+/// so a create that lost its name never reaches the engine. A refusal of
+/// `install` refuses the create and proposes nothing. Inside a transaction
+/// the entries are only buffered, so the caller passes no engine step there.
+pub(crate) async fn propose_all_if_free_after<B, I>(
+    state: &SharedState,
+    entries: Vec<CatalogEntry>,
+    guard: CreateGuard,
+    blocked: B,
+    install: I,
+) -> Result<Created, DdlError>
+where
+    B: FnOnce() -> Result<bool, DdlError>,
+    I: Future<Output = Result<(), DdlError>>,
+{
     let mut decided: Option<Plan> = None;
     let mut observed: Option<CreateGuard> = None;
-    let batch = propose_catalog_batch_async(state, |_catalog| {
+    let batch = propose_catalog_batch_async_plan(state, || async {
         let check = || {
             if ddl_buffer::is_active() {
                 observed = Some(guard.clone().observe_committed(state)?);
@@ -96,13 +115,15 @@ where
             }
             blocked()
         };
-        match plan_create(entries, check) {
-            Plan::Build(entries) => Ok(entries),
-            other => {
-                decided = Some(other);
-                Ok(Vec::new())
-            }
-        }
+        let refused = match plan_create(entries, check) {
+            Plan::Build(entries) => match install.await {
+                Ok(()) => return Ok(entries),
+                Err(err) => Plan::Refused(err),
+            },
+            other => other,
+        };
+        decided = Some(refused);
+        Ok(Vec::new())
     })
     .await
     .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;

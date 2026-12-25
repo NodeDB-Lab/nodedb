@@ -54,6 +54,8 @@ pub mod grant;
 pub mod graph_ops;
 pub mod impersonation;
 mod index_create;
+#[cfg(test)]
+mod index_create_race_tests;
 pub mod inspect;
 pub mod inspect_audit;
 pub mod kv_atomic;
