@@ -16,6 +16,7 @@
 use nodedb_types::DatabaseId;
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::resolve_database;
 use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::catalog::database_types::DatabaseDescriptor;
@@ -80,16 +81,17 @@ pub(super) fn landed(
     }
 }
 
-/// Database `db_id` as the catalog holds it now. A database that is gone, or
+/// Database `db_id` as the statement sees it now. A database that is gone, or
 /// no longer carries `name`, is refused with 3D000.
 fn current_descriptor(
     catalog: &SystemCatalog,
     name: &str,
     db_id: DatabaseId,
 ) -> Result<DatabaseDescriptor, DdlError> {
-    catalog
+    let committed = catalog
         .get_database(db_id)
-        .map_err(|e| DdlError::from_error_in_context("catalog read failed", &e))?
+        .map_err(|e| DdlError::from_error_in_context("catalog read failed", &e))?;
+    resolve_database(db_id, committed)
         .filter(|row| row.name == name)
         .ok_or_else(|| ddl_err("3D000", format!("database '{name}' does not exist")))
 }

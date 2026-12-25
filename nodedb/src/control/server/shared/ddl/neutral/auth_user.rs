@@ -14,12 +14,14 @@
 //! [`DdlResult`] over [`ShapedRows`].
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::resolve_auth_user;
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
 use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::auth_context::AuthStatus;
+use crate::control::security::catalog::{StoredAuthUser, SystemCatalog};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
@@ -60,6 +62,20 @@ pub async fn handle_auth_user(
     }
 }
 
+/// The stored row of the user `found` names, as the statement sees it.
+/// `found` resolved the statement's identifier in the committed store.
+fn visible(
+    catalog: &SystemCatalog,
+    found: Option<StoredAuthUser>,
+) -> crate::Result<Option<StoredAuthUser>> {
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    let id = found.id.clone();
+    let committed = catalog.get_auth_user(&id)?.or(Some(found));
+    Ok(resolve_auth_user(&id, committed))
+}
+
 /// DEACTIVATE AUTH USER '<user_id>'
 async fn deactivate_auth_user(
     state: &SharedState,
@@ -85,9 +101,13 @@ async fn deactivate_auth_user(
     // The record is rebuilt under the lock, so a concurrent change stays.
     let (_, stored) = propose_rewrite(
         state,
-        |_| state.auth_users.prepare_deactivate(user_id),
+        |catalog| visible(catalog, state.auth_users.prepare_deactivate(user_id)?),
         err("42704", format!("auth user '{user_id}' not found")),
-        |_| Ok(Vec::new()),
+        |row| {
+            row.is_active = false;
+            row.status = AuthStatus::Suspended.to_string();
+            Ok(Vec::new())
+        },
         |stored| CatalogEntry::PutAuthUser(Box::new(stored)),
     )
     .await?;
@@ -144,9 +164,18 @@ async fn alter_auth_user_status(
     // The record is rebuilt under the lock, so a concurrent change stays.
     let (_, stored) = propose_rewrite(
         state,
-        |_| state.auth_users.prepare_set_status(user_id, status_val),
+        |catalog| {
+            visible(
+                catalog,
+                state.auth_users.prepare_set_status(user_id, status_val)?,
+            )
+        },
         err("42704", format!("auth user '{user_id}' not found")),
-        |_| Ok(Vec::new()),
+        |row| {
+            row.is_active = status_val.is_active_for_session();
+            row.status = status_val.to_string();
+            Ok(Vec::new())
+        },
         |stored| CatalogEntry::PutAuthUser(Box::new(stored)),
     )
     .await?;

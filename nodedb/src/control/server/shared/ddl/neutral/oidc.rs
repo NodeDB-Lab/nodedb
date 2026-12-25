@@ -16,6 +16,7 @@ use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewri
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::resolve_oidc_provider;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredOidcProvider;
@@ -316,9 +317,10 @@ pub async fn alter_oidc_provider_claim_mapping(
 
     let catalog = state.credentials.catalog();
 
-    let provider = catalog
+    let committed = catalog
         .get_oidc_provider(name)
-        .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?
+        .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?;
+    let provider = resolve_oidc_provider(name, committed)
         .ok_or_else(|| DdlError::new("42704", format!("OIDC provider '{name}' does not exist")))?;
     validate_claim_mapping_roles(state, claim_mappings, provider.tenant_id)?;
     validate_claim_mapping_databases(state, claim_mappings)?;
@@ -340,9 +342,8 @@ pub async fn alter_oidc_provider_claim_mapping(
     propose_rewrite(
         state,
         |catalog| {
-            Ok(catalog
-                .get_oidc_provider(name)?
-                .filter(|row| row.tenant_id == tenant_id))
+            let row = resolve_oidc_provider(name, catalog.get_oidc_provider(name)?);
+            Ok(row.filter(|row| row.tenant_id == tenant_id))
         },
         DdlError::new("42704", format!("OIDC provider '{name}' does not exist")),
         |row| {
