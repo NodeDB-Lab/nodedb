@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::timeseries::columnar_memtable::{Cells, TimeKind};
+use crate::engine::timeseries::columnar_memtable::{Cells, NULL_SYMBOL_ID, TimeKind};
 
 #[test]
 fn kleene_not_excludes_null_float_rows() {
