@@ -19,6 +19,7 @@ use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
 
 use super::ddl_buffer::{self, BufferedDdl};
+use crate::control::catalog_entry::CatalogEntry;
 
 type Check = Arc<dyn Fn(&SharedState) -> Result<bool, DdlError> + Send + Sync>;
 
@@ -93,11 +94,46 @@ impl CreateGuard {
 }
 
 /// Refuse the batch when a buffered create's name was free at its statement
-/// and a committed row holds it now.
+/// and a committed row holds it now, or when a collection record it rewrites
+/// changed since its statement.
 pub fn check_batch(buffered: &[BufferedDdl], state: &SharedState) -> crate::Result<()> {
+    check_collections_unchanged(buffered, state)?;
     for guard in buffered.iter().filter_map(|item| item.guard.as_ref()) {
         if !guard.held_at_statement && guard.taken(state)? {
             return Err(guard.duplicate().into());
+        }
+    }
+    Ok(())
+}
+
+/// A buffered collection record replaces the whole committed one, and holds the
+/// `descriptor_version` its statement read. A version of 0 is a record the
+/// block itself creates.
+fn check_collections_unchanged(buffered: &[BufferedDdl], state: &SharedState) -> crate::Result<()> {
+    for item in buffered {
+        let CatalogEntry::PutCollection(stored) = &item.entry else {
+            continue;
+        };
+        if stored.descriptor_version == 0 {
+            continue;
+        }
+        let committed = ddl_buffer::without_overlay(|| {
+            state.credentials.catalog().get_collection(
+                stored.database_id,
+                stored.tenant_id,
+                &stored.name,
+            )
+        })?;
+        if committed.is_some_and(|c| c.descriptor_version != stored.descriptor_version) {
+            return Err(DdlError::new(
+                "40001",
+                format!(
+                    "collection '{}' changed after this transaction altered it; \
+                     retry the transaction",
+                    stored.name
+                ),
+            )
+            .into());
         }
     }
     Ok(())
