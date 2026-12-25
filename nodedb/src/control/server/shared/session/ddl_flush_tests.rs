@@ -454,6 +454,8 @@ fn buffered_collection_entry(
         entry,
         audit: None,
         effects: Vec::new(),
+        guard: None,
+        seen: None,
         create_must_be_absent,
     }
 }
