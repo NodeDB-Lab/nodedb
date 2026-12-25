@@ -10,6 +10,7 @@
 pub mod column_defs;
 pub mod driver;
 mod fields;
+mod finish;
 mod source_key;
 mod support;
 pub mod type_map;
