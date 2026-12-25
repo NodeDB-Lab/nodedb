@@ -33,6 +33,8 @@ use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_asyn
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -158,7 +160,17 @@ pub async fn drop_collection(
     }
     let log_index = match batch.outcome {
         BatchOutcome::Replicated { log_index } => log_index,
-        BatchOutcome::Buffered | BatchOutcome::Empty => 0,
+        BatchOutcome::Buffered => {
+            guard_buffered_drop(
+                state,
+                database_id,
+                tenant_id.as_u64(),
+                name,
+                batch.entries.len(),
+            )?;
+            0
+        }
+        BatchOutcome::Empty => 0,
     };
 
     // Emit a second audit record with the completion status so the
@@ -178,6 +190,53 @@ pub async fn drop_collection(
     );
 
     Ok(done())
+}
+
+/// Have COMMIT look for dependents again. One that another session created
+/// after the statement refuses the block. One this block drops itself was
+/// there at the statement, so it does not.
+fn guard_buffered_drop(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+    buffered: usize,
+) -> Result<(), DdlError> {
+    let collection = name.to_string();
+    let guard = CreateGuard::new("collection", name, move |state| {
+        Ok(!blocking_dependents(state, database_id, tenant_id, &collection)?.is_empty())
+    })
+    .refusing_with(
+        "40001",
+        format!(
+            "another transaction created an object that depends on collection '{name}'; \
+             retry the transaction"
+        ),
+    )
+    .observe_committed(state)?;
+    ddl_buffer::attach_create_guard(buffered, guard);
+    Ok(())
+}
+
+/// The objects a bare drop of `name` would orphan. The sequences of its
+/// SERIAL columns leave with it, so they do not count.
+fn blocking_dependents(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<Vec<crate::control::cascade::Dependent>, DdlError> {
+    let mut visited = std::collections::HashSet::new();
+    let mut dependents = crate::control::cascade::collect_dependents(
+        state.credentials.catalog(),
+        database_id,
+        tenant_id,
+        name,
+        &mut visited,
+    )
+    .map_err(|e| DdlError::from_error(&e))?;
+    dependents.retain(|d| d.kind != crate::control::cascade::DependentKind::Sequence);
+    Ok(dependents)
 }
 
 /// What a `DROP COLLECTION` does to its target.
@@ -239,29 +298,10 @@ fn decide(
     // landed yet, so CASCADE itself is still rejected — but now with
     // the enumerated dependent list in hand, so the rejection is
     // specific instead of a generic "not yet supported".
-    let dependents: Vec<crate::control::cascade::Dependent> = {
-        let catalog = state.credentials.catalog();
-        let mut visited = std::collections::HashSet::new();
-        crate::control::cascade::collect_dependents(
-            catalog,
-            database_id,
-            tenant_id.as_u64(),
-            name,
-            &mut visited,
-        )
-        .map_err(|e| DdlError::from_error(&e))?
-    };
-
-    // Implicit SERIAL/BIGSERIAL sequences (`{collection}_{field}_seq`)
-    // are dropped in the batch that drops the collection and therefore
-    // never become orphans — they don't block a bare DROP. Every
-    // other dependent kind (triggers, RLS policies, MVs, change
-    // streams, schedules) CAN be orphaned by a bare DROP, so those
-    // are the ones that gate the rejection.
-    let blocking_dependents: Vec<&crate::control::cascade::Dependent> = dependents
-        .iter()
-        .filter(|d| d.kind != crate::control::cascade::DependentKind::Sequence)
-        .collect();
+    // Implicit SERIAL/BIGSERIAL sequences are dropped in the batch that drops
+    // the collection, so they never become orphans. Every other kind can be
+    // orphaned by a bare DROP, so those gate the rejection.
+    let blocking_dependents = blocking_dependents(state, database_id, tenant_id.as_u64(), name)?;
 
     if !blocking_dependents.is_empty() && !cascade {
         let deps_list: Vec<String> = blocking_dependents
