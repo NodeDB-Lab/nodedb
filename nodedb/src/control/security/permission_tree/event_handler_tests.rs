@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::event::types::{EventSource, RowId};
+use crate::event::types::{EdgeEndpoints, EventSource, RowId};
 use crate::types::{DatabaseId, Lsn, TenantId, VShardId};
 
 const TENANT: u64 = 1;
@@ -435,4 +435,57 @@ async fn update_clearing_parent_id_removes_stale_edge_and_bulk_marks_reload() {
     let bulk_delete = WriteOp::BulkDelete { count: 2 };
     apply_row(&cache, "docs", 4, bulk_delete, None, None).await;
     assert!(cache.read().await.progress().is_stale());
+}
+
+/// Apply one graph edge write on `collection`, with the images the Data
+/// Plane gives it.
+async fn apply_graph_edge(
+    cache: &Arc<tokio::sync::RwLock<PermissionCache>>,
+    collection: &str,
+    op: WriteOp,
+    new_value: Option<Arc<[u8]>>,
+) {
+    let event = WriteEvent {
+        row_id: RowId::edge(
+            EdgeEndpoints {
+                src: "a",
+                src_surrogate: nodedb_types::Surrogate::new(1),
+                dst: "b",
+                dst_surrogate: nodedb_types::Surrogate::new(2),
+            },
+            "links",
+        ),
+        new_value,
+        ..row_event(DatabaseId::DEFAULT, collection, 2, op, None, None)
+    };
+    apply_ring_events(0, &[event], cache, &tokio::sync::Notify::new()).await;
+}
+
+/// A graph edge is not a row, so its missing or empty image asks for no reload.
+#[tokio::test]
+async fn a_graph_edge_without_properties_marks_no_reload() {
+    for (op, image) in [
+        (WriteOp::Delete, None),
+        (WriteOp::Insert, Some(Arc::from([0u8; 0].as_slice()))),
+    ] {
+        let cache = cache_with_tree();
+        let version_before = cache.read().await.tenant_version(TENANT);
+        apply_graph_edge(&cache, "docs", op, image).await;
+        let guard = cache.read().await;
+        assert!(!guard.progress().is_stale(), "{op:?}");
+        assert_eq!(guard.tenant_version(TENANT), version_before, "{op:?}");
+    }
+}
+
+/// The cache holds what the rows say. Edge properties are not a row.
+#[tokio::test]
+async fn graph_edge_properties_are_not_read_as_a_row() {
+    let cache = cache_with_grant().await;
+    let hierarchy = serde_json::json!({"id": "child", "parent_id": "root"});
+    apply_graph_edge(&cache, "docs", WriteOp::Insert, Some(image(&hierarchy))).await;
+    let grant = grant_row("d2", "role_a", Some("viewer"));
+    apply_graph_edge(&cache, "grants", WriteOp::Insert, Some(image(&grant))).await;
+    let guard = cache.read().await;
+    assert_eq!(guard.get_parent(SCOPE, "child"), None);
+    assert_eq!(guard.get_grant(SCOPE, "d2", "role_a"), None);
 }

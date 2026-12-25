@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tracing::debug;
 
 use crate::data::executor::response_codec::decode_body_plain_json;
-use crate::event::types::{WriteEvent, WriteOp};
+use crate::event::types::{RowId, WriteEvent, WriteOp};
 
 use super::cache::PermissionCache;
 use super::invalidation;
@@ -63,7 +63,15 @@ pub async fn apply_ring_events(
 
 /// Apply one data event to the cache when its collection is a permission
 /// table or a governed collection of a registered tree.
+///
+/// A graph edge write reaches the stream of the edge's collection, but it is
+/// not a row of that collection: its image is the edge's properties. A
+/// reload reads rows only, so an edge event changes nothing here. The row
+/// that mirrors an implicit edge emits its own event.
 fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
+    if matches!(event.row_id, RowId::Edge(_)) {
+        return;
+    }
     // An event carries the qualified name of its database's collection. A
     // name that is not qualified for that database names no tree source.
     let Ok(key) = TreeKey::from_qualified(
