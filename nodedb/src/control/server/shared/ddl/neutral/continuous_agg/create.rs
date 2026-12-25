@@ -24,6 +24,7 @@ use crate::engine::timeseries::continuous_agg::ContinuousAggregateDef;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::create_propose::{Created, propose_if_free};
 use super::super::read_gate::CollectionReadGate;
+use super::super::relation_taken::{RelationKind, held_by_another_kind};
 use super::parse::{extract_with_options, parse_create_sql};
 
 /// The refusal for an aggregate name that an aggregate, a collection or a
@@ -43,27 +44,9 @@ fn name_taken(
             format!("continuous aggregate '{name}' already exists"),
         )));
     }
-    // A dropped collection keeps its name until it is purged, so UNDROP
-    // never meets an aggregate in its place.
-    if catalog
-        .get_collection(database_id, tenant_id, name)
-        .map_err(|e| DdlError::from_error(&e))?
-        .is_some()
-    {
-        return Ok(Some(err(
-            "42P07",
-            format!("relation '{name}' already exists as a collection"),
-        )));
-    }
-    if catalog
-        .get_array_in_database(nodedb_types::TenantId::new(tenant_id), database_id, name)
-        .map_err(|e| DdlError::from_error(&e))?
-        .is_some()
-    {
-        return Ok(Some(err(
-            "42P07",
-            format!("relation '{name}' already exists as an array"),
-        )));
+    let own = RelationKind::Aggregate;
+    if let Some(taken) = held_by_another_kind(catalog, database_id, tenant_id, name, own)? {
+        return Ok(Some(taken));
     }
     if crate::control::server::pgwire::catalog::schema::catalog_collection_info(name).is_some() {
         return Ok(Some(err(
