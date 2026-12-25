@@ -25,7 +25,6 @@ use serde_json::{Map, Value as JsonValue};
 use nodedb_crdt::policy::{CollectionPolicy, ConflictPolicy};
 use nodedb_sql::ddl_ast::alter_ops::{ConflictPolicyKind, ConstraintKindKeyword};
 
-use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
