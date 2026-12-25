@@ -66,24 +66,27 @@ pub async fn add_state_constraint(
 
     let catalog = state.credentials.catalog();
 
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id, &coll_name)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", &format!("collection '{coll_name}' not found")))?;
 
-    if coll
-        .state_constraints
-        .iter()
-        .any(|c| c.name == constraint_name)
-    {
-        return Err(err(
-            "42710",
-            &format!("constraint '{constraint_name}' already exists"),
-        ));
-    }
+    persist_constraints(state, &coll, |coll| {
+        if coll
+            .state_constraints
+            .iter()
+            .any(|c| c.name == constraint_name)
+        {
+            return Err(err(
+                "42710",
+                &format!("constraint '{constraint_name}' already exists"),
+            ));
+        }
 
-    coll.state_constraints.push(def);
-    persist_constraints(state, &coll).await?;
+        coll.state_constraints.push(def);
+        Ok(())
+    })
+    .await?;
 
     Ok(vec![DdlResult::Status {
         command: "ALTER COLLECTION".to_string(),
@@ -136,20 +139,23 @@ pub async fn add_transition_check(
 
     let catalog = state.credentials.catalog();
 
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id, &coll_name)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", &format!("collection '{coll_name}' not found")))?;
 
-    if coll.transition_checks.iter().any(|c| c.name == check_name) {
-        return Err(err(
-            "42710",
-            &format!("transition check '{check_name}' already exists"),
-        ));
-    }
+    persist_constraints(state, &coll, |coll| {
+        if coll.transition_checks.iter().any(|c| c.name == check_name) {
+            return Err(err(
+                "42710",
+                &format!("transition check '{check_name}' already exists"),
+            ));
+        }
 
-    coll.transition_checks.push(def);
-    persist_constraints(state, &coll).await?;
+        coll.transition_checks.push(def);
+        Ok(())
+    })
+    .await?;
 
     Ok(vec![DdlResult::Status {
         command: "ALTER COLLECTION".to_string(),
@@ -210,32 +216,35 @@ pub async fn add_check_constraint(
 
     let catalog = state.credentials.catalog();
 
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id, &coll_name)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", &format!("collection '{coll_name}' not found")))?;
 
-    if coll
-        .state_constraints
-        .iter()
-        .any(|c| c.name == constraint_name)
-        || coll
-            .transition_checks
+    persist_constraints(state, &coll, |coll| {
+        if coll
+            .state_constraints
             .iter()
             .any(|c| c.name == constraint_name)
-        || coll
-            .check_constraints
-            .iter()
-            .any(|c| c.name == constraint_name)
-    {
-        return Err(err(
-            "42710",
-            &format!("constraint '{constraint_name}' already exists on {coll_name}"),
-        ));
-    }
+            || coll
+                .transition_checks
+                .iter()
+                .any(|c| c.name == constraint_name)
+            || coll
+                .check_constraints
+                .iter()
+                .any(|c| c.name == constraint_name)
+        {
+            return Err(err(
+                "42710",
+                &format!("constraint '{constraint_name}' already exists on {coll_name}"),
+            ));
+        }
 
-    coll.check_constraints.push(def);
-    persist_constraints(state, &coll).await?;
+        coll.check_constraints.push(def);
+        Ok(())
+    })
+    .await?;
 
     Ok(vec![DdlResult::Status {
         command: "ALTER COLLECTION".to_string(),
@@ -276,30 +285,32 @@ pub async fn drop_constraint(
 
     let catalog = state.credentials.catalog();
 
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id, &coll_name)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", &format!("collection '{coll_name}' not found")))?;
 
-    let before_state = coll.state_constraints.len();
-    let before_trans_check = coll.transition_checks.len();
-    let before_check = coll.check_constraints.len();
+    persist_constraints(state, &coll, |coll| {
+        let before_state = coll.state_constraints.len();
+        let before_trans_check = coll.transition_checks.len();
+        let before_check = coll.check_constraints.len();
 
-    coll.state_constraints.retain(|c| c.name != constraint_name);
-    coll.transition_checks.retain(|c| c.name != constraint_name);
-    coll.check_constraints.retain(|c| c.name != constraint_name);
+        coll.state_constraints.retain(|c| c.name != constraint_name);
+        coll.transition_checks.retain(|c| c.name != constraint_name);
+        coll.check_constraints.retain(|c| c.name != constraint_name);
 
-    if coll.state_constraints.len() == before_state
-        && coll.transition_checks.len() == before_trans_check
-        && coll.check_constraints.len() == before_check
-    {
-        return Err(err(
-            "42704",
-            &format!("constraint '{constraint_name}' not found on {coll_name}"),
-        ));
-    }
-
-    persist_constraints(state, &coll).await?;
+        if coll.state_constraints.len() == before_state
+            && coll.transition_checks.len() == before_trans_check
+            && coll.check_constraints.len() == before_check
+        {
+            return Err(err(
+                "42704",
+                &format!("constraint '{constraint_name}' not found on {coll_name}"),
+            ));
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(vec![DdlResult::Status {
         command: "DROP CONSTRAINT".to_string(),
