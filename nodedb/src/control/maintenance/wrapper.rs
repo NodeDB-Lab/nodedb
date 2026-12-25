@@ -37,9 +37,10 @@ impl<R> MaintenanceOutcome<R> {
 
 /// Run `work_fn` only if `db` has CPU budget remaining.
 ///
-/// `estimated_secs` is the caller's rough estimate of task duration and is used
-/// only for the pre-screen: the actual elapsed time is recorded via the RAII
-/// lease regardless of this estimate.
+/// `estimated_secs` is the caller's rough estimate of task duration. The lease
+/// reserves it until the task ends, then records the actual elapsed time in its
+/// place. An estimate of 0 reserves nothing, so tasks that start together on one
+/// database can all pass on the same remaining budget.
 ///
 /// Returns [`MaintenanceOutcome::Deferred`] without calling `work_fn` when the
 /// database is over its budget for the current 60-second window.
