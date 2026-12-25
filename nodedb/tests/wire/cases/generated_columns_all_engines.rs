@@ -161,28 +161,70 @@ async fn generated_columns_work_on_columnar_kv_spatial_and_timeseries() {
         vec![vec!["5", "50"]]
     );
 
-    // ── ALTER ADD COLUMN on columnar ──────────────────────────────────────
+    // ── ALTER ADD COLUMN on columnar (refused: no row-wise backfill) ─────
     server
         .exec("CREATE COLLECTION gen_alt (id TEXT PRIMARY KEY, qty INT) WITH (engine='columnar')")
         .await
         .expect("CREATE gen_alt");
     server
+        .exec("INSERT INTO gen_alt (id, qty) VALUES ('x', 7)")
+        .await
+        .expect("INSERT gen_alt");
+    let alter_err = server
         .exec(
             "ALTER COLLECTION gen_alt ADD COLUMN total INT \
              GENERATED ALWAYS AS (qty * 10) STORED",
         )
         .await
-        .expect("ALTER ADD COLUMN GENERATED on columnar must succeed");
+        .expect_err("ALTER ADD COLUMN GENERATED on columnar must refuse without backfill");
+    assert!(
+        alter_err.contains("GENERATED column cannot be added"),
+        "unexpected error: {alter_err}"
+    );
+
+    // ── KV ON CONFLICT DO UPDATE + PK reference + mixed-case dep ──────────
     server
-        .exec("INSERT INTO gen_alt (id, qty) VALUES ('x', 7)")
+        .exec(
+            "CREATE COLLECTION gen_kv_adv (k TEXT PRIMARY KEY, qty INT, \
+             total INT GENERATED ALWAYS AS (Qty * 10) STORED, \
+             tag TEXT GENERATED ALWAYS AS (k || '_tag') STORED) WITH (engine='kv')",
+        )
         .await
-        .expect("INSERT gen_alt");
+        .expect("CREATE gen_kv_adv");
+    server
+        .exec("INSERT INTO gen_kv_adv (k, qty) VALUES ('p1', 3)")
+        .await
+        .expect("INSERT gen_kv_adv");
     assert_eq!(
         server
-            .query_rows("SELECT id, qty, total FROM gen_alt")
+            .query_rows("SELECT k, qty, total, tag FROM gen_kv_adv WHERE k = 'p1'")
             .await
-            .expect("SELECT gen_alt"),
-        vec![vec!["x", "7", "70"]]
+            .expect("SELECT gen_kv_adv"),
+        vec![vec!["p1", "3", "30", "p1_tag"]]
+    );
+    server
+        .exec(
+            "INSERT INTO gen_kv_adv (k, qty) VALUES ('p1', 8) \
+             ON CONFLICT (k) DO UPDATE SET qty = 8",
+        )
+        .await
+        .expect("UPSERT gen_kv_adv");
+    assert_eq!(
+        server
+            .query_rows("SELECT k, qty, total, tag FROM gen_kv_adv WHERE k = 'p1'")
+            .await
+            .expect("SELECT gen_kv_adv after UPSERT"),
+        vec![vec!["p1", "8", "80", "p1_tag"]]
+    );
+    assert!(
+        server
+            .exec(
+                "INSERT INTO gen_kv_adv (k, qty) VALUES ('p1', 9) \
+                 ON CONFLICT (k) DO UPDATE SET total = 99",
+            )
+            .await
+            .is_err(),
+        "ON CONFLICT DO UPDATE targeting generated column must fail"
     );
 }
 

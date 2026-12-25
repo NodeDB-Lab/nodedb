@@ -34,7 +34,8 @@ pub(in super::super) fn convert_kv_insert(
     let collection_key = ctx.collection_key(collection);
     let coll_qualified = super::super::convert::db_qualified(ctx.database_id, collection);
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
-    let gen_specs = super::write_checks::generated_specs_for(ctx, user_collection)?;
+    let gen_specs = super::generated_cols::generated_specs_for(ctx, user_collection)?;
+    let gen_order = super::generated_cols::generated_eval_order(user_collection, &gen_specs)?;
     let generated_names: Vec<String> = gen_specs.iter().map(|s| s.name.clone()).collect();
     if !generated_names.is_empty() {
         for (_, value_cols) in entries {
@@ -51,7 +52,7 @@ pub(in super::super) fn convert_kv_insert(
     // The conflict branch merges the assignments into the body stored under
     // the row's key, and a named key column is a copy of that key in the
     // body. An assignment to the key column must name the key it keeps.
-    let key_column = if on_conflict_updates.is_empty() {
+    let key_column = if on_conflict_updates.is_empty() && gen_specs.is_empty() {
         None
     } else {
         Some(kv_key_column(ctx, collection_key)?)
@@ -60,6 +61,10 @@ pub(in super::super) fn convert_kv_insert(
     // keeps it writes nothing there.
     let update_values = match key_column.as_deref() {
         None => Vec::new(),
+        Some(key_column) if on_conflict_updates.is_empty() => {
+            let _ = key_column;
+            Vec::new()
+        }
         Some(key_column) => {
             let body_assignments: Vec<(String, SqlExpr)> = on_conflict_updates
                 .iter()
@@ -68,7 +73,13 @@ pub(in super::super) fn convert_kv_insert(
                 })
                 .cloned()
                 .collect();
-            assignments_to_update_values(&body_assignments)?
+            let mut vals = assignments_to_update_values(&body_assignments)?;
+            super::generated_cols::append_generated_updates(
+                user_collection,
+                &gen_specs,
+                &mut vals,
+            )?;
+            vals
         }
     };
     let vshard = collection_key.vshard();
@@ -132,9 +143,11 @@ pub(in super::super) fn convert_kv_insert(
                 )?;
             }
             surrogates.push(assign_for_pk(ctx, collection_key, &key)?);
-            let value_cols = super::write_checks::materialize_generated_row(
+            let value_cols = super::generated_cols::materialize_generated_row_with_pk(
                 user_collection,
                 &gen_specs,
+                &gen_order,
+                key_column.as_deref().map(|col| (col, key_val)),
                 value_cols,
             )?;
             batch.push((key, kv_entry_value(&value_cols)?));
@@ -171,9 +184,11 @@ pub(in super::super) fn convert_kv_insert(
                 &sql_value_to_string(key_val),
             )?;
         }
-        let value_cols = super::write_checks::materialize_generated_row(
+        let value_cols = super::generated_cols::materialize_generated_row_with_pk(
             user_collection,
             &gen_specs,
+            &gen_order,
+            key_column.as_deref().map(|col| (col, key_val)),
             value_cols,
         )?;
         let value = kv_entry_value(&value_cols)?;

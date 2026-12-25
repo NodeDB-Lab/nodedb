@@ -49,7 +49,7 @@ pub fn refuse_generated_write<'a>(
     }
     match supplied
         .into_iter()
-        .find(|name| generated.iter().any(|g| g == name))
+        .find(|name| generated.iter().any(|g| g.eq_ignore_ascii_case(name)))
     {
         Some(column) => Err(crate::Error::RejectedConstraint {
             collection: collection.to_string(),
