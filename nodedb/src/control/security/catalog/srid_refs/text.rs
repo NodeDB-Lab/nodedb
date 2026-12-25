@@ -59,11 +59,15 @@ pub fn text_srid_use(text: &str, code: u32) -> SridUse {
 
 /// Whether `text` calls a geo function with an SRID argument that is no
 /// literal, such as a variable or a `CASE`. The code it holds at run time
-/// comes from another expression.
+/// comes from another expression. Text that does not parse shows no
+/// arguments, so a word that names such a function counts.
 pub fn text_computes_srid(text: &str) -> bool {
-    statements(text)
-        .as_deref()
-        .is_some_and(any_srid_is_computed)
+    match statements(text) {
+        Some(parsed) => any_srid_is_computed(&parsed),
+        None => text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| srid_arg_position(word).is_some()),
+    }
 }
 
 fn any_srid_is_computed(parsed: &[Statement]) -> bool {
