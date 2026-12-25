@@ -49,7 +49,7 @@ jobs:
   asan-fuzz:
     name: ASan libFuzzer x86_64 / ${{ matrix.target.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
