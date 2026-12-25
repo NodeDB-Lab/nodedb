@@ -41,6 +41,18 @@ fn require_superuser(
     }
 }
 
+/// A word that starts no clause, or a clause with no value, refuses the
+/// statement: a skipped `ROLE` would leave the default `readwrite` role.
+fn unknown_clause(word: &str) -> DdlError {
+    DdlError::new(
+        "42601",
+        format!(
+            "CREATE SERVICE ACCOUNT: unexpected '{word}'; the clauses are ROLE <role>, \
+             TENANT <id>, FOR DATABASE <db> and FOR TENANT <id> IN DATABASE <db>"
+        ),
+    )
+}
+
 /// CREATE SERVICE ACCOUNT [IF NOT EXISTS] <name> [ROLE <role>] [TENANT <id>]
 ///                                [FOR DATABASE <db>]
 ///                                [FOR TENANT <id> IN DATABASE <db>]
@@ -54,7 +66,12 @@ pub async fn create_service_account(
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "create service accounts")?;
 
-    let (if_not_exists, parts) = strip_if_not_exists(parts, 3);
+    let parts: Vec<&str> = parts
+        .iter()
+        .map(|part| part.trim_end_matches(';'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (if_not_exists, parts) = strip_if_not_exists(&parts, 3);
 
     if parts.len() < 4 {
         return Err(DdlError::new(
@@ -129,9 +146,7 @@ pub async fn create_service_account(
                             ));
                         }
                     }
-                    _ => {
-                        i += 1;
-                    }
+                    _ => return Err(unknown_clause(parts[i])),
                 }
             }
             "IN" if i + 2 < parts.len() && parts[i + 1].to_uppercase() == "DATABASE" => {
@@ -139,9 +154,7 @@ pub async fn create_service_account(
                 seen_for_database = true;
                 i += 3;
             }
-            _ => {
-                i += 1;
-            }
+            _ => return Err(unknown_clause(parts[i])),
         }
     }
 

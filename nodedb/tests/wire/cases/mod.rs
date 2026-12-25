@@ -467,6 +467,7 @@ mod secret_audit_text;
 mod select_alias_names_stored_column;
 mod self_join_reference_names;
 mod serial_sequence_rollback_no_leak;
+mod service_account_clauses;
 mod session_database_ddl;
 mod session_functions_543;
 mod session_handle_security;
