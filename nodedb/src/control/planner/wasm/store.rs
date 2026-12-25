@@ -60,17 +60,6 @@ pub fn store_wasm_binary(
     Ok(hash)
 }
 
-/// Return whether a local content-addressed WASM binary exists.
-pub fn wasm_binary_exists(catalog: &SystemCatalog, hash: &str) -> crate::Result<bool> {
-    let key = format!("wasm_module:{hash}");
-    catalog
-        .get_raw(key.as_bytes())
-        .map(|module| module.is_some())
-        .map_err(|e| crate::Error::Internal {
-            detail: format!("failed to check WASM binary: {e}"),
-        })
-}
-
 /// Load a WASM binary from the system catalog by its content hash.
 pub fn load_wasm_binary(catalog: &SystemCatalog, hash: &str) -> crate::Result<Vec<u8>> {
     let key = format!("wasm_module:{hash}");

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! SQL ↔ WASM type mapping.
+//! SQL to WASM type mapping.
 
 use nodedb_types::columnar::{ColumnType, FloatWidth, IntWidth};
 use wasmtime::ValType;
@@ -31,7 +31,7 @@ pub fn sql_type_to_wasm(sql_type: &str) -> Option<ValType> {
     match upper.as_str() {
         "BOOLEAN" | "BOOL" => Some(ValType::I32),
         "TEXT" | "VARCHAR" | "STRING" => Some(ValType::I32), // ptr to linear memory
-        "BYTEA" | "BLOB" => Some(ValType::I32),
+        "BYTEA" | "BLOB" | "BINARY" => Some(ValType::I32),
         _ => {
             // ROW/RECORD composites + array types → i32 pointer to linear memory.
             if upper.starts_with("ROW(") || upper.starts_with("RECORD") || upper.ends_with("[]") {
@@ -40,28 +40,6 @@ pub fn sql_type_to_wasm(sql_type: &str) -> Option<ValType> {
                 None
             }
         }
-    }
-}
-
-/// Check if a SQL type is a composite ROW type.
-pub fn is_composite_type(sql_type: &str) -> bool {
-    let upper = sql_type.to_uppercase();
-    upper.starts_with("ROW(") || upper.starts_with("RECORD")
-}
-
-/// Check if a SQL type is an array type.
-pub fn is_array_type(sql_type: &str) -> bool {
-    sql_type.to_uppercase().ends_with("[]")
-}
-
-/// Map a WASM value type back to a SQL type string.
-pub fn wasm_type_to_sql(wasm_type: &ValType) -> &'static str {
-    match wasm_type {
-        ValType::I32 => "INT",
-        ValType::I64 => "BIGINT",
-        ValType::F32 => "FLOAT",
-        ValType::F64 => "DOUBLE",
-        _ => "TEXT",
     }
 }
 

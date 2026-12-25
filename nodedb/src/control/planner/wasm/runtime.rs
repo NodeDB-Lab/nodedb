@@ -130,11 +130,6 @@ impl WasmRuntime {
             .modules
             .len()
     }
-
-    /// Clear the compilation cache.
-    pub fn clear_cache(&self) {
-        *self.module_cache.lock().unwrap_or_else(|p| p.into_inner()) = ModuleCache::default();
-    }
 }
 
 /// Compute SHA-256 hash of a byte slice.

@@ -56,15 +56,4 @@ impl SystemCatalog {
             None => Ok(None),
         }
     }
-
-    /// Delete raw bytes by string key from the WASM_MODULES table.
-    pub fn delete_raw(&self, key: &[u8]) -> crate::Result<()> {
-        let key_str = std::str::from_utf8(key).map_err(|e| catalog_err("delete_raw key", e))?;
-        self.wasm_write("delete_raw", |table| {
-            table
-                .remove(key_str)
-                .map_err(|e| catalog_err("delete_raw remove", e))?;
-            Ok(())
-        })
-    }
 }

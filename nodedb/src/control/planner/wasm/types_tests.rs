@@ -8,15 +8,10 @@ fn sql_to_wasm_mapping() {
     assert!(sql_type_to_wasm("DOUBLE").is_some());
     assert!(sql_type_to_wasm("BOOLEAN").is_some());
     assert!(sql_type_to_wasm("TEXT").is_some());
+    for bytes in ["BYTEA", "BLOB", "BINARY"] {
+        assert!(sql_type_to_wasm(bytes).is_some(), "{bytes}");
+    }
     assert!(sql_type_to_wasm("UNKNOWN_TYPE").is_none());
-}
-
-#[test]
-fn wasm_to_sql_mapping() {
-    assert_eq!(wasm_type_to_sql(&ValType::I32), "INT");
-    assert_eq!(wasm_type_to_sql(&ValType::I64), "BIGINT");
-    assert_eq!(wasm_type_to_sql(&ValType::F32), "FLOAT");
-    assert_eq!(wasm_type_to_sql(&ValType::F64), "DOUBLE");
 }
 
 #[test]
