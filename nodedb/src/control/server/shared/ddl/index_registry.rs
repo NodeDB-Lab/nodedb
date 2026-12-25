@@ -7,6 +7,7 @@
 //! the same set.
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::catalog::{IndexKind, IndexRecordState, StoredIndexRecord};
 use crate::control::state::SharedState;
@@ -73,18 +74,22 @@ pub async fn propose_index_ready(
     name: &str,
     kind: IndexKind,
 ) -> Result<(), DdlError> {
-    let current = state
-        .credentials
-        .catalog()
-        .get_index_record(database_id.as_u64(), tenant_id.as_u64(), name)
-        .map_err(|e| DdlError::from_error_in_context("read index registry", &e))?;
-    match current {
-        Some(mut record) if record.kind == kind && record.state == IndexRecordState::Building => {
-            record.state = IndexRecordState::Ready;
-            propose_record(state, record).await
-        }
-        Some(_) | None => Ok(()),
-    }
+    // The state is flipped on the record read under the preparation lock, so a
+    // DROP that committed in between is not undone.
+    propose_catalog_batch_async(state, |catalog| {
+        let current = catalog.get_index_record(database_id.as_u64(), tenant_id.as_u64(), name)?;
+        Ok(current
+            .filter(|record| record.kind == kind && record.state == IndexRecordState::Building)
+            .map(|mut record| {
+                record.state = IndexRecordState::Ready;
+                CatalogEntry::PutIndexRecord(Box::new(record))
+            })
+            .into_iter()
+            .collect())
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    Ok(())
 }
 
 /// The live index record that holds `name`, for a CREATE of a new index of
@@ -139,17 +144,29 @@ pub async fn propose_index_dropping(
     state: &SharedState,
     record: &StoredIndexRecord,
 ) -> Result<(), DdlError> {
-    let mut dropping = record.clone();
-    dropping.state = IndexRecordState::Dropping;
-    propose_record(state, dropping).await
-}
-
-/// Propose one index record through the metadata group.
-async fn propose_record(state: &SharedState, record: StoredIndexRecord) -> Result<(), DdlError> {
-    let entry = CatalogEntry::PutIndexRecord(Box::new(record));
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    // The mark goes onto the record read under the preparation lock. A name
+    // another statement dropped or gave to a new index is refused.
+    let mut replaced = false;
+    propose_catalog_batch_async(state, |catalog| {
+        let current =
+            catalog.get_index_record(record.database_id, record.tenant_id, &record.name)?;
+        let Some(mut current) =
+            current.filter(|c| c.kind == record.kind && c.collection == record.collection)
+        else {
+            replaced = true;
+            return Ok(Vec::new());
+        };
+        current.state = IndexRecordState::Dropping;
+        Ok(vec![CatalogEntry::PutIndexRecord(Box::new(current))])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    if replaced {
+        return Err(DdlError::new(
+            "42704",
+            format!("index '{}' does not exist", record.name),
+        ));
+    }
     Ok(())
 }
 

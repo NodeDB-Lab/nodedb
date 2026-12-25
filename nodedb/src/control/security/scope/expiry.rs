@@ -14,8 +14,10 @@ use tracing::{info, warn};
 use crate::control::security::audit::AuditEvent;
 use crate::control::state::SharedState;
 
-use super::grant::replication::{propose_grant, propose_revoke};
 use super::grant::{ScopeGrantParams, ScopeStatus};
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
+use crate::control::security::catalog::StoredScopeGrant;
 
 /// Spawn the periodic scope-grant expiry sweep.
 ///
@@ -165,6 +167,48 @@ async fn process_expired_grants_inner(state: &SharedState, events: &mut Vec<Scop
     }
 }
 
+/// Revoke the expired `grant`, and grant `replacement` in the same commit.
+///
+/// Both are decided under the preparation lock. A grant renewed or replaced
+/// since the sweep read it is left alone, and returns `false`. A grantee that
+/// already holds the replacement scope keeps that grant.
+async fn retire(
+    state: &SharedState,
+    grant: &super::grant::ScopeGrant,
+    replacement: Option<StoredScopeGrant>,
+) -> crate::Result<bool> {
+    let mut retired = false;
+    propose_catalog_batch_async(state, |_| {
+        let current =
+            state
+                .scope_grants
+                .find(&grant.scope_name, &grant.grantee_type, &grant.grantee_id);
+        if !current.is_some_and(|c| c.expires_at == grant.expires_at) {
+            return Ok(Vec::new());
+        }
+        retired = true;
+        let mut entries = Vec::new();
+        if let Some(stored) = replacement {
+            let held = state.scope_grants.find(
+                &stored.scope_name,
+                &stored.grantee_type,
+                &stored.grantee_id,
+            );
+            if !held.is_some_and(|g| g.is_effective()) {
+                entries.push(CatalogEntry::PutScopeGrant(Box::new(stored)));
+            }
+        }
+        entries.push(CatalogEntry::DeleteScopeGrant {
+            scope_name: grant.scope_name.clone(),
+            grantee_type: grant.grantee_type.clone(),
+            grantee_id: grant.grantee_id.clone(),
+        });
+        Ok(entries)
+    })
+    .await?;
+    Ok(retired)
+}
+
 /// Execute the `on_expire_action` for a fully expired grant.
 ///
 /// Every mutation goes through the replicated propose path, so the outcome is
@@ -185,18 +229,13 @@ async fn execute_on_expire(
 
     if action == "revoke_all" {
         // Hard cutoff: remove the grant entirely.
-        propose_revoke(
-            state,
-            &grant.scope_name,
-            &grant.grantee_type,
-            &grant.grantee_id,
-        )
-        .await?;
-        info!(
-            scope = %grant.scope_name,
-            grantee = %grant.grantee_id,
-            "expired scope grant revoked (ON EXPIRE REVOKE ALL)"
-        );
+        if retire(state, grant, None).await? {
+            info!(
+                scope = %grant.scope_name,
+                grantee = %grant.grantee_id,
+                "expired scope grant revoked (ON EXPIRE REVOKE ALL)"
+            );
+        }
         return Ok(());
     }
 
@@ -215,18 +254,9 @@ async fn execute_on_expire(
             // retired, so they are not carried over.
             conditions: Vec::new(),
         })?;
-        // The replacement lands before the original is retired. Both are
-        // idempotent upserts, so a failure here leaves the expired (and
-        // therefore ineffective) original in place for the next sweep to
-        // retry — rather than dropping the grantee to no scope at all.
-        propose_grant(state, &stored).await?;
-        propose_revoke(
-            state,
-            &grant.scope_name,
-            &grant.grantee_type,
-            &grant.grantee_id,
-        )
-        .await?;
+        if !retire(state, grant, Some(stored)).await? {
+            return Ok(());
+        }
         info!(
             old_scope = %grant.scope_name,
             new_scope = %downgrade_scope,
