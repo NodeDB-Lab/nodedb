@@ -7,6 +7,7 @@
 //! column the schema no longer holds. The statement returns once every
 //! partition is rewritten, and reports how many were.
 
+use crate::control::server::shared::ddl::neutral::query_functions::helpers::refuse_error_status;
 use nodedb_physical::physical_plan::{PartitionsAction, TimeseriesOp};
 use nodedb_types::DatabaseId;
 
@@ -62,6 +63,7 @@ pub async fn rewrite_partitions(
         TraceId::generate(),
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error(&e))?;
     let rewritten: Rewritten =
         crate::data::executor::response_codec::decode_payload(&response.payload)
