@@ -450,8 +450,8 @@ fn peek_two_word_keyword(
 /// other word, `query` is a variable in the expression `RETURN` answers.
 fn starts_statement(word: &str) -> bool {
     [
-        "SELECT", "WITH", "VALUES", "TABLE", "MATCH", "SEARCH", "SHOW", "INSERT", "UPSERT",
-        "UPDATE", "DELETE", "MERGE", "EXECUTE",
+        "SELECT", "WITH", "VALUES", "TABLE", "MATCH", "GRAPH", "SEARCH", "SHOW", "DESCRIBE",
+        "EXPLAIN", "INSERT", "UPSERT", "UPDATE", "DELETE", "MERGE", "CALL", "EXECUTE",
     ]
     .iter()
     .any(|opener| word.eq_ignore_ascii_case(opener))
