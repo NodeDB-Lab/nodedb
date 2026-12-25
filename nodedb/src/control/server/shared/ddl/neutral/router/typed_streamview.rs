@@ -200,13 +200,22 @@ pub(super) async fn try_typed(
             // case and the existing-aggregate case fall through to
             // `drop_continuous_aggregate`, which re-derives the name from
             // `parts[3]`.
-            if *if_exists
-                && !continuous_agg::continuous_aggregate_exists(state, identity, database_id, name)
-            {
-                return Some(Ok(vec![DdlResult::Status {
-                    command: "DROP CONTINUOUS AGGREGATE".to_string(),
-                    rows_affected: None,
-                }]));
+            if *if_exists {
+                match continuous_agg::continuous_aggregate_exists(
+                    state,
+                    identity,
+                    database_id,
+                    name,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Some(Ok(vec![DdlResult::Status {
+                            command: "DROP CONTINUOUS AGGREGATE".to_string(),
+                            rows_affected: None,
+                        }]));
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
             }
             let parts: Vec<&str> = sql.split_whitespace().collect();
             Some(
