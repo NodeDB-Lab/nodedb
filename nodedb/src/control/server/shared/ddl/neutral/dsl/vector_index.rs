@@ -24,7 +24,7 @@ use crate::control::server::shared::ddl::index_registry::{
 };
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
-use crate::types::DatabaseId;
+use crate::types::{DatabaseId, TenantId};
 use nodedb_physical::physical_plan::VectorOp;
 
 use super::super::super::result::{DdlError, DdlResult};
