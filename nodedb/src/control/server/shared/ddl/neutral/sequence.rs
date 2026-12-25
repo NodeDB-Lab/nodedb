@@ -6,6 +6,8 @@
 //! proposes, `schema_version.bump()`, and tenant scoping run here. The result
 //! is the protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::visible_in_block;
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
@@ -210,9 +212,7 @@ async fn alter_restart(
     let restart_value = if let Some(v) = with_value.and_then(|s| s.parse::<i64>().ok()) {
         v
     } else {
-        state
-            .sequence_registry
-            .get_def(database_id, tenant_id, name)
+        visible_sequence(state, database_id, tenant_id, name)
             .map(|d| d.start_value)
             .unwrap_or(1)
     };
@@ -220,13 +220,10 @@ async fn alter_restart(
     // RESTART touches the sequence *state* (current counter), not the
     // definition. Propose a `PutSequenceState` entry so every node's in-memory
     // registry converges on the new counter value.
-    let def = state
-        .sequence_registry
-        .get_def(database_id, tenant_id, name)
-        .ok_or(DdlError::new(
-            "42P01",
-            format!("sequence \"{name}\" does not exist"),
-        ))?;
+    let def = visible_sequence(state, database_id, tenant_id, name).ok_or(DdlError::new(
+        "42P01",
+        format!("sequence \"{name}\" does not exist"),
+    ))?;
     let new_state = crate::control::security::catalog::sequence_types::SequenceState {
         database_id,
         tenant_id,
@@ -243,6 +240,32 @@ async fn alter_restart(
         .map_err(|e| DdlError::from_error(&e))?;
 
     Ok(status("ALTER SEQUENCE"))
+}
+
+/// The sequence definition `name`, as the open transaction sees it.
+fn visible_sequence(
+    state: &SharedState,
+    database_id: u64,
+    tenant_id: u64,
+    name: &str,
+) -> Option<StoredSequence> {
+    let committed = state
+        .sequence_registry
+        .get_def(database_id, tenant_id, name);
+    visible_in_block(committed, |entry| match entry {
+        CatalogEntry::PutSequence(def)
+            if def.database_id == database_id && def.tenant_id == tenant_id && def.name == name =>
+        {
+            Some(Some((**def).clone()))
+        }
+        CatalogEntry::DeleteSequence {
+            database_id: database,
+            tenant_id: tenant,
+            name: dropped,
+            ..
+        } if *database == database_id && *tenant == tenant_id && dropped == name => Some(None),
+        _ => None,
+    })
 }
 
 /// `ALTER SEQUENCE <name> FORMAT '<template>'`
@@ -263,10 +286,7 @@ async fn alter_format(
     // FORMAT alters the stored *definition*, not the counter — ship the whole
     // updated `StoredSequence` through `PutSequence` and let every node's
     // applier replace it in redb + registry.
-    if let Some(mut def) = state
-        .sequence_registry
-        .get_def(database_id, tenant_id, name)
-    {
+    if let Some(mut def) = visible_sequence(state, database_id, tenant_id, name) {
         def.format_template = Some(tokens);
         let entry = crate::control::catalog_entry::CatalogEntry::PutSequence(Box::new(def));
         propose_and_apply_async(state, &entry).await?;
