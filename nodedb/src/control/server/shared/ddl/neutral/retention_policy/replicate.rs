@@ -16,17 +16,6 @@ use super::super::super::result::DdlError;
 use super::super::replicate::propose_and_apply_async;
 use super::RETENTION_POLICIES_CRDT_COLLECTION;
 
-/// Propose the full policy record. CREATE and ALTER both re-put the row.
-///
-/// The leader validates before proposing, so apply never rejects.
-pub(super) async fn propose_put(
-    state: &SharedState,
-    def: &RetentionPolicyDef,
-) -> Result<(), DdlError> {
-    let entry = CatalogEntry::PutRetentionPolicy(Box::new(def.clone()));
-    propose_and_apply_async(state, &entry).await
-}
-
 /// Propose removal of the policy row and the registry entry on every node.
 pub(super) async fn propose_delete(
     state: &SharedState,
