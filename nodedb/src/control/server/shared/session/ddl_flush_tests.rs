@@ -445,3 +445,116 @@ async fn compensate_finalized_refuses_a_descriptor_changed_after_finalize() {
     assert_eq!(surviving.modification_hlc, later.modification_hlc);
     cluster.shutdown().await;
 }
+
+fn buffered_collection_entry(
+    entry: CatalogEntry,
+    create_must_be_absent: bool,
+) -> ddl_buffer::BufferedDdl {
+    ddl_buffer::BufferedDdl {
+        entry,
+        audit: None,
+        effects: Vec::new(),
+        create_must_be_absent,
+    }
+}
+
+fn seed_collection(
+    state: &SharedState,
+    name: &str,
+    owner: &str,
+    is_active: bool,
+) -> crate::control::security::catalog::StoredCollection {
+    let mut existing = crate::control::security::catalog::StoredCollection::new(7, name, owner);
+    existing.is_active = is_active;
+    existing.descriptor_version = 1;
+    existing.modification_hlc = state.hlc_clock.now();
+    existing.incarnation = existing.modification_hlc;
+    state
+        .credentials
+        .catalog()
+        .put_collection(existing.database_id, &existing)
+        .expect("seed existing collection");
+    existing
+}
+
+#[test]
+fn check_collection_creates_rejects_live_committed_collision() {
+    let (state, _dir) = unbooted_state();
+    let catalog = state.credentials.catalog();
+    seed_collection(&state, "t1", "alice", true);
+
+    let candidate = crate::control::security::catalog::StoredCollection::new(7, "t1", "bob");
+    let buffered = vec![buffered_collection_entry(
+        CatalogEntry::PutCollection(Box::new(candidate)),
+        true,
+    )];
+    let err = super::check_collection_creates(&buffered, catalog)
+        .expect_err("plain CREATE over a live committed collection must fail");
+    assert!(
+        err.to_string().contains("already exists"),
+        "expected already exists error, got: {err}"
+    );
+}
+
+#[test]
+fn check_collection_creates_rejects_dropped_committed_collision_without_purge() {
+    let (state, _dir) = unbooted_state();
+    let catalog = state.credentials.catalog();
+    seed_collection(&state, "t1", "alice", false);
+
+    let candidate = crate::control::security::catalog::StoredCollection::new(7, "t1", "bob");
+    let buffered = vec![buffered_collection_entry(
+        CatalogEntry::PutCollection(Box::new(candidate)),
+        true,
+    )];
+    let err = super::check_collection_creates(&buffered, catalog)
+        .expect_err("plain CREATE over a dropped committed collection without purge must fail");
+    assert!(
+        err.to_string().contains("already exists"),
+        "expected already exists error, got: {err}"
+    );
+}
+
+#[test]
+fn check_collection_creates_allows_drop_then_create_and_create_then_alter() {
+    let (state, _dir) = unbooted_state();
+    let catalog = state.credentials.catalog();
+    let existing = seed_collection(&state, "t1", "alice", true);
+
+    let recreated = crate::control::security::catalog::StoredCollection::new(7, "t1", "bob");
+    let altered = crate::control::security::catalog::StoredCollection::new(7, "t1", "bob");
+    let buffered = vec![
+        buffered_collection_entry(
+            CatalogEntry::DeactivateCollection {
+                database_id: existing.database_id.as_u64(),
+                tenant_id: 7,
+                name: "t1".into(),
+                descriptor_version: 0,
+                modification_hlc: nodedb_types::Hlc::ZERO,
+            },
+            false,
+        ),
+        buffered_collection_entry(CatalogEntry::PutCollection(Box::new(recreated)), true),
+        buffered_collection_entry(CatalogEntry::PutCollection(Box::new(altered)), false),
+    ];
+    super::check_collection_creates(&buffered, catalog)
+        .expect("DROP then CREATE then ALTER in one batch must pass");
+}
+
+#[test]
+fn check_collection_creates_rejects_duplicate_creates_in_one_batch() {
+    let (state, _dir) = unbooted_state();
+    let catalog = state.credentials.catalog();
+    let first = crate::control::security::catalog::StoredCollection::new(7, "t1", "alice");
+    let second = crate::control::security::catalog::StoredCollection::new(7, "t1", "alice");
+    let buffered = vec![
+        buffered_collection_entry(CatalogEntry::PutCollection(Box::new(first)), true),
+        buffered_collection_entry(CatalogEntry::PutCollection(Box::new(second)), true),
+    ];
+    let err = super::check_collection_creates(&buffered, catalog)
+        .expect_err("two creates for the same name without a drop must fail");
+    assert!(
+        err.to_string().contains("already exists"),
+        "expected already exists error, got: {err}"
+    );
+}

@@ -235,6 +235,10 @@ async fn reserve_buffered(
         buffered.iter().map(|item| &item.entry),
         state.credentials.catalog(),
     )?;
+    // A plain CREATE COLLECTION buffered in this transaction must still find
+    // its name absent under the preparation lease, or COMMIT aborts with 42P07
+    // instead of overwriting another session's collection.
+    check_collection_creates(&buffered, state.credentials.catalog())?;
 
     for item in &buffered {
         if let Some((descriptor_id, prior_version)) =
@@ -389,6 +393,79 @@ async fn finalize_reserved(
         return Err(crate::Error::MetadataDdlSuperseded { log_index });
     }
     Ok((log_index, bears_authorization))
+}
+
+/// Reject a plain `CREATE COLLECTION` / `CREATE TABLE` buffered in this
+/// transaction when the collection already exists in the committed catalog (or
+/// was already created earlier in this batch) with no preceding drop in the
+/// same batch. Runs under the DDL preparation lease so no concurrent DDL can
+/// race between this check and `DdlPendingFinalize`.
+fn check_collection_creates(
+    buffered: &[super::ddl_buffer::BufferedDdl],
+    catalog: &crate::control::security::catalog::SystemCatalog,
+) -> crate::Result<()> {
+    let mut dropped: std::collections::HashSet<(u64, u64, String)> =
+        std::collections::HashSet::new();
+    let mut created: std::collections::HashSet<(u64, u64, String)> =
+        std::collections::HashSet::new();
+    for item in buffered {
+        match &item.entry {
+            CatalogEntry::DeactivateCollection {
+                database_id,
+                tenant_id,
+                name,
+                ..
+            }
+            | CatalogEntry::PurgeCollection {
+                database_id,
+                tenant_id,
+                name,
+                ..
+            } => {
+                let key = (*database_id, *tenant_id, name.clone());
+                created.remove(&key);
+                dropped.insert(key);
+            }
+            CatalogEntry::PutCollection(stored) if item.create_must_be_absent => {
+                let key = (
+                    stored.database_id.as_u64(),
+                    stored.tenant_id,
+                    stored.name.clone(),
+                );
+                if !dropped.contains(&key) {
+                    if created.contains(&key) {
+                        return Err(crate::Error::from(
+                            crate::control::server::shared::ddl::DdlError::new(
+                                "42P07",
+                                format!("collection '{}' already exists", stored.name),
+                            ),
+                        ));
+                    }
+                    if let Some(existing) = catalog.get_committed_collection(
+                        stored.database_id,
+                        stored.tenant_id,
+                        &stored.name,
+                    )? {
+                        let message = if existing.is_active {
+                            format!("collection '{}' already exists", stored.name)
+                        } else {
+                            format!(
+                                "collection '{}' already exists (dropped; retry CREATE COLLECTION)",
+                                stored.name
+                            )
+                        };
+                        return Err(crate::Error::from(
+                            crate::control::server::shared::ddl::DdlError::new("42P07", message),
+                        ));
+                    }
+                }
+                dropped.remove(&key);
+                created.insert(key);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

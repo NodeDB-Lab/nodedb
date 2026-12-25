@@ -99,6 +99,19 @@ pub async fn run_commit(
         }
     };
 
+    // Re-check every deferred UNIQUE secondary index build before finalizing
+    // any DDL or dispatching any buffered DML. A duplicate inserted between
+    // statement time and COMMIT aborts cleanly here with full rollback so
+    // sibling writes never become durable.
+    if let Err(error) =
+        validate_deferred_unique_indexes(state, sessions, session_id, &deferred_effects).await
+    {
+        reservation_release::release_and_rollback(state, sessions, session_id, identity, dp).await;
+        return CommitOutcome::Aborted {
+            reason: AbortReason::DdlPropose(error),
+        };
+    }
+
     // In-transaction `MERGE`, `UPDATE ... FROM <source>`, and `INSERT ... SELECT`
     // are resolved + staged into concrete, surrogate-carrying point writes
     // (`PointInsert` / `PointPut` / `PointDelete`) at STATEMENT time
@@ -208,6 +221,42 @@ pub async fn run_commit(
         deferred_effects,
     })
     .await
+}
+
+/// Validate every deferred UNIQUE secondary index build under the local DDL
+/// preparation lock before any catalog entry finalizes or buffered DML
+/// dispatches. The lock drops before returning so `begin_ddl` can acquire it
+/// without deadlocking.
+async fn validate_deferred_unique_indexes(
+    state: &SharedState,
+    sessions: &SessionStore,
+    session_id: SessionId,
+    deferred_effects: &[super::super::ddl_effect::DeferredDdlEffect],
+) -> crate::Result<()> {
+    let unique_builds: Vec<_> = deferred_effects
+        .iter()
+        .filter_map(|effect| match effect {
+            super::super::ddl_effect::DeferredDdlEffect::SecondaryIndexBuild(build)
+                if build.unique =>
+            {
+                Some(build)
+            }
+            _ => None,
+        })
+        .collect();
+    if unique_builds.is_empty() {
+        return Ok(());
+    }
+    let txn_id = sessions.tx_id(session_id);
+    let _local_guard = crate::control::metadata_proposer::lock_ddl_preparation_async(state).await;
+    for build in unique_builds {
+        crate::control::server::shared::ddl::neutral::collection::index::build::validate_unique_index_candidates(
+            state, build, txn_id,
+        )
+        .await
+        .map_err(crate::Error::from)?;
+    }
+    Ok(())
 }
 
 /// Finalize buffered DDL and, on error, run full abort rollback cleanup plus

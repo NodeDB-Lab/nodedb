@@ -15,6 +15,171 @@ use crate::control::state::SharedState;
 
 use super::super::super::super::result::DdlError;
 
+/// Validate that no two rows currently visible in `build.collection` violate
+/// the UNIQUE constraint of `build`, without mutating the catalog or engine.
+///
+/// When `txn_id` is `Some`, the scan merges that transaction's staged overlay
+/// rows so intra-transaction duplicates fail fast at statement time and before
+/// COMMIT finalizes DDL or dispatches sibling buffered DML.
+pub(crate) async fn validate_unique_index_candidates(
+    state: &SharedState,
+    build: &SecondaryIndexBuild,
+    txn_id: Option<crate::types::TxnId>,
+) -> Result<(), DdlError> {
+    if !build.unique {
+        return Ok(());
+    }
+    if crate::control::server::shared::session::ddl_buffer::is_unregistered_buffered_collection(
+        build.database_id,
+        build.tenant_id.as_u64(),
+        &build.collection,
+    ) {
+        return Ok(());
+    }
+    let Some(coll) = state
+        .credentials
+        .catalog()
+        .get_collection(
+            build.database_id,
+            build.tenant_id.as_u64(),
+            &build.collection,
+        )
+        .map_err(|e| DdlError::from_error(&e))?
+        .filter(|c| c.is_active)
+    else {
+        return Ok(());
+    };
+    if coll.collection_type.is_kv()
+        || matches!(
+            coll.collection_type,
+            nodedb_types::CollectionType::Columnar(_)
+        )
+    {
+        return Ok(());
+    }
+    let parsed_predicate = match build.predicate.as_deref() {
+        Some(text) => Some(
+            crate::engine::document::predicate::IndexPredicate::parse(text).ok_or_else(|| {
+                DdlError::internal(format!("partial-index predicate failed to parse: {text}"))
+            })?,
+        ),
+        None => None,
+    };
+    let scan_plan = crate::bridge::envelope::PhysicalPlan::Document(
+        nodedb_physical::physical_plan::DocumentOp::Scan {
+            collection: nodedb_types::QualifiedCollection::new(
+                build.database_id,
+                &build.collection,
+            ),
+            limit: usize::MAX,
+            offset: 0,
+            sort_keys: Vec::new(),
+            filters: Vec::new(),
+            rls_filters: Vec::new(),
+            distinct: false,
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+            valid_at_ms: None,
+            prefilter: None,
+        },
+    );
+    let payloads: Vec<Vec<u8>> = if let Ok(gateway) = state.installed_gateway() {
+        let gw_ctx = crate::control::gateway::core::QueryContext {
+            tenant_id: build.tenant_id,
+            trace_id: crate::types::TraceId::ZERO,
+            database_id: build.database_id,
+            txn_id,
+            linearizable: true,
+        };
+        gateway
+            .execute_internal_outcome(&gw_ctx, scan_plan)
+            .await
+            .map_err(|e| DdlError::from_error_in_context("unique index validation scan", &e))?
+            .payloads
+    } else {
+        let vshard =
+            nodedb_types::CollectionKey::from_bare(build.database_id, &build.collection).vshard();
+        let resp = crate::control::server::dispatch_utils::dispatch_to_data_plane_with_txn(
+            state,
+            build.tenant_id,
+            build.database_id,
+            vshard,
+            scan_plan,
+            crate::types::TraceId::ZERO,
+            txn_id,
+        )
+        .await
+        .map_err(|e| DdlError::from_error_in_context("unique index validation scan", &e))?;
+        let payload =
+            crate::control::server::shared::response_payload::payload_or_typed_error(resp)
+                .map_err(|e| DdlError::from_error_in_context("unique index validation scan", &e))?;
+        vec![payload]
+    };
+    let crs = crate::control::crs_context::catalog_crs_context(state.credentials.catalog());
+    check_unique_rows(&payloads, build, parsed_predicate.as_ref(), &crs)
+}
+
+fn check_unique_rows(
+    payloads: &[Vec<u8>],
+    build: &SecondaryIndexBuild,
+    parsed_predicate: Option<&crate::engine::document::predicate::IndexPredicate>,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> Result<(), DdlError> {
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut row_idx: usize = 0;
+    for payload in payloads {
+        let rows =
+            crate::control::server::shared::ddl::neutral::query_functions::helpers::scan_rows(
+                payload,
+            )?;
+        for row in &rows {
+            let doc_id = row
+                .get(nodedb_types::DEFAULT_IDENTITY_COLUMN)
+                .and_then(
+                    crate::control::server::shared::ddl::neutral::query_functions::helpers::value_text,
+                )
+                .unwrap_or_else(|| format!("<row:{row_idx}>"));
+            row_idx += 1;
+            let doc = serde_json::Value::Object(
+                crate::control::server::response_shape::cell::row_to_wire_json(row),
+            );
+            if let Some(pred) = parsed_predicate
+                && !pred.evaluate_json(&doc, crs)
+            {
+                continue;
+            }
+            for raw in crate::engine::document::store::extract_index_values(
+                &doc,
+                &build.extraction_path,
+                build.is_array,
+            ) {
+                let stored = if build.case_insensitive {
+                    raw.to_lowercase()
+                } else {
+                    raw
+                };
+                if let Some(prev) = seen.get(&stored)
+                    && prev != &doc_id
+                {
+                    return Err(DdlError::from_error(&crate::Error::RejectedConstraint {
+                        collection: build.collection.clone(),
+                        constraint: "unique".to_string(),
+                        detail: format!(
+                            "unique index backfill: duplicate value '{stored}' on '{}' \
+                             (existing '{prev}', new '{doc_id}')",
+                            build.extraction_path
+                        ),
+                    }));
+                }
+                seen.insert(stored, doc_id.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Backfill `build` on every replica and flip it to `Ready`. Autocommit
 /// `CREATE INDEX` and its deferred form at COMMIT both build through here.
 ///

@@ -255,6 +255,13 @@ pub async fn build_and_persist(
     )?;
 
     let field_defs = schemaless_generated_fields(&collection_type, &expanded_columns)?;
+    super::super::generated_validate::validate_generated_columns(
+        state,
+        identity,
+        database_id,
+        &collection_type,
+        &expanded_columns,
+    )?;
 
     let mut fields = expanded_columns.clone();
     if fields.is_empty() && !columnar_schema_columns.is_empty() {
@@ -373,11 +380,25 @@ pub async fn build_and_persist(
     // The apply of a new incarnation clears the name's storage before the
     // engine registers, on every node, this one included.
     // The collection and the sequences its defaults read commit together.
-    let mut entries = vec![crate::control::catalog_entry::CatalogEntry::PutCollection(
-        Box::new(coll.clone()),
-    )];
+    // `CREATE ... IF NOT EXISTS` emits `PutCollectionIfAbsent` so a concurrent
+    // create before COMMIT is absorbed without overwriting its schema. A plain
+    // `CREATE` marks its buffered `PutCollection` so COMMIT fails with `42P07`
+    // if another session created the same name first.
+    let collection_entry = if if_not_exists && !replacing_dropped {
+        crate::control::catalog_entry::CatalogEntry::PutCollectionIfAbsent(Box::new(coll.clone()))
+    } else {
+        crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll.clone()))
+    };
+    let mut entries = vec![collection_entry];
     entries.extend(sequences);
     let outcome = propose_batch_and_apply_async(state, entries).await?;
+    if matches!(outcome, ProposeOutcome::Buffered) && !if_not_exists && !replacing_dropped {
+        crate::control::server::shared::session::ddl_buffer::mark_collection_create_must_be_absent(
+            database_id,
+            tenant_id.as_u64(),
+            name,
+        );
+    }
 
     log_vector_fields(name, &coll.fields);
 
@@ -399,10 +420,10 @@ pub async fn build_and_persist(
     })
 }
 
-/// The generated fields of a schemaless collection: one field definition per
-/// `GENERATED ALWAYS AS (expr)` column, computed on every write. A strict
-/// collection keeps its generated columns on its schema, so it has none.
-/// `ALTER ... ADD COLUMN` derives an added column's definition here too.
+/// The generated fields stored in `StoredCollection::field_defs`: one field
+/// definition per `GENERATED ALWAYS AS (expr)` column on schemaless and
+/// columnar-family collections (`columnar`, `spatial`, `timeseries`). Strict
+/// and key-value collections keep generated columns on their `StrictSchema`.
 pub(in crate::control::server::shared::ddl::neutral::collection) fn schemaless_generated_fields(
     collection_type: &nodedb_types::CollectionType,
     columns: &[(String, String)],
@@ -410,6 +431,7 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn schemaless_g
     if !matches!(
         collection_type,
         nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
+            | nodedb_types::CollectionType::Columnar(_)
     ) {
         return Ok(Vec::new());
     }

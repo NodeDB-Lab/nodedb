@@ -11,6 +11,7 @@ mod statement_cut;
 mod tuning;
 
 pub use context::QueryContext;
+pub(crate) use dml_subquery::nodedb_value_to_sql_value;
 pub use functions::SYSTEM_FUNCTION_NAMES;
 pub use planning::PlanSqlWithRlsParams;
 pub use planning_built::BulkLoadRoute;

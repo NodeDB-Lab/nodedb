@@ -1354,7 +1354,7 @@ fn text_variants_match_oracle() {
             ef_search: 0,
             mode: nodedb_types::text_search::QueryMode::And,
             fuzzy: false,
-            vector_weight: 0.0,
+            rrf_k: (60.0, 60.0),
             filter_bitmap: None,
             rls_filters: Vec::new(),
             score_alias: None,
