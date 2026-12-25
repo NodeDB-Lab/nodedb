@@ -173,3 +173,23 @@ fn a_body_that_does_not_parse_is_unreadable_for_every_code() {
         );
     }
 }
+
+/// The statement that reads the variable can be one the SQL parser does not take.
+#[test]
+fn a_code_in_a_variable_counts_for_an_unparsed_statement() {
+    let body = |value: &str| {
+        format!(
+            "BEGIN DECLARE zone INT := 910042; \
+             INSERT INTO logs {{ g: {value} }}; END"
+        )
+    };
+    assert_eq!(
+        body_srid_use(&body("ST_SetSRID(NEW.g, zone)"), CODE),
+        SridUse::Unreadable
+    );
+    assert_eq!(
+        body_srid_use(&body("ST_SetSRID(NEW.g, zone)"), CODE + 1),
+        SridUse::Absent
+    );
+    assert_eq!(body_srid_use(&body("zone"), CODE), SridUse::Absent);
+}
