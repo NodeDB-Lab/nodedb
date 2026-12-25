@@ -55,11 +55,23 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         collection,
     );
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
+    let user_collection = collection;
     super::super::write_checks::check_not_null_assignments(ctx, collection, assignments)?;
     let collection = coll_qualified.as_str();
     let vshard = collection_key.vshard();
     let filter_bytes = serialize_filters(filters)?;
-    let updates = assignments_to_update_values(assignments)?;
+    let mut updates = assignments_to_update_values(assignments)?;
+    let gen_specs = super::super::write_checks::generated_specs_for(ctx, user_collection)?;
+    if matches!(
+        engine,
+        EngineType::KeyValue | EngineType::Columnar | EngineType::Spatial
+    ) {
+        super::super::write_checks::append_generated_updates(
+            user_collection,
+            &gen_specs,
+            &mut updates,
+        )?;
+    }
 
     // A declared PRIMARY KEY implies NOT NULL on every key column. Check
     // before any engine dispatch so every engine is covered by one gate
@@ -163,8 +175,13 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         // PK-targeted WHERE: convert target_keys to an Eq filter on the PK column.
         let effective_filter = pk_effective_filter(filter_bytes, target_keys)?;
         // The columnar update reads valid time from its assignments.
-        let updates = assignments_to_update_values(
+        let mut updates = assignments_to_update_values(
             &nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time),
+        )?;
+        super::super::write_checks::append_generated_updates(
+            user_collection,
+            &gen_specs,
+            &mut updates,
         )?;
         return Ok(vec![PhysicalTask {
             tenant_id,

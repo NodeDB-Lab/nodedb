@@ -419,10 +419,16 @@ pub fn build_generated_column_specs(
 ) -> Vec<nodedb_physical::physical_plan::GeneratedColumnSpec> {
     let mut specs = Vec::new();
 
-    if let nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Strict(schema)) =
-        &coll.collection_type
-    {
-        for col in &schema.columns {
+    let schema_columns: Option<&[nodedb_types::columnar::ColumnDef]> = match &coll.collection_type {
+        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Strict(schema)) => {
+            Some(&schema.columns)
+        }
+        nodedb_types::CollectionType::KeyValue(config) => Some(&config.schema.columns),
+        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
+        | nodedb_types::CollectionType::Columnar(_) => None,
+    };
+    if let Some(columns) = schema_columns {
+        for col in columns {
             if let Some(ref expr_json) = col.generated_expr
                 && let Ok(expr) = sonic_rs::from_str::<crate::bridge::expr_eval::SqlExpr>(expr_json)
             {

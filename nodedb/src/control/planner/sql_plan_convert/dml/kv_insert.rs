@@ -30,9 +30,21 @@ pub(in super::super) fn convert_kv_insert(
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<Vec<PhysicalTask>> {
+    let user_collection = collection;
     let collection_key = ctx.collection_key(collection);
     let coll_qualified = super::super::convert::db_qualified(ctx.database_id, collection);
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
+    let gen_specs = super::write_checks::generated_specs_for(ctx, user_collection)?;
+    let generated_names: Vec<String> = gen_specs.iter().map(|s| s.name.clone()).collect();
+    if !generated_names.is_empty() {
+        for (_, value_cols) in entries {
+            crate::control::security::catalog::collection_generated::refuse_generated_write(
+                user_collection,
+                &generated_names,
+                value_cols.iter().map(|(name, _)| name.as_str()),
+            )?;
+        }
+    }
     super::write_checks::check_not_null_kv_entries(ctx, collection, entries)?;
     super::write_checks::check_not_null_assignments(ctx, collection, on_conflict_updates)?;
     let collection = coll_qualified.as_str();
@@ -120,7 +132,12 @@ pub(in super::super) fn convert_kv_insert(
                 )?;
             }
             surrogates.push(assign_for_pk(ctx, collection_key, &key)?);
-            batch.push((key, kv_entry_value(value_cols)?));
+            let value_cols = super::write_checks::materialize_generated_row(
+                user_collection,
+                &gen_specs,
+                value_cols,
+            )?;
+            batch.push((key, kv_entry_value(&value_cols)?));
             entry_ttls_ms.push(ttl_ms_at(idx));
         }
         return Ok(vec![task(KvOp::BatchPut {
@@ -154,7 +171,12 @@ pub(in super::super) fn convert_kv_insert(
                 &sql_value_to_string(key_val),
             )?;
         }
-        let value = kv_entry_value(value_cols)?;
+        let value_cols = super::write_checks::materialize_generated_row(
+            user_collection,
+            &gen_specs,
+            value_cols,
+        )?;
+        let value = kv_entry_value(&value_cols)?;
         let surrogate = assign_for_pk(ctx, collection_key, &key)?;
         let op = match intent {
             KvInsertIntent::Insert => KvOp::Insert {

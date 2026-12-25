@@ -235,7 +235,27 @@ pub(in super::super::super) fn convert_insert(
     }
 
     if !columnar_rows.is_empty() {
-        let payload = rows_to_msgpack_array(&columnar_rows)?;
+        let gen_specs = super::super::write_checks::generated_specs_for(ctx, user_collection)?;
+        let materialized_columnar: Vec<Vec<(String, SqlValue)>> = if gen_specs.is_empty() {
+            Vec::new()
+        } else {
+            columnar_rows
+                .iter()
+                .map(|row| {
+                    super::super::write_checks::materialize_generated_row(
+                        user_collection,
+                        &gen_specs,
+                        row,
+                    )
+                })
+                .collect::<crate::Result<_>>()?
+        };
+        let payload = if gen_specs.is_empty() {
+            rows_to_msgpack_array(&columnar_rows)?
+        } else {
+            let refs: Vec<&Vec<(String, SqlValue)>> = materialized_columnar.iter().collect();
+            rows_to_msgpack_array(&refs)?
+        };
         // `ON CONFLICT DO NOTHING` means skip, not refuse: `if_absent` keeps
         // `InsertIfAbsent` regardless of the declared key. A declared
         // `PRIMARY KEY` means uniqueness on every column: refuse a duplicate.

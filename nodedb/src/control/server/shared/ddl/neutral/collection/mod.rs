@@ -16,6 +16,7 @@ pub mod dml;
 pub mod doc_config_stored;
 pub mod drop;
 pub mod enforcement;
+pub(crate) mod generated_validate;
 pub(crate) mod helpers;
 pub mod index;
 pub(super) mod index_fanout;
