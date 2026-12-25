@@ -5,7 +5,6 @@
 
 use nodedb_types::Surrogate;
 use nodedb_types::sync::wire::{AckStatus, SyncProvenance};
-use std::collections::hash_map::Entry;
 
 use tracing::debug;
 
@@ -15,7 +14,7 @@ use crate::data::executor::sync_gate::{SyncAdmit, ack_status_from_admit};
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::vector::collection::VectorCollection;
 
-use super::vector_settle::{check_ivf_dim, vector_index_config_for};
+use super::vector_settle::check_ivf_dim;
 use crate::types::TenantId;
 use nodedb_types::DatabaseId;
 
@@ -96,28 +95,26 @@ impl CoreLoop {
 
         let core_id = self.core_id;
         let seal_threshold = self.vector_tuning.seal_threshold.max(1);
-        match self.vector_collections.entry(index_key) {
-            Entry::Occupied(entry) => {
-                let existing = entry.into_mut();
-                if existing.dim() != dim {
-                    return Err(dimension_mismatch(existing.dim(), dim));
-                }
-                Ok(existing)
+        if self.vector_collections.contains_key(&index_key) {
+            let Some(existing) = self.vector_collections.get_mut(&index_key) else {
+                return Err(ErrorCode::Internal {
+                    detail: format!(
+                        "vector collection '{}' disappeared during lookup",
+                        index_key.2
+                    ),
+                });
+            };
+            if existing.dim() != dim {
+                return Err(dimension_mismatch(existing.dim(), dim));
             }
-            Entry::Vacant(entry) => {
-                let config =
-                    vector_index_config_for(&self.index_configs, &self.vector_params, entry.key());
-                check_ivf_dim(&config, dim).map_err(ErrorCode::from)?;
-                debug!(core = core_id, dim, index_type = ?config.index_type, "creating vector collection");
-                Ok(
-                    entry.insert(VectorCollection::with_seal_threshold_and_config(
-                        dim,
-                        config,
-                        seal_threshold,
-                    )),
-                )
-            }
+            return Ok(existing);
         }
+        let config = self.effective_vector_index_config(&index_key);
+        check_ivf_dim(&config, dim).map_err(ErrorCode::from)?;
+        debug!(core = core_id, dim, index_type = ?config.index_type, "creating vector collection");
+        Ok(self.vector_collections.entry(index_key).or_insert_with(|| {
+            VectorCollection::with_seal_threshold_and_config(dim, config, seal_threshold)
+        }))
     }
 
     pub(in crate::data::executor) fn execute_vector_insert(
@@ -231,7 +228,7 @@ impl CoreLoop {
                 return Err(dimension_mismatch(index.dim(), args.dim));
             }
         } else {
-            let config = vector_index_config_for(&self.index_configs, &self.vector_params, &key);
+            let config = self.effective_vector_index_config(&key);
             check_ivf_dim(&config, args.dim).map_err(ErrorCode::from)?;
         }
         Ok(())

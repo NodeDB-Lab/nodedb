@@ -20,7 +20,7 @@ use crate::data::executor::vector_string::floats_from_value;
 use crate::engine::document::store::StorageKey;
 use crate::engine::vector::index_config::IndexConfig;
 
-use super::vector_settle::{check_ivf_dim, vector_index_config_for};
+use super::vector_settle::check_ivf_dim;
 
 /// One validated document vector ready for backfill insertion into `store_key`.
 pub(in crate::data::executor) struct ValidatedBackfillVector {
@@ -210,7 +210,7 @@ impl CoreLoop {
         &self,
         config_key: &VectorIndexKey,
     ) -> IndexConfig {
-        vector_index_config_for(&self.index_configs, &self.vector_params, config_key)
+        self.effective_vector_index_config(config_key)
     }
 }
 
