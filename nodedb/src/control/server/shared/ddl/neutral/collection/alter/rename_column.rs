@@ -16,7 +16,7 @@ use crate::control::state::SharedState;
 
 use super::column_dependents::{ColumnChange, ColumnOperation, refuse_if_column_has_dependents};
 use super::strict_schema::{
-    load_strict_collection, persist_schema_change_with, rename_field, write_schema_back,
+    load_strict_collection, rename_field, rewrite_schema, stored_strict_schema, write_schema_back,
 };
 use super::support::{err, status};
 use super::vector_model::vector_model_move_entries;
@@ -61,7 +61,7 @@ pub(super) async fn alter_collection_rename_column(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id;
 
-    let (coll, mut schema) = load_strict_collection(
+    let (seen, _) = load_strict_collection(
         state,
         database_id,
         tenant_id.as_u64(),
@@ -69,94 +69,98 @@ pub(super) async fn alter_collection_rename_column(
         "RENAME COLUMN",
     )?;
 
-    if schema
-        .columns
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case(new_name))
-    {
-        return Err(err(
-            "42P07",
-            format!("column '{new_name}' already exists on '{name}'"),
-        ));
-    }
-
-    let key_position = schema
-        .columns
-        .iter()
-        .filter(|c| c.primary_key)
-        .position(|c| c.name.eq_ignore_ascii_case(old_name));
-    let index = schema
-        .columns
-        .iter()
-        .position(|c| c.name.eq_ignore_ascii_case(old_name))
-        .ok_or_else(|| {
-            err(
-                "42703",
-                format!("column '{old_name}' does not exist on '{name}'"),
-            )
-        })?;
-    let col = &schema.columns[index];
-    // Writes, point reads and the stored row keys bind the declared key name
-    // (or, with no declared key, the fixed `_rowid` name), which a column
-    // rename does not carry along. Renaming the key column back to that
-    // name repairs a collection whose two names already differ.
-    let restored = match key_position {
-        Some(position) if col.primary_key => {
-            restored_key_name(&coll.declared_primary_key, position, new_name)
+    rewrite_schema(state, &seen, |coll| {
+        let mut schema = stored_strict_schema(&coll)?;
+        if schema
+            .columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(new_name))
+        {
+            return Err(err(
+                "42P07",
+                format!("column '{new_name}' already exists on '{name}'"),
+            ));
         }
-        _ => None,
-    };
-    if col.primary_key && restored.is_none() {
-        return Err(err(
-            "0A000",
-            format!("cannot rename primary key column '{old_name}' of '{name}'"),
-        ));
-    }
-    // A column outside the key cannot take a name that writes bind to the key,
-    // or it would block the repair of the key column.
-    if !col.primary_key && is_reserved_key_name(&coll.declared_primary_key, new_name) {
-        return Err(err(
-            "0A000",
-            format!("column name '{new_name}' is reserved for the primary key of '{name}'"),
-        ));
-    }
-    // A repair rename gives the key column back the name its writes and rules
-    // bind, so it detaches nothing. Every other rename is guarded.
-    if restored.is_none() {
-        refuse_if_column_has_dependents(
-            state,
-            &ColumnChange {
-                database_id,
-                tenant_id: tenant_id.as_u64(),
-                coll: &coll,
-                schema: &schema,
-                column: old_name,
-                operation: ColumnOperation::Rename,
-            },
-        )?;
-    }
-    // A repair rename matches case-insensitively, but the duplicate-name
-    // guard above and every later lookup compare by the canonical spelling.
-    // Store that spelling, not whatever case the caller typed, so a second
-    // repair rename does not fail the duplicate check against itself.
-    let canonical = restored.unwrap_or_else(|| new_name.to_string());
-    schema.columns[index].name = canonical.clone();
-    schema.version = schema.version.saturating_add(1);
 
-    let mut updated = coll;
-    write_schema_back(&mut updated, schema)?;
-    rename_field(&mut updated, old_name, &canonical);
-    // The embedding-model row is keyed by column name, so it stays under the
-    // old name unless the rename moves it.
-    let companions = vector_model_move_entries(
-        state,
-        database_id,
-        tenant_id.as_u64(),
-        name,
-        old_name,
-        &canonical,
-    )?;
-    persist_schema_change_with(state, &updated, companions).await?;
+        let key_position = schema
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .position(|c| c.name.eq_ignore_ascii_case(old_name));
+        let index = schema
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(old_name))
+            .ok_or_else(|| {
+                err(
+                    "42703",
+                    format!("column '{old_name}' does not exist on '{name}'"),
+                )
+            })?;
+        let col = &schema.columns[index];
+        // Writes, point reads and the stored row keys bind the declared key name
+        // (or, with no declared key, the fixed `_rowid` name), which a column
+        // rename does not carry along. Renaming the key column back to that
+        // name repairs a collection whose two names already differ.
+        let restored = match key_position {
+            Some(position) if col.primary_key => {
+                restored_key_name(&coll.declared_primary_key, position, new_name)
+            }
+            _ => None,
+        };
+        if col.primary_key && restored.is_none() {
+            return Err(err(
+                "0A000",
+                format!("cannot rename primary key column '{old_name}' of '{name}'"),
+            ));
+        }
+        // A column outside the key cannot take a name that writes bind to the key,
+        // or it would block the repair of the key column.
+        if !col.primary_key && is_reserved_key_name(&coll.declared_primary_key, new_name) {
+            return Err(err(
+                "0A000",
+                format!("column name '{new_name}' is reserved for the primary key of '{name}'"),
+            ));
+        }
+        // A repair rename gives the key column back the name its writes and rules
+        // bind, so it detaches nothing. Every other rename is guarded.
+        if restored.is_none() {
+            refuse_if_column_has_dependents(
+                state,
+                &ColumnChange {
+                    database_id,
+                    tenant_id: tenant_id.as_u64(),
+                    coll: &coll,
+                    schema: &schema,
+                    column: old_name,
+                    operation: ColumnOperation::Rename,
+                },
+            )?;
+        }
+        // A repair rename matches case-insensitively, but the duplicate-name
+        // guard above and every later lookup compare by the canonical spelling.
+        // Store that spelling, not whatever case the caller typed, so a second
+        // repair rename does not fail the duplicate check against itself.
+        let canonical = restored.unwrap_or_else(|| new_name.to_string());
+        schema.columns[index].name = canonical.clone();
+        schema.version = schema.version.saturating_add(1);
+
+        let mut updated = coll;
+        write_schema_back(&mut updated, schema)?;
+        rename_field(&mut updated, old_name, &canonical);
+        // The embedding-model row is keyed by column name, so it stays under the
+        // old name unless the rename moves it.
+        let companions = vector_model_move_entries(
+            state,
+            database_id,
+            tenant_id.as_u64(),
+            name,
+            old_name,
+            &canonical,
+        )?;
+        Ok((updated, companions))
+    })
+    .await?;
 
     state.audit_record(
         AuditEvent::AdminAction,
