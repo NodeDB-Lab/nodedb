@@ -8,12 +8,12 @@
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_batch_async;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::catalog::{IndexKind, IndexRecordState, StoredIndexRecord};
 use crate::control::server::shared::session::create_guard::ParentCollection;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
+use super::owner::owner_delete_entry;
 use super::result::DdlError;
 
 /// The identity of one index, as its creating statement declared it.
@@ -191,18 +191,43 @@ pub fn index_record_delete_entry(
     }
 }
 
-/// Remove an index's identity record.
-pub async fn propose_delete_index_record(
+/// Remove index `name`'s identity record and its owner row as one batch, so
+/// neither outlives the other.
+///
+/// The record is read under the DDL preparation lock, and `ours` says whether
+/// it is still the index the caller means. A record that is gone, or that
+/// `ours` refuses, is left alone and the call answers `false`.
+pub async fn propose_index_removal(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: TenantId,
     name: &str,
-    collection: &str,
-    kind: IndexKind,
-) -> Result<(), DdlError> {
-    let entry = index_record_delete_entry(database_id, tenant_id, name, collection, kind);
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    Ok(())
+    ours: impl FnOnce(&StoredIndexRecord) -> bool,
+) -> Result<bool, DdlError> {
+    let mut removed = false;
+    propose_catalog_batch_async(state, |catalog| {
+        let current = catalog.get_index_record(database_id.as_u64(), tenant_id.as_u64(), name)?;
+        let Some(record) = current.filter(ours) else {
+            return Ok(Vec::new());
+        };
+        removed = true;
+        Ok(vec![
+            index_record_delete_entry(
+                database_id,
+                tenant_id,
+                name,
+                &record.collection,
+                record.kind,
+            ),
+            owner_delete_entry(
+                record.kind.owner_object_type(),
+                database_id.as_u64(),
+                tenant_id,
+                name,
+            ),
+        ])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    Ok(removed)
 }
