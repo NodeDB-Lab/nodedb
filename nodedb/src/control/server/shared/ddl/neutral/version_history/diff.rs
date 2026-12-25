@@ -35,8 +35,12 @@ pub(crate) const SELECT_DIFF_COLUMNS: &[ColumnSpec] = &[
 
 /// SELECT DIFF(collection, 'doc-id', 'version_a', 'version_b')
 ///
-/// Returns the delta bytes between two versions. The `version_a` and
-/// `version_b` parameters can be checkpoint names or raw VV JSON.
+/// Returns the delta bytes from `version_a` to the current state.
+/// `version_a` is a checkpoint name of the document or raw VV JSON.
+/// `version_b` is `CURRENT` or `HEAD`.
+///
+/// One CRDT oplog holds the whole collection, so the delta carries every
+/// change to the collection since `version_a`, not the document's alone.
 ///
 /// The result is the raw Loro delta (binary) encoded as hex, plus size info.
 /// Application-level diff rendering (field-level diffs) will be added
@@ -51,7 +55,7 @@ pub async fn select_diff(
     if args.len() < 4 {
         return Err(err(
             "42601",
-            "syntax: SELECT DIFF('collection', 'doc_id', 'version_a', 'version_b')".to_string(),
+            "syntax: SELECT DIFF('collection', 'doc_id', 'version_a', 'CURRENT')".to_string(),
         ));
     }
 
