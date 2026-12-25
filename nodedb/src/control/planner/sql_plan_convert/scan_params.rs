@@ -147,7 +147,7 @@ pub(super) struct HybridSearchParams<'a> {
     pub filters: &'a [Filter],
     pub top_k: &'a usize,
     pub ef_search: &'a usize,
-    pub vector_weight: &'a f32,
+    pub rrf_k: &'a (f64, f64),
     pub mode: nodedb_types::text_search::QueryMode,
     pub fuzzy: &'a bool,
     /// SELECT-list alias for the RRF score column. Forwarded to

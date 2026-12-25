@@ -113,7 +113,7 @@ fn hybrid_search_uses_its_own_projection() {
         filters: Vec::new(),
         top_k: 10,
         ef_search: 64,
-        vector_weight: 0.5,
+        rrf_k: (60.0, 60.0),
         mode: nodedb_types::text_search::QueryMode::Or,
         fuzzy: false,
         score_alias: None,

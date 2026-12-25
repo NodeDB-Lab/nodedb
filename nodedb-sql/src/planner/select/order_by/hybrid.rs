@@ -128,8 +128,6 @@ fn plan_hybrid_two_source(args: &[ast::Expr], base: HybridBase<'_>) -> Result<Op
     let k1 = rrf_k(args, 2, "k1")?;
     let k2 = rrf_k(args, 3, "k2")?;
 
-    let vector_weight = hybrid_vector_weight(k1, k2);
-
     Ok(Some(SqlPlan::HybridSearch(HybridSearchPlan {
         collection: base.table.name.clone(),
         vector_field,
@@ -139,7 +137,7 @@ fn plan_hybrid_two_source(args: &[ast::Expr], base: HybridBase<'_>) -> Result<Op
         filters: base.filters,
         top_k: base.top_k,
         ef_search: base.top_k.saturating_mul(2),
-        vector_weight,
+        rrf_k: (k1, k2),
         mode: text.options.params.mode,
         fuzzy: text.options.params.fuzzy,
         score_alias: base.score_alias.map(|s| s.to_string()),
@@ -299,13 +297,6 @@ fn is_function_call(expr: &ast::Expr) -> bool {
     matches!(expr, ast::Expr::Function(_))
 }
 
-/// Compute the normalized vector weight `k2 / (k1 + k2)` in `f64` scaled by
-/// `max(k1, k2)` so extreme finite positive constants never produce `NaN`.
-fn hybrid_vector_weight(k1: f64, k2: f64) -> f32 {
-    let scale = k1.max(k2);
-    ((k2 / scale) / (k1 / scale + k2 / scale)) as f32
-}
-
 /// Construct the typed error returned for `rrf_score()` with no arguments.
 pub(super) fn no_args_rrf_score_error() -> SqlError {
     SqlError::InvalidFunction {
@@ -318,25 +309,20 @@ pub(super) fn no_args_rrf_score_error() -> SqlError {
 
 #[cfg(test)]
 mod tests {
-    use super::hybrid_vector_weight;
+    use super::rrf_k;
+    use sqlparser::ast;
+
+    fn num(s: &str) -> ast::Expr {
+        ast::Expr::Value(ast::Value::Number(s.into(), false).into())
+    }
 
     #[test]
-    fn hybrid_vector_weight_avoids_nan_for_extreme_k() {
-        for (k1, k2, expected) in [
-            (30.0, 10.0, 0.25_f32),
-            (1e39, 3e39, 0.75_f32),
-            (f64::MAX, f64::MAX, 0.5_f32),
-            (1e-50, 1e-50, 0.5_f32),
-            (f64::MIN_POSITIVE, f64::MIN_POSITIVE, 0.5_f32),
-            (1e39, 1e-50, 0.0_f32),
-            (1e-50, 1e39, 1.0_f32),
-        ] {
-            let w = hybrid_vector_weight(k1, k2);
-            assert!(w.is_finite(), "weight must be finite for ({k1}, {k2})");
-            assert!(
-                (w - expected).abs() <= f32::EPSILON,
-                "for ({k1}, {k2}): got {w}, expected {expected}"
-            );
-        }
+    fn rrf_k_preserves_exact_finite_positive_constants() {
+        let args = [num("1"), num("1000"), num("1e-50"), num("1e39")];
+        assert_eq!(rrf_k(&args, 0, "k1").unwrap(), 1.0);
+        assert_eq!(rrf_k(&args, 1, "k2").unwrap(), 1000.0);
+        assert_eq!(rrf_k(&args, 2, "k1").unwrap(), 1e-50);
+        assert_eq!(rrf_k(&args, 3, "k2").unwrap(), 1e39);
+        assert_eq!(rrf_k(&args, 4, "k1").unwrap(), 60.0);
     }
 }

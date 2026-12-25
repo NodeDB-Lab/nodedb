@@ -155,7 +155,7 @@ fn sharded_source_plans() -> Vec<(&'static str, PhysicalPlan)> {
                 ef_search: 16,
                 mode: nodedb_types::text_search::QueryMode::And,
                 fuzzy: false,
-                vector_weight: 0.5,
+                rrf_k: (60.0, 60.0),
                 filter_bitmap: None,
                 rls_filters: Vec::new(),
                 score_alias: None,
