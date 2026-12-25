@@ -74,13 +74,13 @@ pub async fn create_alert(
     let tenant_id = identity.tenant_id.as_u64();
 
     let parent = ParentCollection::read(state, database_id, tenant_id, collection)?;
-    // Validate collection exists.
+    // A soft-dropped collection is no source.
     if state
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id, collection)
         .map_err(|e| DdlError::from_error_in_context("catalog error", &e))?
-        .is_none()
+        .is_none_or(|coll| !coll.is_active)
     {
         return Err(err(
             "42P01",

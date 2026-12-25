@@ -23,7 +23,10 @@ use std::collections::HashSet;
 use crate::control::security::catalog::SystemCatalog;
 use crate::types::DatabaseId;
 
-use super::{change_streams, materialized_views, rls, schedules, sequences, triggers};
+use super::{
+    change_streams, continuous_aggregates, materialized_views, rls, schedules, sequences,
+    timeseries_rules, triggers,
+};
 
 /// Kind of dependent object returned by the orchestrator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -33,8 +36,11 @@ pub enum DependentKind {
     RlsPolicy,
     MaterializedView,
     StreamingMaterializedView,
+    ContinuousAggregate,
     ChangeStream,
     Schedule,
+    Alert,
+    RetentionPolicy,
 }
 
 impl DependentKind {
@@ -45,8 +51,11 @@ impl DependentKind {
             Self::RlsPolicy => "rls_policy",
             Self::MaterializedView => "materialized_view",
             Self::StreamingMaterializedView => "streaming_materialized_view",
+            Self::ContinuousAggregate => "continuous_aggregate",
             Self::ChangeStream => "change_stream",
             Self::Schedule => "schedule",
+            Self::Alert => "alert",
+            Self::RetentionPolicy => "retention_policy",
         }
     }
 }
@@ -126,6 +135,19 @@ pub fn collect_dependents(
             });
         }
     }
+    for name in continuous_aggregates::find_continuous_aggregates_on(
+        catalog,
+        database_id,
+        tenant_id,
+        root_collection,
+    )? {
+        if visited.insert((DependentKind::ContinuousAggregate, name.clone())) {
+            out.push(Dependent {
+                kind: DependentKind::ContinuousAggregate,
+                name,
+            });
+        }
+    }
     for name in
         change_streams::find_change_streams_on(catalog, database_id, tenant_id, root_collection)?
     {
@@ -142,6 +164,29 @@ pub fn collect_dependents(
         if visited.insert((DependentKind::Schedule, name.clone())) {
             out.push(Dependent {
                 kind: DependentKind::Schedule,
+                name,
+            });
+        }
+    }
+
+    for name in timeseries_rules::find_alerts_on(catalog, database_id, tenant_id, root_collection)?
+    {
+        if visited.insert((DependentKind::Alert, name.clone())) {
+            out.push(Dependent {
+                kind: DependentKind::Alert,
+                name,
+            });
+        }
+    }
+    for name in timeseries_rules::find_retention_policies_on(
+        catalog,
+        database_id,
+        tenant_id,
+        root_collection,
+    )? {
+        if visited.insert((DependentKind::RetentionPolicy, name.clone())) {
+            out.push(Dependent {
+                kind: DependentKind::RetentionPolicy,
                 name,
             });
         }

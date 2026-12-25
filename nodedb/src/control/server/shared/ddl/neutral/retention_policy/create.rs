@@ -136,8 +136,8 @@ pub async fn create_retention_policy(
     {
         let catalog = state.credentials.catalog();
         match catalog.get_collection(database_id, tenant_id, &parsed.collection) {
-            Ok(Some(coll)) if coll.collection_type.is_timeseries() => {}
-            Ok(Some(_)) => {
+            Ok(Some(coll)) if coll.is_active && coll.collection_type.is_timeseries() => {}
+            Ok(Some(coll)) if coll.is_active => {
                 return Err(err(
                     "42809",
                     format!("'{}' is not a timeseries collection", parsed.collection),

@@ -8,6 +8,11 @@
 //! every check of the CREATE first, so an invalid CREATE leaves the dropped
 //! incarnation intact.
 
+use std::collections::HashSet;
+
+use nodedb_types::DatabaseId;
+
+use crate::control::cascade::{DependentKind, collect_dependents};
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::security::catalog::StoredCollection;
@@ -41,7 +46,8 @@ fn current(row: Option<StoredCollection>, dropped: &StoredCollection) -> Current
 }
 
 /// Purge the soft-deleted collection `dropped`. `label` names the object class
-/// in the refusal. A purge of a committed row is refused inside a block.
+/// in the refusal. A purge of a committed row is refused inside a block, and so
+/// is one while an object still names the collection.
 ///
 /// The plan reads the row under the DDL preparation lock, and only the
 /// incarnation the statement read, still dropped, is purged. Returns the live
@@ -69,6 +75,7 @@ pub(super) async fn purge_dropped(
             statement: "CREATE COLLECTION over soft-deleted collection".into(),
         }));
     }
+    refuse_dependents(state, database_id, tenant_id.as_u64(), name, label)?;
     if !in_txn {
         record_action_intent(
             state,
@@ -122,6 +129,41 @@ pub(super) async fn purge_dropped(
     }
 
     Ok(None)
+}
+
+/// Refuse the purge while a trigger, a policy or another object names the
+/// dropped collection: it will otherwise act on the new one. The purge removes
+/// an implicit sequence itself.
+fn refuse_dependents(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+    label: &str,
+) -> Result<(), DdlError> {
+    let dependents = collect_dependents(
+        state.credentials.catalog(),
+        database_id,
+        tenant_id,
+        name,
+        &mut HashSet::new(),
+    )
+    .map_err(|error| DdlError::from_error(&error))?;
+    let held: Vec<String> = dependents
+        .iter()
+        .filter(|dependent| dependent.kind != DependentKind::Sequence)
+        .map(|dependent| format!("{}:{}", dependent.kind.as_str(), dependent.name))
+        .collect();
+    if held.is_empty() {
+        return Ok(());
+    }
+    Err(err(
+        "2BP01",
+        format!(
+            "cannot replace the dropped {label} '{name}': {} still name it; drop them first",
+            held.join(", ")
+        ),
+    ))
 }
 
 #[cfg(test)]
