@@ -13,8 +13,10 @@
 //! `audit_record` side effects run here. The result is the protocol-neutral
 //! [`DdlResult`] over [`ShapedRows`].
 
+use crate::control::catalog_entry::CatalogEntry;
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::auth_context::AuthStatus;
@@ -71,17 +73,25 @@ async fn deactivate_auth_user(
 
     let user_id = parts[3].trim_matches('\'');
 
-    let Some(stored) = state
+    if state
         .auth_users
         .prepare_deactivate(user_id)
         .map_err(|e| DdlError::from_error(&e))?
-    else {
+        .is_none()
+    {
         return Err(err("42704", format!("auth user '{user_id}' not found")));
-    };
+    }
 
-    let target_id = stored.id.clone();
-    let entry = crate::control::catalog_entry::CatalogEntry::PutAuthUser(Box::new(stored));
-    super::replicate::propose_and_apply_async(state, &entry).await?;
+    // The record is rebuilt under the lock, so a concurrent change stays.
+    let (_, stored) = propose_rewrite(
+        state,
+        |_| state.auth_users.prepare_deactivate(user_id),
+        err("42704", format!("auth user '{user_id}' not found")),
+        |_| Ok(Vec::new()),
+        |stored| CatalogEntry::PutAuthUser(Box::new(stored)),
+    )
+    .await?;
+    let target_id = stored.id;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -111,13 +121,14 @@ async fn alter_auth_user_status(
     let status_str = parts[6].to_lowercase();
     let status_val: AuthStatus = status_str.parse().map_err(|e: String| err("42601", e))?;
 
-    let Some(stored) = state
+    if state
         .auth_users
         .prepare_set_status(user_id, status_val)
         .map_err(|e| DdlError::from_error(&e))?
-    else {
+        .is_none()
+    {
         return Err(err("42704", format!("auth user '{user_id}' not found")));
-    };
+    }
 
     // A status that restores access needs its record first.
     // A status that removes access runs even when the audit log is down.
@@ -130,9 +141,16 @@ async fn alter_auth_user_status(
         )?;
     }
 
-    let target_id = stored.id.clone();
-    let entry = crate::control::catalog_entry::CatalogEntry::PutAuthUser(Box::new(stored));
-    super::replicate::propose_and_apply_async(state, &entry).await?;
+    // The record is rebuilt under the lock, so a concurrent change stays.
+    let (_, stored) = propose_rewrite(
+        state,
+        |_| state.auth_users.prepare_set_status(user_id, status_val),
+        err("42704", format!("auth user '{user_id}' not found")),
+        |_| Ok(Vec::new()),
+        |stored| CatalogEntry::PutAuthUser(Box::new(stored)),
+    )
+    .await?;
+    let target_id = stored.id;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
