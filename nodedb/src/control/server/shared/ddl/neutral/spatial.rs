@@ -34,7 +34,7 @@ use super::super::result::{DdlError, DdlResult};
 use super::dsl::options::{
     ColumnMode, HeaderSpec, IndexStatement, NameMode, OptionSpec, closed_set, parse_index_statement,
 };
-use super::index_create::{IndexCreate, propose_new_index};
+use super::index_create::{IndexCreate, KindCheck, propose_new_index};
 
 const CONTEXT: &str = "CREATE SPATIAL INDEX";
 const LEADING: &[&str] = &["CREATE", "SPATIAL", "INDEX"];
@@ -122,7 +122,7 @@ pub async fn create_spatial_index(
         index_record_entry(&registration),
         &identity.username,
         Vec::new(),
-        || Ok(false),
+        KindCheck::None,
         CONTEXT,
     )
     .await?

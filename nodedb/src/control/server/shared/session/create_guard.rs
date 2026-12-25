@@ -28,6 +28,8 @@ pub struct CreateGuard {
     kind: &'static str,
     name: String,
     check: Check,
+    /// The SQLSTATE and message of a refusal that is not "already exists".
+    refusal: Option<(&'static str, String)>,
     /// Whether a committed row held the name when the statement buffered.
     held_at_statement: bool,
 }
@@ -55,6 +57,7 @@ impl CreateGuard {
             kind,
             name: name.into(),
             check: Arc::new(taken),
+            refusal: None,
             held_at_statement: false,
         }
     }
@@ -71,11 +74,21 @@ impl CreateGuard {
         Ok(self)
     }
 
+    /// Refuse with `sqlstate` and `message`, for a check that is not a plain
+    /// name check.
+    pub fn refusing_with(mut self, sqlstate: &'static str, message: impl Into<String>) -> Self {
+        self.refusal = Some((sqlstate, message.into()));
+        self
+    }
+
     fn duplicate(&self) -> DdlError {
-        DdlError::new(
-            "42710",
-            format!("{} \"{}\" already exists", self.kind, self.name),
-        )
+        match &self.refusal {
+            Some((sqlstate, message)) => DdlError::new(*sqlstate, message.clone()),
+            None => DdlError::new(
+                "42710",
+                format!("{} \"{}\" already exists", self.kind, self.name),
+            ),
+        }
     }
 }
 
