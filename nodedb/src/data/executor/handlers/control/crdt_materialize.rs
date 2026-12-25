@@ -373,7 +373,7 @@ impl CoreLoop {
                 ));
             }
         };
-        if let Err(e) = txn.commit() {
+        if let Err(e) = self.commit_or_stop(txn, "crdt_materialize::commit") {
             return Err(abandon_write(
                 self,
                 AbandonedWrite::row(database_id, tid, collection, &storage_key)

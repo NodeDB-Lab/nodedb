@@ -21,6 +21,7 @@
 //! A Calvin scheduler reads the code and halts instead of voting.
 //! The latch never clears.
 
+use redb::WriteTransaction;
 use tracing::{error, warn};
 
 use crate::bridge::dispatch::BridgeResponse;
@@ -145,6 +146,34 @@ impl CoreLoop {
             });
         }
         self.fail_stop.cause = Some((cause, detail.to_string()));
+    }
+
+    /// Commit a sparse-store transaction, or stop the core. A commit error
+    /// leaves the outcome unknown: the rows can be durable or not.
+    /// `failpoint` injects the error in a test.
+    pub(in crate::data::executor) fn commit_or_stop(
+        &mut self,
+        txn: WriteTransaction,
+        failpoint: &'static str,
+    ) -> Result<(), String> {
+        #[cfg(feature = "failpoints")]
+        let injected = crate::fail_point::eval_fail(crate::fail_point::FailScope::Any, failpoint);
+        #[cfg(not(feature = "failpoints"))]
+        let injected: Option<String> = {
+            let _ = failpoint;
+            None
+        };
+        let committed = match injected {
+            Some(detail) => Err(detail),
+            None => txn.commit().map_err(|e| e.to_string()),
+        };
+        committed.inspect_err(|e| {
+            self.seal_journalled();
+            self.fail_stop_core(
+                FailStopCause::WriteSetUnpersisted,
+                &format!("document commit outcome is unknown: {e}"),
+            );
+        })
     }
 
     /// Fail-stop the core when `response` reports a failed rollback.

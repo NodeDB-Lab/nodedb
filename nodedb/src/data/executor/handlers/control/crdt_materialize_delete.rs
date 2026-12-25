@@ -121,7 +121,7 @@ impl CoreLoop {
                 resolved_targets: &[],
             },
         )?;
-        if let Err(e) = txn.commit() {
+        if let Err(e) = self.commit_or_stop(txn, "crdt_materialize::delete_commit") {
             // The dropped txn reverses the durable writes only. The
             // in-memory cascades are reversed here.
             return Err(abandon_write(
