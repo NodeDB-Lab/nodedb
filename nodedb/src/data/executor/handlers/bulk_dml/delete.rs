@@ -385,7 +385,7 @@ impl CoreLoop {
                     }
                 }
             }
-            if let Err(e) = row_txn.commit() {
+            if let Err(e) = self.commit_or_stop(row_txn, "bulk_delete::commit") {
                 let code = refusal_after_rows(
                     affected,
                     ErrorCode::Internal {

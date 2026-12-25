@@ -176,3 +176,17 @@ fn append_only_and_legal_hold_refuse_a_predicate_delete() {
         }
     }
 }
+
+/// A row commit whose outcome is unknown stops the core, as a point delete's does.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_bulk_delete_commit_stops_the_core() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    let task = make_default_task();
+    let database_id = task.request.database_id.as_u64();
+    seed(&mut core, database_id, 1, serde_json::json!({"amount": 1}));
+    let _fail = crate::fail_point::FailGuard::fail("bulk_delete::commit", "injected");
+    assert_eq!(delete_all(&mut core, &task).status, Status::Error);
+    assert!(core.is_fail_stopped(), "the core kept serving");
+}
