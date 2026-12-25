@@ -16,6 +16,9 @@
 //! process-local map evaporates on restart, which is a security control
 //! that silently stops working.
 
+use crate::control::security::catalog::StoredAuthUser;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
+use crate::control::server::shared::ddl::result::DdlError;
 use tracing::warn;
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -125,20 +128,16 @@ pub fn record_auth_violation(state: &SharedState, violation: AuthViolation<'_>) 
         }
     };
 
-    replicate_verdict(
-        state,
-        CatalogEntry::PutAuthUser(Box::new(stored)),
-        subject.log_id,
-    );
+    replicate_verdict(state, stored, subject.log_id);
 }
 
-/// Propose the locally installed verdict `entry` on its own task.
+/// Propose the locally installed `verdict` on its own task.
 ///
 /// The authentication paths that record a violation are synchronous and hold
 /// no proposer budget: the verdict already binds this node, so its
 /// replication runs off the rejected request. The task has no connection
 /// scope, so an open transactional-DDL block never buffers it.
-fn replicate_verdict(state: &SharedState, entry: CatalogEntry, log_id: String) {
+fn replicate_verdict(state: &SharedState, verdict: StoredAuthUser, log_id: String) {
     let owner = match state.self_arc() {
         Ok(owner) => owner,
         Err(e) => {
@@ -159,9 +158,7 @@ fn replicate_verdict(state: &SharedState, entry: CatalogEntry, log_id: String) {
         return;
     };
     runtime.spawn(async move {
-        if let Err(e) =
-            crate::control::metadata_proposer::propose_catalog_entry_async(&owner, &entry).await
-        {
+        if let Err(e) = propose_verdict(&owner, verdict).await {
             warn!(
                 user_id = %log_id,
                 error = %e,
@@ -169,6 +166,33 @@ fn replicate_verdict(state: &SharedState, entry: CatalogEntry, log_id: String) {
             );
         }
     });
+}
+
+/// Apply the verdict's fields to the record read under the preparation lock,
+/// so a concurrent change to the account stays.
+async fn propose_verdict(state: &SharedState, verdict: StoredAuthUser) -> Result<(), DdlError> {
+    propose_rewrite(
+        state,
+        |catalog| {
+            Ok(Some(
+                catalog
+                    .get_auth_user(&verdict.id)?
+                    .unwrap_or_else(|| verdict.clone()),
+            ))
+        },
+        DdlError::internal("the escalated account has no record"),
+        |row| {
+            row.status = verdict.status.clone();
+            row.is_active = verdict.is_active;
+            row.escalation_suspensions = row
+                .escalation_suspensions
+                .max(verdict.escalation_suspensions);
+            Ok(Vec::new())
+        },
+        |row| CatalogEntry::PutAuthUser(Box::new(row)),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The account an escalation applies to.

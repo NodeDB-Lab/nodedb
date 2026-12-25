@@ -266,11 +266,11 @@ impl AuthUserStore {
         };
         let is_external = provider != LOCAL_PROVIDER;
 
-        let mut users = self.users.write();
-        let record = users
-            .entry(verdict.user_id.clone())
-            .or_insert_with(|| AuthUserRecord {
-                id: verdict.user_id.clone(),
+        let user_id = verdict.user_id.clone();
+        let stored = self.update_or_insert_with(
+            &user_id,
+            || AuthUserRecord {
+                id: user_id.clone(),
                 username: verdict.username,
                 email: String::new(),
                 tenant_id: verdict.tenant_id.as_u64(),
@@ -282,16 +282,14 @@ impl AuthUserStore {
                 is_external,
                 synced_claims: HashMap::new(),
                 escalation_suspensions: 0,
-            });
-
-        record.status = verdict.status;
-        record.is_active = verdict.status.is_active_for_session();
-        record.escalation_suspensions = record.escalation_suspensions.max(verdict.suspensions);
-
-        let stored = record.to_stored();
-        if let Some(ref catalog) = self.catalog {
-            catalog.put_auth_user(&stored)?;
-        }
+            },
+            |record| {
+                record.status = verdict.status;
+                record.is_active = verdict.status.is_active_for_session();
+                record.escalation_suspensions =
+                    record.escalation_suspensions.max(verdict.suspensions);
+            },
+        )?;
         info!(
             user_id = %stored.id,
             status = %verdict.status,
@@ -299,23 +297,6 @@ impl AuthUserStore {
             "auth user escalated"
         );
         Ok(stored)
-    }
-
-    /// Update the `last_seen` timestamp for a user.
-    pub fn touch(&self, id: &str) -> crate::Result<()> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        let mut users = self.users.write();
-        if let Some(user) = users.get_mut(id) {
-            user.last_seen = now;
-            if let Some(ref catalog) = self.catalog {
-                let _ = catalog.put_auth_user(&user.to_stored());
-            }
-        }
-        Ok(())
     }
 
     /// Build a `StoredAuthUser` deactivated for Metadata Raft proposal, without mutating local state.
@@ -478,6 +459,8 @@ impl Default for AuthUserStore {
         Self::new()
     }
 }
+
+mod update;
 
 #[cfg(test)]
 #[path = "auth_user_tests.rs"]
