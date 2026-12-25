@@ -48,7 +48,7 @@ pub async fn alter_schedule(
             let committed = catalog.get_schedule_in_database(database_id, tenant_id, name)?;
             Ok(visible_in_block(committed, |entry| match entry {
                 CatalogEntry::PutSchedule(def)
-                    if def.database_id == database_id
+                    if def.database_id == database_id.as_u64()
                         && def.tenant_id == tenant_id
                         && def.name == name =>
                 {
@@ -58,10 +58,7 @@ pub async fn alter_schedule(
                     database_id: database,
                     tenant_id: tenant,
                     name: dropped,
-                } if database.as_u64() == database_id
-                    && *tenant == tenant_id
-                    && dropped == name =>
-                {
+                } if *database == database_id && *tenant == tenant_id && dropped == name => {
                     Some(None)
                 }
                 _ => None,

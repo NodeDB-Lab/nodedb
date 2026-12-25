@@ -9,9 +9,8 @@
 //! the committed row changed since.
 
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::{
-    BatchOutcome, ProposeOutcome, propose_catalog_batch_async,
-};
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
+use crate::control::propose_outcome::ProposeOutcome;
 use crate::control::security::catalog::{StoredCollection, SystemCatalog};
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
