@@ -28,7 +28,6 @@ use crate::control::catalog_entry::CatalogEntry;
 use crate::control::catalog_overlay::visible_in_block;
 use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
-use crate::control::server::shared::session::ddl_buffer;
 use nodedb_types::DatabaseId;
 
 use crate::control::server::response_shape::types::ColumnSpec;
@@ -235,13 +234,6 @@ pub async fn drop_type(
         Some(Err(refusal)) => return Err(refusal),
         Some(Ok(_)) => return Ok(status("DROP TYPE")),
         None => {}
-    }
-
-    // COMMIT unregisters a type dropped inside a transaction.
-    if !ddl_buffer::is_active() {
-        state
-            .custom_type_registry
-            .unregister(database_id_u64, tenant_id, name);
     }
 
     Ok(status("DROP TYPE"))
