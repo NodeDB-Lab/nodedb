@@ -15,7 +15,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::DispatchOutcome;
-use super::leading::strip_publish_to_prefix;
+use super::leading::{skip_ws_and_comments, strip_publish_to_prefix};
 
 /// Attempt to dispatch `sql` as a NodeDB SQL extension.
 ///
@@ -109,18 +109,14 @@ pub fn prepare_publish(
         .trim_end_matches(';')
         .trim_end();
 
-    let (topic_name, payload_part) =
-        rest.split_once(char::is_whitespace)
-            .ok_or_else(|| crate::Error::BadRequest {
-                detail: "expected payload after topic name in PUBLISH TO".into(),
-            })?;
+    let (topic_name, payload_part) = split_topic(rest)?;
     let topic_name = nodedb_sql::reserved::check_identifier(topic_name).map_err(|error| {
         crate::Error::BadRequest {
             detail: error.to_string(),
         }
     })?;
 
-    let payload = parse_payload(payload_part.trim())?;
+    let payload = parse_payload(payload_part)?;
 
     let tenant_id = identity.tenant_id.as_u64();
     let emitter =
@@ -193,6 +189,17 @@ pub async fn send_publish(state: &SharedState, publish: &PreparedPublish) -> cra
 /// If the input is single-quoted, strip the outer quotes and unescape doubled
 /// quotes (`''` → `'`) per SQL string-literal rules. Reject unterminated
 /// quotes rather than silently treating them as bare payloads.
+/// The topic name and the payload text behind it. Whitespace and comments
+/// between the two belong to neither.
+fn split_topic(rest: &str) -> crate::Result<(&str, &str)> {
+    let (topic, payload) =
+        rest.split_once(char::is_whitespace)
+            .ok_or_else(|| crate::Error::BadRequest {
+                detail: "expected payload after topic name in PUBLISH TO".into(),
+            })?;
+    Ok((topic, skip_ws_and_comments(payload).trim_end()))
+}
+
 fn parse_payload(input: &str) -> crate::Result<String> {
     if input.is_empty() {
         return Err(crate::Error::BadRequest {
