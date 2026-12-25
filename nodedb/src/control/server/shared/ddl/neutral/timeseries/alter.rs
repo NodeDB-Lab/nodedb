@@ -2,10 +2,10 @@
 
 //! `ALTER TIMESERIES <name> SET (key = 'value', ...)`
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_types::DatabaseId;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::control::catalog_entry::persist_collection_replicated;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
@@ -50,7 +50,7 @@ pub async fn alter_timeseries(
 
     {
         let catalog = state.credentials.catalog();
-        let mut coll = catalog
+        let coll = catalog
             .get_collection(database_id, tenant_id.as_u64(), &name)
             .map_err(|e| DdlError::from_error(&e))?
             .ok_or_else(|| ddl_err("42P01", format!("collection '{name}' does not exist")))?;
@@ -62,28 +62,28 @@ pub async fn alter_timeseries(
             ));
         }
 
-        let mut config = match coll.get_timeseries_config() {
-            Some(JsonValue::Object(existing)) => existing,
-            _ => Map::new(),
-        };
-        config.extend(updates);
-        coll.timeseries_config = Some(JsonValue::Object(config).to_string());
-        // The collection type's interval is the one a flush reads. It governs
-        // only flushes after this ALTER: a sealed partition keeps its cut.
-        if let Some(text) = partition_by
-            && let nodedb_types::CollectionType::Columnar(
-                nodedb_types::ColumnarProfile::Timeseries { interval, .. },
-            ) = &mut coll.collection_type
-        {
-            *interval = text;
-        }
-
-        let outcome = persist_collection_replicated(state, &coll)
-            .await
-            .map_err(|e| DdlError::from_error(&e))?;
+        let (outcome, planned) = rewrite_collection(state, &coll, |coll| {
+            let mut config = match coll.get_timeseries_config() {
+                Some(JsonValue::Object(existing)) => existing,
+                _ => Map::new(),
+            };
+            config.extend(updates);
+            coll.timeseries_config = Some(JsonValue::Object(config).to_string());
+            // The collection type's interval is the one a flush reads. It governs
+            // only flushes after this ALTER: a sealed partition keeps its cut.
+            if let Some(text) = partition_by
+                && let nodedb_types::CollectionType::Columnar(
+                    nodedb_types::ColumnarProfile::Timeseries { interval, .. },
+                ) = &mut coll.collection_type
+            {
+                *interval = text;
+            }
+            Ok(Vec::new())
+        })
+        .await?;
         // A proposal buffered in an open transaction runs no post-apply, so
         // the Data Plane learns the new interval here.
-        super::super::collection::register_proposed_collection(state, outcome, &coll)
+        super::super::collection::register_proposed_collection(state, outcome, &planned)
             .await
             .map_err(|e| DdlError::from_error(&e))?;
     }
