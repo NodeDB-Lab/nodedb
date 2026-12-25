@@ -28,6 +28,7 @@
 //! `DROP USER` error rather than a silently-skipped dangling reference.
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::planner::wasm::store::attach_module;
 use crate::control::security::catalog::{StoredOwner, SystemCatalog};
 use crate::types::TenantId;
 
@@ -80,6 +81,30 @@ pub(super) fn plan_reassign_owned_and_sweep_grants(
     Ok((entries, admin_name))
 }
 
+/// The entry that gives function `name` to `admin_name`. It carries a WASM
+/// function's module, so it applies even when a concurrent replacement removed
+/// the module from the catalog.
+fn reowned_function(
+    catalog: &SystemCatalog,
+    database_id: nodedb_types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+    admin_name: &str,
+) -> Result<CatalogEntry, DdlError> {
+    let kind = OwnerKind::Function.as_object_type();
+    let mut function = catalog
+        .get_function_in_database(database_id, tenant_id, name)
+        .map_err(object_error("get", kind, name))?
+        .ok_or_else(|| missing(kind, name))?;
+    function.owner = admin_name.to_string();
+    attach_module(&mut function, catalog).map_err(object_error(
+        "load the module of",
+        kind,
+        name,
+    ))?;
+    Ok(CatalogEntry::PutFunction(Box::new(function)))
+}
+
 /// Build the `Put<Kind>` catalog entry that reassigns one owned object to
 /// `admin_name`. Its apply rewrites the primary row, the `StoredOwner` row,
 /// and the in-memory owner map on every node.
@@ -104,16 +129,8 @@ fn plan_reassign_one(
             CatalogEntry::PutCollection(Box::new(stored))
         }
         OwnerKind::Function => {
-            let mut s = catalog
-                .get_function_in_database(
-                    nodedb_types::DatabaseId::new(database_id),
-                    tenant_id,
-                    name,
-                )
-                .map_err(object_error("get", object_type, name))?
-                .ok_or_else(|| missing(object_type, name))?;
-            s.owner = admin_name.to_string();
-            CatalogEntry::PutFunction(Box::new(s))
+            let database_id = nodedb_types::DatabaseId::new(database_id);
+            reowned_function(catalog, database_id, tenant_id, name, admin_name)?
         }
         OwnerKind::Procedure => {
             let mut s = catalog
@@ -253,3 +270,7 @@ fn missing(object_type: &str, name: &str) -> DdlError {
          cannot reassign; refusing to drop user"
     ))
 }
+
+#[cfg(test)]
+#[path = "reassign_owned_tests.rs"]
+mod tests;
