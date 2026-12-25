@@ -315,10 +315,13 @@ impl SystemCatalog {
             }
             updates.len()
         };
-        write_txn.commit().map_err(|e| catalog_err("commit", e))?;
-        if changed > 0 {
-            self.note_relations_written();
+        // Every collection put runs this, and most change no record.
+        if changed == 0 {
+            write_txn.abort().map_err(|e| catalog_err("abort", e))?;
+            return Ok(0);
         }
+        write_txn.commit().map_err(|e| catalog_err("commit", e))?;
+        self.note_relations_written();
         Ok(changed)
     }
 
