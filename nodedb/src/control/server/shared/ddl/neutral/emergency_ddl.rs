@@ -265,11 +265,13 @@ pub async fn emergency_unlock(
         Some(identity.tenant_id),
         "EMERGENCY UNLOCK",
     )?;
+    // The entry can commit and the wait for it still fail. The approval is
+    // used up first, so it never clears a later lockdown.
+    gate.spend();
     if lockdown_row_stored(state) {
         propose_and_apply_async(state, &CatalogEntry::ClearEmergencyLockdown).await?;
     }
     state.emergency.unlock();
-    gate.spend();
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
