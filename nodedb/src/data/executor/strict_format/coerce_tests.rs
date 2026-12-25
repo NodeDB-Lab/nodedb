@@ -450,3 +450,31 @@ fn bytes_hex_prefix_is_parsed_strictly() {
     );
     assert!(coerce_typed(&Value::String("\\xzz".into()), &ColumnType::Bytes, "b").is_err());
 }
+
+#[test]
+fn sparse_vector_rejects_invalid_literals_and_wrong_types() {
+    assert_eq!(
+        coerce_typed(
+            &Value::String("{1: 2.5, 3: 1.0}".into()),
+            &ColumnType::SparseVector,
+            "terms",
+        )
+        .unwrap(),
+        Value::String("{1: 2.5, 3: 1.0}".into())
+    );
+    for bad in ["not-a-vector", "{abc: 1.0}", "1:2", "{1: NaN}"] {
+        let err = coerce_typed(
+            &Value::String(bad.into()),
+            &ColumnType::SparseVector,
+            "terms",
+        )
+        .expect_err(bad);
+        assert!(
+            matches!(err, crate::Error::InvalidTextRepresentation { .. }),
+            "{bad}: expected 22P02, got {err:?}"
+        );
+    }
+    let err = coerce_typed(&Value::Integer(42), &ColumnType::SparseVector, "terms")
+        .expect_err("integer must be rejected for SPARSEVECTOR");
+    assert!(matches!(err, crate::Error::DatatypeMismatch { .. }));
+}

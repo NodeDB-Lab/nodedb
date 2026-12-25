@@ -218,6 +218,9 @@ impl ColumnType {
     /// AND coercion sources from SQL input (e.g., `Value::String` for Timestamp).
     /// Null is accepted for any type — nullability is enforced at schema level.
     pub fn accepts(&self, value: &Value) -> bool {
+        if let (Self::SparseVector, Value::String(s)) = (self, value) {
+            return crate::SparseVector::parse_literal(s).is_ok();
+        }
         matches!(
             (self, value),
             (Self::Int64, Value::Integer(_))
@@ -254,7 +257,7 @@ impl ColumnType {
                 | (Self::Regex, Value::Regex(_) | Value::String(_))
                 | (Self::Range, Value::Range { .. })
                 | (Self::Record, Value::Record { .. } | Value::String(_))
-                | (Self::SparseVector, Value::String(_) | Value::Bytes(_))
+                | (Self::SparseVector, Value::Bytes(_))
                 | (Self::Json, _)
                 | (_, Value::Null)
         )
@@ -440,6 +443,7 @@ mod tests {
 
         // Accepts the quoted string literal (and raw bytes); rejects numerics.
         assert!(ColumnType::SparseVector.accepts(&Value::String("{3:0.5}".into())));
+        assert!(!ColumnType::SparseVector.accepts(&Value::String("not-a-sparse-vector".into())));
         assert!(ColumnType::SparseVector.accepts(&Value::Bytes(vec![1, 2, 3])));
         assert!(ColumnType::SparseVector.accepts(&Value::Null));
         assert!(!ColumnType::SparseVector.accepts(&Value::Integer(1)));
