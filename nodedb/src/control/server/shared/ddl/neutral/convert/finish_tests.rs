@@ -103,3 +103,17 @@ fn a_guard_dropped_during_the_conversion_leaves_no_check() {
     assert_eq!(changed, ["the type guard on 'price'"]);
     assert!(row.check_constraints.is_empty());
 }
+
+/// The converted schema does not hold a column added meanwhile, so the client
+/// learns of it.
+#[test]
+fn a_column_added_during_the_conversion_is_reported() {
+    let (seen, converted) = planned();
+    let mut row = seen.clone();
+    row.fields.push(("rank".to_string(), "INT".to_string()));
+
+    let changed = finish_conversion(&mut row, &seen, converted.clone());
+
+    assert_eq!(changed, ["the column 'rank'"]);
+    assert_eq!(row.fields, converted.fields);
+}
