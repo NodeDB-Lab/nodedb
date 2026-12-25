@@ -10,6 +10,7 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::create_propose::{Created, propose_if_free};
+use super::super::relation_taken::{RelationKind, held_by_another_kind};
 use super::helpers::{ddl_err, parse_column_defs, parse_with_clause};
 
 /// The partition interval of a collection that declares none.
@@ -144,20 +145,26 @@ pub async fn create_timeseries(
     let guard = CreateGuard::new("collection", name.clone(), {
         let name = name.clone();
         move |state| {
-            Ok(state
-                .credentials
-                .catalog()
-                .get_collection(database_id, tenant_id.as_u64(), &name)
-                .map_err(|error| DdlError::from_error(&error))?
-                .is_some())
+            let catalog = state.credentials.catalog();
+            let tenant = tenant_id.as_u64();
+            let own = RelationKind::Collection;
+            Ok(catalog
+                .get_collection(database_id, tenant, &name)?
+                .is_some()
+                || held_by_another_kind(catalog, database_id, tenant, &name, own)?.is_some())
         }
     });
     let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
-        return Err(ddl_err(
-            "42P07",
-            format!("collection '{name}' already exists"),
-        ));
+        let other = held_by_another_kind(
+            state.credentials.catalog(),
+            database_id,
+            tenant_id.as_u64(),
+            &name,
+            RelationKind::Collection,
+        )?;
+        return Err(other
+            .unwrap_or_else(|| ddl_err("42P07", format!("collection '{name}' already exists"))));
     }
 
     tracing::info!(
