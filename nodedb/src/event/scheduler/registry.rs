@@ -48,11 +48,6 @@ impl ScheduleRegistry {
             .cloned()
     }
 
-    /// Update an existing schedule definition (ALTER SCHEDULE).
-    pub fn update(&self, def: ScheduleDef) {
-        self.register(def);
-    }
-
     /// List all enabled schedules (all tenants). Used by the scheduler loop.
     pub fn list_all_enabled(&self) -> Vec<ScheduleDef> {
         self.by_name
