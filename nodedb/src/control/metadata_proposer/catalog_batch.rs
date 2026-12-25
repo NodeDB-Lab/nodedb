@@ -4,6 +4,7 @@
 
 use nodedb_cluster::{METADATA_GROUP_ID, MetadataEntry};
 
+use crate::control::catalog_entry::collection_limits::check_collection_limits;
 use crate::control::catalog_entry::{self, CatalogEntry};
 use crate::control::data_log_targets::DataLogTargets;
 use crate::control::lease::DrainHolds;
@@ -109,6 +110,7 @@ where
             return Ok(CatalogBatch::empty());
         }
         check_mirror_ddl(shared, &entries)?;
+        entries.iter().try_for_each(check_collection_limits)?;
         for entry in &entries {
             ddl_buffer::try_buffer(entry.clone());
         }
@@ -241,6 +243,7 @@ where
         return Ok(None);
     }
     check_mirror_ddl(shared, &entries)?;
+    entries.iter().try_for_each(check_collection_limits)?;
     drain_batch(shared, &entries, drains).await?;
     let stamped =
         catalog_entry::descriptor_stamp::stamp_batch(entries, &shared.hlc_clock, catalog)?;
