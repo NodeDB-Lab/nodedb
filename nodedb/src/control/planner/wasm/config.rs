@@ -2,6 +2,11 @@
 
 //! WASM UDF runtime configuration.
 
+/// Largest number of tables one module can define.
+pub(super) const MAX_TABLES: u32 = 4;
+/// Largest number of elements one table can hold.
+pub(super) const MAX_TABLE_ELEMENTS: u64 = 100_000;
+
 /// Configuration for the WASM UDF runtime.
 pub struct WasmConfig {
     /// Default fuel budget per invocation (default 1_000_000).

@@ -49,3 +49,19 @@ fn oversized_module_is_rejected_by_handler_defense_in_depth_limit() {
         Err(ApiError::HttpStatus(413, _))
     ));
 }
+
+#[test]
+fn an_upload_goes_out_only_over_the_row_it_was_checked_against() {
+    let mut checked = StoredFunction::wasm_for_test("f", Some("old".into()), None);
+    checked.descriptor_version = 3;
+    let mut current = checked.clone();
+    checked.wasm_hash = Some("new".into());
+    assert!(is_same_definition(&checked, Some(&current)));
+
+    current.descriptor_version = 4;
+    assert!(!is_same_definition(&checked, Some(&current)), "altered");
+    current.descriptor_version = 3;
+    current.modification_hlc = nodedb_types::Hlc::new(9, 0);
+    assert!(!is_same_definition(&checked, Some(&current)), "recreated");
+    assert!(!is_same_definition(&checked, None), "dropped");
+}

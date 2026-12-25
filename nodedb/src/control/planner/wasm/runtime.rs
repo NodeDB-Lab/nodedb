@@ -54,8 +54,11 @@ impl WasmRuntime {
     pub fn new() -> crate::Result<Self> {
         let mut config = Config::new();
         config.consume_fuel(true);
-        // One input gives the same NaN bits on every node.
+        // One input gives the same result bits on every node.
         config.cranelift_nan_canonicalization(true);
+        config.relaxed_simd_deterministic(true);
+        // The memory limit covers one memory.
+        config.wasm_multi_memory(false);
         config.cranelift_opt_level(wasmtime::OptLevel::Speed);
 
         let engine = Engine::new(&config).map_err(|e| crate::Error::Internal {

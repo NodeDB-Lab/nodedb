@@ -112,7 +112,8 @@ pub struct StoredFunction {
     pub return_type: String,
     /// Original SQL body (everything after AS in CREATE FUNCTION).
     /// For SQL functions: expression or procedural block.
-    /// For WASM functions: empty (binary stored separately).
+    /// For scalar WASM functions: empty (binary stored separately).
+    /// For WASM aggregates: `wit::AGGREGATE_BODY`.
     pub body_sql: String,
     /// Compiled SQL expression for procedural bodies.
     pub compiled_body_sql: Option<String>,
@@ -141,6 +142,14 @@ pub struct StoredFunction {
     pub descriptor_version: u64,
     /// HLC stamped by the metadata applier at commit time.
     pub modification_hlc: nodedb_types::Hlc,
+}
+
+impl StoredFunction {
+    /// Whether this is a WASM aggregate. A scalar WASM function has no body.
+    pub fn is_wasm_aggregate(&self) -> bool {
+        self.language == FunctionLanguage::Wasm
+            && self.body_sql == crate::control::planner::wasm::wit::AGGREGATE_BODY
+    }
 }
 
 #[cfg(test)]

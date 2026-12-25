@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use wasmtime::{Engine, Instance, Module, Store, StoreLimits, StoreLimitsBuilder};
 
+use super::config::{MAX_TABLE_ELEMENTS, MAX_TABLES};
 use crate::types::{DatabaseId, TenantId};
 
 /// The function and module a warm instance was built from. A replaced module
@@ -40,6 +41,9 @@ fn build_store_limits(memory_bytes: usize) -> StoreLimits {
     // Clamp `0` to `1` so a zero-byte request enforces a minimal ceiling.
     StoreLimitsBuilder::new()
         .memory_size(memory_bytes.max(1))
+        .memories(1)
+        .tables(MAX_TABLES as usize)
+        .table_elements(MAX_TABLE_ELEMENTS as usize)
         .build()
 }
 
@@ -134,7 +138,7 @@ impl WasmInstancePool {
         set_fuel(&mut store, fuel)?;
 
         // WASI restrictions: no imports provided → pure compute only.
-        // Any attempt to call filesystem/network/clock functions will trap.
+        // A module that names an import fails here, and DDL refuses it first.
         let instance =
             Instance::new(&mut store, module, &[]).map_err(|e| crate::Error::BadRequest {
                 detail: format!("WASM instantiation failed: {e}"),

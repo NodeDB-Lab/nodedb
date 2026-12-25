@@ -8,6 +8,7 @@
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::planner::wasm::store::attach_module;
+use crate::control::planner::wasm::validate::check_function;
 use crate::control::planner::wasm::{WasmConfig, limits::WasmLimits, limits::parse_limits};
 use crate::control::security::catalog::{StoredFunction, SystemCatalog};
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -112,6 +113,26 @@ async fn alter_function_limits(
     let tenant_id = identity.tenant_id.as_u64();
 
     let limits = parse_set_list(&parts[4..].join(" "))?;
+    if limits.memory.is_some() {
+        let catalog = state.credentials.catalog();
+        let mut preview = catalog
+            .get_function_in_database(database_id, tenant_id, name)
+            .map_err(|e| DdlError::from_error(&e))?
+            .ok_or_else(|| DdlError::new("42883", format!("function '{name}' does not exist")))?;
+        if preview.language != crate::control::security::catalog::FunctionLanguage::Wasm {
+            return Err(DdlError::new(
+                "0A000",
+                format!("function '{name}' is not a WASM function: FUEL and MEMORY do not apply"),
+            ));
+        }
+        preview.wasm_fuel = limits.fuel.unwrap_or(preview.wasm_fuel);
+        preview.wasm_memory = limits.memory.unwrap_or(preview.wasm_memory);
+        attach_wasm_payload_for_reproposal(&mut preview, catalog)?;
+        // The module's first memory size fits the new limit.
+        check_function(&preview)
+            .await
+            .map_err(|e| DdlError::from_error(&e))?;
+    }
     let func = rewrite_function(state, database_id, tenant_id, name, |func, catalog| {
         if func.language != crate::control::security::catalog::FunctionLanguage::Wasm {
             return Err(DdlError::new(
