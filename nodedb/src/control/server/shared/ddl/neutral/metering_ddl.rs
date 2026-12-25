@@ -67,9 +67,9 @@ pub(crate) const SHOW_USAGE_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::new("org_id", DdlColType::Text),
     ColumnSpec::new("collection", DdlColType::Text),
     ColumnSpec::new("operation", DdlColType::Text),
-    ColumnSpec::new("access", DdlColType::Text),
     ColumnSpec::new("tokens", DdlColType::Text),
     ColumnSpec::new("timestamp", DdlColType::Text),
+    ColumnSpec::new("access", DdlColType::Text),
 ];
 
 /// SHOW USAGE [FOR AUTH USER '<id>' | FOR ORG '<id>']
