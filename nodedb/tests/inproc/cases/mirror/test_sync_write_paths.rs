@@ -202,7 +202,7 @@ async fn copy_into_an_array_from_stdin_waits() {
         .copy_in::<_, bytes::Bytes>("COPY grid FROM STDIN WITH (FORMAT csv)")
         .await
         .expect("open the COPY");
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(bytes::Bytes::from_static(b"1,2,0.5\n"))
         .await

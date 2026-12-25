@@ -48,7 +48,7 @@ async fn push_restore(
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({tenant}) FROM STDIN{suffix}"))
         .await
         .map_err(detail)?;
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(bytes))
         .await

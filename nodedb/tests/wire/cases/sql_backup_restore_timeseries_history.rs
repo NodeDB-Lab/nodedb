@@ -34,7 +34,7 @@ async fn push_restore_force(client: &tokio_postgres::Client, envelope: Vec<u8>) 
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({TENANT}) FROM STDIN FORCE"))
         .await
         .expect("copy_in: RESTORE TENANT FORCE");
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(envelope))
         .await

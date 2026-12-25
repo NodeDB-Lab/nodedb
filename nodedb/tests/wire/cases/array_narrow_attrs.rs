@@ -218,7 +218,7 @@ async fn copy_csv(srv: &TestServer, name: &str, data: &str) -> Result<u64, tokio
         .client
         .copy_in::<_, Bytes>(&format!("COPY {name} FROM STDIN WITH (FORMAT csv)"))
         .await?;
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::copy_from_slice(data.as_bytes()))
         .await?;
