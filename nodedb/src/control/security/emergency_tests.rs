@@ -125,24 +125,33 @@ fn a_transient_lockdown_is_not_persistent() {
     assert!(!info.persistent);
 }
 
+/// A refused action gives its approval back. A committed one uses it up.
 #[test]
-fn a_checked_approval_stays_until_it_is_spent() {
+fn a_claimed_approval_returns_until_it_is_spent() {
     let state = EmergencyState::default();
-    let check = |approver: &str| state.check_two_party_approval("DROP TENANT 9", approver);
-    assert!(check("a").is_pending());
-    let satisfied = TwoPartyApproval::Satisfied {
-        first_approver: "a".to_string(),
-    };
-    assert_eq!(check("b"), satisfied);
-    assert_eq!(check("b"), satisfied, "a check spends nothing");
+    let claim = |approver: &str| state.claim_two_party_approval("DROP TENANT 9", approver);
+    assert!(claim("a").is_none());
+    let hold = claim("b").expect("the second approver completes it");
+    assert_eq!(hold.first_approver(), "a");
+    drop(hold);
 
-    state.spend_two_party_approval("DROP TENANT 9", "c");
-    assert_eq!(
-        check("b"),
-        satisfied,
-        "another first approver spends nothing"
+    claim("b").expect("the refused action retries").spend();
+    assert!(claim("b").is_none(), "the spent approval is gone");
+}
+
+/// One completed approval clears one action, also while that action runs.
+#[test]
+fn a_claimed_approval_clears_one_action_only() {
+    let state = EmergencyState::default();
+    let claim = |approver: &str| state.claim_two_party_approval("IMPERSONATE x", approver);
+    assert!(claim("a").is_none());
+    let mut first = claim("b").expect("the second approver completes it");
+    assert!(
+        claim("c").is_none(),
+        "the approval is held by the first action"
     );
-
-    state.spend_two_party_approval("drop tenant 9", "a");
-    assert!(check("b").is_pending(), "the spent approval is gone");
+    first.spend();
+    drop(first);
+    let next = claim("b").expect("the approval of `c` waits for its second approver");
+    assert_eq!(next.first_approver(), "c");
 }

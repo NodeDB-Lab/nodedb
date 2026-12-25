@@ -61,7 +61,7 @@ pub fn impersonate(
     let target_id = parts[3].trim_matches('\'');
 
     let op_key = format!("IMPERSONATE AUTH USER '{target_id}'");
-    let gate =
+    let mut gate =
         super::emergency_ddl::two_party_check(state, identity, "IMPERSONATE AUTH USER", &op_key)?;
     let approvers = gate.approvers(identity);
 
@@ -80,7 +80,7 @@ pub fn impersonate(
             target_id,
         )
         .map_err(|e| err("42000", e.to_string()))?;
-    gate.spend(state);
+    gate.spend();
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
