@@ -19,7 +19,7 @@ use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
-use super::super::create_propose::{Created, propose_if_free};
+use super::super::create_propose::{Created, propose_all_if_free};
 use super::identity::canonical_stream_name;
 use crate::control::server::shared::ddl::sql_parse::{parse_ident_token, parse_stream_ident_token};
 
@@ -57,20 +57,24 @@ pub async fn create_consumer_group(
     // this CREATE targeting its removed topic incarnation.
     stream_name = canonical_stream_name(state, database_id, tenant_id, &requested_stream_name);
     // A stream this transaction created or dropped counts as the block sees it.
-    let is_stream = exists_in_block(
-        &RowKey::ChangeStream(database_id.as_u64(), tenant_id, &requested_stream_name),
-        state
-            .stream_registry
-            .get(database_id, tenant_id, &requested_stream_name)
-            .is_some(),
-    );
     let is_topic = stream_name.starts_with("topic:");
-    if !is_stream && !is_topic {
-        return Err(DdlError::new(
+    let check_source = || {
+        let is_stream = exists_in_block(
+            &RowKey::ChangeStream(database_id.as_u64(), tenant_id, &requested_stream_name),
+            state
+                .stream_registry
+                .get(database_id, tenant_id, &requested_stream_name)
+                .is_some(),
+        );
+        if is_stream || is_topic {
+            return Ok(());
+        }
+        Err(DdlError::new(
             "42704",
             format!("change stream or topic '{stream_name}' does not exist"),
-        ));
-    }
+        ))
+    };
+    check_source()?;
 
     let lifecycle_lock =
         state
@@ -123,7 +127,10 @@ pub async fn create_consumer_group(
     // silent no-op.
     let entry =
         crate::control::catalog_entry::CatalogEntry::PutConsumerGroupIfAbsent(Box::new(def));
-    if propose_if_free(state, entry, guard).await? == Created::Taken {
+    // A stream dropped since the check above refuses the create there too.
+    let created =
+        propose_all_if_free(state, vec![entry], guard, || check_source().map(|()| false)).await?;
+    if created == Created::Taken {
         if if_not_exists {
             return Ok(status("CREATE CONSUMER GROUP"));
         }
