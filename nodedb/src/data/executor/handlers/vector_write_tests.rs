@@ -160,3 +160,29 @@ fn vector_delete_notes_its_write() {
         "vector delete must note its write"
     );
 }
+
+/// A zero-width batch creates no index, so a real vector still defines the width.
+#[test]
+fn a_zero_width_batch_creates_no_index() {
+    let mut h = make_core();
+    let task = make_task_with_lsn(14);
+    let refused = h.core.execute_vector_batch_insert(
+        &task,
+        1,
+        "docs",
+        &[Vec::new()],
+        0,
+        &[Surrogate::new(60)],
+    );
+    assert_eq!(refused.status, Status::Error);
+    assert!(h.core.vector_collections.is_empty());
+    let stored = h.core.execute_vector_batch_insert(
+        &task,
+        1,
+        "docs",
+        &[vec![1.0, 2.0]],
+        2,
+        &[Surrogate::new(61)],
+    );
+    assert_eq!(stored.status, Status::Ok);
+}

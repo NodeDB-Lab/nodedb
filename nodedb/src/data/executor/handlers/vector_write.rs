@@ -27,6 +27,16 @@ impl CoreLoop {
     ) -> Response {
         debug!(core = self.core_id, %collection, dim, count = vectors.len(), "vector batch insert");
         let database_id = task.request.database_id.as_u64();
+        // A zero width would define the index, and every later vector would
+        // fail against it.
+        if dim == 0 {
+            return self.response_error(
+                task,
+                ErrorCode::DataException {
+                    detail: "vector dimension must be greater than zero".into(),
+                },
+            );
+        }
         // Every vector is checked before any is inserted, so a dimension
         // refusal applies nothing.
         if let Some(bad) = vectors.iter().find(|vector| vector.len() != dim) {
