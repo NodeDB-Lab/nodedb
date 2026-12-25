@@ -65,7 +65,7 @@ fn read_plans() -> Vec<PhysicalPlan> {
         PhysicalPlan::Columnar(ColumnarOp::Scan {
             collection: coll(),
             projection: Vec::new(),
-            limit: Some(10),
+            limit: 10,
             filters: Vec::new(),
             rls_filters: Vec::new(),
             sort_keys: Vec::new(),
@@ -85,7 +85,7 @@ fn read_plans() -> Vec<PhysicalPlan> {
             query_geometry: SridGeometry::wgs84(Geometry::point(0.0, 0.0)),
             distance_meters: 0.0,
             attribute_filters: Vec::new(),
-            limit: Some(10),
+            limit: 10,
             projection: Vec::new(),
             rls_filters: Vec::new(),
             prefilter: None,
