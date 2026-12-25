@@ -4,16 +4,17 @@
 //! `SHOW SCOPE GRANTS`.
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::resolve_scope_grant;
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
 use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::control::security::catalog::StoredScopeGrant;
+use crate::control::security::catalog::{StoredScopeGrant, SystemCatalog};
 use crate::control::security::conditional::{parse_conditions, render_conditions};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::scope::grant::replication::{propose_grant, propose_revoke};
-use crate::control::security::scope::grant::{RenewOutcome, ScopeGrantParams};
+use crate::control::security::scope::grant::{RenewOutcome, ScopeGrantParams, renew_stored};
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
@@ -181,33 +182,41 @@ pub async fn renew_scope(
         )
         .ok_or_else(|| err("42601", format!("invalid duration: '{duration_str}'")))?;
 
-    let outcome = state
-        .scope_grants
-        .prepare_renew(scope_name, &grantee_type, grantee_id, extend_secs)
-        .map_err(|e| DdlError::from_error(&e))?;
-    match outcome {
-        RenewOutcome::NotFound => return Err(err("42704", "scope grant not found")),
-        // Nothing to move: a permanent grant has no deadline to extend.
-        RenewOutcome::AlreadyPermanent => {}
+    let visible = |catalog: &SystemCatalog| -> crate::Result<Option<StoredScopeGrant>> {
+        let committed = catalog
+            .load_scope_grants_for(&grantee_type, grantee_id)?
+            .into_iter()
+            .find(|grant| grant.scope_name == scope_name);
+        Ok(resolve_scope_grant(
+            scope_name,
+            &grantee_type,
+            grantee_id,
+            committed,
+        ))
+    };
+    let not_found = || err("42704", "scope grant not found");
+    let current = visible(state.credentials.catalog())
+        .map_err(|e| DdlError::from_error(&e))?
+        .ok_or_else(not_found)?;
+    // Nothing to move: a permanent grant has no deadline to extend.
+    if current.expires_at != 0 {
         // The deadline is computed again under the lock, so two renewals add up.
-        RenewOutcome::Extend(_) => {
-            propose_rewrite(
-                state,
-                |_| match state.scope_grants.prepare_renew(
-                    scope_name,
-                    &grantee_type,
-                    grantee_id,
-                    extend_secs,
-                )? {
-                    RenewOutcome::Extend(stored) => Ok(Some(*stored)),
-                    RenewOutcome::NotFound | RenewOutcome::AlreadyPermanent => Ok(None),
-                },
-                err("42704", "scope grant not found"),
-                |_| Ok(Vec::new()),
-                |stored| CatalogEntry::PutScopeGrant(Box::new(stored)),
-            )
-            .await?;
-        }
+        propose_rewrite(
+            state,
+            visible,
+            not_found(),
+            |grant| {
+                match renew_stored(grant.clone(), extend_secs)
+                    .map_err(|e| DdlError::from_error(&e))?
+                {
+                    RenewOutcome::Extend(renewed) => *grant = *renewed,
+                    RenewOutcome::NotFound | RenewOutcome::AlreadyPermanent => {}
+                }
+                Ok(Vec::new())
+            },
+            |stored| CatalogEntry::PutScopeGrant(Box::new(stored)),
+        )
+        .await?;
     }
 
     state.audit_record(

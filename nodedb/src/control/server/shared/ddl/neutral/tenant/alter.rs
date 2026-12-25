@@ -22,6 +22,7 @@ use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewri
 use nodedb_types::QuotaRecord;
 
 use crate::control::catalog_entry::entry::CatalogEntry;
+use crate::control::catalog_overlay::resolve_tenant_quota;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
@@ -96,8 +97,11 @@ pub async fn alter_tenant(
     let mut before = QuotaRecord::DEFAULT;
     let (_, record) = propose_rewrite(
         state,
-        |catalog| Ok(Some(catalog
-            .get_tenant_quota(database_id, tenant_id)?.unwrap_or(QuotaRecord::DEFAULT))),
+        |catalog| {
+            let committed = catalog.get_tenant_quota(database_id, tenant_id)?;
+            let row = resolve_tenant_quota(database_id, tenant_id, committed);
+            Ok(Some(row.unwrap_or(QuotaRecord::DEFAULT)))
+        },
         DdlError::internal("quota read planned no row"),
         |record| {
         before = record.clone();

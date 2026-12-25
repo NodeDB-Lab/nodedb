@@ -12,6 +12,7 @@ use nodedb_sql::ddl_ast::AlterDatabaseOperation;
 use nodedb_types::{DatabaseId, QuotaRecord};
 
 use crate::control::catalog_entry::entry::CatalogEntry;
+use crate::control::catalog_overlay::resolve_database_quota;
 use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::catalog::database_types::DatabaseDescriptor;
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -129,11 +130,8 @@ pub async fn alter_database(
             let (_, record) = propose_rewrite(
                 state,
                 |catalog| {
-                    Ok(Some(
-                        catalog
-                            .get_database_quota(db_id)?
-                            .unwrap_or(QuotaRecord::DEFAULT),
-                    ))
+                    let row = resolve_database_quota(db_id, catalog.get_database_quota(db_id)?);
+                    Ok(Some(row.unwrap_or(QuotaRecord::DEFAULT)))
                 },
                 DdlError::internal("quota read planned no row"),
                 |record| {
