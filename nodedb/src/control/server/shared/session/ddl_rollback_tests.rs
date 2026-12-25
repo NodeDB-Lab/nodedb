@@ -11,6 +11,7 @@ fn buffered(entry: CatalogEntry) -> BufferedDdl {
         effects: Vec::new(),
         create_must_be_absent: false,
         guard: None,
+        seen: None,
     }
 }
 

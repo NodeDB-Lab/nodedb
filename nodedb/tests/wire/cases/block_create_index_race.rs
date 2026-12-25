@@ -133,3 +133,53 @@ async fn one_block_alters_and_indexes_one_collection() {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 }
+
+/// Each row is `(setup, first, second)`. `first` commits before `second`, so
+/// the second COMMIT refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_never_writes_back_a_record_another_commit_changed() {
+    let server = TestServer::start().await;
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &["CREATE TYPE st_type AS ENUM ('a')"],
+            "ALTER TYPE st_type ADD VALUE 'bb'",
+            "ALTER TYPE st_type ADD VALUE 'cc'",
+        ),
+        (
+            &["CREATE FUNCTION st_fn(x INT) RETURNS INT AS SELECT x + 1"],
+            "DROP FUNCTION st_fn",
+            "CREATE OR REPLACE FUNCTION st_fn(x INT) RETURNS INT AS SELECT x + 2",
+        ),
+        (
+            &["CREATE SCHEDULE st_sch CRON '0 3 * * *' AS BEGIN RETURN 1; END"],
+            "DROP SCHEDULE st_sch",
+            "ALTER SCHEDULE st_sch DISABLE",
+        ),
+        (
+            &["CREATE USER st_user WITH PASSWORD 'pw-old-12345' ROLE readonly"],
+            "DROP USER st_user",
+            "ALTER USER st_user SET ROLE readwrite",
+        ),
+        (
+            &["CREATE ROLE st_role"],
+            "DROP ROLE st_role",
+            "ALTER ROLE st_role SET INHERIT readonly",
+        ),
+        (
+            &["CREATE COLLECTION st_coll (id TEXT PRIMARY KEY, v INT) \
+               WITH (engine='document_strict')"],
+            "DROP COLLECTION st_coll",
+            "ALTER COLLECTION st_coll ADD COLUMN aa INT",
+        ),
+    ];
+    for (setup, first, second) in cases {
+        for sql in *setup {
+            server
+                .exec(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let state = second_commit(&server, first, second).await;
+        assert_eq!(state.as_deref(), Some("40001"), "{first} then {second}");
+    }
+}

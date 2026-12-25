@@ -54,6 +54,7 @@ pub mod savepoint_ops;
 mod sequence_values;
 pub mod set_validation;
 pub mod staging_gate;
+mod stale_target;
 mod state;
 pub mod statement_notice;
 pub mod statement_timeout;
