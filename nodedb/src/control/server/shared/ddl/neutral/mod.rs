@@ -85,7 +85,7 @@ mod refusal;
 pub mod refuse_gate;
 pub mod replicate;
 pub mod retention_policy;
-mod rewrite_propose;
+pub(crate) mod rewrite_propose;
 pub mod rls;
 pub mod role;
 mod role_checks;
