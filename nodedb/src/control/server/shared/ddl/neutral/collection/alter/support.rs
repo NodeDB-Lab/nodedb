@@ -8,9 +8,6 @@
 
 use nodedb_types::DatabaseId;
 
-use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
-use crate::control::propose_outcome::ProposeOutcome;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
@@ -51,23 +48,4 @@ pub(super) fn load_active_collection(
         .map_err(|e| DdlError::from_error(&e))?
         .filter(|c| c.is_active)
         .ok_or_else(|| err("42P01", format!("collection '{name}' does not exist")))
-}
-
-/// Propose `entry` from an async handler, including online DDL that runs
-/// concurrently with ingest. On return it applied on this node, primary row
-/// and companion `StoredOwner` row both, or it is held for COMMIT. It awaits
-/// the entry's post-apply Data Plane work on any runtime flavor.
-///
-/// The apply's redb commit issues an `fsync`. The proposer runs that wait off
-/// the Tokio worker's task queue on a multi-thread runtime, so an online
-/// `ALTER` never stalls the `INSERT` tasks scheduled on it. The durable apply
-/// completes before this call returns, so the cross-core schema-register
-/// barrier that follows observes the applied schema.
-pub(super) async fn propose_and_apply_async(
-    state: &SharedState,
-    entry: CatalogEntry,
-) -> Result<ProposeOutcome, DdlError> {
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))
 }
