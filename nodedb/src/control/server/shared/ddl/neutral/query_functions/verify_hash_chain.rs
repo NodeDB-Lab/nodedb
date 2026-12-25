@@ -18,7 +18,7 @@ use crate::types::{DatabaseId, TraceId};
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::read_gate::CollectionReadGate;
-use super::helpers::{err, single_result};
+use super::helpers::{err, refuse_error_status, single_result};
 
 pub async fn verify_hash_chain(
     state: &SharedState,
@@ -56,6 +56,7 @@ pub async fn verify_hash_chain(
         TraceId::ZERO,
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error_in_context("hash-chain verification failed", &e))?;
 
     let verdict: ChainVerdict = zerompk::from_msgpack(response.payload.as_ref())

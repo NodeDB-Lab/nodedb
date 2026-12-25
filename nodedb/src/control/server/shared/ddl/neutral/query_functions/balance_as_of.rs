@@ -16,7 +16,8 @@ use crate::types::{DatabaseId, TraceId};
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::read_gate::CollectionReadGate;
 use super::helpers::{
-    err, parse_timestamp_secs, scan_rows, single_result, value_text, value_to_decimal,
+    err, parse_timestamp_secs, refuse_error_status, scan_rows, single_result, value_text,
+    value_to_decimal,
 };
 
 pub async fn balance_as_of(
@@ -80,6 +81,7 @@ pub async fn balance_as_of(
                 TraceId::ZERO,
             )
             .await
+            .and_then(refuse_error_status)
             .map_err(|e| DdlError::from_error_in_context("point get failed", &e))?;
 
             // A point get answers the row body itself, plain or native. An
@@ -153,6 +155,7 @@ pub async fn balance_as_of(
         TraceId::ZERO,
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error_in_context("source scan failed", &e))?;
 
     // `scan_rows` unwraps the `{"id", "data"}` scan envelope so matching and
