@@ -18,9 +18,8 @@ impl StoredCollection {
     pub fn generated_columns(&self) -> Vec<String> {
         let strict: &[ColumnDef] = match &self.collection_type {
             CollectionType::Document(DocumentMode::Strict(schema)) => &schema.columns,
-            CollectionType::Document(DocumentMode::Schemaless)
-            | CollectionType::KeyValue(_)
-            | CollectionType::Columnar(_) => &[],
+            CollectionType::KeyValue(config) => &config.schema.columns,
+            CollectionType::Document(DocumentMode::Schemaless) | CollectionType::Columnar(_) => &[],
         };
         strict
             .iter()

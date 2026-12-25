@@ -64,6 +64,56 @@ pub fn parse_generated_clause(type_str: &str) -> Result<Option<GeneratedClause>,
     Ok(Some(GeneratedClause { expr_json, deps }))
 }
 
+/// Collect every function name invoked anywhere inside a parsed generated-column
+/// expression.
+pub fn collect_function_calls(expr: &nodedb_query::expr::SqlExpr, out: &mut Vec<String>) {
+    use nodedb_query::expr::SqlExpr;
+    match expr {
+        SqlExpr::Column(_)
+        | SqlExpr::Literal(_)
+        | SqlExpr::OldColumn(_)
+        | SqlExpr::ExcludedColumn(_) => {}
+        SqlExpr::BinaryOp { left, right, .. }
+        | SqlExpr::NullIf(left, right)
+        | SqlExpr::QuantifiedCompare { left, right, .. } => {
+            collect_function_calls(left, out);
+            collect_function_calls(right, out);
+        }
+        SqlExpr::Negate(inner)
+        | SqlExpr::Cast { expr: inner, .. }
+        | SqlExpr::IsNull { expr: inner, .. } => {
+            collect_function_calls(inner, out);
+        }
+        SqlExpr::Function { name, args } => {
+            out.push(name.clone());
+            for arg in args {
+                collect_function_calls(arg, out);
+            }
+        }
+        SqlExpr::Case {
+            operand,
+            when_thens,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_function_calls(op, out);
+            }
+            for (cond, val) in when_thens {
+                collect_function_calls(cond, out);
+                collect_function_calls(val, out);
+            }
+            if let Some(el) = else_expr {
+                collect_function_calls(el, out);
+            }
+        }
+        SqlExpr::Coalesce(exprs) => {
+            for e in exprs {
+                collect_function_calls(e, out);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

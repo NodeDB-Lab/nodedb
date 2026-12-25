@@ -9,7 +9,7 @@ use nodedb_types::kv_parsing;
 
 use crate::error::SqlError;
 
-use super::type_str::parse_column_type_str_full;
+use super::type_str::{has_top_level_keyword, parse_column_type_str_full};
 
 /// Build a `CollectionType::KeyValue` from pre-parsed column pairs and options.
 ///
@@ -49,6 +49,12 @@ pub(crate) fn build_kv_collection_type(
         // strict-document schema builder keeps it for exactly this reason.
         if let Some(expr) = default_expr {
             col = col.with_default(expr);
+        }
+        // GENERATED ALWAYS AS: store the expression and honor explicit top-level NOT NULL.
+        if let Some(clause) = super::generated::parse_generated_clause(type_str)? {
+            col.generated_expr = Some(clause.expr_json);
+            col.generated_deps = clause.deps;
+            col.nullable = !is_pk && !has_top_level_keyword(type_str, "NOT NULL");
         }
         col_defs.push(col);
     }
