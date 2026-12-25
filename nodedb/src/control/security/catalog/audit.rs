@@ -27,6 +27,36 @@ pub(super) fn decode_entry(bytes: &[u8]) -> crate::Result<AuditEntry> {
     zerompk::from_msgpack(bytes).map_err(|e| catalog_err("deser audit", e))
 }
 
+/// A stable view of the persisted audit rows, fixed when it opens.
+///
+/// A flush or a prune that commits later changes nothing the scan sees.
+pub struct AuditScan {
+    read_txn: redb::ReadTransaction,
+}
+
+impl AuditScan {
+    /// Visit the entries at or below `through_seq`, in ascending seq order, one at a time.
+    pub fn visit(
+        &self,
+        through_seq: u64,
+        mut visit: impl FnMut(AuditEntry) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        let table = self
+            .read_txn
+            .open_table(AUDIT_LOG)
+            .map_err(|e| catalog_err("open audit_log", e))?;
+        for row in table.range(..).map_err(|e| catalog_err("range audit", e))? {
+            let (_, value) = row.map_err(|e| catalog_err("read audit", e))?;
+            let entry = decode_entry(value.value())?;
+            if entry.seq > through_seq {
+                break;
+            }
+            visit(entry)?;
+        }
+        Ok(())
+    }
+}
+
 impl SystemCatalog {
     /// Plan a prune of the rows older than `cutoff_us`, oldest first.
     ///
@@ -207,30 +237,13 @@ impl SystemCatalog {
         Ok(newest_first)
     }
 
-    /// Visit the persisted entries at or below `through_seq`, in ascending seq order, one at a time.
-    ///
-    /// One read transaction covers the scan, so a prune during it changes nothing the scan sees.
-    pub fn scan_audit_entries(
-        &self,
-        through_seq: u64,
-        mut visit: impl FnMut(AuditEntry) -> crate::Result<()>,
-    ) -> crate::Result<()> {
+    /// Fix a view of the persisted audit rows as they are now.
+    pub fn begin_audit_scan(&self) -> crate::Result<AuditScan> {
         let read_txn = self
             .db
             .begin_read()
             .map_err(|e| catalog_err("read txn", e))?;
-        let table = read_txn
-            .open_table(AUDIT_LOG)
-            .map_err(|e| catalog_err("open audit_log", e))?;
-        for row in table.range(..).map_err(|e| catalog_err("range audit", e))? {
-            let (_, value) = row.map_err(|e| catalog_err("read audit", e))?;
-            let entry = decode_entry(value.value())?;
-            if entry.seq > through_seq {
-                break;
-            }
-            visit(entry)?;
-        }
-        Ok(())
+        Ok(AuditScan { read_txn })
     }
 
     /// Count total audit entries (for diagnostics).
