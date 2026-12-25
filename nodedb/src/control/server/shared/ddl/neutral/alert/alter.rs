@@ -11,6 +11,9 @@
 //! ALTER ALERT <name> DISABLE
 //! ```
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::visible_in_block;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use nodedb_types::DatabaseId;
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -34,18 +37,47 @@ pub async fn alter_alert(
 
     let tenant_id = identity.tenant_id.as_u64();
 
-    let mut def = state
-        .alert_registry
-        .get(database_id.as_u64(), tenant_id, name)
-        .ok_or_else(|| err("42704", format!("alert '{name}' does not exist")))?;
-
-    match action {
-        "ENABLE" => def.enabled = true,
-        "DISABLE" => def.enabled = false,
+    let enabled = match action {
+        "ENABLE" => true,
+        "DISABLE" => false,
         _ => return Err(err("42601", "expected ENABLE or DISABLE".to_string())),
-    }
+    };
 
-    super::replicate::propose_put(state, &def).await?;
+    // The rule is rebuilt from the row read under the lock.
+    let database = database_id.as_u64();
+    propose_rewrite(
+        state,
+        |catalog| {
+            let committed = catalog
+                .load_alert_rules_in_database(database)?
+                .into_iter()
+                .find(|def| def.tenant_id == tenant_id && def.name == name);
+            Ok(visible_in_block(committed, |entry| match entry {
+                CatalogEntry::PutAlertRule(def)
+                    if def.database_id == database
+                        && def.tenant_id == tenant_id
+                        && def.name == name =>
+                {
+                    Some(Some((**def).clone()))
+                }
+                CatalogEntry::DeleteAlertRule {
+                    database_id: deleted_database,
+                    tenant_id: tenant,
+                    name: dropped,
+                } if *deleted_database == database && *tenant == tenant_id && dropped == name => {
+                    Some(None)
+                }
+                _ => None,
+            }))
+        },
+        err("42704", format!("alert '{name}' does not exist")),
+        |def| {
+            def.enabled = enabled;
+            Ok(Vec::new())
+        },
+        |def| CatalogEntry::PutAlertRule(Box::new(def)),
+    )
+    .await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

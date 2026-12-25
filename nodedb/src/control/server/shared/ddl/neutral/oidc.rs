@@ -12,6 +12,7 @@
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -315,7 +316,7 @@ pub async fn alter_oidc_provider_claim_mapping(
 
     let catalog = state.credentials.catalog();
 
-    let mut provider = catalog
+    let provider = catalog
         .get_oidc_provider(name)
         .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?
         .ok_or_else(|| DdlError::new("42704", format!("OIDC provider '{name}' does not exist")))?;
@@ -333,12 +334,24 @@ pub async fn alter_oidc_provider_claim_mapping(
         })
         .collect();
 
-    provider.claim_mapping = stored_mappings;
-
-    let entry = CatalogEntry::PutOidcProvider(Box::new(provider.clone()));
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    // The roles were checked against the tenant of the provider read above,
+    // so a provider of another tenant under the same name is refused.
+    let tenant_id = provider.tenant_id;
+    propose_rewrite(
+        state,
+        |catalog| {
+            Ok(catalog
+                .get_oidc_provider(name)?
+                .filter(|row| row.tenant_id == tenant_id))
+        },
+        DdlError::new("42704", format!("OIDC provider '{name}' does not exist")),
+        |row| {
+            row.claim_mapping = stored_mappings;
+            Ok(Vec::new())
+        },
+        |row| CatalogEntry::PutOidcProvider(Box::new(row)),
+    )
+    .await?;
 
     state.audit_record(
         AuditEvent::OidcProviderChanged,
