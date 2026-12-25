@@ -28,6 +28,46 @@ impl SystemCatalog {
         Ok(())
     }
 
+    /// Rewrite one auth user in a single write transaction.
+    ///
+    /// `plan` gets the stored row and returns the row to write, or `None` to
+    /// write nothing. No other write lands between the read and the insert.
+    pub fn rewrite_auth_user(
+        &self,
+        id: &str,
+        plan: impl FnOnce(Option<StoredAuthUser>) -> Option<StoredAuthUser>,
+    ) -> crate::Result<Option<StoredAuthUser>> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| catalog_err("auth_users write txn", e))?;
+        let planned = {
+            let mut table = write_txn
+                .open_table(AUTH_USERS)
+                .map_err(|e| catalog_err("open auth_users", e))?;
+            let stored = match table.get(id).map_err(|e| catalog_err("get auth user", e))? {
+                Some(val) => Some(
+                    zerompk::from_msgpack::<StoredAuthUser>(val.value())
+                        .map_err(|e| catalog_err("deserialize auth user", e))?,
+                ),
+                None => None,
+            };
+            let planned = plan(stored);
+            if let Some(user) = &planned {
+                let bytes = zerompk::to_msgpack_vec(user)
+                    .map_err(|e| catalog_err("serialize auth user", e))?;
+                table
+                    .insert(id, bytes.as_slice())
+                    .map_err(|e| catalog_err("insert auth user", e))?;
+            }
+            planned
+        };
+        write_txn
+            .commit()
+            .map_err(|e| catalog_err("auth_users commit", e))?;
+        Ok(planned)
+    }
+
     /// Get a single auth user by ID.
     pub fn get_auth_user(&self, id: &str) -> crate::Result<Option<StoredAuthUser>> {
         let read_txn = self

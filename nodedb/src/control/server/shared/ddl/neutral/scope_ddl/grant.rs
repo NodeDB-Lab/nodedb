@@ -3,8 +3,10 @@
 //! Scope grant lifecycle: `GRANT SCOPE`, `REVOKE SCOPE`, `RENEW SCOPE`, and
 //! `SHOW SCOPE GRANTS`.
 
+use crate::control::catalog_entry::CatalogEntry;
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::catalog::StoredScopeGrant;
@@ -181,7 +183,25 @@ pub async fn renew_scope(
         RenewOutcome::NotFound => return Err(err("42704", "scope grant not found")),
         // Nothing to move: a permanent grant has no deadline to extend.
         RenewOutcome::AlreadyPermanent => {}
-        RenewOutcome::Extend(stored) => propose_scope_grant(state, &stored).await?,
+        // The deadline is computed again under the lock, so two renewals add up.
+        RenewOutcome::Extend(_) => {
+            propose_rewrite(
+                state,
+                |_| match state.scope_grants.prepare_renew(
+                    scope_name,
+                    &grantee_type,
+                    grantee_id,
+                    extend_secs,
+                )? {
+                    RenewOutcome::Extend(stored) => Ok(Some(*stored)),
+                    RenewOutcome::NotFound | RenewOutcome::AlreadyPermanent => Ok(None),
+                },
+                err("42704", "scope grant not found"),
+                |_| Ok(Vec::new()),
+                |stored| CatalogEntry::PutScopeGrant(Box::new(stored)),
+            )
+            .await?;
+        }
     }
 
     state.audit_record(
