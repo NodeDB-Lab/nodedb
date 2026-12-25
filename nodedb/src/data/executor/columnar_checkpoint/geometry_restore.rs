@@ -143,18 +143,6 @@ impl CoreLoop {
             None,
         );
 
-        // The R-tree is derived from the restored rows and nothing else. Save
-        // the collection's prior entries so any fallible rebuild step leaves
-        // them unchanged on error.
-        let prev_indexes: Vec<_> = self
-            .spatial_indexes
-            .extract_if(|(d, t, c, _), _| d == db_id && t == tenant_id && c == collection)
-            .collect();
-        let prev_doc_map: Vec<_> = self
-            .spatial_doc_map
-            .extract_if(|(d, t, c, _, _), _| d == db_id && t == tenant_id && c == collection)
-            .collect();
-
         let indexed = docs.len();
         // Boot-time rebuild: nothing to roll back, so the delta is dropped. A
         // restored row set in mixed SRIDs refuses the restore, as an
