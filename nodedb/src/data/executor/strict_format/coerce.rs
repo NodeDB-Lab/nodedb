@@ -247,12 +247,15 @@ fn coerce_to_type(val: &Value, col_type: &ColumnType, col_name: &str) -> crate::
             }
             _ => Err(wrong_kind(col_name, val, &format!("VECTOR({dim})"))),
         },
-        ColumnType::SparseVector => {
-            // Variable-length string-backed: the `'{id: weight}'` literal (or a
-            // raw byte form) passes through unmodified and is parsed at
-            // index-build time. Schema validation catches genuine mismatches.
-            Ok(val.clone())
-        }
+        ColumnType::SparseVector => match val {
+            Value::String(s) => {
+                nodedb_types::SparseVector::parse_literal(s)
+                    .map_err(|_| invalid_text(col_name, s, "SPARSEVECTOR"))?;
+                Ok(val.clone())
+            }
+            Value::Bytes(_) => Ok(val.clone()),
+            _ => Err(wrong_kind(col_name, val, "SPARSEVECTOR")),
+        },
         // The tuple encoder stores EWKB from a native geometry, its text
         // (GeoJSON, EWKT, WKT, hex EWKB) or WKB bytes.
         ColumnType::Geometry => match val {
