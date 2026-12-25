@@ -24,6 +24,9 @@
 //! node, in one log order. Two nodes handling concurrent statements therefore
 //! never hand one identity to two types.
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::visible_in_block;
+use crate::control::server::shared::session::ddl_buffer;
 use nodedb_types::DatabaseId;
 
 use crate::control::server::response_shape::types::ColumnSpec;
@@ -80,10 +83,7 @@ pub async fn create_enum_type(
     let tenant_id = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    if state
-        .custom_type_registry
-        .exists(database_id_u64, tenant_id, name)
-    {
+    if visible_type(state, database_id_u64, tenant_id, name).is_some() {
         return Err(err("42710", &format!("type '{name}' already exists")));
     }
 
@@ -116,10 +116,7 @@ pub async fn create_composite_type(
     let tenant_id = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    if state
-        .custom_type_registry
-        .exists(database_id_u64, tenant_id, name)
-    {
+    if visible_type(state, database_id_u64, tenant_id, name).is_some() {
         return Err(err("42710", &format!("type '{name}' already exists")));
     }
 
@@ -147,6 +144,31 @@ pub async fn create_composite_type(
     Ok(status("CREATE TYPE"))
 }
 
+/// The type `name`, as the open transaction sees it.
+fn visible_type(
+    state: &SharedState,
+    database_id: u64,
+    tenant_id: u64,
+    name: &str,
+) -> Option<StoredCustomType> {
+    let committed = state.custom_type_registry.get(database_id, tenant_id, name);
+    visible_in_block(committed, |entry| match entry {
+        CatalogEntry::PutCustomType(stored)
+            if stored.database_id == database_id
+                && stored.tenant_id == tenant_id
+                && stored.name == name =>
+        {
+            Some(Some((**stored).clone()))
+        }
+        CatalogEntry::DeleteCustomType {
+            database_id: database,
+            tenant_id: tenant,
+            name: dropped,
+        } if *database == database_id && *tenant == tenant_id && dropped == name => Some(None),
+        _ => None,
+    })
+}
+
 /// Handle `DROP TYPE [IF EXISTS] <name>`.
 pub async fn drop_type(
     state: &SharedState,
@@ -159,10 +181,7 @@ pub async fn drop_type(
     let tenant_id = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    if !state
-        .custom_type_registry
-        .exists(database_id_u64, tenant_id, name)
-    {
+    if !visible_type(state, database_id_u64, tenant_id, name).is_some() {
         if if_exists {
             return Ok(status("DROP TYPE"));
         }
@@ -188,9 +207,12 @@ pub async fn drop_type(
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
 
-    state
-        .custom_type_registry
-        .unregister(database_id_u64, tenant_id, name);
+    // COMMIT unregisters a type dropped inside a transaction.
+    if !ddl_buffer::is_active() {
+        state
+            .custom_type_registry
+            .unregister(database_id_u64, tenant_id, name);
+    }
 
     Ok(status("DROP TYPE"))
 }
@@ -206,9 +228,7 @@ pub async fn alter_type_add_value(
     require_tenant_admin(identity, "alter custom types")?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    let mut stored = state
-        .custom_type_registry
-        .get(database_id.as_u64(), tenant_id, type_name)
+    let mut stored = visible_type(state, database_id.as_u64(), tenant_id, type_name)
         .ok_or_else(|| err("42704", &format!("type '{type_name}' does not exist")))?;
 
     let labels = match &mut stored.def {
@@ -301,11 +321,7 @@ async fn persist_new(state: &SharedState, stored: StoredCustomType) -> Result<()
     let entry = crate::control::catalog_entry::CatalogEntry::PutCustomType(Box::new(stored));
     let guard = CreateGuard::new("type", name.clone(), {
         let name = name.clone();
-        move |state| {
-            Ok(state
-                .custom_type_registry
-                .exists(database_id, tenant_id, &name))
-        }
+        move |state| Ok(visible_type(state, database_id, tenant_id, &name).is_some())
     });
     let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {

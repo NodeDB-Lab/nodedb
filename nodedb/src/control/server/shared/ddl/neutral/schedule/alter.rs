@@ -8,7 +8,10 @@
 //!
 //! Supports: ENABLE, DISABLE, SET CRON 'expr'.
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::visible_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 use crate::event::scheduler::cron::CronExpr;
 
@@ -36,10 +39,23 @@ pub async fn alter_schedule(
     let tenant_id = identity.tenant_id.as_u64();
 
     // Look up the schedule in the registry.
-    let mut def = state
-        .schedule_registry
-        .get(database_id, tenant_id, name)
-        .ok_or_else(|| DdlError::new("42704", format!("schedule \"{name}\" does not exist")))?;
+    let committed = state.schedule_registry.get(database_id, tenant_id, name);
+    let mut def = visible_in_block(committed, |entry| match entry {
+        CatalogEntry::PutSchedule(def)
+            if def.database_id == database_id && def.tenant_id == tenant_id && def.name == name =>
+        {
+            Some(Some((**def).clone()))
+        }
+        CatalogEntry::DeleteSchedule {
+            database_id: database,
+            tenant_id: tenant,
+            name: dropped,
+        } if database.as_u64() == database_id && *tenant == tenant_id && dropped == name => {
+            Some(None)
+        }
+        _ => None,
+    })
+    .ok_or_else(|| DdlError::new("42704", format!("schedule \"{name}\" does not exist")))?;
 
     match action {
         "ENABLE" => {
@@ -75,11 +91,13 @@ pub async fn alter_schedule(
     // the single-node fallback writes both the primary row and its
     // OWNERS row. The earlier direct `catalog.put_schedule(&def)`
     // call did neither — divergence on replicas, orphan on disk.
-    let entry = crate::control::catalog_entry::CatalogEntry::PutSchedule(Box::new(def.clone()));
+    let entry = CatalogEntry::PutSchedule(Box::new(def.clone()));
     super::super::super::catalog::propose_and_apply_async(state, &entry).await?;
 
-    // Update in-memory registry.
-    state.schedule_registry.update(def);
+    // COMMIT updates the registry for a change made inside a transaction.
+    if !ddl_buffer::is_active() {
+        state.schedule_registry.update(def);
+    }
 
     Ok(status("ALTER SCHEDULE"))
 }

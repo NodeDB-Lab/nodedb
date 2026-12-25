@@ -183,3 +183,48 @@ async fn a_block_never_writes_back_a_record_another_commit_changed() {
         assert_eq!(state.as_deref(), Some("40001"), "{first} then {second}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_builds_on_its_own_schema_changes() {
+    let server = TestServer::start().await;
+    for sql in [
+        "CREATE TYPE ob_type AS ENUM ('a')",
+        "CREATE SCHEDULE ob_sch CRON '0 3 * * *' AS BEGIN RETURN 1; END",
+        "BEGIN",
+        "ALTER TYPE ob_type ADD VALUE 'bb'",
+        "ALTER TYPE ob_type ADD VALUE 'cc'",
+        "DROP SCHEDULE ob_sch",
+    ] {
+        server
+            .exec(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    server
+        .exec("ALTER SCHEDULE ob_sch DISABLE")
+        .await
+        .expect_err("the block dropped the schedule");
+    server.exec("ROLLBACK").await.unwrap();
+
+    for sql in [
+        "BEGIN",
+        "ALTER TYPE ob_type ADD VALUE 'bb'",
+        "ALTER TYPE ob_type ADD VALUE 'cc'",
+        "COMMIT",
+        "BEGIN",
+        "DROP TYPE ob_type",
+        "ROLLBACK",
+    ] {
+        server
+            .exec(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let types = server.query_rows("SHOW TYPES").await.unwrap();
+    assert!(
+        types
+            .iter()
+            .any(|row| row[0] == "ob_type" && row[2] == "a, bb, cc"),
+        "{types:?}"
+    );
+}
