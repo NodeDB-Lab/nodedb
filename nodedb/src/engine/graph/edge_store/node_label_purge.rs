@@ -49,9 +49,7 @@ impl EdgeStore {
                     .map_err(|e| redb_err("remove node label version", e))?;
             }
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit label purge", e))?;
+        self.commit_txn(write_txn, "commit label purge")?;
         Ok(victims.len())
     }
 

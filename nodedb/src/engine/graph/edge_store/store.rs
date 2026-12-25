@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use nodedb_types::{DatabaseId, TenantId};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -109,6 +109,9 @@ pub struct EdgeStore {
     /// The newest WAL LSN a node-label version recorded when the store
     /// opened. Boot replay writes a label version only above it.
     pub(super) label_lsn_floor: u64,
+    /// The first commit error. It leaves unknown whether the write is stored,
+    /// so the core that owns the store stops. Any other error stored nothing.
+    commit_fault: OnceLock<String>,
 }
 
 impl EdgeStore {
@@ -169,7 +172,35 @@ impl EdgeStore {
         Ok(Self {
             db: Arc::new(db),
             label_lsn_floor,
+            commit_fault: OnceLock::new(),
         })
+    }
+
+    /// Commit `write_txn`. An error is kept for [`Self::commit_fault`].
+    pub(super) fn commit_txn(
+        &self,
+        write_txn: redb::WriteTransaction,
+        context: &str,
+    ) -> crate::Result<()> {
+        #[cfg(feature = "failpoints")]
+        let injected =
+            crate::fail_point::eval_fail(crate::fail_point::FailScope::Any, "edge_store::commit");
+        #[cfg(not(feature = "failpoints"))]
+        let injected: Option<String> = None;
+        let committed = match injected {
+            Some(detail) => Err(detail),
+            None => write_txn.commit().map_err(|e| e.to_string()),
+        };
+        committed.map_err(|detail| {
+            let error = redb_err(context, detail);
+            self.commit_fault.get_or_init(|| error.to_string());
+            error
+        })
+    }
+
+    /// The first commit whose outcome is unknown, when there is one.
+    pub fn commit_fault(&self) -> Option<&str> {
+        self.commit_fault.get().map(String::as_str)
     }
 
     /// The underlying redb database.
