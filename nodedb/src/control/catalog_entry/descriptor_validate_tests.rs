@@ -1,6 +1,6 @@
 use super::*;
 use crate::control::security::catalog::{
-    StoredCollection, StoredMaterializedView, StoredSequence, StoredSynonymGroup,
+    StoredCollection, StoredFunction, StoredMaterializedView, StoredSequence, StoredSynonymGroup,
 };
 use crate::control::security::credential::CredentialStore;
 use nodedb_types::DatabaseId;
@@ -745,5 +745,30 @@ fn validate_applies_first_clone() {
     assert!(matches!(
         validate(&clone_entry(source, DatabaseId::new(1025)), catalog),
         Ok(ValidationOutcome::Apply)
+    ));
+}
+
+/// The entry carries the module and the row does not. Only a changed hash is a
+/// different definition.
+#[test]
+fn a_replayed_wasm_function_is_already_applied() {
+    let (store, _tmp) = make_catalog();
+    let catalog = store.catalog();
+    let mut stored =
+        StoredFunction::wasm_for_test("f", Some("hash".into()), Some(b"\0asm".to_vec()));
+    stored.descriptor_version = 2;
+    catalog.put_function(&stored).expect("seed the row");
+
+    assert!(matches!(
+        validate(
+            &CatalogEntry::PutFunction(Box::new(stored.clone())),
+            catalog
+        ),
+        Ok(ValidationOutcome::AlreadyApplied)
+    ));
+    stored.wasm_hash = Some("other".into());
+    assert!(matches!(
+        validate(&CatalogEntry::PutFunction(Box::new(stored)), catalog),
+        Err(crate::Error::DescriptorVersionAnomaly { .. })
     ));
 }
