@@ -26,6 +26,7 @@
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::catalog_overlay::visible_in_block;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use crate::control::server::shared::session::ddl_buffer;
 use nodedb_types::DatabaseId;
@@ -170,6 +171,32 @@ fn visible_type(
     })
 }
 
+/// Whether `DROP TYPE` has a type to drop. `false` is the `IF EXISTS` skip. A
+/// type that a collection schema names is refused.
+fn droppable(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+    if_exists: bool,
+) -> Result<bool, DdlError> {
+    if visible_type(state, database_id.as_u64(), tenant_id, name).is_none() {
+        if if_exists {
+            return Ok(false);
+        }
+        return Err(err("42704", &format!("type '{name}' does not exist")));
+    }
+    let referencing = find_referencing_collections(state, database_id, tenant_id, name)?;
+    if !referencing.is_empty() {
+        let list = referencing.join(", ");
+        return Err(err(
+            "2BP01",
+            &format!("cannot drop type '{name}': it is referenced by collections: {list}"),
+        ));
+    }
+    Ok(true)
+}
+
 /// Handle `DROP TYPE [IF EXISTS] <name>`.
 pub async fn drop_type(
     state: &SharedState,
@@ -182,31 +209,33 @@ pub async fn drop_type(
     let tenant_id = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    if !visible_type(state, database_id_u64, tenant_id, name).is_some() {
-        if if_exists {
-            return Ok(status("DROP TYPE"));
+    if !droppable(state, database_id, tenant_id, name, if_exists)? {
+        return Ok(status("DROP TYPE"));
+    }
+
+    // The checks run again under the DDL preparation lock, so a collection
+    // that took the type since the check above refuses the drop.
+    let mut stopped: Option<Result<bool, DdlError>> = None;
+    propose_catalog_batch_async(state, |_catalog| {
+        match droppable(state, database_id, tenant_id, name, if_exists) {
+            Ok(true) => Ok(vec![CatalogEntry::DeleteCustomType {
+                database_id: database_id_u64,
+                tenant_id,
+                name: name.to_string(),
+            }]),
+            other => {
+                stopped = Some(other);
+                Ok(Vec::new())
+            }
         }
-        return Err(err("42704", &format!("type '{name}' does not exist")));
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    match stopped {
+        Some(Err(refusal)) => return Err(refusal),
+        Some(Ok(_)) => return Ok(status("DROP TYPE")),
+        None => {}
     }
-
-    // Drop-protection: reject if any collection schema references this type.
-    let referencing = find_referencing_collections(state, database_id, tenant_id, name)?;
-    if !referencing.is_empty() {
-        let list = referencing.join(", ");
-        return Err(err(
-            "2BP01",
-            &format!("cannot drop type '{name}': it is referenced by collections: {list}"),
-        ));
-    }
-
-    let entry = crate::control::catalog_entry::CatalogEntry::DeleteCustomType {
-        database_id: database_id_u64,
-        tenant_id,
-        name: name.to_string(),
-    };
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
 
     // COMMIT unregisters a type dropped inside a transaction.
     if !ddl_buffer::is_active() {

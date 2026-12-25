@@ -17,7 +17,7 @@ use nodedb_types::DatabaseId;
 
 use crate::control::security::catalog::StoredContinuousAggregate;
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
-use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
 use crate::control::state::SharedState;
 use crate::engine::timeseries::continuous_agg::ContinuousAggregateDef;
 
@@ -273,7 +273,8 @@ pub async fn create_continuous_aggregate(
     let guard = CreateGuard::new("continuous aggregate", def.name.clone(), {
         let name = def.name.clone();
         move |state| Ok(name_taken(state, database_id, tenant_id.as_u64(), &name)?.is_some())
-    });
+    })
+    .on_collection(ParentCollection::of(&source_coll));
     let created = propose_if_free(state, entry, guard).await?;
     if created == Created::Taken {
         // The name check ran again under the lock and found a holder.

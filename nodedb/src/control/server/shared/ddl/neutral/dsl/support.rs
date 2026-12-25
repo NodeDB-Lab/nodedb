@@ -3,6 +3,7 @@
 //! Shared error constructor for the protocol-neutral DSL handlers.
 
 use super::super::super::result::DdlError;
+use crate::control::server::shared::session::create_guard::ParentCollection;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
@@ -23,7 +24,7 @@ pub(crate) fn ensure_index_target_supported(
     tenant_id: TenantId,
     collection: &str,
     context: &str,
-) -> Result<(), DdlError> {
+) -> Result<ParentCollection, DdlError> {
     let catalog = state.credentials.catalog();
     if catalog
         .get_array_in_database(tenant_id, database_id, collection)
@@ -63,7 +64,7 @@ pub(crate) fn ensure_index_target_supported(
                 ),
             ))
         }
-        Some(_) => Ok(()),
+        Some(coll) => Ok(ParentCollection::of(&coll)),
     }
 }
 

@@ -408,6 +408,18 @@ pub async fn build_and_persist(
             }
         });
         let created = propose_all_if_free(state, entries, guard, || {
+            let types_now = resolve_custom_type_columns(
+                &expanded_columns,
+                state,
+                database_id.as_u64(),
+                tenant_id.as_u64(),
+            );
+            if types_now != resolved_columns {
+                return Err(err(
+                    "40001",
+                    format!("a type that '{name}' uses changed during the CREATE; retry it"),
+                ));
+            }
             refuse_taken_sequences(state, &sequences).map(|()| false)
         })
         .await?;

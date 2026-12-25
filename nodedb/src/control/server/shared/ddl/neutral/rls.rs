@@ -9,7 +9,7 @@
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
-use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -195,6 +195,7 @@ pub async fn create_rls_policy(
         crate::control::security::predicate::PolicyMode::Permissive
     };
 
+    let parent = ParentCollection::read(state, database_id, tenant_id, collection)?;
     let compiled = compile_rls_predicate(
         state,
         database_id,
@@ -220,7 +221,8 @@ pub async fn create_rls_policy(
                 state.rls.policy_exists(tenant_id, &collection, &policy),
             ))
         }
-    });
+    })
+    .on_collection(parent);
     if guard.taken(state)? {
         if if_not_exists {
             return Ok(status("CREATE RLS POLICY"));
