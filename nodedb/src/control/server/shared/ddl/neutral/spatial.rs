@@ -34,7 +34,7 @@ use super::super::result::{DdlError, DdlResult};
 use super::dsl::options::{
     ColumnMode, HeaderSpec, IndexStatement, NameMode, OptionSpec, closed_set, parse_index_statement,
 };
-use super::index_create::{IndexCreate, KindCheck, propose_new_index};
+use super::index_create::{IndexCreate, KindCheck, propose_new_index, unexpected_block};
 
 const CONTEXT: &str = "CREATE SPATIAL INDEX";
 const LEADING: &[&str] = &["CREATE", "SPATIAL", "INDEX"];
@@ -129,7 +129,7 @@ pub async fn create_spatial_index(
     {
         IndexCreate::Created => {}
         IndexCreate::NameTaken(taken) => return name_taken(&stmt, &index_name, &taken),
-        IndexCreate::Blocked => unreachable!("a spatial index has no check of its own"),
+        IndexCreate::Blocked => return Err(unexpected_block(CONTEXT, &index_name)),
     }
 
     state.audit_record(

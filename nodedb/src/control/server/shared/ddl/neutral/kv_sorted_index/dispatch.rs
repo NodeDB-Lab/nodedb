@@ -179,12 +179,10 @@ fn decode_rows(payload: &[u8]) -> Result<Vec<serde_json::Value>, DdlError> {
 /// Build the index's tree on the core that owns its collection's rows, and
 /// return a DDL tag response.
 ///
-/// A refused apply fails the statement. The caller writes the catalog registry
-/// record only after this returns, and that record is what every later read
-/// resolves the index through — reporting `CREATE SORTED INDEX` successful over
-/// an apply that did not happen files a record for an index that exists
-/// nowhere, and every read of it then answers from an index that was never
-/// built.
+/// The caller committed the catalog registry record first: a registration
+/// replaces the tree of its name, so only the create that holds the name can
+/// reach it. A refused apply fails the statement, and the caller removes the
+/// record, so no record names an index that exists nowhere.
 pub(crate) async fn register_in_engine(
     state: &SharedState,
     target: &SortedIndexTarget<'_>,

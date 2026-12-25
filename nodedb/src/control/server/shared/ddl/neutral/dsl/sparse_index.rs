@@ -11,7 +11,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::index_create::{IndexCreate, KindCheck, propose_new_index};
+use super::super::index_create::{IndexCreate, KindCheck, propose_new_index, unexpected_block};
 use super::options::{ColumnMode, HeaderSpec, IndexStatement, NameMode, parse_index_statement};
 use super::support::ddl_err;
 
@@ -101,7 +101,7 @@ pub async fn create_sparse_index(
     {
         IndexCreate::Created => {}
         IndexCreate::NameTaken(taken) => return name_taken(&stmt, &index_name, &taken),
-        IndexCreate::Blocked => unreachable!("a sparse index has no check of its own"),
+        IndexCreate::Blocked => return Err(unexpected_block(CONTEXT, &index_name)),
     }
 
     state.audit_record(

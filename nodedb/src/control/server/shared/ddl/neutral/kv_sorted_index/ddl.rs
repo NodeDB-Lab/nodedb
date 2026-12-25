@@ -10,21 +10,25 @@
 
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::{IndexKind, StoredIndexRecord};
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::ddl::owner::owner_delete_entry;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::DeferredDdlEffect;
+use crate::control::server::shared::session::deadline;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
 
 use super::super::super::index_registry::{
-    IndexRegistration, index_name_holder, index_record_entry, propose_delete_index_record,
+    IndexRegistration, index_name_holder, index_record_delete_entry, index_record_entry,
+    propose_delete_index_record,
 };
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::index_create::{IndexCreate, KindCheck, propose_new_index};
+use super::super::index_create::{IndexCreate, KindCheck, propose_new_index, unexpected_block};
 use super::super::refuse_gate::RefusingReadGate;
 use super::dispatch::{SortedIndexTarget, drop_in_engine, register_in_engine};
 use super::gate::owning_collection;
@@ -161,41 +165,11 @@ pub async fn create_sorted_index(
         window_end_ms: window.end_ms,
     });
 
-    // Inside an explicit transaction the records are buffered first and the
+    // The records come first and the tree is built once they hold the name: a
+    // registration replaces the tree of that name, so a create that loses the
+    // name must never reach the engine. Inside an explicit transaction the
     // tree is built at COMMIT, so a ROLLBACK leaves no tree behind.
     let in_transaction = ddl_buffer::is_active();
-
-    // Routed by the collection, not by the index name: the backfill this plan
-    // performs reads the collection's rows out of the `KvEngine` of whichever
-    // core executes it, and every later write that must keep the tree current
-    // lands on the collection's own core. Registering anywhere else builds an
-    // empty tree that no write ever updates.
-    let response = if in_transaction {
-        vec![DdlResult::Status {
-            command: "CREATE SORTED INDEX".to_string(),
-            rows_affected: None,
-        }]
-    } else {
-        // The engine builds the tree before the catalog entry, so the catalog
-        // chokepoint comes too late to refuse the build.
-        super::super::audit_intent::record_action_intent(
-            state,
-            identity,
-            Some(tenant_id),
-            &format!("CREATE SORTED INDEX {index_name} ON {collection}"),
-        )?;
-        register_in_engine(
-            state,
-            &SortedIndexTarget {
-                tenant_id,
-                database_id,
-                collection: &collection,
-            },
-            plan.clone(),
-            "CREATE SORTED INDEX",
-        )
-        .await?
-    };
 
     // Identity record and ownership: what resolves the index's owning
     // collection on every later read, what SHOW INDEXES lists, what DROP INDEX
@@ -230,10 +204,15 @@ pub async fn create_sorted_index(
             }
             return Err(name_taken(&index_name, &taken));
         }
-        IndexCreate::Blocked => unreachable!("a sorted index has no check of its own"),
+        IndexCreate::Blocked => return Err(unexpected_block("CREATE SORTED INDEX", &index_name)),
     }
 
-    if in_transaction {
+    // Routed by the collection, not by the index name: the backfill this plan
+    // performs reads the collection's rows out of the `KvEngine` of whichever
+    // core executes it, and every later write that must keep the tree current
+    // lands on the collection's own core. Registering anywhere else builds an
+    // empty tree that no write ever updates.
+    let response = if in_transaction {
         let deferred = ddl_buffer::defer_effect(DeferredDdlEffect::SortedIndexRegister {
             tenant_id,
             database_id,
@@ -246,7 +225,24 @@ pub async fn create_sorted_index(
                  index build on",
             ));
         }
-    }
+        vec![DdlResult::Status {
+            command: "CREATE SORTED INDEX".to_string(),
+            rows_affected: None,
+        }]
+    } else {
+        let target = SortedIndexTarget {
+            tenant_id,
+            database_id,
+            collection: &collection,
+        };
+        match register_in_engine(state, &target, plan, "CREATE SORTED INDEX").await {
+            Ok(response) => response,
+            Err(error) => {
+                remove_unbuilt_records(state, &registration).await;
+                return Err(error);
+            }
+        }
+    };
 
     state.audit_record(
         AuditEvent::AdminAction,
@@ -256,6 +252,54 @@ pub async fn create_sorted_index(
     );
 
     Ok(response)
+}
+
+/// Remove the records of an index whose tree the engine did not build, so the
+/// name is free for a retry. Only records that still describe this index go.
+async fn remove_unbuilt_records(state: &SharedState, registration: &IndexRegistration<'_>) {
+    // The build can fail on the statement's own deadline.
+    let _cleanup = deadline::enter_cleanup(state.tuning.network.default_deadline_secs);
+    let (database_id, tenant_id) = (registration.database_id, registration.tenant_id);
+    let removed = propose_catalog_batch_async(state, |catalog| {
+        let current = catalog.get_index_record(
+            database_id.as_u64(),
+            tenant_id.as_u64(),
+            registration.name,
+        )?;
+        let ours = current.is_some_and(|record| {
+            record.kind == registration.kind
+                && record.collection == registration.collection
+                && record.fields == registration.fields
+        });
+        if !ours {
+            return Ok(Vec::new());
+        }
+        Ok(vec![
+            index_record_delete_entry(
+                database_id,
+                tenant_id,
+                registration.name,
+                registration.collection,
+                registration.kind,
+            ),
+            owner_delete_entry(
+                registration.kind.owner_object_type(),
+                database_id.as_u64(),
+                tenant_id,
+                registration.name,
+            ),
+        ])
+    })
+    .await;
+    if let Err(error) = removed {
+        tracing::warn!(
+            index = registration.name,
+            collection = registration.collection,
+            %error,
+            "CREATE SORTED INDEX: the engine built no tree and the index records remain; \
+             run DROP SORTED INDEX"
+        );
+    }
 }
 
 /// Handle `DROP SORTED INDEX name`
