@@ -9,7 +9,7 @@ use nodedb_types::StoredVectorIndexParams;
 
 /// Build the `SetParams` plan the boot seed and the CREATE handler both
 /// reproduce, so runtime and restart install identical parameters.
-pub(super) fn set_params_plan(entry: &StoredVectorIndexParams) -> PhysicalPlan {
+pub(crate) fn set_params_plan(entry: &StoredVectorIndexParams) -> PhysicalPlan {
     PhysicalPlan::Vector(VectorOp::SetParams {
         collection: nodedb_types::QualifiedCollection::new(
             DatabaseId::new(entry.database_id),
@@ -32,7 +32,7 @@ pub(super) fn set_params_plan(entry: &StoredVectorIndexParams) -> PhysicalPlan {
 /// from `SetParams`.
 ///
 /// `m0` is derived as `2 * m`, the ratio every other install path applies.
-pub(super) fn rebuild_plan(entry: &StoredVectorIndexParams) -> PhysicalPlan {
+pub(crate) fn rebuild_plan(entry: &StoredVectorIndexParams) -> PhysicalPlan {
     PhysicalPlan::Vector(VectorOp::Rebuild {
         collection: nodedb_types::QualifiedCollection::new(
             DatabaseId::new(entry.database_id),

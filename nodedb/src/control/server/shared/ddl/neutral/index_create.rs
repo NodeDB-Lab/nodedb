@@ -4,7 +4,6 @@
 //! owner, plus the entries the kind adds, checked for a taken name under the
 //! DDL preparation lock.
 
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -15,11 +14,10 @@ use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::result::DdlError;
-use super::create_propose::{Created, propose_all_if_free_after};
+use super::create_propose::{Created, propose_all_if_free};
 
 type OnceCheck<'a> = Box<dyn FnOnce() -> Result<bool, DdlError> + Send + 'a>;
 type RepeatCheck = Box<dyn Fn(&SharedState) -> Result<bool, DdlError> + Send + Sync>;
-type EngineStep<'a> = Pin<Box<dyn Future<Output = Result<(), DdlError>> + Send + 'a>>;
 
 /// The check an index kind adds to the name check.
 pub(super) enum KindCheck<'a> {
@@ -28,10 +26,6 @@ pub(super) enum KindCheck<'a> {
     AtStatement(OnceCheck<'a>),
     /// Runs at the statement, and again at COMMIT inside a transaction.
     AlsoAtCommit(RepeatCheck),
-    /// The check, then the engine's own verdict under the preparation lock. A
-    /// create that lost its name never reaches the engine step. Autocommit
-    /// only: a transaction installs at COMMIT.
-    ThenInstall(RepeatCheck, EngineStep<'a>),
 }
 
 /// What [`propose_new_index`] did.
@@ -68,11 +62,10 @@ pub(super) async fn propose_new_index(
     check: KindCheck<'_>,
     command: &str,
 ) -> Result<IndexCreate, DdlError> {
-    let (at_statement, at_commit, install) = match check {
-        KindCheck::None => (None, None, None),
-        KindCheck::AtStatement(check) => (Some(check), None, None),
-        KindCheck::AlsoAtCommit(check) => (None, Some(check), None),
-        KindCheck::ThenInstall(check, install) => (None, Some(check), Some(install)),
+    let (at_statement, at_commit) = match check {
+        KindCheck::None => (None, None),
+        KindCheck::AtStatement(check) => (Some(check), None),
+        KindCheck::AlsoAtCommit(check) => (None, Some(check)),
     };
     let mut entries = extra;
     entries.push(record);
@@ -106,18 +99,9 @@ pub(super) async fn propose_new_index(
         ),
     )
     .on_collection(registration.parent.clone());
-    let created = propose_all_if_free_after(
-        state,
-        entries,
-        guard,
-        || at_statement.map_or(Ok(false), |check| check()),
-        async {
-            match install {
-                Some(install) => install.await,
-                None => Ok(()),
-            }
-        },
-    )
+    let created = propose_all_if_free(state, entries, guard, || {
+        at_statement.map_or(Ok(false), |check| check())
+    })
     .await?;
     if created != Created::Taken {
         return Ok(IndexCreate::Created);

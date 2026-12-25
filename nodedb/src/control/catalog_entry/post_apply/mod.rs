@@ -77,4 +77,5 @@ pub(crate) use async_dispatch::synonym_group::put_async as install_synonym_group
 pub(crate) use async_dispatch::vector::delete_async as remove_vector_index_params;
 pub(crate) use async_dispatch::vector::longest_core_wait as vector_install_longest_core_wait;
 pub(crate) use async_dispatch::vector::put_async as install_vector_index_params;
+pub(crate) use async_dispatch::{rebuild_plan, set_params_plan};
 pub use sync::apply_post_apply_side_effects_sync;
