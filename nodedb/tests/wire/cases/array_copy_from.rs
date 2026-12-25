@@ -80,7 +80,7 @@ async fn copy_in(server: &TestServer, sql: &str, data: String) -> Result<u64, Re
         .copy_in::<_, Bytes>(sql)
         .await
         .map_err(refusal)?;
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(data))
         .await
@@ -304,7 +304,7 @@ async fn copy_in_pieces(
         .copy_in::<_, Bytes>(sql)
         .await
         .map_err(refusal)?;
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     for part in data.as_bytes().chunks(piece) {
         sink.as_mut()
             .send(Bytes::copy_from_slice(part))

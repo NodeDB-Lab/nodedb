@@ -64,7 +64,7 @@ async fn push_restore(cluster: &TestCluster, envelope: Vec<u8>) -> Result<(), St
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({TENANT}) FROM STDIN"))
         .await
         .map_err(|e| db_detail(&e))?;
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(envelope))
         .await

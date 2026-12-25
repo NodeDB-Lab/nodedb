@@ -42,7 +42,7 @@ async fn push_restore(server: &TestServer, tenant: u64, bytes: Vec<u8>) {
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({tenant}) FROM STDIN"))
         .await
         .expect("copy_in: RESTORE TENANT");
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(bytes))
         .await

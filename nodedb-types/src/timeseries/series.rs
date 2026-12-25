@@ -177,6 +177,34 @@ pub struct ResolvedSeries {
     pub newly_registered: bool,
 }
 
+/// Persistent identity of a NodeDB-Lite database instance.
+///
+/// Generated as a CUID2 on first `open()`, stored in redb metadata.
+/// Scope = one database file. Not a device ID, user ID, or app ID.
+pub type LiteId = String;
+
+/// Battery state reported by the host application for battery-aware flushing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum BatteryState {
+    /// Battery level is sufficient (>50%) or device is on AC power.
+    Normal,
+    /// Battery is low (<20%) and not charging. Defer non-critical I/O.
+    Low,
+    /// Device is currently charging. Safe to flush.
+    Charging,
+    /// Battery state unknown (desktop, non-mobile). Treat as Normal.
+    #[default]
+    Unknown,
+}
+
+impl BatteryState {
+    /// Whether flushing should be deferred in battery-aware mode.
+    pub fn should_defer_flush(&self) -> bool {
+        matches!(self, Self::Low)
+    }
+}
+
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
@@ -287,33 +315,5 @@ mod catalog_tests {
         assert!(catalog.is_empty());
         assert!(!catalog.forget(id), "forgetting twice is not an error");
         assert_eq!(catalog.resolve(&key), id);
-    }
-}
-
-/// Persistent identity of a NodeDB-Lite database instance.
-///
-/// Generated as a CUID2 on first `open()`, stored in redb metadata.
-/// Scope = one database file. Not a device ID, user ID, or app ID.
-pub type LiteId = String;
-
-/// Battery state reported by the host application for battery-aware flushing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum BatteryState {
-    /// Battery level is sufficient (>50%) or device is on AC power.
-    Normal,
-    /// Battery is low (<20%) and not charging. Defer non-critical I/O.
-    Low,
-    /// Device is currently charging. Safe to flush.
-    Charging,
-    /// Battery state unknown (desktop, non-mobile). Treat as Normal.
-    #[default]
-    Unknown,
-}
-
-impl BatteryState {
-    /// Whether flushing should be deferred in battery-aware mode.
-    pub fn should_defer_flush(&self) -> bool {
-        matches!(self, Self::Low)
     }
 }

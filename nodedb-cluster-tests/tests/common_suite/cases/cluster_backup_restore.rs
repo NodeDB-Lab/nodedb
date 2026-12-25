@@ -45,7 +45,7 @@ async fn push_restore(
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({tenant}) FROM STDIN"))
         .await
         .map_err(|e| db_detail(&e))?;
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(bytes))
         .await
@@ -167,7 +167,7 @@ async fn three_node_dry_run_validates_envelope() {
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({TENANT}) FROM STDIN DRY RUN"))
         .await
         .expect("copy_in");
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut().send(Bytes::from(bytes)).await.expect("send");
     sink.as_mut().finish().await.expect("dry run finish");
 

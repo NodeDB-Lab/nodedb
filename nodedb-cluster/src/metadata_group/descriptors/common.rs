@@ -46,29 +46,6 @@ impl DescriptorId {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn database_id_participates_in_equality_hash_and_wire_format() {
-        let alpha = DescriptorId::new(7, 1, DescriptorKind::Collection, "orders");
-        let beta = DescriptorId::new(8, 1, DescriptorKind::Collection, "orders");
-
-        assert_ne!(alpha, beta);
-        let mut ids = HashSet::new();
-        ids.insert(alpha.clone());
-        ids.insert(beta.clone());
-        assert_eq!(ids.len(), 2);
-
-        let encoded = zerompk::to_msgpack_vec(&alpha).expect("encode descriptor id");
-        let decoded: DescriptorId = zerompk::from_msgpack(&encoded).expect("decode descriptor id");
-        assert_eq!(decoded, alpha);
-        assert_eq!(decoded.database_id, 7);
-    }
-}
-
 /// Discriminant for [`DescriptorId`] — one variant per schema object type.
 #[derive(
     Debug,
@@ -132,5 +109,28 @@ impl DescriptorHeader {
             modification_time,
             state: DescriptorState::Public,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn database_id_participates_in_equality_hash_and_wire_format() {
+        let alpha = DescriptorId::new(7, 1, DescriptorKind::Collection, "orders");
+        let beta = DescriptorId::new(8, 1, DescriptorKind::Collection, "orders");
+
+        assert_ne!(alpha, beta);
+        let mut ids = HashSet::new();
+        ids.insert(alpha.clone());
+        ids.insert(beta.clone());
+        assert_eq!(ids.len(), 2);
+
+        let encoded = zerompk::to_msgpack_vec(&alpha).expect("encode descriptor id");
+        let decoded: DescriptorId = zerompk::from_msgpack(&encoded).expect("decode descriptor id");
+        assert_eq!(decoded, alpha);
+        assert_eq!(decoded.database_id, 7);
     }
 }
