@@ -26,8 +26,10 @@
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::catalog_overlay::visible_in_block;
-use crate::control::metadata_proposer::propose_catalog_batch_async;
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
 use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
+use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::ddl_buffer;
 use nodedb_types::DatabaseId;
 
 use crate::control::server::response_shape::types::ColumnSpec;
@@ -215,7 +217,7 @@ pub async fn drop_type(
     // The checks run again under the DDL preparation lock, so a collection
     // that took the type since the check above refuses the drop.
     let mut stopped: Option<Result<bool, DdlError>> = None;
-    propose_catalog_batch_async(state, |_catalog| {
+    let batch = propose_catalog_batch_async(state, |_catalog| {
         match droppable(state, database_id, tenant_id, name, if_exists) {
             Ok(true) => Ok(vec![CatalogEntry::DeleteCustomType {
                 database_id: database_id_u64,
@@ -234,6 +236,19 @@ pub async fn drop_type(
         Some(Err(refusal)) => return Err(refusal),
         Some(Ok(_)) => return Ok(status("DROP TYPE")),
         None => {}
+    }
+    if matches!(batch.outcome, BatchOutcome::Buffered) {
+        // COMMIT looks again for a collection that took the type since.
+        let dropped = name.to_string();
+        let guard = CreateGuard::new("type", name, move |state| {
+            Ok(!find_referencing_collections(state, database_id, tenant_id, &dropped)?.is_empty())
+        })
+        .refusing_with(
+            "40001",
+            format!("another transaction gave a column the type '{name}'; retry the transaction"),
+        )
+        .observe_committed(state)?;
+        ddl_buffer::attach_create_guard(batch.entries.len(), guard);
     }
 
     Ok(status("DROP TYPE"))

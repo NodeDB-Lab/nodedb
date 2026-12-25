@@ -184,6 +184,50 @@ async fn a_block_never_writes_back_a_record_another_commit_changed() {
     }
 }
 
+/// The second block drops an object that the first one starts to depend on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_buffered_drop_sees_a_dependent_another_commit_created() {
+    let server = TestServer::start().await;
+    for sql in [
+        "CREATE COLLECTION dd_coll (id TEXT PRIMARY KEY, v INT) \
+         WITH (engine='document_strict')",
+        "CREATE COLLECTION dd_log (id TEXT PRIMARY KEY)",
+        "CREATE TYPE dd_type AS ENUM ('a')",
+    ] {
+        server
+            .exec(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (first, second) in [
+        (
+            "CREATE TRIGGER dd_trg AFTER INSERT ON dd_coll FOR EACH ROW \
+             BEGIN INSERT INTO dd_log (id) VALUES (NEW.id); END",
+            "DROP COLLECTION dd_coll",
+        ),
+        (
+            "CREATE COLLECTION dd_user (id TEXT PRIMARY KEY, t dd_type) \
+             WITH (engine='document_strict')",
+            "DROP TYPE dd_type",
+        ),
+    ] {
+        let state = second_commit(&server, first, second).await;
+        assert_eq!(state.as_deref(), Some("40001"), "{first} then {second}");
+    }
+    // A block that drops the dependent itself still commits.
+    for sql in [
+        "BEGIN",
+        "DROP TRIGGER dd_trg",
+        "DROP COLLECTION dd_coll",
+        "COMMIT",
+    ] {
+        server
+            .exec(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_builds_on_its_own_schema_changes() {
     let server = TestServer::start().await;
