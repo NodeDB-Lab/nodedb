@@ -17,6 +17,7 @@ use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
+use super::super::replace::{FunctionKind, FunctionName, check_create};
 use super::super::validate::validate_function_body;
 use super::deps::extract_dependencies;
 use super::parse::{ParsedCreateFunction, parse_create_function};
@@ -84,9 +85,18 @@ pub async fn create_function(
     let parsed = parse_create_function(sql)?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    if !parsed.or_replace && function_exists(state, database_id, tenant_id, &parsed.name)? {
-        return Err(function_taken(&parsed.name));
-    }
+    let catalog = state.credentials.catalog();
+
+    check_create(
+        catalog,
+        FunctionName {
+            database_id,
+            tenant_id,
+            name: &parsed.name,
+        },
+        FunctionKind::Sql,
+        parsed.or_replace,
+    )?;
 
     // Detect body kind and compile/validate accordingly.
     use crate::control::planner::procedural::ast::BodyKind;
@@ -154,8 +164,6 @@ pub async fn create_function(
     // Propose through the metadata raft group. Every node's applier
     // writes the function record to local redb and clears the
     // parsed block cache so subsequent calls re-parse the new body.
-    // (The WASM binary itself, if any, stays on the proposing node
-    // only until a future batch adds replicated WASM distribution.)
     // Ownership replicates through the parent `PutFunction`
     // post_apply on every node — `stored.owner` carries the creator
     // and `apply::function::put` installs the owner record, this node

@@ -7,6 +7,7 @@ pub mod alter;
 pub mod create;
 pub mod drop;
 pub mod parse;
+mod replace;
 pub mod show;
 pub mod validate;
 pub mod wasm_aggregate;
