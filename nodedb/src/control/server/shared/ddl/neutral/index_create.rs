@@ -104,7 +104,8 @@ pub(super) async fn propose_new_index(
             "index \"{}\" conflicts with an index another transaction committed",
             registration.name
         ),
-    );
+    )
+    .on_collection(registration.parent.clone());
     let created = propose_all_if_free_after(
         state,
         entries,

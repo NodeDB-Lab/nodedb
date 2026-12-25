@@ -16,6 +16,7 @@ use crate::control::security::catalog::{IndexKind, StoredIndexRecord};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::owner::owner_delete_entry;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
+use crate::control::server::shared::session::create_guard::ParentCollection;
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::DeferredDdlEffect;
 use crate::control::server::shared::session::deadline;
@@ -116,20 +117,20 @@ pub async fn create_sorted_index(
     let IndexTail { key_column, window } = parse_index_tail(tail, &sort_columns)?;
 
     let tenant_id = identity.tenant_id;
-    match state
+    let parent = match state
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id.as_u64(), &collection)
         .map_err(|e| DdlError::from_error(&e))?
     {
-        Some(c) if c.is_active => {}
+        Some(c) if c.is_active => ParentCollection::of(&c),
         _ => {
             return Err(ddl_err(
                 "42P01",
                 format!("collection '{collection}' not found"),
             ));
         }
-    }
+    };
 
     // The registry is keyed by name: a second index under a taken name
     // replaces the first one's record and leaves it undroppable.
@@ -182,6 +183,7 @@ pub async fn create_sorted_index(
         collection: &collection,
         fields,
         state: crate::control::security::catalog::IndexRecordState::Ready,
+        parent,
     };
     match propose_new_index(
         state,

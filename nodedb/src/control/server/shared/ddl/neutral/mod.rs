@@ -72,6 +72,8 @@ pub(crate) mod object_permission;
 pub mod observability;
 pub mod oidc;
 pub mod org_ddl;
+#[cfg(test)]
+mod parent_race_tests;
 pub mod period_lock;
 pub mod permission_tree;
 pub mod planning;

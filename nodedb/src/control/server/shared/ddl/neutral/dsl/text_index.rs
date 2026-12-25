@@ -114,7 +114,7 @@ async fn create_text_index(
     let collection = stmt.header.collection.clone();
     let tenant_id = identity.tenant_id;
 
-    super::support::ensure_index_target_supported(
+    let parent = super::support::ensure_index_target_supported(
         state,
         database_id,
         tenant_id,
@@ -185,6 +185,7 @@ async fn create_text_index(
         fields: stmt.header.columns.clone(),
         // `Ready` once every node rebuilt the collection's text below.
         state: IndexRecordState::Building,
+        parent,
     };
     let record = text_index_record_entry(&registration, analyzer_name.clone(), fuzzy_default);
     let catalog = state.credentials.catalog();
