@@ -130,8 +130,8 @@ pub async fn create_materialized_view(
     {
         let catalog = state.credentials.catalog();
         match catalog.get_collection(database_id, tenant_id.as_u64(), &source) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
+            Ok(Some(coll)) if coll.is_active => {}
+            Ok(_) => {
                 return Err(err(
                     "42P01",
                     format!("source collection '{source}' does not exist"),

@@ -187,8 +187,8 @@ pub async fn create_continuous_aggregate(
     let source_coll = {
         let catalog = state.credentials.catalog();
         let coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &def.source) {
-            Ok(Some(coll)) if coll.collection_type.is_timeseries() => coll,
-            Ok(Some(_)) => {
+            Ok(Some(coll)) if coll.is_active && coll.collection_type.is_timeseries() => coll,
+            Ok(Some(coll)) if coll.is_active => {
                 return Err(err(
                     "42809",
                     format!("'{}' is not a timeseries collection", def.source),

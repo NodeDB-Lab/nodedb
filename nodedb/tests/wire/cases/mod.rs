@@ -176,6 +176,7 @@ mod document_bitemporal_audit_deletes;
 mod document_edge_identity;
 mod document_id_alias;
 mod document_update_owner_takeover;
+mod drop_collection_continuous_aggregate;
 mod drop_collection_graph_532;
 mod drop_collection_sequence_scope;
 mod drop_collection_vector_meta_586;
