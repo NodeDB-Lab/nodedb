@@ -364,6 +364,11 @@ fn eval_single_truth_mask<'a>(
                 return Err(UnsupportedPredicate::new(f, "operator on a symbol column"));
             }
             let Some(dict) = sym_lookup(col_pos) else {
+                // A column of NULL cells alone has no dictionary. A stored
+                // symbol without one is a lost file, not an unknown value.
+                if known.iter().any(|word| *word != 0) {
+                    return Err(UnsupportedPredicate::new(f, "symbol dictionary not loaded"));
+                }
                 return Ok(TruthMask::all_unknown(row_count));
             };
             let sym_ids = col_data.as_symbols();
