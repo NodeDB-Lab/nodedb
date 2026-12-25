@@ -118,8 +118,9 @@ impl OrgStore {
         })
     }
 
-    /// Create a new organization.
-    pub fn create_org(&self, org_id: &str, name: &str, tenant_id: u64) -> crate::Result<()> {
+    /// Create a new organization. Returns `false`, and changes nothing, when
+    /// `org_id` already names one.
+    pub fn create_org(&self, org_id: &str, name: &str, tenant_id: u64) -> crate::Result<bool> {
         let now = now_secs();
         let record = OrgRecord {
             org_id: org_id.into(),
@@ -133,14 +134,18 @@ impl OrgStore {
             quota_max_members: 0,
         };
 
+        // The check, the row and the map entry share one lock, so two creates
+        // of one id never both pass.
+        let mut orgs = self.orgs.write().unwrap_or_else(|p| p.into_inner());
+        if orgs.contains_key(org_id) {
+            return Ok(false);
+        }
         if let Some(ref catalog) = self.catalog {
             catalog.put_org(&record.to_stored())?;
         }
-
-        let mut orgs = self.orgs.write().unwrap_or_else(|p| p.into_inner());
         orgs.insert(org_id.into(), record);
         info!(org_id = %org_id, name = %name, "org created");
-        Ok(())
+        Ok(true)
     }
 
     /// Get an organization by ID.
@@ -279,8 +284,9 @@ impl OrgStore {
         if self.get(org_id).is_some() {
             return Ok(());
         }
-        self.create_org(org_id, org_id, tenant_id)?;
-        info!(org_id = %org_id, "JIT org created");
+        if self.create_org(org_id, org_id, tenant_id)? {
+            info!(org_id = %org_id, "JIT org created");
+        }
         Ok(())
     }
 
