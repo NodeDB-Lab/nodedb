@@ -22,6 +22,7 @@ use sonic_rs;
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::pgwire::types::error_to_sqlstate;
+use crate::control::server::shared::session::statement_notice;
 use crate::control::server::shared::write_admission::{check_mirror_writable, check_wal_writable};
 use crate::control::state::SharedState;
 use crate::control::wal_replication::propose::propose_replicated_entry;
@@ -32,6 +33,7 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::super::trigger::engine_support::check_conversion_keeps_triggers;
 use super::column_defs::parse_convert_sql;
 use super::fields::converted_fields;
+use super::finish::finish_conversion;
 use super::source_key::{bind_source_key, source_key};
 use super::support::err;
 use super::typeguard_columns::{carry_guard_clauses, typeguards_to_column_defs};
@@ -292,44 +294,22 @@ pub async fn convert_collection(
         Vec::new()
     };
 
-    // A strict or KV schema subsumes type checking: carry each guard's CHECK
-    // onto a CHECK constraint, then drop the guards. Their DEFAULT / VALUE
-    // already reached the converted columns.
-    if matches!(target_type.as_str(), "document_strict" | "kv") && !coll.type_guards.is_empty() {
-        for guard in &coll.type_guards {
-            if let Some(ref check_expr) = guard.check_expr {
-                // Avoid duplicate names.
-                let name = format!("_guard_{}", guard.field);
-                if !coll.check_constraints.iter().any(|c| c.name == name) {
-                    coll.check_constraints.push(
-                        crate::control::security::catalog::types::CheckConstraintDef {
-                            name,
-                            check_sql: check_expr.clone(),
-                            has_subquery: false,
-                        },
-                    );
-                }
-            }
-        }
-        coll.type_guards.clear();
-    }
-
-    // The converted record and its data conversion follow from the record read
-    // above. A record changed since then refuses the statement.
+    // The rows hold the target encoding on every replica by now, so the record
+    // always takes the converted type. A refusal here leaves rows that a retry
+    // with other columns cannot convert.
+    let mut changed = Vec::new();
     let (outcome, converted_row) = rewrite_collection(state, &seen, |row| {
-        if row.descriptor_version != seen.descriptor_version {
-            return Err(err(
-                "40001",
-                format!(
-                    "collection '{}' changed during CONVERT; retry the statement",
-                    seen.name
-                ),
-            ));
-        }
-        *row = coll;
+        changed = finish_conversion(row, &seen, coll);
         Ok(Vec::new())
     })
     .await?;
+    if !changed.is_empty() {
+        statement_notice::raise(format!(
+            "collection '{collection}' changed during CONVERT ({}); it takes the columns the \
+             conversion started with",
+            changed.join(", ")
+        ));
+    }
 
     // Refresh this node's Data Plane `doc_configs` entry to the NEW storage
     // mode. Without this, every later read of the collection resolves its
