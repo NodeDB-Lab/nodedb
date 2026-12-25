@@ -72,7 +72,7 @@ pub async fn try_push_restore(
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({tenant}) FROM STDIN"))
         .await
         .map_err(|e| db_detail(&e))?;
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(envelope))
         .await

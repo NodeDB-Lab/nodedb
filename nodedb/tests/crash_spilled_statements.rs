@@ -413,7 +413,7 @@ async fn atomic_array_copy_survives_kill_9_while_interrupted_copy_rolls_back() {
         .copy_in::<_, Bytes>("COPY arr_committed FROM STDIN WITH (FORMAT csv)")
         .await
         .expect("open committed COPY");
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     for part in data.as_bytes().chunks(512 * 1024) {
         sink.as_mut()
             .send(Bytes::copy_from_slice(part))

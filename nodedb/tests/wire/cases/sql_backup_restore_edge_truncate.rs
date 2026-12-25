@@ -32,7 +32,7 @@ async fn force_restore(
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({tenant}) FROM STDIN FORCE"))
         .await
         .map_err(|e| format!("copy_in: {e:?}"))?;
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(envelope))
         .await

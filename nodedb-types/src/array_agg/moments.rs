@@ -52,7 +52,7 @@ impl Moments {
 
     /// The population variance `m2 / n`, or `None` with no value.
     pub fn var_pop(&self) -> Option<f64> {
-        (self.count > 0).then(|| self.m2 / self.count as f64)
+        (self.count > 0).then_some(self.m2 / self.count as f64)
     }
 
     /// The sample variance `m2 / (n - 1)`, or `None` with fewer than two

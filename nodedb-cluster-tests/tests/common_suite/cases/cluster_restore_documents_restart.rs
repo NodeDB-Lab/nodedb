@@ -68,7 +68,7 @@ pub(super) async fn push_restore(client: &tokio_postgres::Client, envelope: Vec<
         .copy_in::<_, Bytes>(&format!("COPY tenant_restore({TENANT}) FROM STDIN"))
         .await
         .unwrap_or_else(|e| panic!("copy_in: {}", db_detail(&e)));
-    let mut sink = Box::pin(sink);
+    let mut sink = std::pin::pin!(sink);
     sink.as_mut()
         .send(Bytes::from(envelope))
         .await
