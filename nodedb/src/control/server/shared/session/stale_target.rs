@@ -108,9 +108,10 @@ pub fn committed_target(
         }
         _ => return committed_before_image(entry, catalog),
     };
-    Ok(prior
+    prior
         .map(|prior| catalog_entry::encode(&prior))
-        .transpose()?)
+        .transpose()
+        .map_err(Into::into)
 }
 
 fn user(catalog: &SystemCatalog, username: &str) -> crate::Result<Option<CatalogEntry>> {
