@@ -195,7 +195,7 @@ fn status_from_claims(claims: &JwtClaims) -> Option<AuthStatus> {
 
 /// Sync changed claims from a JWT to an existing auth user record.
 fn sync_claims(store: &AuthUserStore, user_id: &str, claims: &JwtClaims) -> crate::Result<()> {
-    let Some(mut user) = store.get(user_id) else {
+    let Some(user) = store.get(user_id) else {
         return Ok(());
     };
 
@@ -206,19 +206,20 @@ fn sync_claims(store: &AuthUserStore, user_id: &str, claims: &JwtClaims) -> crat
 
     debug!(user_id = %user_id, "syncing JWT claims");
 
-    // Update email if changed.
-    if let Some(email) = claims.extra.get("email").and_then(|v| v.as_str()) {
-        user.email = email.to_string();
-    }
+    store.update_with(user_id, |user| {
+        // Update email if changed.
+        if let Some(email) = claims.extra.get("email").and_then(|v| v.as_str()) {
+            user.email = email.to_string();
+        }
 
-    // Update status from claim if present (fail closed on unknown/non-string).
-    if let Some(s) = status_from_claims(claims) {
-        user.status = s;
-        user.is_active = s.is_active_for_session();
-    }
+        // Update status from claim if present (fail closed on unknown/non-string).
+        if let Some(s) = status_from_claims(claims) {
+            user.status = s;
+            user.is_active = s.is_active_for_session();
+        }
 
-    user.synced_claims = new_claims;
-    store.upsert(user)?;
+        user.synced_claims = new_claims;
+    })?;
     Ok(())
 }
 
