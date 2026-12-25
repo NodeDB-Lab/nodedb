@@ -180,8 +180,8 @@ pub enum TextOp {
         /// Boolean combination of the text leg's query terms.
         mode: QueryMode,
         fuzzy: bool,
-        /// Weight for vector results in RRF (0.0–1.0). Default: 0.5.
-        vector_weight: f32,
+        /// Per-source RRF k constants: `(vector_k, text_k)`. Default: `(60.0, 60.0)`.
+        rrf_k: (f64, f64),
         filter_bitmap: Option<SurrogateBitmap>,
         /// RLS post-fusion filters.
         rls_filters: Vec<u8>,

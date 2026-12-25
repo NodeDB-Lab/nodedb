@@ -104,7 +104,25 @@ pub(crate) async fn build_hybrid_search(
             detail: "missing 'query_text'".to_string(),
         })?;
     let top_k = fields.top_k.unwrap_or(10) as usize;
-    let vector_weight = fields.vector_weight.unwrap_or(0.5) as f32;
+    let raw_weight = fields.vector_weight.unwrap_or(0.5);
+    let weight = if raw_weight <= 0.0 || raw_weight >= 1.0 {
+        0.5
+    } else {
+        raw_weight
+    };
+    let base_k = 60.0_f64;
+    let k_vector = if weight > 0.01 {
+        base_k / weight
+    } else {
+        base_k * 100.0
+    };
+    let text_weight = 1.0 - weight;
+    let k_text = if text_weight > 0.01 {
+        base_k / text_weight
+    } else {
+        base_k * 100.0
+    };
+    let rrf_k = (k_vector, k_text);
     let ef_search = fields.ef_search.unwrap_or(0) as usize;
     let params = search_params(fields);
     check_text_read(ctx, collection, None)?;
@@ -123,7 +141,7 @@ pub(crate) async fn build_hybrid_search(
         ef_search,
         mode: params.mode,
         fuzzy: params.fuzzy,
-        vector_weight,
+        rrf_k,
         filter_bitmap: None,
         rls_filters: Vec::new(),
         // Native-protocol path: the wire schema does not carry a

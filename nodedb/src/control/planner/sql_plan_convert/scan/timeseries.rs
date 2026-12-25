@@ -169,15 +169,17 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_timeseries_ingest(
     let collection_key = nodedb_types::CollectionKey::from_bare(ctx.database_id, collection);
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
     super::super::dml::check_not_null_rows(ctx, collection, rows)?;
+    let gen_specs = super::super::dml::generated_specs_for(ctx, collection)?;
     let vshard = collection_key.vshard();
     let mut payload = Vec::with_capacity(rows.len() * 128);
     write_msgpack_array_header(&mut payload, rows.len());
     let mut surrogates: Vec<nodedb_types::Surrogate> = Vec::with_capacity(rows.len());
     for row in rows {
+        let row = super::super::dml::materialize_generated_row(collection, &gen_specs, row)?;
         // A declared `TIMESTAMP` / `TIMESTAMPTZ` value travels as the typed
         // instant ext: the ingest decoder takes it on the same arm a restore
         // reissue's typed cell takes, so both spellings converge there.
-        let row_bytes = row_to_msgpack_with(row, InstantForm::Ext)?;
+        let row_bytes = row_to_msgpack_with(&row, InstantForm::Ext)?;
         payload.extend_from_slice(&row_bytes);
         // A timeseries row's natural identity is its (timestamp, tag-set)
         // tuple, which is not a cross-engine surrogate and carries no PK

@@ -218,7 +218,7 @@ pub struct HybridSearchVisitArgs<'a> {
     pub filters: &'a [Filter],
     pub top_k: usize,
     pub ef_search: usize,
-    pub vector_weight: f32,
+    pub rrf_k: (f64, f64),
     pub mode: nodedb_types::text_search::QueryMode,
     pub fuzzy: bool,
     pub score_alias: Option<&'a str>,

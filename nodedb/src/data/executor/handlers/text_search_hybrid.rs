@@ -14,9 +14,6 @@ use crate::data::executor::handlers::text_rows::{TextRowGate, combine_eligible};
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
 
-/// Default hybrid search weight: 0.5 = equal vector + text.
-const DEFAULT_VECTOR_WEIGHT: f32 = 0.5;
-
 /// Parameters for [`CoreLoop::execute_hybrid_search`].
 pub(in crate::data::executor) struct HybridSearchParams<'a> {
     pub tid: u64,
@@ -36,7 +33,8 @@ pub(in crate::data::executor) struct HybridSearchParams<'a> {
     /// Boolean combination of the text leg's query terms.
     pub mode: nodedb_types::text_search::QueryMode,
     pub fuzzy: bool,
-    pub vector_weight: f32,
+    /// Per-source RRF k constants: `(vector_k, text_k)`.
+    pub rrf_k: (f64, f64),
     pub filter_bitmap: Option<&'a nodedb_types::SurrogateBitmap>,
     pub rls_filters: &'a [u8],
     pub score_alias: Option<&'a str>,
@@ -66,7 +64,7 @@ impl CoreLoop {
             ef_search,
             mode,
             fuzzy,
-            vector_weight,
+            rrf_k,
             filter_bitmap,
             rls_filters,
             score_alias,
@@ -83,7 +81,8 @@ impl CoreLoop {
             %collection,
             %query_text,
             top_k,
-            vector_weight,
+            k_vector = rrf_k.0,
+            k_text = rrf_k.1,
             "hybrid search"
         );
 
@@ -92,13 +91,6 @@ impl CoreLoop {
             Ok(g) => g,
             Err(resp) => return resp,
         };
-
-        let weight = if vector_weight <= 0.0 || vector_weight >= 1.0 {
-            DEFAULT_VECTOR_WEIGHT
-        } else {
-            vector_weight
-        };
-        let text_weight = 1.0 - weight;
 
         // Fetch more candidates than top_k from each engine so RRF has
         // enough material to fuse. 3x is a good balance.
@@ -175,17 +167,7 @@ impl CoreLoop {
         use super::hybrid_key::HybridFusionKey;
         use crate::query::fusion::{RankedResult, reciprocal_rank_fusion_weighted};
 
-        let base_k = 60.0_f64;
-        let k_vector = if weight > 0.01 {
-            base_k / weight as f64
-        } else {
-            base_k * 100.0
-        };
-        let k_text = if text_weight > 0.01 {
-            base_k / text_weight as f64
-        } else {
-            base_k * 100.0
-        };
+        let (k_vector, k_text) = rrf_k;
 
         // Both legs key on `HybridFusionKey` so they fuse on one key space.
         // A headless vector row (no surrogate binding) is `Headless` and

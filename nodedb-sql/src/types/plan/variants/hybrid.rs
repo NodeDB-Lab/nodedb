@@ -23,7 +23,8 @@ pub struct HybridSearchPlan {
     pub filters: Vec<Filter>,
     pub top_k: usize,
     pub ef_search: usize,
-    pub vector_weight: f32,
+    /// Per-source RRF k constants: (vector_k, text_k).
+    pub rrf_k: (f64, f64),
     /// `mode => 'and' | 'or'` of the `bm25_score` leg.
     pub mode: QueryMode,
     /// `fuzzy => true | false` of the `bm25_score` leg.

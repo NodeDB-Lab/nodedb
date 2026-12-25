@@ -44,7 +44,7 @@ pub(crate) struct HybridBaseCall {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum HybridMode {
     Two {
-        vector_weight: f32,
+        rrf_k: (f64, f64),
     },
     Triple {
         graph_seed_id: String,
@@ -170,9 +170,7 @@ impl ScoreSource {
                     mode: s.mode,
                     fuzzy: s.fuzzy,
                 },
-                HybridMode::Two {
-                    vector_weight: s.vector_weight,
-                },
+                HybridMode::Two { rrf_k: s.rrf_k },
                 &s.score_alias,
             )),
             SqlPlan::HybridSearchTriple(s) => Some(to_hybrid_call(
@@ -325,9 +323,13 @@ fn call_from_sql(
             let [col, SqlExpr::Literal(SqlValue::String(lit))] = args.as_slice() else {
                 return None;
             };
+            let field = match col {
+                SqlExpr::Column { name, .. } => name.clone(),
+                _ => return None,
+            };
             let parsed = nodedb_types::SparseVector::parse_literal(lit).ok()?;
             Some(SelectSearchCall::Sparse {
-                field: sql_column_name(col)?,
+                field,
                 query_entries: parsed.entries().to_vec(),
             })
         }
@@ -422,9 +424,7 @@ fn hybrid_from_sql(args: &[SqlExpr], functions: &FunctionRegistry) -> Option<Sel
         let (k1, k2) = (rrf_k(rest.first())?, rrf_k(rest.get(1))?);
         Some(SelectSearchCall::Hybrid(
             base,
-            HybridMode::Two {
-                vector_weight: k2 as f32 / (k1 as f32 + k2 as f32),
-            },
+            HybridMode::Two { rrf_k: (k1, k2) },
         ))
     } else {
         None
@@ -642,7 +642,7 @@ mod tests {
             filters: Vec::new(),
             top_k: 5,
             ef_search: 10,
-            vector_weight: 0.5,
+            rrf_k: (60.0, 60.0),
             mode: QueryMode::Or,
             fuzzy: false,
             score_alias: Some("s".into()),
