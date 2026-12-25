@@ -59,3 +59,19 @@ async fn concurrent_create_tenant_same_name_serializes_without_wasting_ids() {
 
     cluster.shutdown().await;
 }
+
+#[test]
+fn an_unknown_word_in_create_tenant_is_refused() {
+    let options = parse_tenant_options(&["ID", "5", "WITH", "ADMIN", "bob", ";"]);
+    let Ok(options) = options else {
+        panic!("both clauses are known");
+    };
+    assert_eq!(options.explicit_id, Some(5));
+    assert_eq!(options.admin_override, Some("bob"));
+    for rest in [&["IDD", "5"][..], &["WITH", "ADMN", "bob"][..], &["ID"][..]] {
+        let Err(error) = parse_tenant_options(rest) else {
+            panic!("{rest:?} holds an unknown word");
+        };
+        assert_eq!(error.sqlstate, "42601");
+    }
+}

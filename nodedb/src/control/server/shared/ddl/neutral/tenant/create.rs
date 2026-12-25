@@ -48,8 +48,16 @@ fn parse_tenant_options<'a>(rest: &[&'a str]) -> Result<TenantOptions<'a>, DdlEr
         {
             admin_override = Some(rest[i + 2]);
             i += 3;
-        } else {
+        } else if rest[i] == ";" {
             i += 1;
+        } else {
+            return Err(ddl_err(
+                "42601",
+                format!(
+                    "unexpected '{}' in CREATE TENANT: expected ID <id> or WITH ADMIN <user>",
+                    rest[i]
+                ),
+            ));
         }
     }
     Ok(TenantOptions {
