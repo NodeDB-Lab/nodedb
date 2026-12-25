@@ -127,7 +127,7 @@ pub struct StoredFunction {
     /// WASM bytes carried only in a replicated `PutFunction` proposal.
     /// Catalog persistence clears this field after the content-addressed blob
     /// has been installed locally by the entry applier.
-    pub wasm_module: Option<Vec<u8>>,
+    pub wasm_module: Option<nodedb_types::WireBytes>,
     /// Complete dependency list carried with every replicated function
     /// definition.
     pub dependencies: Vec<Dependency>,
@@ -141,4 +141,35 @@ pub struct StoredFunction {
     pub descriptor_version: u64,
     /// HLC stamped by the metadata applier at commit time.
     pub modification_hlc: nodedb_types::Hlc,
+}
+
+#[cfg(test)]
+impl StoredFunction {
+    /// A scalar WASM function `name(x INT) RETURNS INT` of tenant 1.
+    pub(crate) fn wasm_for_test(name: &str, hash: Option<String>, module: Option<Vec<u8>>) -> Self {
+        Self {
+            tenant_id: 1,
+            database_id: DatabaseId::DEFAULT,
+            name: name.into(),
+            parameters: vec![FunctionParam {
+                name: "x".into(),
+                data_type: "INT".into(),
+            }],
+            return_type: "INT".into(),
+            body_sql: String::new(),
+            compiled_body_sql: None,
+            volatility: FunctionVolatility::Volatile,
+            security: FunctionSecurity::Invoker,
+            language: FunctionLanguage::Wasm,
+            wasm_hash: hash,
+            wasm_module: module.map(Into::into),
+            dependencies: vec![],
+            wasm_fuel: 1_000_000,
+            wasm_memory: 16 * 1024 * 1024,
+            owner: "admin".into(),
+            created_at: 0,
+            descriptor_version: 0,
+            modification_hlc: nodedb_types::Hlc::ZERO,
+        }
+    }
 }

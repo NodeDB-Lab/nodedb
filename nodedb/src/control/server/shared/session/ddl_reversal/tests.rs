@@ -3,7 +3,8 @@
 use super::{committed_before_image, reverse_create};
 use crate::control::catalog_entry::{self, CatalogEntry};
 use crate::control::security::catalog::{
-    IndexKind, IndexRecordState, StoredCollection, StoredIndexRecord, StoredOwner, SystemCatalog,
+    IndexKind, IndexRecordState, StoredCollection, StoredFunction, StoredIndexRecord, StoredOwner,
+    SystemCatalog,
 };
 use crate::engine::timeseries::retention_policy::RetentionPolicyDef;
 use crate::types::DatabaseId;
@@ -128,4 +129,37 @@ fn reverse_create_handles_owner_and_retention_policy() {
         CatalogEntry::DeleteRetentionPolicy { name, collection, .. }
             if name == "rp_orders" && collection == "orders"
     ));
+}
+
+/// A dropped function's module leaves with its last reference, so the image
+/// restores both.
+#[test]
+fn a_dropped_wasm_function_comes_back_with_its_module() {
+    use crate::control::catalog_entry::apply::function;
+    use crate::control::planner::wasm::store::{load_wasm_binary, validate_wasm_binary};
+
+    let (catalog, _dir) = test_catalog();
+    let module = b"\0asmreversal".to_vec();
+    let hash = validate_wasm_binary(&module, 1024).expect("hash");
+    let stored = StoredFunction::wasm_for_test("f", Some(hash.clone()), Some(module.clone()));
+    function::put(&stored, &catalog).expect("create");
+
+    let drop = CatalogEntry::DeleteFunction {
+        database_id: DatabaseId::DEFAULT,
+        tenant_id: 1,
+        name: "f".into(),
+        target_descriptor_version: 0,
+        target_hlc: nodedb_types::Hlc::ZERO,
+    };
+    let image = committed_before_image(&drop, &catalog)
+        .expect("capture")
+        .expect("a committed row");
+    function::delete(DatabaseId::DEFAULT, 1, "f", &catalog).expect("drop");
+    assert!(load_wasm_binary(&catalog, &hash).is_err());
+
+    let CatalogEntry::PutFunction(prior) = catalog_entry::decode(&image).expect("decode") else {
+        panic!("the image of a function is a function");
+    };
+    function::put(&prior, &catalog).expect("restore");
+    assert_eq!(load_wasm_binary(&catalog, &hash).expect("module"), module);
 }

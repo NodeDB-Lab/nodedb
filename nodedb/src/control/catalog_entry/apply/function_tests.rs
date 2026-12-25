@@ -1,6 +1,5 @@
 use super::*;
 use crate::control::planner::wasm::store::{load_wasm_binary, validate_wasm_binary};
-use crate::control::security::catalog::{FunctionParam, FunctionSecurity, FunctionVolatility};
 
 fn catalog() -> SystemCatalog {
     let dir = tempfile::tempdir().unwrap();
@@ -11,30 +10,7 @@ fn wasm_function(name: &str, bytes: Option<Vec<u8>>) -> StoredFunction {
     let hash = bytes
         .as_deref()
         .map(|module| validate_wasm_binary(module, WasmConfig::default().max_binary_size).unwrap());
-    StoredFunction {
-        tenant_id: 1,
-        database_id: nodedb_types::DatabaseId::DEFAULT,
-        name: name.into(),
-        parameters: vec![FunctionParam {
-            name: "x".into(),
-            data_type: "INT".into(),
-        }],
-        return_type: "INT".into(),
-        body_sql: String::new(),
-        compiled_body_sql: None,
-        volatility: FunctionVolatility::Volatile,
-        security: FunctionSecurity::Invoker,
-        language: FunctionLanguage::Wasm,
-        wasm_hash: hash,
-        wasm_module: bytes,
-        dependencies: vec![],
-        wasm_fuel: 1_000_000,
-        wasm_memory: 16 * 1024 * 1024,
-        owner: "admin".into(),
-        created_at: 0,
-        descriptor_version: 0,
-        modification_hlc: nodedb_types::Hlc::ZERO,
-    }
+    StoredFunction::wasm_for_test(name, hash, bytes)
 }
 
 #[test]
