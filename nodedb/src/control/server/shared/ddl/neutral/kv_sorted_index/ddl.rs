@@ -274,7 +274,7 @@ async fn remove_unbuilt_records(state: &SharedState, registration: &IndexRegistr
         tracing::warn!(
             index = registration.name,
             collection = registration.collection,
-            %error,
+            error = %error.message,
             "CREATE SORTED INDEX: the engine built no tree and the index records remain; \
              run DROP SORTED INDEX"
         );
