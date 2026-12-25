@@ -161,6 +161,10 @@ fn return_query_reads_past_comments() {
         "RETURN QUERY -- c\n SELECT 1;",
         "RETURN QUERY/* a /* b */ */(SELECT 1);",
         "RETURN QUERY with t AS (SELECT 1) SELECT * FROM t;",
+        "RETURN QUERY GRAPH TRAVERSE FROM 'a' DEPTH 2;",
+        "RETURN QUERY CALL refresh_totals();",
+        "RETURN QUERY EXPLAIN SELECT 1;",
+        "RETURN QUERY DESCRIBE orders;",
     ] {
         let tokens = tokenize(sql).expect("tokenize");
         assert_eq!(tokens[0], Token::ReturnQuery, "{sql}");
