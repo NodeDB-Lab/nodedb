@@ -161,9 +161,9 @@ pub async fn create_typeguard(
     let coll = load_collection(state, identity, database_id, &coll_name)?;
 
     persist_guards(state, &coll, |coll| {
-        require_schemaless(&coll, &coll_name)?;
+        require_schemaless(coll, &coll_name)?;
         for guard in &guards {
-            refuse_crdt_injection(&coll, guard)?;
+            refuse_crdt_injection(coll, guard)?;
         }
 
         if !or_replace && !coll.type_guards.is_empty() {
@@ -210,8 +210,8 @@ pub async fn alter_typeguard_add(
     let coll = load_collection(state, identity, database_id, &coll_name)?;
 
     persist_guards(state, &coll, |coll| {
-        require_schemaless(&coll, &coll_name)?;
-        refuse_crdt_injection(&coll, &guard)?;
+        require_schemaless(coll, &coll_name)?;
+        refuse_crdt_injection(coll, &guard)?;
 
         if coll.type_guards.iter().any(|g| g.field == guard.field) {
             return Err(err(
