@@ -41,7 +41,6 @@ use crate::control::security::catalog::{
 };
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::server::response_shape::types::ShapedRows;
-use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
