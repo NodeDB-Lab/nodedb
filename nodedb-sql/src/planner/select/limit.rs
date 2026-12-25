@@ -54,6 +54,39 @@ pub(in crate::planner::select) fn apply_limit(
         SqlPlan::Scan { .. } | SqlPlan::DocumentIndexLookup { .. } | SqlPlan::Subquery { .. }
     );
     if offset_val != 0 && !absorbs_offset {
+        // Search nodes sitting under an OFFSET tail must fetch `limit + offset`
+        // candidates (or 0 when `LIMIT 0`) so the tail does not skip past a
+        // prematurely truncated top-k.
+        let fetch_k = limit_val.map(|lv| {
+            if lv == 0 {
+                0
+            } else {
+                lv.saturating_add(offset_val)
+            }
+        });
+        match plan {
+            SqlPlan::VectorSearch {
+                top_k: ref mut k,
+                ef_search: ref mut ef,
+                ann_options: ref opts,
+                ..
+            } => {
+                *k = fetch_k;
+                if let Some(fk) = fetch_k {
+                    *ef = opts
+                        .ef_search_override
+                        .unwrap_or_else(|| fk.saturating_mul(DEFAULT_EF_SEARCH_MULTIPLIER));
+                }
+            }
+            SqlPlan::SparseSearch {
+                top_k: ref mut k, ..
+            } => {
+                if let Some(fk) = fetch_k {
+                    *k = fk;
+                }
+            }
+            _ => {}
+        }
         return post_process(plan, Vec::new(), limit_val, offset_val);
     }
 
@@ -344,6 +377,43 @@ mod tests {
                     matches!(*input, SqlPlan::Join { limit: None, .. }),
                     "the body keeps no row bound of its own"
                 );
+            }
+            other => panic!("expected SqlPlan::Subquery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_limit_sizes_sparse_and_vector_search_under_offset() {
+        let clause = Some(ast::LimitClause::LimitOffset {
+            limit: Some(ast::Expr::Value(
+                ast::Value::Number("2".into(), false).into(),
+            )),
+            offset: Some(ast::Offset {
+                value: ast::Expr::Value(ast::Value::Number("3".into(), false).into()),
+                rows: ast::OffsetRows::None,
+            }),
+            limit_by: vec![],
+        });
+        let sparse = SqlPlan::SparseSearch {
+            collection: "docs".into(),
+            field: "terms".into(),
+            query_entries: vec![(1, 1.0)],
+            top_k: 2,
+            filters: vec![],
+            projection: vec![],
+            temporal: TemporalScope::default(),
+        };
+        let result = apply_limit(sparse, &tail(&clause)).expect("sparse OFFSET is applied");
+        match result {
+            SqlPlan::Subquery {
+                input,
+                limit,
+                offset,
+                ..
+            } => {
+                assert_eq!(limit, Some(2));
+                assert_eq!(offset, 3);
+                assert!(matches!(*input, SqlPlan::SparseSearch { top_k: 5, .. }));
             }
             other => panic!("expected SqlPlan::Subquery, got {other:?}"),
         }
