@@ -92,6 +92,20 @@ pub fn committed_target(
                 tenant_id: *tenant_id,
                 record: Box::new(record),
             }),
+        CatalogEntry::PutTrigger(stored) => {
+            // The trigger's collection is part of what the statement read: a
+            // collection another commit dropped or recreated refuses it too.
+            let mut image = committed_before_image(entry, catalog)?.unwrap_or_default();
+            let parent = catalog.get_committed_collection(
+                stored.database_id,
+                stored.tenant_id,
+                &stored.collection,
+            )?;
+            if let Some(parent) = parent.filter(|parent| parent.is_active) {
+                image.extend(format!("{:?}", parent.incarnation).into_bytes());
+            }
+            return Ok(Some(image));
+        }
         _ => return committed_before_image(entry, catalog),
     };
     Ok(prior
