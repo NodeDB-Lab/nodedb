@@ -85,40 +85,73 @@ pub(crate) async fn validate_unique_index_candidates(
             prefilter: None,
         },
     );
-    let payloads: Vec<Vec<u8>> = if let Ok(gateway) = state.installed_gateway() {
-        let gw_ctx = crate::control::gateway::core::QueryContext {
-            tenant_id: build.tenant_id,
-            trace_id: crate::types::TraceId::ZERO,
-            database_id: build.database_id,
-            txn_id,
-            linearizable: true,
-        };
-        gateway
-            .execute_internal_outcome(&gw_ctx, scan_plan)
-            .await
-            .map_err(|e| DdlError::from_error_in_context("unique index validation scan", &e))?
-            .payloads
-    } else {
-        let vshard =
-            nodedb_types::CollectionKey::from_bare(build.database_id, &build.collection).vshard();
-        let resp = crate::control::server::dispatch_utils::dispatch_to_data_plane_with_txn(
-            state,
-            build.tenant_id,
-            build.database_id,
-            vshard,
-            scan_plan,
-            crate::types::TraceId::ZERO,
-            txn_id,
-        )
-        .await
+    let gateway = state
+        .installed_gateway()
         .map_err(|e| DdlError::from_error_in_context("unique index validation scan", &e))?;
-        let payload =
-            crate::control::server::shared::response_payload::payload_or_typed_error(resp)
-                .map_err(|e| DdlError::from_error_in_context("unique index validation scan", &e))?;
-        vec![payload]
+    let gw_ctx = crate::control::gateway::core::QueryContext {
+        tenant_id: build.tenant_id,
+        trace_id: crate::types::TraceId::ZERO,
+        database_id: build.database_id,
+        txn_id,
+        linearizable: true,
     };
+    let payloads = gateway
+        .execute_internal_outcome(&gw_ctx, scan_plan)
+        .await
+        .map_err(|e| DdlError::from_error_in_context("unique index validation scan", &e))?
+        .payloads;
     let crs = crate::control::crs_context::catalog_crs_context(state.credentials.catalog());
     check_unique_rows(&payloads, build, parsed_predicate.as_ref(), &crs)
+}
+
+fn extract_row_index_values(
+    row: &crate::control::server::response_shape::types::ShapedRow,
+    path: &str,
+    is_array: bool,
+) -> Vec<String> {
+    let normalized = path
+        .strip_prefix("$.")
+        .or_else(|| path.strip_prefix('$'))
+        .unwrap_or(path);
+    let mut segments = normalized.split('.').filter(|s| !s.is_empty());
+    let Some(first) = segments.next() else {
+        return Vec::new();
+    };
+    let Some(mut current) = row.get(first) else {
+        return Vec::new();
+    };
+    for segment in segments {
+        let nodedb_types::Value::Object(map) = current else {
+            return Vec::new();
+        };
+        let Some(next) = map.get(segment) else {
+            return Vec::new();
+        };
+        current = next;
+    }
+    match current {
+        nodedb_types::Value::Array(arr) if is_array => {
+            arr.iter().filter_map(row_value_to_index_string).collect()
+        }
+        val => row_value_to_index_string(val).into_iter().collect(),
+    }
+}
+
+fn row_value_to_index_string(val: &nodedb_types::Value) -> Option<String> {
+    match val {
+        nodedb_types::Value::String(s)
+        | nodedb_types::Value::Uuid(s)
+        | nodedb_types::Value::Ulid(s) => Some(s.clone()),
+        nodedb_types::Value::Integer(n) => Some(n.to_string()),
+        nodedb_types::Value::Float(f) => serde_json::Number::from_f64(*f).map(|n| n.to_string()),
+        nodedb_types::Value::Bool(b) => Some(b.to_string()),
+        nodedb_types::Value::Decimal(d) => Some(d.to_string()),
+        nodedb_types::Value::Duration(d) => Some(d.to_string()),
+        nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
+            Some(dt.to_string())
+        }
+        _ => None,
+    }
 }
 
 fn check_unique_rows(
@@ -142,19 +175,22 @@ fn check_unique_rows(
                 )
                 .unwrap_or_else(|| format!("<row:{row_idx}>"));
             row_idx += 1;
-            let doc = serde_json::Value::Object(
-                crate::control::server::response_shape::cell::row_to_wire_json(row),
-            );
-            if let Some(pred) = parsed_predicate
-                && !pred.evaluate_json(&doc, crs)
-            {
-                continue;
-            }
-            for raw in crate::engine::document::store::extract_index_values(
-                &doc,
-                &build.extraction_path,
-                build.is_array,
-            ) {
+            let extracted = if let Some(pred) = parsed_predicate {
+                let doc = serde_json::Value::Object(
+                    crate::control::server::response_shape::cell::row_to_wire_json(row),
+                );
+                if !pred.evaluate_json(&doc, crs) {
+                    continue;
+                }
+                crate::engine::document::store::extract_index_values(
+                    &doc,
+                    &build.extraction_path,
+                    build.is_array,
+                )
+            } else {
+                extract_row_index_values(row, &build.extraction_path, build.is_array)
+            };
+            for raw in extracted {
                 let stored = if build.case_insensitive {
                     raw.to_lowercase()
                 } else {
