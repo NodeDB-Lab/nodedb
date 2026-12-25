@@ -44,7 +44,9 @@ use super::build_flags::{
     authorize_dropped_collection_replace, declare_hash_chain_columns, err, resolve_crdt_flag,
     validate_balanced_storage, validate_crdt_signing_storage, validate_name,
 };
-use super::build_post_create::{log_vector_fields, serial_sequence_entries};
+use super::build_post_create::{
+    log_vector_fields, refuse_taken_sequences, serial_sequence_entries,
+};
 use super::build_primary_engine::{resolve_primary_engine, vector_engine_options};
 use super::purge_dropped::purge_dropped;
 use crate::control::server::shared::ddl::neutral::column_default::validate_column_defaults;
@@ -377,18 +379,21 @@ pub async fn build_and_persist(
     // A plain create checks the name again under the DDL preparation lock, so
     // a create that committed after the check above is refused, not replaced.
     // The collection and the sequences its defaults read commit together.
+    // The name of each sequence is checked there too.
     // `CREATE ... IF NOT EXISTS` emits `PutCollectionIfAbsent` so a concurrent
     // create before COMMIT is absorbed without overwriting its schema. A plain
     // `CREATE` marks its buffered `PutCollection` so COMMIT fails with `42P07`
     // if another session created the same name first.
-    let collection_entry = if if_not_exists && !replacing_dropped {
+    let absent_only = if_not_exists && !replacing_dropped;
+    let collection_entry = if absent_only {
         crate::control::catalog_entry::CatalogEntry::PutCollectionIfAbsent(Box::new(coll.clone()))
     } else {
         crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll.clone()))
     };
     let mut entries = vec![collection_entry];
-    entries.extend(sequences);
-    let outcome = if if_not_exists && !replacing_dropped {
+    entries.extend(sequences.iter().cloned());
+    let in_transaction = crate::control::server::shared::session::ddl_buffer::is_active();
+    let outcome = if absent_only && in_transaction {
         propose_batch_and_apply_async(state, entries).await?
     } else {
         let guard = CreateGuard::new(variant.label, name, {
@@ -402,7 +407,10 @@ pub async fn build_and_persist(
                     .is_some_and(|existing| existing.is_active))
             }
         });
-        let created = propose_all_if_free(state, entries, guard, || Ok(false)).await?;
+        let created = propose_all_if_free(state, entries, guard, || {
+            refuse_taken_sequences(state, &sequences).map(|()| false)
+        })
+        .await?;
         let Created::Proposed(outcome) = created else {
             return name_exists(variant, if_not_exists, coll);
         };
