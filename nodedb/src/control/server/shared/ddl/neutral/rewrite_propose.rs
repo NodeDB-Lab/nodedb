@@ -9,7 +9,6 @@
 //! the committed row changed since.
 
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::catalog_entry::collection_limits::check_collection_limits;
 use crate::control::metadata_proposer::{
     BatchOutcome, ProposeOutcome, propose_catalog_batch_async,
 };
@@ -48,7 +47,6 @@ pub(crate) async fn rewrite_collection(
             }
         };
         let entry = CatalogEntry::PutCollection(Box::new(row.clone()));
-        check_collection_limits(&entry)?;
         planned = Some(row);
         let mut entries = vec![entry];
         entries.extend(companions);
