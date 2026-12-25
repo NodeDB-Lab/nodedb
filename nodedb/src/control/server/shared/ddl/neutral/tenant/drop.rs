@@ -107,14 +107,14 @@ pub async fn drop_tenant(
     if let Some(err) = deferred_err {
         return Err(err);
     }
-    let Some(audit) = planned else {
+    let Some(mut audit) = planned else {
         return Err(DdlError::internal(
             "DROP TENANT planned no catalog entry without an error",
         ));
     };
     // The batch committed. A refused batch returned at the propose above
     // and kept its approval.
-    audit.gate.spend(state);
+    audit.gate.spend();
 
     if let Some((admin_name, purged)) = audit.dropped_admin {
         state.audit_record(

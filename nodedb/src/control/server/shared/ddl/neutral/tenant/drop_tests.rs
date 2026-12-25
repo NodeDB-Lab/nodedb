@@ -233,8 +233,8 @@ async fn a_drop_refused_after_its_plan_keeps_the_two_party_approval() {
     assert!(
         state
             .emergency
-            .check_two_party_approval(&format!("DROP TENANT {tid}"), "approver_b")
-            .is_pending(),
+            .claim_two_party_approval(&format!("DROP TENANT {tid}"), "approver_b")
+            .is_none(),
         "the commit spent the approval"
     );
 
