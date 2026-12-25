@@ -177,55 +177,36 @@ pub async fn create_vector_index(
         ivf_nprobe: params.ivf_nprobe,
     });
 
-    // Register with the engine first and surface its verdict, before anything
-    // is durable. The engine refuses to reconfigure an index that has already
-    // materialized, and post-apply cannot propagate that refusal to the
-    // client — this pre-flight is the only place the statement can fail
-    // closed. The post-apply dispatch that follows re-installs the same
-    // parameters on this node, which is a no-op on an unmaterialized index.
+    // The engine refuses to reconfigure an index that has already
+    // materialized, and a row whose vector does not fit. Post-apply cannot
+    // propagate that refusal to the client, so the statement installs the
+    // parameters itself, before anything is durable. The install runs under
+    // the preparation lock once the name is free, so a create that loses its
+    // name leaves the winner's parameters alone. The post-apply dispatch that
+    // follows re-installs the same parameters, which changes nothing.
     //
     // Inside an explicit transaction the parameters install at COMMIT from
-    // the buffered catalog row, so the pre-flight changes nothing: only a
+    // the buffered catalog row, so the statement changes nothing: only a
     // vector-primary index (which does not backfill document rows) probes for
     // a materialized index and refuses the same way.
-    if ddl_buffer::is_active() {
-        if is_vector_primary {
-            crate::control::server::shared::ddl::engine_apply::refuse_materialized_vector_index(
-                state,
-                tenant_id,
-                database_id,
-                collection,
-                &field_name,
-                CONTEXT,
-            )
-            .await?;
-        }
-    } else {
-        crate::control::server::shared::ddl::engine_apply::apply_in_engine(
+    let in_transaction = ddl_buffer::is_active();
+    if in_transaction && is_vector_primary {
+        crate::control::server::shared::ddl::engine_apply::refuse_materialized_vector_index(
             state,
             tenant_id,
             database_id,
             collection,
-            set_params_plan,
+            &field_name,
             CONTEXT,
         )
         .await?;
     }
 
-    crate::control::server::shared::ddl::owner::propose_owner(
-        state,
-        IndexKind::Vector.owner_object_type(),
-        database_id.as_u64(),
-        tenant_id,
-        index_name,
-        &identity.username,
-    )
-    .await?;
-
-    // Only now make it durable. The replicated catalog row re-registers the
-    // index at boot via `seed_vector_index_params`, and each node's post-apply
-    // appends its own `VectorParams` redo record for `replay_vector_wal`, so a
-    // crash between them converges on the next start.
+    // The record, its owner and the parameters commit as one batch. The
+    // replicated parameter row re-registers the index at boot via
+    // `seed_vector_index_params`, and each node's post-apply appends its own
+    // `VectorParams` redo record for `replay_vector_wal`, so a crash between
+    // them converges on the next start.
     let stored = nodedb_types::StoredVectorIndexParams {
         database_id: database_id.as_u64(),
         tenant_id: tenant_id.as_u64(),
@@ -251,28 +232,46 @@ pub async fn create_vector_index(
         fields: vec![field_name.clone()],
         state: crate::control::security::catalog::IndexRecordState::Ready,
     };
+    let params_exist_now = Box::new({
+        let (collection, field_name) = (collection.to_string(), field_name.clone());
+        move |state: &SharedState| -> Result<bool, DdlError> {
+            Ok(state
+                .credentials
+                .catalog()
+                .get_vector_index_params(
+                    database_id.as_u64(),
+                    tenant_id.as_u64(),
+                    &collection,
+                    &field_name,
+                )
+                .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?
+                .is_some())
+        }
+    });
+    let check = if in_transaction {
+        KindCheck::AlsoAtCommit(params_exist_now)
+    } else {
+        KindCheck::ThenInstall(
+            params_exist_now,
+            Box::pin(
+                crate::control::server::shared::ddl::engine_apply::apply_in_engine(
+                    state,
+                    tenant_id,
+                    database_id,
+                    collection,
+                    set_params_plan,
+                    CONTEXT,
+                ),
+            ),
+        )
+    };
     let created = propose_new_index(
         state,
         &registration,
         index_record_entry(&registration),
         &identity.username,
         vec![CatalogEntry::PutVectorIndexParams(Box::new(stored))],
-        KindCheck::AlsoAtCommit(Box::new({
-            let (collection, field_name) = (collection.to_string(), field_name.clone());
-            move |state: &SharedState| {
-                Ok(state
-                    .credentials
-                    .catalog()
-                    .get_vector_index_params(
-                        database_id.as_u64(),
-                        tenant_id.as_u64(),
-                        &collection,
-                        &field_name,
-                    )
-                    .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?
-                    .is_some())
-            }
-        })),
+        check,
         CONTEXT,
     )
     .await?;
