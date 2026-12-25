@@ -4,8 +4,7 @@
 
 use nodedb_types::{CloneStatus, Lsn};
 
-use crate::control::catalog_entry::entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::update_collection;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::state::SharedState;
 
@@ -19,14 +18,18 @@ pub(super) async fn mark_materializing(
     if !matches!(coll.clone_status, CloneStatus::Shadowed) {
         return Ok(());
     }
-    let mut updated = coll.clone();
-    updated.clone_status = CloneStatus::Materializing {
-        progress_lsn: Lsn::new(0),
-        bytes_done: 0,
-        bytes_total: 0,
-    };
-    propose_catalog_entry_async(state, &CatalogEntry::PutCollection(Box::new(updated))).await?;
-    Ok(())
+    update_collection(state, coll, |row| {
+        if !matches!(row.clone_status, CloneStatus::Shadowed) {
+            return false;
+        }
+        row.clone_status = CloneStatus::Materializing {
+            progress_lsn: Lsn::new(0),
+            bytes_done: 0,
+            bytes_total: 0,
+        };
+        true
+    })
+    .await
 }
 
 /// Persist a `Materializing { progress_lsn, .. }` checkpoint between scan pages.
@@ -37,14 +40,19 @@ pub(super) async fn checkpoint_progress(
     copied: u64,
     total_seen: u64,
 ) -> crate::Result<()> {
-    let mut updated = coll.clone();
-    updated.clone_status = CloneStatus::Materializing {
-        progress_lsn: as_of_lsn,
-        bytes_done: copied,
-        bytes_total: total_seen,
-    };
-    propose_catalog_entry_async(state, &CatalogEntry::PutCollection(Box::new(updated))).await?;
-    Ok(())
+    update_collection(state, coll, |row| {
+        // The reaper's `Materialized` is final.
+        if row.clone_status == CloneStatus::Materialized {
+            return false;
+        }
+        row.clone_status = CloneStatus::Materializing {
+            progress_lsn: as_of_lsn,
+            bytes_done: copied,
+            bytes_total: total_seen,
+        };
+        true
+    })
+    .await
 }
 
 /// Check that the home of `target_qualified` bound one surrogate per row.

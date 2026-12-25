@@ -13,6 +13,8 @@
 //! carries only the fields it names, so the handler reads the stored row and
 //! overlays those fields onto it.
 
+use crate::control::catalog_entry::entry::CatalogEntry;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use nodedb_types::StoredVectorIndexParams;
 
@@ -58,30 +60,35 @@ pub async fn handle_alter_vector_index_set(
     let overlay = parse_set_clause(sql)?;
     let tenant_id = identity.tenant_id;
 
-    let current = state
-        .credentials
-        .catalog()
-        .get_vector_index_params(
-            database_id.as_u64(),
-            tenant_id.as_u64(),
-            &collection,
-            &field_name,
-        )
-        .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?
-        .ok_or_else(|| {
-            ddl_err(
-                "42704",
-                format!(
-                    "no vector index exists on '{collection}'{}; \
-                     use CREATE VECTOR INDEX to create one",
-                    describe_column(&field_name)
-                ),
+    // The overlay goes onto the row read under the lock, so two statements
+    // that set different keys both stay.
+    propose_rewrite(
+        state,
+        |catalog| {
+            catalog.get_vector_index_params(
+                database_id.as_u64(),
+                tenant_id.as_u64(),
+                &collection,
+                &field_name,
             )
-        })?;
-
-    let merged = merge(current, &overlay);
-    validate(&merged, &overlay)?;
-    super::super::vector_replicate::propose_put_params(state, &merged).await?;
+        },
+        ddl_err(
+            "42704",
+            format!(
+                "no vector index exists on '{collection}'{}; \
+                 use CREATE VECTOR INDEX to create one",
+                describe_column(&field_name)
+            ),
+        ),
+        |row| {
+            let merged = merge(row.clone(), &overlay);
+            validate(&merged, &overlay)?;
+            *row = merged;
+            Ok(Vec::new())
+        },
+        |row| CatalogEntry::PutVectorIndexParams(Box::new(row)),
+    )
+    .await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
