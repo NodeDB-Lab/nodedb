@@ -70,6 +70,11 @@ impl AppliedTracker {
         self.pending.push_back(cut);
     }
 
+    /// Put back a cut taken for a proposal that did not land.
+    pub(super) fn restore(&mut self, cut: PendingCut) {
+        self.pending.push_front(cut);
+    }
+
     /// The newest raised cut every group applied. A group this node hosts
     /// answers from its seal. Any other group answers from a member's durable
     /// apply, so a leader with no replica of it still moves the state.

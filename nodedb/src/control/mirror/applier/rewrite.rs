@@ -17,6 +17,7 @@ use nodedb_types::{
     CollectionKey, CollectionType, DatabaseId, DocumentMode, MirrorEntryStamp, MirrorFailure,
 };
 
+use crate::control::catalog_entry::incarnation::target::{delete_key, written_row};
 use crate::control::catalog_entry::{self, CatalogEntry, descriptor_validate};
 use crate::control::cluster::metadata_applier::describe_entry;
 use crate::control::gateway::version_set::catalog_name;
@@ -376,7 +377,12 @@ impl<'a> CatalogCheck<'a> {
     /// Run the check the metadata applier runs on `entry`, so a descriptor that
     /// cannot apply stops this link, with the entry outside the log.
     fn check_descriptor(&mut self, entry: &CatalogEntry, index: u64) -> Result<(), MirrorFailure> {
-        let (name, _, _) = describe_entry(entry);
+        // Two tenants or databases can hold the same name.
+        let row = delete_key(entry).or_else(|| written_row(entry).map(|(key, _)| key));
+        let name = match row {
+            Some(key) => format!("{key:?}"),
+            None => describe_entry(entry).0,
+        };
         if !self.checked.insert((entry.kind(), name)) {
             return Ok(());
         }
