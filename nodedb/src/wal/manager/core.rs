@@ -33,9 +33,8 @@ pub struct WalManager {
     pub(super) encryption_ring: Option<nodedb_wal::crypto::KeyRing>,
     /// Stable CRDT signing root, persisted only as WAL-key-wrapped ciphertext.
     pub(super) crdt_signing_root: Option<[u8; 32]>,
-    /// Dedicated audit WAL segment. When present, audit entries are written
-    /// atomically alongside data writes. Append-only, never compacted.
-    pub(super) audit_wal: Option<crate::wal::AuditWalSegment>,
+    /// Dedicated audit WAL. The node does not start without it.
+    pub(super) audit_wal: crate::wal::AuditWalSegment,
     /// Highest LSN known to be fsync-durable. Advanced only by the
     /// group-commit leader in [`WalManager::wait_durable`] after a successful
     /// `sync()`, never past what that fsync actually made durable.
@@ -222,16 +221,9 @@ impl WalManager {
         );
 
         let audit_dir = wal_dir.join("audit.wal");
-        let audit_wal = match crate::wal::AuditWalSegment::open(&audit_dir, use_direct_io) {
-            Ok(aw) => {
-                info!(audit_dir = %audit_dir.display(), "audit WAL opened");
-                Some(aw)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "audit WAL failed to open (audit entries not durable)");
-                None
-            }
-        };
+        // Running without it reports lost audit entries as durable.
+        let audit_wal = crate::wal::AuditWalSegment::open(&audit_dir, use_direct_io)?;
+        info!(audit_dir = %audit_dir.display(), "audit WAL opened");
 
         let recovered_through = Lsn::new(wal.next_lsn().saturating_sub(1));
         Ok(Self {

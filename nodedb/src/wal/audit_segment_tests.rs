@@ -116,3 +116,46 @@ fn empty_recovery() {
     let recovered = segment.recover().expect("recover empty audit WAL");
     assert!(recovered.is_empty());
 }
+
+/// A damaged audit WAL and an unused segment of an interrupted roll need
+/// different actions. The wrong one loses audit entries.
+#[test]
+fn an_audit_wal_that_does_not_open_names_the_action_for_its_cause() {
+    use nodedb_wal::WalError;
+
+    let text = |error| open_error(Path::new("/data/audit.wal"), error).to_string();
+
+    let damaged = text(WalError::MidFileCorruption {
+        path: "/data/audit.wal/1".into(),
+        offset: 10,
+        resync_offset: 20,
+        resync_lsn: 3,
+    });
+    assert!(damaged.contains("Restore this directory"), "{damaged}");
+
+    let unused = text(WalError::SegmentOverlapsPrevious {
+        path: "/data/audit.wal/2".into(),
+        first_lsn: 2,
+        previous_path: "/data/audit.wal/1".into(),
+        previous_last_lsn: 5,
+    });
+    assert!(unused.contains("remove it, and restart"), "{unused}");
+    assert!(!unused.contains("backup"), "{unused}");
+
+    for error in [
+        WalError::UnsupportedVersion {
+            version: 9,
+            supported: 1,
+        },
+        WalError::UnknownRequiredRecordType {
+            record_type: 999,
+            lsn: 3,
+        },
+    ] {
+        let newer = text(error);
+        assert!(
+            newer.contains("Start the NodeDB version that wrote it"),
+            "{newer}"
+        );
+    }
+}
