@@ -86,9 +86,12 @@ fn effective_ttl_applies_fixed_and_field_based_collection_policies() {
     use nodedb_types::KvTtlPolicy;
 
     let fixed = KvTtlPolicy::FixedDuration { duration_ms: 2_000 };
-    assert_eq!(effective_ttl_ms(None, Some(&fixed), &[], 10_000), 2_000);
     assert_eq!(
-        effective_ttl_ms(Some(5), Some(&fixed), &[], 10_000),
+        effective_ttl_ms(None, Some(&fixed), None, &[], 10_000),
+        2_000
+    );
+    assert_eq!(
+        effective_ttl_ms(Some(5), Some(&fixed), None, &[], 10_000),
         5_000,
         "explicit per-row ttl must override collection policy"
     );
@@ -99,16 +102,33 @@ fn effective_ttl_applies_fixed_and_field_based_collection_policies() {
     };
     let future_cols = vec![("last_active".to_string(), SqlValue::Int(15_000))];
     assert_eq!(
-        effective_ttl_ms(None, Some(&field_based), &future_cols, 10_000),
+        effective_ttl_ms(None, Some(&field_based), None, &future_cols, 10_000),
         7_000
     );
     let past_cols = vec![("last_active".to_string(), SqlValue::Int(1_000))];
     assert_eq!(
-        effective_ttl_ms(None, Some(&field_based), &past_cols, 10_000),
+        effective_ttl_ms(None, Some(&field_based), None, &past_cols, 10_000),
         1,
         "already-expired field-based ttl must clamp to 1ms, never 0 (infinite)"
     );
-    assert_eq!(effective_ttl_ms(None, None, &[], 10_000), 0);
+    // FieldBased policy naming the PK column resolves from key_col.
+    let pk_val = SqlValue::Int(14_000);
+    assert_eq!(
+        effective_ttl_ms(
+            None,
+            Some(&field_based),
+            Some(("last_active", &pk_val)),
+            &[],
+            10_000
+        ),
+        6_000
+    );
+    // Missing FieldBased field returns 0 so zero_ttl_for preserves existing TTL.
+    assert_eq!(
+        effective_ttl_ms(None, Some(&field_based), None, &[], 10_000),
+        0
+    );
+    assert_eq!(effective_ttl_ms(None, None, None, &[], 10_000), 0);
 }
 
 #[test]

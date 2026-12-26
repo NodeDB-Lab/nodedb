@@ -52,7 +52,13 @@ pub(in super::super) fn convert_kv_insert(
     // The conflict branch merges the assignments into the body stored under
     // the row's key, and a named key column is a copy of that key in the
     // body. An assignment to the key column must name the key it keeps.
-    let key_column = if on_conflict_updates.is_empty() && gen_specs.is_empty() {
+    let collection_ttl = kv_ttl_policy(ctx, collection_key)?;
+    let key_column = if on_conflict_updates.is_empty()
+        && gen_specs.is_empty()
+        && !matches!(
+            collection_ttl.as_ref(),
+            Some(nodedb_types::KvTtlPolicy::FieldBased { .. })
+        ) {
         None
     } else {
         Some(kv_key_column(ctx, collection_key)?)
@@ -82,24 +88,25 @@ pub(in super::super) fn convert_kv_insert(
             vals
         }
     };
-    let collection_ttl = kv_ttl_policy(ctx, collection_key)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
     let vshard = collection_key.vshard();
-    let ttl_ms_at = |idx: usize, value_cols: &[(String, SqlValue)]| {
+    let ttl_ms_at = |idx: usize, key_val: &SqlValue, value_cols: &[(String, SqlValue)]| {
         effective_ttl_ms(
             ttl_secs.get(idx).copied().flatten(),
             collection_ttl.as_ref(),
+            key_column.as_deref().map(|col| (col, key_val)),
             value_cols,
             now_ms,
         )
     };
-    let zero_ttl_at = |idx: usize| match (ttl_secs.get(idx).copied().flatten(), &collection_ttl) {
-        (None, None) => KvZeroTtl::Preserve,
-        _ => KvZeroTtl::Clear,
-    };
+    let zero_ttl_for =
+        |idx: usize, ttl_ms: u64| match (ttl_secs.get(idx).copied().flatten(), ttl_ms) {
+            (None, 0) => KvZeroTtl::Preserve,
+            _ => KvZeroTtl::Clear,
+        };
     let task = |plan: KvOp| PhysicalTask {
         tenant_id,
         vshard_id: vshard,
@@ -112,7 +119,14 @@ pub(in super::super) fn convert_kv_insert(
     // and one replicated write for the statement, its rows judged as the
     // point op judges each. A single-row SQL `UPSERT` that omits `ttl` also
     // lowers to `UpsertPreserve` so it resolves and keeps any live key's TTL.
-    let zero_ttls: Vec<KvZeroTtl> = (0..entries.len()).map(zero_ttl_at).collect();
+    let zero_ttls: Vec<KvZeroTtl> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, (key_val, value_cols))| {
+            let ttl_ms = ttl_ms_at(idx, key_val, value_cols);
+            zero_ttl_for(idx, ttl_ms)
+        })
+        .collect();
     let any_preserve = zero_ttls.contains(&KvZeroTtl::Preserve);
     let batch_intent = match intent {
         KvInsertIntent::Put if key_column.is_none() && entries.len() == 1 && any_preserve => {
@@ -156,7 +170,7 @@ pub(in super::super) fn convert_kv_insert(
                 value_cols,
             )?;
             batch.push((key, kv_entry_value(&value_cols)?));
-            entry_ttls_ms.push(ttl_ms_at(idx, &value_cols));
+            entry_ttls_ms.push(ttl_ms_at(idx, key_val, &value_cols));
         }
         return Ok(vec![task(KvOp::BatchPut {
             collection: qualified_collection,
@@ -195,7 +209,7 @@ pub(in super::super) fn convert_kv_insert(
             key_column.as_deref().map(|col| (col, key_val)),
             value_cols,
         )?;
-        let ttl_ms = ttl_ms_at(idx, &value_cols);
+        let ttl_ms = ttl_ms_at(idx, key_val, &value_cols);
         let value = kv_entry_value(&value_cols)?;
         let surrogate = assign_for_pk(ctx, collection_key, &key)?;
         let op = match intent {
@@ -235,7 +249,7 @@ pub(in super::super) fn convert_kv_insert(
                 key,
                 value,
                 ttl_ms,
-                zero_ttl: zero_ttl_at(idx),
+                zero_ttl: zero_ttl_for(idx, ttl_ms),
                 updates: update_values.clone(),
                 surrogate,
                 // Filled by the RLS injection pass, which runs after plan
@@ -371,6 +385,7 @@ fn kv_ttl_policy(
 fn effective_ttl_ms(
     explicit_secs: Option<u64>,
     policy: Option<&nodedb_types::KvTtlPolicy>,
+    key_col: Option<(&str, &SqlValue)>,
     value_cols: &[(String, SqlValue)],
     now_ms: u64,
 ) -> u64 {
@@ -381,10 +396,16 @@ fn effective_ttl_ms(
         None => 0,
         Some(nodedb_types::KvTtlPolicy::FixedDuration { duration_ms }) => *duration_ms,
         Some(nodedb_types::KvTtlPolicy::FieldBased { field, offset_ms }) => {
-            let Some((_, val)) = value_cols
+            let val = value_cols
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(field))
-            else {
+                .map(|(_, val)| val)
+                .or_else(|| {
+                    key_col
+                        .filter(|(name, _)| name.eq_ignore_ascii_case(field))
+                        .map(|(_, val)| val)
+                });
+            let Some(val) = val else {
                 return 0;
             };
             let field_ms = match val {
