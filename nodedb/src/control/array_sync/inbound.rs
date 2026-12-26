@@ -55,6 +55,7 @@ use crate::control::wal_replication::{ReplicatedEntry, ReplicatedWrite};
 use crate::types::{DatabaseId, TenantId, VShardId};
 
 use super::apply::OriginApplyEngine;
+use super::inbound_batch::check_frame_array;
 use super::outbound::ArrayApplyObserver;
 use super::reject::build_reject;
 use super::schema_registry::OriginSchemaRegistry;
@@ -107,11 +108,11 @@ impl From<OpApplied> for InboundOutcome {
 /// Constructed once per sync session (or shared across sessions via `Arc`)
 /// and called from the WebSocket listener arm for each array message type.
 pub struct OriginArrayInbound {
-    engine: Arc<OriginApplyEngine>,
+    pub(super) engine: Arc<OriginApplyEngine>,
     pub(super) schemas: Arc<OriginSchemaRegistry>,
     pub(super) shared: Arc<SharedState>,
-    tenant_id: TenantId,
-    database_id: DatabaseId,
+    pub(super) tenant_id: TenantId,
+    pub(super) database_id: DatabaseId,
     identity: crate::control::security::identity::AuthenticatedIdentity,
     /// Post-apply observer for fan-out to subscribed Lite peers.
     ///
@@ -264,6 +265,8 @@ impl OriginArrayInbound {
                 ));
             }
         };
+
+        check_frame_array(&msg.array, &op)?;
 
         let provenance = self.session_provenance(&msg.array, msg.seq);
         self.apply_op(op, &msg.op_payload, provenance)
@@ -430,12 +433,8 @@ impl OriginArrayInbound {
         }
 
         // 3. Fast-path idempotency check (before proposing).
-        if self.engine.already_seen_in_database(
-            self.database_id,
-            self.tenant_id.as_u64(),
-            &op.header.array,
-            op.header.hlc,
-        ) {
+        let seen = self.seen_before(&op)?;
+        if seen {
             let _authorized_scope = authorization.into_scope();
             return Ok(OpApplied::Idempotent);
         }

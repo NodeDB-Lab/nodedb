@@ -183,10 +183,12 @@ impl ArrayAckRegistry {
         {
             return;
         }
-        vector.record(replica_id, ack_hlc);
+        // Disk first: an ack the disk does not hold must not release log rows.
         if let Err(error) = self.persist_row(database_id, tenant_id, array, replica_id, ack_hlc) {
-            warn!(database = %database_id, array = %array, error = %error, "ack_registry: persist failed — in-memory ack advanced but disk not updated");
+            warn!(database = %database_id, array = %array, error = %error, "ack_registry: persist failed, ack not advanced");
+            return;
         }
+        vector.record(replica_id, ack_hlc);
     }
 
     fn persist_row(

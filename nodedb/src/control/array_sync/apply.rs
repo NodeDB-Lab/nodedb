@@ -60,34 +60,27 @@ impl OriginApplyEngine {
     ///
     /// Performs a point scan on the op-log: if the key `(array, hlc)` exists,
     /// the op was previously applied.
-    pub fn already_seen(&self, array: &str, hlc: Hlc) -> bool {
-        match self.op_log.scan_range_in_database(
-            crate::types::DatabaseId::DEFAULT,
-            0,
-            array,
-            hlc,
-            hlc,
-        ) {
-            Ok(mut iter) => iter.next().is_some(),
-            Err(_) => false,
-        }
+    pub fn already_seen(&self, array: &str, hlc: Hlc) -> crate::Result<bool> {
+        self.already_seen_in_database(crate::types::DatabaseId::DEFAULT, 0, array, hlc)
     }
 
-    /// Check idempotency in an explicit database scope.
+    /// Check idempotency in an explicit database scope. An unreadable op log
+    /// is an error, so the caller decides what an unknown answer means.
     pub fn already_seen_in_database(
         &self,
         database_id: crate::types::DatabaseId,
         tenant_id: u64,
         array: &str,
         hlc: Hlc,
-    ) -> bool {
-        match self
+    ) -> crate::Result<bool> {
+        let mut iter = self
             .op_log
             .scan_range_in_database(database_id, tenant_id, array, hlc, hlc)
-        {
-            Ok(mut iter) => iter.next().is_some(),
-            Err(_) => false,
-        }
+            .map_err(|e| crate::Error::Storage {
+                engine: "array_sync".into(),
+                detail: format!("op log read for '{array}': {e}"),
+            })?;
+        Ok(iter.next().is_some())
     }
 
     /// Record that an op has been applied by appending it to the durable op-log.

@@ -304,9 +304,10 @@ async fn a_batch_reports_every_op_in_order_and_keeps_applying_after_a_reject() {
         vec![
             ([0; 18], Some(ArrayRejectReason::ShapeInvalid)),
             (applied.header.hlc.to_bytes(), None),
+            // An op that names another array than its frame is malformed.
             (
                 unknown.header.hlc.to_bytes(),
-                Some(ArrayRejectReason::ArrayUnknown)
+                Some(ArrayRejectReason::ShapeInvalid)
             ),
             (
                 refused.header.hlc.to_bytes(),
