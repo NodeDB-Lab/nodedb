@@ -21,6 +21,8 @@ use crate::control::state::SharedState;
 use crate::event::cdc::stream_def::{
     ChangeStreamDef, CompactionConfig, LateDataPolicy, OpFilter, RetentionConfig, StreamFormat,
 };
+use crate::event::kafka::KafkaDeliveryConfig;
+use crate::event::kafka::config::KafkaFormat;
 use crate::event::webhook::WebhookConfig;
 use crate::types::DatabaseId;
 
@@ -91,30 +93,34 @@ pub async fn create_change_stream(
     let mut webhook = WebhookConfig::default();
     let mut late_data = LateDataPolicy::default();
 
+    if kv_pairs.iter().filter(|(key, _)| key == "DELIVERY").count() > 1 {
+        return Err(DdlError::new("42601", "DELIVERY is set more than once"));
+    }
+    let to_kafka = kv_pairs
+        .iter()
+        .any(|(key, val)| key == "DELIVERY" && val.eq_ignore_ascii_case("kafka"));
+
     for (key, val) in &kv_pairs {
         match key.as_str() {
-            "FORMAT" => {
-                if let Some(f) = StreamFormat::from_str_opt(val) {
-                    format = f;
+            // Kafka delivery reads this option as its own format.
+            "FORMAT" if to_kafka => {
+                if KafkaFormat::from_str_opt(val).is_none() {
+                    return Err(bad_option(key, val, "'json' or 'avro' with Kafka delivery"));
                 }
             }
-            "INCLUDE" => {
-                op_filter = OpFilter {
-                    insert: false,
-                    update: false,
-                    delete: false,
-                };
-                for op in val.split(',') {
-                    match op.trim().to_uppercase().as_str() {
-                        "INSERT" => op_filter.insert = true,
-                        "UPDATE" => op_filter.update = true,
-                        "DELETE" => op_filter.delete = true,
-                        _ => {}
-                    }
-                }
-            }
+            "FORMAT" => match StreamFormat::from_str_opt(val) {
+                Some(f) => format = f,
+                None => return Err(bad_option(key, val, "'json' or 'msgpack'")),
+            },
+            "INCLUDE" => op_filter = parse_include(val)?,
             "COMPACTION" if val.eq_ignore_ascii_case("key") => {
                 compaction.enabled = true;
+            }
+            "COMPACTION" => return Err(bad_option(key, val, "'key'")),
+            "DELIVERY" if to_kafka || val.eq_ignore_ascii_case("webhook") => {}
+            "DELIVERY" => return Err(bad_option(key, val, "'webhook' or 'kafka'")),
+            "TRANSACTIONAL" if !matches!(val.to_ascii_lowercase().as_str(), "true" | "false") => {
+                return Err(bad_option(key, val, "'true' or 'false'"));
             }
             "KEY" if !val.is_empty() => {
                 compaction.key_field = val.clone();
@@ -124,27 +130,35 @@ pub async fn create_change_stream(
                 webhook.url = val.clone();
             }
             "RETRY" => {
-                webhook.max_retries = val.parse().unwrap_or(3);
+                webhook.max_retries = val
+                    .parse()
+                    .map_err(|_| bad_option(key, val, "a non-negative integer"))?;
             }
             "TIMEOUT" => {
-                let secs = val
+                webhook.timeout_secs = val
                     .strip_suffix('s')
-                    .or(Some(val))
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(5);
-                webhook.timeout_secs = secs;
+                    .unwrap_or(val)
+                    .parse()
+                    .map_err(|_| bad_option(key, val, "whole seconds, such as '5s'"))?;
             }
             "LATE_DATA" => {
-                if let Some(policy) = LateDataPolicy::from_str_opt(val) {
-                    late_data = policy;
-                }
+                late_data = LateDataPolicy::from_str_opt(val)
+                    .ok_or_else(|| bad_option(key, val, "'ALLOW', 'DROP' or 'RECOMPUTE'"))?;
             }
             _ => {}
         }
     }
 
-    let kafka =
-        crate::event::kafka::KafkaDeliveryConfig::from_with_params(&kv_pairs).unwrap_or_default();
+    let kafka = match KafkaDeliveryConfig::from_with_params(&kv_pairs) {
+        Some(config) => config,
+        None if to_kafka => {
+            return Err(DdlError::new(
+                "42601",
+                "DELIVERY = 'kafka' requires BROKERS and TOPIC",
+            ));
+        }
+        None => KafkaDeliveryConfig::default(),
+    };
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -317,4 +331,56 @@ fn extract_key_value_pairs(inner: &str) -> Vec<(String, String)> {
         }
     }
     result
+}
+
+/// The refusal of an option value the stream cannot use.
+fn bad_option(name: &str, value: &str, expected: &str) -> DdlError {
+    DdlError::new(
+        "42601",
+        format!("invalid {name} value '{value}'; expected {expected}"),
+    )
+}
+
+/// The operations `INCLUDE` names. An unknown word is refused: ignored, it
+/// leaves the stream without the events its author asked for.
+fn parse_include(value: &str) -> Result<OpFilter, DdlError> {
+    let mut filter = OpFilter {
+        insert: false,
+        update: false,
+        delete: false,
+    };
+    for op in value.split(',') {
+        match op.trim().to_uppercase().as_str() {
+            "INSERT" => filter.insert = true,
+            "UPDATE" => filter.update = true,
+            "DELETE" => filter.delete = true,
+            _ => {
+                return Err(bad_option(
+                    "INCLUDE",
+                    value,
+                    "a list of INSERT, UPDATE and DELETE",
+                ));
+            }
+        }
+    }
+    Ok(filter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn include_refuses_an_unknown_operation() {
+        let Ok(filter) = parse_include("insert, DELETE") else {
+            panic!("two known operations");
+        };
+        assert!(filter.insert && !filter.update && filter.delete);
+        for value in ["INSRT", "INSERT,", ""] {
+            let Err(error) = parse_include(value) else {
+                panic!("'{value}' names no operation");
+            };
+            assert_eq!(error.sqlstate, "42601");
+        }
+    }
 }

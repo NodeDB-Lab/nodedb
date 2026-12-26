@@ -310,7 +310,7 @@ pub fn export_usage(
             // Approximate: first day of month at midnight UTC.
             let days_since_epoch =
                 (year as i64 - 1970) * 365 + (year as i64 - 1969) / 4 + (month as i64 - 1) * 30;
-            Some(days_since_epoch.max(0) as u64 * 86400)
+            Some((days_since_epoch.max(0) as u64).saturating_mul(86400))
         })
         .unwrap_or(0);
 
