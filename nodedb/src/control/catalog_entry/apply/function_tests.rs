@@ -1,5 +1,3 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use super::*;
 use crate::control::planner::wasm::store::{load_wasm_binary, validate_wasm_binary};
 use crate::control::security::catalog::{FunctionParam, FunctionSecurity, FunctionVolatility};
@@ -65,14 +63,12 @@ fn missing_or_mismatched_module_never_installs_metadata() {
     let mut missing = wasm_function("missing", None);
     missing.wasm_hash =
         Some(validate_wasm_binary(b"\0asmmissing", WasmConfig::default().max_binary_size).unwrap());
-    let missing_result = catch_unwind(AssertUnwindSafe(|| put(&missing, &catalog)));
-    assert!(missing_result.is_err());
+    assert!(put(&missing, &catalog).is_err());
     assert!(catalog.get_function(1, "missing").unwrap().is_none());
 
     let mut mismatched = wasm_function("mismatched", Some(b"\0asmone".to_vec()));
     mismatched.wasm_hash = Some("not-the-module-hash".into());
-    let mismatch_result = catch_unwind(AssertUnwindSafe(|| put(&mismatched, &catalog)));
-    assert!(mismatch_result.is_err());
+    assert!(put(&mismatched, &catalog).is_err());
     assert!(catalog.get_function(1, "mismatched").unwrap().is_none());
 }
 
@@ -104,7 +100,7 @@ fn failed_atomic_replacement_rolls_back_metadata_and_blobs() {
     let replacement = wasm_function("replace", Some(b"\0asmnew".to_vec()));
     let new_hash = replacement.wasm_hash.clone().unwrap();
     catalog.fail_next_function_wasm_write_for_test();
-    let result = catch_unwind(AssertUnwindSafe(|| put(&replacement, &catalog)));
+    let result = put(&replacement, &catalog);
 
     assert!(result.is_err());
     assert_eq!(

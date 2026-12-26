@@ -9,17 +9,14 @@ use crate::control::security::catalog::function_types::{FunctionLanguage, Stored
 
 /// Apply a function definition and its transient WASM module payload.
 ///
-/// A malformed or incomplete WASM proposal is a replicated-state violation:
-/// panic before installing metadata so a node cannot advertise a function
-/// whose module it cannot execute.
+/// A malformed or incomplete WASM proposal is an error. The applier raises it,
+/// so no node advertises a function whose module it does not hold.
 pub fn put(stored: &StoredFunction, catalog: &SystemCatalog) -> crate::Result<()> {
     // Validation and local-payload recovery complete before the write
     // transaction starts. The transaction then commits metadata, module
     // installation, and old-module cleanup together.
-    let module = validate_module(stored, catalog);
-    catalog
-        .put_function_with_wasm_module(stored, module.as_deref())
-        .unwrap_or_else(|error| panic!("atomic function/WASM catalog put failed: {error}"));
+    let module = validate_module(stored, catalog)?;
+    catalog.put_function_with_wasm_module(stored, module.as_deref())?;
 
     super::owner::put_parent_owner(
         object_type::FUNCTION,
@@ -37,9 +34,7 @@ pub fn delete(
     name: &str,
     catalog: &SystemCatalog,
 ) -> crate::Result<()> {
-    catalog
-        .delete_function_with_unreferenced_wasm(database_id, tenant_id, name)
-        .unwrap_or_else(|error| panic!("atomic function/WASM catalog delete failed: {error}"));
+    catalog.delete_function_with_unreferenced_wasm(database_id, tenant_id, name)?;
 
     super::owner::delete_parent_owner(
         object_type::FUNCTION,
@@ -50,34 +45,35 @@ pub fn delete(
     )
 }
 
-fn validate_module(stored: &StoredFunction, catalog: &SystemCatalog) -> Option<Vec<u8>> {
+fn validate_module(
+    stored: &StoredFunction,
+    catalog: &SystemCatalog,
+) -> crate::Result<Option<Vec<u8>>> {
+    let refused = |detail: String| crate::Error::Internal { detail };
     if stored.language == FunctionLanguage::Sql {
-        assert!(
-            stored.wasm_module.is_none(),
-            "SQL function proposals must not carry a WASM module"
-        );
-        return None;
+        if stored.wasm_module.is_some() {
+            return Err(refused(
+                "SQL function proposals must not carry a WASM module".into(),
+            ));
+        }
+        return Ok(None);
     }
 
     let hash = stored
         .wasm_hash
         .as_deref()
-        .unwrap_or_else(|| panic!("WASM function proposal is missing wasm_hash"));
+        .ok_or_else(|| refused("WASM function proposal is missing wasm_hash".into()))?;
     let max_size = WasmConfig::default().max_binary_size;
     let bytes = match stored.wasm_module.as_deref() {
         Some(bytes) => bytes.to_vec(),
-        None => wasm::store::load_verified_wasm_binary(catalog, hash, max_size).unwrap_or_else(
-            |error| panic!("WASM function proposal lacks a valid local module: {error}"),
-        ),
+        None => wasm::store::load_verified_wasm_binary(catalog, hash, max_size)?,
     };
-    let computed_hash = wasm::store::validate_wasm_binary(&bytes, max_size)
-        .unwrap_or_else(|error| panic!("invalid replicated WASM module: {error}"));
-    assert_eq!(
-        computed_hash.as_str(),
-        hash,
-        "replicated WASM module hash does not match wasm_hash"
-    );
-    Some(bytes)
+    if wasm::store::validate_wasm_binary(&bytes, max_size)? != hash {
+        return Err(refused(
+            "replicated WASM module hash does not match wasm_hash".into(),
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
