@@ -287,8 +287,12 @@ fn stat_might_contain(stats: &Statistics, value: &Value) -> bool {
                 return true;
             };
             if let Some(v) = value.as_str() {
-                let min_str = std::str::from_utf8(min.data()).unwrap_or("");
-                let max_str = std::str::from_utf8(max.data()).unwrap_or("");
+                let (Ok(min_str), Ok(max_str)) = (
+                    std::str::from_utf8(min.data()),
+                    std::str::from_utf8(max.data()),
+                ) else {
+                    return true;
+                };
                 v >= min_str && v <= max_str
             } else {
                 true
