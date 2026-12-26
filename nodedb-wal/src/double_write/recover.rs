@@ -7,13 +7,34 @@
 //! is self-describing: a checksummed prefix carries its sequence number and
 //! length, and the record's own CRC says whether the bytes are usable.
 
-use crate::error::Result;
+use std::fs::File;
+use std::path::Path;
+
+use crate::error::{Result, WalError};
 use crate::record::WalRecord;
 
 use super::buffer::DoubleWriteBuffer;
 use super::layout::{DWB_CAPACITY, DWB_SLOT_STRIDE, SLOT_PREFIX_SIZE, SlotPrefix, slot_offset};
+use super::mode::DwbMode;
 
 impl DoubleWriteBuffer {
+    /// Open an existing buffer file read-only, for WAL recovery.
+    ///
+    /// A directory at `path` returns [`std::io::ErrorKind::IsADirectory`].
+    pub(crate) fn open_readonly(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(WalError::Io)?;
+        if file.metadata().map_err(WalError::Io)?.is_dir() {
+            return Err(WalError::Io(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                format!(
+                    "double-write buffer path '{}' is a directory",
+                    path.display()
+                ),
+            )));
+        }
+        Self::from_file(file, path, DwbMode::Buffered)
+    }
+
     /// Try to recover a WAL record by LSN from the double-write buffer.
     ///
     /// Reads the slots on disk only. A record staged since the last flush is
@@ -38,6 +59,19 @@ impl DoubleWriteBuffer {
             }
         })?;
         Ok(best.map(|(_, record)| record))
+    }
+}
+
+/// Open the companion `.dwb` file of the WAL segment at `wal_path` read-only.
+///
+/// Returns `Ok(None)` only when no `.dwb` file exists. Any other open error
+/// is returned, so the caller can decide whether recovery needs the buffer.
+pub(crate) fn open_dwb_for_reader(wal_path: &Path) -> Result<Option<DoubleWriteBuffer>> {
+    let dwb_path = wal_path.with_extension("dwb");
+    match DoubleWriteBuffer::open_readonly(&dwb_path) {
+        Ok(dwb) => Ok(Some(dwb)),
+        Err(WalError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -67,16 +101,26 @@ where
 
     for i in 0..DWB_CAPACITY as u32 {
         let offset = slot_offset(i);
-        // SAFETY: slot.as_mut_ptr is valid for `capacity()` bytes.
-        let read = unsafe {
-            libc::pread(
-                dwb.file.as_raw_fd(),
-                slot.as_mut_ptr() as *mut libc::c_void,
-                DWB_SLOT_STRIDE,
-                offset as libc::off_t,
-            )
+        let read = loop {
+            // SAFETY: slot.as_mut_ptr is valid for `capacity()` bytes.
+            let n = unsafe {
+                libc::pread(
+                    dwb.file.as_raw_fd(),
+                    slot.as_mut_ptr() as *mut libc::c_void,
+                    DWB_SLOT_STRIDE,
+                    offset as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(crate::error::WalError::Io(err));
+            }
+            break n;
         };
-        if read <= 0 {
+        if read == 0 {
             continue;
         }
         // SAFETY: the kernel populated `read` bytes starting at the buffer.
@@ -234,5 +278,51 @@ mod tests {
 
         let recovered = dwb.recover_record(3).unwrap().expect("recoverable");
         assert_eq!(recovered.payload, b"after-recovery");
+    }
+
+    #[test]
+    fn reader_open_reads_a_read_only_buffer_and_reports_absence() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("ro.wal");
+        assert!(open_dwb_for_reader(&wal_path).unwrap().is_none());
+
+        let dwb_path = wal_path.with_extension("dwb");
+        {
+            let mut dwb = open_buffered(&dwb_path);
+            mirror(&mut dwb, &record(4, b"read-only"));
+        }
+        std::fs::set_permissions(&dwb_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let mut dwb = open_dwb_for_reader(&wal_path)
+            .unwrap()
+            .expect("an existing buffer opens");
+        let recovered = dwb.recover_record(4).unwrap().expect("recoverable");
+        assert_eq!(recovered.payload, b"read-only");
+    }
+
+    #[test]
+    fn reader_open_refuses_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("dir.wal");
+        std::fs::create_dir(wal_path.with_extension("dwb")).unwrap();
+
+        let err = open_dwb_for_reader(&wal_path).unwrap_err();
+        assert!(
+            matches!(&err, WalError::Io(e) if e.kind() == std::io::ErrorKind::IsADirectory),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn pread_io_error_is_propagated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("err.dwb");
+        let mut dwb = open_buffered(&path);
+        // Replace the file handle with a write-only descriptor so pread fails with EBADF.
+        dwb.file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let err = dwb.recover_record(1).unwrap_err();
+        assert!(matches!(err, crate::error::WalError::Io(_)), "{err:?}");
     }
 }

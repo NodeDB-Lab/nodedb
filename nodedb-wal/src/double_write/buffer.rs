@@ -81,7 +81,11 @@ impl DoubleWriteBuffer {
             tracing::warn!(path = %path.display(), error = %e, mode = ?mode, "failed to open double-write buffer");
             WalError::Io(e)
         })?;
+        Self::from_file(file, path, mode)
+    }
 
+    /// Wrap an open buffer file in `mode` and read its header.
+    pub(super) fn from_file(file: File, path: &Path, mode: DwbMode) -> Result<Self> {
         let header_buf = if mode == DwbMode::Direct {
             Some(AlignedBuf::new(DWB_HEADER_STRIDE, DEFAULT_ALIGNMENT)?)
         } else {
