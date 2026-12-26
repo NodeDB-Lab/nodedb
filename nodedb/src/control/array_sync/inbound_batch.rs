@@ -19,6 +19,20 @@ use tracing::warn;
 use super::inbound::{OpApplied, OriginArrayInbound};
 use super::reject::build_reject;
 
+/// Provenance and session checks key on the frame's array, so the op must
+/// name it.
+pub(super) fn check_frame_array(array: &str, op: &ArrayOp) -> Result<(), ArrayRejectMsg> {
+    if op.header.array == array {
+        return Ok(());
+    }
+    Err(build_reject(
+        array,
+        op.header.hlc,
+        ArrayRejectReason::ShapeInvalid,
+        format!("op names array '{}'", op.header.array),
+    ))
+}
+
 impl OriginArrayInbound {
     /// Handle a batch of delta ops from a Lite peer.
     ///
@@ -29,10 +43,13 @@ impl OriginArrayInbound {
         let mut results = Vec::with_capacity(msg.op_payloads.len());
         for payload in &msg.op_payloads {
             let result = match op_codec::decode_op(payload) {
-                Ok(op) => {
-                    let provenance = self.batch_provenance(&msg.array);
-                    self.apply_op_for_result(op, payload, provenance).await
-                }
+                Ok(op) => match check_frame_array(&msg.array, &op) {
+                    Ok(()) => {
+                        let provenance = self.batch_provenance(&msg.array);
+                        self.apply_op_for_result(op, payload, provenance).await
+                    }
+                    Err(reject) => ArrayOpResult::rejected(reject),
+                },
                 Err(e) => {
                     warn!(array = %msg.array, error = %e, "array_inbound: batch decode failed");
                     ArrayOpResult::rejected(build_reject(
@@ -61,6 +78,25 @@ impl OriginArrayInbound {
         let op_hlc_bytes = op.header.hlc.to_bytes();
         let outcome = self.apply_op(op, raw_op_bytes, provenance).await;
         op_result(op_hlc_bytes, outcome)
+    }
+
+    /// Whether this node already applied `op`. An unreadable op log rejects.
+    pub(super) fn seen_before(&self, op: &ArrayOp) -> Result<bool, ArrayRejectMsg> {
+        self.engine
+            .already_seen_in_database(
+                self.database_id,
+                self.tenant_id.as_u64(),
+                &op.header.array,
+                op.header.hlc,
+            )
+            .map_err(|e| {
+                build_reject(
+                    &op.header.array,
+                    op.header.hlc,
+                    ArrayRejectReason::EngineUnavailable,
+                    format!("idempotency check: {e}"),
+                )
+            })
     }
 }
 

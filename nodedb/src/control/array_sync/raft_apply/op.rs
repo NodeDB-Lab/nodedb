@@ -90,12 +90,24 @@ pub(crate) async fn apply_array_op(
         Arc::clone(&state.array_sync_schemas),
         Arc::clone(&state.array_sync_op_log),
     );
-    if engine.already_seen_in_database(
-        database_id,
-        tenant_id.as_u64(),
-        &op.header.array,
-        op.header.hlc,
-    ) {
+    // An op-log that does not read is no proof the op applied. The entry is
+    // committed, so this replica applies it as the others do: a second write
+    // of the same cell version stores the same cell.
+    let seen = engine
+        .already_seen_in_database(
+            database_id,
+            tenant_id.as_u64(),
+            &op.header.array,
+            op.header.hlc,
+        )
+        .unwrap_or_else(|e| {
+            warn!(
+                group_id, index = log_index, array = %array, error = %e,
+                "apply_array_op: idempotency check failed; applying the committed op"
+            );
+            false
+        });
+    if seen {
         // Deduplicated before the funnel: no write happened on this apply, so
         // there is no version to publish.
         tracker.complete(

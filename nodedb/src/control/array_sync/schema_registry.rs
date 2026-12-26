@@ -149,24 +149,32 @@ impl OriginSchemaRegistry {
             engine: "array_sync".into(),
             detail: "schema_registry lock poisoned".into(),
         })?;
-        let doc = docs
-            .entry((database_id, tenant_id, array.to_owned()))
-            .or_insert_with(|| SchemaDoc::new(self.replica_id));
+        let key = (database_id, tenant_id, array.to_owned());
+        let fresh = !docs.contains_key(&key);
+        let applied = (|| -> crate::Result<()> {
+            let doc = docs
+                .entry(key.clone())
+                .or_insert_with(|| SchemaDoc::new(self.replica_id));
 
-        doc.import_snapshot(snapshot_bytes, remote_hlc, &self.hlc_gen)
-            .map_err(|e| Error::Storage {
+            doc.import_snapshot(snapshot_bytes, remote_hlc, &self.hlc_gen)
+                .map_err(|e| Error::Storage {
+                    engine: "array_sync".into(),
+                    detail: format!("schema_registry import_snapshot '{array}': {e}"),
+                })?;
+
+            let schema_hlc = doc.schema_hlc();
+            let snapshot = doc.export_snapshot().map_err(|e| Error::Storage {
                 engine: "array_sync".into(),
-                detail: format!("schema_registry import_snapshot '{array}': {e}"),
+                detail: format!("schema_registry export after import '{array}': {e}"),
             })?;
-
-        let schema_hlc = doc.schema_hlc();
-        let snapshot = doc.export_snapshot().map_err(|e| Error::Storage {
-            engine: "array_sync".into(),
-            detail: format!("schema_registry export after import '{array}': {e}"),
-        })?;
-        drop(docs);
-
-        self.persist(database_id, tenant_id, array, schema_hlc, snapshot)
+            // Persist under the lock, so disk order follows memory order.
+            self.persist(database_id, tenant_id, array, schema_hlc, snapshot)
+        })();
+        // A refused snapshot of a new array leaves no empty document behind.
+        if applied.is_err() && fresh {
+            docs.remove(&key);
+        }
+        applied
     }
 
     /// Apply a Raft-committed Loro snapshot for a default-database array.
@@ -199,23 +207,31 @@ impl OriginSchemaRegistry {
             engine: "array_sync".into(),
             detail: "schema_registry lock poisoned".into(),
         })?;
-        let doc = docs
-            .entry((database_id, tenant_id, array.to_owned()))
-            .or_insert_with(|| SchemaDoc::new(self.replica_id));
+        let key = (database_id, tenant_id, array.to_owned());
+        let fresh = !docs.contains_key(&key);
+        let applied = (|| -> crate::Result<()> {
+            let doc = docs
+                .entry(key.clone())
+                .or_insert_with(|| SchemaDoc::new(self.replica_id));
 
-        doc.import_snapshot_replicated(snapshot_bytes, committed_hlc)
-            .map_err(|e| Error::Storage {
+            doc.import_snapshot_replicated(snapshot_bytes, committed_hlc)
+                .map_err(|e| Error::Storage {
+                    engine: "array_sync".into(),
+                    detail: format!("schema_registry import_snapshot_replicated '{array}': {e}"),
+                })?;
+
+            let snapshot = doc.export_snapshot().map_err(|e| Error::Storage {
                 engine: "array_sync".into(),
-                detail: format!("schema_registry import_snapshot_replicated '{array}': {e}"),
+                detail: format!("schema_registry export after replicated import '{array}': {e}"),
             })?;
-
-        let snapshot = doc.export_snapshot().map_err(|e| Error::Storage {
-            engine: "array_sync".into(),
-            detail: format!("schema_registry export after replicated import '{array}': {e}"),
-        })?;
-        drop(docs);
-
-        self.persist(database_id, tenant_id, array, committed_hlc, snapshot)
+            // Persist under the lock, so disk order follows memory order.
+            self.persist(database_id, tenant_id, array, committed_hlc, snapshot)
+        })();
+        // A refused snapshot of a new array leaves no empty document behind.
+        if applied.is_err() && fresh {
+            docs.remove(&key);
+        }
+        applied
     }
 
     /// Decode and return the schema for a default-database array.
