@@ -558,3 +558,57 @@ async fn prune_past_the_bound_does_not_wait_on_itself() {
     control.detach_executor();
     assert_eq!(chain_verdict(&state), None);
 }
+
+/// A malformed audit WAL record does not stop the flush. The flush records a
+/// quarantine row that holds the record bytes, then commits the range.
+#[tokio::test]
+async fn malformed_audit_wal_record_is_quarantined_and_flush_continues() {
+    use crate::control::security::audit::HARD_BOUND_MULTIPLE;
+
+    const CORRUPT: &[u8] = b"\xff\xffnot-a-valid-audit-entry";
+
+    let (state, _dir) = test_state();
+    assert!(state.flush_audit_log(), "the buffer starts empty");
+    state.lock_audit().set_flush_bound(1);
+    let control = state.lock_audit().flush_control();
+    control.inject_catalog_fault(true);
+
+    // Spill entries into the WAL-only range.
+    record(&state, "before-corrupt", HARD_BOUND_MULTIPLE + 5);
+    assert!(state.lock_audit().wal_only().is_some());
+
+    // Inject a malformed AuditEntry payload directly into the audit WAL.
+    state
+        .wal
+        .append_audit_durable(CORRUPT, 7)
+        .expect("append corrupt audit WAL record");
+
+    control.inject_catalog_fault(false);
+    assert!(
+        state.flush_audit_log(),
+        "one malformed record must not stop every later flush"
+    );
+    // The quarantine row joins the WAL-only range, so the next flush commits it.
+    assert!(state.flush_audit_log());
+    assert!(
+        state.lock_audit().wal_only().is_none(),
+        "the WAL-only range is committed"
+    );
+
+    let quarantined = state
+        .recent_audit_entries(10, |entry| {
+            entry.event == AuditEvent::AuditRecordQuarantined
+        })
+        .expect("read audit entries");
+    assert_eq!(
+        quarantined.len(),
+        1,
+        "one quarantine row per malformed record"
+    );
+    assert!(
+        quarantined[0].detail.contains(&hex::encode(CORRUPT)),
+        "the quarantine row holds the record bytes: {}",
+        quarantined[0].detail
+    );
+    assert!(quarantined[0].detail.contains("data_lsn 7"));
+}

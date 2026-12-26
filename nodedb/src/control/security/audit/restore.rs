@@ -5,6 +5,7 @@
 //! Every recorded entry reaches the audit WAL before its record call returns.
 //! A crash can leave WAL entries that no flush committed.
 //! Boot commits those entries to the catalog before the server takes traffic.
+//! A WAL record that does not decode reaches the catalog as a quarantine row that holds its bytes.
 //! The log then continues the seq counter and the hash chain from the newest persisted entry.
 
 use std::ops::ControlFlow;
@@ -12,7 +13,8 @@ use std::sync::Arc;
 
 use tracing::{info, warn};
 
-use super::entry::{AuditEntry, hash_entry};
+use super::entry::{AuditEntry, hash_entry, now_us};
+use super::event::AuditEvent;
 use super::flush_control::DEFAULT_FLUSH_BOUND;
 use super::log::AuditLog;
 use super::wal_sink::AuditWalSink;
@@ -32,11 +34,15 @@ pub fn restore_audit_log(
     // The next boot starts above that prefix.
     let mut chunk: Vec<AuditEntry> = Vec::with_capacity(DEFAULT_FLUSH_BOUND);
     let mut committed = 0usize;
-    wal.scan_audit_entries(|_data_lsn, bytes| {
+    let mut malformed: Vec<(u64, Vec<u8>)> = Vec::new();
+    wal.scan_audit_entries(|data_lsn, bytes| {
         match zerompk::from_msgpack::<AuditEntry>(bytes) {
             Ok(entry) if entry.seq > persisted_max => chunk.push(entry),
             Ok(_) => {}
-            Err(e) => warn!(error = %e, "skipping malformed audit WAL record"),
+            Err(e) => {
+                warn!(error = %e, data_lsn, "quarantining malformed audit WAL record");
+                malformed.push((data_lsn, bytes.to_vec()));
+            }
         }
         if chunk.len() >= DEFAULT_FLUSH_BOUND {
             catalog.append_audit_entries(&chunk)?;
@@ -53,7 +59,9 @@ pub fn restore_audit_log(
             "committed unflushed audit WAL entries to the catalog"
         );
     }
-    // The catalog now holds every WAL record, so the WAL drops them all.
+    // An error here returns before the truncation, so the WAL keeps every record.
+    quarantine_records(catalog, &malformed)?;
+    // The catalog now holds every WAL record, decoded or quarantined, so the WAL drops them all.
     wal.truncate_audit_through(wal.audit_last_lsn()?)?;
 
     let mut log = AuditLog::new(DEFAULT_FLUSH_BOUND);
@@ -63,6 +71,53 @@ pub fn restore_audit_log(
     }
     log.set_wal_sink(Arc::clone(wal) as Arc<dyn AuditWalSink>);
     Ok(log)
+}
+
+/// The detail of the quarantine row for the undecodable audit WAL record `bytes` at `data_lsn`.
+pub(crate) fn quarantine_detail(data_lsn: u64, bytes: &[u8]) -> String {
+    format!(
+        "undecodable audit WAL record, data_lsn {data_lsn}, {} bytes: {}",
+        bytes.len(),
+        hex::encode(bytes)
+    )
+}
+
+/// Commit one `AuditRecordQuarantined` row per record in `records`, chained after the newest
+/// persisted entry.
+fn quarantine_records(catalog: &SystemCatalog, records: &[(u64, Vec<u8>)]) -> crate::Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let newest = catalog.load_audit_newest()?;
+    let mut next_seq = newest
+        .as_ref()
+        .map_or(1, |entry| entry.seq.saturating_add(1));
+    let mut prev_hash = newest.as_ref().map(hash_entry).unwrap_or_default();
+    let mut rows = Vec::with_capacity(records.len());
+    for (data_lsn, bytes) in records {
+        let row = AuditEntry {
+            seq: next_seq,
+            timestamp_us: now_us(),
+            event: AuditEvent::AuditRecordQuarantined,
+            tenant_id: None,
+            database_id: None,
+            auth_user_id: String::new(),
+            auth_user_name: String::new(),
+            session_id: String::new(),
+            source: "audit_restore".to_string(),
+            detail: quarantine_detail(*data_lsn, bytes),
+            prev_hash,
+        };
+        prev_hash = hash_entry(&row);
+        next_seq = next_seq.saturating_add(1);
+        rows.push(row);
+    }
+    catalog.append_audit_entries(&rows)?;
+    warn!(
+        count = rows.len(),
+        "quarantined undecodable audit WAL records in the catalog"
+    );
+    Ok(())
 }
 
 /// Test support: an audit log whose WAL sink is a fresh on-disk WAL in `dir`.
