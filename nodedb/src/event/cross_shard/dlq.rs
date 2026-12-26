@@ -21,10 +21,14 @@ const CROSS_SHARD_DLQ: TableDefinition<u64, &[u8]> = TableDefinition::new("cross
 const DEFAULT_MAX_ENTRIES: usize = 100_000;
 
 /// A cross-shard write that exhausted all retries.
-#[derive(Debug, Clone, zerompk::ToMessagePack, zerompk::FromMessagePack)]
+///
+/// The MessagePack form lives in `dlq_codec.rs`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CrossShardDlqEntry {
     /// Monotonic entry identifier.
     pub entry_id: u64,
+    /// Database that owns the source data.
+    pub database_id: u64,
     /// Tenant that owns the source data.
     pub tenant_id: u64,
     /// Collection that triggered this cross-shard write.
@@ -56,6 +60,7 @@ pub struct CrossShardDlqEntry {
 
 /// Parameters for enqueuing a new DLQ entry.
 pub struct DlqEnqueueParams {
+    pub database_id: u64,
     pub tenant_id: u64,
     pub source_collection: String,
     pub sql: String,
@@ -119,6 +124,7 @@ impl CrossShardDlq {
 
         let entry = CrossShardDlqEntry {
             entry_id,
+            database_id: params.database_id,
             tenant_id: params.tenant_id,
             source_collection: params.source_collection,
             sql: params.sql,
@@ -162,9 +168,12 @@ impl CrossShardDlq {
         self.entries.iter().filter(|e| !e.resolved).collect()
     }
 
-    /// List unresolved entries for a specific collection, optionally since a timestamp.
+    /// List unresolved entries for a specific `(database_id, tenant_id, collection)`,
+    /// optionally since a timestamp.
     pub fn list_for_collection(
         &self,
+        database_id: u64,
+        tenant_id: u64,
         collection: &str,
         since_epoch_ms: Option<u64>,
     ) -> Vec<&CrossShardDlqEntry> {
@@ -172,6 +181,8 @@ impl CrossShardDlq {
             .iter()
             .filter(|e| {
                 !e.resolved
+                    && e.database_id == database_id
+                    && e.tenant_id == tenant_id
                     && e.source_collection == collection
                     && since_epoch_ms.is_none_or(|since| e.created_at >= since)
             })
@@ -205,14 +216,16 @@ impl CrossShardDlq {
         self.entries.is_empty()
     }
 
-    /// Get entries ready for replay (unresolved, for a collection, since a time).
-    /// Returns owned clones suitable for async replay.
+    /// Get entries ready for replay (unresolved, for `(database_id, tenant_id, collection)`,
+    /// since a time). Returns owned clones suitable for async replay.
     ///
     /// An entry older than [`super::dedup::DLQ_REPLAY_WINDOW_MS`] is never a
     /// candidate: its receiver can have pruned the dedup key, so a replay
     /// applies the write twice.
     pub fn replay_candidates(
         &self,
+        database_id: u64,
+        tenant_id: u64,
         collection: &str,
         since_epoch_ms: u64,
     ) -> Vec<CrossShardDlqEntry> {
@@ -225,6 +238,8 @@ impl CrossShardDlq {
             .iter()
             .filter(|e| {
                 !e.resolved
+                    && e.database_id == database_id
+                    && e.tenant_id == tenant_id
                     && e.source_collection == collection
                     && e.created_at >= since_epoch_ms.max(oldest)
             })
@@ -232,6 +247,9 @@ impl CrossShardDlq {
             .collect()
     }
 }
+
+#[path = "dlq_codec.rs"]
+mod codec;
 
 #[cfg(test)]
 #[path = "dlq_tests.rs"]

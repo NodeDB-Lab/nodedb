@@ -91,6 +91,23 @@ pub struct CrossShardDedup {
     /// Keys whose redb write failed. The WAL still holds them, so a restart
     /// restores them; until then this set answers for them.
     unpersisted: std::sync::Mutex<std::collections::HashSet<CrossShardAppliedKey>>,
+    /// Keys whose request is executing now, on either delivery path.
+    in_flight: std::sync::Mutex<std::collections::HashSet<CrossShardAppliedKey>>,
+}
+
+/// Holds a key as executing until dropped.
+pub(crate) struct InFlight<'a> {
+    set: &'a std::sync::Mutex<std::collections::HashSet<CrossShardAppliedKey>>,
+    key: CrossShardAppliedKey,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.key);
+    }
 }
 
 fn storage_error(what: &str, error: impl std::fmt::Display) -> crate::Error {
@@ -136,6 +153,17 @@ impl CrossShardDedup {
         Ok(Self {
             db,
             unpersisted: std::sync::Mutex::new(std::collections::HashSet::new()),
+            in_flight: Default::default(),
+        })
+    }
+
+    /// Claim `key` for execution. `None` while another delivery of it runs,
+    /// so it cannot apply a second time.
+    pub(crate) fn claim_in_flight(&self, key: &CrossShardAppliedKey) -> Option<InFlight<'_>> {
+        let mut set = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        set.insert(key.clone()).then(|| InFlight {
+            set: &self.in_flight,
+            key: key.clone(),
         })
     }
 

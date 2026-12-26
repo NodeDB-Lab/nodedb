@@ -309,6 +309,7 @@ async fn drain_retry_queue(
         let mut dlq_guard = dlq.lock().unwrap_or_else(|p| p.into_inner());
         for entry in exhausted {
             let enqueued = dlq_guard.enqueue(DlqEnqueueParams {
+                database_id: entry.request.database_id,
                 tenant_id: entry.request.tenant_id,
                 source_collection: entry.request.source_collection.clone(),
                 sql: entry.request.sql.clone(),

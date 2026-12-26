@@ -10,8 +10,7 @@
 //!    recorded atomically with the writes
 //! 4. Returns a `CrossShardWriteResponse` as ACK
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tracing::{debug, trace, warn};
 
@@ -39,22 +38,6 @@ pub struct CrossShardReceiver {
     shared_state: Arc<SharedState>,
     metrics: Arc<CrossShardMetrics>,
     node_id: u64,
-    /// Keys whose request is executing now. A re-send that arrives while the
-    /// first delivery still runs is refused, so it cannot apply a second time.
-    in_flight: Mutex<HashSet<CrossShardAppliedKey>>,
-}
-
-/// Removes a key from the in-flight set when its delivery ends.
-struct InFlight<'a> {
-    set: &'a Mutex<HashSet<CrossShardAppliedKey>>,
-    key: CrossShardAppliedKey,
-}
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        let mut set = self.set.lock().unwrap_or_else(|p| p.into_inner());
-        set.remove(&self.key);
-    }
 }
 
 impl CrossShardReceiver {
@@ -69,7 +52,6 @@ impl CrossShardReceiver {
             shared_state,
             metrics,
             node_id,
-            in_flight: Mutex::new(HashSet::new()),
         }
     }
 
@@ -111,20 +93,13 @@ impl CrossShardReceiver {
         self.metrics.record_received();
 
         let key = applied_key_of(&request);
-        let _in_flight = {
-            let mut set = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
-            if !set.insert(key.clone()) {
-                self.metrics.record_failure();
-                let resp = CrossShardWriteResponse::error(
-                    request.source_lsn,
-                    "the same request is already executing; retry".into(),
-                );
-                return self.build_response(envelope.source_node, envelope.vshard_id, &resp);
-            }
-            InFlight {
-                set: &self.in_flight,
-                key: key.clone(),
-            }
+        let Some(_in_flight) = self.dedup.claim_in_flight(&key) else {
+            self.metrics.record_failure();
+            let resp = CrossShardWriteResponse::error(
+                request.source_lsn,
+                "the same request is already executing; retry".into(),
+            );
+            return self.build_response(envelope.source_node, envelope.vshard_id, &resp);
         };
         match self.dedup.is_applied(&key) {
             Ok(false) => {}
@@ -346,6 +321,12 @@ pub(crate) async fn apply_here(
         .ok_or_else(|| crate::Error::Dispatch {
             detail: "cross-shard dedup store not initialised".into(),
         })?;
+    let Some(_in_flight) = dedup.claim_in_flight(&key) else {
+        return Ok(CrossShardWriteResponse::error(
+            request.source_lsn,
+            "the same request is already executing; retry".into(),
+        ));
+    };
     if dedup.is_applied(&key)? {
         return Ok(CrossShardWriteResponse::duplicate(request.source_lsn));
     }

@@ -177,6 +177,7 @@ fn refused(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .enqueue(DlqEnqueueParams {
+            database_id: request.database_id,
             tenant_id: request.tenant_id,
             source_collection: request.source_collection.clone(),
             sql: request.sql.clone(),
