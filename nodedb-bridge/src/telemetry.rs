@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Lock-free per-core telemetry buffer.
+//! Per-core telemetry ring buffer.
 //!
 //! Data Plane cores MUST NOT serve HTTP endpoints or accept Prometheus scrapes.
-//! Instead, each core writes metric samples into a lock-free ring buffer.
+//! Instead, each core writes metric samples into a bounded ring buffer.
 //! The Control Plane (Tokio) reads these buffers and serves aggregated metrics.
-//!
-//! This ensures observability never introduces jitter on the Data Plane.
 //!
 //! ## Design
 //!
 //! - One `TelemetryRing` per Data Plane core.
-//! - Producer: the Data Plane core (single writer, no contention).
-//! - Consumer: the Control Plane metrics exporter (periodic drain).
 //! - Overflow policy: drop oldest samples (metrics are ephemeral).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// A single metric sample written by a Data Plane core.
 #[derive(Debug, Clone, Copy)]
@@ -41,40 +37,27 @@ pub enum MetricValue {
     Histogram(f64),
 }
 
+struct RingState {
+    slots: Box<[MetricSample]>,
+    head: usize,
+    len: usize,
+    dropped: u64,
+}
+
 /// Fixed-capacity ring buffer for metric samples from a single Data Plane core.
 ///
-/// Single-producer (Data Plane core), single-consumer (Control Plane exporter).
 /// On overflow, the oldest samples are silently dropped — this is acceptable
 /// for metrics because they are ephemeral and the exporter scrapes frequently.
 pub struct TelemetryRing {
-    /// Slot array.
-    slots: Box<[MetricSample]>,
-
-    /// Write cursor (Data Plane only). Monotonically increasing.
-    write_pos: AtomicU64,
-
-    /// Read cursor (Control Plane only). Chases write_pos.
-    read_pos: AtomicU64,
-
-    /// Capacity (power of two).
+    state: Mutex<RingState>,
     capacity: usize,
-
-    /// Bitmask for fast modulo.
     mask: usize,
-
-    /// Count of samples dropped due to overflow.
-    dropped: AtomicU64,
 }
-
-// SAFETY: Same SPSC argument as the bridge buffer — single producer, single consumer,
-// disjoint slots. The atomics are the only shared state.
-unsafe impl Send for TelemetryRing {}
-unsafe impl Sync for TelemetryRing {}
 
 impl TelemetryRing {
     /// Create a new telemetry ring with the given capacity (rounded to power of two).
     pub fn new(capacity: usize) -> Self {
-        let capacity = capacity.next_power_of_two();
+        let capacity = capacity.max(1).next_power_of_two();
         let mask = capacity - 1;
 
         let default_sample = MetricSample {
@@ -84,66 +67,66 @@ impl TelemetryRing {
         };
 
         Self {
-            slots: vec![default_sample; capacity].into_boxed_slice(),
-            write_pos: AtomicU64::new(0),
-            read_pos: AtomicU64::new(0),
+            state: Mutex::new(RingState {
+                slots: vec![default_sample; capacity].into_boxed_slice(),
+                head: 0,
+                len: 0,
+                dropped: 0,
+            }),
             capacity,
             mask,
-            dropped: AtomicU64::new(0),
         }
     }
 
     /// Record a metric sample (called from Data Plane core).
     ///
-    /// Lock-free, allocation-free. If the ring is full, the oldest sample
+    /// Allocation-free. If the ring is full, the oldest sample
     /// is overwritten and the drop counter incremented.
-    pub fn record(&mut self, sample: MetricSample) {
-        let pos = self.write_pos.load(Ordering::Relaxed);
-        let read = self.read_pos.load(Ordering::Relaxed);
-
-        // If we've lapped the reader, advance the reader (drop oldest).
-        if pos.wrapping_sub(read) >= self.capacity as u64 {
-            self.read_pos.store(
-                pos.wrapping_sub(self.capacity as u64 - 1),
-                Ordering::Relaxed,
-            );
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+    pub fn record(&self, sample: MetricSample) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.len == self.capacity {
+            let idx = state.head;
+            state.slots[idx] = sample;
+            state.head = (state.head + 1) & self.mask;
+            state.dropped = state.dropped.wrapping_add(1);
+        } else {
+            let idx = (state.head + state.len) & self.mask;
+            state.slots[idx] = sample;
+            state.len += 1;
         }
-
-        let idx = (pos as usize) & self.mask;
-        self.slots[idx] = sample;
-        self.write_pos.store(pos.wrapping_add(1), Ordering::Release);
     }
 
     /// Drain all available samples into the provided buffer (called from Control Plane).
     ///
     /// Returns the number of samples drained.
     pub fn drain_into(&self, buf: &mut Vec<MetricSample>) -> usize {
-        let write = self.write_pos.load(Ordering::Acquire);
-        let read = self.read_pos.load(Ordering::Relaxed);
-
-        let available = write.wrapping_sub(read) as usize;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let available = state.len;
         if available == 0 {
             return 0;
         }
 
+        buf.reserve(available);
         for i in 0..available {
-            let idx = ((read.wrapping_add(i as u64)) as usize) & self.mask;
-            buf.push(self.slots[idx]);
+            let idx = (state.head + i) & self.mask;
+            buf.push(state.slots[idx]);
         }
 
-        self.read_pos.store(write, Ordering::Release);
+        state.head = 0;
+        state.len = 0;
         available
     }
 
     /// Number of samples dropped due to ring overflow.
     pub fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).dropped
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn sample(id: u32, val: u64) -> MetricSample {
@@ -156,7 +139,7 @@ mod tests {
 
     #[test]
     fn basic_record_and_drain() {
-        let mut ring = TelemetryRing::new(8);
+        let ring = TelemetryRing::new(8);
 
         ring.record(sample(1, 100));
         ring.record(sample(2, 200));
@@ -171,22 +154,21 @@ mod tests {
 
     #[test]
     fn overflow_drops_oldest() {
-        let mut ring = TelemetryRing::new(4);
+        let ring = TelemetryRing::new(4);
 
         // Write 6 samples into a capacity-4 ring.
         for i in 0..6 {
             ring.record(sample(i, i as u64));
         }
 
-        assert!(ring.dropped_count() > 0);
+        assert_eq!(ring.dropped_count(), 2);
 
         let mut buf = Vec::new();
         ring.drain_into(&mut buf);
 
-        // Should have the most recent samples, not the oldest.
-        assert!(!buf.is_empty());
-        let last = buf.last().unwrap();
-        assert_eq!(last.metric_id, 5);
+        assert_eq!(buf.len(), 4);
+        assert_eq!(buf[0].metric_id, 2);
+        assert_eq!(buf[3].metric_id, 5);
     }
 
     #[test]
@@ -194,5 +176,28 @@ mod tests {
         let ring = TelemetryRing::new(8);
         let mut buf = Vec::new();
         assert_eq!(ring.drain_into(&mut buf), 0);
+    }
+
+    #[test]
+    fn concurrent_record_and_drain_is_safe() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TelemetryRing>();
+
+        let ring = Arc::new(TelemetryRing::new(16));
+        let producer = Arc::clone(&ring);
+        let handle = std::thread::spawn(move || {
+            for i in 0..1000u32 {
+                producer.record(sample(i, i as u64));
+            }
+        });
+
+        let mut drained = Vec::new();
+        while !handle.is_finished() {
+            ring.drain_into(&mut drained);
+        }
+        handle.join().unwrap();
+        ring.drain_into(&mut drained);
+
+        assert_eq!(drained.len() as u64 + ring.dropped_count(), 1000);
     }
 }
