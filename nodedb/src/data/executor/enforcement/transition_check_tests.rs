@@ -212,3 +212,69 @@ fn division_by_zero_predicate_errors_with_division_by_zero_code() {
         Err(ErrorCode::DivisionByZero)
     ));
 }
+
+#[test]
+fn non_boolean_predicate_follows_general_check_rule() {
+    let crs = nodedb_crs::CrsContext::builtin_only();
+    let old = serde_json::json!({"approved": 0, "amount": 10});
+
+    // Integer 0 rejects; non-zero integer admits, matching general CHECK.
+    let int_check = make_check("approved_flag", SqlExpr::Column("approved".into()));
+    assert!(matches!(
+        check_transition_predicates(
+            "coll",
+            std::slice::from_ref(&int_check),
+            &old,
+            &serde_json::json!({"approved": 0}),
+            &crs,
+        ),
+        Err(ErrorCode::TransitionCheckViolation { .. })
+    ));
+    assert!(
+        check_transition_predicates(
+            "coll",
+            &[int_check],
+            &old,
+            &serde_json::json!({"approved": 1}),
+            &crs,
+        )
+        .is_ok()
+    );
+
+    // Arithmetic yielding 0 rejects.
+    let diff_check = make_check(
+        "diff",
+        SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Column("amount".into())),
+            op: BinaryOp::Sub,
+            right: Box::new(SqlExpr::OldColumn("amount".into())),
+        },
+    );
+    assert!(matches!(
+        check_transition_predicates(
+            "coll",
+            &[diff_check],
+            &old,
+            &serde_json::json!({"amount": 10}),
+            &crs,
+        ),
+        Err(ErrorCode::TransitionCheckViolation { .. })
+    ));
+
+    // Other non-boolean values (string, float) reject rather than admitting.
+    for val in [
+        serde_json::json!({"v": "yes"}),
+        serde_json::json!({"v": ""}),
+        serde_json::json!({"v": 1.5}),
+        serde_json::json!({"v": 0.0}),
+    ] {
+        let check = make_check("non_bool", SqlExpr::Column("v".into()));
+        assert!(
+            matches!(
+                check_transition_predicates("coll", &[check], &old, &val, &crs),
+                Err(ErrorCode::TransitionCheckViolation { .. })
+            ),
+            "must reject non-boolean value {val}"
+        );
+    }
+}

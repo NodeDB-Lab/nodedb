@@ -8,7 +8,7 @@
 //! IN becomes an OR of equalities. BETWEEN becomes two comparisons.
 
 use super::error::ExprParseError;
-use super::parser::{expect_keyword, parse_additive, parse_arg_list, peek_keyword};
+use super::parser::{ParseState, expect_keyword, parse_additive, parse_arg_list, peek_keyword};
 use super::tokenizer::Token;
 use crate::expr::{BinaryOp, SqlExpr};
 use nodedb_types::Value;
@@ -18,16 +18,15 @@ use nodedb_types::Value;
 pub(super) fn parse_postfix_predicate(
     operand: SqlExpr,
     tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
+    state: &mut ParseState,
 ) -> Result<SqlExpr, ExprParseError> {
-    if peek_keyword(tokens, *pos, "IS") {
-        *pos += 1;
-        let negated = peek_keyword(tokens, *pos, "NOT");
+    if peek_keyword(tokens, state.pos, "IS") {
+        state.pos += 1;
+        let negated = peek_keyword(tokens, state.pos, "NOT");
         if negated {
-            *pos += 1;
+            state.pos += 1;
         }
-        expect_keyword(tokens, pos, "NULL")?;
+        expect_keyword(tokens, &mut state.pos, "NULL")?;
         return Ok(SqlExpr::IsNull {
             expr: Box::new(operand),
             negated,
@@ -35,11 +34,11 @@ pub(super) fn parse_postfix_predicate(
     }
 
     // `NOT` after an operand only ever opens a negated predicate.
-    let negated = peek_keyword(tokens, *pos, "NOT")
+    let negated = peek_keyword(tokens, state.pos, "NOT")
         && ["LIKE", "ILIKE", "IN", "BETWEEN"]
             .iter()
-            .any(|keyword| peek_keyword(tokens, *pos + 1, keyword));
-    let start = if negated { *pos + 1 } else { *pos };
+            .any(|keyword| peek_keyword(tokens, state.pos + 1, keyword));
+    let start = if negated { state.pos + 1 } else { state.pos };
 
     let predicate = if peek_keyword(tokens, start, "LIKE") || peek_keyword(tokens, start, "ILIKE") {
         let name = if peek_keyword(tokens, start, "ILIKE") {
@@ -47,28 +46,28 @@ pub(super) fn parse_postfix_predicate(
         } else {
             "like"
         };
-        *pos = start + 1;
-        let pattern = parse_additive(tokens, pos, depth)?;
+        state.pos = start + 1;
+        let pattern = parse_additive(tokens, state)?;
         let mut args = vec![operand, pattern];
-        if peek_keyword(tokens, *pos, "ESCAPE") {
-            *pos += 1;
-            args.push(parse_additive(tokens, pos, depth)?);
+        if peek_keyword(tokens, state.pos, "ESCAPE") {
+            state.pos += 1;
+            args.push(parse_additive(tokens, state)?);
         }
         SqlExpr::Function {
             name: name.to_string(),
             args,
         }
     } else if peek_keyword(tokens, start, "IN") {
-        *pos = start + 1;
-        let list = parse_arg_list(tokens, pos, depth)?;
+        state.pos = start + 1;
+        let list = parse_arg_list(tokens, state)?;
         // `IN` is an OR of equalities, so a negated list is built from
         // inequalities joined by AND rather than wrapped below.
         return Ok(in_list(operand, list, negated));
     } else if peek_keyword(tokens, start, "BETWEEN") {
-        *pos = start + 1;
-        let low = parse_additive(tokens, pos, depth)?;
-        expect_keyword(tokens, pos, "AND")?;
-        let high = parse_additive(tokens, pos, depth)?;
+        state.pos = start + 1;
+        let low = parse_additive(tokens, state)?;
+        expect_keyword(tokens, &mut state.pos, "AND")?;
+        let high = parse_additive(tokens, state)?;
         // `NOT BETWEEN` is the outside of the range, built directly.
         return Ok(between(operand, low, high, negated));
     } else {
@@ -76,7 +75,7 @@ pub(super) fn parse_postfix_predicate(
     };
 
     Ok(if negated {
-        SqlExpr::Negate(Box::new(predicate))
+        SqlExpr::logical_not(predicate)
     } else {
         predicate
     })

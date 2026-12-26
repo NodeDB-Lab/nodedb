@@ -37,7 +37,10 @@ pub fn check_transition_predicates(
             .predicate
             .eval_with_old(&new_val, &old_val, crs)
             .map_err(ErrorCode::from)?;
-        let truth = Truth::from_value(&result).unwrap_or(Truth::True);
+        let truth = match result {
+            nodedb_types::Value::Integer(n) => Truth::from_bool(n != 0),
+            ref other => Truth::from_value(other).unwrap_or(Truth::False),
+        };
         if !Edge::TransitionCheck.admits(truth) {
             return Err(ErrorCode::TransitionCheckViolation {
                 collection: collection.to_string(),
