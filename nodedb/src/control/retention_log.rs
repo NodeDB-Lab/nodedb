@@ -197,6 +197,7 @@ pub(crate) async fn run_retention(
         return Ok(());
     }
     state.wal.appender(NO_APPLY_KEY).append_temporal_purge(
+        database_id,
         tenant_id,
         engine.wire_tag(),
         object,

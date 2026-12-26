@@ -19,21 +19,20 @@ fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
 }
 
-/// Whether a continuous aggregate exists in the in-memory registry for the
-/// identity tenant. Used by the router's IF EXISTS short-circuit guard.
+/// Whether a continuous aggregate exists in the catalog for the identity
+/// tenant. A catalog read error is not an absent aggregate. Used by the router's IF EXISTS short-circuit guard.
 pub fn continuous_aggregate_exists(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     name: &str,
-) -> bool {
-    state
+) -> Result<bool, DdlError> {
+    Ok(state
         .credentials
         .catalog()
         .get_continuous_aggregate(database_id.as_u64(), identity.tenant_id.as_u64(), name)
-        .ok()
-        .flatten()
-        .is_some()
+        .map_err(|e| DdlError::from_error_in_context("catalog error", &e))?
+        .is_some())
 }
 
 /// `DROP CONTINUOUS AGGREGATE <name>`.

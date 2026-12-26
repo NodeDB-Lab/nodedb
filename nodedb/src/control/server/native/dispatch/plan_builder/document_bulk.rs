@@ -132,13 +132,17 @@ pub(crate) async fn build_insert_select(
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
     refuse_crdt_set_write(ctx, collection, "a native insert_select")?;
-    let source = fields
-        .source_collection
-        .as_ref()
-        .ok_or_else(|| crate::Error::BadRequest {
-            detail: "missing 'source_collection'".to_string(),
-        })?
-        .clone();
+    let raw_source =
+        fields
+            .source_collection
+            .as_deref()
+            .ok_or_else(|| crate::Error::BadRequest {
+                detail: "missing 'source_collection'".to_string(),
+            })?;
+    let source = crate::control::server::shared::request_collection::request_collection(
+        ctx.database_id(),
+        raw_source,
+    )?;
     // The op reads its source page by page as stored documents, so only a
     // document source has rows it can read. Any other engine is refused by
     // name, never copied as zero rows.

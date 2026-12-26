@@ -2,9 +2,8 @@
 
 //! Live query subscriptions via WebSocket.
 //!
-//! HTTP upgrade to WebSocket. Client sends a query filter (collection +
-//! optional predicates). Server evaluates each committed mutation against
-//! the filter and pushes matching changes in real-time.
+//! The request, notification and counter types of a WebSocket subscription.
+//! No route serves them yet, so nothing applies `filter`.
 //!
 //! Protocol:
 //! 1. Client → `{ "collection": "orders", "filter": {"status": "pending"} }`
@@ -17,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::control::change_stream::ChangeEvent;
-use crate::types::TenantId;
 
 /// Client subscription request.
 #[derive(Debug, Clone, Deserialize)]
@@ -25,7 +23,6 @@ pub struct SubscriptionRequest {
     /// Collection to watch.
     pub collection: String,
     /// Optional field-level filter (JSON object).
-    /// Only events matching ALL filter fields are delivered.
     #[serde(default)]
     pub filter: Option<serde_json::Value>,
     /// Optional tenant scope override (superuser only).
@@ -126,37 +123,6 @@ impl SubscriptionManager {
     pub fn events_dropped(&self) -> u64 {
         self.events_dropped.load(Ordering::Relaxed)
     }
-}
-
-/// Check if a change event matches a subscription's filter.
-///
-/// If no filter is set, all events for the collection match.
-/// If a filter is set, the event matches if all filter fields
-/// are present in the event metadata (shallow JSON comparison).
-pub fn matches_filter(
-    event: &ChangeEvent,
-    collection: &str,
-    tenant_id: TenantId,
-    filter: Option<&serde_json::Value>,
-) -> bool {
-    if event.collection != collection {
-        return false;
-    }
-    if event.tenant_id != tenant_id {
-        return false;
-    }
-    // If no filter, all events for this collection match.
-    if filter.is_none() {
-        return true;
-    }
-    // Filter matching happens at the document level, not the event level.
-    // Since change events don't carry the full document body (only doc_id),
-    // filter evaluation would require a secondary read. For now, we deliver
-    // all events for the collection and let the client filter.
-    //
-    // Future: integrate with the change stream to carry relevant fields
-    // in the event payload for server-side filtering without a secondary read.
-    true
 }
 
 #[cfg(test)]

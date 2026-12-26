@@ -170,3 +170,94 @@ fn wal_append_kv_op_preserves_now_override_for_delta_and_resolved_writes() {
         assert_eq!(outcome.resolved_now_ms, Some(leader_ms));
     }
 }
+
+#[test]
+fn resolved_write_validates_all_mutations_before_appending() {
+    use nodedb_physical::physical_plan::KvResolvedMutation;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("kv_batch.wal")).expect("open wal");
+    let appender = wal
+        .appender(NO_APPLY_KEY)
+        .with_event_source(crate::event::EventSource::User);
+    let col = QualifiedCollection::new(DatabaseId::DEFAULT, "cache");
+    let tid = TenantId::new(1);
+    let vs = VShardId::new(0);
+    let db = DatabaseId::DEFAULT;
+
+    let op = KvOp::ResolvedWrite {
+        mutations: vec![
+            KvResolvedMutation::Put {
+                collection: col.clone(),
+                key: b"ok".to_vec(),
+                value: b"v".to_vec(),
+                ttl_ms: 0,
+                expire_at_ms: 0,
+                surrogate: Surrogate::new(1),
+                precondition: None,
+                expected_expire_at_ms: None,
+            },
+            KvResolvedMutation::Put {
+                collection: col,
+                key: b"too_big".to_vec(),
+                value: vec![0u8; nodedb_types::MAX_ROW_IMAGE_BYTES + 1],
+                ttl_ms: 0,
+                expire_at_ms: 0,
+                surrogate: Surrogate::new(2),
+                precondition: None,
+                expected_expire_at_ms: None,
+            },
+        ],
+        response_payload: Vec::new(),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+    };
+    assert!(wal_append_kv_op(appender, tid, vs, db, &op, None).is_err());
+    wal.sync().expect("sync");
+    assert!(
+        wal.replay().expect("replay").is_empty(),
+        "failed batch must not leave the earlier mutation in the WAL"
+    );
+}
+
+#[test]
+fn put_with_provenance_does_not_orphan_sync_mark_on_ttl_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal = WalManager::open_for_testing(&dir.path().join("kv_sync.wal")).expect("open wal");
+    let appender = wal
+        .appender(NO_APPLY_KEY)
+        .with_event_source(crate::event::EventSource::User);
+    let col = QualifiedCollection::new(DatabaseId::DEFAULT, "cache");
+    let op = KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+        collection: col,
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        ttl_ms: u64::MAX,
+        surrogate: Surrogate::new(1),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        returning: None,
+        rls_filters: Vec::new(),
+        provenance: Some(nodedb_types::sync::wire::SyncProvenance {
+            producer_id: 1,
+            epoch: 1,
+            stream_id: 2,
+            seq: 3,
+        }),
+    };
+    assert!(matches!(
+        wal_append_kv_op(
+            appender,
+            TenantId::new(1),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &op,
+            None,
+        ),
+        Err(crate::Error::NumericValueOutOfRange { .. })
+    ));
+    wal.sync().expect("sync");
+    assert!(
+        wal.replay().expect("replay").is_empty(),
+        "failed Put must not leave an orphaned SyncSeqAdvance record"
+    );
+}

@@ -1,6 +1,6 @@
 use super::*;
 use crate::control::change_stream::ChangeOperation;
-use crate::types::Lsn;
+use crate::types::{Lsn, TenantId};
 
 #[test]
 fn subscription_lifecycle() {
@@ -18,23 +18,6 @@ fn subscription_lifecycle() {
     mgr.record_drop();
     assert_eq!(mgr.events_delivered(), 2);
     assert_eq!(mgr.events_dropped(), 1);
-}
-
-#[test]
-fn filter_matching() {
-    let event = ChangeEvent {
-        lsn: Lsn::new(1),
-        tenant_id: TenantId::new(1),
-        collection: "orders".into(),
-        document_id: nodedb_types::RowIdentity::from_user_key("o1"),
-        operation: ChangeOperation::Insert,
-        timestamp_ms: 0,
-        after: None,
-    };
-
-    assert!(matches_filter(&event, "orders", TenantId::new(1), None));
-    assert!(!matches_filter(&event, "users", TenantId::new(1), None));
-    assert!(!matches_filter(&event, "orders", TenantId::new(99), None));
 }
 
 #[test]

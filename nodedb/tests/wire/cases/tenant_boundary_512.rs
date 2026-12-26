@@ -131,6 +131,11 @@ async fn ddl_enforces_superuser_and_tenant_boundaries() {
         .exec("CREATE ORG 'org_beta' IN TENANT 3")
         .await
         .unwrap();
+    // A second create refuses, and leaves the org in its tenant.
+    assert_eq!(
+        err_sqlstate(&server.client, "CREATE ORG 'org_alpha' IN TENANT 3").await,
+        "23505"
+    );
     server
         .exec("GRANT SCOPE 's_alpha:all' TO ORG 'org_alpha'")
         .await

@@ -35,8 +35,12 @@ pub(crate) const SELECT_DIFF_COLUMNS: &[ColumnSpec] = &[
 
 /// SELECT DIFF(collection, 'doc-id', 'version_a', 'version_b')
 ///
-/// Returns the delta bytes between two versions. The `version_a` and
-/// `version_b` parameters can be checkpoint names or raw VV JSON.
+/// Returns the delta bytes from `version_a` to the current state.
+/// `version_a` is a checkpoint name of the document or raw VV JSON.
+/// `version_b` is `CURRENT` or `HEAD`.
+///
+/// One CRDT oplog holds the whole collection, so the delta carries every
+/// change to the collection since `version_a`, not the document's alone.
 ///
 /// The result is the raw Loro delta (binary) encoded as hex, plus size info.
 /// Application-level diff rendering (field-level diffs) will be added
@@ -51,7 +55,7 @@ pub async fn select_diff(
     if args.len() < 4 {
         return Err(err(
             "42601",
-            "syntax: SELECT DIFF('collection', 'doc_id', 'version_a', 'version_b')".to_string(),
+            "syntax: SELECT DIFF('collection', 'doc_id', 'version_a', 'CURRENT')".to_string(),
         ));
     }
 
@@ -67,6 +71,20 @@ pub async fn select_diff(
     // checkpoint lookup below already discloses that a named version exists for
     // this document, so the gate runs before it.
     RefusingReadGate::open(state, identity, database_id, collection, DIFF_WHAT)?;
+
+    // `CrdtOp::ExportDelta` exports only from `version_a` to the document's
+    // current state. Refuse any other `version_b` instead of mislabeling the
+    // delta to current state.
+    if !version_b_name.eq_ignore_ascii_case("CURRENT")
+        && !version_b_name.eq_ignore_ascii_case("HEAD")
+    {
+        return Err(err(
+            "0A000",
+            format!(
+                "SELECT DIFF supports only 'CURRENT' or 'HEAD' as version_b, got '{version_b_name}'"
+            ),
+        ));
+    }
 
     // Resolve version names to VV JSON.
     let from_vv = super::at_version::resolve_checkpoint_vv(
@@ -134,4 +152,41 @@ fn parse_diff_args(sql: &str) -> Result<Vec<String>, DdlError> {
         .split(',')
         .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_string())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::wal::manager::WalManager;
+
+    #[tokio::test]
+    async fn select_diff_rejects_non_current_version_b() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal =
+            Arc::new(WalManager::open_for_testing(&dir.path().join("test.wal")).expect("open wal"));
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("shared state");
+        let identity = AuthenticatedIdentity::new_regular(
+            1,
+            "alice",
+            crate::types::TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::ReadWrite],
+            None,
+            DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT]),
+        );
+        let err = select_diff(
+            &state,
+            &identity,
+            DatabaseId::DEFAULT,
+            "SELECT DIFF('docs', 'doc1', 'v1', 'v2')",
+        )
+        .await
+        .expect_err("non-current version_b must be rejected");
+        assert_eq!(err.sqlstate, "0A000");
+    }
 }

@@ -73,12 +73,13 @@ pub async fn create_materialized_view(
         let catalog = state.credentials.catalog();
         match catalog.get_collection(database_id, tenant_id.as_u64(), &source) {
             Ok(Some(_)) => {}
-            _ => {
+            Ok(None) => {
                 return Err(err(
                     "42P01",
                     format!("source collection '{source}' does not exist"),
                 ));
             }
+            Err(error) => return Err(DdlError::from_error(&error)),
         }
 
         // A catalog-read fault must abort the CREATE: proceeding can adopt a

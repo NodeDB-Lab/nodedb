@@ -95,10 +95,16 @@ fn create_org(
         Some(identity.tenant_id),
         &format!("CREATE ORG '{org_id}' in tenant {tenant_id}"),
     )?;
-    state
+    let created = state
         .orgs
         .create_org(org_id, org_id, tenant_id)
-        .map_err(|e| err("23505", e.to_string()))?;
+        .map_err(|e| DdlError::from_error(&e))?;
+    if !created {
+        return Err(err(
+            "23505",
+            format!("organization '{org_id}' already exists"),
+        ));
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

@@ -58,8 +58,7 @@ pub async fn handle_reindex(
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id.as_u64(), &collection)
-        .ok()
-        .flatten()
+        .map_err(|e| DdlError::from_error_in_context("catalog error", &e))?
         .is_none()
     {
         return Err(ddl_err(
