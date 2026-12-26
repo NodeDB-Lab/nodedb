@@ -300,14 +300,9 @@ fn apply_join_response(
     )));
 
     // 2. Persist to catalog before any on-disk Raft side effects.
-    //    Cluster id is written first so `is_bootstrapped()` returns
-    //    `true` on any subsequent boot — without this, a joined node
-    //    that restarts would re-enter the bootstrap/join path
-    //    instead of taking `restart()`. Zero is a valid marker: the
-    //    joining node's catalog now carries `Some(0)` for
-    //    `load_cluster_id`, which is enough for the restart
-    //    dispatcher.
-    catalog.save_cluster_id(resp.cluster_id)?;
+    //    Cluster id is written last: it makes `is_bootstrapped()` return
+    //    `true`, and `restart()` needs every record written before it.
+    //    A crash before that write joins again. Zero is a valid marker.
     catalog.save_topology(&topology)?;
     catalog.save_routing(&routing.read().unwrap_or_else(|p| p.into_inner()))?;
     // Persist cluster settings on join (mirroring the bootstrap path) so the
@@ -315,6 +310,7 @@ fn apply_join_response(
     // restart. Failing to persist settings fails the join: without them the
     // node cannot start correctly.
     catalog.save_cluster_settings(&ClusterSettings::from_config(config))?;
+    catalog.save_cluster_id(resp.cluster_id)?;
 
     // 3. Create MultiRaft — join any group that includes this node,
     //    either as a voter (group members) or as a learner (group

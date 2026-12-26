@@ -75,12 +75,13 @@ pub(super) fn bootstrap(
     // that arrives before an election timeout fires then finds a leader.
     multi_raft.elect_sole_voter_groups_now();
 
-    // Generate cluster ID and persist everything.
+    // Persist everything. The cluster id goes last: it marks the catalog
+    // bootstrapped, and `restart` needs every record written before it.
     let cluster_id = generate_cluster_id();
-    catalog.save_cluster_id(cluster_id)?;
     catalog.save_cluster_settings(&ClusterSettings::from_config(config))?;
     catalog.save_topology(&topology)?;
     catalog.save_routing(&routing.read().unwrap_or_else(|p| p.into_inner()))?;
+    catalog.save_cluster_id(cluster_id)?;
 
     info!(
         node_id = config.node_id,
