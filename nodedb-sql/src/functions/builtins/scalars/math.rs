@@ -50,7 +50,7 @@ pub(super) fn math_functions() -> Vec<FunctionMeta> {
             "round",
             Scalar,
             1,
-            2,
+            3,
             no_trigger(),
             None,
             arg_types::ROUND_ARGS,
@@ -122,13 +122,12 @@ pub(super) fn math_functions() -> Vec<FunctionMeta> {
             "log",
             Scalar,
             1,
-            1,
+            2,
             no_trigger(),
             None,
-            arg_types::MATH_1_ARGS,
+            arg_types::MATH_2_ARGS,
         ),
-        // `ln` is an alias for `log` (natural log) — same
-        // `nodedb_query::functions::math::try_eval` match arm (`"log" | "ln"`).
+        // `ln` is natural log; `log(x)` is base-10 and `log(b, x)` is base-b.
         m(
             "ln",
             Scalar,
@@ -166,4 +165,52 @@ pub(super) fn math_functions() -> Vec<FunctionMeta> {
             arg_types::MATH_1_ARGS,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::catalog::SqlCatalogError;
+    use crate::error::SqlError;
+    use crate::types::{CollectionInfo, SqlCatalog, SqlPlan, SqlValue};
+    use nodedb_types::DatabaseId;
+
+    struct EmptyCatalog;
+
+    impl SqlCatalog for EmptyCatalog {
+        fn get_collection(
+            &self,
+            _database_id: DatabaseId,
+            _name: &str,
+        ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+            Ok(None)
+        }
+    }
+
+    fn constant_scalar(sql: &str) -> Result<SqlValue, SqlError> {
+        let plans = crate::plan_sql(sql, &EmptyCatalog)?;
+        match plans.into_iter().next().expect("plan") {
+            SqlPlan::ConstantResult { values, .. } => Ok(values[0].clone()),
+            other => panic!("expected ConstantResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_three_arg_and_log_two_arg_plan_and_fold() {
+        assert_eq!(
+            constant_scalar("SELECT round(2.5, 0, 'HALF_EVEN')").unwrap(),
+            SqlValue::Decimal(rust_decimal::Decimal::from(2))
+        );
+        assert_eq!(
+            constant_scalar("SELECT log(2, 8)").unwrap(),
+            SqlValue::Decimal(rust_decimal::Decimal::from_str_exact("3.0000000000000000").unwrap())
+        );
+        assert!(matches!(
+            constant_scalar("SELECT round(2.5, 0, 'BOGUS')"),
+            Err(SqlError::DataException { .. })
+        ));
+        assert!(matches!(
+            constant_scalar("SELECT log(1.0, 5.0)"),
+            Err(SqlError::DivisionByZero)
+        ));
+    }
 }

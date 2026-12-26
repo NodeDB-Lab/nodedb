@@ -28,6 +28,27 @@ pub(super) fn log_with(x: f64, f: fn(f64) -> f64) -> Result<f64, EvalError> {
     Ok(f(x))
 }
 
+/// `log(base, x)` in `float8`. NaN passes through, checks `base` before `x`,
+/// rejects `base = 1` with division by zero, and checks finite overflow.
+pub(super) fn log_base(base: f64, x: f64) -> Result<f64, EvalError> {
+    if base.is_nan() || x.is_nan() {
+        return Ok(f64::NAN);
+    }
+    let ln_base = log_with(base, f64::ln)?;
+    let ln_x = log_with(x, f64::ln)?;
+    if ln_base == 0.0 {
+        return Err(EvalError::DivisionByZero);
+    }
+    let result = ln_x / ln_base;
+    if base.is_finite() && x.is_finite() && result.is_infinite() {
+        return Err(EvalError::OutOfRange(OutOfRange::FloatOverflow));
+    }
+    if result == 0.0 {
+        return Ok(0.0);
+    }
+    Ok(result)
+}
+
 /// `exp(x)`. A finite `x` whose result overflows or underflows to zero is
 /// out of range; an infinite `x` gives infinity or zero.
 pub(super) fn exp(x: f64) -> Result<f64, EvalError> {
@@ -48,7 +69,7 @@ pub(super) fn power(base: f64, exponent: f64) -> Result<f64, EvalError> {
     if base == 0.0 && exponent < 0.0 {
         return Err(domain(MathDomain::ZeroToNegativePower));
     }
-    if base < 0.0 && exponent.floor() != exponent {
+    if base < 0.0 && !exponent.is_nan() && exponent.floor() != exponent {
         return Err(domain(MathDomain::NegativeToFractionalPower));
     }
     let result = base.powf(exponent);
