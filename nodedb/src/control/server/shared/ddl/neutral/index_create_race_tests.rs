@@ -172,6 +172,75 @@ async fn the_loser_of_a_vector_index_race_leaves_the_parameters_and_the_owner_al
     );
 }
 
+/// A loser that reaches the engine after the winner committed puts the
+/// winner's parameters back.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_loser_of_a_vector_index_race_restores_the_winners_parameters() {
+    use crate::fail_point::{FailAction, FailGuard};
+
+    let (cluster, seen) = recording_cluster().await;
+    let state = Arc::clone(&cluster.state);
+    run(
+        &state,
+        "CREATE COLLECTION late_vec (id TEXT PRIMARY KEY, embedding VECTOR(4))",
+    )
+    .await
+    .expect("setup");
+    let dir = tempfile::tempdir().expect("create test directory");
+    let release = dir.path().join("release");
+    let armed = FailGuard::install(
+        "ddl::vector_index::before_preflight",
+        FailAction::WaitForFile(release.clone()),
+    );
+    let loser = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            run(
+                &state,
+                "CREATE VECTOR INDEX late_vi ON late_vec (embedding) METRIC l2 DIM 4",
+            )
+            .await
+        }
+    });
+    while !release.with_extension("parked").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(armed);
+    run(
+        &state,
+        "CREATE VECTOR INDEX late_vi ON late_vec (embedding) METRIC cosine DIM 4",
+    )
+    .await
+    .expect("the winner");
+    std::fs::write(&release, b"").expect("release the loser");
+    loser
+        .await
+        .expect("loser task")
+        .expect_err("the name is taken");
+    let installed: Vec<String> = seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(|plan| match plan {
+            PhysicalPlan::Vector(VectorOp::SetParams { metric, .. }) => Some(metric.clone()),
+            _ => None,
+        })
+        .collect();
+    drop(state);
+    cluster.shutdown().await;
+
+    assert!(
+        installed.iter().any(|metric| metric == "l2"),
+        "{installed:?}"
+    );
+    assert_eq!(
+        installed.last().map(String::as_str),
+        Some("cosine"),
+        "the engine saw {installed:?}"
+    );
+}
+
 /// A drop takes the record and the owner row together, and only while the
 /// record is still the index the caller means.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
