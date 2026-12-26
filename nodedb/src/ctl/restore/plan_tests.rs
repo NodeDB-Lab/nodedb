@@ -1,19 +1,27 @@
 use std::sync::Arc;
 
 use nodedb_wal::crypto::WalEncryptionKey;
-use nodedb_wal::record::{RecordType, TimeAnchorPayload, WriteAbortedPayload};
+use nodedb_wal::record::{
+    RecordType, SurrogateAllocPayload, TimeAnchorPayload, WriteAbortedPayload,
+};
 use nodedb_wal::writer::{WalWriter, WalWriterConfig};
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 
 use super::*;
+use crate::control::security::catalog::SystemCatalog;
+use crate::ctl::restore::execute::{SurrogateMark, execute_plan};
+use crate::data::executor::snapshot::layout::SYSTEM_CATALOG_FILE;
+use crate::data::snapshot::{CoreSnapshot, NodeSnapshot, SnapshotComponent, SnapshotFile};
 use crate::storage::cold::{ColdStorage, ColdStorageConfig};
 use crate::storage::snapshot::{SNAPSHOT_FORMAT_VERSION, SnapshotKind, SnapshotMeta};
 use crate::storage::snapshot_restore::CoverageError;
+use crate::storage::snapshot_writer::{CdcParams, create_base_snapshot_with};
 use crate::types::Lsn;
+use crate::types::replay_stamp::ReplayStamp;
 
-const NODE: u64 = 0;
-const INC: &str = "0123456789abcdef0123456789abcdef";
+pub(in crate::ctl::restore) const NODE: u64 = 0;
+pub(in crate::ctl::restore) const INC: &str = "0123456789abcdef0123456789abcdef";
 
 /// One record of a test segment.
 enum Rec {
@@ -24,13 +32,15 @@ enum Rec {
     Group(crate::wal::WriteGroup),
     /// A `SnapshotInstalled` record.
     Install,
+    /// A `SurrogateAlloc` record reserving through this surrogate.
+    Alloc(u32),
 }
 
 fn key() -> WalEncryptionKey {
     WalEncryptionKey::from_bytes(&[0x3C; 32]).unwrap()
 }
 
-fn env(dir: &std::path::Path) -> RestoreEnv {
+pub(in crate::ctl::restore) fn env(dir: &std::path::Path) -> RestoreEnv {
     RestoreEnv {
         data_dir: dir.join("data"),
         node_id: NODE,
@@ -80,6 +90,10 @@ async fn archive_segment(env: &RestoreEnv, dir: &std::path::Path, first: u64, re
                 .unwrap(),
             ),
             Rec::Install => (RecordType::SnapshotInstalled, 4u64.to_le_bytes().to_vec()),
+            Rec::Alloc(hi) => (
+                RecordType::SurrogateAlloc,
+                SurrogateAllocPayload::new(*hi).to_bytes().to_vec(),
+            ),
         };
         writer.append(kind as u32, 1, 0, 0, &payload).unwrap();
     }
@@ -424,4 +438,100 @@ async fn a_target_below_every_base_is_refused() {
             oldest_applied_high_lsn: 5
         })
     ));
+}
+
+/// A restore to the base replays no WAL, yet keeps every reservation the
+/// archive holds after it.
+#[tokio::test]
+async fn a_restore_to_the_base_keeps_archived_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = env(dir.path());
+    use Rec::*;
+    archive_segment(&env, dir.path(), 1, &[Put, Put, Put, Anchor(MS), Alloc(9)]).await;
+    archive_segment(&env, dir.path(), 6, &[Alloc(20), Put]).await;
+    let archive = Archive::list(&env.cold, NODE, INC).await.unwrap();
+    let life = life(vec![base(1, 4, 4)]);
+
+    let plan = plan_restore(&env, &life, &archive, &RestoreTarget::Lsn(4))
+        .await
+        .unwrap();
+    assert!(plan.segments.is_empty(), "the base already holds LSN 4");
+    assert_eq!(plan.target_commit_ns, Some(MS));
+    assert_eq!(plan.surrogate_hwm, Some(20));
+}
+
+/// A life whose one base is in its store: a system catalog with the surrogate
+/// mark `mark`, the node files `extra`, and one empty core through LSN 4.
+pub(in crate::ctl::restore) async fn life_with_base(
+    env: &RestoreEnv,
+    dir: &std::path::Path,
+    mark: u32,
+    extra: Vec<SnapshotFile>,
+) -> Life {
+    let catalog = dir.join("base.redb");
+    SystemCatalog::open(&catalog)
+        .unwrap()
+        .put_surrogate_hwm(mark)
+        .unwrap();
+    let mut files = vec![SnapshotFile {
+        component: SnapshotComponent::SystemCatalog,
+        path: SYSTEM_CATALOG_FILE.into(),
+        bytes: std::fs::read(&catalog).unwrap(),
+    }];
+    files.extend(extra);
+    let node = NodeSnapshot {
+        files,
+        metadata_applied_index: 0,
+        metadata_captured_index: 0,
+        metadata_timeline: 0,
+    };
+    let core = CoreSnapshot {
+        stamp: ReplayStamp::through(4),
+        files: Vec::new(),
+        dirs: Vec::new(),
+    };
+    let mut life = life(Vec::new());
+    let (meta, prefix) = create_base_snapshot_with(
+        &life.store,
+        vec![(0, core.to_bytes().unwrap())],
+        &node,
+        &[],
+        "node-0",
+        Some(&env.key),
+        CdcParams::DEFAULT,
+    )
+    .await
+    .unwrap();
+    life.bases = vec![Base {
+        prefix,
+        meta,
+        ..base(1, 4, 4)
+    }];
+    life
+}
+
+/// The restored directory of that restore holds the archived reservation, and
+/// a base that reserved more keeps its own mark.
+#[tokio::test]
+async fn a_restore_to_the_base_raises_the_restored_surrogate_mark() {
+    use Rec::*;
+
+    for (base_mark, restored_mark) in [(9, 20), (50, 50)] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        archive_segment(&env, dir.path(), 1, &[Put, Put, Put, Anchor(MS), Alloc(9)]).await;
+        archive_segment(&env, dir.path(), 6, &[Alloc(20), Put]).await;
+        let life = life_with_base(&env, dir.path(), base_mark, Vec::new()).await;
+        let archive = Archive::list(&env.cold, NODE, INC).await.unwrap();
+        let plan = plan_restore(&env, &life, &archive, &RestoreTarget::Lsn(4))
+            .await
+            .unwrap();
+        assert!(plan.segments.is_empty() && plan.metadata.is_none());
+
+        execute_plan(&env, &life, &archive, &plan, SurrogateMark::ThisRestore)
+            .await
+            .unwrap();
+        let restored = SystemCatalog::open(&env.data_dir.join(SYSTEM_CATALOG_FILE)).unwrap();
+        assert_eq!(restored.get_surrogate_hwm().unwrap(), restored_mark);
+    }
 }

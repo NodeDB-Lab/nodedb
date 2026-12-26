@@ -16,6 +16,8 @@ use super::life::Life;
 use super::node_metadata::{NodeMetadata, branch_node_timeline, install_node_metadata};
 use super::plan::{PlannedSegment, RestorePlan};
 use super::segment::cut_segment;
+use crate::control::security::catalog::SystemCatalog;
+use crate::data::executor::snapshot::layout::SYSTEM_CATALOG_FILE;
 use crate::storage::snapshot_executor::{
     RestoreResult, RestoreSource, discard_wal_seed, execute_restore, seed_first_lsn,
     wal_segment_rel,
@@ -32,12 +34,25 @@ pub struct RestoreOutcome {
     pub wal_last_lsn: Option<u64>,
 }
 
+/// Who raises the restored catalog's surrogate high-water mark when the plan
+/// writes no WAL segment to carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurrogateMark {
+    /// [`execute_plan`], to the highest reservation the archived WAL holds.
+    ThisRestore,
+    /// The caller, once [`execute_plan`] returns. A cluster restore adds the
+    /// batches the metadata log reserved to the base's own mark, so the mark
+    /// stays as the base holds it.
+    Caller,
+}
+
 /// Write `plan` into `env.data_dir`. A failure leaves the directory empty.
 pub async fn execute_plan(
     env: &RestoreEnv,
     life: &Life,
     archive: &Archive<'_>,
     plan: &RestorePlan,
+    mark: SurrogateMark,
 ) -> Result<RestoreOutcome, RestoreError> {
     let cold_store = env.cold.object_store();
     let source = RestoreSource {
@@ -53,6 +68,10 @@ pub async fn execute_plan(
             Some(meta) => install_metadata(env, meta, plan.surrogate_hwm)
                 .await
                 .map(|()| wal),
+            // With no WAL written, no cut carries the reservations.
+            None if plan.segments.is_empty() && mark == SurrogateMark::ThisRestore => {
+                raise_surrogate_hwm(&env.data_dir, plan.surrogate_hwm).map(|()| wal)
+            }
             None => Ok(wal),
         },
         Err(error) => Err(error),
@@ -84,6 +103,22 @@ async fn install_metadata(
 ) -> Result<(), RestoreError> {
     let timeline = branch_node_timeline(env, meta).await?;
     install_node_metadata(&env.data_dir, meta, timeline, wal_surrogate_hwm)
+}
+
+/// Raise the restored catalog's surrogate high-water mark to `archived`, the
+/// highest surrogate the archived WAL reserves. It never goes down.
+fn raise_surrogate_hwm(
+    data_dir: &std::path::Path,
+    archived: Option<u32>,
+) -> Result<(), RestoreError> {
+    let Some(archived) = archived else {
+        return Ok(());
+    };
+    let system = SystemCatalog::open(&data_dir.join(SYSTEM_CATALOG_FILE))?;
+    if archived > system.get_surrogate_hwm()? {
+        system.put_surrogate_hwm(archived)?;
+    }
+    Ok(())
 }
 
 /// Write every planned segment, the last one cut at the target, then drop

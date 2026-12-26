@@ -18,7 +18,7 @@ use nodedb_raft::message::LogEntry;
 use super::super::archive::Archive;
 use super::super::env::RestoreEnv;
 use super::super::error::RestoreError;
-use super::super::execute::{RestoreOutcome, execute_plan};
+use super::super::execute::{RestoreOutcome, SurrogateMark, execute_plan};
 use super::super::life::Life;
 use super::plan::{ClusterRestorePlan, GroupPlace};
 use crate::control::cluster::metadata_image::{
@@ -84,7 +84,7 @@ pub async fn execute_cluster_plan(
     {
         return Err(tls.restore_after(e.into()));
     }
-    let node = match execute_plan(env, life, archive, &plan.wal).await {
+    let node = match execute_plan(env, life, archive, &plan.wal, SurrogateMark::Caller).await {
         Ok(node) => node,
         Err(e) => return Err(tls.restore_after(e)),
     };

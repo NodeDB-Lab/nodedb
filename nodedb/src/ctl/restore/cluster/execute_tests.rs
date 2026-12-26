@@ -79,3 +79,65 @@ fn the_sequencer_log_opens_at_its_epoch_floor() {
     assert!(data.load_entries_after(17).unwrap().is_empty());
     assert_eq!(data.load_applied_index().unwrap(), 17);
 }
+
+/// A node whose base already holds its last kept write replays no WAL. The
+/// batches the metadata log reserved are added to the base's own mark there
+/// too, so every node restores the same mark.
+#[tokio::test]
+async fn a_restore_with_no_wal_counts_each_surrogate_reservation_once() {
+    use super::super::metadata::{MetadataTail, SurrogateLog};
+    use crate::ctl::restore::plan::RestorePlan;
+    use crate::ctl::restore::plan::tests::{INC, NODE, env, life_with_base};
+    use crate::data::snapshot::{SnapshotComponent, SnapshotFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let env = env(dir.path());
+    let cluster = dir.path().join("cluster-base.redb");
+    ClusterCatalog::open(&cluster)
+        .unwrap()
+        .save_routing(&nodedb_cluster::RoutingTable::uniform(1, &[NODE], 1))
+        .unwrap();
+    let cluster = SnapshotFile {
+        component: SnapshotComponent::ClusterCatalog,
+        path: CLUSTER_CATALOG_FILE.into(),
+        bytes: std::fs::read(&cluster).unwrap(),
+    };
+    let life = life_with_base(&env, dir.path(), 1_000, vec![cluster]).await;
+    let archive = Archive::list(&env.cold, NODE, INC).await.unwrap();
+    let plan = ClusterRestorePlan {
+        restore_point: 6,
+        watermark: 1_000,
+        wal: RestorePlan {
+            node_id: NODE,
+            incarnation: INC.into(),
+            base: life.bases[0].clone(),
+            target_lsn: 4,
+            requested_us: None,
+            target_commit_ns: None,
+            segments: Vec::new(),
+            cut: None,
+            refused: Vec::new(),
+            aborts_scanned_through: None,
+            surrogate_hwm: Some(50_000),
+            metadata: None,
+        },
+        dropped_below_target: 0,
+        groups: Vec::new(),
+        metadata: MetadataTail {
+            base_index: 4,
+            entries: Vec::new(),
+        },
+        replayed_marks: Default::default(),
+        surrogates: SurrogateLog {
+            alloc_hwm: Some(50_000),
+            reserves: [(5, 4_096)].into(),
+        },
+    };
+
+    execute_cluster_plan(&env, &life, &archive, &plan)
+        .await
+        .unwrap();
+
+    let restored = SystemCatalog::open(&env.data_dir.join(SYSTEM_CATALOG_FILE)).unwrap();
+    assert_eq!(restored.get_surrogate_hwm().unwrap(), 50_000);
+}
