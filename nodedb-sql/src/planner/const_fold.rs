@@ -260,7 +260,11 @@ fn fold_cast(inner: SqlValue, to_type: &str) -> FoldResult {
                     | CastType::Float
                     | CastType::String
                     | CastType::Bool
-                    | CastType::Decimal(_)),
+                    | CastType::Decimal(_)
+                    | CastType::Duration
+                    | CastType::Uuid
+                    | CastType::Timestamp
+                    | CastType::Timestamptz),
                 ) => match nodedb_query::cast::eval_cast(&sql_to_ndb_value(inner), &cast_type) {
                     Ok(value) => Ok(Some(ndb_to_sql_value(value))),
                     Err(e) => eval_failure(e),
@@ -1066,5 +1070,28 @@ mod tests {
             ),
             Err(SqlError::ConstantOverflow { .. })
         ));
+    }
+
+    #[test]
+    fn fold_cast_supports_interval_uuid_and_timestamps() {
+        let dur = fold_cast(SqlValue::String("1 hour".into()), "interval")
+            .expect("interval cast must succeed")
+            .expect("interval cast must fold");
+        assert!(matches!(dur, SqlValue::Duration(_)));
+
+        let id_val = fold_cast(
+            SqlValue::String("00000000-0000-0000-0000-000000000001".into()),
+            "uuid",
+        )
+        .expect("uuid cast must succeed")
+        .expect("uuid cast must fold");
+        assert!(matches!(id_val, SqlValue::Uuid(_)));
+
+        let ts = fold_cast(SqlValue::String("2026-01-01 00:00:00".into()), "timestamp")
+            .expect("timestamp cast must succeed")
+            .expect("timestamp cast must fold");
+        assert!(matches!(ts, SqlValue::Timestamp(_)));
+
+        assert!(fold_cast(SqlValue::String("not an interval".into()), "interval").is_err());
     }
 }

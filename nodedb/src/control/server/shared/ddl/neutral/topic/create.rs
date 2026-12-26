@@ -20,7 +20,7 @@ use crate::types::DatabaseId;
 use nodedb_sql::parser::preprocess::lex::{find_ascii_case_insensitive, find_ascii_keyword};
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::auth_support::{require_tenant_admin, status};
+use super::super::auth_support::{require_tenant_admin, status, strip_if_not_exists};
 
 pub async fn create_topic(
     state: &SharedState,
@@ -31,12 +31,16 @@ pub async fn create_topic(
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "create topics")?;
 
-    // parts: ["CREATE", "TOPIC", "<name>", ...]
-    if parts.len() < 3 {
-        return Err(DdlError::new("42601", "expected CREATE TOPIC <name>"));
+    // parts: ["CREATE", "TOPIC", ["IF", "NOT", "EXISTS",] "<name>", ...]
+    let (if_not_exists, remaining) = strip_if_not_exists(parts, 2);
+    if remaining.len() < 3 {
+        return Err(DdlError::new(
+            "42601",
+            "expected CREATE TOPIC [IF NOT EXISTS] <name>",
+        ));
     }
 
-    let name = parse_ident_token(parts[2])?;
+    let name = parse_ident_token(remaining[2])?;
     validate_topic_name(&name).map_err(|message| DdlError::new("42601", message.to_string()))?;
     let tenant_id = identity.tenant_id.as_u64();
     let lifecycle_lock = state
@@ -94,6 +98,9 @@ pub async fn create_topic(
             .get(database_id, tenant_id, &name)
             .is_some(),
     ) {
+        if if_not_exists {
+            return Ok(status("CREATE TOPIC"));
+        }
         return Err(DdlError::new(
             "42710",
             format!("topic '{name}' already exists"),

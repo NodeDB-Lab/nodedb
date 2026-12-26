@@ -14,7 +14,7 @@ use nodedb_types::value::Value;
 use super::stage_columnar_admission::check_installable_rows;
 use super::stage_columnar_dml::StageColumnarUpdateParams;
 use super::stage_columnar_schema::StageDisplacedPkCheck;
-use crate::bridge::envelope::Response;
+use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::decode_scan_filters;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::bitemporal_time::raised_above;
@@ -172,6 +172,10 @@ impl CoreLoop {
         let rows = new_rows.iter().map(|(_, row)| row.as_slice());
         if let Err(e) = check_installable_rows(collection, &schema, rows) {
             return Err(self.response_error(task, e));
+        }
+        let geom_rows = new_rows.iter().map(|(_, row)| row.as_slice());
+        if let Err(e) = self.check_columnar_geometry_rows(task, &schema, collection, geom_rows) {
+            return Err(self.response_error(task, ErrorCode::from(e)));
         }
         self.stage_admit_columnar_rows(
             task,

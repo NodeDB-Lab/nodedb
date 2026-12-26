@@ -32,7 +32,8 @@ pub use ast_extract::{extract_point_keys, extract_point_keys_with_session};
 pub(super) use declared_defaults::{materialize_defaults_in_rows, resolve_assignment_default};
 pub(super) use insert_columns::{refuse_row_arity_mismatch, resolve_insert_columns};
 pub(super) use insert_select_bind::{
-    bind_insert_select_columns, insert_select_targets, name_insert_select_outputs,
+    bind_insert_select_columns, expand_insert_select_stars, insert_select_targets,
+    name_insert_select_outputs,
 };
 pub use kv_counter::{KvCounterFreshRow, KvCounterKind, plan_kv_counter_fresh_row};
 pub(super) use kv_insert::{build_kv_insert_plan, refuse_implicit_key_column};

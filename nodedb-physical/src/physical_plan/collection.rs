@@ -357,7 +357,7 @@ mod tests {
                     collection: items.clone(),
                     field_name: "terms".to_string(),
                     query_entries: Vec::new(),
-                    top_k: 10,
+                    top_k: Some(10),
                     filters: Vec::new(),
                     rls_filters: Vec::new(),
                     system_time: nodedb_types::SystemTimeScope::Current,

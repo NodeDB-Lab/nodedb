@@ -241,7 +241,7 @@ fn a_similarity_search_is_a_source_of_its_collection() {
             collection: docs(),
             field_name: "terms".into(),
             query_entries: vec![(1, 1.0)],
-            top_k: 1,
+            top_k: Some(1),
             filters: Vec::new(),
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,

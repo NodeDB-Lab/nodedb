@@ -40,27 +40,36 @@ fn assert_fatal_3d000(error: &tokio_postgres::Error, context: &str) {
 
 #[tokio::test]
 async fn an_unknown_startup_database_refuses_the_connection() {
-    let server = TestServer::start().await;
+    let server = TestServer::start_password().await;
     server.create_user(USER, PASSWORD, "readonly").await;
 
-    let (client, handle) = match connect(&server, "no_such_database").await {
-        Err(error) => {
-            assert_fatal_3d000(&error, "connect");
-            return;
-        }
-        Ok(pair) => pair,
-    };
-    let first = client
-        .simple_query("SELECT 1")
-        .await
-        .expect_err("the first statement on a refused connection must fail");
-    assert_fatal_3d000(&first, "first statement");
-    let second = client.simple_query("SELECT 2").await;
-    assert!(
-        second.is_err(),
-        "a refused connection must be closed, but a later statement ran"
+    let error = connect(&server, "no_such_database").await.expect_err(
+        "connect to missing database must fail during startup, not after ReadyForQuery",
     );
-    handle.abort();
+    assert_fatal_3d000(&error, "connect");
+}
+
+#[tokio::test]
+async fn an_unknown_startup_database_wrong_password_does_not_leak_existence() {
+    let server = TestServer::start_password().await;
+    server.create_user(USER, PASSWORD, "readonly").await;
+
+    let conn_str = format!(
+        "host=127.0.0.1 port={} user={USER} password=wrong-password dbname=no_such_database",
+        server.pg_port
+    );
+    let error = match tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await {
+        Ok(_) => panic!("wrong password must fail during startup"),
+        Err(error) => error,
+    };
+    let db_error = error
+        .as_db_error()
+        .unwrap_or_else(|| panic!("expected a server error, got {error}"));
+    assert_ne!(
+        db_error.code().code(),
+        "3D000",
+        "unauthenticated probe must not receive database-existence error: {db_error}"
+    );
 }
 
 #[tokio::test]
