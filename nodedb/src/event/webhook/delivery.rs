@@ -461,7 +461,8 @@ async fn deliver_event(target: &DeliveryTarget<'_>, event: &CdcEvent) -> bool {
 ///
 /// Formula: min(100ms * 2^attempt, 10s).
 fn backoff_delay(attempt: u32) -> Duration {
-    Duration::from_millis(100 * 2u64.saturating_pow(attempt)).min(Duration::from_secs(10))
+    Duration::from_millis(100u64.saturating_mul(2u64.saturating_pow(attempt)))
+        .min(Duration::from_secs(10))
 }
 
 #[cfg(test)]

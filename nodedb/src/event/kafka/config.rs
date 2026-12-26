@@ -3,7 +3,9 @@
 //! Kafka delivery configuration parsed from `CREATE CHANGE STREAM ... WITH (DELIVERY = 'kafka', ...)`.
 
 /// Configuration for Kafka bridge delivery on a change stream.
-#[derive(Debug, Clone, Default, zerompk::ToMessagePack, zerompk::FromMessagePack)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, zerompk::ToMessagePack, zerompk::FromMessagePack,
+)]
 pub struct KafkaDeliveryConfig {
     /// Whether Kafka delivery is enabled for this stream.
     pub enabled: bool,

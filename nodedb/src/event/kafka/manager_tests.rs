@@ -68,3 +68,21 @@ fn stop_nonexistent_is_noop() {
     let mgr = KafkaManager::new(rx);
     mgr.stop(DatabaseId::new(7), 1, "nonexistent");
 }
+
+#[test]
+fn a_stopped_stream_leaves_no_held_config() {
+    let (_tx, rx) = watch::channel(false);
+    let mgr = KafkaManager::new(rx);
+    let key = (DatabaseId::new(7), 1, "dropped".to_string());
+    mgr.configs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, KafkaDeliveryConfig::default());
+    mgr.stop(DatabaseId::new(7), 1, "dropped");
+    assert!(
+        mgr.configs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    );
+}

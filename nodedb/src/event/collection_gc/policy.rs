@@ -45,7 +45,7 @@ pub fn resolve_retention(
     if coll.deactivated_at_ns == 0 {
         return PurgeDecision::AdoptDeactivationTime;
     }
-    let retention_ns = retention.as_nanos() as u64;
+    let retention_ns = u64::try_from(retention.as_nanos()).unwrap_or(u64::MAX);
     let purge_at = coll.deactivated_at_ns.saturating_add(retention_ns);
     if now_ns >= purge_at {
         PurgeDecision::Purge
