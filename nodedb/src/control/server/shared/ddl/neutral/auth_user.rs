@@ -105,7 +105,7 @@ async fn deactivate_auth_user(
         err("42704", format!("auth user '{user_id}' not found")),
         |row| {
             row.is_active = false;
-            row.status = AuthStatus::Suspended.to_string();
+            row.status = AuthStatus::Deactivated.to_string();
             Ok(Vec::new())
         },
         |stored| CatalogEntry::PutAuthUser(Box::new(stored)),

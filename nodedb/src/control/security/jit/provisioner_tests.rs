@@ -74,10 +74,10 @@ fn deactivated_user_returns_suspended() {
         .deactivate(&namespaced_auth_user_key(1, "test", "42"))
         .unwrap();
 
-    // Second auth → returns Suspended status.
+    // Second auth → returns Deactivated status.
     let status =
         provision_from_jwt(&store, &claims, "test", TenantId::new(1), &config, None).unwrap();
-    assert_eq!(status, AuthStatus::Suspended);
+    assert_eq!(status, AuthStatus::Deactivated);
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn same_subject_across_tenants_and_providers_never_collides() {
         .unwrap();
     assert_eq!(
         provision_from_jwt(&store, &claims, "idp-a", TenantId::new(1), &config, None).unwrap(),
-        AuthStatus::Suspended
+        AuthStatus::Deactivated
     );
     assert_eq!(
         provision_from_jwt(&store, &claims, "idp-b", TenantId::new(1), &config, None).unwrap(),
@@ -191,4 +191,73 @@ fn jit_provisioning_and_sync_fail_closed_on_pending_unknown_and_non_string_statu
         AuthStatus::PendingDeletion
     );
     assert!(!store.is_active_for(1, "idp", "103"));
+}
+
+#[test]
+fn claim_sync_never_weakens_operator_restriction() {
+    let store = AuthUserStore::new();
+    let config = JitConfig {
+        enabled: true,
+        sync_claims: true,
+    };
+    let key = namespaced_auth_user_key(1, "idp", "42");
+    let prov = |c: &JwtClaims| {
+        provision_from_jwt(&store, c, "idp", TenantId::new(1), &config, None).unwrap()
+    };
+
+    let mut initial = test_claims("alice", 42);
+    initial
+        .extra
+        .insert("status".into(), serde_json::json!("active"));
+    assert_eq!(prov(&initial), AuthStatus::Active);
+
+    store.set_status(&key, AuthStatus::ReadOnly).unwrap();
+    let mut active_claim = test_claims("alice", 42);
+    active_claim
+        .extra
+        .insert("status".into(), serde_json::json!("active"));
+    active_claim
+        .extra
+        .insert("email".into(), serde_json::json!("alice@new.com"));
+    assert_eq!(prov(&active_claim), AuthStatus::ReadOnly);
+    assert_eq!(
+        store.get_status_for(1, "idp", "42"),
+        Some(AuthStatus::ReadOnly)
+    );
+    assert_eq!(
+        store.get_for(1, "idp", "42").unwrap().email,
+        "alice@new.com"
+    );
+
+    store.set_status(&key, AuthStatus::Restricted).unwrap();
+    let mut ro_claim = test_claims("alice", 42);
+    ro_claim
+        .extra
+        .insert("status".into(), serde_json::json!("read_only"));
+    ro_claim
+        .extra
+        .insert("email".into(), serde_json::json!("alice+2@new.com"));
+    assert_eq!(prov(&ro_claim), AuthStatus::Restricted);
+    assert_eq!(
+        store.get_status_for(1, "idp", "42"),
+        Some(AuthStatus::Restricted)
+    );
+
+    store.set_status(&key, AuthStatus::ReadOnly).unwrap();
+    let mut restr_claim = test_claims("alice", 42);
+    restr_claim
+        .extra
+        .insert("status".into(), serde_json::json!("restricted"));
+    assert_eq!(prov(&restr_claim), AuthStatus::Restricted);
+    assert_eq!(
+        store.get_status_for(1, "idp", "42"),
+        Some(AuthStatus::Restricted)
+    );
+
+    let mut susp_claim = test_claims("alice", 42);
+    susp_claim
+        .extra
+        .insert("status".into(), serde_json::json!("suspended"));
+    assert_eq!(prov(&susp_claim), AuthStatus::Suspended);
+    assert!(!store.is_active_for(1, "idp", "42"));
 }

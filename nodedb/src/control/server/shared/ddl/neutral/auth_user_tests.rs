@@ -101,7 +101,7 @@ async fn alter_deactivate_and_purge_replicate_through_metadata_raft() {
         .expect("replicated into redb");
     assert_eq!(stored_t1.status, "read_only");
 
-    // DEACTIVATE replicates Suspended and leaves tenant 2 untouched.
+    // DEACTIVATE replicates Deactivated and leaves tenant 2 untouched.
     handle_auth_user(
         &cluster.state,
         &su,
@@ -111,7 +111,7 @@ async fn alter_deactivate_and_purge_replicate_through_metadata_raft() {
     .expect("deactivate auth user");
     assert_eq!(
         cluster.state.auth_users.get_status(&key_t1),
-        Some(AuthStatus::Suspended)
+        Some(AuthStatus::Deactivated)
     );
     assert_eq!(
         cluster.state.auth_users.get_status(&key_t2),

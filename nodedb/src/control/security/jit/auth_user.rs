@@ -139,6 +139,17 @@ pub struct AuthUserStore {
     catalog: Option<SystemCatalog>,
 }
 
+/// Whether a purge can remove `user`: only a record that was deactivated or
+/// scheduled for deletion. A banned or suspended record is what blocks its
+/// account, so it stays.
+fn purgeable(user: &AuthUserRecord, inactive_before_secs: u64) -> bool {
+    matches!(
+        user.status,
+        AuthStatus::Deactivated | AuthStatus::PendingDeletion
+    ) && !user.is_active
+        && user.last_seen < inactive_before_secs
+}
+
 impl AuthUserStore {
     /// Create an in-memory-only store (for tests).
     pub fn new() -> Self {
@@ -312,7 +323,7 @@ impl AuthUserStore {
                 detail: format!("resolved auth user '{key}' disappeared under read lock"),
             })?;
         updated.is_active = false;
-        updated.status = AuthStatus::Suspended;
+        updated.status = AuthStatus::Deactivated;
         Ok(Some(updated.to_stored()))
     }
 
@@ -342,7 +353,7 @@ impl AuthUserStore {
         let users = self.users.read();
         users
             .values()
-            .filter(|u| !u.is_active && u.last_seen < inactive_before_secs)
+            .filter(|u| purgeable(u, inactive_before_secs))
             .map(|u| u.id.clone())
             .collect()
     }
@@ -352,7 +363,7 @@ impl AuthUserStore {
         let mut users = self.users.write();
         if let Some(user) = users.get_mut(id) {
             user.is_active = false;
-            user.status = AuthStatus::Suspended;
+            user.status = AuthStatus::Deactivated;
             if let Some(ref catalog) = self.catalog {
                 catalog.put_auth_user(&user.to_stored())?;
             }
@@ -396,7 +407,7 @@ impl AuthUserStore {
             let users = self.users.read();
             users
                 .values()
-                .filter(|u| !u.is_active && u.last_seen < inactive_before_secs)
+                .filter(|u| purgeable(u, inactive_before_secs))
                 .map(|u| u.id.clone())
                 .collect()
         };
@@ -405,10 +416,11 @@ impl AuthUserStore {
         if count > 0 {
             let mut users = self.users.write();
             for id in &to_purge {
-                users.remove(id);
+                // The catalog goes first: a failed delete keeps the record.
                 if let Some(ref catalog) = self.catalog {
-                    let _ = catalog.delete_auth_user(id);
+                    catalog.delete_auth_user(id)?;
                 }
+                users.remove(id);
             }
             info!(purged = count, "inactive auth users purged");
         }

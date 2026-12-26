@@ -53,7 +53,8 @@ pub fn provision_and_check_status(
         AuthStatus::Suspended
         | AuthStatus::Banned
         | AuthStatus::PendingVerification
-        | AuthStatus::PendingDeletion => Err(crate::Error::RejectedAuthz {
+        | AuthStatus::PendingDeletion
+        | AuthStatus::Deactivated => Err(crate::Error::RejectedAuthz {
             tenant_id,
             resource: format!("account is {status}"),
         }),
