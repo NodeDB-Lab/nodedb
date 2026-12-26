@@ -53,7 +53,7 @@ pub use h3::{
 pub use hybrid::{SpatialPreFilterResult, bitmap_contains, ids_to_bitmap, spatial_prefilter};
 pub use measures::st_centroid;
 pub use metric::Metric;
-pub use operations::{st_envelope, st_envelope_in};
+pub use operations::st_envelope;
 pub use ops::{
     difference as st_difference, intersection as st_intersection,
     sym_difference as st_symdifference, union as st_union,
