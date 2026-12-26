@@ -209,11 +209,15 @@ pub static NULLIF_ARGS: &[ArgTypeSpec] = &[any("expr1"), any("expr2")];
 
 pub static MATH_1_ARGS: &[ArgTypeSpec] = &[typed("expr", NUMERIC)];
 
-/// `mod(a, b)` / `power(base, exp)` / `pow(base, exp)` — two required
-/// numeric arguments.
+/// `mod(a, b)` / `power(base, exp)` / `pow(base, exp)` / `log(base, x)` — two
+/// required numeric arguments.
 pub static MATH_2_ARGS: &[ArgTypeSpec] = &[typed("left", NUMERIC), typed("right", NUMERIC)];
 
-pub static ROUND_ARGS: &[ArgTypeSpec] = &[typed("expr", NUMERIC), typed("scale", INT64_ONLY)];
+pub static ROUND_ARGS: &[ArgTypeSpec] = &[
+    typed("expr", NUMERIC),
+    typed("scale", INT64_ONLY),
+    typed("mode", TEXT),
+];
 
 /// `greatest(expr, ...)` / `least(expr, ...)` — one or more arguments of any
 /// (comparable) type.
