@@ -63,6 +63,8 @@ pub struct UringSeqReader {
     filled: usize,
     /// Set once a refill reads zero bytes (clean EOF).
     eof: bool,
+    /// Set when a wait failed and a read can still be in flight.
+    failed: bool,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -92,6 +94,7 @@ impl UringSeqReader {
             pos: 0,
             filled: 0,
             eof: false,
+            failed: false,
         })
     }
 
@@ -107,6 +110,14 @@ impl UringSeqReader {
     fn refill(&mut self) -> crate::Result<()> {
         self.pos = 0;
         self.filled = 0;
+        // A completion of the failed read can still arrive and would be read
+        // as the completion of this one.
+        if self.failed {
+            return Err(crate::Error::Storage {
+                engine: "sort_spill".into(),
+                detail: "uring reader refuses reads after a failed wait".into(),
+            });
+        }
 
         // The io_uring read length is a `u32`; cap each SQE at `u32::MAX`. A
         // short read (n > 0 but < buf len) is handled naturally by the
@@ -123,9 +134,9 @@ impl UringSeqReader {
         .build()
         .user_data(0);
 
-        // SAFETY: `buf_ptr` points into `self.buf`, which outlives the SQE (we
-        // wait for the CQE before reading `self.buf`). The fd is valid for
-        // `self.file`'s lifetime.
+        // SAFETY: `buf_ptr` points into `self.buf`, which outlives the SQE:
+        // `wait_one` returns after the CQE, and an error leaks the buffer. The
+        // fd is valid for `self.file`'s lifetime.
         unsafe {
             self.ring
                 .submission()
@@ -136,18 +147,16 @@ impl UringSeqReader {
                 })?;
         }
 
-        self.ring.submit_and_wait(1).map_err(crate::Error::Io)?;
-
-        let cqe = self
-            .ring
-            .completion()
-            .next()
-            .ok_or_else(|| crate::Error::Storage {
-                engine: "sort_spill".into(),
-                detail: "uring read completion missing after submit_and_wait".into(),
-            })?;
-
-        let res = cqe.result();
+        let res = match super::uring_wait::wait_one(&mut self.ring) {
+            Ok(res) => res,
+            Err(e) => {
+                // The kernel can still write into the buffer, so the buffer
+                // is never freed or reused.
+                std::mem::forget(std::mem::take(&mut self.buf));
+                self.failed = true;
+                return Err(crate::Error::Io(e));
+            }
+        };
         if res < 0 {
             // CQE result < 0 is a negated errno.
             return Err(crate::Error::Io(std::io::Error::from_raw_os_error(-res)));
@@ -269,6 +278,21 @@ mod tests {
 
     /// Chunk size smaller than the file forces multiple refills. Reading back in
     /// varying-size `read_exact` calls reconstructs the original bytes exactly.
+    #[test]
+    fn a_failed_wait_leaks_the_buffer_and_refuses_later_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run");
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        let mut reader = UringSeqReader::open(&path, 16).unwrap();
+        let mut byte = [0u8; 1];
+        crate::data::io::uring_wait::break_ring(&reader.ring);
+        assert!(reader.read_exact(&mut byte).is_err());
+        assert_eq!(reader.buf.capacity(), 0, "the refill buffer is leaked");
+        reader.seek(0);
+        let again = reader.read_exact(&mut byte).unwrap_err();
+        assert!(again.to_string().contains("failed wait"), "{again}");
+    }
+
     #[test]
     fn multiple_refills_varying_reads() {
         let dir = tempfile::tempdir().unwrap();

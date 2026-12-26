@@ -19,10 +19,19 @@ use std::os::unix::io::AsRawFd;
 #[cfg(target_os = "linux")]
 const QUEUE_DEPTH: u32 = 4;
 
+/// Longest single read. A longer request runs as several reads.
+#[cfg(target_os = "linux")]
+const MAX_READ: usize = 1024 * 1024;
+
 /// Positional io_uring reader. Not `Send`.
 #[cfg(target_os = "linux")]
 pub struct UringPread {
     ring: io_uring::IoUring,
+    /// The kernel reads into this buffer, never into the caller's: a read that
+    /// outlives a failed wait then writes into leaked memory only.
+    staging: Vec<u8>,
+    /// Set when a wait failed and a read can still be in flight.
+    failed: bool,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -35,7 +44,11 @@ impl UringPread {
     /// its blocking fallback.
     pub fn new() -> Option<Self> {
         let ring = io_uring::IoUring::new(QUEUE_DEPTH).ok()?;
-        Some(Self { ring })
+        Some(Self {
+            ring,
+            staging: Vec::new(),
+            failed: false,
+        })
     }
 
     /// Fill `dst` from `file` at `offset`.
@@ -48,22 +61,33 @@ impl UringPread {
         offset: u64,
         dst: &mut [u8],
     ) -> crate::Result<bool> {
+        // A completion of the failed read can still arrive and would be read
+        // as the completion of this one.
+        if self.failed {
+            return Err(crate::Error::Storage {
+                engine: "uring_pread".into(),
+                detail: "uring reader refuses reads after a failed wait".into(),
+            });
+        }
         let mut filled = 0usize;
         while filled < dst.len() {
-            let remaining = &mut dst[filled..];
-            let read_len = remaining.len().min(u32::MAX as usize) as u32;
+            let len = (dst.len() - filled).min(MAX_READ);
+            if self.staging.len() < len {
+                self.staging.resize(len, 0);
+            }
             let read_op = io_uring::opcode::Read::new(
                 io_uring::types::Fd(file.as_raw_fd()),
-                remaining.as_mut_ptr(),
-                read_len,
+                self.staging.as_mut_ptr(),
+                // At most `MAX_READ`, which fits a `u32`.
+                len as u32,
             )
             .offset(offset + filled as u64)
             .build()
             .user_data(0);
 
-            // SAFETY: `remaining` borrows `dst`, which outlives the SQE: the
-            // loop waits for the CQE before it touches `dst` again. The fd is
-            // valid for the borrow of `file`.
+            // SAFETY: the pointer covers `len` bytes of `self.staging`, which
+            // outlives the SQE: `wait_one` returns after the CQE, and an error
+            // leaks the buffer. The fd is valid for the borrow of `file`.
             unsafe {
                 self.ring
                     .submission()
@@ -73,23 +97,23 @@ impl UringPread {
                         detail: format!("submission queue push failed: {e}"),
                     })?;
             }
-            self.ring.submit_and_wait(1).map_err(crate::Error::Io)?;
-            let cqe = self
-                .ring
-                .completion()
-                .next()
-                .ok_or_else(|| crate::Error::Storage {
-                    engine: "uring_pread".into(),
-                    detail: "read completion missing after submit_and_wait".into(),
-                })?;
-            let res = cqe.result();
+            let res = match super::uring_wait::wait_one(&mut self.ring) {
+                Ok(res) => res,
+                Err(e) => {
+                    std::mem::forget(std::mem::take(&mut self.staging));
+                    self.failed = true;
+                    return Err(crate::Error::Io(e));
+                }
+            };
             if res < 0 {
                 return Err(crate::Error::Io(std::io::Error::from_raw_os_error(-res)));
             }
             if res == 0 {
                 return Ok(false);
             }
-            filled += res as usize;
+            let read = res as usize;
+            dst[filled..filled + read].copy_from_slice(&self.staging[..read]);
+            filled += read;
         }
         Ok(true)
     }
@@ -132,5 +156,38 @@ mod tests {
         assert_eq!(&buf[..], &data[4_000..4_300]);
         let mut tail = vec![0u8; 50];
         assert!(!reader.read_exact_at(&file, 9_980, &mut tail).unwrap());
+    }
+
+    #[test]
+    fn a_read_longer_than_one_operation_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let data: Vec<u8> = (0..2 * MAX_READ + 77).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let Some(mut reader) = UringPread::new() else {
+            return;
+        };
+        let file = std::fs::File::open(&path).unwrap();
+        let mut buf = vec![0u8; data.len()];
+        assert!(reader.read_exact_at(&file, 0, &mut buf).unwrap());
+        assert_eq!(buf, data);
+    }
+
+    #[test]
+    fn a_failed_wait_leaks_the_buffer_and_refuses_later_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        let Some(mut reader) = UringPread::new() else {
+            return;
+        };
+        let file = std::fs::File::open(&path).unwrap();
+        let mut buf = [0u8; 64];
+        crate::data::io::uring_wait::break_ring(&reader.ring);
+        assert!(reader.read_exact_at(&file, 0, &mut buf).is_err());
+        assert_eq!(reader.staging.capacity(), 0, "the read buffer is leaked");
+        let again = reader.read_exact_at(&file, 0, &mut buf).unwrap_err();
+        assert!(again.to_string().contains("failed wait"), "{again}");
+        assert_eq!(buf, [0u8; 64], "the caller's buffer stays untouched");
     }
 }
