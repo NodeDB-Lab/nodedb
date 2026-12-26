@@ -35,6 +35,22 @@ pub fn expiry_after(now: u64, secs: u64) -> crate::Result<u64> {
         })
 }
 
+/// Parse a duration string like "90d", "24h", "3600s" to seconds.
+pub fn parse_duration_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if let Some(n) = s.strip_suffix('d') {
+        let n: u64 = n.parse().ok()?;
+        n.checked_mul(86_400)
+    } else if let Some(n) = s.strip_suffix('h') {
+        let n: u64 = n.parse().ok()?;
+        n.checked_mul(3_600)
+    } else if let Some(n) = s.strip_suffix('s') {
+        n.parse().ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::expiry_after;

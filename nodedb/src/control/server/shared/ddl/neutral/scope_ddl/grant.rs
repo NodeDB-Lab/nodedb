@@ -11,7 +11,9 @@ use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewri
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::catalog::{StoredScopeGrant, SystemCatalog};
-use crate::control::security::conditional::{parse_conditions, render_conditions};
+use crate::control::security::conditional::{
+    parse_conditions, render_conditions, without_terminator,
+};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::scope::grant::replication::{propose_grant, propose_revoke};
 use crate::control::security::scope::grant::{RenewOutcome, ScopeGrantParams, renew_stored};
@@ -64,6 +66,7 @@ pub async fn grant_scope(
     if !identity.is_superuser {
         return Err(err("42501", "permission denied: requires superuser"));
     }
+    let parts = &without_terminator(parts)[..];
     // GRANT SCOPE '<scope>' TO <type> '<id>'
     if parts.len() < 6 {
         return Err(err(
@@ -176,10 +179,7 @@ pub async fn renew_scope(
         7
     };
     let duration_str = parts.get(duration_at).copied().unwrap_or_default();
-    let extend_secs =
-        crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(
-            duration_str,
-        )
+    let extend_secs = crate::control::security::time::parse_duration_secs(duration_str)
         .ok_or_else(|| err("42601", format!("invalid duration: '{duration_str}'")))?;
 
     let visible = |catalog: &SystemCatalog| -> crate::Result<Option<StoredScopeGrant>> {
@@ -248,17 +248,15 @@ pub fn show_scope_grants(
     identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let mut grants = if let Some(within_idx) =
-        parts.iter().position(|p| p.to_uppercase() == "WITHIN")
-    {
-        let dur_str = parts.get(within_idx + 1).copied().unwrap_or("");
-        let secs =
-            crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(dur_str)
+    let mut grants =
+        if let Some(within_idx) = parts.iter().position(|p| p.to_uppercase() == "WITHIN") {
+            let dur_str = parts.get(within_idx + 1).copied().unwrap_or("");
+            let secs = crate::control::security::time::parse_duration_secs(dur_str)
                 .ok_or_else(|| err("42601", format!("invalid WITHIN duration: '{dur_str}'")))?;
-        state.scope_grants.expiring_within(secs)
-    } else {
-        state.scope_grants.list(None)
-    };
+            state.scope_grants.expiring_within(secs)
+        } else {
+            state.scope_grants.list(None)
+        };
     grants.retain(|g| {
         super::super::tenant_visibility::grantee_visible(
             state,
@@ -350,7 +348,7 @@ fn parse_grace_period(parts: &[&str]) -> Result<u64, DdlError> {
         return Err(err("42601", "GRACE must be followed by PERIOD <duration>"));
     }
     let value = parts.get(at + 2).copied().unwrap_or("");
-    crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(value)
+    crate::control::security::time::parse_duration_secs(value)
         .ok_or_else(|| err("42601", format!("invalid GRACE PERIOD duration: '{value}'")))
 }
 
@@ -374,6 +372,7 @@ fn parse_on_expire(parts: &[&str]) -> String {
         "GRANT" => {
             // ON EXPIRE GRANT SCOPE '<name>'
             let scope = parts.get(i + 3).unwrap_or(&"");
+            let scope = scope.trim_end_matches(';');
             format!("grant:{}", scope.trim_matches('\''))
         }
         "REVOKE" => "revoke_all".into(),
@@ -403,6 +402,16 @@ mod tests {
             parse_grace_period(&["GRACE", "PERIOD", "2d"]).unwrap(),
             172_800
         );
+    }
+
+    #[test]
+    fn on_expire_reads_the_scope_name_without_a_trailing_semicolon() {
+        for scope in ["'basic'", "'basic';"] {
+            assert_eq!(
+                parse_on_expire(&["ON", "EXPIRE", "GRANT", "SCOPE", scope]),
+                "grant:basic"
+            );
+        }
     }
 
     #[test]

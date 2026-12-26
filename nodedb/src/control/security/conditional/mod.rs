@@ -12,4 +12,4 @@ pub mod parse;
 
 pub use condition::{DEFAULT_STEP_UP_SECS, GrantCondition, render_conditions};
 pub use evaluate::evaluate_conditions;
-pub use parse::parse_conditions;
+pub use parse::{parse_conditions, without_terminator};

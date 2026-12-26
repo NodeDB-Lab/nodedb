@@ -134,3 +134,41 @@ fn conditions_and_expiry_clauses_interleave() {
     assert_eq!(conditions.len(), 2);
     assert_eq!(conditions[0], GrantCondition::RequireMfa);
 }
+
+#[test]
+fn a_misspelled_clause_is_refused() {
+    for sql in [
+        "WHN BETWEEN '09:00' AND '17:00'",
+        "REQUIER MFA",
+        "REQUIRE MFA TYPO",
+        "EXPIRES tomorrow",
+        "GRACE 7d",
+        "ON EXPIRE NOTHING",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn a_closing_semicolon_ends_every_clause() {
+    let step_up = |max_age_secs| vec![GrantCondition::StepUpAuth { max_age_secs }];
+    for (sql, expected) in [
+        ("REQUIRE STEP_UP ;", step_up(DEFAULT_STEP_UP_SECS)),
+        ("REQUIRE STEP_UP;", step_up(DEFAULT_STEP_UP_SECS)),
+        ("REQUIRE STEP_UP 300;", step_up(300)),
+        ("REQUIRE MFA;", vec![GrantCondition::RequireMfa]),
+        (
+            "REQUIRE IP IN ('10.0.0.0/8');",
+            vec![GrantCondition::RequireIp {
+                allowed_cidrs: vec!["10.0.0.0/8".to_string()],
+            }],
+        ),
+        ("EXPIRES 99;", Vec::new()),
+        ("GRACE PERIOD 7d ;", Vec::new()),
+        (";", Vec::new()),
+    ] {
+        assert_eq!(parse(sql).expect(sql), expected, "{sql}");
+    }
+    assert!(parse("REQUIRE STEP_UP soon").is_err());
+    assert!(parse("REQUIRE MFA ; EXPIRES 99").is_err());
+}
