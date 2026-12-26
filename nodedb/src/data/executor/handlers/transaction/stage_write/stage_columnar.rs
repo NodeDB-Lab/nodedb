@@ -361,6 +361,10 @@ impl CoreLoop {
         if let Err(e) = check_installable_rows(collection, &schema, rows) {
             return self.response_error(task, e);
         }
+        let geom_rows = resolved.iter().map(|(_, _, row)| row.as_slice());
+        if let Err(e) = self.check_columnar_geometry_rows(task, &schema, collection, geom_rows) {
+            return self.response_error(task, ErrorCode::from(e));
+        }
         if let Err(response) = self.stage_admit_columnar_rows(
             task,
             rls_write_check,

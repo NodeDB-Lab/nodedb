@@ -27,6 +27,22 @@ struct PreparedGeometryCell {
 }
 
 impl CoreLoop {
+    /// Validate every geometry cell of `rows` (WKT/EWKT/GeoJSON/EWKB parsing,
+    /// SRID resolution, mixed-SRID check, and bbox computation) without
+    /// mutating any source row or spatial index. Used by transaction staging so
+    /// bad geometry fails at statement time with SQLSTATE `22000` instead of
+    /// failing during committed redo install as retryable `40001`.
+    pub(in crate::data::executor) fn check_columnar_geometry_rows<'a>(
+        &self,
+        task: &ExecutionTask,
+        schema: &ColumnarSchema,
+        collection: &str,
+        rows: impl IntoIterator<Item = &'a [Value]>,
+    ) -> crate::Result<()> {
+        self.prepare_columnar_geometry(task, schema, collection, rows.into_iter().map(Some))
+            .map(|_| ())
+    }
+
     /// Resolve geometry and check batch SRIDs before changing source rows.
     pub(super) fn prepare_columnar_geometry<'a>(
         &self,
