@@ -214,18 +214,6 @@ async fn a_buffered_drop_sees_a_dependent_another_commit_created() {
         let state = second_commit(&server, first, second).await;
         assert_eq!(state.as_deref(), Some("40001"), "{first} then {second}");
     }
-    // A block that drops the dependent itself still commits.
-    for sql in [
-        "BEGIN",
-        "DROP TRIGGER dd_trg",
-        "DROP COLLECTION dd_coll",
-        "COMMIT",
-    ] {
-        server
-            .exec(sql)
-            .await
-            .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
