@@ -215,6 +215,10 @@ impl SyncProducerRegistry {
     /// After this call any token issued with an epoch below `new_epoch` must
     /// be rejected by the write handler.
     pub fn fence(&self, lite_id: &str, new_epoch: u64) -> crate::Result<()> {
+        let _guard = self
+            .registration_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let existing = self
             .catalog
             .get_producer_registration(lite_id)?
@@ -223,7 +227,8 @@ impl SyncProducerRegistry {
             })?;
 
         let updated = StoredProducerRegistration {
-            current_epoch: new_epoch,
+            // A fence never lowers the epoch.
+            current_epoch: existing.current_epoch.max(new_epoch),
             ..existing
         };
         self.catalog.put_producer_registration(lite_id, &updated)
@@ -286,6 +291,10 @@ impl SyncProducerRegistry {
     /// exists for `lite_id`, returns `Ok(())` — a fence with no prior
     /// register entry is tolerated for reordering or missing-entry cases.
     pub fn apply_fence(&self, lite_id: &str, new_epoch: u64) -> crate::Result<()> {
+        let _guard = self
+            .registration_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(existing) = self.catalog.get_producer_registration(lite_id)? else {
             return Ok(());
         };
