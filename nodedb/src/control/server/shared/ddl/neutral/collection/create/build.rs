@@ -18,13 +18,13 @@
 //! the dropped-row purge in `purge_dropped`, and post-create side effects in
 //! [`build_post_create`].
 
-use crate::control::server::shared::ddl::catalog::propose_batch_and_apply_async;
 use nodedb_types::DatabaseId;
 
 use crate::control::propose_outcome::ProposeOutcome;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::super::super::result::{DdlError, DdlResult};
@@ -36,11 +36,17 @@ use super::super::enforcement::{
 use super::engine_option::validate_engine_name;
 use super::request::CreateCollectionRequest;
 
+use super::super::super::create_propose::{Created, propose_all_if_free};
+use super::super::super::relation_taken::{RelationKind, held_by_another_kind};
+use super::build_columns::refuse_unsupported_composite_key;
+pub(in crate::control::server::shared::ddl::neutral::collection) use super::build_columns::schemaless_generated_fields;
 use super::build_flags::{
     authorize_dropped_collection_replace, declare_hash_chain_columns, err, resolve_crdt_flag,
     validate_balanced_storage, validate_crdt_signing_storage, validate_name,
 };
-use super::build_post_create::{log_vector_fields, serial_sequence_entries};
+use super::build_post_create::{
+    log_vector_fields, refuse_taken_sequences, serial_sequence_entries,
+};
 use super::build_primary_engine::{resolve_primary_engine, vector_engine_options};
 use super::purge_dropped::purge_dropped;
 use crate::control::server::shared::ddl::neutral::column_default::validate_column_defaults;
@@ -132,43 +138,16 @@ pub async fn build_and_persist(
 
     let tenant_id = identity.tenant_id;
 
-    // A materialized-view definition durably owns its same-name target even if
-    // a crash occurred between definition and target registration.
+    // Collections, views, aggregates and arrays share one relation namespace.
     let catalog = state.credentials.catalog();
-    if catalog
-        .get_materialized_view(database_id.as_u64(), tenant_id.as_u64(), name)
-        .map_err(|error| DdlError::from_error(&error))?
-        .is_some()
-    {
-        return Err(err(
-            "42P07",
-            format!("materialized view '{name}' already owns this collection name"),
-        ));
-    }
-
-    // Collections and continuous aggregates share one relation namespace.
-    if catalog
-        .get_continuous_aggregate(database_id.as_u64(), tenant_id.as_u64(), name)
-        .map_err(|error| DdlError::from_error(&error))?
-        .is_some()
-    {
-        return Err(err(
-            "42P07",
-            format!("relation '{name}' already exists as a continuous aggregate"),
-        ));
-    }
-
-    // Arrays and collections bind surrogates in one scope namespace keyed by
-    // name, so a shared name would alias their bindings.
-    if catalog
-        .get_array_in_database(tenant_id, database_id, name)
-        .map_err(|error| DdlError::from_error(&error))?
-        .is_some()
-    {
-        return Err(err(
-            "42P07",
-            format!("relation '{name}' already exists as an array"),
-        ));
+    if let Some(taken) = held_by_another_kind(
+        catalog,
+        database_id,
+        tenant_id.as_u64(),
+        name,
+        RelationKind::Collection,
+    )? {
+        return Err(taken);
     }
 
     // Check if the object already exists. A catalog-read fault must abort the
@@ -177,36 +156,23 @@ pub async fn build_and_persist(
     let existing = catalog
         .get_collection(database_id, tenant_id.as_u64(), name)
         .map_err(|error| DdlError::from_error(&error))?;
-    let replacing_dropped = match existing {
-        Some(ref existing) if existing.is_active => {
-            if if_not_exists {
-                return Ok(CreatedCollection {
-                    results: vec![DdlResult::Status {
-                        command: variant.response_tag.to_string(),
-                        rows_affected: None,
-                    }],
-                    outcome: ProposeOutcome::Buffered,
-                    collection: existing.clone(),
-                    already_existed: true,
-                });
-            }
-            return Err(err(
-                "42P07",
-                format!("{} '{name}' already exists", variant.label),
-            ));
+    let dropped = match existing {
+        Some(existing) if existing.is_active => {
+            return name_exists(variant, if_not_exists, existing);
         }
-        Some(ref existing) => {
+        Some(existing) => {
             authorize_dropped_collection_replace(
                 state,
                 identity,
                 database_id,
-                existing,
+                &existing,
                 variant.label,
             )?;
-            true
+            Some(existing)
         }
-        None => false,
+        None => None,
     };
+    let replacing_dropped = dropped.is_some();
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -373,25 +339,75 @@ pub async fn build_and_persist(
     let sequences =
         serial_sequence_entries(state, identity, database_id, name, &serial_fields, now)?;
 
-    if replacing_dropped {
-        purge_dropped(state, identity, database_id, name, variant.label).await?;
+    // A collection created or restored under the name since the read above is
+    // kept: the purge takes the dropped incarnation only.
+    if let Some(dropped) = &dropped
+        && let Some(live) = purge_dropped(state, identity, dropped, variant.label).await?
+    {
+        return name_exists(variant, if_not_exists, live);
     }
 
     // The apply of a new incarnation clears the name's storage before the
     // engine registers, on every node, this one included.
+    // A plain create checks the name again under the DDL preparation lock, so
+    // a create that committed after the check above is refused, not replaced.
     // The collection and the sequences its defaults read commit together.
+    // The name of each sequence is checked there too.
     // `CREATE ... IF NOT EXISTS` emits `PutCollectionIfAbsent` so a concurrent
     // create before COMMIT is absorbed without overwriting its schema. A plain
     // `CREATE` marks its buffered `PutCollection` so COMMIT fails with `42P07`
     // if another session created the same name first.
-    let collection_entry = if if_not_exists && !replacing_dropped {
+    let absent_only = if_not_exists && !replacing_dropped;
+    let collection_entry = if absent_only {
         crate::control::catalog_entry::CatalogEntry::PutCollectionIfAbsent(Box::new(coll.clone()))
     } else {
         crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll.clone()))
     };
     let mut entries = vec![collection_entry];
-    entries.extend(sequences);
-    let outcome = propose_batch_and_apply_async(state, entries).await?;
+    entries.extend(sequences.iter().cloned());
+    let in_transaction = crate::control::server::shared::session::ddl_buffer::is_active();
+    // A buffered `PutCollectionIfAbsent` keeps a collection that commits first,
+    // so its COMMIT refuses a relation of another kind only.
+    let absorbed_at_commit = absent_only && in_transaction;
+    let guard = CreateGuard::new(variant.label, name, {
+        let name = name.to_string();
+        move |state| {
+            let catalog = state.credentials.catalog();
+            let tenant = tenant_id.as_u64();
+            let own = RelationKind::Collection;
+            if held_by_another_kind(catalog, database_id, tenant, &name, own)?.is_some() {
+                return Ok(true);
+            }
+            Ok(!absorbed_at_commit
+                && catalog
+                    .get_collection(database_id, tenant, &name)?
+                    .is_some_and(|existing| existing.is_active))
+        }
+    });
+    let created = propose_all_if_free(state, entries, guard, || {
+        let types_now = resolve_custom_type_columns(
+            &expanded_columns,
+            state,
+            database_id.as_u64(),
+            tenant_id.as_u64(),
+        );
+        if types_now != resolved_columns {
+            return Err(err(
+                "40001",
+                format!("a type that '{name}' uses changed during the CREATE; retry it"),
+            ));
+        }
+        refuse_taken_sequences(state, &sequences).map(|()| false)
+    })
+    .await?;
+    let Created::Proposed(outcome) = created else {
+        let own = RelationKind::Collection;
+        let other = held_by_another_kind(catalog, database_id, tenant_id.as_u64(), name, own)?;
+        return match other {
+            Some(taken) => Err(taken),
+            None => name_exists(variant, if_not_exists, coll),
+        };
+    };
     if matches!(outcome, ProposeOutcome::Buffered) && !if_not_exists && !replacing_dropped {
         crate::control::server::shared::session::ddl_buffer::mark_collection_create_must_be_absent(
             database_id,
@@ -420,65 +436,28 @@ pub async fn build_and_persist(
     })
 }
 
-/// The generated fields stored in `StoredCollection::field_defs`: one field
-/// definition per `GENERATED ALWAYS AS (expr)` column on schemaless and
-/// columnar-family collections (`columnar`, `spatial`, `timeseries`). Strict
-/// and key-value collections keep generated columns on their `StrictSchema`.
-pub(in crate::control::server::shared::ddl::neutral::collection) fn schemaless_generated_fields(
-    collection_type: &nodedb_types::CollectionType,
-    columns: &[(String, String)],
-) -> Result<Vec<crate::control::security::catalog::FieldDefinition>, DdlError> {
-    if !matches!(
-        collection_type,
-        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
-            | nodedb_types::CollectionType::Columnar(_)
-    ) {
-        return Ok(Vec::new());
+/// The answer for a name that a live collection holds: a skip under
+/// `IF NOT EXISTS`, else `42P07`.
+fn name_exists(
+    variant: &Variant,
+    if_not_exists: bool,
+    collection: StoredCollection,
+) -> Result<CreatedCollection, DdlError> {
+    if !if_not_exists {
+        return Err(err(
+            "42P07",
+            format!("{} '{}' already exists", variant.label, collection.name),
+        ));
     }
-    let mut defs = Vec::new();
-    for (name, type_str) in columns {
-        let clause = nodedb_sql::ddl_ast::collection_type::parse_generated_clause(type_str)
-            .map_err(|e| err("42601", e.to_string()))?;
-        if let Some(clause) = clause {
-            defs.push(crate::control::security::catalog::FieldDefinition {
-                name: name.clone(),
-                field_type: String::new(),
-                default_expr: String::new(),
-                value_expr: clause.expr_json,
-                assert_expr: String::new(),
-                readonly: false,
-                sequence_name: None,
-                is_generated: true,
-                generated_deps: clause.deps,
-            });
-        }
-    }
-    Ok(defs)
-}
-
-/// Refuse a composite PRIMARY KEY on an engine that keys a row by one value.
-///
-/// Only a plain columnar or spatial collection keys its rows by every key
-/// column. A document, key-value, or timeseries collection would key by one
-/// column and silently merge rows that share it.
-fn refuse_unsupported_composite_key(
-    collection_type: &nodedb_types::CollectionType,
-    declared_primary_key: &[String],
-) -> Result<(), DdlError> {
-    if declared_primary_key.len() < 2
-        || collection_type.is_plain_columnar()
-        || collection_type.is_spatial()
-    {
-        return Ok(());
-    }
-    Err(err(
-        "0A000",
-        format!(
-            "a composite PRIMARY KEY ({}) is supported only on columnar and spatial \
-             collections; declare one PRIMARY KEY column on this engine",
-            declared_primary_key.join(", ")
-        ),
-    ))
+    Ok(CreatedCollection {
+        results: vec![DdlResult::Status {
+            command: variant.response_tag.to_string(),
+            rows_affected: None,
+        }],
+        outcome: ProposeOutcome::Buffered,
+        collection,
+        already_existed: true,
+    })
 }
 
 #[cfg(test)]

@@ -77,6 +77,18 @@ impl ScopeGrantStore {
             .unwrap_or(ScopeStatus::None)
     }
 
+    /// The grant of `scope_name` to one grantee, expired or not.
+    pub fn find(
+        &self,
+        scope_name: &str,
+        grantee_type: &str,
+        grantee_id: &str,
+    ) -> Option<ScopeGrant> {
+        let key = grant_key(scope_name, grantee_type, grantee_id);
+        let grants = self.grants.read().unwrap_or_else(|p| p.into_inner());
+        grants.get(&key).cloned()
+    }
+
     /// Get the expiry timestamp of a scope grant. Returns 0 if permanent or not found.
     pub fn scope_expires_at(&self, scope_name: &str, grantee_type: &str, grantee_id: &str) -> u64 {
         let key = grant_key(scope_name, grantee_type, grantee_id);
@@ -87,7 +99,7 @@ impl ScopeGrantStore {
     /// List grants expiring within the given window (seconds from now).
     pub fn expiring_within(&self, window_secs: u64) -> Vec<ScopeGrant> {
         let now = now_secs();
-        let deadline = now + window_secs;
+        let deadline = now.saturating_add(window_secs);
         let grants = self.grants.read().unwrap_or_else(|p| p.into_inner());
         grants
             .values()

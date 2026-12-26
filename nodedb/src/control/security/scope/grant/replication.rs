@@ -17,7 +17,7 @@
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::catalog::StoredScopeGrant;
-use crate::control::security::time::now_secs;
+use crate::control::security::time::{expiry_after, now_secs};
 use crate::control::state::SharedState;
 
 use super::store::ScopeGrantStore;
@@ -66,6 +66,16 @@ pub enum RenewOutcome {
     Extend(Box<StoredScopeGrant>),
 }
 
+/// Extend the expiry of `grant` by `extend_secs`, measured from whichever of
+/// its expiry and now is later.
+pub fn renew_stored(mut grant: StoredScopeGrant, extend_secs: u64) -> crate::Result<RenewOutcome> {
+    if grant.expires_at == 0 {
+        return Ok(RenewOutcome::AlreadyPermanent);
+    }
+    grant.expires_at = expiry_after(grant.expires_at.max(now_secs()), extend_secs)?;
+    Ok(RenewOutcome::Extend(Box::new(grant)))
+}
+
 impl ScopeGrantStore {
     /// Build a `StoredScopeGrant` ready for replication without mutating state.
     pub fn prepare_grant(&self, params: ScopeGrantParams<'_>) -> crate::Result<StoredScopeGrant> {
@@ -112,12 +122,7 @@ impl ScopeGrantStore {
         let Some(existing) = grants.get(&key) else {
             return Ok(RenewOutcome::NotFound);
         };
-        if existing.expires_at == 0 {
-            return Ok(RenewOutcome::AlreadyPermanent);
-        }
-        let mut renewed = existing.clone();
-        renewed.expires_at = existing.expires_at.max(now_secs()) + extend_secs;
-        Ok(RenewOutcome::Extend(Box::new(renewed.to_stored()?)))
+        renew_stored(existing.to_stored()?, extend_secs)
     }
 
     /// Install a replicated scope grant into the in-memory map.

@@ -16,7 +16,7 @@
 use crate::config::server::UnlockRequires;
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::security::blacklist::store::BlacklistStore;
-use crate::control::security::emergency::TwoPartyApproval;
+use crate::control::security::emergency::ApprovalHold;
 use crate::control::security::emergency_latch::{census, two_party_applies};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
@@ -124,21 +124,30 @@ pub async fn emergency_lockdown(
     Ok(status("EMERGENCY LOCKDOWN"))
 }
 
-/// The outcome of a satisfied or skipped two-party check.
+/// The outcome of a satisfied or skipped two-party check. Dropped before
+/// [`Self::spend`], it gives a completed approval back.
 pub(super) struct TwoPartyGate {
     /// Whether two approvers were required and both approved.
     applied: bool,
-    /// The approver who started the approval, when one applied.
-    first_approver: Option<String>,
+    /// The approval this gate completed and holds, when one applied.
+    approval: Option<ApprovalHold>,
 }
 
 impl TwoPartyGate {
     /// The approvers to record for an action this gate cleared: the identity
     /// that ran the statement, then the first approver when two approved.
     pub(super) fn approvers(&self, identity: &AuthenticatedIdentity) -> String {
-        match &self.first_approver {
-            Some(first) => format!("{},{first}", identity.username),
+        match &self.approval {
+            Some(hold) => format!("{},{}", identity.username, hold.first_approver()),
             None => identity.username.clone(),
+        }
+    }
+
+    /// Use up the completed approval. Call it once the action committed. A
+    /// gate that needed no approval spends nothing.
+    pub(super) fn spend(&mut self) {
+        if let Some(hold) = &mut self.approval {
+            hold.spend();
         }
     }
 }
@@ -147,7 +156,23 @@ impl TwoPartyGate {
 /// the parameters both approvers confirm. It applies when `operation` is listed
 /// in `two_party_require_for` and two eligible superusers exist. With fewer,
 /// the operation runs with one. A first approval returns `42000` and waits.
+/// A completed approval is spent at once.
 pub(super) fn two_party_gate(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    operation: &str,
+    approval: &str,
+) -> Result<TwoPartyGate, DdlError> {
+    let mut gate = two_party_check(state, identity, operation, approval)?;
+    gate.spend();
+    Ok(gate)
+}
+
+/// [`two_party_gate`] for an action that can still be refused after the
+/// gate. The gate holds the completed approval, so no other action can use
+/// it, until [`TwoPartyGate::spend`] runs after the commit. A refusal before
+/// it gives the approval back, and the second approver can retry.
+pub(super) fn two_party_check(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     operation: &str,
@@ -157,7 +182,7 @@ pub(super) fn two_party_gate(
     if !(state.emergency.requires_two_party(operation) && two_party_applies(&census)) {
         return Ok(TwoPartyGate {
             applied: false,
-            first_approver: None,
+            approval: None,
         });
     }
     if state.emergency.two_person_enrolled() && !census.is_eligible(&identity.username) {
@@ -168,15 +193,15 @@ pub(super) fn two_party_gate(
     }
     match state
         .emergency
-        .submit_two_party_approval(approval, &identity.username)
+        .claim_two_party_approval(approval, &identity.username)
     {
-        TwoPartyApproval::Pending => Err(err(
+        None => Err(err(
             "42000",
             "two-party authorization required: waiting for second admin approval",
         )),
-        TwoPartyApproval::Satisfied { first_approver } => Ok(TwoPartyGate {
+        Some(hold) => Ok(TwoPartyGate {
             applied: true,
-            first_approver: Some(first_approver),
+            approval: Some(hold),
         }),
     }
 }
@@ -230,7 +255,7 @@ pub async fn emergency_unlock(
             "this node needs the recovery key to unlock: run EMERGENCY UNLOCK WITH KEY '<key>'",
         ));
     }
-    two_party_gate(state, identity, "EMERGENCY UNLOCK", "EMERGENCY UNLOCK")?;
+    let mut gate = two_party_check(state, identity, "EMERGENCY UNLOCK", "EMERGENCY UNLOCK")?;
 
     // An unlock restores access, so its record comes first.
     // A lockdown removes access, so it runs even when the audit log is down.
@@ -240,6 +265,9 @@ pub async fn emergency_unlock(
         Some(identity.tenant_id),
         "EMERGENCY UNLOCK",
     )?;
+    // The entry can commit and the wait for it still fail. The approval is
+    // used up first, so it never clears a later lockdown.
+    gate.spend();
     if lockdown_row_stored(state) {
         propose_and_apply_async(state, &CatalogEntry::ClearEmergencyLockdown).await?;
     }

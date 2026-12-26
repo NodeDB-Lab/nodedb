@@ -163,7 +163,14 @@ pub async fn create_tenant(
 
         let tenant_id = match opts.explicit_id {
             Some(id) => TenantId::new(id),
-            None => TenantId::new(catalog.allocate_tenant_id()?),
+            None => match catalog.allocate_tenant_id() {
+                Ok(id) => TenantId::new(id),
+                Err(err) => {
+                    deferred_err =
+                        Some(DdlError::from_error_in_context("allocate tenant id", &err));
+                    return Ok(Vec::new());
+                }
+            },
         };
 
         let now = std::time::SystemTime::now()

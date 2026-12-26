@@ -21,7 +21,9 @@ use nodedb_types::{CollectionType, DatabaseId, DocumentMode};
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::collection::crdt_generated::refuse_crdt_generated_field;
-use crate::control::server::shared::ddl::neutral::collection::create::build_post_create::serial_sequence_entries;
+use crate::control::server::shared::ddl::neutral::collection::create::build_post_create::{
+    refuse_taken_sequences, serial_sequence_entries,
+};
 use crate::control::server::shared::ddl::neutral::collection::helpers::parse_origin_column_def;
 use crate::control::server::shared::ddl::neutral::column_default::{
     DeclaredColumn, validate_column_default,
@@ -34,7 +36,7 @@ use crate::control::state::SharedState;
 use super::add_column_columnar::add_columnar_column;
 use super::add_column_schemaless::add_schemaless_column;
 use super::add_column_typed::{add_kv_column, add_strict_column};
-use super::strict_schema::persist_schema_change_with;
+use super::strict_schema::rewrite_schema;
 use super::support::{err, load_active_collection, status};
 
 /// ALTER TABLE/COLLECTION <name> ADD [COLUMN] <name> <type> [NOT NULL] [DEFAULT ...]
@@ -113,25 +115,8 @@ pub(super) async fn alter_table_add_column(
         )?;
     }
 
-    let coll = load_active_collection(state, database_id, tenant_id.as_u64(), table_name)?;
-    refuse_crdt_generated_field(coll.crdt, &column.name, column.generated_expr.is_some())?;
+    let seen = load_active_collection(state, database_id, tenant_id.as_u64(), table_name)?;
 
-    // Exhaustive, so a new collection type is a compile error here.
-    let updated = match coll.collection_type.clone() {
-        CollectionType::Document(DocumentMode::Strict(_)) => {
-            add_strict_column(state, identity, coll, column, &declared_type)?
-        }
-        CollectionType::Document(DocumentMode::Schemaless) => {
-            add_schemaless_column(coll, &column, &declared_type)?
-        }
-        CollectionType::KeyValue(config) => add_kv_column(coll, config, column)?,
-        CollectionType::Columnar(profile) => {
-            add_columnar_column(state, identity, coll, &profile, column, &declared_type)?
-        }
-    };
-
-    // The entry replicates through the metadata raft group and registers on
-    // every core in its post-apply, exactly as a CREATE's entry does.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -144,7 +129,29 @@ pub(super) async fn alter_table_add_column(
         &serial_fields,
         now,
     )?;
-    persist_schema_change_with(state, &updated, sequences).await?;
+
+    // The entry replicates through the metadata raft group and registers on
+    // every core in its post-apply, exactly as a CREATE's entry does.
+    rewrite_schema(state, &seen, |coll| {
+        refuse_taken_sequences(state, &sequences)?;
+        refuse_crdt_generated_field(coll.crdt, &column.name, column.generated_expr.is_some())?;
+
+        // Exhaustive, so a new collection type is a compile error here.
+        let updated = match coll.collection_type.clone() {
+            CollectionType::Document(DocumentMode::Strict(_)) => {
+                add_strict_column(state, identity, coll, column, &declared_type)?
+            }
+            CollectionType::Document(DocumentMode::Schemaless) => {
+                add_schemaless_column(coll, &column, &declared_type)?
+            }
+            CollectionType::KeyValue(config) => add_kv_column(coll, config, column)?,
+            CollectionType::Columnar(profile) => {
+                add_columnar_column(state, identity, coll, &profile, column, &declared_type)?
+            }
+        };
+        Ok((updated, sequences))
+    })
+    .await?;
 
     state.audit_record(
         AuditEvent::AdminAction,

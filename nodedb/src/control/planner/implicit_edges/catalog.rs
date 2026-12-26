@@ -22,7 +22,7 @@ use crate::types::TenantId;
 /// succeeds. A genuine propose/put error IS propagated (not swallowed).
 ///
 /// The flag is committed via the REPLICATED metadata path
-/// (`propose_catalog_entry` → `CatalogEntry::PutCollection`), exactly like
+/// (`update_collection` → `CatalogEntry::PutCollection`), exactly like
 /// CREATE/ALTER COLLECTION. A bare local `put_collection` will only update the
 /// proposing node's catalog, so a DELETE coordinated on a different node will
 /// not observe the flag and will skip implicit-edge cleanup. The replicated
@@ -33,8 +33,7 @@ pub async fn mark_collection_edge_bearing(
     tenant_id: TenantId,
 ) -> crate::Result<()> {
     let catalog = state.credentials.catalog();
-    let Some(mut coll) =
-        catalog.get_collection(key.database_id(), tenant_id.as_u64(), key.name())?
+    let Some(coll) = catalog.get_collection(key.database_id(), tenant_id.as_u64(), key.name())?
     else {
         // Collection row absent — don't fail the write over flag bookkeeping.
         return Ok(());
@@ -43,9 +42,12 @@ pub async fn mark_collection_edge_bearing(
         // Already flagged — skip the proposal entirely.
         return Ok(());
     }
-    coll.has_implicit_edges = true;
-
-    let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll));
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry).await?;
-    Ok(())
+    // The flag goes onto the record read under the lock, so a concurrent ALTER
+    // of this collection stays.
+    crate::control::metadata_proposer::update_collection(state, &coll, |row| {
+        let unflagged = !row.has_implicit_edges;
+        row.has_implicit_edges = true;
+        unflagged
+    })
+    .await
 }

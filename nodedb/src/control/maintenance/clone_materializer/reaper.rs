@@ -11,8 +11,7 @@
 
 use nodedb_types::{CloneStatus, DatabaseId};
 
-use crate::control::catalog_entry::entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::update_collection;
 use crate::control::security::catalog::SystemCatalog;
 use crate::control::state::SharedState;
 
@@ -38,7 +37,7 @@ pub async fn reap_materialized_collection(params: ReapParams<'_>) -> crate::Resu
         catalog,
     } = params;
 
-    let Some(mut desc) = catalog.get_collection(db_id, tenant_id, name)? else {
+    let Some(desc) = catalog.get_collection(db_id, tenant_id, name)? else {
         // Collection was concurrently dropped — nothing to reap.
         return Ok(());
     };
@@ -47,12 +46,16 @@ pub async fn reap_materialized_collection(params: ReapParams<'_>) -> crate::Resu
         return Ok(());
     }
 
-    desc.clone_status = CloneStatus::Materialized;
-    // Clearing `cloned_from` is belt-and-suspenders: `clone::resolver` already
-    // short-circuits on `Materialized`, but a `None` origin lets the read-path
-    // fast path skip the `cloned_from` lookup entirely.
-    desc.cloned_from = None;
-
-    propose_catalog_entry_async(state, &CatalogEntry::PutCollection(Box::new(desc))).await?;
-    Ok(())
+    update_collection(state, &desc, |row| {
+        if row.clone_status == CloneStatus::Materialized {
+            return false;
+        }
+        row.clone_status = CloneStatus::Materialized;
+        // Clearing `cloned_from` is belt-and-suspenders: `clone::resolver` already
+        // short-circuits on `Materialized`, but a `None` origin lets the read-path
+        // fast path skip the `cloned_from` lookup entirely.
+        row.cloned_from = None;
+        true
+    })
+    .await
 }

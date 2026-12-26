@@ -114,3 +114,63 @@ fn delete_user_removes_user_grants_only_and_passes_integrity_on_reopen() {
         "integrity violations: {violations:?}"
     );
 }
+
+#[test]
+fn put_user_refuses_conflicting_identity_while_allowing_same_user_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog = SystemCatalog::open(&dir.path().join("system.redb")).expect("open catalog");
+
+    let original = replicated_user(10, "alice");
+    assert_eq!(
+        put(&original, &catalog).expect("initial put"),
+        ApplyOutcome::Applied
+    );
+
+    // Same user_id + tenant_id update (ALTER USER / GRANT ROLE) applies.
+    let mut altered = original.clone();
+    altered.roles = vec!["readwrite".to_string()];
+    assert_eq!(
+        put(&altered, &catalog).expect("alter put"),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(
+        catalog.get_user("alice").unwrap().unwrap().roles,
+        vec!["readwrite".to_string()]
+    );
+
+    // Conflicting user_id for same username (racing CREATE USER) is refused.
+    let conflicting = replicated_user(11, "alice");
+    assert!(matches!(
+        put(&conflicting, &catalog).expect("conflict returns Refused"),
+        ApplyOutcome::Refused(ApplyRefusal::CatalogConflict { .. })
+    ));
+    assert_eq!(catalog.get_user("alice").unwrap().unwrap().user_id, 10);
+}
+
+/// The bootstrap superuser can have another id on this node. Its update applies.
+#[test]
+fn an_update_of_a_superuser_with_another_local_id_applies() {
+    let catalog = SystemCatalog::open_in_memory().expect("open catalog");
+    let superuser = |user_id: u64, password_hash: &str| StoredUser {
+        is_superuser: true,
+        roles: vec!["superuser".to_string()],
+        password_hash: password_hash.to_string(),
+        ..replicated_user(user_id, "nodedb")
+    };
+    put(&superuser(1, "old"), &catalog).expect("bootstrap row");
+    let outcome = put(&superuser(7, "new"), &catalog).expect("apply");
+    assert_eq!(outcome, ApplyOutcome::Applied);
+    let stored = catalog.get_user("nodedb").unwrap().expect("user");
+    assert_eq!((stored.user_id, stored.password_hash.as_str()), (7, "new"));
+
+    let demoted = replicated_user(9, "nodedb");
+    let outcome = put(&demoted, &catalog).expect("apply");
+    assert_eq!(outcome, ApplyOutcome::Applied, "a demotion lands too");
+    assert!(
+        !catalog
+            .get_user("nodedb")
+            .unwrap()
+            .expect("user")
+            .is_superuser
+    );
+}

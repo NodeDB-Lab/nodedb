@@ -11,7 +11,7 @@ pub mod handler;
 pub mod parse;
 
 pub use handler::create_function;
-pub(super) use handler::emit_function_put;
+pub(super) use handler::{emit_function_put, function_exists, function_taken, propose_function};
 // Re-export so `super::create::ParsedCreateFunction` continues to
 // work for `validate.rs` and other callers.
 pub use parse::ParsedCreateFunction;

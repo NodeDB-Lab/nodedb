@@ -7,11 +7,13 @@
 //! the same set.
 
 use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::security::catalog::{IndexKind, IndexRecordState, StoredIndexRecord};
+use crate::control::server::shared::session::create_guard::ParentCollection;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
+use super::owner::owner_delete_entry;
 use super::result::DdlError;
 
 /// The identity of one index, as its creating statement declared it.
@@ -24,6 +26,8 @@ pub struct IndexRegistration<'a> {
     pub fields: Vec<String>,
     /// `Building` for a full-text index whose rebuild has not run yet.
     pub state: IndexRecordState,
+    /// The collection as the statement read it.
+    pub parent: ParentCollection,
 }
 
 /// Build a [`CatalogEntry::PutIndexRecord`] for `registration` without
@@ -32,26 +36,17 @@ pub fn index_record_entry(registration: &IndexRegistration<'_>) -> CatalogEntry 
     CatalogEntry::PutIndexRecord(Box::new(record_of(registration)))
 }
 
-/// Register an index so it is listable and droppable by name.
-pub async fn propose_index_record(
-    state: &SharedState,
-    registration: &IndexRegistration<'_>,
-) -> Result<(), DdlError> {
-    propose_record(state, record_of(registration)).await
-}
-
-/// Register a full-text index with the analyzer and fuzzy default its
-/// statement names. `None` means the statement names none.
-pub async fn propose_text_index_record(
-    state: &SharedState,
+/// Build the [`CatalogEntry::PutIndexRecord`] of a full-text index with the
+/// analyzer and fuzzy default its statement names, without proposing it.
+pub fn text_index_record_entry(
     registration: &IndexRegistration<'_>,
     analyzer: Option<String>,
     fuzzy_default: Option<bool>,
-) -> Result<(), DdlError> {
+) -> CatalogEntry {
     let mut record = record_of(registration);
     record.analyzer = analyzer;
     record.fuzzy_default = fuzzy_default;
-    propose_record(state, record).await
+    CatalogEntry::PutIndexRecord(Box::new(record))
 }
 
 /// The record `registration` declares, with no analyzer and no fuzzy
@@ -82,18 +77,22 @@ pub async fn propose_index_ready(
     name: &str,
     kind: IndexKind,
 ) -> Result<(), DdlError> {
-    let current = state
-        .credentials
-        .catalog()
-        .get_index_record(database_id.as_u64(), tenant_id.as_u64(), name)
-        .map_err(|e| DdlError::from_error_in_context("read index registry", &e))?;
-    match current {
-        Some(mut record) if record.kind == kind && record.state == IndexRecordState::Building => {
-            record.state = IndexRecordState::Ready;
-            propose_record(state, record).await
-        }
-        Some(_) | None => Ok(()),
-    }
+    // The state is flipped on the record read under the preparation lock, so a
+    // DROP that committed in between is not undone.
+    propose_catalog_batch_async(state, |catalog| {
+        let current = catalog.get_index_record(database_id.as_u64(), tenant_id.as_u64(), name)?;
+        Ok(current
+            .filter(|record| record.kind == kind && record.state == IndexRecordState::Building)
+            .map(|mut record| {
+                record.state = IndexRecordState::Ready;
+                CatalogEntry::PutIndexRecord(Box::new(record))
+            })
+            .into_iter()
+            .collect())
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    Ok(())
 }
 
 /// The live index record that holds `name`, for a CREATE of a new index of
@@ -148,17 +147,29 @@ pub async fn propose_index_dropping(
     state: &SharedState,
     record: &StoredIndexRecord,
 ) -> Result<(), DdlError> {
-    let mut dropping = record.clone();
-    dropping.state = IndexRecordState::Dropping;
-    propose_record(state, dropping).await
-}
-
-/// Propose one index record through the metadata group.
-async fn propose_record(state: &SharedState, record: StoredIndexRecord) -> Result<(), DdlError> {
-    let entry = CatalogEntry::PutIndexRecord(Box::new(record));
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    // The mark goes onto the record read under the preparation lock. A name
+    // another statement dropped or gave to a new index is refused.
+    let mut replaced = false;
+    propose_catalog_batch_async(state, |catalog| {
+        let current =
+            catalog.get_index_record(record.database_id, record.tenant_id, &record.name)?;
+        let Some(mut current) =
+            current.filter(|c| c.kind == record.kind && c.collection == record.collection)
+        else {
+            replaced = true;
+            return Ok(Vec::new());
+        };
+        current.state = IndexRecordState::Dropping;
+        Ok(vec![CatalogEntry::PutIndexRecord(Box::new(current))])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    if replaced {
+        return Err(DdlError::new(
+            "42704",
+            format!("index '{}' does not exist", record.name),
+        ));
+    }
     Ok(())
 }
 
@@ -180,18 +191,43 @@ pub fn index_record_delete_entry(
     }
 }
 
-/// Remove an index's identity record.
-pub async fn propose_delete_index_record(
+/// Remove index `name`'s identity record and its owner row as one batch, so
+/// neither outlives the other.
+///
+/// The record is read under the DDL preparation lock, and `ours` says whether
+/// it is still the index the caller means. A record that is gone, or that
+/// `ours` refuses, is left alone and the call answers `false`.
+pub async fn propose_index_removal(
     state: &SharedState,
     database_id: DatabaseId,
     tenant_id: TenantId,
     name: &str,
-    collection: &str,
-    kind: IndexKind,
-) -> Result<(), DdlError> {
-    let entry = index_record_delete_entry(database_id, tenant_id, name, collection, kind);
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-    Ok(())
+    ours: impl FnOnce(&StoredIndexRecord) -> bool,
+) -> Result<bool, DdlError> {
+    let mut removed = false;
+    propose_catalog_batch_async(state, |catalog| {
+        let current = catalog.get_index_record(database_id.as_u64(), tenant_id.as_u64(), name)?;
+        let Some(record) = current.filter(ours) else {
+            return Ok(Vec::new());
+        };
+        removed = true;
+        Ok(vec![
+            index_record_delete_entry(
+                database_id,
+                tenant_id,
+                name,
+                &record.collection,
+                record.kind,
+            ),
+            owner_delete_entry(
+                record.kind.owner_object_type(),
+                database_id.as_u64(),
+                tenant_id,
+                name,
+            ),
+        ])
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    Ok(removed)
 }

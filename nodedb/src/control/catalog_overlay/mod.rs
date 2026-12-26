@@ -22,6 +22,7 @@ mod collection;
 mod core;
 mod function;
 mod index_record;
+mod keyed_rows;
 mod listing;
 mod materialized_view;
 mod owner;
@@ -35,10 +36,14 @@ mod vector_index_params;
 pub use self::collection::{resolve_collection, resolve_tenant_collections};
 pub use self::function::resolve_function;
 pub use self::index_record::{resolve_index_record, resolve_index_records};
+pub use self::keyed_rows::{
+    resolve_auth_user, resolve_database, resolve_database_quota, resolve_oidc_provider,
+    resolve_scope_grant, resolve_tenant_quota,
+};
 pub use self::listing::{RowChange, resolve_rows};
 pub use self::materialized_view::resolve_materialized_view;
 pub use self::owner::resolve_owner;
-pub use self::presence::exists_in_block;
+pub use self::presence::{exists_in_block, visible_in_block};
 pub use self::procedure::resolve_procedure;
 pub use self::retention_policy::{
     resolve_retention_policies, resolve_retention_policy, resolve_retention_policy_for_collection,

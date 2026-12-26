@@ -24,10 +24,12 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// `now` plus `secs` as an expiry timestamp. A sum past `u64::MAX` is refused
-/// as out of range (SQLSTATE `22003`) instead of wrapping.
+/// `now` plus `secs` as an expiry timestamp. A sum past `i64::MAX` is refused
+/// as out of range (SQLSTATE `22003`): readers show and compare an expiry as
+/// a signed integer.
 pub fn expiry_after(now: u64, secs: u64) -> crate::Result<u64> {
     now.checked_add(secs)
+        .filter(|at| i64::try_from(*at).is_ok())
         .ok_or_else(|| crate::Error::NumericValueOutOfRange {
             detail: format!("expiry of {secs} seconds is out of range"),
         })
@@ -42,5 +44,6 @@ mod tests {
         assert_eq!(expiry_after(10, 5).unwrap(), 15);
         assert!(expiry_after(10, u64::MAX).is_err());
         assert!(expiry_after(u64::MAX, 1).is_err());
+        assert!(expiry_after(10, i64::MAX as u64).is_err());
     }
 }

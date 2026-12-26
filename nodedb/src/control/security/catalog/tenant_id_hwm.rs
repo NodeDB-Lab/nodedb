@@ -70,7 +70,12 @@ impl SystemCatalog {
                 .map_err(|e| catalog_err("get tenant_id_hwm", e))?
                 .map(|v| v.value())
                 .unwrap_or(0);
-            next = stored.max(max_existing).max(FIRST_USER_TENANT_ID - 1) + 1;
+            let base = stored.max(max_existing).max(FIRST_USER_TENANT_ID - 1);
+            next = base
+                .checked_add(1)
+                .ok_or_else(|| crate::Error::BadRequest {
+                    detail: "tenant id space exhausted: cannot allocate past u64::MAX".into(),
+                })?;
             hwm.insert(HWM_KEY, next)
                 .map_err(|e| catalog_err("insert tenant_id_hwm", e))?;
         }

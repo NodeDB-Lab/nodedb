@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::security::catalog::{StoredUser, SystemCatalog};
 use crate::control::security::identity::Role;
 use crate::control::security::role_assignment::{self, RoleRefusal};
 use crate::control::state::SharedState;
@@ -86,6 +87,39 @@ impl RoleView {
         view
     }
 
+    /// The authoritative committed users and roles read directly from `catalog`,
+    /// overlaid with any entries buffered by the open transaction.
+    fn from_catalog(catalog: &SystemCatalog) -> crate::Result<Self> {
+        let mut view = Self {
+            users: catalog
+                .load_all_users()?
+                .into_iter()
+                .filter(|user| user.is_active)
+                .map(|user| {
+                    let is_superuser = is_stored_superuser(&user);
+                    (
+                        user.username,
+                        RoleViewUser {
+                            roles: user.roles,
+                            is_superuser,
+                        },
+                    )
+                })
+                .collect(),
+            roles: catalog
+                .load_all_roles()?
+                .into_iter()
+                .map(|role| (role.name, (role.tenant_id, role.parent)))
+                .collect(),
+        };
+        crate::control::server::shared::session::ddl_buffer::with_buffered(|buffered| {
+            for item in buffered {
+                view.overlay(&item.entry);
+            }
+        });
+        Ok(view)
+    }
+
     fn overlay(&mut self, entry: &CatalogEntry) {
         match entry {
             CatalogEntry::PutUser(user) if user.is_active => {
@@ -133,6 +167,32 @@ pub(super) fn ensure_another_active_superuser(
     action: &str,
 ) -> Result<(), DdlError> {
     let view = RoleView::current(state);
+    ensure_another_active_superuser_in_view(state, &view, target_username, action)
+}
+
+/// Authoritative variant of [`ensure_another_active_superuser`] backed directly
+/// by `catalog` (for serialized DDL planning under the preparation lease).
+pub(super) fn ensure_another_active_superuser_in(
+    state: &SharedState,
+    catalog: &SystemCatalog,
+    target_username: &str,
+    action: &str,
+) -> crate::Result<Result<(), DdlError>> {
+    let view = RoleView::from_catalog(catalog)?;
+    Ok(ensure_another_active_superuser_in_view(
+        state,
+        &view,
+        target_username,
+        action,
+    ))
+}
+
+fn ensure_another_active_superuser_in_view(
+    state: &SharedState,
+    view: &RoleView,
+    target_username: &str,
+    action: &str,
+) -> Result<(), DdlError> {
     if !view
         .users
         .get(target_username)
@@ -151,7 +211,7 @@ pub(super) fn ensure_another_active_superuser(
             format!("cannot {action} '{target_username}': it is the last active superuser"),
         ));
     }
-    ensure_two_eligible_remain(state, &view, target_username, action)
+    ensure_two_eligible_remain(state, view, target_username, action)
 }
 
 /// While two-person mode is on, refuse a change that leaves fewer than two
@@ -167,19 +227,16 @@ fn ensure_two_eligible_remain(
         return Ok(());
     }
     let census = crate::control::security::emergency_latch::census(state);
-    if !census.is_eligible(target_username) {
-        return Ok(());
-    }
-    let eligible_after = view
-        .users
-        .iter()
-        .filter(|(name, user)| {
-            user.is_superuser
-                && name.as_str() != target_username
-                && census.is_eligible(name.as_str())
-        })
-        .count();
-    if eligible_after < 2 {
+    let superusers = || {
+        view.users
+            .iter()
+            .filter(|(_, user)| user.is_superuser)
+            .map(|(name, _)| name.as_str())
+    };
+    if let Some((_, eligible_after)) = census.two_person_shortfall(
+        superusers().chain(std::iter::once(target_username)),
+        superusers().filter(|name| *name != target_username),
+    ) {
         return Err(DdlError::new(
             "55006",
             format!(
@@ -194,11 +251,21 @@ fn ensure_two_eligible_remain(
 /// record, overlaid with the user entries its transaction buffered, in
 /// order. A user created earlier in the transaction is visible; one dropped
 /// earlier in it is not.
-pub(super) fn visible_user(
-    state: &SharedState,
-    username: &str,
-) -> Option<crate::control::security::catalog::StoredUser> {
+pub(super) fn visible_user(state: &SharedState, username: &str) -> Option<StoredUser> {
     let committed = state.credentials.stored_user(username);
+    overlay_user(committed, username)
+}
+
+/// Authoritative variant of [`visible_user`] backed directly by `catalog`.
+pub(super) fn visible_user_from_catalog(
+    catalog: &SystemCatalog,
+    username: &str,
+) -> crate::Result<Option<StoredUser>> {
+    let committed = catalog.get_user(username)?.filter(|user| user.is_active);
+    Ok(overlay_user(committed, username))
+}
+
+fn overlay_user(committed: Option<StoredUser>, username: &str) -> Option<StoredUser> {
     crate::control::server::shared::session::ddl_buffer::with_buffered(|buffered| {
         let mut user = committed.clone();
         for item in buffered {
@@ -271,8 +338,18 @@ pub(super) fn role_in_caller_tenant(
 pub(super) fn visible_roles(
     state: &SharedState,
 ) -> HashMap<String, crate::control::security::role::CustomRole> {
-    RoleView::current(state)
-        .roles
+    roles_from_view(RoleView::current(state))
+}
+
+/// Authoritative variant of [`visible_roles`] backed directly by `catalog`.
+pub(super) fn visible_roles_in(
+    catalog: &SystemCatalog,
+) -> crate::Result<HashMap<String, crate::control::security::role::CustomRole>> {
+    Ok(roles_from_view(RoleView::from_catalog(catalog)?))
+}
+
+fn roles_from_view(view: RoleView) -> HashMap<String, crate::control::security::role::CustomRole> {
+    view.roles
         .into_iter()
         .map(|(name, (tenant_id, parent))| {
             let role = crate::control::security::role::CustomRole {
@@ -297,6 +374,21 @@ pub(super) fn check_user_roles(
         view.roles.get(name).map(|(tenant, _)| *tenant)
     })
     .map_err(refusal)
+}
+
+/// Authoritative variant of [`check_user_roles`] backed directly by `catalog`.
+pub(super) fn check_user_roles_in(
+    catalog: &SystemCatalog,
+    roles: &[Role],
+    tenant_id: TenantId,
+) -> crate::Result<Result<(), DdlError>> {
+    let view = RoleView::from_catalog(catalog)?;
+    Ok(
+        role_assignment::check_assignable(roles, tenant_id.as_u64(), |name| {
+            view.roles.get(name).map(|(tenant, _)| *tenant)
+        })
+        .map_err(refusal),
+    )
 }
 
 /// After a replicated user entry applied, confirm the user of `tenant_id`
@@ -371,4 +463,29 @@ pub(super) fn confirm_role(
         "40001",
         format!("transient: the entry for role '{name}' was superseded or truncated, retry"),
     ))
+}
+
+/// Whether the catalog holds a record of `tenant_id`.
+pub(super) fn tenant_recorded(catalog: &SystemCatalog, tenant_id: TenantId) -> crate::Result<bool> {
+    Ok(catalog
+        .load_all_tenants()?
+        .iter()
+        .any(|t| t.tenant_id == tenant_id.as_u64()))
+}
+
+/// Refuse a principal for a tenant that was dropped after the statement
+/// started. `recorded` is [`tenant_recorded`] read before the DDL lock. A
+/// tenant that never had a record stays usable.
+pub(super) fn refuse_dropped_tenant(
+    catalog: &SystemCatalog,
+    tenant_id: TenantId,
+    recorded: bool,
+) -> crate::Result<Result<(), DdlError>> {
+    if recorded && !tenant_recorded(catalog, tenant_id)? {
+        return Ok(Err(DdlError::new(
+            "42704",
+            format!("tenant {tenant_id} does not exist"),
+        )));
+    }
+    Ok(Ok(()))
 }

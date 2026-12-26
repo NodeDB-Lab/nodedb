@@ -24,6 +24,12 @@
 //! node, in one log order. Two nodes handling concurrent statements therefore
 //! never hand one identity to two types.
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::visible_in_block;
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
+use crate::control::server::shared::session::create_guard::CreateGuard;
+use crate::control::server::shared::session::ddl_buffer;
 use nodedb_types::DatabaseId;
 
 use crate::control::server::response_shape::types::ColumnSpec;
@@ -38,6 +44,7 @@ use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
+use super::create_propose::{Created, propose_if_free};
 
 /// Build a `DdlError` from a SQLSTATE code and message.
 fn err(code: &str, msg: &str) -> DdlError {
@@ -78,10 +85,7 @@ pub async fn create_enum_type(
     let tenant_id = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    if state
-        .custom_type_registry
-        .exists(database_id_u64, tenant_id, name)
-    {
+    if visible_type(state, database_id_u64, tenant_id, name).is_some() {
         return Err(err("42710", &format!("type '{name}' already exists")));
     }
 
@@ -97,7 +101,7 @@ pub async fn create_enum_type(
         created_at,
     };
 
-    persist_and_register(state, stored).await?;
+    persist_new(state, stored).await?;
 
     Ok(status("CREATE TYPE"))
 }
@@ -114,10 +118,7 @@ pub async fn create_composite_type(
     let tenant_id = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    if state
-        .custom_type_registry
-        .exists(database_id_u64, tenant_id, name)
-    {
+    if visible_type(state, database_id_u64, tenant_id, name).is_some() {
         return Err(err("42710", &format!("type '{name}' already exists")));
     }
 
@@ -140,9 +141,60 @@ pub async fn create_composite_type(
         created_at,
     };
 
-    persist_and_register(state, stored).await?;
+    persist_new(state, stored).await?;
 
     Ok(status("CREATE TYPE"))
+}
+
+/// The type `name`, as the open transaction sees it.
+fn visible_type(
+    state: &SharedState,
+    database_id: u64,
+    tenant_id: u64,
+    name: &str,
+) -> Option<StoredCustomType> {
+    let committed = state.custom_type_registry.get(database_id, tenant_id, name);
+    visible_in_block(committed, |entry| match entry {
+        CatalogEntry::PutCustomType(stored)
+            if stored.database_id == database_id
+                && stored.tenant_id == tenant_id
+                && stored.name == name =>
+        {
+            Some(Some((**stored).clone()))
+        }
+        CatalogEntry::DeleteCustomType {
+            database_id: database,
+            tenant_id: tenant,
+            name: dropped,
+        } if *database == database_id && *tenant == tenant_id && dropped == name => Some(None),
+        _ => None,
+    })
+}
+
+/// Whether `DROP TYPE` has a type to drop. `false` is the `IF EXISTS` skip. A
+/// type that a collection schema names is refused.
+fn droppable(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+    if_exists: bool,
+) -> Result<bool, DdlError> {
+    if visible_type(state, database_id.as_u64(), tenant_id, name).is_none() {
+        if if_exists {
+            return Ok(false);
+        }
+        return Err(err("42704", &format!("type '{name}' does not exist")));
+    }
+    let referencing = find_referencing_collections(state, database_id, tenant_id, name)?;
+    if !referencing.is_empty() {
+        let list = referencing.join(", ");
+        return Err(err(
+            "2BP01",
+            &format!("cannot drop type '{name}': it is referenced by collections: {list}"),
+        ));
+    }
+    Ok(true)
 }
 
 /// Handle `DROP TYPE [IF EXISTS] <name>`.
@@ -157,38 +209,46 @@ pub async fn drop_type(
     let tenant_id = identity.tenant_id.as_u64();
     let database_id_u64 = database_id.as_u64();
 
-    if !state
-        .custom_type_registry
-        .exists(database_id_u64, tenant_id, name)
-    {
-        if if_exists {
-            return Ok(status("DROP TYPE"));
+    if !droppable(state, database_id, tenant_id, name, if_exists)? {
+        return Ok(status("DROP TYPE"));
+    }
+
+    // The checks run again under the DDL preparation lock, so a collection
+    // that took the type since the check above refuses the drop.
+    let mut stopped: Option<Result<bool, DdlError>> = None;
+    let batch = propose_catalog_batch_async(state, |_catalog| {
+        match droppable(state, database_id, tenant_id, name, if_exists) {
+            Ok(true) => Ok(vec![CatalogEntry::DeleteCustomType {
+                database_id: database_id_u64,
+                tenant_id,
+                name: name.to_string(),
+            }]),
+            other => {
+                stopped = Some(other);
+                Ok(Vec::new())
+            }
         }
-        return Err(err("42704", &format!("type '{name}' does not exist")));
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    match stopped {
+        Some(Err(refusal)) => return Err(refusal),
+        Some(Ok(_)) => return Ok(status("DROP TYPE")),
+        None => {}
     }
-
-    // Drop-protection: reject if any collection schema references this type.
-    let referencing = find_referencing_collections(state, database_id, tenant_id, name)?;
-    if !referencing.is_empty() {
-        let list = referencing.join(", ");
-        return Err(err(
-            "2BP01",
-            &format!("cannot drop type '{name}': it is referenced by collections: {list}"),
-        ));
+    if matches!(batch.outcome, BatchOutcome::Buffered) {
+        // COMMIT looks again for a collection that took the type since.
+        let dropped = name.to_string();
+        let guard = CreateGuard::new("type", name, move |state| {
+            Ok(!find_referencing_collections(state, database_id, tenant_id, &dropped)?.is_empty())
+        })
+        .refusing_with(
+            "40001",
+            format!("another transaction gave a column the type '{name}'; retry the transaction"),
+        )
+        .observe_committed(state)?;
+        ddl_buffer::attach_create_guard(batch.entries.len(), guard);
     }
-
-    let entry = crate::control::catalog_entry::CatalogEntry::DeleteCustomType {
-        database_id: database_id_u64,
-        tenant_id,
-        name: name.to_string(),
-    };
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-
-    state
-        .custom_type_registry
-        .unregister(database_id_u64, tenant_id, name);
 
     Ok(status("DROP TYPE"))
 }
@@ -204,31 +264,35 @@ pub async fn alter_type_add_value(
     require_tenant_admin(identity, "alter custom types")?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    let mut stored = state
-        .custom_type_registry
-        .get(database_id.as_u64(), tenant_id, type_name)
-        .ok_or_else(|| err("42704", &format!("type '{type_name}' does not exist")))?;
+    let database_id = database_id.as_u64();
+    propose_rewrite(
+        state,
+        |_| Ok(visible_type(state, database_id, tenant_id, type_name)),
+        err("42704", &format!("type '{type_name}' does not exist")),
+        |stored| {
+            let labels = match &mut stored.def {
+                CustomTypeDef::Enum { labels } => labels,
+                CustomTypeDef::Composite { .. } => {
+                    return Err(err(
+                        "42809",
+                        &format!("type '{type_name}' is not an enum type"),
+                    ));
+                }
+            };
 
-    let labels = match &mut stored.def {
-        CustomTypeDef::Enum { labels } => labels,
-        CustomTypeDef::Composite { .. } => {
-            return Err(err(
-                "42809",
-                &format!("type '{type_name}' is not an enum type"),
-            ));
-        }
-    };
+            if labels.iter().any(|l| l == label) {
+                return Err(err(
+                    "42710",
+                    &format!("enum label '{label}' already exists in type '{type_name}'"),
+                ));
+            }
 
-    if labels.iter().any(|l| l == label) {
-        return Err(err(
-            "42710",
-            &format!("enum label '{label}' already exists in type '{type_name}'"),
-        ));
-    }
-
-    labels.push(label.to_string());
-
-    persist_and_register(state, stored).await?;
+            labels.push(label.to_string());
+            Ok(Vec::new())
+        },
+        |stored| CatalogEntry::PutCustomType(Box::new(stored)),
+    )
+    .await?;
 
     Ok(status("ALTER TYPE"))
 }
@@ -274,20 +338,20 @@ pub fn show_types(
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
-/// Persist the entry to catalog and register in the in-memory registry.
-///
-/// The registry takes the record the catalog wrote, never `stored`: the
-/// catalog assigns the OID and `stored` does not carry it. The post-apply lane
-/// registers the written record on every node, this one included, so the
-/// handler registers nothing.
-async fn persist_and_register(
-    state: &SharedState,
-    stored: StoredCustomType,
-) -> Result<(), DdlError> {
+/// Propose a new custom type, refused with 42710 when a type of that name is
+/// visible under the DDL preparation lock.
+async fn persist_new(state: &SharedState, stored: StoredCustomType) -> Result<(), DdlError> {
+    let (database_id, tenant_id, name) =
+        (stored.database_id, stored.tenant_id, stored.name.clone());
     let entry = crate::control::catalog_entry::CatalogEntry::PutCustomType(Box::new(stored));
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    let guard = CreateGuard::new("type", name.clone(), {
+        let name = name.clone();
+        move |state| Ok(visible_type(state, database_id, tenant_id, &name).is_some())
+    });
+    let created = propose_if_free(state, entry, guard).await?;
+    if created == Created::Taken {
+        return Err(err("42710", &format!("type '{name}' already exists")));
+    }
     Ok(())
 }
 

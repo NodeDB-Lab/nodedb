@@ -212,26 +212,30 @@ async fn drop_other_index(
         super::teardown::teardown(state, record, database_id, tenant_id).await?;
     }
 
-    super::super::super::super::index_registry::propose_delete_index_record(
+    // The teardown is keyed by the name, the kind and the collection, and for a
+    // vector index by the column. The record of the index it reached goes.
+    let removed = super::super::super::super::index_registry::propose_index_removal(
         state,
         database_id,
         tenant_id,
         &record.name,
-        &record.collection,
-        record.kind,
-    )
-    .await?;
-
-    crate::control::server::shared::ddl::owner::propose_delete_owner(
-        state,
-        record.kind.owner_object_type(),
-        database_id.as_u64(),
-        tenant_id,
-        &record.name,
+        |current| {
+            current.kind == record.kind
+                && current.collection == record.collection
+                && (record.kind != IndexKind::Vector || current.fields == record.fields)
+        },
     )
     .await?;
 
     if in_transaction {
+        // With no entry of its own, the statement has nothing to defer the
+        // teardown on.
+        if !removed {
+            return Err(err(
+                "42704",
+                format!("index '{}' does not exist", record.name),
+            ));
+        }
         super::teardown::teardown(state, record, database_id, tenant_id).await?;
     }
     Ok(())

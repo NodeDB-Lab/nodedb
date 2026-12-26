@@ -354,8 +354,9 @@ pub fn show_blacklist(
 
 /// The `UNTIL` expiry in epoch seconds, or 0 (permanent) with no `UNTIL`.
 ///
-/// Accepts epoch seconds or an ISO 8601 timestamp. Any other value is refused,
-/// because 0 makes the entry permanent.
+/// Accepts epoch seconds or an ISO 8601 timestamp after now. Any other value
+/// is refused, because 0 makes the entry permanent and a past expiry never
+/// applies.
 fn extract_until(parts: &[&str]) -> Result<u64, DdlError> {
     // A keyword inside a quoted reason is text, not a clause.
     let mut quotes = 0;
@@ -389,9 +390,16 @@ fn extract_until(parts: &[&str]) -> Result<u64, DdlError> {
         Err(_) => nodedb_types::NdbDateTime::parse(value)
             .and_then(|at| u64::try_from(at.micros / 1_000_000).ok()),
     };
-    seconds
+    let seconds = seconds
         .filter(|seconds| *seconds > 0)
-        .ok_or_else(|| err("22007", format!("invalid UNTIL timestamp: {value}")))
+        .ok_or_else(|| err("22007", format!("invalid UNTIL timestamp: {value}")))?;
+    if seconds <= crate::control::security::time::now_secs() {
+        return Err(err(
+            "22007",
+            format!("UNTIL timestamp is not in the future: {value}"),
+        ));
+    }
+    Ok(seconds)
 }
 
 /// Extract REASON string from parts.
@@ -413,28 +421,5 @@ fn extract_reason(parts: &[&str]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod until_tests {
-    use super::extract_until;
-
-    fn until(statement: &str) -> Result<u64, String> {
-        let parts: Vec<&str> = statement.split_whitespace().collect();
-        extract_until(&parts).map_err(|e| e.sqlstate.to_string())
-    }
-
-    #[test]
-    fn reads_epoch_seconds_and_iso_8601() {
-        assert_eq!(until("REASON 'spam'"), Ok(0));
-        assert_eq!(until("UNTIL 1700000000 REASON 'x'"), Ok(1_700_000_000));
-        assert_eq!(until("UNTIL '1970-01-02T00:00:00Z'"), Ok(86_400));
-        assert_eq!(until("UNTIL '1970-01-02 00:00:00' REASON 'x'"), Ok(86_400));
-        assert_eq!(until("REASON 'wait until monday'"), Ok(0));
-    }
-
-    #[test]
-    fn a_bad_timestamp_is_not_a_permanent_ban() {
-        for statement in ["UNTIL '0'", "UNTIL 'tomorrow'", "UNTIL '-5'"] {
-            assert_eq!(until(statement), Err("22007".into()), "{statement}");
-        }
-        assert_eq!(until("UNTIL"), Err("42601".into()));
-    }
-}
+#[path = "blacklist_tests.rs"]
+mod tests;

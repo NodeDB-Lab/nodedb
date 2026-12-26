@@ -33,8 +33,10 @@
 //!    `Error::DeadlineExceeded`: the outcome is unknown.
 
 pub(crate) mod audit_intent;
+pub(crate) mod batch_size;
 pub mod catalog;
 pub mod catalog_batch;
+pub mod collection_update;
 pub mod ddl_owner;
 pub mod ddl_prepare;
 pub(crate) mod ddl_reclaim;
@@ -45,8 +47,10 @@ pub(crate) mod wait;
 
 pub use catalog::propose_catalog_entry_async;
 pub use catalog_batch::{
-    BatchOutcome, CatalogBatch, propose_catalog_batch_async, propose_catalog_batch_checked_async,
+    BatchOutcome, CatalogBatch, propose_catalog_batch_async, propose_catalog_batch_async_plan,
+    propose_catalog_batch_checked_async,
 };
+pub use collection_update::update_collection;
 pub use ddl_owner::DdlPrepareOwner;
 pub(crate) use ddl_prepare::{
     DdlPrepareLease, acquire_ddl_prepare_lease_async, lock_ddl_preparation_async,

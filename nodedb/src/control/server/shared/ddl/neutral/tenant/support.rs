@@ -6,6 +6,7 @@
 //! `resolve_tenant_ref` and `tenant_exists` report errors as `DdlError`.
 
 use crate::control::security::audit::AuditEvent;
+use crate::control::security::catalog::SystemCatalog;
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
@@ -63,6 +64,14 @@ pub(super) fn resolve_tenant_ref(
     state: &SharedState,
     token: &str,
 ) -> Result<Option<TenantId>, DdlError> {
+    resolve_tenant_ref_in(state.credentials.catalog(), token)
+}
+
+/// Resolve a tenant reference token against an explicit [`SystemCatalog`].
+pub(super) fn resolve_tenant_ref_in(
+    catalog: &SystemCatalog,
+    token: &str,
+) -> Result<Option<TenantId>, DdlError> {
     // Numeric id fast path — legacy compatible.
     if let Ok(id) = token.parse::<u64>() {
         return Ok(Some(TenantId::new(id)));
@@ -75,7 +84,6 @@ pub(super) fn resolve_tenant_ref(
             "TENANT reference must be a numeric id or a tenant name",
         ));
     }
-    let catalog = state.credentials.catalog();
     Ok(catalog
         .find_tenant_by_name(name)
         .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?
@@ -87,7 +95,14 @@ pub(super) fn resolve_tenant_ref(
 /// Shared by `DROP`, `ALTER`, and `PURGE TENANT` so existence is enforced the
 /// same way for numeric ids and resolved names — see [`resolve_tenant_ref`].
 pub(super) fn tenant_exists(state: &SharedState, tenant_id: TenantId) -> Result<bool, DdlError> {
-    let catalog = state.credentials.catalog();
+    tenant_exists_in(state.credentials.catalog(), tenant_id)
+}
+
+/// Whether `tenant_id` exists in an explicit [`SystemCatalog`].
+pub(super) fn tenant_exists_in(
+    catalog: &SystemCatalog,
+    tenant_id: TenantId,
+) -> Result<bool, DdlError> {
     let present = catalog
         .load_all_tenants()
         .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?

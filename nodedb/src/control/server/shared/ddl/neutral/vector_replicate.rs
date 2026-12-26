@@ -11,7 +11,7 @@
 //! state, so both are dispatched from the post-apply lane, which runs on
 //! every node that applies the entry.
 
-use nodedb_types::{StoredVectorIndexParams, VectorModelEntry};
+use nodedb_types::VectorModelEntry;
 
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::state::SharedState;
@@ -25,19 +25,6 @@ pub(crate) async fn propose_put_model(
     entry: &VectorModelEntry,
 ) -> Result<(), DdlError> {
     let catalog_entry = CatalogEntry::PutVectorModel(Box::new(entry.clone()));
-    propose_and_apply_async(state, &catalog_entry).await
-}
-
-/// Propose the build-parameter row for one vector index.
-///
-/// The handler reports the duplicate index before proposing, so apply is a
-/// plain write that never rejects. The post-apply lane runs this node's WAL
-/// append and dispatch, which this call awaits.
-pub(crate) async fn propose_put_params(
-    state: &SharedState,
-    entry: &StoredVectorIndexParams,
-) -> Result<(), DdlError> {
-    let catalog_entry = CatalogEntry::PutVectorIndexParams(Box::new(entry.clone()));
     propose_and_apply_async(state, &catalog_entry).await
 }
 

@@ -5,9 +5,12 @@
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::create_propose::{Created, propose_if_free};
+use super::super::relation_taken::{RelationKind, held_by_another_kind};
 use super::helpers::{ddl_err, parse_column_defs, parse_with_clause};
 
 /// The partition interval of a collection that declares none.
@@ -136,9 +139,33 @@ pub async fn create_timeseries(
         declared_primary_key: Vec::new(),
     };
 
-    crate::control::catalog_entry::persist_collection_replicated(state, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
+    // The name is checked again under the DDL preparation lock, so a create
+    // that committed after the check above is refused, not replaced.
+    let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll));
+    let guard = CreateGuard::new("collection", name.clone(), {
+        let name = name.clone();
+        move |state| {
+            let catalog = state.credentials.catalog();
+            let tenant = tenant_id.as_u64();
+            let own = RelationKind::Collection;
+            Ok(catalog
+                .get_collection(database_id, tenant, &name)?
+                .is_some()
+                || held_by_another_kind(catalog, database_id, tenant, &name, own)?.is_some())
+        }
+    });
+    let created = propose_if_free(state, entry, guard).await?;
+    if created == Created::Taken {
+        let other = held_by_another_kind(
+            state.credentials.catalog(),
+            database_id,
+            tenant_id.as_u64(),
+            &name,
+            RelationKind::Collection,
+        )?;
+        return Err(other
+            .unwrap_or_else(|| ddl_err("42P07", format!("collection '{name}' already exists"))));
+    }
 
     tracing::info!(
         collection = name,

@@ -61,8 +61,8 @@ pub fn impersonate(
     let target_id = parts[3].trim_matches('\'');
 
     let op_key = format!("IMPERSONATE AUTH USER '{target_id}'");
-    let gate =
-        super::emergency_ddl::two_party_gate(state, identity, "IMPERSONATE AUTH USER", &op_key)?;
+    let mut gate =
+        super::emergency_ddl::two_party_check(state, identity, "IMPERSONATE AUTH USER", &op_key)?;
     let approvers = gate.approvers(identity);
 
     super::audit_intent::record_action_intent(
@@ -80,6 +80,7 @@ pub fn impersonate(
             target_id,
         )
         .map_err(|e| err("42000", e.to_string()))?;
+    gate.spend();
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -246,20 +247,38 @@ pub fn delegate(
     Ok(status("DELEGATE"))
 }
 
+/// The `(delegate, delegator)` ids of
+/// `REVOKE DELEGATION FROM '<delegate>' AS '<delegator>'`.
+///
+/// A missing keyword, a missing id or an empty id is refused with `42601`.
+fn parse_revocation<'a>(parts: &[&'a str]) -> Result<(&'a str, &'a str), DdlError> {
+    let syntax = || {
+        err(
+            "42601",
+            "syntax: REVOKE DELEGATION FROM '<delegate>' AS '<delegator>'",
+        )
+    };
+    if parts.len() < 6
+        || !parts[2].eq_ignore_ascii_case("FROM")
+        || !parts[4].eq_ignore_ascii_case("AS")
+    {
+        return Err(syntax());
+    }
+    let delegate_id = parts[3].trim_matches('\'');
+    let delegator_id = parts[5].trim_matches('\'');
+    if delegate_id.is_empty() || delegator_id.is_empty() {
+        return Err(syntax());
+    }
+    Ok((delegate_id, delegator_id))
+}
+
 /// REVOKE DELEGATION FROM '<delegate>' AS '<delegator>'
 pub fn revoke_delegation(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
-    if parts.len() < 5 {
-        return Err(err(
-            "42601",
-            "syntax: REVOKE DELEGATION FROM '<delegate>' AS '<delegator>'",
-        ));
-    }
-    let delegate_id = parts.get(3).map(|s| s.trim_matches('\'')).unwrap_or("");
-    let delegator_id = parts.get(5).map(|s| s.trim_matches('\'')).unwrap_or("");
+    let (delegate_id, delegator_id) = parse_revocation(parts)?;
 
     // Only the delegator or a superuser can revoke delegations.
     if !is_delegator_or_superuser(identity, delegator_id) {
@@ -337,62 +356,5 @@ pub fn show_delegations(
 }
 
 #[cfg(test)]
-mod delegation_tests {
-    use super::parse_delegation;
-
-    fn parts(statement: &str) -> Vec<&str> {
-        statement.split_whitespace().collect()
-    }
-
-    #[test]
-    fn reads_a_full_statement() {
-        let tokens = parts(
-            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 'x', 'y' EXPIRES 1h REASON 'on leave'",
-        );
-        let parsed = parse_delegation(&tokens).unwrap();
-        assert_eq!((parsed.delegate_id, parsed.delegator_id), ("b", "a"));
-        assert_eq!(parsed.scopes, vec!["x", "y"]);
-        assert_eq!(parsed.expires_secs, 3600);
-        assert_eq!(parsed.reason, "on leave");
-    }
-
-    #[test]
-    fn reads_scopes_written_without_a_space_after_the_comma() {
-        let tokens = parts("DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 'x','y' EXPIRES 1h");
-        let parsed = parse_delegation(&tokens).unwrap();
-        assert_eq!(parsed.scopes, vec!["x", "y"]);
-    }
-
-    #[test]
-    fn refuses_a_reason_that_is_not_one_quoted_string() {
-        for statement in [
-            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON 'x",
-            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON x'",
-            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON 'x' y",
-            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON x",
-            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON",
-        ] {
-            let refused = parse_delegation(&parts(statement)).expect_err(statement);
-            assert_eq!(refused.sqlstate, "42601", "{statement}");
-        }
-    }
-
-    #[test]
-    fn reads_a_reason_of_several_words() {
-        let tokens =
-            parts("DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' REASON 'on long leave'");
-        assert_eq!(parse_delegation(&tokens).unwrap().reason, "on long leave");
-    }
-
-    #[test]
-    fn refuses_malformed_statements() {
-        for statement in [
-            "DELEGATE AUTH USER 'b' AS 'x' 'y' 'a' SCOPES 's'",
-            "DELEGATE AUTH USER 'b' AS AUTH USER '' SCOPES 's'",
-            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' REASON 'none'",
-            "DELEGATE AUTH USER 'b' AS AUTH USER 'a' SCOPES 's' EXPIRES soon",
-        ] {
-            assert!(parse_delegation(&parts(statement)).is_err(), "{statement}");
-        }
-    }
-}
+#[path = "impersonation_tests.rs"]
+mod tests;

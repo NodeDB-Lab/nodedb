@@ -17,6 +17,7 @@
 //! The catalog / permission / audit reads and the metadata proposal run
 //! here. The result is the protocol-neutral `DdlResult` / `DdlError`.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_types::DatabaseId;
 
 use crate::control::security::audit::{AuditEvent, UndropAuditDetail, UndropStage};
@@ -46,7 +47,7 @@ pub async fn undrop_collection(
     //   - row absent: retention already expired or never existed.
     //   - row present + active: nothing to undrop.
     //   - row present + inactive: candidate for restore.
-    let mut stored = match catalog.get_collection(database_id, tenant_id.as_u64(), name) {
+    let stored = match catalog.get_collection(database_id, tenant_id.as_u64(), name) {
         Ok(Some(c)) => c,
         Ok(None) => {
             return Err(DdlError::new(
@@ -110,11 +111,11 @@ pub async fn undrop_collection(
     // Propose the restore as a PutCollection through the metadata raft
     // group. Fresh entry carries `is_active = true` and the preserved
     // owner (already present on `stored`).
-    stored.is_active = true;
-    let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(stored));
-    let outcome = crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
+    let (outcome, _) = rewrite_collection(state, &stored, |row| {
+        row.is_active = true;
+        Ok(Vec::new())
+    })
+    .await?;
 
     let completion = UndropAuditDetail::new(name, UndropStage::Completed, owner_user_missing)
         .with_log_index(outcome.log_index())

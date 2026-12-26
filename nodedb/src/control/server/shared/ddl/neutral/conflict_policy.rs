@@ -19,18 +19,17 @@
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use serde_json::{Map, Value as JsonValue};
 
 use nodedb_crdt::policy::{CollectionPolicy, ConflictPolicy};
 use nodedb_sql::ddl_ast::alter_ops::{ConflictPolicyKind, ConstraintKindKeyword};
 
-use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
-use super::super::catalog::propose_and_apply_async;
 use super::super::result::{DdlError, DdlResult};
 
 /// Construct a [`DdlError`] from a SQLSTATE code and a message.
@@ -59,29 +58,28 @@ pub async fn alter_set_on_conflict(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
     let catalog = state.credentials.catalog();
-    let mut coll = catalog
+    let coll = catalog
         .get_collection(database_id, tenant_id, collection)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", format!("collection '{collection}' not found")))?;
 
-    // Step 1: read the durable policy, falling back to the same ephemeral
-    // default the in-memory `PolicyRegistry` uses for an unregistered
-    // collection.
-    let mut policy: CollectionPolicy = match &coll.conflict_policy {
-        Some(json) => sonic_rs::from_str(json).map_err(|e| DdlError::internal(e.to_string()))?,
-        None => CollectionPolicy::ephemeral(),
-    };
-
-    // Step 2: apply the partial update.
+    // The update applies to the policy of the row read under the lock. A
+    // collection without one starts from the ephemeral default of the
+    // in-memory `PolicyRegistry`.
     let new_conflict_policy = resolve_policy_kind(policy_kind);
-    apply_conflict_policy(&mut policy, constraint_kind, new_conflict_policy);
-
-    // Step 3: persist on the catalog record and re-broadcast.
-    let policy_json =
-        sonic_rs::to_string(&policy).map_err(|e| DdlError::internal(e.to_string()))?;
-    coll.conflict_policy = Some(policy_json);
-    let entry = CatalogEntry::PutCollection(Box::new(coll));
-    propose_and_apply_async(state, &entry).await?;
+    rewrite_collection(state, &coll, |row| {
+        let mut policy: CollectionPolicy = match &row.conflict_policy {
+            Some(json) => {
+                sonic_rs::from_str(json).map_err(|e| DdlError::internal(e.to_string()))?
+            }
+            None => CollectionPolicy::ephemeral(),
+        };
+        apply_conflict_policy(&mut policy, constraint_kind, new_conflict_policy);
+        row.conflict_policy =
+            Some(sonic_rs::to_string(&policy).map_err(|e| DdlError::internal(e.to_string()))?);
+        Ok(Vec::new())
+    })
+    .await?;
     state.schema_version.bump();
 
     let mut row = Map::new();

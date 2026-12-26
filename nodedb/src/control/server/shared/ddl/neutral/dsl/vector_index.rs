@@ -15,24 +15,28 @@
 //! next boot to seed.
 
 use crate::bridge::envelope::PhysicalPlan;
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_entry::post_apply::{rebuild_plan, set_params_plan};
 use crate::control::security::catalog::IndexKind;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::index_registry::{
-    IndexRegistration, index_name_holder, propose_index_record,
+    IndexRegistration, index_name_holder, index_record_entry,
 };
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
-use crate::types::DatabaseId;
+use crate::types::{DatabaseId, TenantId};
 use nodedb_physical::physical_plan::VectorOp;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::index_create::{IndexCreate, KindCheck, propose_new_index};
 use super::options::{
     ColumnMode, HeaderSpec, NameMode, OptionSpec, ParsedOptions, closed_set, parse_index_statement,
 };
 use super::support::ddl_err;
+use super::vector_column::validate_strict_vector_column;
+use super::vector_reply::{describe_column, name_taken, params_exist, status};
 
-const CONTEXT: &str = "CREATE VECTOR INDEX";
-const COMMAND: &str = "CREATE VECTOR INDEX";
+pub(super) const CONTEXT: &str = "CREATE VECTOR INDEX";
 const LEADING: &[&str] = &["CREATE", "VECTOR", "INDEX"];
 
 const SYNTAX: &str = "CREATE VECTOR INDEX [IF NOT EXISTS] <name> ON <collection> [(<column>)] \
@@ -117,7 +121,7 @@ pub async fn create_vector_index(
     let field_name = stmt.header.column().to_string();
     let tenant_id = identity.tenant_id;
 
-    super::support::ensure_index_target_supported(
+    let parent = super::support::ensure_index_target_supported(
         state,
         database_id,
         tenant_id,
@@ -152,36 +156,16 @@ pub async fn create_vector_index(
         )
         .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?;
     if existing.is_some() {
-        if stmt.header.if_not_exists {
-            return Ok(vec![status()]);
-        }
-        return Err(ddl_err(
-            "42710",
-            format!(
-                "a vector index already exists on '{collection}'{}; \
-                 use ALTER VECTOR INDEX to change its parameters",
-                describe_column(&field_name)
-            ),
-        ));
+        return params_exist(&stmt, collection, &field_name);
     }
 
     // A name already taken by an index of any kind will leave exactly one of
     // the two droppable, since the registry is keyed by name.
     if let Some(taken) = index_name_holder(state, database_id, tenant_id, index_name, CONTEXT)? {
-        if stmt.header.if_not_exists && taken.kind == IndexKind::Vector {
-            return Ok(vec![status()]);
-        }
-        return Err(ddl_err(
-            "42710",
-            format!(
-                "index '{index_name}' already exists on '{}' ({})",
-                taken.collection,
-                taken.kind.display_type()
-            ),
-        ));
+        return name_taken(&stmt, index_name, &taken);
     }
 
-    let set_params_plan = PhysicalPlan::Vector(VectorOp::SetParams {
+    let install_plan = PhysicalPlan::Vector(VectorOp::SetParams {
         collection: nodedb_types::QualifiedCollection::new(database_id, collection),
         field_name: field_name.clone(),
         dim: params.dim,
@@ -194,55 +178,45 @@ pub async fn create_vector_index(
         ivf_nprobe: params.ivf_nprobe,
     });
 
-    // Register with the engine first and surface its verdict, before anything
-    // is durable. The engine refuses to reconfigure an index that has already
-    // materialized, and post-apply cannot propagate that refusal to the
-    // client — this pre-flight is the only place the statement can fail
-    // closed. The post-apply dispatch that follows re-installs the same
-    // parameters on this node, which is a no-op on an unmaterialized index.
+    // The engine checks the stored rows against the new parameters, and a row
+    // it cannot index refuses the statement before anything is durable. The
+    // build can take long, so it runs before the DDL preparation lock. A create
+    // that then loses the name puts the winner's parameters back.
     //
     // Inside an explicit transaction the parameters install at COMMIT from
     // the buffered catalog row, so the pre-flight changes nothing: only a
     // vector-primary index (which does not backfill document rows) probes for
     // a materialized index and refuses the same way.
-    if ddl_buffer::is_active() {
-        if is_vector_primary {
-            crate::control::server::shared::ddl::engine_apply::refuse_materialized_vector_index(
-                state,
-                tenant_id,
-                database_id,
-                collection,
-                &field_name,
-                CONTEXT,
-            )
-            .await?;
-        }
-    } else {
+    let in_transaction = ddl_buffer::is_active();
+    #[cfg(feature = "failpoints")]
+    park_before_preflight().await;
+    if !in_transaction {
         crate::control::server::shared::ddl::engine_apply::apply_in_engine(
             state,
             tenant_id,
             database_id,
             collection,
-            set_params_plan,
+            install_plan,
+            CONTEXT,
+        )
+        .await?;
+    } else if is_vector_primary {
+        crate::control::server::shared::ddl::engine_apply::refuse_materialized_vector_index(
+            state,
+            tenant_id,
+            database_id,
+            collection,
+            &field_name,
             CONTEXT,
         )
         .await?;
     }
 
-    crate::control::server::shared::ddl::owner::propose_owner(
-        state,
-        IndexKind::Vector.owner_object_type(),
-        database_id.as_u64(),
-        tenant_id,
-        index_name,
-        &identity.username,
-    )
-    .await?;
-
-    // Only now make it durable. The replicated catalog row re-registers the
-    // index at boot via `seed_vector_index_params`, and each node's post-apply
-    // appends its own `VectorParams` redo record for `replay_vector_wal`, so a
-    // crash between them converges on the next start.
+    // The record, its owner and the parameters commit as one batch. The
+    // replicated parameter row re-registers the index at boot via
+    // `seed_vector_index_params`, and each node's post-apply appends its own
+    // `VectorParams` redo record for `replay_vector_wal`, so a crash between
+    // them converges on the next start.
     let stored = nodedb_types::StoredVectorIndexParams {
         database_id: database_id.as_u64(),
         tenant_id: tenant_id.as_u64(),
@@ -259,21 +233,50 @@ pub async fn create_vector_index(
         // Frozen by the proposer's stamp.
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
-    super::super::vector_replicate::propose_put_params(state, &stored).await?;
-
-    propose_index_record(
+    let registration = IndexRegistration {
+        database_id,
+        tenant_id,
+        name: index_name,
+        kind: IndexKind::Vector,
+        collection,
+        fields: vec![field_name.clone()],
+        state: crate::control::security::catalog::IndexRecordState::Ready,
+        parent,
+    };
+    let params_exist_now = Box::new({
+        let (collection, field_name) = (collection.to_string(), field_name.clone());
+        move |state: &SharedState| -> Result<bool, DdlError> {
+            Ok(state
+                .credentials
+                .catalog()
+                .get_vector_index_params(
+                    database_id.as_u64(),
+                    tenant_id.as_u64(),
+                    &collection,
+                    &field_name,
+                )
+                .map_err(|e| DdlError::from_error_in_context("read vector index params", &e))?
+                .is_some())
+        }
+    });
+    let created = propose_new_index(
         state,
-        &IndexRegistration {
-            database_id,
-            tenant_id,
-            name: index_name,
-            kind: IndexKind::Vector,
-            collection,
-            fields: vec![field_name.clone()],
-            state: crate::control::security::catalog::IndexRecordState::Ready,
-        },
+        &registration,
+        index_record_entry(&registration),
+        &identity.username,
+        vec![CatalogEntry::PutVectorIndexParams(Box::new(stored))],
+        KindCheck::AlsoAtCommit(params_exist_now),
+        CONTEXT,
     )
     .await?;
+    if !in_transaction && !matches!(created, IndexCreate::Created) {
+        reinstall_committed_params(state, database_id, tenant_id, collection, &field_name).await;
+    }
+    match created {
+        IndexCreate::Created => {}
+        IndexCreate::NameTaken(taken) => return name_taken(&stmt, index_name, &taken),
+        IndexCreate::Blocked => return params_exist(&stmt, collection, &field_name),
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -298,114 +301,66 @@ pub async fn create_vector_index(
     Ok(vec![status()])
 }
 
-fn status() -> DdlResult {
-    DdlResult::Status {
-        command: COMMAND.to_string(),
-        rows_affected: None,
+/// Hold the statement before its engine step while a test keeps the file
+/// absent. `<file>.parked` tells the test that the statement arrived.
+#[cfg(feature = "failpoints")]
+async fn park_before_preflight() {
+    use crate::fail_point::{FailAction, FailScope, lookup};
+    let point = "ddl::vector_index::before_preflight";
+    let Some(FailAction::WaitForFile(release)) = lookup(FailScope::Any, point) else {
+        return;
+    };
+    if let Err(error) = std::fs::write(release.with_extension("parked"), b"") {
+        tracing::warn!(%error, point, "mark the parked statement");
+    }
+    while !release.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
-fn describe_column(field_name: &str) -> String {
-    if field_name.is_empty() {
-        String::new()
-    } else {
-        format!(" column '{field_name}'")
-    }
-}
-
-fn check_vector_dim(
-    collection: &str,
-    col_name: &str,
-    col_dim: u32,
-    params_dim: usize,
-) -> Result<(), DdlError> {
-    if params_dim != 0 && col_dim != 0 && params_dim != col_dim as usize {
-        return Err(ddl_err(
-            "22023",
-            format!(
-                "{CONTEXT}: vector dimension mismatch on '{collection}.{col_name}': \
-                 index DIM {params_dim} does not match column VECTOR({col_dim})"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// On a `document_strict` collection, validate that the target column exists
-/// and is a `VECTOR` column (when named), or that the schema has exactly one
-/// `VECTOR` column (when omitted, returning its resolved name), and validate
-/// that `params_dim` matches the column's declared dimension when both are non-zero.
-fn validate_strict_vector_column(
+/// Put the committed parameters of `field_name` back on the core that took
+/// the ones of a create that lost. The core keeps only one of the two plans:
+/// it takes the parameters while its index is unbuilt, and reshapes a built one.
+async fn reinstall_committed_params(
     state: &SharedState,
     database_id: DatabaseId,
-    tenant_id: nodedb_types::TenantId,
+    tenant_id: TenantId,
     collection: &str,
     field_name: &str,
-    params_dim: usize,
-) -> Result<Option<String>, DdlError> {
-    let Some(coll) = state
-        .credentials
-        .catalog()
-        .get_collection(database_id, tenant_id.as_u64(), collection)
-        .map_err(|e| DdlError::from_error_in_context(CONTEXT, &e))?
-    else {
-        return Ok(None);
+) {
+    let row = state.credentials.catalog().get_vector_index_params(
+        database_id.as_u64(),
+        tenant_id.as_u64(),
+        collection,
+        field_name,
+    );
+    let row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(collection, field_name, %error, "read committed vector index params");
+            return;
+        }
     };
-    let nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Strict(schema)) =
-        &coll.collection_type
-    else {
-        return Ok(None);
-    };
-
-    if field_name.is_empty() {
-        let vector_cols: Vec<(&str, u32)> = schema
-            .columns
-            .iter()
-            .filter_map(|c| match c.column_type {
-                nodedb_types::columnar::ColumnType::Vector(dim) => Some((c.name.as_str(), dim)),
-                _ => None,
-            })
-            .collect();
-        return match vector_cols.as_slice() {
-            [] => Err(ddl_err(
-                "42703",
-                format!("{CONTEXT}: collection '{collection}' has no VECTOR column"),
-            )),
-            [(col_name, col_dim)] => {
-                check_vector_dim(collection, col_name, *col_dim, params_dim)?;
-                Ok(Some((*col_name).to_string()))
-            }
-            _ => {
-                let names: Vec<&str> = vector_cols.iter().map(|(n, _)| *n).collect();
-                Err(ddl_err(
-                    "42702",
-                    format!(
-                        "{CONTEXT}: collection '{collection}' has multiple VECTOR columns ({}); \
-                         specify the column name",
-                        names.join(", ")
-                    ),
-                ))
-            }
-        };
-    }
-
-    match schema.columns.iter().find(|c| c.name == field_name) {
-        None => Err(ddl_err(
-            "42703",
-            format!("{CONTEXT}: column '{field_name}' does not exist on collection '{collection}'"),
-        )),
-        Some(col) => match col.column_type {
-            nodedb_types::columnar::ColumnType::Vector(col_dim) => {
-                check_vector_dim(collection, &col.name, col_dim, params_dim)?;
-                Ok(None)
-            }
-            _ => Err(ddl_err(
-                "42804",
-                format!(
-                    "{CONTEXT}: column '{field_name}' on collection '{collection}' is not a VECTOR column"
-                ),
-            )),
-        },
+    for plan in [set_params_plan(&row), rebuild_plan(&row)] {
+        let installed = crate::control::server::shared::ddl::engine_apply::apply_in_engine(
+            state,
+            tenant_id,
+            database_id,
+            collection,
+            plan,
+            CONTEXT,
+        )
+        .await;
+        match installed {
+            Ok(()) => return,
+            Err(error) => tracing::warn!(
+                collection,
+                field_name,
+                error = %error.message,
+                "the core refused the committed vector index params"
+            ),
+        }
     }
 }
 

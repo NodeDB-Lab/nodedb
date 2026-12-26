@@ -28,6 +28,25 @@ use super::parse::{
 pub(crate) const CREATE_API_KEY_COLUMNS: &[ColumnSpec] =
     &[ColumnSpec::new("api_key", DdlColType::Text)];
 
+/// The `EXPIRES <seconds>` clause of a `CREATE API KEY`. No clause is a key
+/// that never expires, and is `0`. A zero, a missing value, or an unreadable
+/// value is refused: `EXPIRES 0` must not read as "never".
+fn parse_expires_secs(parts: &[&str]) -> Result<u64, DdlError> {
+    let Some(at) = parts.iter().position(|p| p.eq_ignore_ascii_case("EXPIRES")) else {
+        return Ok(0);
+    };
+    parts
+        .get(at + 1)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .ok_or_else(|| {
+            err(
+                "42601",
+                "EXPIRES must be a positive number of seconds; omit EXPIRES for a key that never expires",
+            )
+        })
+}
+
 /// CREATE API KEY FOR <user> [EXPIRES <seconds>] [WITH SCOPES ...] [WITH DATABASES (db1, db2)]
 ///
 /// Returns the full API key (shown once). Requires admin or self.
@@ -70,15 +89,8 @@ pub async fn create_api_key(
         target_opt.ok_or_else(|| err("42704", format!("user '{target_username}' not found")))?;
     require_superuser_for_target(identity, &target_user, "create API keys for")?;
 
-    // Parse optional EXPIRES.
-    let mut expires_secs: u64 = 0;
-    if let Some(expires_idx) = parts.iter().position(|p| p.eq_ignore_ascii_case("EXPIRES"))
-        && let Some(secs_str) = parts.get(expires_idx + 1)
-    {
-        expires_secs = secs_str
-            .parse()
-            .map_err(|_| err("42601", "EXPIRES must be a number of seconds"))?;
-    }
+    // Parse optional EXPIRES. Omit it for a key that never expires.
+    let expires_secs = parse_expires_secs(parts)?;
 
     // Parse optional WITH SCOPES.
     let key_scopes = parse_key_scopes(parts, state)?;
@@ -155,3 +167,7 @@ pub async fn create_api_key(
         vec![row],
     ))])
 }
+
+#[cfg(test)]
+#[path = "create_tests.rs"]
+mod tests;

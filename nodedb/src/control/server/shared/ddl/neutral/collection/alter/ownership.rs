@@ -13,10 +13,9 @@
 //! (`put_collection` + `install_replicated_owner`), and the audit are
 //! unchanged, as is the `ALTER COLLECTION` command tag.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_types::DatabaseId;
 
-use crate::control::catalog_entry::CatalogEntry;
-use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
@@ -67,13 +66,12 @@ pub(super) async fn alter_collection_owner(
     // through subsequent ALTER COLLECTION calls is to also mutate
     // the parent record. A separate `PutOwner` will be silently
     // overwritten the next time anyone re-proposed the collection.
-    let mut stored =
-        load_active_collection(state, database_id, identity.tenant_id.as_u64(), collection)?;
-    stored.owner = new_owner.to_string();
-    let entry = CatalogEntry::PutCollection(Box::new(stored));
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    let seen = load_active_collection(state, database_id, identity.tenant_id.as_u64(), collection)?;
+    rewrite_collection(state, &seen, |row| {
+        row.owner = new_owner.to_string();
+        Ok(Vec::new())
+    })
+    .await?;
 
     state.audit_record(
         AuditEvent::PrivilegeChange,

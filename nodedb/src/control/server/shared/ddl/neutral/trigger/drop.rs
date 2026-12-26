@@ -7,7 +7,10 @@
 //! selected database scope, descriptor stamp, owner row, and registry state are
 //! applied consistently on every node.
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::security::catalog::trigger_types::StoredTrigger;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 
@@ -110,16 +113,11 @@ pub async fn alter_trigger(
     };
 
     let tenant_id = identity.tenant_id.as_u64();
-    let catalog = state.credentials.catalog();
 
-    let mut trigger = catalog
-        .get_trigger_in_database(database_id, tenant_id, name)
-        .map_err(|e| DdlError::from_error(&e))?
-        .ok_or_else(|| DdlError::new("42704", format!("trigger '{name}' does not exist")))?;
-
-    trigger.enabled = enabled;
-    let entry = crate::control::catalog_entry::CatalogEntry::PutTrigger(Box::new(trigger.clone()));
-    propose_and_apply_async(state, &entry).await?;
+    let trigger = rewrite_trigger(state, database_id, tenant_id, name, |trigger| {
+        trigger.enabled = enabled;
+    })
+    .await?;
     emit_trigger_put(state, &trigger);
 
     state.audit_record(
@@ -146,22 +144,16 @@ async fn alter_trigger_owner(
         .to_string();
 
     let tenant_id = identity.tenant_id.as_u64();
-    let catalog = state.credentials.catalog();
-
-    let mut trigger = catalog
-        .get_trigger_in_database(database_id, tenant_id, name)
-        .map_err(|e| DdlError::from_error(&e))?
-        .ok_or_else(|| DdlError::new("42704", format!("trigger '{name}' does not exist")))?;
-
     // Do not mutate a definition until the target principal is valid for the
     // caller's tenant. The tenant-admin gate in `alter_trigger` authorizes the
     // transfer.
     require_owner_candidate(state, identity, &new_owner)?;
 
-    let old_owner = trigger.owner.clone();
-    trigger.owner = new_owner.clone();
-    let entry = crate::control::catalog_entry::CatalogEntry::PutTrigger(Box::new(trigger.clone()));
-    propose_and_apply_async(state, &entry).await?;
+    let mut old_owner = String::new();
+    let trigger = rewrite_trigger(state, database_id, tenant_id, name, |trigger| {
+        old_owner = std::mem::replace(&mut trigger.owner, new_owner.clone());
+    })
+    .await?;
     emit_trigger_put(state, &trigger);
 
     state.audit_record(
@@ -172,6 +164,28 @@ async fn alter_trigger_owner(
     );
 
     Ok(status("ALTER TRIGGER"))
+}
+
+/// Rewrite the trigger `name` from the row read under the lock.
+async fn rewrite_trigger(
+    state: &SharedState,
+    database_id: crate::types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+    edit: impl FnOnce(&mut StoredTrigger) + Send,
+) -> Result<StoredTrigger, DdlError> {
+    let (_, planned) = propose_rewrite(
+        state,
+        |catalog| catalog.get_trigger_in_database(database_id, tenant_id, name),
+        DdlError::new("42704", format!("trigger '{name}' does not exist")),
+        |trigger| {
+            edit(trigger);
+            Ok(Vec::new())
+        },
+        |trigger| CatalogEntry::PutTrigger(Box::new(trigger)),
+    )
+    .await?;
+    Ok(planned)
 }
 
 fn parse_drop_trigger(parts: &[&str]) -> Result<(String, bool), DdlError> {

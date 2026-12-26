@@ -60,6 +60,19 @@ impl SequenceRegistry {
         Ok(())
     }
 
+    /// Give a registered sequence its changed definition, as `ALTER SEQUENCE
+    /// ... FORMAT` makes it. The counter goes on. `false` when no sequence of
+    /// that name is registered.
+    pub fn redefine(&self, def: &StoredSequence) -> bool {
+        let key = registry_key(def.database_id, def.tenant_id, &def.name);
+        let mut map = self.sequences.write().unwrap_or_else(|p| p.into_inner());
+        let Some(handle) = map.get_mut(&key) else {
+            return false;
+        };
+        handle.def = def.clone();
+        true
+    }
+
     /// Access the GAP_FREE manager (for commit/rollback from transaction lifecycle).
     pub fn gap_free_manager(&self) -> &GapFreeManager {
         &self.gap_free

@@ -17,13 +17,69 @@ use nodedb_types::DatabaseId;
 
 use crate::control::security::catalog::StoredContinuousAggregate;
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
 use crate::control::state::SharedState;
 use crate::engine::timeseries::continuous_agg::ContinuousAggregateDef;
 
-use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::create_propose::{Created, propose_if_free};
 use super::super::read_gate::CollectionReadGate;
+use super::super::relation_taken::{RelationKind, held_by_another_kind};
 use super::parse::{extract_with_options, parse_create_sql};
+
+/// The refusal for an aggregate name that an aggregate, a collection or a
+/// system catalog table already holds, or `None` when the name is free. A
+/// catalog-read fault is an error: a create must not go on when a check
+/// failed.
+fn name_taken(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<Option<DdlError>, DdlError> {
+    let catalog = state.credentials.catalog();
+    if aggregate_exists(state, database_id, tenant_id, name)? {
+        return Ok(Some(err(
+            "42P07",
+            format!("continuous aggregate '{name}' already exists"),
+        )));
+    }
+    let own = RelationKind::Aggregate;
+    if let Some(taken) = held_by_another_kind(catalog, database_id, tenant_id, name, own)? {
+        return Ok(Some(taken));
+    }
+    if crate::control::server::pgwire::catalog::schema::catalog_collection_info(name).is_some() {
+        return Ok(Some(err(
+            "42P07",
+            format!("relation '{name}' is a system catalog table"),
+        )));
+    }
+    Ok(None)
+}
+
+/// Whether a continuous aggregate of this name exists, which `IF NOT EXISTS`
+/// skips. A collection or a system table of the name is never skipped.
+fn aggregate_exists(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<bool, DdlError> {
+    let committed = state
+        .credentials
+        .catalog()
+        .get_continuous_aggregate(database_id.as_u64(), tenant_id, name)
+        .map_err(|e| DdlError::from_error(&e))?
+        .is_some();
+    Ok(crate::control::catalog_overlay::exists_in_block(
+        &crate::control::catalog_entry::incarnation::RowKey::ContinuousAggregate(
+            database_id.as_u64(),
+            tenant_id,
+            name,
+        ),
+        committed,
+    ))
+}
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -146,55 +202,15 @@ pub async fn create_continuous_aggregate(
             }
         };
 
-        let committed = catalog
-            .get_continuous_aggregate(database_id.as_u64(), tenant_id.as_u64(), &def.name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some();
-        // This block's own CREATE and DROP count.
-        if crate::control::catalog_overlay::exists_in_block(
-            &crate::control::catalog_entry::incarnation::RowKey::ContinuousAggregate(
-                database_id.as_u64(),
-                tenant_id.as_u64(),
-                &def.name,
-            ),
-            committed,
-        ) {
-            if if_not_exists {
+        if let Some(taken) = name_taken(state, database_id, tenant_id.as_u64(), &def.name)? {
+            if if_not_exists && aggregate_exists(state, database_id, tenant_id.as_u64(), &def.name)?
+            {
                 return Ok(vec![DdlResult::Status {
                     command: "CREATE CONTINUOUS AGGREGATE".to_string(),
                     rows_affected: None,
                 }]);
             }
-            return Err(err(
-                "42P07",
-                format!("continuous aggregate '{}' already exists", def.name),
-            ));
-        }
-        // A dropped collection keeps its name until it is purged, so UNDROP
-        // never meets an aggregate in its place.
-        if let Ok(Some(_)) = catalog.get_collection(database_id, tenant_id.as_u64(), &def.name) {
-            return Err(err(
-                "42P07",
-                format!("relation '{}' already exists as a collection", def.name),
-            ));
-        }
-        if catalog
-            .get_array_in_database(tenant_id, database_id, &def.name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some()
-        {
-            return Err(err(
-                "42P07",
-                format!("relation '{}' already exists as an array", def.name),
-            ));
-        }
-        if crate::control::server::pgwire::catalog::schema::catalog_collection_info(&def.name)
-            .is_some()
-        {
-            return Err(err(
-                "42P07",
-                format!("relation '{}' is a system catalog table", def.name),
-            ));
+            return Err(taken);
         }
         coll
     };
@@ -237,7 +253,25 @@ pub async fn create_continuous_aggregate(
 
     let entry =
         crate::control::catalog_entry::CatalogEntry::PutContinuousAggregate(Box::new(stored));
-    propose_and_apply_async(state, &entry).await?;
+    let guard = CreateGuard::new("continuous aggregate", def.name.clone(), {
+        let name = def.name.clone();
+        move |state| Ok(name_taken(state, database_id, tenant_id.as_u64(), &name)?.is_some())
+    })
+    .on_collection(ParentCollection::of(&source_coll));
+    let created = propose_if_free(state, entry, guard).await?;
+    if created == Created::Taken {
+        // The name check ran again under the lock and found a holder.
+        if if_not_exists && aggregate_exists(state, database_id, tenant_id.as_u64(), &def.name)? {
+            return Ok(vec![DdlResult::Status {
+                command: "CREATE CONTINUOUS AGGREGATE".to_string(),
+                rows_affected: None,
+            }]);
+        }
+        return Err(
+            name_taken(state, database_id, tenant_id.as_u64(), &def.name)?
+                .unwrap_or_else(|| err("42P07", format!("relation '{}' already exists", def.name))),
+        );
+    }
 
     tracing::info!(
         name = def.name,

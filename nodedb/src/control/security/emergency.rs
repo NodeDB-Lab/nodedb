@@ -2,8 +2,8 @@
 
 //! Emergency & incident response: lockdown, break-glass, bulk suspend, two-party auth.
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -51,7 +51,52 @@ struct TwoPartyTracker {
     /// Operations requiring two-party auth.
     required_operations: Vec<String>,
     /// Pending approvals: operation → (first_approver, timestamp).
-    pending: RwLock<std::collections::HashMap<String, (String, u64)>>,
+    pending: PendingApprovals,
+}
+
+type PendingApprovals = Arc<RwLock<std::collections::HashMap<String, (String, u64)>>>;
+
+/// A completed approval held for one action. It left the pending set when it
+/// was claimed, so no other action can use it. Dropping it unspent puts it
+/// back, so a refused action can be retried.
+#[derive(Debug)]
+pub struct ApprovalHold {
+    pending: PendingApprovals,
+    op_key: String,
+    first_approver: String,
+    approved_at_secs: u64,
+    spent: bool,
+}
+
+impl ApprovalHold {
+    /// The approver whose approval this hold completed.
+    pub fn first_approver(&self) -> &str {
+        &self.first_approver
+    }
+
+    /// The action committed: the approval is used up.
+    pub fn spend(&mut self) {
+        self.spent = true;
+    }
+}
+
+impl Drop for ApprovalHold {
+    fn drop(&mut self) {
+        if self.spent {
+            return;
+        }
+        // An approval started meanwhile is newer, so it stays.
+        self.pending
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(std::mem::take(&mut self.op_key))
+            .or_insert_with(|| {
+                (
+                    std::mem::take(&mut self.first_approver),
+                    self.approved_at_secs,
+                )
+            });
+    }
 }
 
 /// What one call of [`EmergencyState::submit_two_party_approval`] did.
@@ -135,7 +180,7 @@ impl EmergencyState {
             boot_override_ms: AtomicU64::new(0),
             two_party: TwoPartyTracker {
                 required_operations: two_party_config.require_for,
-                pending: RwLock::new(std::collections::HashMap::new()),
+                pending: Arc::default(),
             },
         }
     }
@@ -330,30 +375,46 @@ impl EmergencyState {
 
     /// Submit an approval for a two-party operation. The first approval
     /// stays [`TwoPartyApproval::Pending`]. A second, different approver
-    /// completes it and the result names the first approver.
+    /// completes it and the result names the first approver. A completed
+    /// approval is spent at once.
     pub fn submit_two_party_approval(&self, operation: &str, approver: &str) -> TwoPartyApproval {
+        match self.claim_two_party_approval(operation, approver) {
+            None => TwoPartyApproval::Pending,
+            Some(mut hold) => {
+                hold.spend();
+                TwoPartyApproval::Satisfied {
+                    first_approver: hold.first_approver().to_string(),
+                }
+            }
+        }
+    }
+
+    /// Record `approver`'s approval of `operation`. `None` when it waits for a
+    /// second approver. A completed approval is claimed for one action: call
+    /// [`ApprovalHold::spend`] once that action committed.
+    pub fn claim_two_party_approval(
+        &self,
+        operation: &str,
+        approver: &str,
+    ) -> Option<ApprovalHold> {
         let now = now_secs();
         let op_key = operation.to_uppercase();
-
         let mut pending = self
             .two_party
             .pending
             .write()
             .unwrap_or_else(|p| p.into_inner());
 
-        // Check for existing pending approval.
-        if let Some((first_approver, ts)) = pending.get(&op_key).cloned() {
+        if let Some((first_approver, approved_at_secs)) = pending.get(&op_key).cloned() {
             // Expire after 5 minutes.
             // A clock that stepped back counts as no time passed.
-            if now.saturating_sub(ts) > 300 {
-                pending.remove(&op_key);
+            if now.saturating_sub(approved_at_secs) > 300 {
                 pending.insert(op_key, (approver.into(), now));
-                return TwoPartyApproval::Pending;
+                return None;
             }
             if first_approver == approver {
-                return TwoPartyApproval::Pending; // Same person — still pending.
+                return None; // Same person — still pending.
             }
-            // Different approver — two-party satisfied.
             pending.remove(&op_key);
             info!(
                 operation = %operation,
@@ -361,12 +422,18 @@ impl EmergencyState {
                 second = %approver,
                 "two-party authorization satisfied"
             );
-            return TwoPartyApproval::Satisfied { first_approver };
+            return Some(ApprovalHold {
+                pending: Arc::clone(&self.two_party.pending),
+                op_key,
+                first_approver,
+                approved_at_secs,
+                spent: false,
+            });
         }
 
         // First approval.
         pending.insert(op_key, (approver.into(), now));
-        TwoPartyApproval::Pending
+        None
     }
 }
 

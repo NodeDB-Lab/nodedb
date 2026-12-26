@@ -12,6 +12,8 @@
 //! ALTER RETENTION POLICY <name> ON <collection> SET EVAL_INTERVAL = '<duration>'
 //! ```
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use nodedb_types::DatabaseId;
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -19,7 +21,6 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::require_tenant_admin;
-use super::replicate::propose_put;
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -53,48 +54,52 @@ pub async fn alter_retention_policy(
 
     let tenant_id = identity.tenant_id.as_u64();
 
-    // Load existing policy, including uncommitted transactional DDL.
-    let committed = state
-        .retention_policy_registry
-        .get(database_id.as_u64(), tenant_id, name);
-    let mut def = crate::control::catalog_overlay::resolve_retention_policy(
-        database_id.as_u64(),
-        tenant_id,
-        name,
-        committed,
-    )
-    .ok_or_else(|| err("42704", format!("retention policy '{name}' does not exist")))?;
-
-    match action {
-        "ENABLE" => def.enabled = true,
-        "DISABLE" => def.enabled = false,
-        "SET" => {
-            let key = set_key.unwrap_or("");
-            let val = set_value.unwrap_or("");
-            match key {
-                "AUTO_TIER" => {
-                    def.auto_tier = parse_auto_tier(val)?;
-                }
-                "EVAL_INTERVAL" => {
-                    let ms = nodedb_types::kv_parsing::parse_interval_to_ms(val)
-                        .map_err(|e| err("42601", format!("invalid interval: {e}")))?;
-                    def.eval_interval_ms = ms;
+    // Every node writes the row and refreshes its registry. The policy is
+    // rebuilt from the row read under the lock, uncommitted DDL included.
+    let database = database_id.as_u64();
+    propose_rewrite(
+        state,
+        |catalog| {
+            let committed = catalog.get_retention_policy(database, tenant_id, name)?;
+            Ok(crate::control::catalog_overlay::resolve_retention_policy(
+                database, tenant_id, name, committed,
+            ))
+        },
+        err("42704", format!("retention policy '{name}' does not exist")),
+        |def| {
+            match action {
+                "ENABLE" => def.enabled = true,
+                "DISABLE" => def.enabled = false,
+                "SET" => {
+                    let key = set_key.unwrap_or("");
+                    let val = set_value.unwrap_or("");
+                    match key {
+                        "AUTO_TIER" => {
+                            def.auto_tier = parse_auto_tier(val)?;
+                        }
+                        "EVAL_INTERVAL" => {
+                            let ms = nodedb_types::kv_parsing::parse_interval_to_ms(val)
+                                .map_err(|e| err("42601", format!("invalid interval: {e}")))?;
+                            def.eval_interval_ms = ms;
+                        }
+                        _ => {
+                            return Err(err(
+                                "42601",
+                                "ALTER RETENTION POLICY SET supports: AUTO_TIER, EVAL_INTERVAL"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                 }
                 _ => {
-                    return Err(err(
-                        "42601",
-                        "ALTER RETENTION POLICY SET supports: AUTO_TIER, EVAL_INTERVAL".to_string(),
-                    ));
+                    return Err(err("42601", "expected ENABLE, DISABLE, or SET".to_string()));
                 }
             }
-        }
-        _ => {
-            return Err(err("42601", "expected ENABLE, DISABLE, or SET".to_string()));
-        }
-    }
-
-    // Replicated: every node writes the row and refreshes its registry.
-    propose_put(state, &def).await?;
+            Ok(Vec::new())
+        },
+        |def| CatalogEntry::PutRetentionPolicy(Box::new(def)),
+    )
+    .await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

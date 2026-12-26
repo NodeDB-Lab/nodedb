@@ -153,11 +153,17 @@ impl CredentialStore {
         // second write would mutate `updated_at` and could overwrite a
         // conditional catalog-apply failure. Publish invalidation only after
         // the new cache value is visible to observers.
-        {
+        let replaced = {
             let mut users = write_lock(&self.users);
-            users.insert(stored.username.clone(), record);
-        }
+            users.insert(stored.username.clone(), record)
+        };
         let user_id = stored.user_id;
+        // A bootstrap superuser can hold another id on this node. Its sessions
+        // here opened under that id, so the change reaches them too.
+        if let Some(local_id) = replaced.map(|r| r.user_id).filter(|id| *id != user_id) {
+            self.bump_version(local_id);
+            self.publish_user_mutation(local_id, stored.is_active, invalidation.clone());
+        }
         self.bump_version(user_id);
         self.publish_user_mutation(user_id, stored.is_active, invalidation);
     }

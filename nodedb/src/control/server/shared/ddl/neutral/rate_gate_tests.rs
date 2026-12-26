@@ -202,21 +202,22 @@ fn window_secs_to_ttl_ms_rejects_zero_and_millisecond_overflow() {
     let zero_err = window_secs_to_ttl_ms(0).expect_err("zero window_secs must fail");
     assert_eq!(zero_err.sqlstate, "42601", "{zero_err:?}");
 
-    let max_ok = u64::MAX / 1000;
+    let max_ok = i64::MAX as u64 / 1000;
     assert_eq!(
         window_secs_to_ttl_ms(max_ok).expect("max valid window_secs"),
         max_ok * 1000
     );
 
-    let overflow = max_ok + 1; // 18_446_744_073_709_552
-    let overflow_err =
-        window_secs_to_ttl_ms(overflow).expect_err("overflowing window_secs must fail");
-    assert_eq!(overflow_err.sqlstate, "22003", "{overflow_err:?}");
-    assert!(
-        overflow_err.message.contains("overflows millisecond range"),
-        "{}",
-        overflow_err.message
-    );
+    for overflow in [max_ok + 1, u64::MAX / 1000, u64::MAX / 1000 + 1, u64::MAX] {
+        let overflow_err =
+            window_secs_to_ttl_ms(overflow).expect_err("overflowing window_secs must fail");
+        assert_eq!(overflow_err.sqlstate, "22003", "{overflow_err:?}");
+        assert!(
+            overflow_err.message.contains("overflows millisecond range"),
+            "{}",
+            overflow_err.message
+        );
+    }
 }
 
 /// `RATE_CHECK` arms its window inside the increment: the mode is

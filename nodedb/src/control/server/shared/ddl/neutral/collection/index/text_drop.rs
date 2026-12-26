@@ -12,7 +12,7 @@
 //!    analysis the other records declare. The dropped fields leave every
 //!    node's index.
 //! 2. The kind's teardown runs. A full-text index holds no other state.
-//! 3. The record and its owner row leave the catalog.
+//! 3. The record and its owner row leave the catalog in one batch.
 //!
 //! An error at any step leaves the record `Dropping`. A retried `DROP
 //! INDEX` and the boot reconcile both run this function again. Every step
@@ -27,7 +27,7 @@ use crate::control::security::catalog::{IndexKind, IndexRecordState, StoredIndex
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
-use super::super::super::super::index_registry::propose_delete_index_record;
+use super::super::super::super::index_registry::propose_index_removal;
 use super::super::super::super::result::DdlError;
 use super::text_build::{RebuildScope, rebuild_text_index};
 
@@ -78,23 +78,14 @@ pub(crate) async fn finish_text_index_drop(
     if record.state != IndexRecordState::Dropping {
         return Ok(());
     }
-    propose_delete_index_record(
-        state,
-        database_id,
-        tenant_id,
-        index_name,
-        collection,
-        IndexKind::FullText,
-    )
-    .await?;
-    crate::control::server::shared::ddl::owner::propose_delete_owner(
-        state,
-        IndexKind::FullText.owner_object_type(),
-        database_id.as_u64(),
-        tenant_id,
-        index_name,
-    )
+    // An index created under the name since the read above is `Building`.
+    propose_index_removal(state, database_id, tenant_id, index_name, |record| {
+        record.kind == IndexKind::FullText
+            && record.collection == collection
+            && record.state == IndexRecordState::Dropping
+    })
     .await
+    .map(|_| ())
 }
 
 /// Tear down the dropped full-text index `replacement.name` of `collection`,

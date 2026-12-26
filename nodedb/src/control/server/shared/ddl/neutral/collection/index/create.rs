@@ -27,12 +27,14 @@ use crate::control::server::shared::ddl::index_registry::{
     IndexRegistration, index_name_holder, index_record_entry,
 };
 use crate::control::server::shared::ddl::owner::owner_entry;
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
 use crate::control::server::shared::session::ddl_buffer;
 use crate::control::server::shared::session::ddl_effect::{DeferredDdlEffect, SecondaryIndexBuild};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
 use super::super::super::super::result::{DdlError, DdlResult};
+use super::super::super::rewrite_propose::refuse_new_owner;
 use super::build::{build_secondary_index, validate_unique_index_candidates};
 use super::commit::err;
 
@@ -298,6 +300,7 @@ pub async fn create_index(
         // A secondary index tracks its build state on the collection's
         // `StoredIndex` entry.
         state: IndexRecordState::Ready,
+        parent: ParentCollection::of(&coll),
     }));
     let mut owner_record = Some(owner_entry(
         IndexKind::Secondary.owner_object_type(),
@@ -307,13 +310,30 @@ pub async fn create_index(
         &index_owner,
     ));
 
+    // Another block can commit the same name on another collection meanwhile.
+    let name_guard = if ddl_buffer::is_active() {
+        let name = index_name.clone();
+        let guard = CreateGuard::new("index", index_name.clone(), move |state| {
+            Ok(index_name_holder(state, database_id, tenant_id, &name, "CREATE INDEX")?.is_some())
+        })
+        .on_collection(ParentCollection::of(&coll));
+        Some(guard.observe_committed(state)?)
+    } else {
+        None
+    };
+
+    let mut refused = None;
     let phase1 = propose_catalog_batch_async(state, |catalog| {
         let Some(mut current) = catalog
             .get_collection(database_id, tenant_id.as_u64(), collection)?
-            .filter(|c| c.is_active)
+            .filter(|c| c.is_active && c.incarnation == coll.incarnation)
         else {
             return Ok(Vec::new());
         };
+        if let Err(error) = refuse_new_owner(&current, &coll) {
+            refused = Some(error);
+            return Ok(Vec::new());
+        }
         if current.indexes.iter().any(|i| i.name == index_name) {
             return Ok(Vec::new());
         }
@@ -346,6 +366,15 @@ pub async fn create_index(
     })
     .await
     .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+
+    if let Some(error) = refused {
+        return Err(error);
+    }
+
+    if let (BatchOutcome::Buffered, Some(guard)) = (phase1.outcome, name_guard) {
+        // The batch holds the collection record first, then the index record.
+        ddl_buffer::attach_create_guard(phase1.entries.len() - 1, guard);
+    }
 
     if phase1.outcome == BatchOutcome::Empty {
         let current = catalog

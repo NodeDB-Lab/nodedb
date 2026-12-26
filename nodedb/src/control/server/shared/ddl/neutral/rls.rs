@@ -9,6 +9,7 @@
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -28,6 +29,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::result::{DdlError, DdlResult};
+use super::create_propose::{Created, propose_if_free};
 
 /// Parsed `CREATE RLS POLICY` request. Fields mirror the typed
 /// `PolicyStmt::CreateRlsPolicy` AST variant.
@@ -174,17 +176,6 @@ pub async fn create_rls_policy(
     // bare, user-typed name only for display (`SHOW RLS POLICIES`).
     let qualified_collection = db_qualified(database_id, collection);
 
-    // This block's own CREATE and DROP count.
-    let exists = exists_in_block(
-        &RowKey::RlsPolicy(tenant_id, &qualified_collection, name),
-        state
-            .rls
-            .policy_exists(tenant_id, &qualified_collection, name),
-    );
-    if exists && if_not_exists {
-        return Ok(status("CREATE RLS POLICY"));
-    }
-
     let policy_type_label = policy_type_raw.to_uppercase();
     let policy_type = match policy_type_label.as_str() {
         "READ" => crate::control::security::rls::PolicyType::Read,
@@ -204,6 +195,7 @@ pub async fn create_rls_policy(
         crate::control::security::predicate::PolicyMode::Permissive
     };
 
+    let parent = ParentCollection::read(state, database_id, tenant_id, collection)?;
     let compiled = compile_rls_predicate(
         state,
         database_id,
@@ -213,19 +205,34 @@ pub async fn create_rls_policy(
         on_deny_raw,
     )?;
 
-    // Pre-check duplicate so the proposing node fails fast with a
-    // clean SQLSTATE instead of going through raft only to be a
-    // silent overwrite.
-    if exists {
-        return Err(DdlError::new(
+    // The same check runs again under the DDL preparation lock, so two
+    // concurrent creates of one policy cannot both commit.
+    let duplicate = || {
+        DdlError::new(
             "42710",
             format!("RLS policy '{}' already exists on '{}'", name, collection),
-        ));
+        )
+    };
+    let guard = CreateGuard::new("RLS policy", name, {
+        let (collection, policy) = (qualified_collection.clone(), name.to_string());
+        move |state| {
+            Ok(exists_in_block(
+                &RowKey::RlsPolicy(tenant_id, &collection, &policy),
+                state.rls.policy_exists(tenant_id, &collection, &policy),
+            ))
+        }
+    })
+    .on_collection(parent);
+    if guard.taken(state)? {
+        if if_not_exists {
+            return Ok(status("CREATE RLS POLICY"));
+        }
+        return Err(duplicate());
     }
 
     let policy = RlsPolicy {
         name: name.to_string(),
-        collection: qualified_collection,
+        collection: qualified_collection.clone(),
         display_collection: collection.to_string(),
         tenant_id,
         policy_type,
@@ -244,9 +251,12 @@ pub async fn create_rls_policy(
         .map_err(|e| DdlError::from_error_in_context("rls serialize", &e))?;
 
     let entry = CatalogEntry::PutRlsPolicy(Box::new(stored));
-    propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    if propose_if_free(state, entry, guard).await? == Created::Taken {
+        if if_not_exists {
+            return Ok(status("CREATE RLS POLICY"));
+        }
+        return Err(duplicate());
+    }
 
     let mode_str = if is_restrictive { " RESTRICTIVE" } else { "" };
     state.audit_record(

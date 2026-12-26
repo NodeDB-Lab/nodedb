@@ -22,19 +22,19 @@
 //! The handler builds [`DdlResult`](super::super::result::DdlResult) directly
 //! and carries no pgwire types.
 
-use crate::control::security::catalog::IndexKind;
+use crate::control::security::catalog::{IndexKind, StoredIndexRecord};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::index_registry::{
-    IndexRegistration, index_name_holder, propose_index_record,
+    IndexRegistration, index_name_holder, index_record_entry,
 };
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
-use super::super::owner;
 use super::super::result::{DdlError, DdlResult};
 use super::dsl::options::{
-    ColumnMode, HeaderSpec, NameMode, OptionSpec, closed_set, parse_index_statement,
+    ColumnMode, HeaderSpec, IndexStatement, NameMode, OptionSpec, closed_set, parse_index_statement,
 };
+use super::index_create::{IndexCreate, KindCheck, propose_new_index, unexpected_block};
 
 const CONTEXT: &str = "CREATE SPATIAL INDEX";
 const LEADING: &[&str] = &["CREATE", "SPATIAL", "INDEX"];
@@ -93,7 +93,13 @@ pub async fn create_spatial_index(
     let field = stmt.header.column();
     let tenant_id = identity.tenant_id;
 
-    super::dsl::ensure_index_target_supported(state, database_id, tenant_id, collection, CONTEXT)?;
+    let parent = super::dsl::ensure_index_target_supported(
+        state,
+        database_id,
+        tenant_id,
+        collection,
+        CONTEXT,
+    )?;
 
     // The parser substitutes a placeholder when the name is omitted; a
     // tenant-global placeholder will collide across collections and leave
@@ -104,44 +110,34 @@ pub async fn create_spatial_index(
         index_name.clone()
     };
     if let Some(taken) = index_name_holder(state, database_id, tenant_id, &index_name, CONTEXT)? {
-        if stmt.header.if_not_exists && taken.kind == IndexKind::Spatial {
-            return Ok(vec![DdlResult::Status {
-                command: CONTEXT.to_string(),
-                rows_affected: None,
-            }]);
-        }
-        return Err(DdlError::new(
-            "42710",
-            format!(
-                "{CONTEXT}: index '{index_name}' already exists on '{}' ({})",
-                taken.collection,
-                taken.kind.display_type()
-            ),
-        ));
+        return name_taken(&stmt, &index_name, &taken);
     }
 
-    propose_index_record(
-        state,
-        &IndexRegistration {
-            database_id,
-            tenant_id,
-            name: &index_name,
-            kind: IndexKind::Spatial,
-            collection,
-            fields: vec![field.to_string()],
-            state: crate::control::security::catalog::IndexRecordState::Ready,
-        },
-    )
-    .await?;
-    owner::propose_owner(
-        state,
-        IndexKind::Spatial.owner_object_type(),
-        database_id.as_u64(),
+    let registration = IndexRegistration {
+        database_id,
         tenant_id,
-        &index_name,
+        name: &index_name,
+        kind: IndexKind::Spatial,
+        collection,
+        fields: vec![field.to_string()],
+        state: crate::control::security::catalog::IndexRecordState::Ready,
+        parent,
+    };
+    match propose_new_index(
+        state,
+        &registration,
+        index_record_entry(&registration),
         &identity.username,
+        Vec::new(),
+        KindCheck::None,
+        CONTEXT,
     )
-    .await?;
+    .await?
+    {
+        IndexCreate::Created => {}
+        IndexCreate::NameTaken(taken) => return name_taken(&stmt, &index_name, &taken),
+        IndexCreate::Blocked => return Err(unexpected_block(CONTEXT, &index_name)),
+    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -190,6 +186,29 @@ fn resolve_precision(
             format!("{CONTEXT}: PRECISION must be between 1 and {MAX_GEOHASH_PRECISION}, got {p}"),
         )),
     }
+}
+
+/// The reply to a create whose index name is live: success under
+/// `IF NOT EXISTS` for an index of this kind, an error otherwise.
+fn name_taken(
+    stmt: &IndexStatement,
+    index_name: &str,
+    taken: &StoredIndexRecord,
+) -> Result<Vec<DdlResult>, DdlError> {
+    if stmt.header.if_not_exists && taken.kind == IndexKind::Spatial {
+        return Ok(vec![DdlResult::Status {
+            command: CONTEXT.to_string(),
+            rows_affected: None,
+        }]);
+    }
+    Err(DdlError::new(
+        "42710",
+        format!(
+            "{CONTEXT}: index '{index_name}' already exists on '{}' ({})",
+            taken.collection,
+            taken.kind.display_type()
+        ),
+    ))
 }
 
 #[cfg(test)]

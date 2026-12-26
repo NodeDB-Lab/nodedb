@@ -11,7 +11,9 @@ use crate::control::security::catalog::procedure_types::StoredProcedure;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::catalog::propose_and_apply_async;
 use crate::control::server::shared::ddl::neutral::auth_support::{require_tenant_admin, status};
+use crate::control::server::shared::ddl::neutral::create_propose::{Created, propose_if_free};
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::parse::parse_create_procedure;
@@ -29,15 +31,24 @@ pub async fn create_procedure(
     let parsed = parse_create_procedure(sql)?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    let catalog = state.credentials.catalog();
-
-    if !parsed.or_replace
-        && let Ok(Some(_)) = catalog.get_procedure_in_database(database_id, tenant_id, &parsed.name)
-    {
-        return Err(DdlError::new(
-            "42723",
-            format!("procedure '{}' already exists", parsed.name),
-        ));
+    // The check runs again under the DDL preparation lock, so two concurrent
+    // creates of one procedure cannot both commit. A catalog-read fault stops
+    // the create: it must not pass as "no procedure".
+    let name = parsed.name.as_str();
+    let duplicate = || DdlError::new("42723", format!("procedure '{name}' already exists"));
+    let guard = CreateGuard::new("procedure", name, {
+        let name = name.to_string();
+        move |state| {
+            Ok(state
+                .credentials
+                .catalog()
+                .get_procedure_in_database(database_id, tenant_id, &name)
+                .map_err(|e| DdlError::from_error(&e))?
+                .is_some())
+        }
+    });
+    if !parsed.or_replace && guard.taken(state)? {
+        return Err(duplicate());
     }
 
     // Validate body parses as procedural SQL.
@@ -70,7 +81,11 @@ pub async fn create_procedure(
     // applier writes the record to local redb and clears the
     // parsed block cache so the next CALL re-parses the new body.
     let entry = crate::control::catalog_entry::CatalogEntry::PutProcedure(Box::new(stored.clone()));
-    propose_and_apply_async(state, &entry).await?;
+    if parsed.or_replace {
+        propose_and_apply_async(state, &entry).await?;
+    } else if propose_if_free(state, entry, guard).await? == Created::Taken {
+        return Err(duplicate());
+    }
 
     // Broadcast to connected Lite sessions after the catalog commit is durable.
     emit_procedure_put(state, &stored);

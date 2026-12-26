@@ -8,18 +8,9 @@
 
 use crate::control::catalog_entry::entry::CatalogEntry;
 use crate::control::state::SharedState;
-use crate::event::alert::types::AlertDef;
 
 use super::super::super::result::DdlError;
 use super::super::replicate::propose_and_apply_async;
-
-/// Propose the full alert record. CREATE and ALTER both re-put the row.
-///
-/// The leader validates before proposing, so apply never rejects.
-pub(super) async fn propose_put(state: &SharedState, def: &AlertDef) -> Result<(), DdlError> {
-    let entry = CatalogEntry::PutAlertRule(Box::new(def.clone()));
-    propose_and_apply_async(state, &entry).await
-}
 
 /// Propose removal of the alert row, the registry entry, and the hysteresis
 /// state on every node.

@@ -14,14 +14,15 @@
 //! are rejected here. A conversion that leaves a trigger unable to fire on the
 //! target engine is refused.
 
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_incarnation;
 use nodedb_types::DatabaseId;
 use std::time::Duration;
 
 use sonic_rs;
 
-use crate::control::catalog_entry::persist_collection_replicated;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::pgwire::types::error_to_sqlstate;
+use crate::control::server::shared::session::statement_notice;
 use crate::control::server::shared::write_admission::{check_mirror_writable, check_wal_writable};
 use crate::control::state::SharedState;
 use crate::control::wal_replication::propose::propose_replicated_entry;
@@ -32,6 +33,7 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::super::trigger::engine_support::check_conversion_keeps_triggers;
 use super::column_defs::parse_convert_sql;
 use super::fields::converted_fields;
+use super::finish::finish_conversion;
 use super::source_key::{bind_source_key, source_key};
 use super::support::err;
 use super::typeguard_columns::{carry_guard_clauses, typeguards_to_column_defs};
@@ -104,6 +106,9 @@ pub async fn convert_collection(
             ),
         ));
     }
+    // The record the conversion is planned from.
+    let seen = coll.clone();
+
     if coll.hash_chain {
         let refusal =
             crate::control::server::shared::ddl::neutral::collection::enforcement::EnforcementDeclError::HashChainConvert {
@@ -289,38 +294,31 @@ pub async fn convert_collection(
         Vec::new()
     };
 
-    // A strict or KV schema subsumes type checking: carry each guard's CHECK
-    // onto a CHECK constraint, then drop the guards. Their DEFAULT / VALUE
-    // already reached the converted columns.
-    if matches!(target_type.as_str(), "document_strict" | "kv") && !coll.type_guards.is_empty() {
-        for guard in &coll.type_guards {
-            if let Some(ref check_expr) = guard.check_expr {
-                // Avoid duplicate names.
-                let name = format!("_guard_{}", guard.field);
-                if !coll.check_constraints.iter().any(|c| c.name == name) {
-                    coll.check_constraints.push(
-                        crate::control::security::catalog::types::CheckConstraintDef {
-                            name,
-                            check_sql: check_expr.clone(),
-                            has_subquery: false,
-                        },
-                    );
-                }
-            }
-        }
-        coll.type_guards.clear();
+    // The rows hold the target encoding on every replica by now, so the record
+    // always takes the converted type. A refusal here leaves rows that a retry
+    // with other columns cannot convert.
+    let mut changed = Vec::new();
+    let (outcome, converted_row) = rewrite_incarnation(state, &seen, |row| {
+        changed = finish_conversion(row, &seen, coll);
+        Ok(Vec::new())
+    })
+    .await?;
+    if !changed.is_empty() {
+        statement_notice::raise(format!(
+            "collection '{collection}' changed during CONVERT ({}); it takes the columns the \
+             conversion started with",
+            changed.join(", ")
+        ));
     }
-
-    let outcome = persist_collection_replicated(state, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
 
     // Refresh this node's Data Plane `doc_configs` entry to the NEW storage
     // mode. Without this, every later read of the collection resolves its
     // body format from the pre-conversion entry until the process restarts.
     // A durable apply refreshed it in its post-apply.
     crate::control::server::shared::ddl::neutral::collection::register_proposed_collection(
-        state, outcome, &coll,
+        state,
+        outcome,
+        &converted_row,
     )
     .await
     .map_err(|e| DdlError::from_error(&e))?;

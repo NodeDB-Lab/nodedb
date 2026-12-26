@@ -6,19 +6,25 @@
 //! proposes, `schema_version.bump()`, and tenant scoping run here. The result
 //! is the protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::visible_in_block;
+use crate::control::security::catalog::SystemCatalog;
+use crate::control::security::catalog::sequence_types::SequenceState;
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::catalog::sequence_types::StoredSequence;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
-use super::super::catalog::propose_and_apply_async;
 use super::super::result::{DdlError, DdlResult};
+use super::create_propose::{Created, propose_if_free};
 
 /// A `CREATE SEQUENCE` request. Fields mirror the typed
 /// `CollectionStmt::CreateSequence` AST variant.
@@ -136,15 +142,26 @@ pub async fn create_sequence(
     def.validate()
         .map_err(|e| DdlError::new("42P17", e.to_string()))?;
 
+    let already_exists =
+        |name: &str| DdlError::new("42P07", format!("sequence \"{name}\" already exists"));
     if state.sequence_registry.exists(db, tenant_id, &def.name) {
-        return Err(DdlError::new(
-            "42P07",
-            format!("sequence \"{}\" already exists", def.name),
-        ));
+        return Err(already_exists(&def.name));
     }
 
+    let name = def.name.clone();
     let entry = crate::control::catalog_entry::CatalogEntry::PutSequence(Box::new(def));
-    propose_and_apply_async(state, &entry).await?;
+    let guard = CreateGuard::new("sequence", name.clone(), {
+        let name = name.clone();
+        move |state| Ok(state.sequence_registry.exists(db, tenant_id, &name))
+    });
+    let created = propose_if_free(state, entry, guard).await?;
+    if created == Created::Taken {
+        return if req.if_not_exists {
+            Ok(status("CREATE SEQUENCE"))
+        } else {
+            Err(already_exists(&name))
+        };
+    }
 
     state.schema_version.bump();
 
@@ -194,42 +211,57 @@ async fn alter_restart(
     name: &str,
     with_value: Option<&str>,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let restart_value = if let Some(v) = with_value.and_then(|s| s.parse::<i64>().ok()) {
-        v
-    } else {
-        state
-            .sequence_registry
-            .get_def(database_id, tenant_id, name)
-            .map(|d| d.start_value)
-            .unwrap_or(1)
-    };
+    let requested = with_value.and_then(|s| s.parse::<i64>().ok());
 
     // RESTART touches the sequence *state* (current counter), not the
     // definition. Propose a `PutSequenceState` entry so every node's in-memory
     // registry converges on the new counter value.
-    let def = state
-        .sequence_registry
-        .get_def(database_id, tenant_id, name)
-        .ok_or(DdlError::new(
-            "42P01",
-            format!("sequence \"{name}\" does not exist"),
-        ))?;
-    let new_state = crate::control::security::catalog::sequence_types::SequenceState {
-        database_id,
-        tenant_id,
-        name: name.to_string(),
-        current_value: restart_value,
-        is_called: false,
-        epoch: def.epoch,
-        period_key: String::new(),
-        reservation: None,
-    };
-    let entry = crate::control::catalog_entry::CatalogEntry::PutSequenceState(Box::new(new_state));
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
+    propose_rewrite(
+        state,
+        |catalog| {
+            let def = visible_sequence(catalog, database_id, tenant_id, name)?;
+            Ok(def.map(|def| SequenceState {
+                database_id,
+                tenant_id,
+                name: name.to_string(),
+                current_value: requested.unwrap_or(def.start_value),
+                is_called: false,
+                epoch: def.epoch,
+                period_key: String::new(),
+                reservation: None,
+            }))
+        },
+        DdlError::new("42P01", format!("sequence \"{name}\" does not exist")),
+        |_| Ok(Vec::new()),
+        |state| CatalogEntry::PutSequenceState(Box::new(state)),
+    )
+    .await?;
 
     Ok(status("ALTER SEQUENCE"))
+}
+
+/// The sequence definition `name`, as the open transaction sees it.
+fn visible_sequence(
+    catalog: &SystemCatalog,
+    database_id: u64,
+    tenant_id: u64,
+    name: &str,
+) -> crate::Result<Option<StoredSequence>> {
+    let committed = catalog.get_sequence(database_id, tenant_id, name)?;
+    Ok(visible_in_block(committed, |entry| match entry {
+        CatalogEntry::PutSequence(def)
+            if def.database_id == database_id && def.tenant_id == tenant_id && def.name == name =>
+        {
+            Some(Some((**def).clone()))
+        }
+        CatalogEntry::DeleteSequence {
+            database_id: database,
+            tenant_id: tenant,
+            name: dropped,
+            ..
+        } if *database == database_id && *tenant == tenant_id && dropped == name => Some(None),
+        _ => None,
+    }))
 }
 
 /// `ALTER SEQUENCE <name> FORMAT '<template>'`
@@ -250,14 +282,17 @@ async fn alter_format(
     // FORMAT alters the stored *definition*, not the counter — ship the whole
     // updated `StoredSequence` through `PutSequence` and let every node's
     // applier replace it in redb + registry.
-    if let Some(mut def) = state
-        .sequence_registry
-        .get_def(database_id, tenant_id, name)
-    {
-        def.format_template = Some(tokens);
-        let entry = crate::control::catalog_entry::CatalogEntry::PutSequence(Box::new(def));
-        propose_and_apply_async(state, &entry).await?;
-    }
+    propose_rewrite(
+        state,
+        |catalog| visible_sequence(catalog, database_id, tenant_id, name),
+        DdlError::new("42P01", format!("sequence \"{name}\" does not exist")),
+        |def| {
+            def.format_template = Some(tokens);
+            Ok(Vec::new())
+        },
+        |def| CatalogEntry::PutSequence(Box::new(def)),
+    )
+    .await?;
     Ok(status("ALTER SEQUENCE"))
 }
 

@@ -13,12 +13,69 @@ use nodedb_types::DatabaseId;
 
 use crate::control::security::catalog::{StoredCollection, StoredMaterializedView};
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::create_guard::{CreateGuard, ParentCollection};
+use crate::control::server::shared::session::ddl_buffer;
 use crate::control::state::SharedState;
 
-use super::super::super::catalog::propose_batch_and_apply_async;
-use super::super::super::result::{DdlError, DdlResult};
+use crate::control::metadata_proposer::{BatchOutcome, propose_catalog_batch_async};
+use crate::control::propose_outcome::ProposeOutcome;
 
-fn err(sqlstate: &str, message: String) -> DdlError {
+use super::super::super::result::{DdlError, DdlResult};
+use super::super::relation_taken::{RelationKind, held_by_another_kind};
+use super::create_streaming::create_streaming_mv;
+
+/// The refusal for a view name that a view or another relation holds, or
+/// `None` when the name is free. A catalog-read fault is an error: a create
+/// must not go on when an existence check failed.
+fn name_taken(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<Option<DdlError>, DdlError> {
+    let catalog = state.credentials.catalog();
+    if view_exists(state, database_id, tenant_id, name)? {
+        return Ok(Some(err(
+            "42P07",
+            format!("materialized view '{name}' already exists"),
+        )));
+    }
+    if catalog
+        .get_collection(database_id, tenant_id, name)
+        .map_err(|error| DdlError::from_error(&error))?
+        .is_some()
+    {
+        return Ok(Some(err(
+            "42P07",
+            format!("collection '{name}' already exists"),
+        )));
+    }
+    Ok(held_by_another_kind(
+        catalog,
+        database_id,
+        tenant_id,
+        name,
+        RelationKind::View,
+    )?)
+}
+
+/// Whether a materialized view of this name exists, which `IF NOT EXISTS`
+/// skips. A collection of the name is never skipped.
+fn view_exists(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<bool, DdlError> {
+    Ok(state
+        .credentials
+        .catalog()
+        .get_materialized_view(database_id.as_u64(), tenant_id, name)
+        .map_err(|error| DdlError::from_error(&error))?
+        .is_some())
+}
+
+pub(super) fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
 }
 
@@ -68,6 +125,7 @@ pub async fn create_materialized_view(
     )?;
     crate::control::relation_name::check_relation_name("materialized view", &name)?;
 
+    let parent = ParentCollection::read(state, database_id, tenant_id.as_u64(), &source)?;
     // Validate source collection exists.
     {
         let catalog = state.credentials.catalog();
@@ -84,39 +142,14 @@ pub async fn create_materialized_view(
         // A catalog-read fault must abort the CREATE: proceeding can adopt a
         // same-name target over an object whose existence check transiently
         // failed.
-        if catalog
-            .get_materialized_view(database_id.as_u64(), tenant_id.as_u64(), &name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some()
-        {
-            if if_not_exists {
+        if let Some(taken) = name_taken(state, database_id, tenant_id.as_u64(), &name)? {
+            if if_not_exists && view_exists(state, database_id, tenant_id.as_u64(), &name)? {
                 return Ok(vec![DdlResult::Status {
                     command: "CREATE MATERIALIZED VIEW".to_string(),
                     rows_affected: None,
                 }]);
             }
-            return Err(err(
-                "42P07",
-                format!("materialized view '{name}' already exists"),
-            ));
-        }
-        if catalog
-            .get_collection(database_id, tenant_id.as_u64(), &name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some()
-        {
-            return Err(err("42P07", format!("collection '{name}' already exists")));
-        }
-        // The view's target is a collection, which shares no name with an array.
-        if catalog
-            .get_array_in_database(tenant_id, database_id, &name)
-            .map_err(|error| DdlError::from_error(&error))?
-            .is_some()
-        {
-            return Err(err(
-                "42P07",
-                format!("relation '{name}' already exists as an array"),
-            ));
+            return Err(taken);
         }
     }
 
@@ -148,10 +181,10 @@ pub async fn create_materialized_view(
         modification_hlc: nodedb_types::Hlc::ZERO,
     };
 
-    // Create the implementation-owned target collection so REFRESH can insert
-    // into it and clients can SELECT from it. The pre-check rejects every
-    // same-name collection; DROP can therefore purge this target without ever
-    // deleting a user-owned collection.
+    // The target collection is implementation-owned: REFRESH inserts into it
+    // and clients SELECT from it. The name check rejects every same-name
+    // collection, so DROP can purge this target without ever deleting a
+    // user-owned collection.
     let target = StoredCollection {
         tenant_id: tenant_id.as_u64(),
         name: name.clone(),
@@ -199,14 +232,70 @@ pub async fn create_materialized_view(
         has_implicit_edges: false,
         declared_primary_key: Vec::new(),
     };
-    // The definition and its target commit together. A view with no target
-    // blocks a re-CREATE and cannot refresh. Every node's applier writes both,
-    // and the refresh loop picks the view up on its next tick.
+    // The view and its target commit as one batch. Every node's applier
+    // writes the definition to local `SystemCatalog` redb so the view is
+    // visible cluster-wide, and the refresh loop picks it up on its next
+    // tick. The plan checks the name again under the DDL preparation lock, so
+    // a concurrent create of the same name cannot be overwritten, and no
+    // view commits without its target.
     let entries = vec![
         crate::control::catalog_entry::CatalogEntry::PutMaterializedView(Box::new(view)),
         crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(target.clone())),
     ];
-    let outcome = propose_batch_and_apply_async(state, entries).await?;
+    let guard = CreateGuard::new("materialized view", name.clone(), {
+        let name = name.clone();
+        move |state| Ok(name_taken(state, database_id, tenant_id.as_u64(), &name)?.is_some())
+    })
+    .on_collection(parent);
+    let mut refused: Option<DdlError> = None;
+    let mut observed: Option<CreateGuard> = None;
+    let batch = propose_catalog_batch_async(state, |_catalog| {
+        if ddl_buffer::is_active() {
+            match guard.clone().observe_committed(state) {
+                Ok(guard) => observed = Some(guard),
+                Err(err) => {
+                    refused = Some(err);
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        let checked = match name_taken(state, database_id, tenant_id.as_u64(), &name) {
+            Ok(None) => guard.check_parent(state),
+            Ok(Some(err)) | Err(err) => Err(err),
+        };
+        match checked {
+            Ok(()) => Ok(entries),
+            Err(err) => {
+                refused = Some(err);
+                Ok(Vec::new())
+            }
+        }
+    })
+    .await
+    .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
+    if let Some(err) = refused {
+        if if_not_exists && view_exists(state, database_id, tenant_id.as_u64(), &name)? {
+            return Ok(vec![DdlResult::Status {
+                command: "CREATE MATERIALIZED VIEW".to_string(),
+                rows_affected: None,
+            }]);
+        }
+        return Err(err);
+    }
+    let outcome = match batch.outcome {
+        BatchOutcome::Replicated { log_index } => ProposeOutcome::Replicated { log_index },
+        BatchOutcome::Buffered => {
+            if let Some(observed) = observed {
+                ddl_buffer::attach_create_guard(batch.entries.len(), observed);
+            }
+            ProposeOutcome::Buffered
+        }
+        BatchOutcome::Empty => {
+            return Err(DdlError::internal(
+                "the materialized view create planned no catalog entry without a refusal",
+            ));
+        }
+    };
     super::super::collection::register_proposed_collection(state, outcome, &target)
         .await
         .map_err(|e| DdlError::from_error(&e))?;
@@ -216,194 +305,6 @@ pub async fn create_materialized_view(
         source,
         tenant = tenant_id.as_u64(),
         "materialized view created"
-    );
-
-    Ok(vec![DdlResult::Status {
-        command: "CREATE MATERIALIZED VIEW".to_string(),
-        rows_affected: None,
-    }])
-}
-
-/// `CREATE MATERIALIZED VIEW <name> [ON <coll>] STREAMING AS SELECT ... FROM <stream> ...`
-///
-/// The handler runs the tenant-admin gate, source-stream existence check,
-/// duplicate guard, catalog persist, in-memory registration, and buffer
-/// backfill. The result / error types are the protocol-neutral [`DdlResult`] /
-/// [`DdlError`]. The source is the change stream named in the query's FROM
-/// clause, not the `ON` lineage collection.
-async fn create_streaming_mv(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: DatabaseId,
-    name: &str,
-    query_sql: &str,
-    if_not_exists: bool,
-) -> Result<Vec<DdlResult>, DdlError> {
-    super::super::auth_support::require_tenant_admin(
-        identity,
-        "create streaming materialized views",
-    )?;
-    crate::control::relation_name::check_relation_name("materialized view", name)?;
-
-    let tenant_id = identity.tenant_id.as_u64();
-    if if_not_exists
-        && state
-            .mv_registry
-            .get_def(database_id, tenant_id, name)
-            .is_some()
-    {
-        return Ok(vec![DdlResult::Status {
-            command: "CREATE MATERIALIZED VIEW".to_string(),
-            rows_affected: None,
-        }]);
-    }
-    let catalog = state.credentials.catalog();
-    if catalog
-        .get_materialized_view(database_id.as_u64(), tenant_id, name)
-        .map_err(|e| err("XX000", e.to_string()))?
-        .is_some()
-        || catalog
-            .get_continuous_aggregate(database_id.as_u64(), tenant_id, name)
-            .map_err(|e| err("XX000", e.to_string()))?
-            .is_some()
-        || crate::control::server::pgwire::catalog::schema::catalog_collection_info(name).is_some()
-    {
-        return Err(err("42P07", format!("relation '{name}' already exists")));
-    }
-
-    let parsed = super::streaming_parse::parse_streaming_mv(query_sql, identity.tenant_id)?;
-
-    // Verify the source change stream exists.
-    let Some(source_def) = state
-        .stream_registry
-        .get(database_id, tenant_id, &parsed.source_stream)
-    else {
-        return Err(err(
-            "42704",
-            format!("change stream '{}' does not exist", parsed.source_stream),
-        ));
-    };
-
-    // The view's group key and aggregate state are written to storage from the
-    // stored columns of each event, where no result-path mask reaches them. A
-    // definition over a column some policy protects is refused here, before the
-    // definition is proposed, so nothing is ever maintained from it. A wildcard
-    // stream names no single source collection, so its columns are matched
-    // across the tenant instead of passing unchecked.
-    let qualified_source = (!source_def.is_wildcard())
-        .then(|| nodedb_types::QualifiedCollection::new(database_id, &source_def.collection));
-    let source_collection = qualified_source.as_ref().map(|q| q.as_str());
-    let has_rls_read_policy = match source_collection {
-        Some(qualified) => state
-            .rls
-            .read_policies(tenant_id, qualified)
-            .iter()
-            .any(|p| p.compiled_predicate.is_some()),
-        None => state
-            .rls
-            .all_policies_for_tenant(tenant_id)
-            .iter()
-            .any(|p| {
-                p.enabled
-                    && p.compiled_predicate.is_some()
-                    && matches!(
-                        p.policy_type,
-                        crate::control::security::rls::PolicyType::Read
-                            | crate::control::security::rls::PolicyType::All
-                    )
-            }),
-    };
-    if has_rls_read_policy {
-        let target = source_collection.unwrap_or("*");
-        return Err(err(
-            "0A000",
-            format!(
-                "RLS policies on '{target}' are not supported with streaming materialized views: \
-                 the view maintains aggregates directly from change events without per-reader row \
-                 filtering"
-            ),
-        ));
-    }
-    crate::control::planner::redaction_refusal::refuse_redacted_streaming_mv(
-        &state.redaction,
-        tenant_id,
-        source_collection,
-        &parsed.group_by_columns,
-        &parsed.aggregates,
-    )
-    .map_err(|error| err("42501", error.to_string()))?;
-    crate::control::planner::redaction_refusal::refuse_redacted_streaming_mv_filters(
-        &state.redaction,
-        tenant_id,
-        source_collection,
-        &parsed.filter_columns,
-    )
-    .map_err(|error| err("42501", error.to_string()))?;
-
-    // Reject a duplicate streaming MV.
-    if state
-        .mv_registry
-        .get_def(database_id, tenant_id, name)
-        .is_some()
-    {
-        if if_not_exists {
-            return Ok(vec![DdlResult::Status {
-                command: "CREATE MATERIALIZED VIEW".to_string(),
-                rows_affected: None,
-            }]);
-        }
-        return Err(err(
-            "42710",
-            format!("streaming MV '{name}' already exists"),
-        ));
-    }
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    let source_stream = parsed.source_stream.clone();
-    let def = crate::event::streaming_mv::types::StreamingMvDef {
-        database_id,
-        tenant_id,
-        name: name.to_string(),
-        source_stream: parsed.source_stream,
-        group_by_columns: parsed.group_by_columns,
-        aggregates: parsed.aggregates,
-        filter_expr: parsed.filter_expr,
-        owner: identity.username.clone(),
-        created_at: now,
-    };
-
-    let entry =
-        crate::control::catalog_entry::CatalogEntry::PutStreamingMaterializedView(Box::new(def));
-    crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
-        .await
-        .map_err(|error| DdlError::from_error_in_context("metadata propose", &error))?;
-
-    // Backfill: replay events already in the source stream's buffer so the MV
-    // bootstraps with historical data instead of only future events.
-    if let Some(mv_state) = state.mv_registry.get_state(database_id, tenant_id, name)
-        && let Some(buffer) = state
-            .cdc_router
-            .get_buffer(database_id, tenant_id, &source_stream)
-    {
-        crate::event::streaming_mv::processor::backfill_from_buffer(&mv_state, &buffer);
-    }
-
-    state.audit_record(
-        crate::control::security::audit::AuditEvent::AdminAction,
-        Some(identity.tenant_id),
-        &identity.username,
-        &format!("CREATE MATERIALIZED VIEW {name} STREAMING"),
-    );
-
-    tracing::info!(
-        view = name,
-        stream = source_stream,
-        tenant = tenant_id,
-        "streaming materialized view created"
     );
 
     Ok(vec![DdlResult::Status {

@@ -24,12 +24,19 @@ pub mod chunk_text;
 pub mod cluster;
 pub mod collection;
 mod column_default;
+#[cfg(test)]
+mod commit_stale_tests;
 pub mod conflict_policy;
 pub mod constraint;
 pub mod consumer_group;
 pub mod continuous_agg;
 pub mod convert;
 pub mod crdt_ops;
+#[cfg(test)]
+mod create_commit_race_tests;
+mod create_propose;
+#[cfg(test)]
+mod create_race_tests;
 pub mod credential;
 pub mod custom_type;
 pub mod database;
@@ -48,6 +55,9 @@ pub mod function;
 pub mod grant;
 pub mod graph_ops;
 pub mod impersonation;
+mod index_create;
+#[cfg(test)]
+mod index_create_race_tests;
 pub mod inspect;
 pub mod inspect_audit;
 pub mod kv_atomic;
@@ -62,6 +72,8 @@ pub(crate) mod object_permission;
 pub mod observability;
 pub mod oidc;
 pub mod org_ddl;
+#[cfg(test)]
+mod parent_race_tests;
 pub mod period_lock;
 pub mod permission_tree;
 pub mod planning;
@@ -77,8 +89,12 @@ pub mod read_gate;
 pub mod redaction;
 mod refusal;
 pub mod refuse_gate;
+mod relation_taken;
 pub mod replicate;
 pub mod retention_policy;
+pub(crate) mod rewrite_propose;
+#[cfg(test)]
+mod rewrite_race_tests;
 pub mod rls;
 pub mod role;
 mod role_checks;

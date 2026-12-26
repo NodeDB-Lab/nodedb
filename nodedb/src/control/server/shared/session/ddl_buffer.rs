@@ -17,8 +17,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::catalog::StoredCollection;
+use crate::control::security::catalog::SystemCatalog;
 
 use super::audit_context::AuditCtx;
+use super::create_guard::CreateGuard;
 use super::ddl_effect::DeferredDdlEffect;
 
 type CollectionKey = (u64, u64, String);
@@ -44,6 +46,12 @@ pub struct BufferedDdl {
     /// SQLSTATE `42P07` if the collection already exists in the committed
     /// catalog without a preceding drop in the same batch.
     pub create_must_be_absent: bool,
+    /// The name check COMMIT repeats for a create, set by
+    /// [`attach_create_guard`].
+    pub guard: Option<CreateGuard>,
+    /// The committed record the entry targets, as its statement left it. Set
+    /// by [`observe_targets`].
+    pub seen: Option<Option<Vec<u8>>>,
 }
 
 /// Unstamped DDL entries buffered during a transaction.
@@ -123,6 +131,8 @@ pub fn try_buffer(entry: CatalogEntry) -> bool {
             audit: super::audit_context::current(),
             effects: Vec::new(),
             create_must_be_absent: false,
+            guard: None,
+            seen: None,
         });
         true
     })
@@ -169,6 +179,63 @@ pub fn defer_effect(effect: DeferredDdlEffect) -> bool {
             None => false,
         }
     })
+}
+
+/// Attach `guard` to the entry `from_end` places before the end of the
+/// buffer, counting the last entry as `1`. A create that buffered a batch
+/// passes the batch length, which names its first entry. Returns `false`
+/// when no buffer is active or it holds fewer entries.
+pub fn attach_create_guard(from_end: usize, guard: CreateGuard) -> bool {
+    with_slot(false, |b| {
+        let mut guard_slot = b.borrow_mut();
+        let Some(buf) = guard_slot.as_mut() else {
+            return false;
+        };
+        match buf.len().checked_sub(from_end) {
+            Some(index) if from_end > 0 => {
+                buf[index].guard = Some(guard);
+                true
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Record the committed target of every entry buffered without one.
+pub fn observe_targets(catalog: &SystemCatalog) -> crate::Result<()> {
+    let pending: Vec<(usize, CatalogEntry)> = with_slot(Vec::new(), |b| {
+        b.borrow()
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, item)| item.seen.is_none())
+            .map(|(at, item)| (at, item.entry.clone()))
+            .collect()
+    });
+    for (at, entry) in pending {
+        let seen = without_overlay(|| super::stale_target::committed_target(&entry, catalog))?;
+        with_slot((), |b| {
+            if let Some(item) = b.borrow_mut().as_mut().and_then(|buf| buf.get_mut(at)) {
+                item.seen = Some(seen);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Run `f` with this connection's open DDL buffer set aside, so a read sees
+/// only committed rows. The buffer returns when `f` ends, also on a panic.
+pub fn without_overlay<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<DdlBuffer>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(buffer) = self.0.take() {
+                with_slot((), |b| *b.borrow_mut() = Some(buffer));
+            }
+        }
+    }
+    let _restore = Restore(with_slot(None, |b| b.borrow_mut().take()));
+    f()
 }
 
 /// Remove every deferred engine side effect from the active buffer, in

@@ -3,15 +3,18 @@
 //! Scope grant lifecycle: `GRANT SCOPE`, `REVOKE SCOPE`, `RENEW SCOPE`, and
 //! `SHOW SCOPE GRANTS`.
 
+use crate::control::catalog_entry::CatalogEntry;
+use crate::control::catalog_overlay::resolve_scope_grant;
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::control::security::catalog::StoredScopeGrant;
+use crate::control::security::catalog::{StoredScopeGrant, SystemCatalog};
 use crate::control::security::conditional::{parse_conditions, render_conditions};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::scope::grant::replication::{propose_grant, propose_revoke};
-use crate::control::security::scope::grant::{RenewOutcome, ScopeGrantParams};
+use crate::control::security::scope::grant::{RenewOutcome, ScopeGrantParams, renew_stored};
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
@@ -166,22 +169,54 @@ pub async fn renew_scope(
     let scope_name = parts[2].trim_matches('\'');
     let grantee_type = parts[4].to_lowercase();
     let grantee_id = parts[5].trim_matches('\'');
-    let duration_str = parts[7];
+    // `BY` can be left out.
+    let duration_at = if parts[7].eq_ignore_ascii_case("BY") {
+        8
+    } else {
+        7
+    };
+    let duration_str = parts.get(duration_at).copied().unwrap_or_default();
     let extend_secs =
         crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(
             duration_str,
         )
         .ok_or_else(|| err("42601", format!("invalid duration: '{duration_str}'")))?;
 
-    let outcome = state
-        .scope_grants
-        .prepare_renew(scope_name, &grantee_type, grantee_id, extend_secs)
-        .map_err(|e| DdlError::from_error(&e))?;
-    match outcome {
-        RenewOutcome::NotFound => return Err(err("42704", "scope grant not found")),
-        // Nothing to move: a permanent grant has no deadline to extend.
-        RenewOutcome::AlreadyPermanent => {}
-        RenewOutcome::Extend(stored) => propose_scope_grant(state, &stored).await?,
+    let visible = |catalog: &SystemCatalog| -> crate::Result<Option<StoredScopeGrant>> {
+        let committed = catalog
+            .load_scope_grants_for(&grantee_type, grantee_id)?
+            .into_iter()
+            .find(|grant| grant.scope_name == scope_name);
+        Ok(resolve_scope_grant(
+            scope_name,
+            &grantee_type,
+            grantee_id,
+            committed,
+        ))
+    };
+    let not_found = || err("42704", "scope grant not found");
+    let current = visible(state.credentials.catalog())
+        .map_err(|e| DdlError::from_error(&e))?
+        .ok_or_else(not_found)?;
+    // Nothing to move: a permanent grant has no deadline to extend.
+    if current.expires_at != 0 {
+        // The deadline is computed again under the lock, so two renewals add up.
+        propose_rewrite(
+            state,
+            visible,
+            not_found(),
+            |grant| {
+                match renew_stored(grant.clone(), extend_secs)
+                    .map_err(|e| DdlError::from_error(&e))?
+                {
+                    RenewOutcome::Extend(renewed) => *grant = *renewed,
+                    RenewOutcome::NotFound | RenewOutcome::AlreadyPermanent => {}
+                }
+                Ok(Vec::new())
+            },
+            |stored| CatalogEntry::PutScopeGrant(Box::new(stored)),
+        )
+        .await?;
     }
 
     state.audit_record(
@@ -287,11 +322,19 @@ fn parse_expires(parts: &[&str]) -> Result<u64, DdlError> {
         return Ok(0);
     };
     let value = parts.get(at + 1).map_or("", |s| s.trim_matches('\''));
-    value
+    let timestamp = value
         .parse::<u64>()
         .ok()
         .filter(|ts| *ts > 0)
-        .ok_or_else(|| err("42601", format!("invalid EXPIRES timestamp: '{value}'")))
+        .ok_or_else(|| err("42601", format!("invalid EXPIRES timestamp: '{value}'")))?;
+    // Readers show and compare an expiry as a signed integer.
+    if i64::try_from(timestamp).is_err() {
+        return Err(err(
+            "22003",
+            format!("EXPIRES timestamp '{value}' is out of range"),
+        ));
+    }
+    Ok(timestamp)
 }
 
 /// Parse GRACE PERIOD <duration> from parts. Returns 0 (no grace) if the
@@ -341,6 +384,12 @@ fn parse_on_expire(parts: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expiry_past_the_signed_range_is_refused() {
+        let refused = parse_expires(&["EXPIRES", "'18446744073709551615'"]).unwrap_err();
+        assert_eq!(refused.sqlstate, "22003");
+    }
 
     #[test]
     fn expires_and_grace_default_only_when_absent() {

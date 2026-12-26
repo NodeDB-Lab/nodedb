@@ -12,12 +12,60 @@ use crate::control::security::catalog::StoredFunction;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::catalog::propose_and_apply_async;
 use crate::control::server::shared::ddl::neutral::auth_support::{require_tenant_admin, status};
+use crate::control::server::shared::ddl::neutral::create_propose::{Created, propose_if_free};
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
+use crate::control::server::shared::session::create_guard::CreateGuard;
 use crate::control::state::SharedState;
 
 use super::super::validate::validate_function_body;
 use super::deps::extract_dependencies;
 use super::parse::{ParsedCreateFunction, parse_create_function};
+
+/// The 42723 refusal for a function name that is already taken.
+pub(crate) fn function_taken(name: &str) -> DdlError {
+    DdlError::new("42723", format!("function '{name}' already exists"))
+}
+
+/// Whether a function of `name` is visible. A catalog-read fault is an error:
+/// a create must not go on when the check failed.
+pub(crate) fn function_exists(
+    state: &SharedState,
+    database_id: crate::types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<bool, DdlError> {
+    Ok(state
+        .credentials
+        .catalog()
+        .get_function_in_database(database_id, tenant_id, name)
+        .map_err(|e| DdlError::from_error(&e))?
+        .is_some())
+}
+
+/// Propose function `stored`. A create without `OR REPLACE` checks the name
+/// again under the DDL preparation lock, so two concurrent creates of one
+/// name cannot both commit.
+pub(crate) async fn propose_function(
+    state: &SharedState,
+    database_id: crate::types::DatabaseId,
+    stored: &StoredFunction,
+    or_replace: bool,
+) -> Result<(), DdlError> {
+    let entry = crate::control::catalog_entry::CatalogEntry::PutFunction(Box::new(stored.clone()));
+    if or_replace {
+        return propose_and_apply_async(state, &entry).await.map(|_| ());
+    }
+    let (tenant_id, name) = (stored.tenant_id, stored.name.as_str());
+    let guard = CreateGuard::new("function", name, {
+        let name = name.to_string();
+        move |state| function_exists(state, database_id, tenant_id, &name)
+    });
+    let created = propose_if_free(state, entry, guard).await?;
+    match created {
+        Created::Taken => Err(function_taken(name)),
+        Created::Proposed { .. } => Ok(()),
+    }
+}
 
 /// Handle `CREATE [OR REPLACE] FUNCTION <name>(<params>) RETURNS
 /// <type> [IMMUTABLE|STABLE|VOLATILE] AS <body>`.
@@ -36,15 +84,8 @@ pub async fn create_function(
     let parsed = parse_create_function(sql)?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    let catalog = state.credentials.catalog();
-
-    if !parsed.or_replace
-        && let Ok(Some(_)) = catalog.get_function_in_database(database_id, tenant_id, &parsed.name)
-    {
-        return Err(DdlError::new(
-            "42723",
-            format!("function '{}' already exists", parsed.name),
-        ));
+    if !parsed.or_replace && function_exists(state, database_id, tenant_id, &parsed.name)? {
+        return Err(function_taken(&parsed.name));
     }
 
     // Detect body kind and compile/validate accordingly.
@@ -119,8 +160,7 @@ pub async fn create_function(
     // post_apply on every node — `stored.owner` carries the creator
     // and `apply::function::put` installs the owner record, this node
     // included.
-    let entry = crate::control::catalog_entry::CatalogEntry::PutFunction(Box::new(stored.clone()));
-    propose_and_apply_async(state, &entry).await?;
+    propose_function(state, database_id, &stored, parsed.or_replace).await?;
 
     // Broadcast to connected Lite sessions after the catalog commit is durable.
     emit_function_put(state, &stored);

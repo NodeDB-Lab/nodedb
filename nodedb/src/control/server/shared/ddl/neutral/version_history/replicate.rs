@@ -10,21 +10,11 @@
 //! so it runs from the post-apply lane on every node that applies the entry.
 
 use crate::control::catalog_entry::entry::CatalogEntry;
-use crate::control::security::catalog::types::{CheckpointDoc, CheckpointRecord};
+use crate::control::security::catalog::types::CheckpointDoc;
 use crate::control::state::SharedState;
 
 use super::super::super::result::DdlError;
 use super::super::replicate::propose_and_apply_async;
-
-/// Propose the checkpoint row. The leader reports the duplicate before
-/// proposing, so apply is a plain write that never rejects.
-pub(super) async fn propose_put(
-    state: &SharedState,
-    record: &CheckpointRecord,
-) -> Result<(), DdlError> {
-    let entry = CatalogEntry::PutCheckpoint(Box::new(record.clone()));
-    propose_and_apply_async(state, &entry).await
-}
 
 /// Propose removal of one checkpoint row on every node.
 ///

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use crate::bridge::dispatch::{BridgeResponse, CoreChannelDataSide};
-use crate::bridge::envelope::{Payload, Response, Status};
+use crate::bridge::envelope::{Payload, PhysicalPlan, Response, Status};
 use crate::types::Lsn;
 
 use super::SharedState;
@@ -13,12 +13,19 @@ use super::SharedState;
 /// Answer every request on `side` with `Ok` and route the answers to
 /// `state`'s waiters, for as long as the task runs. The caller spawns it on
 /// the test's tokio runtime.
-pub(crate) async fn acknowledge_every_request(
+pub(crate) async fn acknowledge_every_request(state: Arc<SharedState>, side: CoreChannelDataSide) {
+    acknowledge_and_observe(state, side, |_| {}).await;
+}
+
+/// [`acknowledge_every_request`], with `observe` run on each plan first.
+pub(crate) async fn acknowledge_and_observe(
     state: Arc<SharedState>,
     mut side: CoreChannelDataSide,
+    observe: impl Fn(&PhysicalPlan) + Send,
 ) {
     loop {
         while let Ok(request) = side.request_rx.try_pop() {
+            observe(&request.inner.plan);
             side.response_tx
                 .try_push(BridgeResponse {
                     inner: Response {
