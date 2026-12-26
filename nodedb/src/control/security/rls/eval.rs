@@ -85,9 +85,12 @@ impl RlsPolicyStore {
     }
 
     /// Write-path RLS check with `$auth.*` support. Evaluates compiled
-    /// write policies; fail-closed on unresolved auth references.
+    /// write policies respecting `PolicyMode`: all `Restrictive` policies
+    /// must pass and (if any `Permissive` policies exist) at least one
+    /// `Permissive` policy must pass. Fail-closed on unresolved auth
+    /// references.
     ///
-    /// Emits `AuditEvent::RlsRejected` via `emitter` on every denial.
+    /// Emits `AuditEvent::RlsRejected` via `emitter` on final denial.
     pub fn check_write_with_auth(
         &self,
         tenant_id: u64,
@@ -102,22 +105,48 @@ impl RlsPolicyStore {
         }
 
         let policies = self.write_policies(tenant_id, collection);
-        if policies.is_empty() {
+        let mut restrictive: Vec<(&RlsPolicy, &RlsPredicate)> = Vec::new();
+        let mut permissive: Vec<(&RlsPolicy, &RlsPredicate)> = Vec::new();
+        for policy in &policies {
+            if let Some(ref compiled) = policy.compiled_predicate {
+                match policy.mode {
+                    PolicyMode::Restrictive => restrictive.push((policy, compiled)),
+                    PolicyMode::Permissive => permissive.push((policy, compiled)),
+                }
+            }
+        }
+        if restrictive.is_empty() && permissive.is_empty() {
             return Ok(());
         }
 
-        for policy in &policies {
-            if let Some(ref compiled) = policy.compiled_predicate {
-                check_compiled_write(CompiledWriteCheck {
-                    policy,
-                    compiled,
-                    document,
-                    auth,
-                    tenant_id,
-                    collection,
-                    emitter,
-                    crs,
-                })?;
+        let doc_mp = nodedb_types::json_to_msgpack_or_empty(document);
+
+        // Every restrictive policy must pass.
+        for (policy, compiled) in restrictive {
+            if let Some(denial) = evaluate_compiled_write(policy, compiled, &doc_mp, auth, crs)? {
+                return Err(emit_write_denial(
+                    denial, auth, tenant_id, collection, emitter,
+                ));
+            }
+        }
+
+        // If any permissive policies exist, at least one must pass.
+        if !permissive.is_empty() {
+            let mut first_denial: Option<WriteDenial<'_>> = None;
+            for (policy, compiled) in permissive {
+                match evaluate_compiled_write(policy, compiled, &doc_mp, auth, crs)? {
+                    None => return Ok(()),
+                    Some(denial) => {
+                        if first_denial.is_none() {
+                            first_denial = Some(denial);
+                        }
+                    }
+                }
+            }
+            if let Some(denial) = first_denial {
+                return Err(emit_write_denial(
+                    denial, auth, tenant_id, collection, emitter,
+                ));
             }
         }
 
@@ -259,91 +288,86 @@ pub fn admit_write_gate_images<'a>(
     }
 }
 
-/// One compiled write policy judged against one document.
-struct CompiledWriteCheck<'a> {
-    policy: &'a RlsPolicy,
-    compiled: &'a RlsPredicate,
-    document: &'a serde_json::Value,
-    auth: &'a AuthContext,
-    tenant_id: u64,
-    collection: &'a str,
-    emitter: &'a dyn AuditEmitter,
-    crs: &'a nodedb_crs::CrsContext<'a>,
+/// Reason a single compiled write policy rejected a document.
+struct WriteDenial<'a> {
+    policy_name: &'a str,
+    unresolved: bool,
 }
 
-fn check_compiled_write(check: CompiledWriteCheck<'_>) -> crate::Result<()> {
-    let CompiledWriteCheck {
-        policy,
-        compiled,
-        document,
-        auth,
-        tenant_id,
-        collection,
-        emitter,
-        crs,
-    } = check;
-    let filters = match substitute_to_scan_filters(compiled, auth) {
-        Some(f) => f,
-        None => {
-            info!(
-                policy = %policy.name,
-                username = %auth.username,
-                %collection,
-                "RLS write policy: unresolved $auth reference → denied"
-            );
-            emitter.emit(
-                AuditEvent::RlsRejected,
-                &auth.username,
-                &format!(
-                    "RLS policy '{}' on '{}': unresolved session variable",
-                    policy.name, collection
-                ),
-                AuditEmitContext::new(
-                    Some(crate::types::TenantId::new(tenant_id)),
-                    &auth.id,
-                    &auth.username,
-                ),
-            );
-            return Err(crate::Error::RejectedAuthz {
-                tenant_id: crate::types::TenantId::new(tenant_id),
-                resource: format!(
-                    "RLS policy '{}' on '{}': unresolved session variable",
-                    policy.name, collection
-                ),
-            });
-        }
+fn evaluate_compiled_write<'a>(
+    policy: &'a RlsPolicy,
+    compiled: &RlsPredicate,
+    doc_mp: &[u8],
+    auth: &AuthContext,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Option<WriteDenial<'a>>> {
+    let Some(filters) = substitute_to_scan_filters(compiled, auth) else {
+        return Ok(Some(WriteDenial {
+            policy_name: &policy.name,
+            unresolved: true,
+        }));
     };
-
-    let doc_mp = nodedb_types::json_to_msgpack_or_empty(document);
-    if !crate::bridge::scan_filter::ScanFilter::all_match_binary(&filters, &doc_mp, crs)? {
-        info!(
-            policy = %policy.name,
-            username = %auth.username,
-            %collection,
-            "RLS write policy rejected (compiled)"
-        );
-        emitter.emit(
-            AuditEvent::RlsRejected,
-            &auth.username,
-            &format!(
-                "RLS policy '{}' on collection '{}' rejected write",
-                policy.name, collection
-            ),
-            AuditEmitContext::new(
-                Some(crate::types::TenantId::new(tenant_id)),
-                &auth.id,
-                &auth.username,
-            ),
-        );
-        return Err(crate::Error::RejectedAuthz {
-            tenant_id: crate::types::TenantId::new(tenant_id),
-            resource: format!(
-                "RLS policy '{}' on collection '{}'",
-                policy.name, collection
-            ),
-        });
+    if !crate::bridge::scan_filter::ScanFilter::all_match_binary(&filters, doc_mp, crs)? {
+        return Ok(Some(WriteDenial {
+            policy_name: &policy.name,
+            unresolved: false,
+        }));
     }
-    Ok(())
+    Ok(None)
+}
+
+fn emit_write_denial(
+    denial: WriteDenial<'_>,
+    auth: &AuthContext,
+    tenant_id: u64,
+    collection: &str,
+    emitter: &dyn AuditEmitter,
+) -> crate::Error {
+    let (log_msg, audit_msg, resource) = if denial.unresolved {
+        (
+            "RLS write policy: unresolved $auth reference → denied",
+            format!(
+                "RLS policy '{}' on '{}': unresolved session variable",
+                denial.policy_name, collection
+            ),
+            format!(
+                "RLS policy '{}' on '{}': unresolved session variable",
+                denial.policy_name, collection
+            ),
+        )
+    } else {
+        (
+            "RLS write policy rejected (compiled)",
+            format!(
+                "RLS policy '{}' on collection '{}' rejected write",
+                denial.policy_name, collection
+            ),
+            format!(
+                "RLS policy '{}' on collection '{}'",
+                denial.policy_name, collection
+            ),
+        )
+    };
+    info!(
+        policy = %denial.policy_name,
+        username = %auth.username,
+        %collection,
+        "{log_msg}"
+    );
+    emitter.emit(
+        AuditEvent::RlsRejected,
+        &auth.username,
+        &audit_msg,
+        AuditEmitContext::new(
+            Some(crate::types::TenantId::new(tenant_id)),
+            &auth.id,
+            &auth.username,
+        ),
+    );
+    crate::Error::RejectedAuthz {
+        tenant_id: crate::types::TenantId::new(tenant_id),
+        resource,
+    }
 }
 
 #[cfg(test)]
