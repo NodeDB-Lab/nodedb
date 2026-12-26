@@ -148,9 +148,17 @@ impl DeltaPackager {
             WriteOp::Heartbeat | WriteOp::Publish => return false,
         };
 
+        // Two tenants or databases can hold one collection name. A ledger
+        // that still holds the bare-name counter seeds the new one.
+        let counter = format!(
+            "{}:{}:{}",
+            event.database_id.as_u64(),
+            event.tenant_id.as_u64(),
+            event.collection
+        );
         let sequence = match ledger {
-            None => self.sequences.next(&event.collection),
-            Some(ledger) => match ledger.claim(key, &event.collection) {
+            None => self.sequences.next(&counter),
+            Some(ledger) => match ledger.claim(key, &counter, &event.collection) {
                 Ok(Some(sequence)) => sequence,
                 // Packaged before a restart: the delta already went out.
                 Ok(None) => return false,

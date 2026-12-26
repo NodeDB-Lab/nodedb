@@ -52,10 +52,16 @@ impl CrdtLedger {
 
     /// Claim the next sequence of `collection`. With a `key`, the claim is
     /// made only when the key was never packaged, and `None` means it was.
+    ///
+    /// A `collection` with no sequence yet continues from the sequence of
+    /// `seed`. A Lite device drops a row push at or below the highest
+    /// sequence it applied, so a counter that moves to a new name must not
+    /// start below the one it replaces.
     pub fn claim(
         &self,
         key: Option<&SinkEventKey>,
         collection: &str,
+        seed: &str,
     ) -> crate::Result<Option<u64>> {
         let txn = self.db.begin_write().map_err(storage)?;
         let sequence = {
@@ -70,11 +76,14 @@ impl CrdtLedger {
                     .map_err(storage)?;
             }
             let mut sequences = txn.open_table(SEQUENCES).map_err(storage)?;
-            let next = sequences
-                .get(collection)
-                .map_err(storage)?
-                .map_or(0, |guard| guard.value())
-                .saturating_add(1);
+            let last = match sequences.get(collection).map_err(storage)? {
+                Some(guard) => guard.value(),
+                None => sequences
+                    .get(seed)
+                    .map_err(storage)?
+                    .map_or(0, |guard| guard.value()),
+            };
+            let next = last.saturating_add(1);
             sequences.insert(collection, next).map_err(storage)?;
             next
         };
