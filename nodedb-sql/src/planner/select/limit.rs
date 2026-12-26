@@ -81,9 +81,7 @@ pub(in crate::planner::select) fn apply_limit(
             SqlPlan::SparseSearch {
                 top_k: ref mut k, ..
             } => {
-                if let Some(fk) = fetch_k {
-                    *k = fk;
-                }
+                *k = fetch_k;
             }
             _ => {}
         }
@@ -219,10 +217,10 @@ pub(in crate::planner::select) fn apply_limit(
             top_k: ref mut k, ..
         } => {
             // `SparseSearch` returns the highest-scoring `top_k` documents, so
-            // the query's `LIMIT N` is the top-k bound. Without this the plan
-            // carries the trigger's fallback default instead of the user's N.
+            // the query's `LIMIT N` is the top-k bound. Without one it stays
+            // `None` (unbounded, constrained by response memory budget).
             if let Some(lv) = limit_val {
-                *k = lv;
+                *k = Some(lv);
             }
         }
         ref other => {
@@ -398,7 +396,7 @@ mod tests {
             collection: "docs".into(),
             field: "terms".into(),
             query_entries: vec![(1, 1.0)],
-            top_k: 2,
+            top_k: Some(2),
             filters: vec![],
             projection: vec![],
             temporal: TemporalScope::default(),
@@ -413,7 +411,10 @@ mod tests {
             } => {
                 assert_eq!(limit, Some(2));
                 assert_eq!(offset, 3);
-                assert!(matches!(*input, SqlPlan::SparseSearch { top_k: 5, .. }));
+                assert!(matches!(
+                    *input,
+                    SqlPlan::SparseSearch { top_k: Some(5), .. }
+                ));
             }
             other => panic!("expected SqlPlan::Subquery, got {other:?}"),
         }

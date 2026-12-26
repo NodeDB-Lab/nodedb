@@ -17,7 +17,7 @@ use super::super::helpers::{
 use super::super::text_call::{resolve_score_call, resolve_table_column};
 use super::aliases::function_call_name;
 use super::hybrid::{no_args_rrf_score_error, plan_hybrid_from_sort};
-use super::text_score::{ScanSort, attach_scores};
+use super::text_score::{ScanSort, attach_scores, refuse_scan_clauses};
 use super::vector_join::extract_vector_join_target;
 use crate::error::{Result, SqlError};
 use crate::functions::registry::{FunctionRegistry, SearchTrigger};
@@ -246,6 +246,10 @@ pub(super) fn try_extract_sort_search(
             {
                 return Ok(None);
             }
+            refuse_scan_clauses(plan, &format!("{display_name}()"))?;
+            if let SqlPlan::Join { left, .. } = plan {
+                refuse_scan_clauses(left, &format!("{display_name}()"))?;
+            }
             let vector = extract_float_array(query_arg)?;
             let ann_options = parse_ann_options(raw_func_args)?;
             let fetch_k = scan_limit.map(|k| {
@@ -303,7 +307,8 @@ pub(super) fn try_extract_sort_search(
                 })?
                 .entries()
                 .to_vec();
-            let fetch_k = scan_limit.map_or(10, |k| {
+            refuse_scan_clauses(plan, "sparse_score()")?;
+            let fetch_k = scan_limit.map(|k| {
                 if k == 0 {
                     0
                 } else {
