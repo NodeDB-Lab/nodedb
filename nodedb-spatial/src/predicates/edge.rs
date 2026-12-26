@@ -91,6 +91,12 @@ pub fn point_on_segment(pt: [f64; 2], seg_a: [f64; 2], seg_b: [f64; 2]) -> bool 
         && pt[1] <= seg_a[1].max(seg_b[1]) + 1e-10
 }
 
+/// Whether a point lies on a segment of an open polyline.
+pub fn point_on_line(pt: [f64; 2], line: &[[f64; 2]]) -> bool {
+    line.windows(2)
+        .any(|segment| point_on_segment(pt, segment[0], segment[1]))
+}
+
 /// Whether a point lies on any edge of a polygon ring.
 pub fn point_on_ring_boundary(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
     if ring.len() < 2 {
@@ -236,6 +242,15 @@ mod tests {
     #[test]
     fn point_off_segment() {
         assert!(!point_on_segment([5.0, 6.0], [0.0, 0.0], [10.0, 10.0]));
+    }
+
+    #[test]
+    fn an_open_line_has_no_closing_edge() {
+        let line = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+        assert!(point_on_line([5.0, 0.0], &line));
+        assert!(point_on_line([10.0, 10.0], &line));
+        assert!(!point_on_line([5.0, 5.0], &line));
+        assert!(point_on_ring_boundary([5.0, 5.0], &line));
     }
 
     #[test]
