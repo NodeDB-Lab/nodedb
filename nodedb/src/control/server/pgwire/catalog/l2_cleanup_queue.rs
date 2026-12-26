@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use nodedb_types::Value;
 
-use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::tables::collections::encode_row;
@@ -23,7 +23,8 @@ pub fn l2_cleanup_queue(
             detail: e.to_string(),
         })?;
 
-    let is_admin = identity.is_superuser || identity.has_role(&Role::TenantAdmin);
+    // A tenant admin administers one tenant, so only a superuser sees all.
+    let is_admin = identity.is_superuser;
     let caller_tenant = identity.tenant_id.as_u64();
 
     let mut rows = Vec::new();
