@@ -214,7 +214,11 @@ fn load_from_paths(paths: &TlsPaths, tls_dir: &Path) -> crate::Result<TlsCredent
     let cluster_secret = read_cluster_secret(&secret_path)?;
     let additional_ca_certs = load_extra_cas(tls_dir)?;
     let spki_pin =
-        nodedb_cluster::transport::spki_pin_from_cert_der(cert.as_ref()).unwrap_or([0u8; 32]);
+        nodedb_cluster::transport::spki_pin_from_cert_der(cert.as_ref()).map_err(|e| {
+            crate::Error::Config {
+                detail: format!("node certificate has no valid SPKI for pinning: {e}"),
+            }
+        })?;
     Ok(TlsCredentials {
         cert,
         key,
@@ -234,7 +238,11 @@ fn load_from_data_dir(tls_dir: &Path) -> crate::Result<TlsCredentials> {
     let cluster_secret = read_cluster_secret(&tls_dir.join(CLUSTER_SECRET_FILE))?;
     let additional_ca_certs = load_extra_cas(tls_dir)?;
     let spki_pin =
-        nodedb_cluster::transport::spki_pin_from_cert_der(cert.as_ref()).unwrap_or([0u8; 32]);
+        nodedb_cluster::transport::spki_pin_from_cert_der(cert.as_ref()).map_err(|e| {
+            crate::Error::Config {
+                detail: format!("node certificate has no valid SPKI for pinning: {e}"),
+            }
+        })?;
     let bootstrap_peer_spki_path = tls_dir.join(BOOTSTRAP_PEER_SPKI_FILE);
     let bootstrap_peer_spki = if bootstrap_peer_spki_path.exists() {
         Some(read_cluster_secret(&bootstrap_peer_spki_path)?)
@@ -365,11 +373,8 @@ fn read_cluster_secret(path: &Path) -> crate::Result<[u8; CLUSTER_SECRET_LEN]> {
 }
 
 fn write_cluster_secret(path: &Path, secret: &[u8; CLUSTER_SECRET_LEN]) -> crate::Result<()> {
-    fs::write(path, secret).map_err(|e| crate::Error::Config {
+    super::pem_io::replace_file(path, secret).map_err(|e| crate::Error::Config {
         detail: format!("write cluster secret {}: {e}", path.display()),
-    })?;
-    super::pem_io::set_private_key_perms(path).map_err(|e| crate::Error::Config {
-        detail: format!("chmod 0600 {}: {e}", path.display()),
     })
 }
 

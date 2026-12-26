@@ -49,14 +49,11 @@ impl AuthConfig {
                 detail: format!("failed to create data dir {parent:?}: {e}"),
             })?;
         }
-        std::fs::write(&pw_path, &generated).map_err(|e| crate::Error::Config {
-            detail: format!("failed to persist superuser password to {pw_path:?}: {e}"),
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&pw_path, std::fs::Permissions::from_mode(0o600));
-        }
+        crate::control::cluster::pem_io::replace_file(&pw_path, generated.as_bytes()).map_err(
+            |e| crate::Error::Config {
+                detail: format!("failed to persist superuser password to {pw_path:?}: {e}"),
+            },
+        )?;
 
         eprintln!();
         eprintln!("  ╔══════════════════════════════════════════════════════════════╗");

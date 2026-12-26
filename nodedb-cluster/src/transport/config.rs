@@ -270,6 +270,7 @@ pub fn make_raft_client_config_mtls(
         Arc::new(root_store),
         Arc::new(provider),
     )
+    .with_crls(creds.crls.iter().cloned())
     .build()
     .map_err(|e| ClusterError::Transport {
         detail: format!("build server verifier: {e}"),
@@ -368,7 +369,9 @@ pub fn issue_leaf_for_sans(
     let mut cluster_secret = [0u8; 32];
     rand::rng().fill_bytes(&mut cluster_secret);
     let spki_pin = crate::transport::peer_identity_verifier::spki_pin_from_cert_der(cert.as_ref())
-        .unwrap_or([0u8; 32]);
+        .map_err(|e| ClusterError::Transport {
+            detail: format!("issued node certificate has no valid SPKI for pinning: {e}"),
+        })?;
     Ok(TlsCredentials {
         cert,
         key,
