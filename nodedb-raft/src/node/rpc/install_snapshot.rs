@@ -7,6 +7,7 @@ use tracing::info;
 use crate::error::Result;
 use crate::message::{InstallSnapshotRequest, InstallSnapshotResponse};
 use crate::node::core::RaftNode;
+use crate::state::NodeRole;
 use crate::storage::LogStorage;
 
 impl<S: LogStorage> RaftNode<S> {
@@ -29,7 +30,10 @@ impl<S: LogStorage> RaftNode<S> {
             });
         }
 
-        if req.term > self.hard_state.current_term {
+        if req.term > self.hard_state.current_term
+            || self.role == NodeRole::Candidate
+            || (self.role == NodeRole::Leader && req.leader_id != self.config.node_id)
+        {
             self.become_follower(req.term);
         }
 
@@ -318,5 +322,43 @@ mod tests {
             committed_indices(&mut node),
             (leader_snapshot + 1..=tip).collect::<Vec<u64>>()
         );
+    }
+
+    #[test]
+    fn candidate_steps_down_on_same_term_install_snapshot() {
+        let mut node = RaftNode::new(test_config(2, vec![1, 3, 4]), MemStorage::new());
+        node.start_election();
+        assert_eq!(node.role(), NodeRole::Candidate);
+        let term = node.current_term();
+        node.handle_request_vote_response(
+            3,
+            &crate::message::RequestVoteResponse {
+                term,
+                vote_granted: true,
+            },
+        );
+        assert_eq!(node.role(), NodeRole::Candidate);
+        assert!(!node.votes_received.is_empty());
+
+        let resp = node
+            .handle_install_snapshot(&InstallSnapshotRequest {
+                term,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: term,
+                offset: 0,
+                data: Vec::new(),
+                done: true,
+                total_size: 0,
+                voters: Vec::new(),
+                learners: Vec::new(),
+                group_id: 1,
+            })
+            .expect("install succeeds");
+
+        assert_eq!(resp.term, term);
+        assert_eq!(node.role(), NodeRole::Follower);
+        assert_eq!(node.leader_id(), 1);
+        assert!(node.votes_received.is_empty());
     }
 }

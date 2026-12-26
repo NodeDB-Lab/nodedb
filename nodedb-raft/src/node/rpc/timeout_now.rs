@@ -28,6 +28,7 @@ impl<S: LogStorage> RaftNode<S> {
     pub fn handle_timeout_now(&mut self, req: &TimeoutNowRequest) {
         if self.role == NodeRole::Follower
             && req.term == self.hard_state.current_term
+            && self.leader_id != 0
             && req.leader_id == self.leader_id
         {
             self.start_election();
@@ -216,6 +217,20 @@ mod tests {
         });
         assert_eq!(l.role(), NodeRole::Leader);
         assert_eq!(l.current_term(), term);
+
+        // Follower with no known leader (leader_id == 0) ignores leader_id: 0.
+        let mut f = RaftNode::new(cfg(2, vec![1, 3], vec![]), MemStorage::new());
+        f.become_follower(1);
+        assert_eq!(f.leader_id(), 0);
+        let _ = f.take_ready();
+        f.handle_timeout_now(&TimeoutNowRequest {
+            term: 1,
+            leader_id: 0,
+            group_id: 1,
+        });
+        assert_eq!(f.role(), NodeRole::Follower);
+        assert_eq!(f.current_term(), 1);
+        assert!(f.take_ready().vote_requests.is_empty());
     }
 
     // t4: deadline abort clears the transfer on tick and unblocks proposals.

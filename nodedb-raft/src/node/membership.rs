@@ -188,6 +188,8 @@ impl<S: LogStorage> RaftNode<S> {
         if !self.config.peers.contains(&peer) {
             self.config.peers.push(peer);
         }
+        // The next lease anchor needs a quorum of the new voter set.
+        self.lease.clear_anchor();
 
         info!(
             node = self.config.node_id,

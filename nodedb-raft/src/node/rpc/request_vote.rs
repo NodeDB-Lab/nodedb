@@ -75,7 +75,7 @@ impl<S: LogStorage> RaftNode<S> {
         }
 
         let voted_for = self.hard_state.voted_for;
-        let can_vote = voted_for == 0 || voted_for == req.candidate_id;
+        let can_vote = req.candidate_id != 0 && (voted_for == 0 || voted_for == req.candidate_id);
 
         let log_ok = req.last_log_term > self.log.last_term()
             || (req.last_log_term == self.log.last_term()
@@ -277,5 +277,37 @@ mod tests {
         obs.tick();
         assert_eq!(obs.role(), NodeRole::Observer);
         assert_eq!(obs.current_term(), 0);
+    }
+
+    #[test]
+    fn candidate_id_zero_is_never_granted_a_vote() {
+        let mut node = RaftNode::new(test_config(1, vec![2, 3]), MemStorage::new());
+        let resp0 = node.handle_request_vote_at(
+            &RequestVoteRequest {
+                term: 1,
+                candidate_id: 0,
+                last_log_index: 0,
+                last_log_term: 0,
+                group_id: 1,
+                transfer: true,
+            },
+            Instant::now(),
+        );
+        assert!(!resp0.vote_granted);
+        assert_eq!(node.hard_state.voted_for, 0);
+
+        let resp2 = node.handle_request_vote_at(
+            &RequestVoteRequest {
+                term: 1,
+                candidate_id: 2,
+                last_log_index: 0,
+                last_log_term: 0,
+                group_id: 1,
+                transfer: true,
+            },
+            Instant::now(),
+        );
+        assert!(resp2.vote_granted);
+        assert_eq!(node.hard_state.voted_for, 2);
     }
 }
