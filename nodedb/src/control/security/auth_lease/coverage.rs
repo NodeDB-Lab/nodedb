@@ -111,14 +111,42 @@ pub async fn confirmed_coverage(
     if caught_up {
         coverage.extend(raw.event_backed);
     } else {
-        coverage.extend(
-            previous
-                .iter()
-                .filter(|report| report.group_id != METADATA_GROUP_ID)
-                .copied(),
-        );
+        coverage.extend(fallback_event_coverage(previous, &raw.event_backed));
     }
     Ok(coverage)
+}
+
+/// Event-backed coverage when the permission step did not catch up within `wait`.
+///
+/// Every currently hosted group (`raw.through < u64::MAX`) is capped at `raw`'s
+/// index; a stale `u64::MAX` (from when the group was unhosted) or a newly hosted
+/// group absent from `previous` becomes `0` so it never reports unconfirmed writes
+/// as covered.
+fn fallback_event_coverage(
+    previous: &[GroupCoverage],
+    raw_event_backed: &[GroupCoverage],
+) -> Vec<GroupCoverage> {
+    raw_event_backed
+        .iter()
+        .map(|raw| {
+            let through = if raw.through == u64::MAX {
+                u64::MAX
+            } else {
+                match previous
+                    .iter()
+                    .find(|report| report.group_id == raw.group_id)
+                    .map(|report| report.through)
+                {
+                    Some(prev) if prev < u64::MAX => prev.min(raw.through),
+                    Some(_) | None => 0,
+                }
+            };
+            GroupCoverage {
+                group_id: raw.group_id,
+                through,
+            }
+        })
+        .collect()
 }
 
 /// Whether the permission cache reflects every event the cores emitted
@@ -156,3 +184,7 @@ pub(crate) async fn permission_step_reaches_now(
         let _ = tokio::time::timeout(until - now, notified).await;
     }
 }
+
+#[cfg(test)]
+#[path = "coverage_tests.rs"]
+mod tests;
