@@ -104,6 +104,9 @@ pub enum JoinStrategy {
 /// Uses consistent hashing: `partition = hash(key) % num_nodes`.
 /// The target node is selected from the routing table's active leaders.
 pub fn partition_for_key(key: &str, num_partitions: usize) -> u32 {
+    if num_partitions == 0 {
+        return 0;
+    }
     (crate::routing::fnv1a_hash(key) % num_partitions as u64) as u32
 }
 
@@ -212,5 +215,10 @@ mod tests {
             DEFAULT_BROADCAST_THRESHOLD_BYTES,
         );
         assert_eq!(strategy, JoinStrategy::Shuffle);
+    }
+
+    #[test]
+    fn partition_for_key_zero_partitions_returns_zero() {
+        assert_eq!(partition_for_key("user-1", 0), 0);
     }
 }
