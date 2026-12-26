@@ -36,6 +36,7 @@ use std::time::Duration;
 use nodedb_types::{DatabaseId, Hlc, TenantId};
 use tracing::{debug, warn};
 
+use crate::control::mirror::source::cut_loop::metadata_term;
 use crate::control::security::catalog::{
     ReadOnlySystemCatalog, StoredCollection, StoredIndexRecord, SystemCatalog,
 };
@@ -45,16 +46,32 @@ use crate::control::state::SharedState;
 /// databases is two collections.
 pub type DeliveredKey = (DatabaseId, TenantId, String);
 
-/// What one leader's reconcile loop delivered, kept across its passes and
-/// never in `SharedState`. A new leader starts empty and delivers
-/// everything once.
+/// What the reconcile loop delivered in one leadership term, kept across its
+/// passes and never in `SharedState`. A new term starts empty and delivers
+/// everything once, on the same node too.
 #[derive(Debug, Default)]
 pub struct ReconcileDelivered {
+    /// The metadata-group term the maps below were filled in.
+    term: u64,
     /// The highest `constraint_version` Raft accepted per collection.
     pub constraints: HashMap<DeliveredKey, u64>,
     /// The `(incarnation, descriptor_version)` whose document index steps
     /// Raft accepted per collection.
     pub doc_indexes: HashMap<DeliveredKey, (Hlc, u64)>,
+}
+
+impl ReconcileDelivered {
+    /// Forget what another term delivered. Leadership can leave this node and
+    /// return between two passes, and another leader's changes make the maps
+    /// stale.
+    fn enter_term(&mut self, term: u64) {
+        if self.term != term {
+            *self = Self {
+                term,
+                ..Self::default()
+            };
+        }
+    }
 }
 
 /// The proposals one reconcile pass had Raft accept.
@@ -136,9 +153,10 @@ pub async fn reconcile_once(
     // Only one node reconciles — every replica installing would duplicate
     // proposals onto the data log for no gain. That node is the metadata
     // leader; a one-node cluster leads its own metadata group.
-    if !shared.is_singleton_worker() {
+    let Some(term) = metadata_term(shared) else {
         return pass;
-    }
+    };
+    delivered.enter_term(term);
     let catalog = shared.credentials.catalog().clone();
     // Read every owned database's collections off the reactor.
     let loaded = match tokio::task::spawn_blocking(move || load_collections(&catalog)).await {
@@ -374,3 +392,7 @@ pub(crate) fn load_collections<S: CollectionSource + ?Sized>(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "constraint_reconcile_tests.rs"]
+mod tests;
