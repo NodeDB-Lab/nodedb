@@ -21,8 +21,8 @@ use crate::expr::EvalError;
 pub(super) fn eval(canonical: &'static str, args: &[Value], ctx: &CrsContext<'_>) -> GeoEval {
     let result = match canonical {
         "st_buffer" => buffer(canonical, args, ctx),
-        "st_envelope" => in_space(canonical, args, ctx, |g, space| {
-            Ok(nodedb_spatial::st_envelope_in(g, space))
+        "st_envelope" => in_space(canonical, args, ctx, |g, _| {
+            Ok(nodedb_spatial::st_envelope(g))
         }),
         "st_centroid" => centroid(canonical, args, ctx),
         "st_union" => binary(canonical, args, ctx, nodedb_spatial::ops::union),
