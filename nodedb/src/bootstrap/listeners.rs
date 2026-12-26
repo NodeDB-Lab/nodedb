@@ -15,6 +15,7 @@ use crate::control::server::listener::Listener;
 use crate::control::server::pgwire::listener::PgListener;
 use crate::control::server::reserved_socket::ReservedSocket;
 use crate::control::server::resp::RespListener;
+use crate::control::server::tls_reload::TlsAcceptorWatch;
 use crate::control::shutdown::ShutdownBus;
 use crate::control::startup::{ReadyGate, StartupGate};
 use crate::control::state::SharedState;
@@ -53,7 +54,7 @@ pub async fn spawn_protocol_listeners(
     shared: Arc<SharedState>,
     config: &ServerConfig,
     infra: ListenerInfra,
-    base_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    tls_watch: Option<TlsAcceptorWatch>,
     cluster_handle: &ClusterHandle,
 ) {
     let ProtocolListeners {
@@ -67,8 +68,8 @@ pub async fn spawn_protocol_listeners(
         startup_gate,
         shutdown_bus,
     } = infra;
-    let tls_for = |enabled: bool| -> Option<tokio_rustls::TlsAcceptor> {
-        if enabled { base_acceptor.clone() } else { None }
+    let tls_watch_for = |enabled: bool| -> Option<TlsAcceptorWatch> {
+        if enabled { tls_watch.clone() } else { None }
     };
     let tls_flags = config.server.tls.as_ref();
     let pgwire_tls_enabled = tls_flags.is_some_and(|t| t.pgwire);
@@ -79,7 +80,10 @@ pub async fn spawn_protocol_listeners(
     let auth_mode = config.auth.mode.clone();
     let shared_pg = Arc::clone(&shared);
     let conn_sem_pg = Arc::clone(&conn_semaphore);
-    let pgwire_tls = tls_for(pgwire_tls_enabled);
+    let pg_listener = match tls_watch_for(pgwire_tls_enabled) {
+        Some(watch) => pg_listener.with_tls_watch(watch),
+        None => pg_listener,
+    };
     let startup_gate_pg = Arc::clone(&startup_gate);
     let bus_pg = shutdown_bus.clone();
     tokio::spawn(async move {
@@ -87,7 +91,7 @@ pub async fn spawn_protocol_listeners(
             .run(
                 shared_pg,
                 auth_mode,
-                pgwire_tls,
+                None,
                 conn_sem_pg,
                 startup_gate_pg,
                 bus_pg,
@@ -103,7 +107,10 @@ pub async fn spawn_protocol_listeners(
         let shared_ilp = Arc::clone(&shared);
         let ilp_auth_mode = config.auth.mode.clone();
         let conn_sem_ilp = Arc::clone(&conn_semaphore);
-        let ilp_tls = tls_for(ilp_tls_enabled);
+        let ilp = match tls_watch_for(ilp_tls_enabled) {
+            Some(watch) => ilp.with_tls_watch(watch),
+            None => ilp,
+        };
         let startup_gate_ilp = Arc::clone(&startup_gate);
         let bus_ilp = shutdown_bus.clone();
         tokio::spawn(async move {
@@ -112,7 +119,7 @@ pub async fn spawn_protocol_listeners(
                     shared_ilp,
                     ilp_auth_mode,
                     conn_sem_ilp,
-                    ilp_tls,
+                    None,
                     startup_gate_ilp,
                     bus_ilp,
                 )
@@ -127,7 +134,10 @@ pub async fn spawn_protocol_listeners(
     if let Some(resp) = resp_listener {
         let shared_resp = Arc::clone(&shared);
         let conn_sem_resp = Arc::clone(&conn_semaphore);
-        let resp_tls = tls_for(resp_tls_enabled);
+        let resp = match tls_watch_for(resp_tls_enabled) {
+            Some(watch) => resp.with_tls_watch(watch),
+            None => resp,
+        };
         let startup_gate_resp = Arc::clone(&startup_gate);
         let bus_resp = shutdown_bus.clone();
         tokio::spawn(async move {
@@ -135,7 +145,7 @@ pub async fn spawn_protocol_listeners(
                 .run(
                     shared_resp,
                     conn_sem_resp,
-                    resp_tls,
+                    None,
                     startup_gate_resp,
                     bus_resp,
                 )
@@ -184,16 +194,19 @@ pub fn spawn_http_listener(
     http_listener: TcpListener,
     shared: Arc<SharedState>,
     config: &ServerConfig,
+    tls_watch: Option<TlsAcceptorWatch>,
     shutdown_bus: ShutdownBus,
 ) {
     let http_auth_mode = config.auth.mode.clone();
     let http_tls = config.server.tls.as_ref().filter(|tls| tls.http).cloned();
+    let tls_watch = tls_watch.filter(|_| http_tls.is_some());
     tokio::spawn(async move {
-        if let Err(e) = crate::control::server::http::server::run(
+        if let Err(e) = crate::control::server::http::server::run_with_tls_watch(
             http_listener,
             shared,
             http_auth_mode,
             http_tls.as_ref(),
+            tls_watch,
             shutdown_bus,
         )
         .await

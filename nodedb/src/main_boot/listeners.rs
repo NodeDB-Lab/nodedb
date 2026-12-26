@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use nodedb::ServerConfig;
 use nodedb::bootstrap;
-use nodedb::bootstrap::tls::build_tls_acceptor;
 use nodedb::control::cluster::ClusterHandle;
+use nodedb::control::server::tls_reload::{TlsAcceptorWatch, start_tls_reloader};
 use nodedb::control::shutdown::ShutdownBus;
 use nodedb::control::state::SharedState;
 
@@ -22,7 +22,9 @@ pub(crate) struct ListenerSetup {
     /// Every protocol socket. HTTP listens at once. The client protocols
     /// listen only once the node is ready.
     pub(crate) bound: bootstrap::listeners::BoundListeners,
-    pub(crate) base_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    pub(crate) tls_watch: Option<TlsAcceptorWatch>,
+    pub(crate) _tls_tx:
+        Option<tokio::sync::watch::Sender<Option<Arc<tokio_rustls::rustls::ServerConfig>>>>,
     pub(crate) native_tls_enabled: bool,
 }
 
@@ -66,25 +68,20 @@ pub(crate) async fn setup(
         cluster_handle,
     );
 
-    // Build shared TLS acceptor if configured. Per-protocol flags control
-    // which listeners actually use it — `tls_for(flag)` returns None when
-    // the flag is false, disabling TLS on that protocol.
-    let base_acceptor: Option<tokio_rustls::TlsAcceptor> = match &config.server.tls {
+    // Build shared TLS watch if configured. Per-protocol flags control which
+    // listeners attach it; each listener reads the current `Arc<ServerConfig>`
+    // from the watch channel on every accepted connection.
+    let (tls_watch, _tls_tx) = match &config.server.tls {
         Some(tls) => {
             let check_interval = Duration::from_secs(tls.cert_reload_interval_secs.unwrap_or(3600));
-            let (_tls_rx, _tls_tx) = nodedb::control::server::tls_reload::start_tls_reloader(
-                tls,
-                check_interval,
-                Arc::clone(shared),
-            )?;
-            let acceptor: tokio_rustls::TlsAcceptor = build_tls_acceptor(tls)?;
+            let (tls_rx, tls_tx) = start_tls_reloader(tls, check_interval, Arc::clone(shared))?;
             tracing::info!(
                 reload_interval_secs = check_interval.as_secs(),
                 "TLS enabled with hot rotation"
             );
-            Some(acceptor)
+            (Some(tls_rx), Some(tls_tx))
         }
-        None => None,
+        None => (None, None),
     };
 
     let tls_flags = config.server.tls.as_ref();
@@ -94,7 +91,8 @@ pub(crate) async fn setup(
         conn_semaphore,
         admission_registry,
         bound,
-        base_acceptor,
+        tls_watch,
+        _tls_tx,
         native_tls_enabled,
     })
 }
