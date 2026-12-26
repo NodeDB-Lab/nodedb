@@ -185,3 +185,19 @@ fn lockout_ip_roundtrip() {
         );
     }
 }
+
+#[test]
+fn a_failure_after_the_window_ends_locks_again() {
+    let mut store = CredentialStore::new().unwrap();
+    store.set_lockout_policy(2, 300, 0);
+    store.record_login_failure("dana", None, NOOP);
+    store.record_login_failure("dana", None, NOOP);
+    write_lock(&store.login_attempts)
+        .get_mut("dana")
+        .expect("tracked")
+        .locked_until = Some(Instant::now());
+    assert!(store.check_lockout("dana").is_ok());
+
+    store.record_login_failure("dana", None, NOOP);
+    assert!(store.check_lockout("dana").is_err());
+}

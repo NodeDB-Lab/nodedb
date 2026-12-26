@@ -243,7 +243,8 @@ pub async fn alter_user(
                     "PASSWORD EXPIRES IN requires a positive day count",
                 ));
             }
-            let expires_at = crate::control::security::time::now_secs() + (*days as u64) * 86400;
+            let expires_at = crate::control::security::time::now_secs()
+                .saturating_add((*days as u64).saturating_mul(86400));
             let target = resolve_admin_target(state, identity, username, "set password expiry")?;
             propose_alter(state, identity, &target, |base| {
                 Ok(state
