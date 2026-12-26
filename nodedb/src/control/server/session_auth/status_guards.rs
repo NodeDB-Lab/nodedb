@@ -41,7 +41,8 @@ pub fn check_account_status_for_operation(
         AuthStatus::Suspended
         | AuthStatus::Banned
         | AuthStatus::PendingVerification
-        | AuthStatus::PendingDeletion => Err(deny_account_status(
+        | AuthStatus::PendingDeletion
+        | AuthStatus::Deactivated => Err(deny_account_status(
             state,
             identity,
             peer_addr,

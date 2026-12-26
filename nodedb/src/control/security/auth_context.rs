@@ -43,6 +43,9 @@ pub enum AuthStatus {
     PendingVerification,
     /// Account scheduled for deletion — all requests denied.
     PendingDeletion,
+    /// Deactivated by an administrator — all requests denied. A purge can
+    /// remove the record.
+    Deactivated,
 }
 
 impl AuthStatus {
@@ -60,7 +63,11 @@ impl AuthStatus {
     pub fn is_blocked(self) -> bool {
         matches!(
             self,
-            Self::Suspended | Self::Banned | Self::PendingVerification | Self::PendingDeletion
+            Self::Suspended
+                | Self::Banned
+                | Self::PendingVerification
+                | Self::PendingDeletion
+                | Self::Deactivated
         )
     }
 
@@ -87,8 +94,9 @@ impl AuthStatus {
             Self::Restricted => 2,
             Self::PendingVerification => 3,
             Self::Suspended => 4,
-            Self::PendingDeletion => 5,
-            Self::Banned => 6,
+            Self::Deactivated => 5,
+            Self::PendingDeletion => 6,
+            Self::Banned => 7,
         };
         if severity(other) > severity(self) {
             other
@@ -108,6 +116,7 @@ impl std::fmt::Display for AuthStatus {
             Self::ReadOnly => write!(f, "read_only"),
             Self::PendingVerification => write!(f, "pending_verification"),
             Self::PendingDeletion => write!(f, "pending_deletion"),
+            Self::Deactivated => write!(f, "deactivated"),
         }
     }
 }
@@ -124,6 +133,7 @@ impl std::str::FromStr for AuthStatus {
             "read_only" | "readonly" => Ok(Self::ReadOnly),
             "pending_verification" => Ok(Self::PendingVerification),
             "pending_deletion" => Ok(Self::PendingDeletion),
+            "deactivated" => Ok(Self::Deactivated),
             other => Err(format!("unknown auth status: '{other}'")),
         }
     }
@@ -430,6 +440,10 @@ impl AuthContext {
             AuthStatus::PendingDeletion => Err(crate::Error::RejectedAuthz {
                 tenant_id: self.tenant_id,
                 resource: "account pending deletion".into(),
+            }),
+            AuthStatus::Deactivated => Err(crate::Error::RejectedAuthz {
+                tenant_id: self.tenant_id,
+                resource: "account deactivated".into(),
             }),
         }
     }

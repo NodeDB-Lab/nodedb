@@ -212,10 +212,13 @@ fn sync_claims(store: &AuthUserStore, user_id: &str, claims: &JwtClaims) -> crat
             user.email = email.to_string();
         }
 
-        // Update status from claim if present (fail closed on unknown/non-string).
+        // Sync status from claim only when it tightens the stored status (fail
+        // closed on unknown/non-string). A token claim must never weaken an
+        // operator-imposed restriction such as `read_only` or `restricted`.
         if let Some(s) = status_from_claims(claims) {
-            user.status = s;
-            user.is_active = s.is_active_for_session();
+            let tightened = user.status.most_restrictive(s);
+            user.status = tightened;
+            user.is_active = tightened.is_active_for_session();
         }
 
         user.synced_claims = new_claims;

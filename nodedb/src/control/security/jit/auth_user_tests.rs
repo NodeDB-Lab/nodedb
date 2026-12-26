@@ -40,7 +40,7 @@ fn deactivate_blocks_user() {
 
     store.deactivate("u1").unwrap();
     assert!(!store.is_active("u1"));
-    assert_eq!(store.get_status("u1"), Some(AuthStatus::Suspended));
+    assert_eq!(store.get_status("u1"), Some(AuthStatus::Deactivated));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn namespaced_users_never_collide_across_tenants_or_providers() {
 
     assert_eq!(
         store.get_status_for(1, "idp-a", "42"),
-        Some(AuthStatus::Suspended)
+        Some(AuthStatus::Deactivated)
     );
     assert!(!store.is_active_for(1, "idp-a", "42"));
     assert_eq!(
@@ -161,7 +161,7 @@ fn prepare_mutations_do_not_mutate_local_and_reject_ambiguous_subject() {
     let prepared = store.prepare_deactivate("shared-sub").unwrap().unwrap();
     assert_eq!(prepared.id, k1);
     assert!(!prepared.is_active);
-    assert_eq!(prepared.status, AuthStatus::Suspended.to_string());
+    assert_eq!(prepared.status, AuthStatus::Deactivated.to_string());
     assert!(store.is_active(&k1));
 
     let prepared_status = store
@@ -177,7 +177,7 @@ fn prepare_mutations_do_not_mutate_local_and_reject_ambiguous_subject() {
     u2.tenant_id = 2;
     u2.username = "alice-t2".into();
     u2.is_active = false;
-    u2.status = AuthStatus::Suspended;
+    u2.status = AuthStatus::Deactivated;
     u2.last_seen = 50;
     store.upsert(u2).unwrap();
 
@@ -214,4 +214,24 @@ fn from_stored_fails_closed_on_unknown_and_pending_statuses() {
         assert_eq!(record.status, expected_status);
         assert!(!record.is_active);
     }
+}
+
+#[test]
+fn a_purge_keeps_a_banned_and_a_suspended_account() {
+    let store = AuthUserStore::new();
+    for (id, status) in [
+        ("banned", AuthStatus::Banned),
+        ("suspended", AuthStatus::Suspended),
+        ("deactivated", AuthStatus::Deactivated),
+        ("leaving", AuthStatus::PendingDeletion),
+    ] {
+        store.upsert(test_user(id)).unwrap();
+        store.set_status(id, status).unwrap();
+    }
+
+    assert_eq!(store.purge_inactive(u64::MAX).unwrap(), 2);
+    assert_eq!(store.get_status("banned"), Some(AuthStatus::Banned));
+    assert_eq!(store.get_status("suspended"), Some(AuthStatus::Suspended));
+    assert!(store.get("deactivated").is_none());
+    assert!(store.get("leaving").is_none());
 }
