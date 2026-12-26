@@ -51,7 +51,8 @@ impl Validator {
                 ref_collection,
                 ref_key,
             } => Ok(self.check_foreign_key(state, change, constraint, ref_collection, ref_key)),
-            ConstraintKind::NotNull => Ok(self.check_not_null(change, constraint)),
+            ConstraintKind::NotNull => Ok(self.check_not_null(change, constraint, false)),
+            ConstraintKind::NotNullIfPresent => Ok(self.check_not_null(change, constraint, true)),
             ConstraintKind::Check { expr, .. } => self.check_expr(change, constraint, expr, crs),
         }
     }
@@ -211,10 +212,12 @@ impl Validator {
         &self,
         change: &ProposedChange,
         constraint: &Constraint,
+        allow_absent: bool,
     ) -> Option<Violation> {
         let field_value = change.fields.iter().find(|(f, _)| f == &constraint.field);
 
         match field_value {
+            None if allow_absent => None,
             None => Some(Violation {
                 constraint_name: constraint.name.clone(),
                 reason: format!("field `{}` is required but not provided", constraint.field),
@@ -374,6 +377,52 @@ mod bitemporal_fk_tests {
         assert!(
             validator
                 .check_foreign_key(&state, &change, &constraint, "variants", "id")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn not_null_if_present_allows_absent_and_rejects_explicit_null() {
+        let validator = Validator::new(Default::default(), 16);
+        let pk_constraint = Constraint {
+            name: "rows_id_notnull".into(),
+            collection: "rows".into(),
+            field: "id".into(),
+            kind: ConstraintKind::NotNullIfPresent,
+        };
+        let absent = ProposedChange {
+            collection: "rows".into(),
+            row_id: "r1".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![("title".into(), LoroValue::String("ok".into()))],
+        };
+        assert!(
+            validator
+                .check_not_null(&absent, &pk_constraint, true)
+                .is_none()
+        );
+
+        let explicit_null = ProposedChange {
+            collection: "rows".into(),
+            row_id: "r1".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![("id".into(), LoroValue::Null)],
+        };
+        assert!(
+            validator
+                .check_not_null(&explicit_null, &pk_constraint, true)
+                .is_some()
+        );
+
+        let present_ok = ProposedChange {
+            collection: "rows".into(),
+            row_id: "r1".into(),
+            surrogate: nodedb_types::Surrogate::ZERO,
+            fields: vec![("id".into(), LoroValue::I64(42))],
+        };
+        assert!(
+            validator
+                .check_not_null(&present_ok, &pk_constraint, true)
                 .is_none()
         );
     }

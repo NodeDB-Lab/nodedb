@@ -41,7 +41,10 @@ fn check_constraint_scope(
             }
             Ok(())
         }
-        ConstraintKind::Unique | ConstraintKind::NotNull | ConstraintKind::Check { .. } => Ok(()),
+        ConstraintKind::Unique
+        | ConstraintKind::NotNull
+        | ConstraintKind::NotNullIfPresent
+        | ConstraintKind::Check { .. } => Ok(()),
     }
 }
 

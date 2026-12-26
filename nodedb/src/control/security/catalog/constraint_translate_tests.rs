@@ -72,10 +72,11 @@ fn strict_not_null_column_yields_notnull() {
 }
 
 #[test]
-fn primary_key_column_yields_notnull() {
+fn strict_primary_key_column_keeps_notnull() {
     let schema = StrictSchema {
         columns: vec![
             ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::required("title", ColumnType::String),
             ColumnDef::nullable("note", ColumnType::String),
         ],
         version: 1,
@@ -85,9 +86,54 @@ fn primary_key_column_yields_notnull() {
     let mut c = base("rows");
     c.collection_type = CollectionType::strict(schema);
     let got = collection_constraints(&c);
-    assert_eq!(got.len(), 1);
+    assert_eq!(got.len(), 2);
     assert_eq!(got[0].name, "rows_id_notnull");
     assert_eq!(got[0].kind, ConstraintKind::NotNull);
+    assert_eq!(got[1].name, "rows_title_notnull");
+    assert_eq!(got[1].kind, ConstraintKind::NotNull);
+}
+
+#[test]
+fn schemaless_declared_primary_key_uses_notnull_if_present_while_columnar_and_guards_keep_notnull()
+{
+    let mut sl_fields = base("notes");
+    sl_fields.collection_type = CollectionType::document();
+    sl_fields
+        .fields
+        .push(("id".into(), "TEXT PRIMARY KEY".into()));
+    sl_fields
+        .fields
+        .push(("title".into(), "TEXT NOT NULL".into()));
+    sl_fields.declared_primary_key = vec!["id".into()];
+    let got_sl_fields = collection_constraints(&sl_fields);
+    assert_eq!(got_sl_fields.len(), 2);
+    assert_eq!(got_sl_fields[0].name, "notes_id_notnull");
+    assert_eq!(got_sl_fields[0].kind, ConstraintKind::NotNullIfPresent);
+    assert_eq!(got_sl_fields[1].name, "notes_title_notnull");
+    assert_eq!(got_sl_fields[1].kind, ConstraintKind::NotNull);
+
+    let mut col = base("metrics");
+    col.collection_type = CollectionType::columnar();
+    col.fields
+        .push(("id".into(), "INT PRIMARY KEY NOT NULL".into()));
+    col.fields.push(("label".into(), "TEXT NOT NULL".into()));
+    let got = collection_constraints(&col);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].name, "metrics_id_notnull");
+    assert_eq!(got[0].kind, ConstraintKind::NotNull);
+    assert_eq!(got[1].name, "metrics_label_notnull");
+    assert_eq!(got[1].kind, ConstraintKind::NotNull);
+
+    let mut sl = base("docs");
+    sl.declared_primary_key = vec!["id".into()];
+    sl.type_guards.push(guard("id", true));
+    sl.type_guards.push(guard("title", true));
+    let got_sl = collection_constraints(&sl);
+    assert_eq!(got_sl.len(), 2);
+    assert_eq!(got_sl[0].name, "docs_id_notnull");
+    assert_eq!(got_sl[0].kind, ConstraintKind::NotNull);
+    assert_eq!(got_sl[1].name, "docs_title_notnull");
+    assert_eq!(got_sl[1].kind, ConstraintKind::NotNull);
 }
 
 #[test]
