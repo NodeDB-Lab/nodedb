@@ -32,6 +32,12 @@ impl TxClass {
         self.user_roles = user_roles;
     }
 
+    /// Mark the transaction as the COMMIT flush of a block: the coordinator
+    /// answers with the install counts alone.
+    pub fn set_answer_counts_only(&mut self) {
+        self.answer_counts_only = true;
+    }
+
     /// Set the response contract of the transaction's `RETURNING` write.
     pub fn set_returning(&mut self, returning: Option<ReturningContract>) {
         self.returning = returning;
@@ -125,6 +131,18 @@ mod tests {
         let mut decoded: TxClass = zerompk::from_msgpack(&bytes).expect("decode class");
         decoded.restore_derived().expect("restore derived");
         assert_eq!(decoded.config_pins.as_slice(), &[0x82, 0xc4, 0x01, 0xff]);
+        assert_eq!(decoded, tx);
+    }
+
+    #[test]
+    fn answer_counts_only_survives_the_class_round_trip() {
+        let mut tx = class();
+        assert!(!tx.answer_counts_only);
+        tx.set_answer_counts_only();
+        let bytes = zerompk::to_msgpack_vec(&tx).expect("encode TxClass");
+        let mut decoded: TxClass = zerompk::from_msgpack(&bytes).expect("decode TxClass");
+        decoded.restore_derived().expect("restore derived");
+        assert!(decoded.answer_counts_only);
         assert_eq!(decoded, tx);
     }
 

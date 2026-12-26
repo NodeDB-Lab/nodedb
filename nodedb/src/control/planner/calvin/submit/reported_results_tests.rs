@@ -366,4 +366,24 @@ fn of_prepared_returns_sum_owned_edges_after_edge_coarsening() {
 
     tx_class.multi_part = Some(manifest(false, false));
     assert_eq!(ReplyFold::of_prepared(&tx_class, &[]), ReplyFold::SumSlices);
+
+    tx_class.set_answer_counts_only();
+    assert_eq!(
+        ReplyFold::of_prepared(&tx_class, &[]),
+        ReplyFold::InstallCounts
+    );
+    let over = CalvinAckResult {
+        returning: Some(AckReturning::OverLimit {
+            vshard: 0,
+            bytes: 64,
+            limit: 16,
+        }),
+        ..CalvinAckResult::default()
+    }
+    .to_bytes_or_failed();
+    assert!(
+        with_reported_results(None, &[over], ReplyFold::InstallCounts)
+            .expect("commit flush ignores over-limit returning")
+            .is_none()
+    );
 }

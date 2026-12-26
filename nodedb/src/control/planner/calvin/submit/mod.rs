@@ -33,6 +33,7 @@
 pub mod assign;
 pub mod budget;
 mod chain_heads;
+mod commit_answer;
 pub mod config_pins;
 pub mod edge_slices;
 pub mod local;
