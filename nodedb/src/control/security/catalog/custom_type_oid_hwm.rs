@@ -70,7 +70,11 @@ impl SystemCatalog {
             let existing_oid = types
                 .get(key.as_str())
                 .map_err(|e| catalog_err("get custom type", e))?
-                .and_then(|v| zerompk::from_msgpack::<StoredCustomType>(v.value()).ok())
+                .map(|v| {
+                    zerompk::from_msgpack::<StoredCustomType>(v.value())
+                        .map_err(|e| catalog_err("deserialize custom type", e))
+                })
+                .transpose()?
                 .map(|t| t.oid);
 
             let oid = match existing_oid {
@@ -90,9 +94,9 @@ impl SystemCatalog {
                         .map_err(|e| catalog_err("range custom_types", e))?
                     {
                         let (_, value) = entry.map_err(|e| catalog_err("read custom type", e))?;
-                        if let Ok(t) = zerompk::from_msgpack::<StoredCustomType>(value.value()) {
-                            floor = floor.max(t.oid);
-                        }
+                        let t = zerompk::from_msgpack::<StoredCustomType>(value.value())
+                            .map_err(|e| catalog_err("deserialize custom type", e))?;
+                        floor = floor.max(t.oid);
                     }
                     let assigned = next_oid(floor)?;
                     hwm.insert(HWM_KEY, assigned)

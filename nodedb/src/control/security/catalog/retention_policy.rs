@@ -127,10 +127,11 @@ impl SystemCatalog {
         let mut range = table
             .range(..)
             .map_err(|e| catalog_err("range retention_policies", e))?;
-        while let Some(Ok((_key, value))) = range.next() {
-            if let Ok(def) = zerompk::from_msgpack::<RetentionPolicyDef>(value.value()) {
-                policies.push(def);
-            }
+        for entry in &mut range {
+            let (_key, value) = entry.map_err(|e| catalog_err("read retention_policy", e))?;
+            let def = zerompk::from_msgpack::<RetentionPolicyDef>(value.value())
+                .map_err(|e| catalog_err("deserialize retention_policy", e))?;
+            policies.push(def);
         }
         Ok(policies)
     }

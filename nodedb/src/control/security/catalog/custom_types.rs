@@ -135,7 +135,9 @@ impl SystemCatalog {
         let opt = table
             .get(key.as_str())
             .map_err(|e| catalog_err("get custom type", e))?;
-        Ok(opt.and_then(|v| zerompk::from_msgpack::<StoredCustomType>(v.value()).ok()))
+        opt.map(|v| zerompk::from_msgpack::<StoredCustomType>(v.value()))
+            .transpose()
+            .map_err(|e| catalog_err("deserialize custom_type", e))
     }
 
     /// Load every custom type of one tenant in one database.
@@ -179,10 +181,11 @@ impl SystemCatalog {
         let mut range = table
             .range(..)
             .map_err(|e| catalog_err("range custom_types", e))?;
-        while let Some(Ok((_key, value))) = range.next() {
-            if let Ok(def) = zerompk::from_msgpack::<StoredCustomType>(value.value()) {
-                types.push(def);
-            }
+        for entry in &mut range {
+            let (_key, value) = entry.map_err(|e| catalog_err("read custom_type", e))?;
+            let def = zerompk::from_msgpack::<StoredCustomType>(value.value())
+                .map_err(|e| catalog_err("deserialize custom_type", e))?;
+            types.push(def);
         }
         Ok(types)
     }

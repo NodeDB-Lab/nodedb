@@ -119,10 +119,11 @@ impl SystemCatalog {
         let mut range = table
             .range(..)
             .map_err(|e| catalog_err("range alert_rules", e))?;
-        while let Some(Ok((_key, value))) = range.next() {
-            if let Ok(def) = zerompk::from_msgpack::<AlertDef>(value.value()) {
-                rules.push(def);
-            }
+        for entry in &mut range {
+            let (_key, value) = entry.map_err(|e| catalog_err("read alert rule", e))?;
+            let def = zerompk::from_msgpack::<AlertDef>(value.value())
+                .map_err(|e| catalog_err("deserialize alert rule", e))?;
+            rules.push(def);
         }
         Ok(rules)
     }

@@ -104,16 +104,10 @@ impl AlertRegistry {
     pub fn load_from_catalog(
         &self,
         catalog: &crate::control::security::catalog::types::SystemCatalog,
-    ) {
-        let alerts = match catalog.load_all_alert_rules() {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to load alert rules from catalog");
-                return;
-            }
-        };
+    ) -> crate::Result<()> {
+        let alerts = catalog.load_all_alert_rules()?;
         if alerts.is_empty() {
-            return;
+            return Ok(());
         }
         let mut map = self.write_map();
         for alert in alerts {
@@ -121,6 +115,7 @@ impl AlertRegistry {
             map.insert(key, alert);
         }
         tracing::info!(count = map.len(), "loaded alert rules from catalog");
+        Ok(())
     }
 }
 
