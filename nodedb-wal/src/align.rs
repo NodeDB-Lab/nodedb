@@ -165,10 +165,23 @@ impl AlignedBuf {
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr
     }
+
+    /// Give up the allocation without freeing it, so an I/O the kernel can
+    /// still read from never sees freed memory. The buffer is then empty and
+    /// has no capacity.
+    pub fn leak_allocation(&mut self) {
+        self.ptr = std::ptr::NonNull::dangling().as_ptr();
+        self.capacity = 0;
+        self.len = 0;
+    }
 }
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        // A leaked buffer owns no allocation.
+        if self.capacity == 0 {
+            return;
+        }
         // SAFETY: ptr was allocated with this layout in `new()`.
         unsafe {
             std::alloc::dealloc(self.ptr, self.layout);
