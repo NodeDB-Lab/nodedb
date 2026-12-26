@@ -188,6 +188,8 @@ pub async fn create_vector_index(
     // vector-primary index (which does not backfill document rows) probes for
     // a materialized index and refuses the same way.
     let in_transaction = ddl_buffer::is_active();
+    #[cfg(feature = "failpoints")]
+    park_before_preflight().await;
     if !in_transaction {
         crate::control::server::shared::ddl::engine_apply::apply_in_engine(
             state,
@@ -297,6 +299,23 @@ pub async fn create_vector_index(
     );
 
     Ok(vec![status()])
+}
+
+/// Hold the statement before its engine step while a test keeps the file
+/// absent. `<file>.parked` tells the test that the statement arrived.
+#[cfg(feature = "failpoints")]
+async fn park_before_preflight() {
+    use crate::fail_point::{FailAction, FailScope, lookup};
+    let point = "ddl::vector_index::before_preflight";
+    let Some(FailAction::WaitForFile(release)) = lookup(FailScope::Any, point) else {
+        return;
+    };
+    if let Err(error) = std::fs::write(release.with_extension("parked"), b"") {
+        tracing::warn!(%error, point, "mark the parked statement");
+    }
+    while !release.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 /// Put the committed parameters of `field_name` back on the core that took
