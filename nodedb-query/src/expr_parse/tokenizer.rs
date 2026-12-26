@@ -18,11 +18,13 @@ pub struct Token {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TokenKind {
     Ident,
+    DoubleQuoted,
     Number,
     StringLit,
     LParen,
     RParen,
     Comma,
+    Dot,
     Op,
 }
 
@@ -71,6 +73,14 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ExprParseError> {
             i += 1;
             continue;
         }
+        if ch == '.' && !(i + 1 < chars.len() && chars[i + 1].1.is_ascii_digit()) {
+            tokens.push(Token {
+                text: ".".into(),
+                kind: TokenKind::Dot,
+            });
+            i += 1;
+            continue;
+        }
 
         // Two-char operators: <=, >=, !=, <>, ||
         if i + 1 < chars.len() {
@@ -99,6 +109,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ExprParseError> {
         // String literal (single-quoted).
         if ch == '\'' {
             let mut s = String::new();
+            let mut closed = false;
             i += 1;
             while i < chars.len() {
                 let (_, c) = chars[i];
@@ -109,15 +120,53 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ExprParseError> {
                         i += 2;
                         continue;
                     }
+                    closed = true;
                     i += 1;
                     break;
                 }
                 s.push(c);
                 i += 1;
             }
+            if !closed {
+                return Err(ExprParseError::InvalidLiteral {
+                    detail: "unterminated single-quoted literal".into(),
+                });
+            }
             tokens.push(Token {
                 text: s,
                 kind: TokenKind::StringLit,
+            });
+            continue;
+        }
+
+        // Double-quoted identifier or string literal (with "" escape).
+        if ch == '"' {
+            let mut s = String::new();
+            let mut closed = false;
+            i += 1;
+            while i < chars.len() {
+                let (_, c) = chars[i];
+                if c == '"' {
+                    if i + 1 < chars.len() && chars[i + 1].1 == '"' {
+                        s.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                s.push(c);
+                i += 1;
+            }
+            if !closed {
+                return Err(ExprParseError::InvalidLiteral {
+                    detail: "unterminated double-quoted literal".into(),
+                });
+            }
+            tokens.push(Token {
+                text: s,
+                kind: TokenKind::DoubleQuoted,
             });
             continue;
         }
@@ -127,9 +176,19 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ExprParseError> {
             || (ch == '.' && i + 1 < chars.len() && chars[i + 1].1.is_ascii_digit())
         {
             let start_byte = chars[i].0;
-            let start_i = i;
             while i < chars.len() && (chars[i].1.is_ascii_digit() || chars[i].1 == '.') {
                 i += 1;
+            }
+            // An exponent belongs to the number only when a digit follows it.
+            if matches!(chars.get(i), Some((_, 'e' | 'E'))) {
+                let sign = usize::from(matches!(chars.get(i + 1), Some((_, '+' | '-'))));
+                let digits = i + 1 + sign;
+                if chars.get(digits).is_some_and(|(_, c)| c.is_ascii_digit()) {
+                    i = digits;
+                    while i < chars.len() && chars[i].1.is_ascii_digit() {
+                        i += 1;
+                    }
+                }
             }
             let end_byte = if i < chars.len() {
                 chars[i].0
@@ -140,14 +199,13 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ExprParseError> {
                 text: input[start_byte..end_byte].to_string(),
                 kind: TokenKind::Number,
             });
-            let _ = start_i; // suppress unused warning
             continue;
         }
 
-        // Identifier or keyword (ASCII letters, digits, underscore).
-        if ch.is_ascii_alphabetic() || ch == '_' {
+        // Identifier or keyword (Unicode letters, digits, underscore).
+        if ch.is_alphabetic() || ch == '_' {
             let start_byte = chars[i].0;
-            while i < chars.len() && (chars[i].1.is_ascii_alphanumeric() || chars[i].1 == '_') {
+            while i < chars.len() && (chars[i].1.is_alphanumeric() || chars[i].1 == '_') {
                 i += 1;
             }
             let end_byte = if i < chars.len() {
@@ -226,5 +284,19 @@ mod tests {
         assert_eq!(tokens.len(), 3);
         assert_eq!(tokens[1].text, "!=");
         assert_eq!(tokens[2].text, "禁止");
+    }
+
+    #[test]
+    fn an_exponent_is_part_of_the_number() {
+        for number in ["1e5", "1E-5", "2.5e+3", ".5e1"] {
+            let tokens = tokenize(number).unwrap();
+            assert_eq!(tokens.len(), 1, "{number}");
+            assert_eq!(tokens[0].text, number);
+            assert_eq!(tokens[0].kind, TokenKind::Number);
+        }
+        let texts =
+            |s: &str| -> Vec<String> { tokenize(s).unwrap().into_iter().map(|t| t.text).collect() };
+        assert_eq!(texts("1e-x"), ["1", "e", "-", "x"]);
+        assert_eq!(texts("1e"), ["1", "e"]);
     }
 }

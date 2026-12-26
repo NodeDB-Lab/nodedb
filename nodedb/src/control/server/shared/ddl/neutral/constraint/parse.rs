@@ -4,13 +4,10 @@
 //!
 //! Parse errors are the protocol-neutral [`DdlError`].
 
-use nodedb_sql::parser::preprocess::lex::{
-    find_ascii_case_insensitive, find_ascii_case_insensitive_from,
-};
+use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 
 use crate::control::security::catalog::types::TransitionRule;
 use crate::control::server::shared::ddl::result::DdlError;
-use crate::control::server::shared::ddl::sql_parse::resolve_name_token;
 
 use super::support::err;
 
@@ -153,179 +150,16 @@ pub(super) fn extract_check_body(sql: &str, keyword: &str) -> Result<String, Ddl
     Ok(expr)
 }
 
-/// Parse a transition check predicate string into a SqlExpr.
+/// Parse a transition check predicate string into a SqlExpr via the shared
+/// SQL expression parser (`nodedb_query::expr_parse::parse_transition_expr`).
 pub(super) fn parse_transition_predicate(
     s: &str,
 ) -> Result<crate::bridge::expr_eval::SqlExpr, DdlError> {
-    use crate::bridge::expr_eval::{BinaryOp, SqlExpr};
-
     let s = s.trim();
     if s.is_empty() {
         return Err(err("42601", "empty predicate"));
     }
-
-    if let Some((left, right)) = split_top_level(s, " OR ") {
-        let l = parse_transition_predicate(left)?;
-        let r = parse_transition_predicate(right)?;
-        return Ok(SqlExpr::BinaryOp {
-            left: Box::new(l),
-            op: BinaryOp::Or,
-            right: Box::new(r),
-        });
-    }
-
-    if let Some((left, right)) = split_top_level(s, " AND ") {
-        let l = parse_transition_predicate(left)?;
-        let r = parse_transition_predicate(right)?;
-        return Ok(SqlExpr::BinaryOp {
-            left: Box::new(l),
-            op: BinaryOp::And,
-            right: Box::new(r),
-        });
-    }
-
-    if s.starts_with('(') && s.ends_with(')') {
-        let inner = &s[1..s.len() - 1];
-        let mut depth = 0i32;
-        let mut all_inner = true;
-        for (_, ch) in inner.char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        all_inner = false;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if all_inner && depth == 0 {
-            return parse_transition_predicate(inner);
-        }
-    }
-
-    parse_simple_comparison(s)
-}
-
-/// Parse a simple comparison like `OLD.sealed = FALSE` or `NEW.amount >= OLD.amount`.
-fn parse_simple_comparison(s: &str) -> Result<crate::bridge::expr_eval::SqlExpr, DdlError> {
-    use crate::bridge::expr_eval::{BinaryOp, SqlExpr};
-
-    for (op_str, op) in &[
-        ("!=", BinaryOp::NotEq),
-        ("<>", BinaryOp::NotEq),
-        (">=", BinaryOp::GtEq),
-        ("<=", BinaryOp::LtEq),
-        ("=", BinaryOp::Eq),
-        (">", BinaryOp::Gt),
-        ("<", BinaryOp::Lt),
-    ] {
-        if let Some((left, right)) = split_on_operator(s, op_str) {
-            let l = parse_value_ref(left.trim())?;
-            let r = parse_value_ref(right.trim())?;
-            return Ok(SqlExpr::BinaryOp {
-                left: Box::new(l),
-                op: *op,
-                right: Box::new(r),
-            });
-        }
-    }
-
-    Err(err(
-        "42601",
-        &format!("cannot parse transition predicate term: '{s}'"),
-    ))
-}
-
-/// Parse a value reference: `OLD.column`, `NEW.column`, `column`, literal.
-fn parse_value_ref(s: &str) -> Result<crate::bridge::expr_eval::SqlExpr, DdlError> {
-    use crate::bridge::expr_eval::SqlExpr;
-
-    if let Some(col) = nodedb_types::strip_prefix_ascii_case_insensitive(s, "OLD.") {
-        return Ok(SqlExpr::OldColumn(resolve_name_token(col)));
-    }
-    if let Some(col) = nodedb_types::strip_prefix_ascii_case_insensitive(s, "NEW.") {
-        return Ok(SqlExpr::Column(resolve_name_token(col)));
-    }
-
-    if s.eq_ignore_ascii_case("TRUE") {
-        return Ok(SqlExpr::Literal(nodedb_types::Value::Bool(true)));
-    }
-    if s.eq_ignore_ascii_case("FALSE") {
-        return Ok(SqlExpr::Literal(nodedb_types::Value::Bool(false)));
-    }
-    if s.eq_ignore_ascii_case("NULL") {
-        return Ok(SqlExpr::Literal(nodedb_types::Value::Null));
-    }
-    if let Some(inner) = s
-        .strip_prefix('\'')
-        .and_then(|rest| rest.strip_suffix('\''))
-        .or_else(|| s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')))
-    {
-        return Ok(SqlExpr::Literal(nodedb_types::Value::String(
-            inner.to_string(),
-        )));
-    }
-    if s.starts_with(['\'', '"']) || s.ends_with(['\'', '"']) {
-        return Err(err(
-            "42601",
-            &format!("unterminated quoted literal in transition predicate: '{s}'"),
-        ));
-    }
-    if let Ok(i) = s.parse::<i64>() {
-        return Ok(SqlExpr::Literal(nodedb_types::Value::Integer(i)));
-    }
-    if let Ok(f) = s.parse::<f64>() {
-        return Ok(SqlExpr::Literal(nodedb_types::Value::Float(f)));
-    }
-
-    Ok(SqlExpr::Column(s.to_lowercase()))
-}
-
-/// Split a string at the top-level occurrence of `sep` (respecting parentheses).
-fn split_top_level<'a>(s: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
-    let mut depth = 0i32;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 && find_ascii_case_insensitive_from(s, sep, i) == Some(i) {
-            return Some((&s[..i], &s[i + sep.len()..]));
-        }
-    }
-    None
-}
-
-/// Split on comparison operator, avoiding >= <= != <>.
-fn split_on_operator<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
-    let mut start = 0;
-    while let Some(pos) = s[start..].find(op) {
-        let abs_pos = start + pos;
-        if op == "=" && abs_pos > 0 {
-            let prev = s.as_bytes()[abs_pos - 1];
-            if prev == b'>' || prev == b'<' || prev == b'!' {
-                start = abs_pos + op.len();
-                continue;
-            }
-        }
-        if op == ">" && abs_pos + 1 < s.len() && s.as_bytes()[abs_pos + 1] == b'=' {
-            start = abs_pos + 2;
-            continue;
-        }
-        if op == "<" && abs_pos + 1 < s.len() {
-            let next = s.as_bytes()[abs_pos + 1];
-            if next == b'=' || next == b'>' {
-                start = abs_pos + 2;
-                continue;
-            }
-        }
-        return Some((&s[..abs_pos], &s[abs_pos + op.len()..]));
-    }
-    None
+    nodedb_query::expr_parse::parse_transition_expr(s).map_err(|e| err("42601", &e.to_string()))
 }
 
 #[cfg(test)]

@@ -27,18 +27,29 @@ use super::validate::{collect_columns, validate_deterministic};
 use crate::expr::{BinaryOp, SqlExpr};
 use nodedb_types::Value;
 
+/// Shared mutable cursor state for the recursive-descent expression parser.
+pub(super) struct ParseState {
+    pub(super) pos: usize,
+    pub(super) depth: usize,
+    pub(super) allow_row_qualifiers: bool,
+}
+
 /// Parse a SQL expression string into an SqlExpr AST.
 ///
 /// Returns the parsed expression and a list of column names it references
 /// (the `depends_on` set for generated columns).
 pub fn parse_generated_expr(text: &str) -> Result<(SqlExpr, Vec<String>), ExprParseError> {
     let tokens = tokenize(text)?;
-    let mut pos = 0;
-    let expr = parse_expr(&tokens, &mut pos, &mut 0)?;
-    if pos < tokens.len() {
+    let mut state = ParseState {
+        pos: 0,
+        depth: 0,
+        allow_row_qualifiers: false,
+    };
+    let expr = parse_expr(&tokens, &mut state)?;
+    if state.pos < tokens.len() {
         return Err(ExprParseError::UnexpectedToken {
-            found: tokens[pos].text.clone(),
-            pos,
+            found: tokens[state.pos].text.clone(),
+            pos: state.pos,
         });
     }
 
@@ -54,44 +65,59 @@ pub fn parse_generated_expr(text: &str) -> Result<(SqlExpr, Vec<String>), ExprPa
     Ok((expr, deps))
 }
 
+/// Parse a transition check predicate string into an SqlExpr AST.
+///
+/// Shares the SQL expression grammar with [`parse_generated_expr`] and
+/// additionally permits `OLD.<col>` (`SqlExpr::OldColumn`) and `NEW.<col>`
+/// (`SqlExpr::Column`) row qualifiers.
+pub fn parse_transition_expr(text: &str) -> Result<SqlExpr, ExprParseError> {
+    let tokens = tokenize(text)?;
+    let mut state = ParseState {
+        pos: 0,
+        depth: 0,
+        allow_row_qualifiers: true,
+    };
+    let expr = parse_expr(&tokens, &mut state)?;
+    if state.pos < tokens.len() {
+        return Err(ExprParseError::UnexpectedToken {
+            found: tokens[state.pos].text.clone(),
+            pos: state.pos,
+        });
+    }
+    validate_deterministic(&expr)?;
+    Ok(expr)
+}
+
 // ── Recursive descent parser ──────────────────────────────────────────
 
 /// Maximum recursion depth for nested parentheses / sub-expressions.
 const MAX_EXPR_DEPTH: usize = 128;
 
 fn with_depth<T>(
-    depth: &mut usize,
-    f: impl FnOnce(&mut usize) -> Result<T, ExprParseError>,
+    state: &mut ParseState,
+    f: impl FnOnce(&mut ParseState) -> Result<T, ExprParseError>,
 ) -> Result<T, ExprParseError> {
-    *depth += 1;
-    if *depth > MAX_EXPR_DEPTH {
-        *depth -= 1;
+    state.depth += 1;
+    if state.depth > MAX_EXPR_DEPTH {
+        state.depth -= 1;
         return Err(ExprParseError::DepthLimitExceeded {
             max: MAX_EXPR_DEPTH,
         });
     }
-    let res = f(depth);
-    *depth -= 1;
+    let res = f(state);
+    state.depth -= 1;
     res
 }
 
-fn parse_expr(
-    tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
-) -> Result<SqlExpr, ExprParseError> {
-    parse_or(tokens, pos, depth)
+fn parse_expr(tokens: &[Token], state: &mut ParseState) -> Result<SqlExpr, ExprParseError> {
+    parse_or(tokens, state)
 }
 
-fn parse_or(
-    tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
-) -> Result<SqlExpr, ExprParseError> {
-    let mut left = parse_and(tokens, pos, depth)?;
-    while peek_keyword(tokens, *pos, "OR") {
-        *pos += 1;
-        let right = parse_and(tokens, pos, depth)?;
+fn parse_or(tokens: &[Token], state: &mut ParseState) -> Result<SqlExpr, ExprParseError> {
+    let mut left = parse_and(tokens, state)?;
+    while peek_keyword(tokens, state.pos, "OR") {
+        state.pos += 1;
+        let right = parse_and(tokens, state)?;
         left = SqlExpr::BinaryOp {
             left: Box::new(left),
             op: BinaryOp::Or,
@@ -101,15 +127,11 @@ fn parse_or(
     Ok(left)
 }
 
-fn parse_and(
-    tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
-) -> Result<SqlExpr, ExprParseError> {
-    let mut left = parse_not(tokens, pos, depth)?;
-    while peek_keyword(tokens, *pos, "AND") {
-        *pos += 1;
-        let right = parse_not(tokens, pos, depth)?;
+fn parse_and(tokens: &[Token], state: &mut ParseState) -> Result<SqlExpr, ExprParseError> {
+    let mut left = parse_not(tokens, state)?;
+    while peek_keyword(tokens, state.pos, "AND") {
+        state.pos += 1;
+        let right = parse_not(tokens, state)?;
         left = SqlExpr::BinaryOp {
             left: Box::new(left),
             op: BinaryOp::And,
@@ -120,28 +142,20 @@ fn parse_and(
 }
 
 /// `NOT` binds looser than a comparison: `NOT a = b` is `NOT (a = b)`.
-fn parse_not(
-    tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
-) -> Result<SqlExpr, ExprParseError> {
-    if peek_keyword(tokens, *pos, "NOT") {
-        *pos += 1;
-        let inner = with_depth(depth, |d| parse_not(tokens, pos, d))?;
+fn parse_not(tokens: &[Token], state: &mut ParseState) -> Result<SqlExpr, ExprParseError> {
+    if peek_keyword(tokens, state.pos, "NOT") {
+        state.pos += 1;
+        let inner = with_depth(state, |s| parse_not(tokens, s))?;
         return Ok(SqlExpr::logical_not(inner));
     }
-    parse_comparison(tokens, pos, depth)
+    parse_comparison(tokens, state)
 }
 
-fn parse_comparison(
-    tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
-) -> Result<SqlExpr, ExprParseError> {
-    let operand = parse_additive(tokens, pos, depth)?;
-    let left = parse_postfix_predicate(operand, tokens, pos, depth)?;
-    if *pos < tokens.len() && tokens[*pos].kind == TokenKind::Op {
-        let op = match tokens[*pos].text.as_str() {
+fn parse_comparison(tokens: &[Token], state: &mut ParseState) -> Result<SqlExpr, ExprParseError> {
+    let operand = parse_additive(tokens, state)?;
+    let left = parse_postfix_predicate(operand, tokens, state)?;
+    if state.pos < tokens.len() && tokens[state.pos].kind == TokenKind::Op {
+        let op = match tokens[state.pos].text.as_str() {
             "=" => BinaryOp::Eq,
             "!=" | "<>" => BinaryOp::NotEq,
             "<" => BinaryOp::Lt,
@@ -150,8 +164,8 @@ fn parse_comparison(
             ">=" => BinaryOp::GtEq,
             _ => return Ok(left),
         };
-        *pos += 1;
-        let right = parse_additive(tokens, pos, depth)?;
+        state.pos += 1;
+        let right = parse_additive(tokens, state)?;
         return Ok(SqlExpr::BinaryOp {
             left: Box::new(left),
             op,
@@ -163,19 +177,18 @@ fn parse_comparison(
 
 pub(super) fn parse_additive(
     tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
+    state: &mut ParseState,
 ) -> Result<SqlExpr, ExprParseError> {
-    let mut left = parse_multiplicative(tokens, pos, depth)?;
-    while *pos < tokens.len() && tokens[*pos].kind == TokenKind::Op {
-        let op = match tokens[*pos].text.as_str() {
+    let mut left = parse_multiplicative(tokens, state)?;
+    while state.pos < tokens.len() && tokens[state.pos].kind == TokenKind::Op {
+        let op = match tokens[state.pos].text.as_str() {
             "+" => BinaryOp::Add,
             "-" => BinaryOp::Sub,
             "||" => BinaryOp::Concat,
             _ => break,
         };
-        *pos += 1;
-        let right = parse_multiplicative(tokens, pos, depth)?;
+        state.pos += 1;
+        let right = parse_multiplicative(tokens, state)?;
         left = SqlExpr::BinaryOp {
             left: Box::new(left),
             op,
@@ -187,19 +200,18 @@ pub(super) fn parse_additive(
 
 fn parse_multiplicative(
     tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
+    state: &mut ParseState,
 ) -> Result<SqlExpr, ExprParseError> {
-    let mut left = parse_unary(tokens, pos, depth)?;
-    while *pos < tokens.len() && tokens[*pos].kind == TokenKind::Op {
-        let op = match tokens[*pos].text.as_str() {
+    let mut left = parse_unary(tokens, state)?;
+    while state.pos < tokens.len() && tokens[state.pos].kind == TokenKind::Op {
+        let op = match tokens[state.pos].text.as_str() {
             "*" => BinaryOp::Mul,
             "/" => BinaryOp::Div,
             "%" => BinaryOp::Mod,
             _ => break,
         };
-        *pos += 1;
-        let right = parse_unary(tokens, pos, depth)?;
+        state.pos += 1;
+        let right = parse_unary(tokens, state)?;
         left = SqlExpr::BinaryOp {
             left: Box::new(left),
             op,
@@ -209,45 +221,47 @@ fn parse_multiplicative(
     Ok(left)
 }
 
-fn parse_unary(
-    tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
-) -> Result<SqlExpr, ExprParseError> {
-    if *pos < tokens.len() && tokens[*pos].kind == TokenKind::Op && tokens[*pos].text == "-" {
-        *pos += 1;
-        let expr = parse_primary(tokens, pos, depth)?;
+fn parse_unary(tokens: &[Token], state: &mut ParseState) -> Result<SqlExpr, ExprParseError> {
+    if state.pos < tokens.len()
+        && tokens[state.pos].kind == TokenKind::Op
+        && tokens[state.pos].text == "+"
+    {
+        state.pos += 1;
+        return parse_primary(tokens, state);
+    }
+    if state.pos < tokens.len()
+        && tokens[state.pos].kind == TokenKind::Op
+        && tokens[state.pos].text == "-"
+    {
+        state.pos += 1;
+        let expr = parse_primary(tokens, state)?;
         return Ok(SqlExpr::Negate(Box::new(expr)));
     }
-    if peek_keyword(tokens, *pos, "NOT") {
-        *pos += 1;
-        let expr = parse_primary(tokens, pos, depth)?;
+    if peek_keyword(tokens, state.pos, "NOT") {
+        state.pos += 1;
+        let expr = parse_primary(tokens, state)?;
         return Ok(SqlExpr::logical_not(expr));
     }
-    parse_primary(tokens, pos, depth)
+    parse_primary(tokens, state)
 }
 
-fn parse_primary(
-    tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
-) -> Result<SqlExpr, ExprParseError> {
-    if *pos >= tokens.len() {
+fn parse_primary(tokens: &[Token], state: &mut ParseState) -> Result<SqlExpr, ExprParseError> {
+    if state.pos >= tokens.len() {
         return Err(ExprParseError::UnexpectedEof);
     }
 
-    let token = &tokens[*pos];
+    let token = &tokens[state.pos];
 
     match token.kind {
         TokenKind::LParen => {
-            *pos += 1;
-            let expr = with_depth(depth, |d| parse_expr(tokens, pos, d))?;
-            expect_token(tokens, pos, TokenKind::RParen, ")")?;
+            state.pos += 1;
+            let expr = with_depth(state, |s| parse_expr(tokens, s))?;
+            expect_token(tokens, &mut state.pos, TokenKind::RParen, ")")?;
             Ok(expr)
         }
 
         TokenKind::Number => {
-            *pos += 1;
+            state.pos += 1;
             if let Ok(i) = token.text.parse::<i64>() {
                 Ok(SqlExpr::Literal(Value::Integer(i)))
             } else if let Ok(f) = token.text.parse::<f64>() {
@@ -260,13 +274,54 @@ fn parse_primary(
         }
 
         TokenKind::StringLit => {
-            *pos += 1;
+            state.pos += 1;
+            Ok(SqlExpr::Literal(Value::String(token.text.clone())))
+        }
+
+        TokenKind::DoubleQuoted if state.allow_row_qualifiers => {
+            state.pos += 1;
             Ok(SqlExpr::Literal(Value::String(token.text.clone())))
         }
 
         TokenKind::Ident => {
             let text = token.text.as_str();
-            *pos += 1;
+            state.pos += 1;
+
+            if state.allow_row_qualifiers
+                && state.pos < tokens.len()
+                && tokens[state.pos].kind == TokenKind::Dot
+            {
+                let is_old = if text.eq_ignore_ascii_case("OLD") {
+                    true
+                } else if text.eq_ignore_ascii_case("NEW") {
+                    false
+                } else {
+                    return Err(ExprParseError::UnexpectedToken {
+                        found: format!("{text}."),
+                        pos: state.pos - 1,
+                    });
+                };
+                state.pos += 1;
+                let Some(col_tok) = tokens.get(state.pos) else {
+                    return Err(ExprParseError::UnexpectedEof);
+                };
+                let col = match col_tok.kind {
+                    TokenKind::Ident => col_tok.text.to_lowercase(),
+                    TokenKind::DoubleQuoted if !col_tok.text.is_empty() => col_tok.text.clone(),
+                    _ => {
+                        return Err(ExprParseError::UnexpectedToken {
+                            found: col_tok.text.clone(),
+                            pos: state.pos,
+                        });
+                    }
+                };
+                state.pos += 1;
+                return Ok(if is_old {
+                    SqlExpr::OldColumn(col)
+                } else {
+                    SqlExpr::Column(col)
+                });
+            }
 
             if text.eq_ignore_ascii_case("NULL") {
                 Ok(SqlExpr::Literal(Value::Null))
@@ -275,12 +330,12 @@ fn parse_primary(
             } else if text.eq_ignore_ascii_case("FALSE") {
                 Ok(SqlExpr::Literal(Value::Bool(false)))
             } else if text.eq_ignore_ascii_case("CASE") {
-                parse_case(tokens, pos, depth)
+                parse_case(tokens, state)
             } else if text.eq_ignore_ascii_case("COALESCE") {
-                let args = parse_arg_list(tokens, pos, depth)?;
+                let args = parse_arg_list(tokens, state)?;
                 Ok(SqlExpr::Coalesce(args))
-            } else if *pos < tokens.len() && tokens[*pos].kind == TokenKind::LParen {
-                let args = parse_arg_list(tokens, pos, depth)?;
+            } else if state.pos < tokens.len() && tokens[state.pos].kind == TokenKind::LParen {
+                let args = parse_arg_list(tokens, state)?;
                 Ok(SqlExpr::Function {
                     name: text.to_lowercase(),
                     args,
@@ -292,39 +347,35 @@ fn parse_primary(
 
         _ => Err(ExprParseError::UnexpectedToken {
             found: token.text.clone(),
-            pos: *pos,
+            pos: state.pos,
         }),
     }
 }
 
-fn parse_case(
-    tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
-) -> Result<SqlExpr, ExprParseError> {
-    with_depth(depth, |depth| {
+fn parse_case(tokens: &[Token], state: &mut ParseState) -> Result<SqlExpr, ExprParseError> {
+    with_depth(state, |state| {
         let mut when_thens = Vec::new();
         let mut else_expr = None;
 
         loop {
-            if peek_keyword(tokens, *pos, "WHEN") {
-                *pos += 1;
-                let cond = parse_expr(tokens, pos, depth)?;
-                expect_keyword(tokens, pos, "THEN")?;
-                let then = parse_expr(tokens, pos, depth)?;
+            if peek_keyword(tokens, state.pos, "WHEN") {
+                state.pos += 1;
+                let cond = parse_expr(tokens, state)?;
+                expect_keyword(tokens, &mut state.pos, "THEN")?;
+                let then = parse_expr(tokens, state)?;
                 when_thens.push((cond, then));
-            } else if peek_keyword(tokens, *pos, "ELSE") {
-                *pos += 1;
-                else_expr = Some(Box::new(parse_expr(tokens, pos, depth)?));
-            } else if peek_keyword(tokens, *pos, "END") {
-                *pos += 1;
+            } else if peek_keyword(tokens, state.pos, "ELSE") {
+                state.pos += 1;
+                else_expr = Some(Box::new(parse_expr(tokens, state)?));
+            } else if peek_keyword(tokens, state.pos, "END") {
+                state.pos += 1;
                 break;
             } else {
                 return Err(ExprParseError::UnexpectedToken {
                     found: tokens
-                        .get(*pos)
+                        .get(state.pos)
                         .map_or("EOF".to_string(), |t| t.text.clone()),
-                    pos: *pos,
+                    pos: state.pos,
                 });
             }
         }
@@ -345,25 +396,24 @@ fn parse_case(
 
 pub(super) fn parse_arg_list(
     tokens: &[Token],
-    pos: &mut usize,
-    depth: &mut usize,
+    state: &mut ParseState,
 ) -> Result<Vec<SqlExpr>, ExprParseError> {
-    with_depth(depth, |depth| {
-        expect_token(tokens, pos, TokenKind::LParen, "(")?;
+    with_depth(state, |state| {
+        expect_token(tokens, &mut state.pos, TokenKind::LParen, "(")?;
         let mut args = Vec::new();
-        if *pos < tokens.len() && tokens[*pos].kind == TokenKind::RParen {
-            *pos += 1;
+        if state.pos < tokens.len() && tokens[state.pos].kind == TokenKind::RParen {
+            state.pos += 1;
             return Ok(args);
         }
         loop {
-            args.push(parse_expr(tokens, pos, depth)?);
-            if *pos < tokens.len() && tokens[*pos].kind == TokenKind::Comma {
-                *pos += 1;
+            args.push(parse_expr(tokens, state)?);
+            if state.pos < tokens.len() && tokens[state.pos].kind == TokenKind::Comma {
+                state.pos += 1;
             } else {
                 break;
             }
         }
-        expect_token(tokens, pos, TokenKind::RParen, ")")?;
+        expect_token(tokens, &mut state.pos, TokenKind::RParen, ")")?;
         Ok(args)
     })
 }

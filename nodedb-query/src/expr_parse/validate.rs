@@ -38,7 +38,7 @@ pub(super) fn validate_deterministic(expr: &SqlExpr) -> Result<(), ExprParseErro
             if NON_DETERMINISTIC.contains(&name.as_str()) {
                 return Err(ExprParseError::InvalidLiteral {
                     detail: format!(
-                        "non-deterministic function '{name}()' not allowed in GENERATED ALWAYS AS"
+                        "non-deterministic function '{name}()' is not allowed in this expression"
                     ),
                 });
             }
@@ -198,5 +198,22 @@ mod tests {
         let (_, col_deps) = parse_generated_expr("lower(current_date)")
             .expect("bare identifier column name must parse");
         assert_eq!(col_deps, vec!["current_date"]);
+    }
+
+    #[test]
+    fn transition_expr_rejects_non_deterministic_functions() {
+        for expr in [
+            "NEW.due > now()",
+            "NEW.id != uuid_v4()",
+            "NEW.actor = current_user()",
+            "OLD.status != 'draft' OR NEW.ts > CURRENT_TIMESTAMP()",
+        ] {
+            let err = super::super::parse_transition_expr(expr)
+                .expect_err(&format!("{expr} must be rejected as non-deterministic"));
+            assert!(
+                matches!(err, ExprParseError::InvalidLiteral { .. }),
+                "expected InvalidLiteral for {expr}, got {err:?}"
+            );
+        }
     }
 }
