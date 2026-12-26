@@ -10,7 +10,7 @@
 use nodedb_sql::SqlError;
 use nodedb_sql::catalog::SqlCatalog;
 use nodedb_sql::types::{
-    DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, LateralLoopPlan,
+    CtePlan, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, LateralLoopPlan,
     LateralTopKPlan, Projection, RangeScanPlan, RecursiveScanPlan, SqlPlan, TextSearchPlan,
     TimeseriesScanPlan,
 };
@@ -18,7 +18,9 @@ use nodedb_sql::types::{
 use crate::control::server::response_shape::schema::OutputColumn;
 
 use super::super::aggregate::has_star;
+use super::build::build_output_schema;
 use super::columns::{StarSide, storage_columns_for_scope};
+use super::cte_types::CteTypesCatalog;
 use super::join_types::{emits_right_rows, relation_read};
 use super::lateral_star::{LateralInner, projected_side};
 
@@ -88,11 +90,15 @@ pub(super) fn collect_star_sides(
             projection,
             ..
         }) if has_star(projection) => (collection, None, &[], false),
-        // A derived table's rows carry the keys its body emits, which need
-        // not be the names the body announces. Every other plan reads no
-        // single stored relation.
-        SqlPlan::Cte(_)
-        | SqlPlan::ConstantResult { .. }
+        // A derived table or CTE plans to `SqlPlan::Cte` whose outer node
+        // scans the definition under its FROM-clause alias. Derive the side's
+        // ordered bare column list from the definition body's output schema.
+        SqlPlan::Cte(CtePlan { definitions, outer }) => {
+            let overlay = CteTypesCatalog::build(catalog, definitions, database_id)?;
+            return collect_cte_star_sides(outer, definitions, &overlay, database_id, out);
+        }
+        // A bare subquery or aggregate carries no FROM-clause alias of its own.
+        SqlPlan::ConstantResult { .. }
         | SqlPlan::Insert { .. }
         | SqlPlan::KvInsert { .. }
         | SqlPlan::Upsert { .. }
@@ -188,10 +194,8 @@ fn stored_side_for_scope(
             ..column
         })
         .collect();
-    let mut names = vec![collection.to_string()];
-    if let Some(alias) = alias {
-        names.push(alias.to_string());
-    }
+    // Per SQL standard, an explicit alias hides the underlying table name.
+    let names = vec![qualifier.to_string()];
     Ok(Some(StarSide {
         names,
         qualifier: Some(qualifier.to_string()),
@@ -199,6 +203,98 @@ fn stored_side_for_scope(
         columns,
         closed: true,
     }))
+}
+
+/// Push the star sides of a `SqlPlan::Cte`'s outer query, resolving any scan
+/// that names a definition in `definitions` to that definition body's ordered
+/// output schema under the outer scan's alias.
+fn collect_cte_star_sides(
+    outer: &SqlPlan,
+    definitions: &[(String, SqlPlan)],
+    overlay: &CteTypesCatalog<'_>,
+    database_id: nodedb_types::DatabaseId,
+    out: &mut Vec<StarSide>,
+) -> Result<bool, SqlError> {
+    match outer {
+        SqlPlan::Join {
+            left,
+            right,
+            join_type,
+            ..
+        } => {
+            let left_closed = collect_cte_star_sides(left, definitions, overlay, database_id, out)?;
+            if !emits_right_rows(*join_type) {
+                return Ok(left_closed);
+            }
+            Ok(left_closed
+                && collect_cte_star_sides(right, definitions, overlay, database_id, out)?)
+        }
+        SqlPlan::Scan {
+            collection,
+            alias,
+            projection,
+            ..
+        } => {
+            if let Some((_, body)) = definitions.iter().find(|(name, _)| name == collection) {
+                let body_schema =
+                    build_output_schema(std::slice::from_ref(body), overlay, database_id, None)?;
+                if body_schema.columns.is_empty() {
+                    return Ok(false);
+                }
+                let qualifier = alias.as_deref().unwrap_or(collection.as_str());
+                let keeps_all = projection.is_empty()
+                    || projection
+                        .iter()
+                        .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
+                let columns: Vec<OutputColumn> = if keeps_all {
+                    body_schema
+                        .columns
+                        .into_iter()
+                        .map(|col| OutputColumn {
+                            lookup_key: format!("{qualifier}.{}", col.display_name),
+                            ..col
+                        })
+                        .collect()
+                } else {
+                    let mut cols = Vec::new();
+                    for p in projection {
+                        let name = match p {
+                            Projection::Column(q) => q.rsplit('.').next().unwrap_or(q.as_str()),
+                            Projection::Computed { alias, .. }
+                            | Projection::CpComputed { alias, .. } => alias.as_str(),
+                            Projection::Star | Projection::QualifiedStar(_) => continue,
+                        };
+                        if let Some(col) =
+                            body_schema.columns.iter().find(|c| c.display_name == name)
+                        {
+                            cols.push(OutputColumn {
+                                lookup_key: format!("{qualifier}.{}", col.display_name),
+                                ..col.clone()
+                            });
+                        }
+                    }
+                    cols
+                };
+                out.push(StarSide {
+                    names: vec![qualifier.to_string()],
+                    qualifier: Some(qualifier.to_string()),
+                    unlisted_keys: true,
+                    columns,
+                    closed: true,
+                });
+                return Ok(true);
+            }
+            collect_star_sides(outer, overlay, database_id, out)
+        }
+        SqlPlan::Cte(CtePlan {
+            definitions: inner_defs,
+            outer: inner_outer,
+        }) => {
+            let inner_overlay = CteTypesCatalog::build(overlay, inner_defs, database_id)?;
+            collect_cte_star_sides(inner_outer, inner_defs, &inner_overlay, database_id, out)
+        }
+        _ => collect_star_sides(outer, overlay, database_id, out),
+    }
 }
 
 /// The side of a read of one relation that accepts undeclared columns, or
@@ -235,8 +331,8 @@ fn open_side(
             ..column
         })
         .collect();
-    let mut names = vec![collection.to_string()];
-    names.extend(alias.map(str::to_string));
+    // Per SQL standard, an explicit alias hides the underlying table name.
+    let names = vec![qualifier.to_string()];
     Ok(StarSide {
         names,
         qualifier: Some(qualifier.to_string()),
