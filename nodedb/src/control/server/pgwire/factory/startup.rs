@@ -287,24 +287,29 @@ impl StartupHandler for AuthStartup {
                     pgwire::api::PgWireConnectionState::AuthenticationInProgress
                 );
 
-                let result = sasl.on_startup(client, message).await;
+                let mut gate = super::startup_gate::StartupSinkGate::new(client);
+                let result = sasl.on_startup(&mut gate, message).await;
 
-                let username = client
+                let username = gate
                     .metadata()
                     .get("user")
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
-                let source = client.socket_addr().to_string();
+                let source = gate.socket_addr().to_string();
 
                 match &result {
                     Ok(())
                         if was_in_auth
                             && matches!(
-                                client.state(),
+                                gate.state(),
                                 pgwire::api::PgWireConnectionState::ReadyForQuery
                             ) =>
                     {
-                        // SCRAM succeeded — reset lockout counter and bind database.
+                        // SCRAM proof succeeded — reset lockout counter and
+                        // audit auth success, then validate database binding,
+                        // identity, connection admission, and session binding
+                        // before flushing the held AuthenticationOk /
+                        // ReadyForQuery burst.
                         state.credentials.record_login_success(&username);
                         state.audit_record(
                             AuditEvent::AuthSuccess,
@@ -312,45 +317,34 @@ impl StartupHandler for AuthStartup {
                             &source,
                             &format!("SCRAM-SHA-256 auth: {username}"),
                         );
-                        // Bind the `database` startup parameter to the session.
-                        //
-                        // This lands after AuthenticationOk, unlike the trust
-                        // path, and deliberately so: the SASL handler owns the
-                        // whole exchange through ReadyForQuery, so the only
-                        // earlier hook is the Startup message — before the
-                        // client has authenticated. Refusing there would tell
-                        // an unauthenticated caller which database names
-                        // exist. The session is instead torn down by this
-                        // error before it can execute anything, so an
-                        // unresolved name still never reaches `default`.
-                        bind_startup_database(client, handler.session_id, handler)?;
-                        // Admission lands here for the same reason the bind
-                        // does — the SASL handler owns the exchange through
-                        // ReadyForQuery, so this is the first hook where the
-                        // client is authenticated and the database is known.
-                        // The error returned here tears the session down
-                        // before it can execute a statement, so a refused
-                        // connection still never runs anything.
-                        //
-                        // The identity is re-read from the credential store
-                        // under the authenticated username, the way every
-                        // pgwire query path resolves a password-mode identity.
-                        let identity = stored_user_identity(
-                            state,
-                            &username,
-                            AuthMethod::ScramSha256,
-                        )
-                        .ok_or_else(|| {
-                            PgWireError::UserError(Box::new(ErrorInfo::new(
-                                "FATAL".to_owned(),
-                                "28000".to_owned(),
-                                format!(
-                                    "authenticated user '{username}' not found in credential store"
-                                ),
-                            )))
-                        })?;
-                        admit_connection(handler, &identity)?;
-                        bind_connection(client, handler, &identity)?;
+                        let post_auth = (|| -> PgWireResult<()> {
+                            bind_startup_database(gate.inner(), handler.session_id, handler)?;
+                            let identity = stored_user_identity(
+                                state,
+                                &username,
+                                AuthMethod::ScramSha256,
+                            )
+                            .ok_or_else(|| {
+                                startup_refusal(
+                                    "28000",
+                                    format!(
+                                        "authenticated user '{username}' not found in credential store"
+                                    ),
+                                )
+                            })?;
+                            admit_connection(handler, &identity)?;
+                            bind_connection(gate.inner(), handler, &identity)?;
+                            Ok(())
+                        })();
+                        match post_auth {
+                            Ok(()) => {
+                                gate.flush_held().await?;
+                            }
+                            Err(fatal) => {
+                                gate.refuse_fatal(fatal).await?;
+                                return Ok(());
+                            }
+                        }
                     }
                     Err(_) if was_in_auth => {
                         // SCRAM failed. This is the single place the lockout
