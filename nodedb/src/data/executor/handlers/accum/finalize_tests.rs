@@ -93,3 +93,93 @@ fn string_agg_joins_non_null_parts() {
     .unwrap();
     assert_eq!(out, Value::String("a,b".to_string()));
 }
+
+fn percentile_cont_spec() -> AggregateSpec {
+    AggregateSpec {
+        function: "percentile_cont".to_string(),
+        alias: "percentile_cont(v)".to_string(),
+        user_alias: None,
+        field: "v".to_string(),
+        expr: None,
+        param: Some(nodedb_physical::physical_plan::AggregateParam::Percentile { fraction: 0.5 }),
+    }
+}
+
+#[test]
+fn percentile_cont_ignores_nan_in_finalize_and_all_nan_is_null() {
+    let out = AggAccum::PercentileCont {
+        values: vec![f64::NAN, 30.0, f64::NAN, 10.0, f64::NAN, 20.0, f64::NAN],
+        pct: 0.5,
+    }
+    .finalize(&percentile_cont_spec())
+    .unwrap();
+    assert_eq!(float(out), 20.0);
+
+    let all_nan = AggAccum::PercentileCont {
+        values: vec![f64::NAN, f64::NAN],
+        pct: 0.5,
+    }
+    .finalize(&percentile_cont_spec())
+    .unwrap();
+    assert!(matches!(all_nan, Value::Null));
+}
+
+fn msgpack_f64_doc(v: f64) -> Vec<u8> {
+    let mut doc = Vec::with_capacity(12);
+    doc.push(0x81);
+    doc.push(0xa1);
+    doc.push(b'v');
+    doc.push(0xcb);
+    doc.extend_from_slice(&v.to_bits().to_be_bytes());
+    doc
+}
+
+#[test]
+fn percentile_cont_feed_skips_nan() {
+    let spec = percentile_cont_spec();
+    let crs = nodedb_crs::CrsContext::builtin_only();
+    let mut acc = AggAccum::PercentileCont {
+        values: Vec::new(),
+        pct: 0.5,
+    };
+
+    acc.feed(&spec, &msgpack_f64_doc(10.0), &crs).unwrap();
+    acc.feed(&spec, &msgpack_f64_doc(f64::NAN), &crs).unwrap();
+    acc.feed(&spec, &msgpack_f64_doc(30.0), &crs).unwrap();
+
+    match &acc {
+        AggAccum::PercentileCont { values, .. } => {
+            assert_eq!(values, &[10.0, 30.0]);
+        }
+        _ => panic!("expected PercentileCont"),
+    }
+    assert_eq!(float(acc.finalize(&spec).unwrap()), 20.0);
+}
+
+#[test]
+fn percentile_cont_exact_index_preserves_infinities() {
+    let spec = percentile_cont_spec();
+    let single_inf = AggAccum::PercentileCont {
+        values: vec![f64::INFINITY],
+        pct: 0.5,
+    }
+    .finalize(&spec)
+    .unwrap();
+    assert_eq!(float(single_inf), f64::INFINITY);
+
+    let min_neg_inf = AggAccum::PercentileCont {
+        values: vec![f64::NEG_INFINITY, 10.0, f64::INFINITY],
+        pct: 0.0,
+    }
+    .finalize(&spec)
+    .unwrap();
+    assert_eq!(float(min_neg_inf), f64::NEG_INFINITY);
+
+    let max_pos_inf = AggAccum::PercentileCont {
+        values: vec![f64::NEG_INFINITY, 10.0, f64::INFINITY],
+        pct: 1.0,
+    }
+    .finalize(&spec)
+    .unwrap();
+    assert_eq!(float(max_pos_inf), f64::INFINITY);
+}

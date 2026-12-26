@@ -103,7 +103,9 @@ impl AggAccum {
                 }
             }
             AggAccum::PercentileCont { values, .. } => {
-                if let Some(v) = ah::extract_f64(doc, &agg.field, agg.expr.as_ref(), crs)? {
+                if let Some(v) = ah::extract_f64(doc, &agg.field, agg.expr.as_ref(), crs)?
+                    && !v.is_nan()
+                {
                     values.push(v);
                 }
             }
