@@ -155,7 +155,7 @@ impl CoreLoop {
         &mut self,
         txn: WriteTransaction,
         failpoint: &'static str,
-    ) -> Result<(), String> {
+    ) -> crate::Result<()> {
         #[cfg(feature = "failpoints")]
         let injected = crate::fail_point::eval_fail(crate::fail_point::FailScope::Any, failpoint);
         #[cfg(not(feature = "failpoints"))]
@@ -167,6 +167,10 @@ impl CoreLoop {
             Some(detail) => Err(detail),
             None => txn.commit().map_err(|e| e.to_string()),
         };
+        let committed = committed.map_err(|detail| crate::Error::Storage {
+            engine: "sparse".into(),
+            detail,
+        });
         committed.inspect_err(|e| {
             self.seal_journalled();
             self.fail_stop_core(
