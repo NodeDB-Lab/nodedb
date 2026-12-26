@@ -120,9 +120,9 @@ impl SystemCatalog {
             .map_err(|e| catalog_err("range scopes", e))?
         {
             let (_, val) = item.map_err(|e| catalog_err("read scope", e))?;
-            if let Ok(s) = zerompk::from_msgpack::<StoredScope>(val.value()) {
-                scopes.push(s);
-            }
+            let s = zerompk::from_msgpack::<StoredScope>(val.value())
+                .map_err(|e| catalog_err("deserialize scope", e))?;
+            scopes.push(s);
         }
         Ok(scopes)
     }
@@ -195,9 +195,9 @@ impl SystemCatalog {
             .map_err(|e| catalog_err("range grants", e))?
         {
             let (_, val) = item.map_err(|e| catalog_err("read grant", e))?;
-            if let Ok(g) = zerompk::from_msgpack::<StoredScopeGrant>(val.value()) {
-                grants.push(g);
-            }
+            let g = zerompk::from_msgpack::<StoredScopeGrant>(val.value())
+                .map_err(|e| catalog_err("deserialize scope grant", e))?;
+            grants.push(g);
         }
         Ok(grants)
     }

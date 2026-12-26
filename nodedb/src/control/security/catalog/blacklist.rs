@@ -63,10 +63,13 @@ impl SystemCatalog {
             .range(..)
             .map_err(|e| catalog_err("range blacklist", e))?;
         for item in range {
-            let (_, value) = item.map_err(|e| catalog_err("read blacklist entry", e))?;
-            if let Ok(entry) = zerompk::from_msgpack::<StoredBlacklistEntry>(value.value()) {
-                entries.push(entry);
-            }
+            let (key, value) = item.map_err(|e| catalog_err("read blacklist entry", e))?;
+            // A skipped row is a ban that silently stops applying.
+            let entry =
+                zerompk::from_msgpack::<StoredBlacklistEntry>(value.value()).map_err(|e| {
+                    catalog_err(&format!("deserialize blacklist entry '{}'", key.value()), e)
+                })?;
+            entries.push(entry);
         }
         Ok(entries)
     }

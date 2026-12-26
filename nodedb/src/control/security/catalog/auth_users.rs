@@ -122,27 +122,15 @@ impl SystemCatalog {
             .range(..)
             .map_err(|e| catalog_err("range auth_users", e))?;
         for item in range {
-            let (_, value) = item.map_err(|e| catalog_err("read auth user", e))?;
-            if let Ok(user) = zerompk::from_msgpack::<StoredAuthUser>(value.value()) {
-                users.push(user);
-            }
+            let (key, value) = item.map_err(|e| catalog_err("read auth user", e))?;
+            let user = zerompk::from_msgpack::<StoredAuthUser>(value.value())
+                .map_err(|e| catalog_err(&format!("deserialize auth user '{}'", key.value()), e))?;
+            users.push(user);
         }
         Ok(users)
     }
-
-    /// Delete auth users inactive for longer than the given duration.
-    /// Returns the number of purged records.
-    pub fn purge_inactive_auth_users(&self, inactive_before_secs: u64) -> crate::Result<usize> {
-        let all = self.load_all_auth_users()?;
-        let mut purged = 0;
-
-        for user in &all {
-            if !user.is_active && user.last_seen < inactive_before_secs {
-                self.delete_auth_user(&user.id)?;
-                purged += 1;
-            }
-        }
-
-        Ok(purged)
-    }
 }
+
+#[cfg(test)]
+#[path = "auth_users_tests.rs"]
+mod tests;
