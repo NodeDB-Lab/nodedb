@@ -116,7 +116,12 @@ fn parse_show_versions(sql: &str) -> Result<(String, String, usize), DdlError> {
     let (id_clause, limit) = if let Some(lp) = limit_pos {
         let id_part = &after_where[..lp];
         let limit_part = after_where[lp + 5..].trim().trim_end_matches(';').trim();
-        let limit = limit_part.parse::<usize>().unwrap_or(20);
+        let limit = limit_part.parse::<usize>().map_err(|_| {
+            err(
+                "42601",
+                format!("invalid LIMIT value '{limit_part}'; expected non-negative integer"),
+            )
+        })?;
         (id_part, limit)
     } else {
         (after_where, 20)

@@ -65,6 +65,7 @@ mod calvin_sql_routing;
 mod calvin_txn_edge_update;
 mod calvin_txn_predicate_writes;
 mod calvin_txn_returning;
+mod change_stream_options;
 mod change_stream_sink_read_policy;
 mod check_every_transport;
 mod check_resp_raw_body;
