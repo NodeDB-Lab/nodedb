@@ -94,7 +94,8 @@ pub(super) async fn propose_new_index(
     .refusing_with(
         "42710",
         format!(
-            "index \"{}\" conflicts with an index another transaction committed",
+            "index \"{}\" already exists or its target already has an index: \
+             another transaction committed it first",
             registration.name
         ),
     )
