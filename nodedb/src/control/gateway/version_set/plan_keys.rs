@@ -167,8 +167,17 @@ pub fn touched_collections(plan: &PhysicalPlan) -> Vec<String> {
         PhysicalPlan::Vector(op) => {
             use VectorOp::*;
             match op {
-                Search { collection, .. }
-                | Insert { collection, .. }
+                Search {
+                    collection,
+                    inline_prefilter_plan,
+                    ..
+                } => {
+                    out.push(collection.as_str().to_owned());
+                    if let Some(child) = inline_prefilter_plan {
+                        out.extend(touched_collections(child));
+                    }
+                }
+                Insert { collection, .. }
                 | BatchInsert { collection, .. }
                 | MultiSearch { collection, .. }
                 | Delete { collection, .. }
@@ -348,29 +357,61 @@ pub fn touched_collections(plan: &PhysicalPlan) -> Vec<String> {
         PhysicalPlan::Query(op) => {
             use QueryOp::*;
             match op {
-                Aggregate { collection, .. }
-                | PartialAggregate { collection, .. }
-                | PartialAggregateState { collection, .. }
-                | FacetCounts { collection, .. }
-                | RecursiveScan { collection, .. } => out.push(collection.as_str().to_owned()),
+                Aggregate {
+                    collection, input, ..
+                }
+                | PartialAggregateState {
+                    collection, input, ..
+                }
+                | RecursiveScan {
+                    collection, input, ..
+                } => {
+                    out.push(collection.as_str().to_owned());
+                    if let Some(child) = input {
+                        out.extend(touched_collections(child));
+                    }
+                }
+
+                PartialAggregate { collection, .. } | FacetCounts { collection, .. } => {
+                    out.push(collection.as_str().to_owned())
+                }
 
                 HashJoin {
                     left_collection,
                     right_collection,
+                    left_input,
+                    right_input,
+                    left_bitmap,
+                    right_bitmap,
                     ..
+                } => {
+                    out.push(left_collection.as_str().to_owned());
+                    out.push(right_collection.as_str().to_owned());
+                    let children = [left_input, right_input, left_bitmap, right_bitmap];
+                    for child in children.into_iter().flatten() {
+                        out.extend(touched_collections(child));
+                    }
                 }
-                | NestedLoopJoin {
+
+                NestedLoopJoin {
                     left_collection,
                     right_collection,
+                    left_input,
+                    right_input,
                     ..
                 }
                 | SortMergeJoin {
                     left_collection,
                     right_collection,
+                    left_input,
+                    right_input,
                     ..
                 } => {
                     out.push(left_collection.as_str().to_owned());
                     out.push(right_collection.as_str().to_owned());
+                    for child in [left_input, right_input].into_iter().flatten() {
+                        out.extend(touched_collections(child));
+                    }
                 }
 
                 // A LATERAL join reads its inner collection, its outer side and

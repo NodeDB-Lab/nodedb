@@ -128,14 +128,18 @@ impl GatewayVersionSet {
 
     /// Returns `true` if the set mentions `name` at any stamp.
     pub fn contains_collection(&self, name: &str) -> bool {
-        self.0.iter().any(|(n, _)| n == name)
+        self.0.iter().any(|(n, _)| names_match(n, name))
     }
 
-    /// Returns `true` if the set mentions `name` at exactly `stamp`.
+    /// Returns `true` if the set mentions `name`, and only at `stamp`. A plan
+    /// over two databases can hold one name twice.
     pub fn matches(&self, name: &str, stamp: DescriptorStamp) -> bool {
-        self.0
+        let mut held = self
+            .0
             .iter()
-            .any(|(n, s)| n.as_str() == name && *s == stamp)
+            .filter(|(n, _)| names_match(n, name))
+            .peekable();
+        held.peek().is_some() && held.all(|(_, s)| *s == stamp)
     }
 
     /// Stable u64 hash of this set, used as part of `PlanCacheKey`.
@@ -152,6 +156,16 @@ impl GatewayVersionSet {
     pub fn len(&self) -> usize {
         self.0.len()
     }
+}
+
+/// Whether the set's `held` name is `name`. A set entry outside the default
+/// database reads `{database_id}/{name}`, and invalidation passes the bare
+/// name. A match in another database only costs a re-plan.
+fn names_match(held: &str, name: &str) -> bool {
+    held == name
+        || held.split_once('/').is_some_and(|(database, bare)| {
+            bare == name && !database.is_empty() && database.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 #[cfg(test)]

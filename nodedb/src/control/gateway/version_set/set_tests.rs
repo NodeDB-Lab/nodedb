@@ -172,3 +172,58 @@ fn dedup_on_construction() {
     ]);
     assert_eq!(vs.len(), 1);
 }
+
+/// A clone read holds one name in two databases. The set is current only when
+/// both entries are.
+#[test]
+fn a_name_held_in_two_databases_matches_only_when_every_entry_does() {
+    let stamp = crate::control::planner::descriptor_set::DescriptorStamp::version_only;
+    let vs =
+        GatewayVersionSet::from_pairs(vec![("docs".into(), stamp(1)), ("2/docs".into(), stamp(2))]);
+    assert!(!vs.matches("docs", stamp(2)));
+    assert!(!vs.matches("docs", stamp(1)));
+    assert!(!vs.matches("users", stamp(1)));
+
+    let same =
+        GatewayVersionSet::from_pairs(vec![("docs".into(), stamp(2)), ("2/docs".into(), stamp(2))]);
+    assert!(same.matches("docs", stamp(2)));
+
+    let unnumbered = GatewayVersionSet::from_pairs(vec![("/docs".into(), stamp(1))]);
+    assert!(!unnumbered.contains_collection("docs"));
+}
+
+#[test]
+fn a_vector_prefilter_adds_the_collection_it_reads() {
+    use nodedb_physical::physical_plan::VectorOp;
+    use nodedb_types::SystemTimeScope;
+
+    let prefilter = PhysicalPlan::Kv(KvOp::Get {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "allowed"),
+        key: vec![],
+        rls_filters: vec![],
+        surrogate_ceiling: None,
+        system_time: SystemTimeScope::Current,
+    });
+    let plan = PhysicalPlan::Vector(VectorOp::Search {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+        query_vector: vec![1.0],
+        top_k: Some(5),
+        ef_search: 0,
+        metric: None,
+        filter_bitmap: None,
+        field_name: "embedding".into(),
+        rls_filters: Vec::new(),
+        filters: Vec::new(),
+        inline_prefilter_plan: Some(Box::new(prefilter)),
+        ann_options: Default::default(),
+        skip_payload_fetch: false,
+        payload_filters: Vec::new(),
+        system_time: SystemTimeScope::Current,
+    });
+    let set = GatewayVersionSet::from_plan(&plan, |_| {
+        Ok(crate::control::planner::descriptor_set::DescriptorStamp::version_only(1))
+    })
+    .expect("version set");
+    assert!(set.contains_collection("docs"));
+    assert!(set.contains_collection("allowed"));
+}
