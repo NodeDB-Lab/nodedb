@@ -149,3 +149,62 @@ fn creating_an_existing_org_changes_nothing() {
     assert_eq!(org.tenant_id, 2);
     assert_eq!(org.name, "Acme");
 }
+
+#[test]
+fn set_status_rate_limit_and_quota_update_only_after_persist() {
+    let dir = tempfile::TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("orgs_mutate.redb");
+
+    {
+        let catalog = SystemCatalog::open(&db_path).expect("open catalog");
+        let store = OrgStore::open(catalog).expect("open store");
+        store.create_org("acme", "Acme", 1).unwrap();
+        assert!(store.set_status("acme", "suspended").unwrap());
+        assert!(store.set_rate_limit("acme", 250).unwrap());
+        assert!(store.set_quota("acme", Some(1024), Some(10)).unwrap());
+        let org = store.get("acme").unwrap();
+        assert_eq!(org.status, "suspended");
+        assert_eq!(org.rate_limit_qps, 250);
+        assert_eq!(org.quota_max_storage, 1024);
+        assert_eq!(org.quota_max_members, 10);
+        assert!(!store.set_status("missing", "suspended").unwrap());
+    }
+
+    let catalog = SystemCatalog::open(&db_path).expect("reopen catalog");
+    let reloaded = OrgStore::open(catalog).expect("reopen store");
+    assert_eq!(reloaded.get("acme").unwrap().status, "suspended");
+}
+
+#[test]
+fn catalog_write_error_leaves_in_memory_org_unchanged() {
+    let catalog = SystemCatalog::open_in_memory().unwrap();
+    let store = OrgStore::open(catalog.clone()).unwrap();
+    store.create_org("acme", "Acme", 1).unwrap();
+
+    catalog.fail_next_org_write_for_test();
+    assert!(store.set_status("acme", "suspended").is_err());
+    assert!(store.is_active("acme"));
+    assert_eq!(store.get("acme").unwrap().status, "active");
+    assert_eq!(catalog.get_org("acme").unwrap().unwrap().status, "active");
+
+    catalog.fail_next_org_write_for_test();
+    assert!(store.set_rate_limit("acme", 250).is_err());
+    assert_eq!(store.get("acme").unwrap().rate_limit_qps, 0);
+
+    catalog.fail_next_org_write_for_test();
+    assert!(store.set_quota("acme", Some(1024), Some(10)).is_err());
+    let org = store.get("acme").unwrap();
+    assert_eq!(org.quota_max_storage, 0);
+    assert_eq!(org.quota_max_members, 0);
+
+    assert!(!store.set_status("missing", "suspended").unwrap());
+    assert!(!store.set_rate_limit("missing", 100).unwrap());
+    assert!(!store.set_quota("missing", Some(1), Some(1)).unwrap());
+
+    assert!(store.set_status("acme", "suspended").unwrap());
+    assert!(!store.is_active("acme"));
+    assert_eq!(
+        catalog.get_org("acme").unwrap().unwrap().status,
+        "suspended"
+    );
+}

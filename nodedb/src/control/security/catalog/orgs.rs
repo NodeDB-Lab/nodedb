@@ -32,6 +32,14 @@ pub struct StoredOrgMember {
 
 impl SystemCatalog {
     pub fn put_org(&self, org: &StoredOrg) -> crate::Result<()> {
+        #[cfg(test)]
+        if self
+            .faults
+            .fail_next_org_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(catalog_err("insert org", "injected org write failure"));
+        }
         let bytes = zerompk::to_msgpack_vec(org).map_err(|e| catalog_err("serialize org", e))?;
         let write_txn = self
             .db
@@ -99,10 +107,10 @@ impl SystemCatalog {
             .map_err(|e| catalog_err("open orgs", e))?;
         let mut orgs = Vec::new();
         for item in table.range(..).map_err(|e| catalog_err("range orgs", e))? {
-            let (_, val) = item.map_err(|e| catalog_err("read org", e))?;
-            if let Ok(org) = zerompk::from_msgpack::<StoredOrg>(val.value()) {
-                orgs.push(org);
-            }
+            let (key, val) = item.map_err(|e| catalog_err("read org", e))?;
+            let org = zerompk::from_msgpack::<StoredOrg>(val.value())
+                .map_err(|e| catalog_err(&format!("deserialize org '{}'", key.value()), e))?;
+            orgs.push(org);
         }
         Ok(orgs)
     }
@@ -215,10 +223,8 @@ impl SystemCatalog {
             .map_err(|e| catalog_err("range members", e))?
         {
             let (key, val) = item.map_err(|e| catalog_err("read member", e))?;
-            if key.value().starts_with(&prefix)
-                && let Ok(m) = zerompk::from_msgpack::<StoredOrgMember>(val.value())
-            {
-                members.push(m);
+            if key.value().starts_with(&prefix) {
+                members.push(decode_member(key.value(), val.value())?);
             }
         }
         Ok(members)
@@ -239,12 +245,20 @@ impl SystemCatalog {
             .map_err(|e| catalog_err("range members", e))?
         {
             let (key, val) = item.map_err(|e| catalog_err("read member", e))?;
-            if key.value().ends_with(&suffix)
-                && let Ok(m) = zerompk::from_msgpack::<StoredOrgMember>(val.value())
-            {
-                memberships.push(m);
+            if key.value().ends_with(&suffix) {
+                memberships.push(decode_member(key.value(), val.value())?);
             }
         }
         Ok(memberships)
     }
 }
+
+/// A skipped row is a membership whose suspension or ban stops applying.
+fn decode_member(key: &str, bytes: &[u8]) -> crate::Result<StoredOrgMember> {
+    zerompk::from_msgpack(bytes)
+        .map_err(|e| catalog_err(&format!("deserialize org member '{key}'"), e))
+}
+
+#[cfg(test)]
+#[path = "orgs_tests.rs"]
+mod tests;

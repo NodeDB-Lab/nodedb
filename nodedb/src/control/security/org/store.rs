@@ -98,10 +98,9 @@ impl OrgStore {
         // `members` looks fully populated.
         let mut members = MemberIndex::new();
         for org_id in orgs.keys() {
-            if let Ok(stored_members) = catalog.load_members_for_org(org_id) {
-                for sm in &stored_members {
-                    members.insert(OrgMemberRecord::from_stored(sm));
-                }
+            let stored_members = catalog.load_members_for_org(org_id)?;
+            for sm in &stored_members {
+                members.insert(OrgMemberRecord::from_stored(sm));
             }
         }
         if !orgs.is_empty() {
@@ -163,10 +162,12 @@ impl OrgStore {
     pub fn set_status(&self, org_id: &str, status: &str) -> crate::Result<bool> {
         let mut orgs = self.orgs.write().unwrap_or_else(|p| p.into_inner());
         if let Some(org) = orgs.get_mut(org_id) {
-            org.status = status.into();
+            let mut updated = org.clone();
+            updated.status = status.into();
             if let Some(ref catalog) = self.catalog {
-                catalog.put_org(&org.to_stored())?;
+                catalog.put_org(&updated.to_stored())?;
             }
+            *org = updated;
             Ok(true)
         } else {
             Ok(false)
@@ -177,10 +178,12 @@ impl OrgStore {
     pub fn set_rate_limit(&self, org_id: &str, qps: u64) -> crate::Result<bool> {
         let mut orgs = self.orgs.write().unwrap_or_else(|p| p.into_inner());
         if let Some(org) = orgs.get_mut(org_id) {
-            org.rate_limit_qps = qps;
+            let mut updated = org.clone();
+            updated.rate_limit_qps = qps;
             if let Some(ref catalog) = self.catalog {
-                catalog.put_org(&org.to_stored())?;
+                catalog.put_org(&updated.to_stored())?;
             }
+            *org = updated;
             Ok(true)
         } else {
             Ok(false)
@@ -196,15 +199,17 @@ impl OrgStore {
     ) -> crate::Result<bool> {
         let mut orgs = self.orgs.write().unwrap_or_else(|p| p.into_inner());
         if let Some(org) = orgs.get_mut(org_id) {
+            let mut updated = org.clone();
             if let Some(s) = max_storage {
-                org.quota_max_storage = s;
+                updated.quota_max_storage = s;
             }
             if let Some(m) = max_members {
-                org.quota_max_members = m;
+                updated.quota_max_members = m;
             }
             if let Some(ref catalog) = self.catalog {
-                catalog.put_org(&org.to_stored())?;
+                catalog.put_org(&updated.to_stored())?;
             }
+            *org = updated;
             Ok(true)
         } else {
             Ok(false)
