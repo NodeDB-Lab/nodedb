@@ -168,24 +168,24 @@ impl TableScope {
         qualifier: Option<&str>,
         column: &str,
     ) -> Option<&ResolvedTable> {
-        let col = column.to_lowercase();
+        let col = column;
         if let Some(tref) = qualifier {
             let tref_lower = tref.to_lowercase();
             return match self.tables.get(&tref_lower) {
-                Some(table) if self.column_exists(table, &col) => Some(table),
+                Some(table) if self.column_exists(table, col) => Some(table),
                 Some(_) => None,
                 None => self
                     .outer
                     .as_deref()
-                    .and_then(|outer| outer.resolve_table_for_column(Some(&tref_lower), &col)),
+                    .and_then(|outer| outer.resolve_table_for_column(Some(&tref_lower), col)),
             };
         }
-        match self.resolve_bare(&col) {
+        match self.resolve_bare(col) {
             Ok(BareColumn::Relation(table)) => Some(table),
             Ok(BareColumn::Outer) => self
                 .outer
                 .as_deref()
-                .and_then(|outer| outer.resolve_table_for_column(None, &col)),
+                .and_then(|outer| outer.resolve_table_for_column(None, col)),
             Ok(BareColumn::Output) | Err(_) => None,
         }
     }
@@ -256,23 +256,23 @@ impl TableScope {
 
     /// Reject a column reference that names nothing in scope.
     pub fn check_name(&self, table_ref: Option<&str>, column: &str) -> Result<()> {
-        let col = column.to_lowercase();
+        let col = column;
 
         if let Some(tref) = table_ref {
             let tref_lower = tref.to_lowercase();
             return match self.tables.get(&tref_lower) {
-                Some(table) => self.validate_column(table, &col),
+                Some(table) => self.validate_column(table, col),
                 // A qualifier naming no relation here belongs to the outer
                 // query of a correlated subquery. With no outer scope it is
                 // an unknown relation, not an unknown column.
                 None => match &self.outer {
-                    Some(outer) => outer.check_name(Some(&tref_lower), &col),
+                    Some(outer) => outer.check_name(Some(&tref_lower), col),
                     None => Err(SqlError::UnknownTable { name: tref_lower }),
                 },
             };
         }
 
-        self.resolve_bare(&col).map(|_| ())
+        self.resolve_bare(col).map(|_| ())
     }
 
     /// Where an unqualified column reference resolves.
@@ -289,8 +289,8 @@ impl TableScope {
     /// - None accepts it: the enclosing query's scope is tried, else the
     ///   column is unknown.
     pub fn resolve_bare(&self, column: &str) -> Result<BareColumn<'_>> {
-        let col = column.to_lowercase();
-        if self.output_names.iter().any(|n| n == &col) {
+        let col = column;
+        if self.output_names.iter().any(|n| n == col) {
             return Ok(BareColumn::Output);
         }
         let bare: Vec<&ResolvedTable> = self
@@ -307,27 +307,33 @@ impl TableScope {
         match declared.as_slice() {
             &[table] => return Ok(BareColumn::Relation(table)),
             [] => {}
-            _ => return Err(SqlError::AmbiguousColumn { column: col }),
+            _ => {
+                return Err(SqlError::AmbiguousColumn {
+                    column: col.to_string(),
+                });
+            }
         }
         let accepting: Vec<&ResolvedTable> = bare
             .iter()
             .copied()
-            .filter(|table| self.column_exists(table, &col))
+            .filter(|table| self.column_exists(table, col))
             .collect();
         match accepting.as_slice() {
             &[table] => Ok(BareColumn::Relation(table)),
             [] => match &self.outer {
-                Some(outer) => outer.resolve_bare(&col).map(|_| BareColumn::Outer),
+                Some(outer) => outer.resolve_bare(col).map(|_| BareColumn::Outer),
                 None => Err(SqlError::UnknownColumn {
                     table: self
                         .order
                         .first()
                         .cloned()
                         .unwrap_or_else(|| "<unknown>".into()),
-                    column: col,
+                    column: col.to_string(),
                 }),
             },
-            _ => Err(SqlError::AmbiguousColumn { column: col }),
+            _ => Err(SqlError::AmbiguousColumn {
+                column: col.to_string(),
+            }),
         }
     }
 
@@ -335,8 +341,8 @@ impl TableScope {
     /// on any bare-accessible relation in this scope (or an enclosing query),
     /// rather than matching solely via `open_schema`.
     pub fn has_declared_or_output_column(&self, column: &str) -> bool {
-        let col = column.to_lowercase();
-        if self.output_names.iter().any(|n| n == &col) {
+        let col = column;
+        if self.output_names.iter().any(|n| n == col) {
             return true;
         }
         let in_bare_relation = self
@@ -348,7 +354,7 @@ impl TableScope {
             || self
                 .outer
                 .as_ref()
-                .is_some_and(|outer| outer.has_declared_or_output_column(&col))
+                .is_some_and(|outer| outer.has_declared_or_output_column(col))
     }
 
     /// This scope with column references named for `naming`'s rows.
@@ -370,17 +376,17 @@ impl TableScope {
     /// Reject a `USING (column)` key that `right_ref`'s relation or every
     /// other relation lacks. Both sides of the join must carry it.
     pub fn check_using_column(&self, right_ref: Option<&str>, column: &str) -> Result<()> {
-        let col = column.to_lowercase();
+        let col = column;
         let right_key = right_ref.map(str::to_lowercase);
         let right = right_key.as_deref().and_then(|key| self.tables.get(key));
         let carriers = self
             .order
             .iter()
             .filter(|key| !self.qualified_only.contains(*key))
-            .filter(|key| self.column_exists(&self.tables[*key], &col));
+            .filter(|key| self.column_exists(&self.tables[*key], col));
         let has_both = match (right, right_key.as_deref()) {
             (Some(right), Some(key)) => {
-                self.column_exists(right, &col) && carriers.into_iter().any(|k| k != key)
+                self.column_exists(right, col) && carriers.into_iter().any(|k| k != key)
             }
             _ => carriers.count() >= 2,
         };
@@ -389,7 +395,7 @@ impl TableScope {
         } else {
             Err(SqlError::UnknownColumn {
                 table: right_key.unwrap_or_else(|| "<unknown>".into()),
-                column: col,
+                column: col.to_string(),
             })
         }
     }
@@ -407,15 +413,15 @@ impl TableScope {
     /// Whether the relation registered under `table_ref` resolves the bare
     /// `column`: it declares the column or accepts it by name.
     pub fn relation_resolves(&self, table_ref: &str, column: &str) -> bool {
-        let col = column.to_lowercase();
+        let col = column;
         self.table_by_ref(table_ref).is_some_and(|table| {
-            table.info.columns.iter().any(|c| c.name == col) || self.column_exists(table, &col)
+            table.info.columns.iter().any(|c| c.name == col) || self.column_exists(table, col)
         })
     }
 
     /// The declared column a reference names, when the relation declares it.
     pub fn declared_column(&self, table_ref: Option<&str>, column: &str) -> Option<&ColumnInfo> {
-        let col = column.to_lowercase();
+        let col = column;
         match table_ref {
             Some(tref) => self
                 .table_by_ref(tref)?

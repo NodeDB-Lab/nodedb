@@ -82,6 +82,36 @@ fn metadata_allows_null_key_and_conflict_assignment_while_execute_refuses() {
 }
 
 #[test]
+fn effective_ttl_applies_fixed_and_field_based_collection_policies() {
+    use nodedb_types::KvTtlPolicy;
+
+    let fixed = KvTtlPolicy::FixedDuration { duration_ms: 2_000 };
+    assert_eq!(effective_ttl_ms(None, Some(&fixed), &[], 10_000), 2_000);
+    assert_eq!(
+        effective_ttl_ms(Some(5), Some(&fixed), &[], 10_000),
+        5_000,
+        "explicit per-row ttl must override collection policy"
+    );
+
+    let field_based = KvTtlPolicy::FieldBased {
+        field: "last_active".into(),
+        offset_ms: 2_000,
+    };
+    let future_cols = vec![("last_active".to_string(), SqlValue::Int(15_000))];
+    assert_eq!(
+        effective_ttl_ms(None, Some(&field_based), &future_cols, 10_000),
+        7_000
+    );
+    let past_cols = vec![("last_active".to_string(), SqlValue::Int(1_000))];
+    assert_eq!(
+        effective_ttl_ms(None, Some(&field_based), &past_cols, 10_000),
+        1,
+        "already-expired field-based ttl must clamp to 1ms, never 0 (infinite)"
+    );
+    assert_eq!(effective_ttl_ms(None, None, &[], 10_000), 0);
+}
+
+#[test]
 fn batch_insert_converts_per_row_ttl_secs_to_entry_ttls_ms() {
     let batch = vec![
         (
