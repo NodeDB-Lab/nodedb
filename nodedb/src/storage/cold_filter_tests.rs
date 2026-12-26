@@ -181,3 +181,23 @@ fn batches_to_rows_conversion() {
     );
     assert_eq!(doc.get("age"), Some(&nodedb_types::Value::Integer(25)));
 }
+
+/// Text statistics that are not UTF-8 bound nothing, so the row group is read.
+#[test]
+fn text_statistics_that_are_not_utf8_keep_the_row_group() {
+    use parquet::data_type::ByteArray;
+    let bounds = |min: &[u8], max: &[u8]| {
+        Statistics::byte_array(
+            Some(ByteArray::from(min.to_vec())),
+            Some(ByteArray::from(max.to_vec())),
+            None,
+            Some(0),
+            false,
+        )
+    };
+    let value = Value::String("m".into());
+    assert!(stat_might_contain(&bounds(b"a", b"z"), &value));
+    assert!(!stat_might_contain(&bounds(b"n", b"z"), &value));
+    assert!(stat_might_contain(&bounds(b"a", b"z\xff"), &value));
+    assert!(stat_might_contain(&bounds(b"\xff", b"\xff"), &value));
+}
