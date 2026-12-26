@@ -3,7 +3,7 @@
 //! Column reads of the columnar-family engines: columnar, timeseries, and
 //! spatial.
 
-use nodedb_physical::physical_plan::{ColumnarOp, SpatialOp, TimeseriesOp};
+use nodedb_physical::physical_plan::{ColumnarInsertIntent, ColumnarOp, SpatialOp, TimeseriesOp};
 
 use super::reads::{Clause, NodeReads};
 
@@ -20,9 +20,21 @@ pub(super) fn columnar_reads(op: &ColumnarOp, out: &mut NodeReads) -> crate::Res
             out.computed_bytes(computed_columns)?;
         }
         ColumnarOp::Insert {
+            intent,
             on_conflict_updates,
             ..
-        } => out.updates(on_conflict_updates),
+        } => {
+            // A duplicate-key refusal, a skipped row, or an on-conflict update
+            // reports whether the key exists.
+            if matches!(
+                intent,
+                ColumnarInsertIntent::InsertUnique | ColumnarInsertIntent::InsertIfAbsent
+            ) || !on_conflict_updates.is_empty()
+            {
+                out.key_lookup = true;
+            }
+            out.updates(on_conflict_updates);
+        }
         ColumnarOp::Update {
             filters, updates, ..
         }

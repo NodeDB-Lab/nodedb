@@ -2,7 +2,7 @@
 
 //! Column reads of the key-value engine's operations.
 
-use nodedb_physical::physical_plan::KvOp;
+use nodedb_physical::physical_plan::{KvBatchIntent, KvCounterShape, KvOp};
 
 use super::reads::{Clause, NodeReads};
 
@@ -27,10 +27,31 @@ pub(super) fn reads(op: &KvOp, out: &mut NodeReads) -> crate::Result<()> {
             out.computed_bytes(computed_columns)?;
             out.sort_keys(sort_keys);
         }
+        // Both answers tell whether the key exists: the affected count of an
+        // update, or insert against update.
         KvOp::InsertOnConflictUpdate { updates, .. } | KvOp::FieldSet { updates, .. } => {
             out.kv_key_op = true;
+            out.key_lookup = true;
             out.updates(updates);
         }
+        KvOp::BatchPut { intent, .. } => match intent {
+            KvBatchIntent::Insert
+            | KvBatchIntent::InsertIfAbsent
+            | KvBatchIntent::UpdateIfPresent => {
+                out.kv_key_op = true;
+                out.key_lookup = true;
+            }
+            KvBatchIntent::Merge { updates, .. } => {
+                out.kv_key_op = true;
+                out.key_lookup = true;
+                out.updates(updates);
+            }
+            // The batch overwrites every key.
+            KvBatchIntent::Put
+            | KvBatchIntent::Upsert
+            | KvBatchIntent::UpsertPreserve { .. }
+            | KvBatchIntent::CarryAbsoluteExpiry => {}
+        },
         KvOp::PredicateUpdate {
             filters, updates, ..
         } => {
@@ -43,13 +64,41 @@ pub(super) fn reads(op: &KvOp, out: &mut NodeReads) -> crate::Result<()> {
             out.filter_bytes(filters)?;
         }
         KvOp::ResolveWrite(inner) => reads(inner, out)?,
-        // A read or delete by key reports whether the key exists.
+        // A read, delete, or conditional insert by key reports whether the key exists.
         KvOp::Get { .. }
         | KvOp::Delete { .. }
         | KvOp::GetTtl { .. }
         | KvOp::BatchGet { .. }
         | KvOp::FieldGet { .. }
-        | KvOp::GetSet { .. } => {
+        | KvOp::GetSet { .. }
+        | KvOp::Insert { .. }
+        | KvOp::InsertIfAbsent { .. } => {
+            out.kv_key_op = true;
+            out.key_lookup = true;
+        }
+        // A transfer also tests the balance it reads from `field`.
+        KvOp::Transfer { field, .. } => {
+            out.kv_key_op = true;
+            out.key_lookup = true;
+            out.field(field, Clause::Filter);
+        }
+        // A counter answers the value it moved, so a delta of 0 reads it.
+        KvOp::Incr { shape, .. } | KvOp::IncrFloat { shape, .. } => {
+            out.kv_key_op = true;
+            out.key_lookup = true;
+            match shape {
+                // The engine picks the first numeric column of a stored map.
+                KvCounterShape::Raw => out.every_column = Some(Clause::Filter),
+                KvCounterShape::Typed { column, .. } => {
+                    if let Some(column) = column {
+                        out.field(column, Clause::Filter);
+                    }
+                }
+            }
+        }
+        // A move fails on an absent key, and a TTL change reports whether the
+        // key exists.
+        KvOp::TransferItem { .. } | KvOp::Expire { .. } | KvOp::Persist { .. } => {
             out.kv_key_op = true;
             out.key_lookup = true;
         }
@@ -61,22 +110,12 @@ pub(super) fn reads(op: &KvOp, out: &mut NodeReads) -> crate::Result<()> {
             out.key_lookup = true;
             out.every_column = Some(super::reads::Clause::Filter);
         }
-        // Writes of a caller-supplied entry, counters, sorted-index reads,
-        // DDL, and maintenance read no value column in a predicate or an
-        // expression.
+        // Writes of a caller-supplied entry, sorted-index reads, DDL, and
+        // maintenance read no value column in a predicate or an expression.
         KvOp::Put { .. }
-        | KvOp::Insert { .. }
-        | KvOp::InsertIfAbsent { .. }
-        | KvOp::Expire { .. }
-        | KvOp::Persist { .. }
-        | KvOp::BatchPut { .. }
         | KvOp::RegisterIndex { .. }
         | KvOp::DropIndex { .. }
         | KvOp::Truncate { .. }
-        | KvOp::Incr { .. }
-        | KvOp::IncrFloat { .. }
-        | KvOp::Transfer { .. }
-        | KvOp::TransferItem { .. }
         | KvOp::RegisterSortedIndex { .. }
         | KvOp::DropSortedIndex { .. }
         | KvOp::SortedIndexRank { .. }
