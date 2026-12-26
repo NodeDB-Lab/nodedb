@@ -78,7 +78,8 @@ pub(super) struct StoreState {
     /// them from the records their floors keep.
     pub(super) parked: Vec<ParkedStream>,
     /// Session streams whose abandon proposal failed, and the target the
-    /// abandon entry goes to. The abandoner retries each while it is open.
+    /// abandon entry goes to. The abandoner retries each, open here or not,
+    /// until it leaves this map.
     pub(super) abandons: BTreeMap<RedoStreamId, RedoEntryTarget>,
 }
 
@@ -358,6 +359,7 @@ impl RedoChunkStore {
     pub fn take_for_final(&self, stream: &RedoStreamId) -> Option<OpenStream> {
         let mut state = self.lock();
         let taken = state.streams.remove(stream);
+        state.abandons.remove(stream);
         self.note_open(&state);
         taken
     }
@@ -399,6 +401,7 @@ impl RedoChunkStore {
             let mut state = self.lock();
             state.streams.remove(&stream);
             state.pending.remove(&stream);
+            state.abandons.remove(&stream);
             self.note_open(&state);
         }
         let lsn = self
@@ -418,10 +421,15 @@ impl RedoChunkStore {
             return;
         }
         let mut state = self.lock();
-        state
-            .streams
-            .retain(|_, open| open.group_id != group_id || open.term >= term);
-        self.note_open(&state);
+        let state = &mut *state;
+        state.streams.retain(|stream, open| {
+            let keep = open.group_id != group_id || open.term >= term;
+            if !keep {
+                state.abandons.remove(stream);
+            }
+            keep
+        });
+        self.note_open(state);
     }
 
     /// Drop every stream of the Calvin position `at`. The position applied

@@ -3,9 +3,12 @@
 //! The session streams whose abandon proposal failed.
 //!
 //! The session proposes an abandon once. When that proposal fails, the
-//! stream joins this queue, and the abandoner retries it while the stream is
-//! open on this node. The stream closes once its proposer's term ends, so
-//! the term bounds the retries.
+//! stream joins this queue, and the abandoner retries it until an abandon
+//! applies. A stream leaves the queue too when its final entry takes it. An
+//! open stream also leaves when a later term of its group closes it. A
+//! stream that never opened here has no term to end, so it leaves when its
+//! abandon or its final entry applies, or when the abandoner stops retrying
+//! on a node that left the stream's group.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -38,15 +41,21 @@ impl RedoChunkStore {
         self.abandon_wake.notify_one();
     }
 
-    /// The queued abandons whose stream is open. Drops every queued abandon
-    /// whose stream closed.
-    pub fn due_abandons(&self) -> Vec<DueAbandon> {
-        let mut state = self.lock();
-        let state = &mut *state;
-        let streams = &state.streams;
-        state
+    /// Every queued abandon and its target, open stream or not. A stream
+    /// whose first chunk never applies has no other way out of the queue.
+    pub fn queued_abandons(&self) -> Vec<(RedoStreamId, RedoEntryTarget)> {
+        self.lock()
             .abandons
-            .retain(|stream, _| streams.contains_key(stream));
+            .iter()
+            .map(|(stream, target)| (*stream, *target))
+            .collect()
+    }
+
+    /// The queued abandons whose stream is open here, each with the facts of
+    /// its stream.
+    pub fn due_abandons(&self) -> Vec<DueAbandon> {
+        let state = self.lock();
+        let streams = &state.streams;
         state
             .abandons
             .iter()
