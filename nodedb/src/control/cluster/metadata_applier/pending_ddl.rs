@@ -213,7 +213,7 @@ impl MetadataCommitApplier {
             .objects
             .iter()
             .filter_map(|object| match object {
-                PendingDdlObject::Alter { entry, .. } => altered_descriptor(entry, &shared),
+                PendingDdlObject::Alter { entry, .. } => altered_descriptor(entry),
                 PendingDdlObject::Create { .. } => None,
             })
             .map(|descriptor_id| (descriptor_id, nodedb_cluster::DrainOwner::Ddl))
@@ -378,18 +378,14 @@ fn object_entry(object: &PendingDdlObject) -> &MetadataEntry {
 }
 
 /// The descriptor a reserved alter drained, from its catalog entry.
-fn altered_descriptor(
-    entry: &MetadataEntry,
-    shared: &crate::control::state::SharedState,
-) -> Option<nodedb_cluster::DescriptorId> {
+fn altered_descriptor(entry: &MetadataEntry) -> Option<nodedb_cluster::DescriptorId> {
     let payload = match entry {
         MetadataEntry::CatalogDdl { payload }
         | MetadataEntry::CatalogDdlAudited { payload, .. } => payload,
         _ => return None,
     };
     let decoded = catalog_entry::decode(payload).ok()?;
-    crate::control::lease::descriptor_id_and_prior_version(&decoded, shared)
-        .map(|(descriptor_id, _)| descriptor_id)
+    crate::control::lease::descriptor_id_for_implicit_clear(&decoded)
 }
 
 /// `(database_id, tenant_id, name)` when `entry` is a collection create —

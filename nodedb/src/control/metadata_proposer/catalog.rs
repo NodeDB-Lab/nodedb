@@ -153,7 +153,7 @@ async fn drain_prior_version(
     drains: &mut DrainHolds<'_>,
 ) -> Result<(), Error> {
     let Some((descriptor_id, prior_version)) =
-        crate::control::lease::descriptor_id_and_prior_version(entry, shared)
+        crate::control::lease::descriptor_id_and_prior_version(entry, shared)?
     else {
         return Ok(());
     };
