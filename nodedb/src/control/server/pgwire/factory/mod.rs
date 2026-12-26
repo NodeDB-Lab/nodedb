@@ -14,6 +14,7 @@ mod auth;
 mod provider;
 mod server;
 mod startup;
+mod startup_gate;
 
 pub use auth::NodeDbAuthSource;
 pub use server::NodeDbPgHandlerFactory;
