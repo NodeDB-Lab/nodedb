@@ -36,6 +36,7 @@ Each stored entry also records `auth_user_id`, `auth_user_name`, and `session_id
 | `session_revoked`                      | Minimal  | Open session revoked                           |
 | `audit_bus_lagged`                     | Minimal  | Audit bus dropped events, rows may be missing  |
 | `audit_checkpoint`                     | Minimal  | Retention prune checkpoint                     |
+| `audit_record_quarantined`             | Minimal  | Undecodable audit WAL record, bytes in detail  |
 | `privilege_change`                     | Standard | GRANT, REVOKE, role changes                    |
 | `session_connect`                      | Standard | New connection                                 |
 | `session_disconnect`                   | Standard | Connection closed                              |

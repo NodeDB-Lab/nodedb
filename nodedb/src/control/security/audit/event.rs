@@ -141,6 +141,10 @@ pub enum AuditEvent {
     /// A statement's durable record of intent, written before its mutation commits.
     /// A record that fails refuses the action, so a row here does not prove the action ran.
     ActionIntent = 47,
+    /// A flush or a boot found an audit WAL record it cannot decode. The row's
+    /// detail holds the record bytes in hex, so the truncation that follows
+    /// loses none.
+    AuditRecordQuarantined = 48,
 }
 
 impl AuditEvent {
@@ -198,6 +202,7 @@ impl AuditEvent {
             Self::DatabaseIdleTimeoutChanged => 45,
             Self::OidcProviderChanged => 46,
             Self::ActionIntent => 47,
+            Self::AuditRecordQuarantined => 48,
         }
     }
 
@@ -251,7 +256,8 @@ impl AuditEvent {
             | Self::DatabaseAuditDmlChanged
             | Self::DatabaseIdleTimeoutChanged
             | Self::OidcProviderChanged
-            | Self::ActionIntent => false,
+            | Self::ActionIntent
+            | Self::AuditRecordQuarantined => false,
         }
     }
 
@@ -308,6 +314,7 @@ impl AuditEvent {
             Self::DatabaseIdleTimeoutChanged => "database_idle_timeout_changed",
             Self::OidcProviderChanged => "oidc_provider_changed",
             Self::ActionIntent => "action_intent",
+            Self::AuditRecordQuarantined => "audit_record_quarantined",
         }
     }
 
@@ -342,6 +349,7 @@ impl AuditEvent {
             // they are never filtered out even in the lowest-verbosity mode.
             Self::SessionRevoked => AuditLevel::Minimal,
             Self::AuditBusLagged => AuditLevel::Minimal,
+            Self::AuditRecordQuarantined => AuditLevel::Minimal,
             // Denial events are security-critical: always at Minimal.
             Self::PermissionDenied => AuditLevel::Minimal,
             Self::RlsRejected => AuditLevel::Minimal,

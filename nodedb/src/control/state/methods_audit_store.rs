@@ -65,19 +65,28 @@ impl SharedState {
 
     /// Visit the entries of `range` from the audit WAL, one at a time, in ascending seq order.
     ///
-    /// A record outside `range` is never kept. A malformed record is skipped with a warning.
+    /// A record outside `range` is never kept. A malformed record is skipped with a warning,
+    /// and its `(data_lsn, bytes)` go into `malformed` when the caller passes one.
     /// The visitor can see an entry twice, when a truncation restarts the scan.
     fn visit_wal_only(
         &self,
         range: WalOnlyRange,
+        mut malformed: Option<&mut Vec<(u64, Vec<u8>)>>,
         mut visit: impl FnMut(AuditEntry) -> crate::Result<()>,
     ) -> crate::Result<()> {
-        self.wal.scan_audit_entries(|_data_lsn, bytes| {
+        self.wal.scan_audit_entries(|data_lsn, bytes| {
             match zerompk::from_msgpack::<AuditEntry>(bytes) {
                 Ok(entry) if entry.seq > range.through_seq => return Ok(ControlFlow::Break(())),
                 Ok(entry) if entry.seq >= range.first_seq => visit(entry)?,
                 Ok(_) => {}
-                Err(e) => warn!(error = %e, "skipping malformed audit WAL record"),
+                Err(e) => {
+                    warn!(error = %e, data_lsn, "skipping malformed audit WAL record");
+                    if let Some(found) = malformed.as_deref_mut()
+                        && !found.iter().any(|(lsn, b)| *lsn == data_lsn && b == bytes)
+                    {
+                        found.push((data_lsn, bytes.to_vec()));
+                    }
+                }
             }
             Ok(ControlFlow::Continue(()))
         })
@@ -95,7 +104,7 @@ impl SharedState {
             return Ok(Vec::new());
         };
         let mut newest: BTreeMap<u64, AuditEntry> = BTreeMap::new();
-        self.visit_wal_only(range, |entry| {
+        self.visit_wal_only(range, None, |entry| {
             if filter(&entry) {
                 newest.insert(entry.seq, entry);
                 if newest.len() > limit {
@@ -198,7 +207,7 @@ impl SharedState {
             })?;
             let mut buffered = buffered.iter().peekable();
             if let Some(range) = wal_only {
-                self.visit_wal_only(range, |entry| {
+                self.visit_wal_only(range, None, |entry| {
                     // The two sources interleave by seq.
                     while let Some(earlier) = buffered.next_if(|e| e.seq <= entry.seq) {
                         feed.push(earlier);
@@ -298,7 +307,8 @@ impl SharedState {
         let chunk_len = crate::control::security::audit::DEFAULT_FLUSH_BOUND;
         let mut chunk = Vec::with_capacity(chunk_len);
         let mut committed = 0usize;
-        let scanned = self.visit_wal_only(range, |entry| {
+        let mut malformed = Vec::new();
+        let scanned = self.visit_wal_only(range, Some(&mut malformed), |entry| {
             chunk.push(entry);
             if chunk.len() >= chunk_len {
                 self.commit_audit_entries(&chunk)?;
@@ -307,7 +317,9 @@ impl SharedState {
             }
             Ok(())
         });
-        let last_chunk = scanned.and_then(|()| self.commit_audit_entries(&chunk));
+        let last_chunk = scanned
+            .and_then(|()| self.commit_audit_entries(&chunk))
+            .and_then(|()| self.quarantine_audit_records(&malformed));
         if let Err(e) = last_chunk {
             warn!(
                 error = %e,
@@ -323,6 +335,37 @@ impl SharedState {
         );
         self.lock_audit().note_wal_only_committed(range);
         true
+    }
+
+    /// Record each undecodable audit WAL record as a row whose detail holds its bytes.
+    ///
+    /// The row reaches the audit WAL before the truncation that drops the record.
+    /// A row that is not durable returns an error, so the flush keeps the record.
+    fn quarantine_audit_records(&self, records: &[(u64, Vec<u8>)]) -> crate::Result<()> {
+        for (data_lsn, bytes) in records {
+            let detail =
+                crate::control::security::audit::restore::quarantine_detail(*data_lsn, bytes);
+            // The record stays in the WAL until a later flush truncates past it,
+            // so a flush can meet it again.
+            let quarantined = self.recent_audit_entries(1, |entry| {
+                entry.event == AuditEvent::AuditRecordQuarantined && entry.detail == detail
+            })?;
+            if !quarantined.is_empty() {
+                continue;
+            }
+            let (durable, seq, _) = self.audit_record_buffered(
+                AuditEvent::AuditRecordQuarantined,
+                None,
+                None,
+                "audit_flush",
+                &detail,
+            );
+            if let Err(e) = durable {
+                crate::diag::audit_wal_append_failed(&e, seq);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Apply the age and count retention limits to the persisted audit log.
