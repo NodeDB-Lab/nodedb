@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 /// When `endpoint` is empty, snapshots are stored on the local filesystem
 /// under `local_dir` (default: `{data_dir}/snapshots`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotStorageSettings {
     /// S3-compatible endpoint URL. Empty = local filesystem (default).
     #[serde(default)]

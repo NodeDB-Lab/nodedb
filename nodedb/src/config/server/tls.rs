@@ -89,6 +89,7 @@ impl EncryptionSettings {
 /// key_path = "/etc/nodedb/keys/backup.key"
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackupEncryptionSettings {
     /// Path to the 32-byte AES-256-GCM key file used to wrap per-backup DEKs.
     /// Generate with: `head -c 32 /dev/urandom > /etc/nodedb/keys/backup.key`
@@ -100,6 +101,7 @@ pub struct BackupEncryptionSettings {
 /// When this section is present, TLS is enabled for all protocols by default.
 /// Use per-protocol flags to selectively disable TLS on individual listeners.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsSettings {
     /// Path to server certificate (PEM).
     pub cert_path: PathBuf,

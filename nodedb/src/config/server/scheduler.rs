@@ -173,6 +173,7 @@ impl<'de> Deserialize<'de> for CronTimezone {
 /// the [`cron_timezone`](SchedulerConfig::cron_timezone) offset shifts UTC
 /// epoch time into the configured local time before field decomposition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchedulerConfig {
     /// UTC offset applied when evaluating cron expressions.
     ///

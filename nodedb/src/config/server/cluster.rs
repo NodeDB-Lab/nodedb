@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// replication_factor = 3
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterSettings {
     /// Unique node ID within the cluster. Must be unique and non-zero.
     pub node_id: u64,
@@ -141,6 +142,7 @@ pub struct ClusterSettings {
 /// All paths are read once at node startup. See `nodedb-cluster::TlsCredentials`
 /// for the runtime representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsPaths {
     /// Node certificate (PEM).
     pub cert: PathBuf,

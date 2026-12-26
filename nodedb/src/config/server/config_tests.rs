@@ -486,3 +486,21 @@ fn from_file_accepts_the_ends_of_the_startup_bound_range() {
         assert_eq!(cfg.tuning.startup.raft_ready_timeout_ms, value);
     }
 }
+
+#[test]
+fn server_subsections_reject_unknown_fields() {
+    for toml_body in [
+        "[retention]\nunknown_key = 1\n",
+        "[scheduler]\nunknown_key = 1\n",
+        "[snapshot_storage]\nunknown_key = 1\n",
+        "[checkpoint]\nunknown_key = 1\n",
+        "[cold_storage]\nunknown_key = 1\n",
+        "[cluster]\nnode_id = 1\nlisten = \"127.0.0.1:9400\"\nseed_nodes = [\"127.0.0.1:9400\"]\nunknown_key = 1\n",
+        "[cluster]\nnode_id = 1\nlisten = \"127.0.0.1:9400\"\nseed_nodes = [\"127.0.0.1:9400\"]\n[cluster.tls]\ncert = \"a\"\nkey = \"b\"\nca = \"c\"\nunknown_key = 1\n",
+    ] {
+        assert!(
+            toml::from_str::<ServerConfig>(toml_body).is_err(),
+            "expected unknown field rejection for:\n{toml_body}"
+        );
+    }
+}

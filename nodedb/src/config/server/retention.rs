@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 /// gc_sweep_interval_secs = 60
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetentionSettings {
     /// Default retention window (days) for soft-deleted collections.
     /// Per-tenant `tenant_config.deactivated_collection_retention_days`

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 /// metrics_interval_secs = 15
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     /// PromQL engine and `/obsv/api/v1/*` endpoints.
     #[serde(default)]
@@ -43,6 +44,7 @@ pub struct ObservabilityConfig {
 
 /// PromQL engine configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromqlConfig {
     /// Enable PromQL endpoints (`/obsv/api/v1/*`).
     /// Requires the `promql` cargo feature at compile time.
@@ -58,6 +60,7 @@ impl Default for PromqlConfig {
 
 /// OpenTelemetry Protocol configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OtlpConfig {
     /// OTLP receiver (ingest from external services).
     #[serde(default)]
@@ -70,6 +73,7 @@ pub struct OtlpConfig {
 
 /// OTLP receiver configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OtlpReceiverConfig {
     /// Enable OTLP ingest endpoints.
     /// Requires the `otel` cargo feature at compile time.
@@ -97,6 +101,7 @@ impl Default for OtlpReceiverConfig {
 
 /// OTLP export configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OtlpExportConfig {
     /// Enable OTLP export of NodeDB's own metrics/traces.
     #[serde(default)]
