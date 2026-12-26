@@ -26,6 +26,7 @@
 //! while applying unconditionally.
 
 use crate::control::security::net::Cidr;
+use crate::control::security::time::parse_duration_secs;
 
 use super::condition::{DEFAULT_STEP_UP_SECS, GrantCondition, WEEKDAYS, WEEKENDS};
 
@@ -38,12 +39,14 @@ const HOURS_PER_DAY: u8 = 24;
 /// not as a step-up with a garbage interval).
 const CLAUSE_KEYWORDS: [&str; 5] = ["WHEN", "REQUIRE", "EXPIRES", "GRACE", "ON"];
 
-/// Parse every condition clause out of a `GRANT SCOPE` token slice.
+/// Parse every condition clause out of the `GRANT SCOPE` clause tail, the
+/// tokens after the grantee.
 ///
-/// Tokens that belong to other clauses (`EXPIRES`, `GRACE PERIOD`, `ON
-/// EXPIRE`, the grantee, ...) are skipped; only `WHEN` and `REQUIRE` clauses
-/// are consumed, and those are parsed strictly.
+/// The tail holds condition and expiry clauses only. Any other token is
+/// refused: a misspelled `WHEN` or `REQUIRE` must not leave the grant
+/// unconditional.
 pub fn parse_conditions(tokens: &[&str]) -> crate::Result<Vec<GrantCondition>> {
+    let tokens = &without_terminator(tokens)[..];
     let mut conditions = Vec::new();
     let mut i = 0;
 
@@ -57,11 +60,64 @@ pub fn parse_conditions(tokens: &[&str]) -> crate::Result<Vec<GrantCondition>> {
             conditions.push(condition);
             i = next;
         } else {
-            i += 1;
+            i = skip_expiry_clause(tokens, i)?;
         }
     }
 
     Ok(conditions)
+}
+
+/// `tokens` without the semicolons that close the statement.
+pub fn without_terminator<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
+    let mut tokens = tokens.to_vec();
+    while let Some(last) = tokens.pop() {
+        let last = last.trim_end_matches(';');
+        if !last.is_empty() {
+            tokens.push(last);
+            break;
+        }
+    }
+    tokens
+}
+
+/// Check the expiry clause that starts at `start` and return the index past
+/// it. The grant handler reads the clause values.
+fn skip_expiry_clause(tokens: &[&str], start: usize) -> crate::Result<usize> {
+    let word = tokens[start];
+    if keyword_is(word, "EXPIRES") {
+        let at = token_at(tokens, start + 1, "EXPIRES <timestamp>")?;
+        if at.trim_matches('\'').parse::<u64>().is_err() {
+            return Err(condition_error(format!(
+                "EXPIRES {at}: expected a Unix timestamp in seconds"
+            )));
+        }
+        return Ok(start + 2);
+    }
+    if keyword_is(word, "GRACE") {
+        expect_keyword(tokens, start + 1, "PERIOD")?;
+        let period = token_at(tokens, start + 2, "GRACE PERIOD <duration>")?;
+        if parse_duration_secs(period).is_none() {
+            return Err(condition_error(format!(
+                "GRACE PERIOD {period}: expected a duration such as 7d or 24h"
+            )));
+        }
+        return Ok(start + 3);
+    }
+    if keyword_is(word, "ON") {
+        expect_keyword(tokens, start + 1, "EXPIRE")?;
+        let action = token_at(tokens, start + 2, "ON EXPIRE <REVOKE ALL | GRANT SCOPE>")?;
+        if keyword_is(action, "REVOKE") {
+            expect_keyword(tokens, start + 3, "ALL")?;
+            return Ok(start + 4);
+        }
+        expect_keyword(tokens, start + 2, "GRANT")?;
+        expect_keyword(tokens, start + 3, "SCOPE")?;
+        token_at(tokens, start + 4, "ON EXPIRE GRANT SCOPE '<name>'")?;
+        return Ok(start + 5);
+    }
+    Err(condition_error(format!(
+        "unexpected {word}: expected WHEN, REQUIRE, EXPIRES, GRACE PERIOD, or ON EXPIRE"
+    )))
 }
 
 /// `WHEN BETWEEN '<start>' AND '<end>' [ON <day selector>]`, starting at the
@@ -132,7 +188,7 @@ fn parse_requirement(tokens: &[&str], start: usize) -> crate::Result<(GrantCondi
         return Ok((GrantCondition::RequireDeviceTrust, start + 2));
     }
     if keyword_is(kind, "STEP_UP") {
-        return Ok(parse_step_up(tokens, start));
+        return parse_step_up(tokens, start);
     }
     if keyword_is(kind, "IP") {
         return parse_require_ip(tokens, start);
@@ -144,26 +200,24 @@ fn parse_requirement(tokens: &[&str], start: usize) -> crate::Result<(GrantCondi
 }
 
 /// `REQUIRE STEP_UP [<seconds>]`. An omitted interval defaults to
-/// [`DEFAULT_STEP_UP_SECS`].
-fn parse_step_up(tokens: &[&str], start: usize) -> (GrantCondition, usize) {
+/// [`DEFAULT_STEP_UP_SECS`]. A token that is neither an interval nor the next
+/// clause is refused: defaulting it would weaken the condition.
+fn parse_step_up(tokens: &[&str], start: usize) -> crate::Result<(GrantCondition, usize)> {
     match tokens.get(start + 2) {
-        Some(token) if !is_clause_keyword(token) => match token.parse::<u64>() {
-            Ok(max_age_secs) => (GrantCondition::StepUpAuth { max_age_secs }, start + 3),
-            // Not an interval and not a clause opener — leave it for the
-            // outer scan, which skips tokens belonging to other clauses.
-            Err(_) => (
-                GrantCondition::StepUpAuth {
-                    max_age_secs: DEFAULT_STEP_UP_SECS,
-                },
-                start + 2,
-            ),
-        },
-        _ => (
+        Some(word) if !is_clause_keyword(word) => {
+            let max_age_secs = word.parse::<u64>().map_err(|_| {
+                condition_error(format!(
+                    "REQUIRE STEP_UP {word}: expected a number of seconds"
+                ))
+            })?;
+            Ok((GrantCondition::StepUpAuth { max_age_secs }, start + 3))
+        }
+        _ => Ok((
             GrantCondition::StepUpAuth {
                 max_age_secs: DEFAULT_STEP_UP_SECS,
             },
             start + 2,
-        ),
+        )),
     }
 }
 

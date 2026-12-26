@@ -166,9 +166,8 @@ fn parse_delegation<'a>(parts: &[&'a str]) -> Result<Delegation<'a>, DdlError> {
     let mut expires_secs = 86_400; // Default 1 day.
     if keyword(at, "EXPIRES") {
         let value = parts.get(at + 1).ok_or_else(syntax)?;
-        expires_secs =
-            crate::control::server::shared::ddl::neutral::auth_user::parse_duration_public(value)
-                .ok_or_else(|| err("42601", format!("invalid EXPIRES duration: {value}")))?;
+        expires_secs = crate::control::security::time::parse_duration_secs(value)
+            .ok_or_else(|| err("42601", format!("invalid EXPIRES duration: {value}")))?;
         at += 2;
     }
 

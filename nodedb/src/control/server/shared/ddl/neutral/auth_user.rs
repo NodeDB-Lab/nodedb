@@ -23,6 +23,7 @@ use serde_json::{Map, Value as JsonValue};
 use crate::control::security::auth_context::AuthStatus;
 use crate::control::security::catalog::{StoredAuthUser, SystemCatalog};
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::time::parse_duration_secs;
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
@@ -310,27 +311,6 @@ pub fn show_auth_users(
         .collect();
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
-}
-
-/// Public re-export of duration parser for use by other DDL modules.
-pub fn parse_duration_public(s: &str) -> Option<u64> {
-    parse_duration_secs(s)
-}
-
-/// Parse a duration string like "90d", "24h", "3600s" to seconds.
-fn parse_duration_secs(s: &str) -> Option<u64> {
-    let s = s.trim();
-    if let Some(n) = s.strip_suffix('d') {
-        let n: u64 = n.parse().ok()?;
-        n.checked_mul(86_400)
-    } else if let Some(n) = s.strip_suffix('h') {
-        let n: u64 = n.parse().ok()?;
-        n.checked_mul(3_600)
-    } else if let Some(n) = s.strip_suffix('s') {
-        n.parse().ok()
-    } else {
-        s.parse().ok()
-    }
 }
 
 #[cfg(test)]
