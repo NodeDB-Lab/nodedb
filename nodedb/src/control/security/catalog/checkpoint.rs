@@ -3,6 +3,8 @@
 //! Named checkpoint records persisted in the system catalog.
 //!
 //! Key format: `"{database_id}:{tenant_id}:{collection}:{doc_id}:{name}"`.
+//! A `:` inside a collection or document name is escaped, so two documents
+//! never share a key.
 //!
 //! The database segment scopes the row: `collection` and `doc_id` are both
 //! database-relative, so a shared key lets one database read and drop the
@@ -33,7 +35,11 @@ impl CheckpointRecord {
     }
 
     pub fn doc_prefix(database_id: u64, tenant_id: u64, collection: &str, doc_id: &str) -> String {
-        format!("{database_id}:{tenant_id}:{collection}:{doc_id}:")
+        format!(
+            "{}{}:",
+            collection_prefix(database_id, tenant_id, collection),
+            segment(doc_id)
+        )
     }
 
     /// Exclusive upper bound for one document's key prefix.
@@ -46,8 +52,27 @@ impl CheckpointRecord {
         collection: &str,
         doc_id: &str,
     ) -> String {
-        format!("{database_id}:{tenant_id}:{collection}:{doc_id};")
+        format!(
+            "{}{};",
+            collection_prefix(database_id, tenant_id, collection),
+            segment(doc_id)
+        )
     }
+}
+
+/// One name as a key segment: it holds no `:`.
+fn segment(name: &str) -> String {
+    name.replace('%', "%25").replace(':', "%3A")
+}
+
+/// Key prefix of every checkpoint of one collection.
+pub(super) fn collection_prefix(database_id: u64, tenant_id: u64, collection: &str) -> String {
+    format!("{database_id}:{tenant_id}:{}:", segment(collection))
+}
+
+/// Exclusive upper bound of [`collection_prefix`].
+pub(super) fn collection_upper_bound(database_id: u64, tenant_id: u64, collection: &str) -> String {
+    format!("{database_id}:{tenant_id}:{};", segment(collection))
 }
 
 fn checkpoint_key(
@@ -57,7 +82,11 @@ fn checkpoint_key(
     doc_id: &str,
     checkpoint_name: &str,
 ) -> String {
-    format!("{database_id}:{tenant_id}:{collection}:{doc_id}:{checkpoint_name}")
+    format!(
+        "{}{}:{checkpoint_name}",
+        collection_prefix(database_id, tenant_id, collection),
+        segment(doc_id)
+    )
 }
 
 /// Key of one checkpoint row, for callers that hold the parts and not a record.
