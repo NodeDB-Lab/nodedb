@@ -201,8 +201,8 @@ async fn copy_timeseries_rejected() {
     let srv = TestServer::start().await;
 
     srv.exec(
-        "CREATE COLLECTION copy_ts_test (ts TIMESTAMP, val FLOAT) \
-         WITH (engine='timeseries', time_key='ts', interval='1h')",
+        "CREATE COLLECTION copy_ts_test (ts TIMESTAMP TIME_KEY, val FLOAT) \
+         WITH (engine='timeseries', partition_by='1h')",
     )
     .await
     .expect("CREATE COLLECTION timeseries");

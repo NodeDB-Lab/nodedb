@@ -82,18 +82,23 @@ pub(in super::super) fn convert_kv_insert(
             vals
         }
     };
+    let collection_ttl = kv_ttl_policy(ctx, collection_key)?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
     let vshard = collection_key.vshard();
-    let ttl_ms_at = |idx: usize| {
-        ttl_secs
-            .get(idx)
-            .copied()
-            .flatten()
-            .unwrap_or(0)
-            .saturating_mul(1000)
+    let ttl_ms_at = |idx: usize, value_cols: &[(String, SqlValue)]| {
+        effective_ttl_ms(
+            ttl_secs.get(idx).copied().flatten(),
+            collection_ttl.as_ref(),
+            value_cols,
+            now_ms,
+        )
     };
-    let zero_ttl_at = |idx: usize| match ttl_secs.get(idx).copied().flatten() {
-        None => KvZeroTtl::Preserve,
-        Some(_) => KvZeroTtl::Clear,
+    let zero_ttl_at = |idx: usize| match (ttl_secs.get(idx).copied().flatten(), &collection_ttl) {
+        (None, None) => KvZeroTtl::Preserve,
+        _ => KvZeroTtl::Clear,
     };
     let task = |plan: KvOp| PhysicalTask {
         tenant_id,
@@ -151,7 +156,7 @@ pub(in super::super) fn convert_kv_insert(
                 value_cols,
             )?;
             batch.push((key, kv_entry_value(&value_cols)?));
-            entry_ttls_ms.push(ttl_ms_at(idx));
+            entry_ttls_ms.push(ttl_ms_at(idx, &value_cols));
         }
         return Ok(vec![task(KvOp::BatchPut {
             collection: qualified_collection,
@@ -172,7 +177,6 @@ pub(in super::super) fn convert_kv_insert(
     }
     let mut tasks = Vec::with_capacity(entries.len());
     for (idx, (key_val, value_cols)) in entries.iter().enumerate() {
-        let ttl_ms = ttl_ms_at(idx);
         let key = kv_entry_key(ctx, collection, key_val)?;
         if !ctx.is_metadata()
             && let Some(key_column) = key_column.as_deref()
@@ -191,6 +195,7 @@ pub(in super::super) fn convert_kv_insert(
             key_column.as_deref().map(|col| (col, key_val)),
             value_cols,
         )?;
+        let ttl_ms = ttl_ms_at(idx, &value_cols);
         let value = kv_entry_value(&value_cols)?;
         let surrogate = assign_for_pk(ctx, collection_key, &key)?;
         let op = match intent {
@@ -333,6 +338,69 @@ pub(super) fn kv_key_column(
 
 /// The key column of a KV collection with no declared primary key.
 const KV_KEY_COLUMN: &str = "key";
+
+/// Read the collection-level `KvTtlPolicy` from the catalog when executing.
+fn kv_ttl_policy(
+    ctx: &ConvertContext,
+    collection_key: nodedb_types::CollectionKey<'_>,
+) -> crate::Result<Option<nodedb_types::KvTtlPolicy>> {
+    if ctx.is_metadata() {
+        return Ok(None);
+    }
+    let Some(credentials) = ctx.credentials.as_ref() else {
+        return Ok(None);
+    };
+    let Some(stored) = credentials.catalog().get_collection(
+        collection_key.database_id(),
+        ctx.tenant_id.as_u64(),
+        collection_key.name(),
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(match stored.collection_type {
+        CollectionType::KeyValue(config) => config.ttl,
+        _ => None,
+    })
+}
+
+/// Resolve the TTL (in ms) for one KV write: explicit per-row `ttl` overrides
+/// the collection-level `KvTtlPolicy`. For `FieldBased` policies, a timestamp
+/// whose expiry is already in the past returns `1` ms so the row expires
+/// immediately instead of `0` (which means "never expire").
+fn effective_ttl_ms(
+    explicit_secs: Option<u64>,
+    policy: Option<&nodedb_types::KvTtlPolicy>,
+    value_cols: &[(String, SqlValue)],
+    now_ms: u64,
+) -> u64 {
+    if let Some(secs) = explicit_secs {
+        return secs.saturating_mul(1000);
+    }
+    match policy {
+        None => 0,
+        Some(nodedb_types::KvTtlPolicy::FixedDuration { duration_ms }) => *duration_ms,
+        Some(nodedb_types::KvTtlPolicy::FieldBased { field, offset_ms }) => {
+            let Some((_, val)) = value_cols
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(field))
+            else {
+                return 0;
+            };
+            let field_ms = match val {
+                SqlValue::Timestamp(dt) | SqlValue::Timestamptz(dt) => dt.unix_millis(),
+                SqlValue::Int(ms) => *ms,
+                _ => return 0,
+            };
+            let offset = i64::try_from(*offset_ms).unwrap_or(i64::MAX);
+            let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+            let expires_at = field_ms.saturating_add(offset);
+            let remaining = expires_at.saturating_sub(now);
+            if remaining <= 0 { 1 } else { remaining as u64 }
+        }
+        Some(_) => 0,
+    }
+}
 
 #[cfg(test)]
 #[path = "kv_insert_tests.rs"]

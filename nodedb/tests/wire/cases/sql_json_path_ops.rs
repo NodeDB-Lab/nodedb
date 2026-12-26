@@ -466,8 +466,8 @@ async fn columnar_json_update_reparses_string() {
 async fn timeseries_json_literal_arrow_returns_field() {
     let srv = TestServer::start().await;
     srv.exec(
-        "CREATE COLLECTION tsj (id STRING NOT NULL PRIMARY KEY, ts TIMESTAMP, meta JSONB) \
-         WITH (engine='timeseries', time_key='ts')",
+        "CREATE COLLECTION tsj (id STRING NOT NULL PRIMARY KEY, ts TIMESTAMP TIME_KEY, meta JSONB) \
+         WITH (engine='timeseries')",
     )
     .await
     .unwrap();

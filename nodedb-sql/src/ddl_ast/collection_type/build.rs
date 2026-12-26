@@ -38,6 +38,8 @@ pub fn build_collection_type(
     bitemporal: bool,
     default_to_strict: bool,
 ) -> Result<(nodedb_types::CollectionType, Vec<(String, String)>), SqlError> {
+    validate_collection_options(engine, options, default_to_strict)?;
+
     let opt_val = |key: &str| -> Option<String> {
         options
             .iter()
@@ -123,6 +125,89 @@ pub fn build_collection_type(
             detail: format!("internal: unhandled canonical engine '{other}'"),
         }),
     }
+}
+
+/// Reject unknown or misspelled `CREATE COLLECTION ... WITH (...)` keys.
+///
+/// The allowed set per engine matches every option reader in `nodedb-sql` and
+/// `nodedb`. On `timeseries`, `retention` is rejected with a message pointing
+/// to `CREATE RETENTION POLICY` so users never assume an ignored option expires
+/// rows.
+fn validate_collection_options(
+    engine: Option<&str>,
+    options: &[(String, String)],
+    default_to_strict: bool,
+) -> Result<(), SqlError> {
+    const DOCUMENT_KEYS: &[&str] = &[
+        "bitemporal",
+        "crdt",
+        "primary",
+        "vector_field",
+        "dim",
+        "quantization",
+        "m",
+        "ef_construction",
+        "metric",
+        "storage_dtype",
+        "payload_indexes",
+    ];
+    const VECTOR_KEYS: &[&str] = &[
+        "crdt",
+        "primary",
+        "vector_field",
+        "dim",
+        "quantization",
+        "m",
+        "ef_construction",
+        "metric",
+        "storage_dtype",
+        "payload_indexes",
+    ];
+    const KV_KEYS: &[&str] = &["ttl", "capacity", "primary"];
+    const TIMESERIES_KEYS: &[&str] = &["bitemporal", "partition_by", "primary"];
+    const COLUMNAR_KEYS: &[&str] = &["bitemporal", "primary"];
+    const SPATIAL_KEYS: &[&str] = &["bitemporal", "primary"];
+
+    let effective_engine = engine.unwrap_or(if default_to_strict {
+        "document_strict"
+    } else {
+        "document_schemaless"
+    });
+    let allowed: &[&str] = match effective_engine {
+        "document_schemaless" | "document_strict" => DOCUMENT_KEYS,
+        "vector" => VECTOR_KEYS,
+        "kv" => KV_KEYS,
+        "timeseries" => TIMESERIES_KEYS,
+        "columnar" => COLUMNAR_KEYS,
+        "spatial" => SPATIAL_KEYS,
+        other => {
+            return Err(SqlError::Parse {
+                detail: format!("internal: unhandled canonical engine '{other}'"),
+            });
+        }
+    };
+
+    for (key, _) in options {
+        if key.eq_ignore_ascii_case("engine") {
+            continue;
+        }
+        if effective_engine == "timeseries" && key.eq_ignore_ascii_case("retention") {
+            return Err(SqlError::Parse {
+                detail: "WITH (retention=...) is not supported on timeseries collections; \
+                         use CREATE RETENTION POLICY <name> ON <collection> (RAW RETAIN '...')"
+                    .to_string(),
+            });
+        }
+        if !allowed.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+            return Err(SqlError::Parse {
+                detail: format!(
+                    "unknown WITH option '{key}' for engine '{effective_engine}'; allowed options: {}",
+                    allowed.join(", ")
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -487,5 +572,53 @@ mod tests {
         )
         .expect("bitemporal=false on spatial must succeed");
         assert!(ct.is_spatial());
+    }
+
+    #[test]
+    fn rejects_unknown_and_misspelled_with_options_and_timeseries_retention() {
+        let err = build_collection_type(
+            None,
+            &cols(&[("id", "TEXT PRIMARY KEY")]),
+            &opts(&[("engin", "kv")]),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown WITH option 'engin'"),
+            "unexpected error: {err}"
+        );
+
+        let err = build_collection_type(
+            Some("timeseries"),
+            &cols(&[("ts", "TIMESTAMP TIME_KEY"), ("cpu", "FLOAT")]),
+            &opts(&[("partition_by", "1h"), ("retention", "90d")]),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("CREATE RETENTION POLICY"),
+            "unexpected error: {err}"
+        );
+
+        // Valid vector options including storage_dtype stay accepted.
+        let (ct, _) = build_collection_type(
+            Some("vector"),
+            &cols(&[("id", "TEXT PRIMARY KEY"), ("emb", "VECTOR(4)")]),
+            &opts(&[
+                ("primary", "vector"),
+                ("vector_field", "emb"),
+                ("dim", "4"),
+                ("storage_dtype", "f32"),
+            ]),
+            false,
+            false,
+        )
+        .expect("valid vector WITH options must pass");
+        assert!(matches!(
+            ct,
+            nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
+        ));
     }
 }
