@@ -401,3 +401,94 @@ fn admit_write_gate_images_evaluates_predicate_and_admits_bypasses() {
         .is_ok()
     );
 }
+
+#[test]
+fn check_write_allows_when_any_permissive_policy_passes() {
+    use crate::control::security::audit::emitter::test_helpers::CapturingEmitter;
+
+    let store = RlsPolicyStore::new();
+    let mut p1 = make_policy("perm_owner", "orders", PolicyType::Write);
+    p1.mode = PolicyMode::Permissive;
+    p1.compiled_predicate = Some(RlsPredicate::Compare {
+        field: "owner_id".into(),
+        op: CompareOp::Eq,
+        value: PredicateValue::AuthRef("id".into()),
+    });
+    let mut p2 = make_policy("perm_public", "orders", PolicyType::Write);
+    p2.mode = PolicyMode::Permissive;
+    p2.compiled_predicate = Some(RlsPredicate::Compare {
+        field: "visibility".into(),
+        op: CompareOp::Eq,
+        value: PredicateValue::Literal(serde_json::json!("public")),
+    });
+    store.create_policy(p1).unwrap();
+    store.create_policy(p2).unwrap();
+
+    let auth = nonsuper_auth();
+    let crs = nodedb_crs::CrsContext::builtin_only();
+    let emitter = CapturingEmitter::new();
+
+    // Matches p2 only -> allowed with no denial audit emitted.
+    let doc_public = serde_json::json!({"owner_id": "99", "visibility": "public"});
+    assert!(
+        store
+            .check_write_with_auth(1, "orders", &doc_public, &auth, &emitter, &crs)
+            .is_ok()
+    );
+    assert!(emitter.recorded().is_empty());
+
+    // Matches neither -> denied with a single RlsRejected audit event.
+    let doc_private = serde_json::json!({"owner_id": "99", "visibility": "private"});
+    assert!(
+        store
+            .check_write_with_auth(1, "orders", &doc_private, &auth, &emitter, &crs)
+            .is_err()
+    );
+    assert_eq!(emitter.recorded().len(), 1);
+    assert_eq!(emitter.recorded()[0].0, AuditEvent::RlsRejected);
+}
+
+#[test]
+fn check_write_requires_all_restrictive_and_at_least_one_permissive() {
+    use crate::control::security::audit::emitter::test_helpers::CapturingEmitter;
+
+    let store = RlsPolicyStore::new();
+    let mut perm = make_policy("perm_public", "orders", PolicyType::Write);
+    perm.mode = PolicyMode::Permissive;
+    perm.compiled_predicate = Some(RlsPredicate::Compare {
+        field: "visibility".into(),
+        op: CompareOp::Eq,
+        value: PredicateValue::Literal(serde_json::json!("public")),
+    });
+    let mut restr = make_policy("restr_region", "orders", PolicyType::Write);
+    restr.mode = PolicyMode::Restrictive;
+    restr.compiled_predicate = Some(RlsPredicate::Compare {
+        field: "region".into(),
+        op: CompareOp::Eq,
+        value: PredicateValue::Literal(serde_json::json!("us")),
+    });
+    store.create_policy(perm).unwrap();
+    store.create_policy(restr).unwrap();
+
+    let auth = nonsuper_auth();
+    let crs = nodedb_crs::CrsContext::builtin_only();
+    let emitter = CapturingEmitter::new();
+
+    // Passes permissive, fails restrictive -> denied.
+    let bad_region = serde_json::json!({"visibility": "public", "region": "eu"});
+    assert!(
+        store
+            .check_write_with_auth(1, "orders", &bad_region, &auth, &emitter, &crs)
+            .is_err()
+    );
+    assert_eq!(emitter.recorded().len(), 1);
+
+    // Passes both -> allowed.
+    let good = serde_json::json!({"visibility": "public", "region": "us"});
+    assert!(
+        store
+            .check_write_with_auth(1, "orders", &good, &auth, &emitter, &crs)
+            .is_ok()
+    );
+    assert_eq!(emitter.recorded().len(), 1);
+}
