@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use nodedb_types::Value;
 
-use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -34,7 +34,8 @@ pub async fn dropped_collections(
         .unwrap_or_else(|_| crate::config::server::RetentionSettings::default().retention_window());
     let retention_ns = retention.as_nanos() as u64;
 
-    let is_admin = identity.is_superuser || identity.has_role(&Role::TenantAdmin);
+    // A tenant admin administers one tenant, so only a superuser sees all.
+    let is_admin = identity.is_superuser;
     let caller_tenant = identity.tenant_id.as_u64();
 
     let mut rows = Vec::new();
