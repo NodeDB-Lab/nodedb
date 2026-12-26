@@ -266,18 +266,33 @@ fn lng_overlap_span(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> f64 {
     }
 }
 
+/// The smallest longitude range covering both.
+///
+/// A range wraps only over longitudes in `[-180, 180]`. A longitude past them,
+/// as 190 in a 0 to 360 system, has no place in a wrapped range.
 fn union_longitude(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> (f64, f64) {
     let a_wraps = a_min > a_max;
     let b_wraps = b_min > b_max;
+    let wrappable = [a_min, a_max, b_min, b_max]
+        .iter()
+        .all(|lng| (-180.0..=180.0).contains(lng));
+    // The whole globe, and every longitude past it that either range holds.
+    let whole = || {
+        (
+            a_min.min(a_max).min(b_min).min(b_max).min(-180.0),
+            a_min.max(a_max).max(b_min).max(b_max).max(180.0),
+        )
+    };
     match (a_wraps, b_wraps) {
+        (true, _) | (_, true) if !wrappable => whole(),
         (false, false) => {
             let simple_min = a_min.min(b_min);
             let simple_max = a_max.max(b_max);
             let simple_span = simple_max - simple_min;
-            let gap = (b_min - a_max).max(0.0).min((a_min - b_max).max(0.0));
-            if gap <= 0.0 {
+            if !wrappable || (b_min <= a_max && a_min <= b_max) {
                 return (simple_min, simple_max);
             }
+            // Disjoint: wrap from the eastern box across the antimeridian.
             let wrap_min = a_min.max(b_min);
             let wrap_max = a_max.min(b_max);
             let wrap_span = (180.0 - wrap_min) + (wrap_max + 180.0);
@@ -291,7 +306,7 @@ fn union_longitude(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> (f64, f64)
             if b_min >= a_min || b_max <= a_max {
                 (a_min, a_max)
             } else if b_min <= a_max && b_max >= a_min {
-                (-180.0, 180.0)
+                whole()
             } else {
                 let extend_east = a_min - b_min;
                 let extend_west = b_max - a_max;
@@ -306,11 +321,7 @@ fn union_longitude(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> (f64, f64)
         (true, true) => {
             let min = a_min.min(b_min);
             let max = a_max.max(b_max);
-            if min <= max {
-                (-180.0, 180.0)
-            } else {
-                (min, max)
-            }
+            if min <= max { whole() } else { (min, max) }
         }
     }
 }
@@ -514,6 +525,53 @@ mod tests {
         let u_tt_gap = wrap_c.union(&wrap_d);
         assert_eq!((u_tt_gap.min_lng, u_tt_gap.max_lng), (100.0, -30.0));
         assert!(u_tt_gap.crosses_antimeridian());
+    }
+
+    #[test]
+    fn disjoint_boxes_wrap_when_that_is_narrower() {
+        let east = BoundingBox::new(170.0, 0.0, 175.0, 1.0);
+        let west = BoundingBox::new(-175.0, 0.0, -170.0, 1.0);
+        for u in [east.union(&west), west.union(&east)] {
+            assert_eq!((u.min_lng, u.max_lng), (170.0, -170.0));
+        }
+        let near = BoundingBox::new(10.0, 0.0, 20.0, 1.0);
+        let u = east.union(&near);
+        assert_eq!((u.min_lng, u.max_lng), (10.0, 175.0));
+    }
+
+    /// Every longitude of every input stays inside the result, whatever the
+    /// order of the inputs, for -180 to 180 and for 0 to 360 longitudes.
+    #[test]
+    fn a_union_covers_every_input() {
+        let steps = [
+            -180.0, -170.0, -95.0, 0.0, 5.0, 100.0, 180.0, 190.0, 200.0, 355.0,
+        ];
+        let mut boxes = Vec::new();
+        for lo in steps {
+            for hi in steps {
+                // A wrapped input holds only longitudes in -180 to 180.
+                if lo <= hi || (lo <= 180.0 && hi <= 180.0) {
+                    boxes.push(BoundingBox::new(lo, 0.0, hi, 1.0));
+                }
+            }
+        }
+        for a in &boxes {
+            for b in &boxes {
+                let pair = a.union(b);
+                for c in &boxes {
+                    let u = pair.union(c);
+                    for part in [a, b, c] {
+                        for lng in [part.min_lng, part.max_lng] {
+                            assert!(
+                                u.contains_point(lng, 0.5),
+                                "{lng} is not in {u:?}: {a:?} {b:?} {c:?}"
+                            );
+                        }
+                        assert!(u.intersects(part), "{part:?} misses {u:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
