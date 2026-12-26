@@ -71,6 +71,7 @@ pub async fn estimate_count(
                 TraceId::ZERO,
             )
             .await
+            .and_then(super::query_functions::helpers::refuse_error_status)
             {
                 Ok(resp) => {
                     let payload_text =

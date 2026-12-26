@@ -1,4 +1,4 @@
-use super::parse_payload;
+use super::{parse_payload, split_topic};
 
 #[test]
 fn plain_quoted() {
@@ -40,4 +40,29 @@ fn empty_input_rejected() {
 #[test]
 fn trailing_tokens_after_close_rejected() {
     assert!(parse_payload("'a' junk").is_err());
+}
+
+#[test]
+fn publish_prefix_matches_body_allowlist_comments_and_whitespace() {
+    assert!(super::is_sql_extension("PUBLISH TO alerts 'ok'"));
+    assert!(super::is_sql_extension(
+        "  /* /* nested */ */ -- comment\n  publish /* mid */ to alerts 'ok'; "
+    ));
+    assert!(super::is_sql_extension("PUBLISH\tTO\nalerts 'ok'"));
+    assert!(!super::is_sql_extension("PUBLISH alerts 'no TO'"));
+    assert!(!super::is_sql_extension("PUBLISH TO_TOPIC alerts 'bad'"));
+    assert_eq!(
+        crate::control::sql_dispatch::leading::strip_publish_to_prefix(
+            "/* c */ publish /* m */ to alerts 'ok';"
+        ),
+        Some("alerts 'ok'")
+    );
+}
+
+#[test]
+fn a_comment_before_the_payload_is_not_part_of_it() {
+    for rest in ["t 'a'", "t /* c */ 'a'", "t -- c\n 'a'"] {
+        let (topic, payload) = split_topic(rest).unwrap();
+        assert_eq!((topic, payload), ("t", "'a'"), "{rest}");
+    }
 }

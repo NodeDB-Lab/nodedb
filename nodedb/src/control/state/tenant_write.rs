@@ -43,8 +43,11 @@ impl SharedState {
     /// watermark at or above the mark, and a write committed after the backup
     /// always carries a newer one.
     ///
-    /// A mark carried from another node folds into this node's clock, so a
-    /// backup taken here after the write never stamps an older watermark.
+    /// A mark within the clock's skew bound folds into this node's clock, so a
+    /// backup taken here after the write never stamps an older watermark. A
+    /// mark past the skew bound logs a warning and leaves this node's clock
+    /// unchanged, while still raising the mark so RESTORE refuses older
+    /// envelopes until the clock catches up.
     pub fn advance_tenant_write_hlc(
         &self,
         tenant_id: u64,

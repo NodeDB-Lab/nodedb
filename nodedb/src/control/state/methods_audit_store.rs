@@ -160,8 +160,10 @@ impl SharedState {
     /// Returns the report and the highest seq the log holds in that range.
     /// The scan holds one catalog or WAL entry at a time, plus a copy of the bounded buffer.
     /// It ends at the seq the tail hash belongs to, so a later record changes nothing.
-    /// While entries live only in the WAL, the flush gate stays held, so no truncation moves them.
-    /// That is only during a catalog outage, when flushes fail anyway.
+    /// The flush gate covers the buffer snapshot and the opening of the catalog view,
+    /// so no flush or prune moves entries between the two.
+    /// The catalog scan runs without the gate, so a long log never holds up a flush.
+    /// Only a WAL-only range keeps the gate, because a flush truncates the WAL it reads.
     pub fn verify_audit_chain(
         &self,
         from_seq: u64,
@@ -179,19 +181,21 @@ impl SharedState {
                     log.last_hash().to_string(),
                 )
             };
+
+            let persisted = self.credentials.catalog().begin_audit_scan()?;
             let _gate = wal_only.is_some().then_some(gate);
+
+            crate::fail_point!("audit::verify::after_snapshot");
 
             let mut feed = ChainFeed {
                 verifier: ChainVerifier::new(from_seq, to_seq, &tail_hash),
                 last_fed: 0,
                 last_seq,
             };
-            self.credentials
-                .catalog()
-                .scan_audit_entries(last_seq, |entry| {
-                    feed.push(&entry);
-                    Ok(())
-                })?;
+            persisted.visit(last_seq, |entry| {
+                feed.push(&entry);
+                Ok(())
+            })?;
             let mut buffered = buffered.iter().peekable();
             if let Some(range) = wal_only {
                 self.visit_wal_only(range, |entry| {

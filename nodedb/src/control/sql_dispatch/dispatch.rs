@@ -15,6 +15,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::DispatchOutcome;
+use super::leading::{skip_ws_and_comments, strip_publish_to_prefix};
 
 /// Attempt to dispatch `sql` as a NodeDB SQL extension.
 ///
@@ -27,8 +28,7 @@ pub async fn dispatch_sql(
     identity: &AuthenticatedIdentity,
     sql: &str,
 ) -> Option<crate::Result<DispatchOutcome>> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    if !nodedb_types::starts_with_ascii_case_insensitive(trimmed, "PUBLISH TO ") {
+    if !is_sql_extension(sql) {
         return None;
     }
     let database_id = match identity.default_database {
@@ -39,7 +39,7 @@ pub async fn dispatch_sql(
             }));
         }
     };
-    Some(handle_publish(state, identity, database_id, trimmed).await)
+    Some(handle_publish(state, identity, database_id, sql).await)
 }
 
 /// Dispatch a SQL extension in the caller-selected database.
@@ -52,9 +52,8 @@ pub async fn dispatch_sql_in_database(
     database_id: crate::types::DatabaseId,
     sql: &str,
 ) -> crate::Result<Option<DispatchOutcome>> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    if nodedb_types::starts_with_ascii_case_insensitive(trimmed, "PUBLISH TO ") {
-        return handle_publish(state, identity, database_id, trimmed)
+    if is_sql_extension(sql) {
+        return handle_publish(state, identity, database_id, sql)
             .await
             .map(Some);
     }
@@ -76,8 +75,7 @@ pub struct PreparedPublish {
 
 /// Whether `sql` is a NodeDB SQL extension this module dispatches.
 pub fn is_sql_extension(sql: &str) -> bool {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    nodedb_types::starts_with_ascii_case_insensitive(trimmed, "PUBLISH TO ")
+    strip_publish_to_prefix(sql).is_some()
 }
 
 /// Handle `PUBLISH TO <topic> <payload>` without pgwire coupling.
@@ -103,28 +101,22 @@ pub fn prepare_publish(
     database_id: crate::types::DatabaseId,
     sql: &str,
 ) -> crate::Result<PreparedPublish> {
-    let sql = sql.trim().trim_end_matches(';').trim();
-    let prefix = "PUBLISH TO ";
-    if !nodedb_types::starts_with_ascii_case_insensitive(sql, prefix) {
-        return Err(crate::Error::BadRequest {
+    let rest = strip_publish_to_prefix(sql)
+        .ok_or_else(|| crate::Error::BadRequest {
             detail: "expected PUBLISH TO <topic> <payload>".into(),
-        });
-    }
+        })?
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end();
 
-    let rest = sql[prefix.len()..].trim();
-
-    let (topic_name, payload_part) =
-        rest.split_once(char::is_whitespace)
-            .ok_or_else(|| crate::Error::BadRequest {
-                detail: "expected payload after topic name in PUBLISH TO".into(),
-            })?;
+    let (topic_name, payload_part) = split_topic(rest)?;
     let topic_name = nodedb_sql::reserved::check_identifier(topic_name).map_err(|error| {
         crate::Error::BadRequest {
             detail: error.to_string(),
         }
     })?;
 
-    let payload = parse_payload(payload_part.trim())?;
+    let payload = parse_payload(payload_part)?;
 
     let tenant_id = identity.tenant_id.as_u64();
     let emitter =
@@ -190,6 +182,17 @@ pub async fn send_publish(state: &SharedState, publish: &PreparedPublish) -> cra
             detail: format!("publish to '{topic_name}' failed: {e}"),
         }),
     }
+}
+
+/// The topic name and the payload text behind it. Whitespace and comments
+/// between the two belong to neither.
+fn split_topic(rest: &str) -> crate::Result<(&str, &str)> {
+    let (topic, payload) =
+        rest.split_once(char::is_whitespace)
+            .ok_or_else(|| crate::Error::BadRequest {
+                detail: "expected payload after topic name in PUBLISH TO".into(),
+            })?;
+    Ok((topic, skip_ws_and_comments(payload).trim_end()))
 }
 
 /// Decode a SQL-literal payload or pass through a bare payload.

@@ -6,6 +6,7 @@
 //! consumer-group handler. The partitions live in the registry of the Data
 //! Plane core that owns the collection, so the listing is read there.
 
+use crate::control::server::shared::ddl::neutral::query_functions::helpers::refuse_error_status;
 use nodedb_physical::physical_plan::{PartitionsAction, TimeseriesOp};
 use serde_json::{Map, Value as JsonValue};
 
@@ -55,6 +56,7 @@ pub async fn show_partitions(
         TraceId::generate(),
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error(&e))?;
     let listing: Vec<PartitionListing> =
         crate::data::executor::response_codec::decode_payload(&response.payload)

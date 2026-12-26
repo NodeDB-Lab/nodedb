@@ -51,11 +51,16 @@ pub fn explain_tiers(
         )
     })?;
 
-    if !policy.auto_tier {
-        return Err(err(
-            "42809",
-            &format!("AUTO_TIER is not enabled on '{collection}'"),
-        ));
+    if !policy.routes_tiers() {
+        let reason = if policy.enabled {
+            format!("AUTO_TIER is not enabled on '{collection}'")
+        } else {
+            format!(
+                "retention policy '{}' on '{collection}' is disabled",
+                policy.name
+            )
+        };
+        return Err(err("42809", &reason));
     }
 
     // Optional RANGE clause: EXPLAIN TIERS ON coll RANGE 1700000000 1710000000

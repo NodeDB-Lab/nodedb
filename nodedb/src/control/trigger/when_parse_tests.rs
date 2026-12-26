@@ -253,3 +253,13 @@ fn empty_quoted_string_parses_as_empty_string() {
     let (_, f2) = parse("NEW.x = \"\"").unwrap();
     assert_eq!(f2.value, Value::String(String::new()));
 }
+
+#[test]
+fn unescapes_doubled_single_quotes_and_rejects_trailing_tokens() {
+    let (_, f) = parse("NEW.note = 'it''s ok'").unwrap();
+    assert_eq!(f.value, Value::String("it's ok".into()));
+    let (_, f2) = parse("NEW.q = ''''").unwrap();
+    assert_eq!(f2.value, Value::String("'".into()));
+    assert!(parse("NEW.note = 'a' OR 'b'").is_none());
+    assert!(parse("NEW.note = 'a'junk").is_none());
+}

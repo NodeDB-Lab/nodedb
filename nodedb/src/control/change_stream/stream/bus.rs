@@ -256,10 +256,6 @@ impl ChangeStream {
         )
     }
 
-    pub fn unsubscribe(&self) {
-        self.active_subscriptions.fetch_sub(1, Ordering::Relaxed);
-    }
-
     /// Publish `events` as the data-group entry `(group_id, log_index)`,
     /// the way a replica's apply stages the entry's changes and its apply
     /// loop settles it.

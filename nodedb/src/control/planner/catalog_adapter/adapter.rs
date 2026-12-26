@@ -232,6 +232,51 @@ impl OriginCatalog {
         };
         registry
             .get_for_collection(self.database_id.as_u64(), self.tenant_id, collection)
-            .is_some_and(|p| p.auto_tier)
+            .is_some_and(|p| p.routes_tiers())
+    }
+}
+
+#[cfg(test)]
+mod auto_tier_tests {
+    use super::*;
+    use crate::engine::timeseries::retention_policy::{
+        RetentionPolicyDef, RetentionPolicyRegistry,
+    };
+
+    #[test]
+    fn disabled_auto_tier_policy_does_not_enable_routing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = Arc::new(RetentionPolicyRegistry::new());
+        let policy = RetentionPolicyDef {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            tenant_id: 1,
+            name: "p".into(),
+            collection: "metrics".into(),
+            tiers: Vec::new(),
+            auto_tier: true,
+            enabled: false,
+            eval_interval_ms: RetentionPolicyDef::DEFAULT_EVAL_INTERVAL_MS,
+            owner: "admin".into(),
+            created_at: 0,
+        };
+        registry.register(policy.clone());
+        let creds = Arc::new(
+            crate::control::security::credential::CredentialStore::open(&dir.path().join("creds"))
+                .expect("creds"),
+        );
+        let array_catalog = crate::control::array_catalog::ArrayCatalog::handle();
+        let adapter = OriginCatalog::new(
+            creds,
+            array_catalog,
+            1,
+            DatabaseId::DEFAULT,
+            Some(Arc::clone(&registry)),
+        );
+        assert!(!adapter.has_auto_tier("metrics"));
+
+        let mut enabled_policy = policy;
+        enabled_policy.enabled = true;
+        registry.register(enabled_policy);
+        assert!(adapter.has_auto_tier("metrics"));
     }
 }

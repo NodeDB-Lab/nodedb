@@ -15,6 +15,7 @@
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use crate::control::server::shared::ddl::neutral::query_functions::helpers::refuse_error_status;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -66,6 +67,7 @@ pub async fn handle_show_vector_index(
         TraceId::ZERO,
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error(&e))?;
 
     if resp.payload.is_empty() {
@@ -170,6 +172,7 @@ pub async fn handle_alter_vector_index_seal(
         TraceId::ZERO,
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error(&e))?;
 
     Ok(vec![DdlResult::Status {
@@ -210,6 +213,7 @@ pub async fn handle_alter_vector_index_compact(
         TraceId::ZERO,
     )
     .await
+    .and_then(refuse_error_status)
     .map_err(|e| DdlError::from_error(&e))?;
 
     Ok(vec![DdlResult::Status {

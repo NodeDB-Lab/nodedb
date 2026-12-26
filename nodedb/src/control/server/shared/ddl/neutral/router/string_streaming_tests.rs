@@ -24,3 +24,20 @@ fn a_plain_select_is_not_a_consumer_group_read() {
         "STREAM"
     ));
 }
+
+/// `PUBLISH TO` routes with any whitespace or comment between its words, and
+/// a read-only session refuses each spelling.
+#[test]
+fn publish_routes_past_whitespace_and_comments() {
+    for sql in [
+        "PUBLISH TO t 'a'",
+        "publish  to t 'a'",
+        "PUBLISH\nTO t 'a'",
+        "PUBLISH /* c */ TO t 'a'",
+        "PUBLISH TO\tt 'a'",
+    ] {
+        let arm = classify(sql, &sql.to_uppercase()).unwrap_or_else(|| panic!("{sql}"));
+        assert_eq!(read_only_command(arm), Some("PUBLISH"), "{sql}");
+    }
+    assert!(!recognizes("PUBLISHED TO t", "PUBLISHED TO T"));
+}

@@ -216,3 +216,39 @@ fn bind_many_is_first_wins() {
         "the watermark rises past a bind"
     );
 }
+
+#[test]
+fn bind_many_restores_hwm_even_if_wal_append_fails() {
+    struct FailingWalAppender;
+    impl SurrogateWalAppender for FailingWalAppender {
+        fn record_alloc_to_wal(&self, _hi: u32) -> crate::Result<()> {
+            Ok(())
+        }
+        fn record_binds_to_wal(
+            &self,
+            _key: CollectionKey<'_>,
+            _tenant_id: TenantId,
+            _binds: &[(u32, &[u8])],
+        ) -> crate::Result<()> {
+            Err(crate::Error::Internal {
+                detail: "injected WAL failure".into(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let credentials =
+        Arc::new(CredentialStore::open(&dir.path().join("system.redb")).expect("open"));
+    let registry = Arc::new(RwLock::new(SurrogateRegistry::new()));
+    let assigner = SurrogateAssigner::new(registry, credentials, Arc::new(FailingWalAppender));
+
+    let rows: [(&[u8], Surrogate); 1] = [(b"k", Surrogate::new(50))];
+    let err = assigner
+        .bind_many(users(), T0, &rows)
+        .expect_err("WAL failure propagates");
+    assert!(err.to_string().contains("injected WAL failure"), "{err}");
+    assert!(
+        assigner.current_hwm() >= 50,
+        "watermark must advance past committed catalog binding"
+    );
+}

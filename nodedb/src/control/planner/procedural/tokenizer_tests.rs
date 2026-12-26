@@ -128,3 +128,59 @@ fn tokenize_comment_skipped() {
         2
     );
 }
+
+#[test]
+fn return_variable_named_query_is_not_return_query() {
+    let var_tokens = tokenize("RETURN query;").expect("tokenize var");
+    assert_eq!(
+        &*var_tokens,
+        &[
+            Token::Return,
+            Token::Ident("query".into()),
+            Token::Semicolon
+        ]
+    );
+
+    let expr_tokens = tokenize("RETURN query + 1;").expect("tokenize expr");
+    assert_eq!(expr_tokens[0], Token::Return);
+    assert_eq!(expr_tokens[1], Token::Ident("query".into()));
+
+    let stmt_tokens = tokenize("RETURN QUERY SELECT 1;").expect("tokenize stmt");
+    assert_eq!(stmt_tokens[0], Token::ReturnQuery);
+    assert_eq!(stmt_tokens[1], Token::Ident("SELECT".into()));
+
+    let subq_tokens = tokenize("RETURN QUERY (SELECT 1);").expect("tokenize subq");
+    assert_eq!(subq_tokens[0], Token::ReturnQuery);
+}
+
+/// A comment between `RETURN QUERY` and its statement changes nothing.
+#[test]
+fn return_query_reads_past_comments() {
+    for sql in [
+        "RETURN QUERY /* c */ SELECT 1;",
+        "RETURN QUERY -- c\n SELECT 1;",
+        "RETURN QUERY/* a /* b */ */(SELECT 1);",
+        "RETURN QUERY with t AS (SELECT 1) SELECT * FROM t;",
+        "RETURN QUERY GRAPH TRAVERSE FROM 'a' DEPTH 2;",
+        "RETURN QUERY CALL refresh_totals();",
+        "RETURN QUERY EXPLAIN SELECT 1;",
+        "RETURN QUERY DESCRIBE orders;",
+    ] {
+        let tokens = tokenize(sql).expect("tokenize");
+        assert_eq!(tokens[0], Token::ReturnQuery, "{sql}");
+    }
+}
+
+/// An operator word after a variable named `query` continues the expression.
+#[test]
+fn an_operator_word_after_query_is_an_expression() {
+    for sql in [
+        "RETURN query IS NULL;",
+        "RETURN query AND x;",
+        "RETURN query /* c */ + 1;",
+    ] {
+        let tokens = tokenize(sql).expect("tokenize");
+        assert_eq!(tokens[0], Token::Return, "{sql}");
+        assert_eq!(tokens[1], Token::Ident("query".into()), "{sql}");
+    }
+}

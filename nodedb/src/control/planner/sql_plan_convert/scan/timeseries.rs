@@ -72,7 +72,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_timeseries_scan(
                 tenant_id.as_u64(),
                 collection_key.name(),
             )
-            .filter(|policy| policy.auto_tier)
+            .filter(|policy| policy.routes_tiers())
             .map(|policy| super::super::super::auto_tier::tiering_plan(&policy)),
         Some(_) | None => None,
     };

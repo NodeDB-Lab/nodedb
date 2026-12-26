@@ -72,7 +72,8 @@ where
 /// Partition rows by a field value from NEW fields.
 ///
 /// Convenience wrapper: extracts `field_name` from each row's NEW fields
-/// and uses the string representation as the partition key.
+/// and emits a type-tagged key so values of different types (or missing vs
+/// null/string) never collide.
 pub fn partition_by_field(
     rows: &[TriggerBatchRow],
     field_name: &str,
@@ -81,12 +82,20 @@ pub fn partition_by_field(
     partition_batch(rows, max_partitions, |row| {
         row.new_fields()
             .and_then(|m| m.get(field_name))
-            .map(|v| match v {
-                nodedb_types::Value::String(s) => s.clone(),
-                other => other.to_sql_literal(),
-            })
-            .unwrap_or_else(|| "__null__".to_string())
+            .map(typed_partition_key)
+            .unwrap_or_else(|| "missing".to_string())
     })
+}
+
+fn typed_partition_key(value: &nodedb_types::Value) -> String {
+    match value {
+        nodedb_types::Value::Null => "null".to_string(),
+        nodedb_types::Value::Bool(b) => format!("bool:{b}"),
+        nodedb_types::Value::Integer(i) => format!("int:{i}"),
+        nodedb_types::Value::Float(f) => format!("float:{:016x}", f.to_bits()),
+        nodedb_types::Value::String(s) => format!("str:{s}"),
+        other => format!("other:{}", other.to_sql_literal()),
+    }
 }
 
 #[cfg(test)]
