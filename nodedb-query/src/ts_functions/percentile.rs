@@ -27,6 +27,11 @@ pub fn ts_percentile_exact(values: &[f64], p: f64) -> Option<f64> {
         return Some(sorted[n - 1]);
     }
     let frac = rank - lo as f64;
+    // A rank on one value takes that value. An infinite neighbour times zero
+    // is NaN.
+    if frac == 0.0 {
+        return Some(sorted[lo]);
+    }
     Some(sorted[lo].mul_add(1.0 - frac, sorted[hi] * frac))
 }
 
@@ -112,6 +117,12 @@ mod tests {
     #[test]
     fn nan_excluded() {
         assert!((ts_percentile_exact(&[f64::NAN, 5.0, 10.0], 0.5).unwrap() - 7.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_rank_on_one_value_ignores_an_infinite_neighbour() {
+        let median = ts_percentile_exact(&[10.0, 20.0, f64::INFINITY], 0.5);
+        assert_eq!(median, Some(20.0));
     }
 
     #[test]

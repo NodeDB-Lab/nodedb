@@ -77,15 +77,21 @@ impl AggAccum {
                 Value::Array(values.into_iter().map(|(_, value)| value).collect())
             }
             AggAccum::PercentileCont { mut values, pct } => {
+                values.retain(|v| !v.is_nan());
                 if values.is_empty() {
                     return Ok(Value::Null);
                 }
-                values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                values.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f64(*a, *b));
                 let idx = (pct * (values.len() - 1) as f64).clamp(0.0, (values.len() - 1) as f64);
                 let lo = idx.floor() as usize;
                 let hi = idx.ceil() as usize;
                 let frac = idx - lo as f64;
-                Value::Float(values[lo] * (1.0 - frac) + values[hi] * frac)
+                let interpolated = if lo == hi || frac == 0.0 {
+                    values[lo]
+                } else {
+                    values[lo] * (1.0 - frac) + values[hi] * frac
+                };
+                Value::Float(interpolated)
             }
             AggAccum::StringAgg { parts } if parts.is_empty() => Value::Null,
             AggAccum::StringAgg { parts } => Value::String(parts.join(",")),
