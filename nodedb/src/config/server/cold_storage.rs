@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// tier_after_secs = 3600
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColdStorageSettings {
     /// S3-compatible endpoint URL. Empty = local filesystem (dev/testing).
     #[serde(default)]

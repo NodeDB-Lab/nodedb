@@ -32,3 +32,12 @@ fn toml_roundtrip() {
     let toml_str = toml::to_string_pretty(&cfg).unwrap();
     let _parsed: ObservabilityConfig = toml::from_str(&toml_str).unwrap();
 }
+
+#[test]
+fn unknown_fields_are_rejected() {
+    assert!(toml::from_str::<ObservabilityConfig>("bogus = 1").is_err());
+    assert!(toml::from_str::<PromqlConfig>("bogus = 1").is_err());
+    assert!(toml::from_str::<OtlpConfig>("bogus = 1").is_err());
+    assert!(toml::from_str::<OtlpReceiverConfig>("bogus = 1").is_err());
+    assert!(toml::from_str::<OtlpExportConfig>("bogus = 1").is_err());
+}

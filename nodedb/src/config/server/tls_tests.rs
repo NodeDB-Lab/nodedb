@@ -66,4 +66,19 @@ fn exactly_one_source_is_required() {
     assert!(both.source().is_err());
     assert!(parse("").source().is_err());
     assert!(toml::from_str::<EncryptionSettings>(r#"keypath = "/k""#).is_err());
+    assert!(
+        toml::from_str::<BackupEncryptionSettings>(
+            r#"key_path = "/k"
+extra = true"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<TlsSettings>(
+            r#"cert_path = "/c"
+key_path = "/k"
+unknown_flag = true"#
+        )
+        .is_err()
+    );
 }

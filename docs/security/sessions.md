@@ -174,9 +174,9 @@ Failed login attempts lock the account after a configurable threshold. Lockout s
 **Configuration:**
 
 ```toml
-[cluster]
-login_failure_threshold = 5        # Lock after 5 failed attempts
-login_lockout_duration_secs = 900  # Lock for 15 minutes
+[auth]
+max_failed_logins = 5          # Lock after 5 failed attempts
+lockout_duration_secs = 900    # Lock for 15 minutes (default 300)
 ```
 
 **How it works:**
@@ -184,7 +184,7 @@ login_lockout_duration_secs = 900  # Lock for 15 minutes
 - Lockout state stored in `_system.lockout_state` redb table
 - `last_failure_ip` recorded for forensics
 - Restart does NOT unlock accounts — lockout persists
-- Expired lockouts (older than `login_lockout_duration_secs`) garbage-collected at startup
+- Expired lockouts (older than `lockout_duration_secs`) garbage-collected at startup
 
 **Audit:**
 

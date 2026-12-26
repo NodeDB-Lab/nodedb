@@ -142,17 +142,25 @@ JWTs may assert ordinary built-in and custom roles, but they cannot assert NodeD
 
 ## mTLS (Mutual TLS)
 
-For zero-trust environments. Both client and server present certificates.
-
-Configure in `nodedb.toml`:
+Client listeners present a server certificate. They do not verify client certificates: `[server.tls]` takes no client CA or CRL key.
 
 ```toml
 [server.tls]
-cert = "/path/to/server.crt"
-key = "/path/to/server.key"
-client_ca = "/path/to/ca.crt"     # enables mTLS
-crl = "/path/to/revocation.crl"   # optional CRL
+cert_path = "/path/to/server.crt"
+key_path = "/path/to/server.key"
 ```
+
+Node-to-node traffic uses mutual TLS. Configure it in `[cluster.tls]`:
+
+```toml
+[cluster.tls]
+cert = "/path/to/node.crt"
+key = "/path/to/node.key"
+ca = "/path/to/cluster-ca.crt"
+crl = "/path/to/revocation.crl"   # optional
+```
+
+An unknown key in either section fails startup.
 
 ## Dropping Users
 

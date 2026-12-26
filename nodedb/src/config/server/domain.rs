@@ -110,6 +110,37 @@ pub(super) fn validate_domain(config: &ServerConfig) -> crate::Result<()> {
         ));
     }
 
+    positive_u64(
+        config.retention.gc_sweep_interval_secs,
+        "retention.gc_sweep_interval_secs",
+    )?;
+    // An unknown mode uploads without server-side encryption.
+    if let Some(mode) = config
+        .cold_storage
+        .as_ref()
+        .and_then(|cold| cold.sse_mode.as_deref())
+        && !matches!(mode, "" | "aes256" | "kms")
+    {
+        return Err(reject(
+            "cold_storage.sse_mode",
+            mode,
+            "\"aes256\" or \"kms\"",
+        ));
+    }
+
+    if let Some(cold) = config.cold_storage.as_ref()
+        && !matches!(
+            cold.compression.as_str(),
+            "zstd" | "snappy" | "lz4" | "none"
+        )
+    {
+        return Err(reject(
+            "cold_storage.compression",
+            &cold.compression,
+            "\"zstd\", \"snappy\", \"lz4\" or \"none\"",
+        ));
+    }
+
     positive_u64(config.checkpoint.interval_secs, "checkpoint.interval_secs")?;
     positive_u64(
         config.checkpoint.wal_segment_target_mb,

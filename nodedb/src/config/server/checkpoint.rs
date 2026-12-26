@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// wal_archive_interval_secs = 10
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointSettings {
     /// How often the checkpoint manager runs (seconds). Each cycle:
     /// dispatches `Checkpoint` to all cores, collects watermark LSNs,
