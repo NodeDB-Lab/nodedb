@@ -196,10 +196,8 @@ pub async fn seal_generation(
 /// Record `generation` in the restored data directory `data_dir`, durably.
 pub fn write_generation_marker(data_dir: &Path, generation: u64) -> crate::Result<()> {
     // no-objectstore: the marker lives in the local data directory.
-    let path = data_dir.join(GENERATION_MARKER_FILE);
-    std::fs::write(&path, generation.to_string())?;
-    std::fs::File::open(&path)?.sync_all()?;
-    std::fs::File::open(data_dir)?.sync_all()?;
+    let bytes = generation.to_string();
+    nodedb_wal::segment::atomic_write_fsync(data_dir, GENERATION_MARKER_FILE, bytes.as_bytes())?;
     Ok(())
 }
 
