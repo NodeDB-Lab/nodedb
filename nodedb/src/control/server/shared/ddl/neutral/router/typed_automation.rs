@@ -75,10 +75,9 @@ pub(super) async fn try_typed(
             .await,
         ),
 
-        NodedbStatement::Automation(AutomationStmt::DropTrigger { .. }) => {
-            let parts: Vec<&str> = sql.split_whitespace().collect();
-            Some(trigger::drop_trigger(state, identity, database_id, &parts).await)
-        }
+        NodedbStatement::Automation(AutomationStmt::DropTrigger {
+            name, if_exists, ..
+        }) => Some(trigger::drop_trigger(state, identity, database_id, name, *if_exists).await),
 
         NodedbStatement::Automation(AutomationStmt::ShowTriggers { .. }) => {
             let parts: Vec<&str> = sql.split_whitespace().collect();
@@ -125,9 +124,8 @@ pub(super) async fn try_typed(
             .await,
         ),
 
-        NodedbStatement::Automation(AutomationStmt::DropSchedule { .. }) => {
-            let parts: Vec<&str> = sql.split_whitespace().collect();
-            Some(schedule::drop_schedule(state, identity, database_id, &parts).await)
+        NodedbStatement::Automation(AutomationStmt::DropSchedule { name, if_exists }) => {
+            Some(schedule::drop_schedule(state, identity, database_id, name, *if_exists).await)
         }
 
         NodedbStatement::Automation(AutomationStmt::CreateAlert {

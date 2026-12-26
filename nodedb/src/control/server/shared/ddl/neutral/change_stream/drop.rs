@@ -9,7 +9,6 @@
 use crate::control::catalog_entry::incarnation::RowKey;
 use crate::control::catalog_overlay::exists_in_block;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -37,24 +36,12 @@ pub async fn drop_change_stream(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
-    parts: &[&str],
+    name: &str,
+    if_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "drop change streams")?;
 
-    // parts: ["DROP", "CHANGE", "STREAM", ...]
-    let (if_exists, name) = if parts.len() >= 6
-        && parts[3].eq_ignore_ascii_case("IF")
-        && parts[4].eq_ignore_ascii_case("EXISTS")
-    {
-        (true, parse_ident_token(parts[5])?)
-    } else if parts.len() >= 4 {
-        (false, parse_ident_token(parts[3])?)
-    } else {
-        return Err(DdlError::new(
-            "42601",
-            "expected DROP CHANGE STREAM [IF EXISTS] <name>",
-        ));
-    };
+    let name = name.to_string();
 
     let tenant_id = identity.tenant_id.as_u64();
 
