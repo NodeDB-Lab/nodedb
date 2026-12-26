@@ -8,6 +8,7 @@ fn test_event(user: &str, tokens: u64) -> UsageEvent {
         collection: "orders".into(),
         engine: "document_schemaless".into(),
         operation: "point_get".into(),
+        access: UsageAccess::Read,
         tokens,
         timestamp_secs: 1700000000,
     }
@@ -21,6 +22,7 @@ fn test_event_for(user: &str, org: &str, tenant_id: u64, tokens: u64) -> UsageEv
         collection: "orders".into(),
         engine: "document_schemaless".into(),
         operation: "point_get".into(),
+        access: UsageAccess::Read,
         tokens,
         timestamp_secs: 1700000000,
     }
@@ -102,4 +104,30 @@ fn totals_stop_growing_past_bound_and_overflow_is_observable() {
     store.ingest(vec![test_event_for("u1", "org1", 1, 5)]);
     assert_eq!(store.user_total("u1"), 15);
     assert_eq!(store.dropped_user_entries(), 1); // No new drop for an existing key.
+}
+
+/// One operation name covers an engine's reads and writes, so the summary
+/// and the export split the two by the event's access.
+#[test]
+fn one_operation_name_splits_by_access() {
+    let store = UsageStore::new(1000);
+    let read = test_event("u1", 10);
+    let write = UsageEvent {
+        access: UsageAccess::Write,
+        ..test_event("u1", 20)
+    };
+    store.ingest(vec![read, write]);
+
+    let summary = store.tenant_summary(1).expect("tenant summary");
+    assert_eq!((summary.reads_count, summary.reads_tokens), (1, 10));
+    assert_eq!((summary.writes_count, summary.writes_tokens), (1, 20));
+
+    let export: serde_json::Value =
+        serde_json::from_str(&store.export_tenant_json(1, 0)).expect("export JSON");
+    assert_eq!(export["reads"]["tokens"], 10);
+    assert_eq!(export["writes"]["tokens"], 20);
+
+    let lines = store.export_ndjson(None, 0);
+    assert!(lines.contains(r#""access":"read""#), "{lines}");
+    assert!(lines.contains(r#""access":"write""#), "{lines}");
 }

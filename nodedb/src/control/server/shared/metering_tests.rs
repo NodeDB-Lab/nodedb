@@ -738,3 +738,43 @@ fn timeseries_ingest_plan_extracts_collection_and_engine() {
     assert_eq!(info.collections, vec!["cpu".to_string()]);
     assert_eq!(engine_tag_str(info.engine), "timeseries");
 }
+
+/// Both record sites carry the access of the plan, not one derived from the
+/// operation name: the two plans share an engine.
+#[test]
+fn every_record_site_carries_the_plan_access() {
+    use crate::control::security::metering::access::UsageAccess;
+
+    let (mut state, _dir) = test_state();
+    enable_metering(&mut state);
+    let identity = regular_identity(1);
+    let scope = scope_for(&identity, &state);
+    let truncate = PhysicalPlan::Kv(KvOp::Truncate {
+        collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "widgets"),
+        restart_identity: false,
+    });
+
+    for (plan, access) in [
+        (kv_get_plan(), UsageAccess::Read),
+        (truncate, UsageAccess::Write),
+    ] {
+        let info = PlanMeteringInfo::extract(&plan);
+        meter_dispatch(&state, &scope, &info, Some(1));
+        let recorded: Vec<UsageAccess> = state
+            .usage_counter
+            .drain()
+            .iter()
+            .map(|event| event.access)
+            .collect();
+        assert_eq!(recorded, vec![access], "meter_dispatch");
+
+        drop(DetachedMeterGuard::new(&state, &scope, &info).expect("metering is on"));
+        let recorded: Vec<UsageAccess> = state
+            .usage_counter
+            .drain()
+            .iter()
+            .map(|event| event.access)
+            .collect();
+        assert_eq!(recorded, vec![access], "DetachedMeterGuard");
+    }
+}

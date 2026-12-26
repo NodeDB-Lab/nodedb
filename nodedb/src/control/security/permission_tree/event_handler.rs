@@ -16,11 +16,12 @@ use std::sync::Arc;
 
 use tracing::debug;
 
-use crate::event::types::WriteEvent;
+use crate::data::executor::response_codec::decode_body_plain_json;
+use crate::event::types::{RowId, WriteEvent, WriteOp};
 
 use super::cache::PermissionCache;
 use super::invalidation;
-use super::scope::TreeKey;
+use super::scope::{TreeKey, TreeScope};
 use super::types::PermissionGrant;
 
 /// Apply the permission effect of `events`, taken off core `core_id`'s ring
@@ -62,7 +63,15 @@ pub async fn apply_ring_events(
 
 /// Apply one data event to the cache when its collection is a permission
 /// table or a governed collection of a registered tree.
+///
+/// A graph edge write reaches the stream of the edge's collection, but it is
+/// not a row of that collection: its image is the edge's properties. A
+/// reload reads rows only, so an edge event changes nothing here. The row
+/// that mirrors an implicit edge emits its own event.
 fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
+    if matches!(event.row_id, RowId::Edge(_)) {
+        return;
+    }
     // An event carries the qualified name of its database's collection. A
     // name that is not qualified for that database names no tree source.
     let Ok(key) = TreeKey::from_qualified(
@@ -81,53 +90,21 @@ fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
         return;
     }
 
-    let new_val = event
-        .new_value
-        .as_ref()
-        .and_then(|b| crate::data::executor::response_codec::decode_body_plain_json(b).ok());
-
     match event.op {
-        crate::event::types::WriteOp::Insert | crate::event::types::WriteOp::Update => {
-            if is_permission_table
-                && let Some(ref val) = new_val
-                && let Some(grant) = extract_grant(val)
-            {
-                invalidation::on_grant_upsert(cache, scope, &grant);
+        WriteOp::Insert | WriteOp::Update | WriteOp::Delete => {
+            let Some(images) = RowImages::of(event) else {
+                mark_reload(cache, scope);
+                return;
+            };
+            if is_permission_table {
+                apply_grant_row(cache, scope, &images);
             }
-            if is_resource_graph
-                && let Some(ref val) = new_val
-                && let Some((child_id, parent_id)) = extract_edge(val)
-            {
-                invalidation::on_edge_upsert(cache, scope, child_id, parent_id);
+            if is_resource_graph {
+                apply_edge_row(cache, scope, &images);
             }
         }
-        crate::event::types::WriteOp::Delete => {
-            let [resource_column, grantee_column, ..] = GRANT_ROW_COLUMNS;
-            let [child_column, _] = EDGE_ROW_COLUMNS;
-            let old_val = event.old_value.as_ref().and_then(|b| {
-                crate::data::executor::response_codec::decode_body_plain_json(b).ok()
-            });
-
-            if is_permission_table
-                && let Some(ref val) = old_val
-                && let (Some(resource_id), Some(grantee)) = (
-                    val.get(resource_column).and_then(|v| v.as_str()),
-                    val.get(grantee_column).and_then(|v| v.as_str()),
-                )
-            {
-                invalidation::on_grant_delete(cache, scope, resource_id, grantee);
-            }
-            if is_resource_graph
-                && let Some(ref val) = old_val
-                && let Some(child_id) = val.get(child_column).and_then(|v| v.as_str())
-            {
-                invalidation::on_edge_delete(cache, scope, child_id);
-            }
-        }
-        crate::event::types::WriteOp::BulkInsert { .. }
-        | crate::event::types::WriteOp::BulkDelete { .. }
-        | crate::event::types::WriteOp::Heartbeat
-        | crate::event::types::WriteOp::Publish => {}
+        WriteOp::BulkInsert { .. } | WriteOp::BulkDelete { .. } => mark_reload(cache, scope),
+        WriteOp::Heartbeat | WriteOp::Publish => {}
     }
 
     debug!(
@@ -136,6 +113,87 @@ fn apply_event(cache: &mut PermissionCache, event: &WriteEvent) {
         collection = %key.collection,
         "permission_tree: cache updated from a write event"
     );
+}
+
+/// Mark the cache for a reload and retire the tenant's cached plans. The
+/// answer for every write whose effect the event does not carry in full.
+fn mark_reload(cache: &mut PermissionCache, scope: TreeScope) {
+    cache.progress_mut().mark_reload_needed();
+    cache.bump_tenant_version(scope.tenant_id);
+}
+
+/// The row before and after one write, decoded from the event's images.
+struct RowImages {
+    old: Option<serde_json::Value>,
+    new: Option<serde_json::Value>,
+}
+
+impl RowImages {
+    /// `None` when the event does not carry every image its operation needs:
+    /// an image that did not render or does not decode, an update without
+    /// both images, an insert without the new one or a delete without the old
+    /// one. Only a reload can tell what such a write changed.
+    fn of(event: &WriteEvent) -> Option<Self> {
+        if event.image_fault.is_some() {
+            return None;
+        }
+        let images = Self {
+            old: decode_image(event.old_value.as_deref())?,
+            new: decode_image(event.new_value.as_deref())?,
+        };
+        let lacks_an_image = match event.op {
+            WriteOp::Insert => images.new.is_none(),
+            WriteOp::Delete => images.old.is_none(),
+            WriteOp::Update => images.old.is_none() || images.new.is_none(),
+            _ => false,
+        };
+        if lacks_an_image {
+            return None;
+        }
+        Some(images)
+    }
+}
+
+/// The decoded image. The outer `None` is an image that does not decode.
+fn decode_image(bytes: Option<&[u8]>) -> Option<Option<serde_json::Value>> {
+    match bytes {
+        None => Some(None),
+        Some(bytes) => decode_body_plain_json(bytes).ok().map(Some),
+    }
+}
+
+/// Follow a permission-table row: drop the grant the old row gave when the
+/// new row gives none or gives one under another (resource, grantee) key,
+/// then store the grant the new row gives.
+fn apply_grant_row(cache: &mut PermissionCache, scope: TreeScope, images: &RowImages) {
+    let old = images.old.as_ref().and_then(extract_grant);
+    let new = images.new.as_ref().and_then(extract_grant);
+    if let Some(old) = old
+        && !new
+            .as_ref()
+            .is_some_and(|new| new.resource_id == old.resource_id && new.grantee == old.grantee)
+    {
+        invalidation::on_grant_delete(cache, scope, &old.resource_id, &old.grantee);
+    }
+    if let Some(new) = new {
+        invalidation::on_grant_upsert(cache, scope, &new);
+    }
+}
+
+/// Follow a governed collection's row: drop the edge the old row gave when
+/// the new row gives none or gives one for another `id`, then store the edge
+/// the new row gives.
+fn apply_edge_row(cache: &mut PermissionCache, scope: TreeScope, images: &RowImages) {
+    let old = images.old.as_ref().and_then(extract_edge);
+    let new = images.new.as_ref().and_then(extract_edge);
+    if let Some((old_child, _)) = old
+        && !new.is_some_and(|(new_child, _)| new_child == old_child)
+    {
+        invalidation::on_edge_delete(cache, scope, old_child);
+    }
+    if let Some((child, parent)) = new {
+        invalidation::on_edge_upsert(cache, scope, child, parent);
+    }
 }
 
 /// The columns a governed collection's row holds its edge in: the resource,

@@ -121,7 +121,8 @@ impl SystemCatalog {
         for row in range {
             let (key, value) = row.map_err(|e| catalog_err("scan column_stats", e))?;
             match zerompk::from_msgpack::<StoredColumnStats>(value.value()) {
-                Ok(decoded) => stats.push(decoded),
+                Ok(decoded) if decoded.collection == collection => stats.push(decoded),
+                Ok(_) => {}
                 Err(e) => tracing::warn!(
                     key = key.value(),
                     error = %e,
