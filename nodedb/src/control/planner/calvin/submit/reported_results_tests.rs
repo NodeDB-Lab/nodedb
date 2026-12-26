@@ -188,6 +188,21 @@ fn remote_participants_report_their_counts_through_their_acks() {
     assert_eq!(reported.by_collection().get("mem"), Some(&(1, 3)));
 }
 
+/// A count that does not decode fails the statement wherever its report
+/// stands: a dropped one makes the statement's count too small.
+#[test]
+fn an_undecodable_count_fails_in_every_report_order() {
+    let corrupt = || ack(vec![0xc1], None);
+    let good = || counted("cpu", 2, 1);
+    for reports in [
+        vec![corrupt()],
+        vec![corrupt(), good()],
+        vec![good(), corrupt()],
+    ] {
+        assert!(with_reported_results(None, &reports, ReplyFold::SumSlices).is_err());
+    }
+}
+
 /// A local participant's sidecar answer takes every participant's
 /// counts. A `RETURNING` answer keeps its rows. A write whose acks carry
 /// no counts keeps its answer, or has none.

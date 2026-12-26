@@ -38,7 +38,9 @@ pub(crate) fn with_reported_results(
     fold: ReplyFold,
 ) -> crate::Result<Option<Response>> {
     use crate::control::state::{AckReply, AckReturning, CalvinAckResult};
-    use crate::engine::timeseries::install_counts::{add_plain_count, merge_count_payloads};
+    use crate::engine::timeseries::install_counts::{
+        TsInstallCounts, add_plain_count, merge_count_payloads,
+    };
     let CalvinApplyResult {
         plain: local_plain,
         returning: local_rows,
@@ -69,10 +71,18 @@ pub(crate) fn with_reported_results(
     let counts = reports
         .iter()
         .filter(|report| !report.counts.is_empty())
-        .fold(None::<Vec<u8>>, |held, report| match held {
-            None => merge_count_payloads(&report.counts, &[]),
-            Some(held) => merge_count_payloads(&held, &report.counts),
-        });
+        .try_fold(None::<Vec<u8>>, |held, report| {
+            // The merge takes bytes that do not decode as no counts, so each
+            // report is checked first.
+            let merged = TsInstallCounts::from_payload(&report.counts).and_then(|_| {
+                merge_count_payloads(held.as_deref().unwrap_or_default(), &report.counts)
+            });
+            merged.map(Some).ok_or_else(|| Error::Internal {
+                detail: "a Calvin participant's timeseries install counts did not decode or \
+                         merge; read the rows to see what it wrote"
+                    .to_owned(),
+            })
+        })?;
     // A plain slice beside a timeseries install adds its count to the install's.
     let counts = match (counts, plain.as_deref().and_then(extract_affected_count)) {
         (Some(counts), Some(affected)) => {

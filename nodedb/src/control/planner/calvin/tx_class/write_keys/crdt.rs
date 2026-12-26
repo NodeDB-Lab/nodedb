@@ -72,6 +72,8 @@ pub(super) fn add_keys(keys: &mut WriteKeys, op: &CrdtOp) -> crate::Result<()> {
             targets,
             ..
         } => {
+            // With no target the write still names its collection.
+            keys.rows(collection.as_str(), []);
             for target in targets {
                 keys.row_id(collection.as_str(), &target.document_id);
             }
