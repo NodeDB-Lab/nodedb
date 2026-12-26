@@ -10,6 +10,7 @@
 //! its slice at the verdict, and acks, which wakes this loop.
 
 use nodedb_cluster::calvin::{AbortReason, AttemptOutcome, CalvinCompletionRegistry, TxnId};
+use nodedb_types::TenantId;
 
 use crate::control::cluster::calvin::executor::ollp::error::OllpError;
 use crate::control::cluster::calvin::executor::ollp::orchestrator::OllpOrchestrator;
@@ -76,6 +77,7 @@ pub struct DependentRetryArgs<'a, P, SF, RF> {
     pub registry: &'a CalvinCompletionRegistry,
     pub orchestrator: &'a OllpOrchestrator,
     pub predicate_class_hash: u64,
+    pub tenant_id: TenantId,
     pub deadline: tokio::time::Instant,
     pub ollp_max_retries: u32,
     pub initial_predicted: P,
@@ -96,6 +98,7 @@ where
         registry,
         orchestrator,
         predicate_class_hash,
+        tenant_id,
         deadline,
         ollp_max_retries,
         initial_predicted,
@@ -103,7 +106,12 @@ where
         mut rescan,
     } = args;
     let mut predicted = initial_predicted;
-    let mut budget = OllpRetryBudget::new(orchestrator, predicate_class_hash, ollp_max_retries);
+    let mut budget = OllpRetryBudget::new(
+        orchestrator,
+        predicate_class_hash,
+        tenant_id,
+        ollp_max_retries,
+    );
     loop {
         budget_ms_until(deadline)?;
         let assignment = match submit(&predicted).await {
@@ -132,7 +140,12 @@ where
                         cause: pre_admission_cause(ollp_err),
                     });
                 }
-                budget.spend().await;
+                if let Err(budget_err) = budget.spend().await {
+                    return Err(Error::OllpExhausted {
+                        retries: budget.spent(),
+                        cause: pre_admission_cause(budget_err),
+                    });
+                }
                 continue;
             }
         };
@@ -186,7 +199,12 @@ where
                         cause: OllpExhaustedCause::PredicateDrift,
                     });
                 }
-                budget.spend().await;
+                if let Err(budget_err) = budget.spend().await {
+                    return Err(Error::OllpExhausted {
+                        retries: budget.spent(),
+                        cause: pre_admission_cause(budget_err),
+                    });
+                }
                 predicted = rescan().await?;
             }
         }

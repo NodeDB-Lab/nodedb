@@ -110,6 +110,7 @@ fn converges_after_two_drift_aborts() {
                 registry: &registry,
                 orchestrator: &orchestrator,
                 predicate_class_hash: 0xABCD,
+                tenant_id: TenantId::new(1),
                 deadline: far_deadline(),
                 ollp_max_retries: 5,
                 initial_predicted: vec![1, 2, 3],
@@ -181,6 +182,7 @@ fn exhausts_on_persistent_drift() {
                 registry: &registry,
                 orchestrator: &orchestrator,
                 predicate_class_hash: 0xABCD,
+                tenant_id: TenantId::new(1),
                 deadline: far_deadline(),
                 ollp_max_retries: 3,
                 initial_predicted: vec![1],
@@ -250,6 +252,7 @@ fn pre_admission_retry_does_not_rescan() {
                 registry: &registry,
                 orchestrator: &orchestrator,
                 predicate_class_hash: 0xABCD,
+                tenant_id: TenantId::new(1),
                 deadline: far_deadline(),
                 ollp_max_retries: 5,
                 initial_predicted: vec![1],
@@ -317,6 +320,7 @@ fn empty_write_set_short_circuits_without_submitting() {
                 registry: &registry,
                 orchestrator: &orchestrator,
                 predicate_class_hash: 0xABCD,
+                tenant_id: TenantId::new(1),
                 deadline: far_deadline(),
                 ollp_max_retries: 5,
                 initial_predicted: Vec::<u32>::new(),
@@ -365,6 +369,7 @@ fn terminal_pre_admission_error_is_surfaced_not_retried() {
                 registry: &registry,
                 orchestrator: &orchestrator,
                 predicate_class_hash: 0xABCD,
+                tenant_id: TenantId::new(1),
                 deadline: far_deadline(),
                 ollp_max_retries: 5,
                 initial_predicted: vec![1],
@@ -410,6 +415,7 @@ fn exhausted_pre_admission_reports_its_cause_not_drift() {
             registry: &registry,
             orchestrator: &orchestrator,
             predicate_class_hash: 0xABCD,
+            tenant_id: TenantId::new(1),
             deadline: far_deadline(),
             ollp_max_retries: 2,
             initial_predicted: vec![1],
@@ -481,6 +487,7 @@ fn run_with_first_abort(reason: AbortReason) -> (crate::Result<DependentOutcome>
                 registry: &registry,
                 orchestrator: &orchestrator,
                 predicate_class_hash: 0xABCD,
+                tenant_id: TenantId::new(1),
                 deadline: far_deadline(),
                 ollp_max_retries: 5,
                 initial_predicted: vec![1],
@@ -565,6 +572,7 @@ async fn the_completion_wait_ends_at_the_statement_deadline() {
             registry: &registry,
             orchestrator: &orchestrator,
             predicate_class_hash: 0xABCD,
+            tenant_id: TenantId::new(1),
             deadline,
             ollp_max_retries: 5,
             initial_predicted: vec![1],
@@ -618,6 +626,7 @@ async fn a_retry_after_the_deadline_is_refused_before_submit() {
             registry: &registry,
             orchestrator: &orchestrator,
             predicate_class_hash: 0xABCD,
+            tenant_id: TenantId::new(1),
             deadline,
             ollp_max_retries: 5,
             initial_predicted: vec![1],
@@ -652,6 +661,59 @@ async fn a_retry_after_the_deadline_is_refused_before_submit() {
         submit_calls.load(Ordering::SeqCst),
         1,
         "the attempt after the deadline is never submitted"
+    );
+    drop(tx);
+    let _ = fake.await;
+}
+
+#[tokio::test]
+async fn tenant_budget_exceeded_aborts_retry_loop_with_admission_refused() {
+    let registry = CalvinCompletionRegistry::new_detached();
+    let orchestrator = OllpOrchestrator::new(OllpConfig {
+        tenant_budget_per_minute: 1,
+        backoff_initial: std::time::Duration::ZERO,
+        backoff_max: std::time::Duration::ZERO,
+        ..OllpConfig::default()
+    });
+    let (tx, rx) = tokio::sync::mpsc::channel::<TxnId>(16);
+    let fake = spawn_fake_scheduler(Arc::clone(&registry), rx, u32::MAX);
+    let seq = Arc::new(AtomicU64::new(1));
+
+    let result = {
+        let seq = Arc::clone(&seq);
+        let tx = tx.clone();
+        run_dependent_with_retry(DependentRetryArgs {
+            registry: &registry,
+            orchestrator: &orchestrator,
+            predicate_class_hash: 0xABCD,
+            tenant_id: TenantId::new(7),
+            deadline: far_deadline(),
+            ollp_max_retries: 5,
+            initial_predicted: vec![1],
+            submit: move |_predicted: &Vec<u32>| {
+                let seq = Arc::clone(&seq);
+                let tx = tx.clone();
+                async move {
+                    let assignment = fake_assignment(seq.fetch_add(1, Ordering::SeqCst));
+                    let txn = TxnId::new(assignment.epoch, assignment.position);
+                    tx.send(txn).await.expect("fake recv alive");
+                    Ok::<Option<RoutedAssignment>, OllpError>(Some(assignment))
+                }
+            },
+            rescan: move || async move { Ok(vec![1]) },
+        })
+        .await
+    };
+
+    assert!(
+        matches!(
+            result,
+            Err(Error::OllpExhausted {
+                retries: 1,
+                cause: OllpExhaustedCause::AdmissionRefused { ref detail },
+            }) if detail.contains("tenant 7")
+        ),
+        "expected AdmissionRefused for tenant 7 after one spent retry, got {result:?}"
     );
     drop(tx);
     let _ = fake.await;

@@ -96,7 +96,10 @@ async fn ollp_circuit_opens_after_retry_storm() {
     // Inject enough retries to trip the circuit (capacity=10, threshold=50%,
     // so 6 retries with 0 successes = 100% retry ratio → trips at >50%).
     for retry in 0..6u32 {
-        orchestrator.on_retry_required(predicate_class, retry).await;
+        orchestrator
+            .on_retry_required(predicate_class, tenant, retry)
+            .await
+            .expect("retry budget not exceeded");
     }
 
     // Now a submission should be rejected with CircuitOpen.
@@ -142,7 +145,10 @@ async fn ollp_circuit_recovers_after_open_window() {
 
     // Trip the circuit.
     for retry in 0..6u32 {
-        orchestrator.on_retry_required(predicate_class, retry).await;
+        orchestrator
+            .on_retry_required(predicate_class, tenant, retry)
+            .await
+            .expect("retry budget not exceeded");
     }
     let r = orchestrator
         .submit_with_retry(&inbox, predicate_class, tenant, || {
@@ -209,7 +215,10 @@ async fn ollp_100_retry_attempts_circuit_opens_and_stays_open() {
 
     // Pre-inject retries to trip the circuit before any submission.
     for retry in 0..6u32 {
-        orchestrator.on_retry_required(predicate_class, retry).await;
+        orchestrator
+            .on_retry_required(predicate_class, tenant, retry)
+            .await
+            .expect("retry budget not exceeded");
     }
 
     // Now run 100 submission attempts — all should be rejected CircuitOpen.
@@ -276,7 +285,13 @@ async fn ollp_tenant_budget_eventually_enforced() {
     let mut success = 0u32;
 
     for i in 0..10u32 {
-        orchestrator.on_retry_required(predicate_class, i).await;
+        if let Err(OllpError::TenantBudgetExceeded { .. }) = orchestrator
+            .on_retry_required(predicate_class, tenant, i)
+            .await
+        {
+            budget_exceeded += 1;
+            continue;
+        }
         let result = orchestrator
             .submit_with_retry(&inbox, predicate_class, tenant, || {
                 Ok(Some(make_tx_class(i * 2 + 50, i * 2 + 51)))
@@ -289,10 +304,11 @@ async fn ollp_tenant_budget_eventually_enforced() {
         }
     }
 
-    // Either the budget was exceeded at least once, or all succeeded
-    // (budget checks happen in the full retry path, not the first attempt).
-    // Either way, Prometheus is emittable without panic.
+    assert!(
+        budget_exceeded > 0,
+        "expected TenantBudgetExceeded after exceeding 3-retry budget (success={success})"
+    );
     let prom = orchestrator.render_prometheus();
     assert!(!prom.is_empty(), "Prometheus output should be non-empty");
-    let _ = (budget_exceeded, success); // consumed for clarity
+    let _ = success;
 }

@@ -7,32 +7,46 @@
 //! from this budget: the coordinator's dependent-read loop and a transaction
 //! statement's predicate stage.
 
+use nodedb_types::TenantId;
+
+use crate::control::cluster::calvin::executor::ollp::error::OllpError;
 use crate::control::cluster::calvin::executor::ollp::orchestrator::OllpOrchestrator;
 
 /// The retries one OLLP statement may spend on a predicate class.
 pub struct OllpRetryBudget<'a> {
     orchestrator: &'a OllpOrchestrator,
     predicate_class: u64,
+    tenant_id: TenantId,
     max_retries: u32,
     spent: u32,
 }
 
 impl<'a> OllpRetryBudget<'a> {
-    /// A budget of `max_retries` retries on `predicate_class`.
-    pub fn new(orchestrator: &'a OllpOrchestrator, predicate_class: u64, max_retries: u32) -> Self {
+    /// A budget of `max_retries` retries on `predicate_class` for `tenant_id`.
+    pub fn new(
+        orchestrator: &'a OllpOrchestrator,
+        predicate_class: u64,
+        tenant_id: TenantId,
+        max_retries: u32,
+    ) -> Self {
         Self {
             orchestrator,
             predicate_class,
+            tenant_id,
             max_retries,
             spent: 0,
         }
     }
 
     /// A budget of the orchestrator's configured retries on
-    /// `predicate_class`.
-    pub fn configured(orchestrator: &'a OllpOrchestrator, predicate_class: u64) -> Self {
+    /// `predicate_class` for `tenant_id`.
+    pub fn configured(
+        orchestrator: &'a OllpOrchestrator,
+        predicate_class: u64,
+        tenant_id: TenantId,
+    ) -> Self {
         let max_retries = u32::from(orchestrator.ollp_max_retries());
-        Self::new(orchestrator, predicate_class, max_retries)
+        Self::new(orchestrator, predicate_class, tenant_id, max_retries)
     }
 
     /// Whether every retry is spent.
@@ -45,12 +59,19 @@ impl<'a> OllpRetryBudget<'a> {
         u8::try_from(self.max_retries).unwrap_or(u8::MAX)
     }
 
-    /// Spend one retry: the orchestrator records it in the predicate class's
-    /// circuit window and backs off before the caller retries.
-    pub async fn spend(&mut self) {
+    /// The retries spent so far, as a refusal before exhaustion reports it.
+    pub fn spent(&self) -> u8 {
+        u8::try_from(self.spent).unwrap_or(u8::MAX)
+    }
+
+    /// Spend one retry: the orchestrator checks the per-tenant retry budget,
+    /// records the retry in the predicate class's circuit window, and backs
+    /// off before the caller retries.
+    pub async fn spend(&mut self) -> Result<(), OllpError> {
         self.orchestrator
-            .on_retry_required(self.predicate_class, self.spent)
-            .await;
+            .on_retry_required(self.predicate_class, self.tenant_id, self.spent)
+            .await?;
         self.spent += 1;
+        Ok(())
     }
 }

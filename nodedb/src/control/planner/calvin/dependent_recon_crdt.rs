@@ -189,6 +189,7 @@ pub(super) async fn dispatch_crdt_doc_deletes(
         registry,
         orchestrator: orc,
         predicate_class_hash: pred_class,
+        tenant_id,
         deadline: StatementDeadline::of_statement(state).tokio_instant(),
         ollp_max_retries: orc.ollp_max_retries() as u32,
         initial_predicted,
