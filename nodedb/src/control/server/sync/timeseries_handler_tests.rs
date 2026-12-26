@@ -451,3 +451,19 @@ async fn an_authorization_refusal_rejects_at_the_push_sequence() {
     assert_eq!(ack.accepted, 0);
     assert_eq!(ack.rejected, msg.sample_count);
 }
+
+#[tokio::test]
+async fn a_push_line_protocol_cannot_carry_closes_before_dispatch() {
+    for (collection, lite_id) in [("metrics", ""), ("metrics", "a b"), ("#metrics", "lite-1")] {
+        let mut session = make_session();
+        authenticate(&mut session);
+        let (mock, calls) = MockDispatcher::ok();
+        let mut msg = make_push_msg(collection);
+        msg.lite_id = lite_id.to_string();
+        assert!(
+            session.handle_timeseries_push(&msg, &mock).await.is_none(),
+            "{collection:?} from {lite_id:?}"
+        );
+        assert!(calls.lock().expect("calls").is_empty());
+    }
+}

@@ -161,10 +161,8 @@ impl PurgeMetrics {
         // count) individually and merge the rest into __overflow__.
         let rows = cap_duration_tenant_map(&m);
         for (label, engine, hist) in rows {
-            let name = format!(
-                r#"nodedb_collection_purge_duration_seconds{{tenant="{label}",engine="{engine}"}}"#
-            );
-            hist.write_prometheus(out, &name, "");
+            let labels = format!(r#"tenant="{label}",engine="{engine}""#);
+            hist.write_prometheus_series(out, "nodedb_collection_purge_duration_seconds", &labels);
         }
     }
 

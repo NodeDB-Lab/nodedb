@@ -138,6 +138,23 @@ impl AtomicHistogram {
         let _ = writeln!(out, "{name}_count {total}");
     }
 
+    /// Write one labelled series of a family whose `HELP` and `TYPE` lines
+    /// the caller wrote once. `labels` reads `a="1",b="2"`.
+    pub fn write_prometheus_series(&self, out: &mut String, family: &str, labels: &str) {
+        use std::fmt::Write;
+        let mut cumulative = 0u64;
+        for (i, &boundary) in self.boundaries.iter().enumerate() {
+            cumulative += self.buckets[i].load(Ordering::Relaxed);
+            let le = boundary as f64 / 1_000_000.0;
+            let _ = writeln!(out, "{family}_bucket{{{labels},le=\"{le}\"}} {cumulative}");
+        }
+        let total = self.count.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{family}_bucket{{{labels},le=\"+Inf\"}} {total}");
+        let sum = self.sum_us() as f64 / 1_000_000.0;
+        let _ = writeln!(out, "{family}_sum{{{labels}}} {sum}");
+        let _ = writeln!(out, "{family}_count{{{labels}}} {total}");
+    }
+
     /// Create a point-in-time snapshot of this histogram as a new
     /// `AtomicHistogram` with the same bucket boundaries and the same
     /// current counts/sum. The snapshot is independent of the original.
