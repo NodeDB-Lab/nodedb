@@ -13,7 +13,7 @@
 //! (`put_collection` + `install_replicated_owner`), and the audit are
 //! unchanged, as is the `ALTER COLLECTION` command tag.
 
-use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
+use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_incarnation;
 use nodedb_types::DatabaseId;
 
 use crate::control::security::audit::AuditEvent;
@@ -45,10 +45,9 @@ pub(super) async fn alter_collection_owner(
         .as_ref()
         .is_some_and(|o| o == &identity.username);
 
-    if !is_current_owner
-        && !identity.is_superuser
-        && !identity.has_role(&crate::control::security::identity::Role::TenantAdmin)
-    {
+    let is_admin = identity.is_superuser
+        || identity.has_role(&crate::control::security::identity::Role::TenantAdmin);
+    if !is_current_owner && !is_admin {
         return Err(err(
             "42501",
             "permission denied: only the current owner, superuser, or tenant_admin can transfer ownership",
@@ -67,7 +66,15 @@ pub(super) async fn alter_collection_owner(
     // the parent record. A separate `PutOwner` will be silently
     // overwritten the next time anyone re-proposed the collection.
     let seen = load_active_collection(state, database_id, identity.tenant_id.as_u64(), collection)?;
-    rewrite_collection(state, &seen, |row| {
+    // Ownership gives a non-admin the right to transfer, so it is read again
+    // on the locked row. An admin keeps the right across another transfer.
+    rewrite_incarnation(state, &seen, |row| {
+        if !is_admin && row.owner != identity.username {
+            return Err(err(
+                "40001",
+                "the owner of the collection changed during the statement; retry it",
+            ));
+        }
         row.owner = new_owner.to_string();
         Ok(Vec::new())
     })
