@@ -193,8 +193,7 @@ pub async fn drop_collection(
 }
 
 /// Have COMMIT look for dependents again. One that another session created
-/// after the statement refuses the block. One this block drops itself was
-/// there at the statement, so it does not.
+/// after the statement refuses the block.
 fn guard_buffered_drop(
     state: &SharedState,
     database_id: DatabaseId,
