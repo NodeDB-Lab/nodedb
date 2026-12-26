@@ -310,7 +310,8 @@ impl Session<'_> {
             positions: resume,
             ..MirrorCutAdvance::default()
         };
-        self.fill_applied(&mut advance).await;
+        // This proposal retries until it lands, so the cut stays taken.
+        let _ = self.fill_applied(&mut advance).await;
         let mut backoff = FIRST_RETRY_BACKOFF;
         loop {
             if !self.still_leads() {
@@ -355,19 +356,20 @@ impl Session<'_> {
     }
 
     /// Put what the groups applied on `advance`.
-    async fn fill_applied(&mut self, advance: &mut MirrorCutAdvance) {
+    async fn fill_applied(&mut self, advance: &mut MirrorCutAdvance) -> Option<PendingCut> {
         let Ok(raft) = self.raft().map(Arc::clone) else {
-            return;
+            return None;
         };
         let newest = self
             .applied
             .take_newest_applied(self.state, raft.as_ref(), self.database)
             .await;
-        if let Some(cut) = newest {
+        if let Some(cut) = &newest {
             advance.applied_cut = cut.cut;
             advance.applied_cut_hlc_ns = cut.hlc_ns;
             advance.cap_ordinal = cut.cap_ordinal;
         }
+        newest
     }
 
     /// Tell the metadata log what the groups applied, with no new cut.
@@ -377,7 +379,7 @@ impl Session<'_> {
             epoch: self.epoch,
             ..MirrorCutAdvance::default()
         };
-        self.fill_applied(&mut advance).await;
+        let taken = self.fill_applied(&mut advance).await;
         if advance.applied_cut == 0 {
             return;
         }
@@ -385,6 +387,9 @@ impl Session<'_> {
             propose_mirror_cut(self.state, self.database.as_u64(), advance, Vec::new()).await
         {
             tracing::warn!(%error, "mirror applier: the applied cut did not land");
+            if let Some(cut) = taken {
+                self.applied.restore(cut);
+            }
         }
     }
 
