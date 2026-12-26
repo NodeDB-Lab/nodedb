@@ -232,8 +232,21 @@ impl Sq8Codec {
                 expected: SQ8_FORMAT_VERSION,
             });
         }
-        zerompk::from_msgpack::<Self>(&bytes[7..])
-            .map_err(|e| VectorError::DeserializationFailed(e.to_string()))
+        let codec = zerompk::from_msgpack::<Self>(&bytes[7..])
+            .map_err(|e| VectorError::DeserializationFailed(e.to_string()))?;
+        let lengths = [
+            codec.mins.len(),
+            codec.maxs.len(),
+            codec.scales.len(),
+            codec.inv_scales.len(),
+        ];
+        if codec.dim == 0 || lengths.iter().any(|len| *len != codec.dim) {
+            return Err(VectorError::DeserializationFailed(format!(
+                "SQ8 calibration lengths {lengths:?} do not match dim {}",
+                codec.dim
+            )));
+        }
+        Ok(codec)
     }
 }
 
@@ -271,6 +284,25 @@ mod tests {
         assert_eq!(restored.inv_scales.len(), codec.inv_scales.len());
         for (a, b) in restored.inv_scales.iter().zip(codec.inv_scales.iter()) {
             assert!((a - b).abs() < 1e-6, "inv_scales mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn calibration_that_does_not_match_the_dimension_is_refused() {
+        let breaks: [fn(&mut Sq8Codec); 5] = [
+            |c| c.dim = 4,
+            |c| c.dim = 0,
+            |c| c.mins.truncate(2),
+            |c| c.scales.push(1.0),
+            |c| c.inv_scales.clear(),
+        ];
+        for break_codec in breaks {
+            let mut codec = make_codec();
+            break_codec(&mut codec);
+            assert!(matches!(
+                Sq8Codec::from_bytes(&codec.to_bytes()),
+                Err(VectorError::DeserializationFailed(_))
+            ));
         }
     }
 
