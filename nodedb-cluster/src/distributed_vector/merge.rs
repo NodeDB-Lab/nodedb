@@ -95,9 +95,7 @@ impl VectorMerger {
     /// correct one.
     pub(super) fn top_k(&mut self, top_k: usize) -> Vec<VectorHit> {
         self.all_hits.sort_by(|a, b| {
-            a.distance
-                .partial_cmp(&b.distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance)
                 .then(a.shard_id.cmp(&b.shard_id))
         });
         self.all_hits.truncate(top_k);

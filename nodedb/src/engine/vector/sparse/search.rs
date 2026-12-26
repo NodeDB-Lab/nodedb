@@ -125,7 +125,9 @@ struct HeapEntry {
 
 impl PartialEq for HeapEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.score.to_bits() == other.score.to_bits() && self.doc_id == other.doc_id
+        nodedb_types::numeric_cmp::cmp_f32_desc(other.score, self.score)
+            == std::cmp::Ordering::Equal
+            && self.doc_id == other.doc_id
     }
 }
 
@@ -139,9 +141,9 @@ impl PartialOrd for HeapEntry {
 
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .partial_cmp(&other.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        // Ascending by score with NaN ordered smallest so a min-heap
+        // (`BinaryHeap<Reverse<HeapEntry>>`) evicts NaN before any finite score.
+        nodedb_types::numeric_cmp::cmp_f32_desc(other.score, self.score)
             .then(self.doc_id.cmp(&other.doc_id))
     }
 }

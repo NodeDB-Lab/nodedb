@@ -140,9 +140,7 @@ impl CoreLoop {
         if let Some(view) = staged.as_ref() {
             hits.extend(staged_phrase_hits(view, &phrase, eligible.as_ref()));
             hits.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.0.cmp(&b.0))
+                nodedb_types::numeric_cmp::cmp_f32_desc(a.1, b.1).then(a.0.cmp(&b.0))
             });
             hits.truncate(p.top_k);
         }

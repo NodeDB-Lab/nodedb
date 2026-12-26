@@ -37,3 +37,16 @@ fn collection_isolation() {
     assert!((results_a[0].score - 0.5).abs() < 0.01);
     assert!((results_b[0].score - 0.9).abs() < 0.01);
 }
+
+#[test]
+fn a_nan_score_ranks_below_every_real_hit() {
+    let (idx, _dir) = open_test_index();
+    for i in 0..8 {
+        let weight = if i % 2 == 0 { f32::NAN } else { i as f32 };
+        idx.index_document("docs", &format!("d{i}"), &vec![(1, weight)])
+            .unwrap();
+    }
+    let results = idx.search("docs", &vec![(1, 1.0)], 4).unwrap();
+    let ids: Vec<&str> = results.iter().map(|r| r.doc_id.as_str()).collect();
+    assert_eq!(ids, ["d7", "d5", "d3", "d1"]);
+}

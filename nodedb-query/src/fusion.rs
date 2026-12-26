@@ -61,7 +61,7 @@ fn finish_fusion<K: Clone + Eq + Hash + Ord>(
         .collect();
 
     fused.sort_unstable_by(|a, b| {
-        crate::numeric_cmp::cmp_f64(b.rrf_score, a.rrf_score)
+        crate::numeric_cmp::cmp_f64_desc(a.rrf_score, b.rrf_score)
             .then_with(|| a.document_id.cmp(&b.document_id))
     });
     fused.truncate(top_k);
@@ -264,6 +264,15 @@ mod tests {
             .unwrap();
         let expected = 4.0 / (DEFAULT_RRF_K + 0.0 + 1.0);
         assert!((strong_contrib - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_nan_score_ranks_last() {
+        let broken = make_ranked(&["n1"], "broken");
+        let sound = make_ranked(&["s1", "s2"], "sound");
+        let fused = reciprocal_rank_fusion_linear(&[broken, sound], None, &[f64::NAN, 1.0], 2);
+        let ids: Vec<&str> = fused.iter().map(|f| f.document_id.as_str()).collect();
+        assert_eq!(ids, ["s1", "s2"]);
     }
 
     #[test]

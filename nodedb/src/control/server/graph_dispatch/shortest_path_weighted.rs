@@ -16,8 +16,14 @@ use nodedb_types::filter::MetadataFilter;
 use super::hop::{NeighborHopParams, execute_neighbor_hop};
 use super::shard_reads::ShardReadLog;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 struct OrdF64(f64);
+
+impl PartialEq for OrdF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
 
 impl Eq for OrdF64 {}
 
@@ -29,7 +35,7 @@ impl PartialOrd for OrdF64 {
 
 impl Ord for OrdF64 {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        nodedb_types::numeric_cmp::cmp_f64(self.0, other.0)
     }
 }
 

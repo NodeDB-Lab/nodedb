@@ -234,7 +234,7 @@ fn sort_entries_by_axis(entries: &mut [RTreeEntry], axis: usize) {
         } else {
             b.bbox.min_lat
         };
-        va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+        nodedb_types::numeric_cmp::cmp_f64(va, vb)
     });
 }
 
@@ -250,6 +250,6 @@ fn sort_children_by_axis(children: &mut [ChildRef], axis: usize) {
         } else {
             b.bbox.min_lat
         };
-        va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+        nodedb_types::numeric_cmp::cmp_f64(va, vb)
     });
 }

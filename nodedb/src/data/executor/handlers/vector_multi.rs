@@ -290,7 +290,7 @@ impl CoreLoop {
             .filter(|(s, _)| hides.keeps(**s))
             .map(|(s, scores)| (*s, mode.aggregate(scores)))
             .collect();
-        scored_docs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored_docs.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32_desc(a.1, b.1));
         scored_docs.truncate(top_k);
 
         // DP emits surrogate as `id`; CP translates to user PK at the response boundary.

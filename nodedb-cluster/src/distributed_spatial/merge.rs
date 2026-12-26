@@ -92,9 +92,7 @@ impl SpatialResultMerger {
 
         if sort_by_distance {
             self.all_hits.sort_by(|a, b| {
-                a.distance_meters
-                    .partial_cmp(&b.distance_meters)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                nodedb_types::numeric_cmp::cmp_f64(a.distance_meters, b.distance_meters)
             });
         }
 

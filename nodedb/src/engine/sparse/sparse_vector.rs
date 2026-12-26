@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use nodedb_types::numeric_cmp::cmp_f32_desc;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use tracing::debug;
 
@@ -316,18 +317,10 @@ impl SparseVectorIndex {
             .collect();
 
         if results.len() > top_k {
-            results.select_nth_unstable_by(top_k, |a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            results.select_nth_unstable_by(top_k, |a, b| cmp_f32_desc(a.score, b.score));
             results.truncate(top_k);
         }
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| cmp_f32_desc(a.score, b.score));
 
         debug!(collection, results = results.len(), "sparse vector search");
         Ok(results)

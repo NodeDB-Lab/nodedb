@@ -194,11 +194,7 @@ impl CoreLoop {
             }
         }
 
-        hits.sort_by(|a, b| {
-            a.distance
-                .partial_cmp(&b.distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        hits.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
         hits.truncate(top_k);
         Ok(())
     }
