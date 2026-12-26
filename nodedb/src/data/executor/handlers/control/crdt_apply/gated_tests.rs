@@ -234,3 +234,144 @@ fn a_delta_ahead_of_the_installed_constraint_version_is_fenced() {
     );
     assert!(row_present(&core), "the re-push imported the row");
 }
+
+/// A strict CRDT collection keeps NOT NULL on its primary key, so a synced
+/// delta omitting that key is rejected with a dead letter and advances the
+/// high-water mark rather than rolling back and holding a repeated Gap.
+#[test]
+fn a_strict_collection_delta_without_primary_key_dead_letters_instead_of_holding_gap() {
+    use crate::control::security::catalog::{StoredCollection, collection_constraints};
+    use crate::engine::document::store::CollectionConfig;
+    use nodedb_physical::physical_plan::StorageMode;
+    use nodedb_types::CollectionType;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _request_tx, _response_rx) = make_core_with_dir(dir.path());
+    let task = task_at(11);
+    let db = task.request.database_id;
+    let tenant = task.request.tenant_id;
+
+    let schema = StrictSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ColumnDef::nullable("email", ColumnType::String),
+    ])
+    .expect("strict schema");
+    let mut stored = StoredCollection::new(tenant.as_u64(), "users", "owner");
+    stored.database_id = db;
+    stored.collection_type = CollectionType::strict(schema.clone());
+    stored.declared_primary_key = vec!["id".into()];
+    let constraints = collection_constraints(&stored);
+
+    core.doc_configs.insert(
+        (db, tenant, "users".to_string()),
+        CollectionConfig::new("users").with_storage_mode(StorageMode::Strict { schema }),
+    );
+    let engine = core.get_crdt_engine(db, tenant).expect("engine");
+    assert!(
+        engine
+            .set_collection_constraints("users", 1, constraints)
+            .expect("install constraints")
+    );
+    engine.set_collection_policy_typed("users", nodedb_crdt::policy::CollectionPolicy::strict());
+
+    let delta = user_delta(3, "doc-1", "a@y.com");
+    let prov = provenance(1);
+    let mut params = users_params("doc-1", &delta);
+    params.peer_id = 3;
+    params.provenance = Some(&prov);
+    let response = core.execute_crdt_apply(&task, params);
+
+    assert_eq!(response.status, Status::Error);
+    assert!(
+        matches!(
+            response.error_code.as_deref(),
+            Some(ErrorCode::SyncRejected { applied_seq: 1, provenance, .. })
+                if *provenance == prov
+        ),
+        "expected terminal SyncRejected, got {:?}",
+        response.error_code
+    );
+    assert_eq!(core.sync_hwm_value(9, 1), 1, "the mark must advance");
+    assert!(
+        core.crdt_engines
+            .get(&(db, tenant))
+            .is_some_and(|engine| !engine.row_exists("users", "doc-1"))
+    );
+    let entries = dead_letters(&mut core);
+    assert_eq!(entries.len(), 1, "expected one dead-letter entry");
+    assert_eq!(entries[0].peer_id, 3);
+}
+
+/// A schemaless CRDT collection with a declared PRIMARY KEY column in `fields`
+/// admits a synced delta omitting that key (materialization carries the
+/// document id) while rejecting an explicit NULL key with a dead letter.
+#[test]
+fn a_schemaless_keyed_collection_delta_without_primary_key_applies_and_rejects_null() {
+    use crate::control::security::catalog::{StoredCollection, collection_constraints};
+    use loro::LoroValue;
+    use nodedb_types::CollectionType;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _request_tx, _response_rx) = make_core_with_dir(dir.path());
+    let task = task_at(11);
+    let db = task.request.database_id;
+    let tenant = task.request.tenant_id;
+
+    let mut stored = StoredCollection::new(tenant.as_u64(), "users", "owner");
+    stored.database_id = db;
+    stored.collection_type = CollectionType::document();
+    stored.fields.push(("id".into(), "TEXT PRIMARY KEY".into()));
+    stored.fields.push(("email".into(), "TEXT".into()));
+    stored.declared_primary_key = vec!["id".into()];
+    let constraints = collection_constraints(&stored);
+
+    let engine = core.get_crdt_engine(db, tenant).expect("engine");
+    assert!(
+        engine
+            .set_collection_constraints("users", 1, constraints)
+            .expect("install constraints")
+    );
+    engine.set_collection_policy_typed("users", nodedb_crdt::policy::CollectionPolicy::strict());
+
+    // Delta omitting `id` is admitted and advances the high-water mark.
+    let omit_delta = user_delta(3, "doc-1", "a@y.com");
+    let prov1 = provenance(1);
+    let mut params1 = users_params("doc-1", &omit_delta);
+    params1.peer_id = 3;
+    params1.provenance = Some(&prov1);
+    let resp1 = core.execute_crdt_apply(&task, params1);
+    assert_eq!(resp1.status, Status::Ok, "got {:?}", resp1.error_code);
+    assert_eq!(core.sync_hwm_value(9, 1), 1);
+
+    // Delta with explicit `id: null` is rejected and dead-lettered.
+    let source = nodedb_crdt::CrdtState::new(4).expect("source state");
+    source
+        .upsert(
+            "users",
+            "doc-2",
+            &[
+                ("id", LoroValue::Null),
+                ("email", LoroValue::String("b@y.com".into())),
+            ],
+        )
+        .expect("source write");
+    let null_delta = source.export_snapshot().expect("source snapshot");
+    let prov2 = provenance(2);
+    let mut params2 = users_params("doc-2", &null_delta);
+    params2.peer_id = 4;
+    params2.provenance = Some(&prov2);
+    let resp2 = core.execute_crdt_apply(&task_at(12), params2);
+    assert_eq!(resp2.status, Status::Error);
+    assert!(
+        matches!(
+            resp2.error_code.as_deref(),
+            Some(ErrorCode::SyncRejected { applied_seq: 2, provenance, .. })
+                if *provenance == prov2
+        ),
+        "expected terminal SyncRejected for explicit null PK, got {:?}",
+        resp2.error_code
+    );
+    assert_eq!(core.sync_hwm_value(9, 1), 2);
+    assert_eq!(dead_letters(&mut core).len(), 1);
+}

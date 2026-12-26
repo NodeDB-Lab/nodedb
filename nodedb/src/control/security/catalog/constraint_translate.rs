@@ -53,7 +53,14 @@ pub fn collection_constraints(stored: &StoredCollection) -> Vec<Constraint> {
     }
 
     // NOT NULL — typed schema (strict document + KV) carries structured
-    // `ColumnDef`s; columnar columns survive only as type strings in `fields`.
+    // `ColumnDef`s and enforces NOT NULL on every non-nullable column including
+    // primary keys. Schemaless document collections with a declared PRIMARY KEY
+    // in `fields` allow absence in a merged CRDT row (materialization carries
+    // the document id into the key column) while still rejecting explicit NULL.
+    let is_schemaless_document = matches!(
+        stored.collection_type,
+        CollectionType::Document(DocumentMode::Schemaless)
+    );
     match typed_schema_columns(&stored.collection_type) {
         Some(columns) => {
             for col in columns {
@@ -66,7 +73,9 @@ pub fn collection_constraints(stored: &StoredCollection) -> Vec<Constraint> {
             for (name, type_str) in &stored.fields {
                 let (_, is_pk, is_not_null, _) =
                     nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str);
-                if is_not_null || is_pk {
+                if is_pk && is_schemaless_document {
+                    out.push(not_null_if_present(&names, name));
+                } else if is_not_null || is_pk {
                     out.push(not_null(&names, name));
                 }
             }
@@ -122,6 +131,15 @@ fn not_null(names: &CollectionNames<'_>, field: &str) -> Constraint {
         collection: names.stored.as_str().to_string(),
         field: field.to_string(),
         kind: ConstraintKind::NotNull,
+    }
+}
+
+fn not_null_if_present(names: &CollectionNames<'_>, field: &str) -> Constraint {
+    Constraint {
+        name: format!("{}_{field}_notnull", names.bare),
+        collection: names.stored.as_str().to_string(),
+        field: field.to_string(),
+        kind: ConstraintKind::NotNullIfPresent,
     }
 }
 

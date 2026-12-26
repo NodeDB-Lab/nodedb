@@ -47,6 +47,11 @@ pub enum ConstraintKind {
     /// Analogous to SQL `NOT NULL`.
     NotNull,
 
+    /// If the field is present in a delta, its value must not be null.
+    /// Used for primary key columns whose identity rides in the row key when
+    /// omitted from a delta payload, while still rejecting explicit `NULL`.
+    NotNullIfPresent,
+
     /// Custom predicate — evaluated as a boolean expression on the row.
     /// Analogous to SQL `CHECK(expression)`.
     Check {

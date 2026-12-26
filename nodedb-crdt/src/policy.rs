@@ -172,7 +172,8 @@ impl CollectionPolicy {
             crate::constraint::ConstraintKind::Unique => &self.unique,
             crate::constraint::ConstraintKind::ForeignKey { .. }
             | crate::constraint::ConstraintKind::BiTemporalFK { .. } => &self.foreign_key,
-            crate::constraint::ConstraintKind::NotNull => &self.not_null,
+            crate::constraint::ConstraintKind::NotNull
+            | crate::constraint::ConstraintKind::NotNullIfPresent => &self.not_null,
             crate::constraint::ConstraintKind::Check { .. } => &self.check,
         }
     }
@@ -216,7 +217,8 @@ impl PolicyRegistry {
             | crate::constraint::ConstraintKind::BiTemporalFK { .. } => {
                 coll_policy.foreign_key = policy
             }
-            crate::constraint::ConstraintKind::NotNull => coll_policy.not_null = policy,
+            crate::constraint::ConstraintKind::NotNull
+            | crate::constraint::ConstraintKind::NotNullIfPresent => coll_policy.not_null = policy,
             crate::constraint::ConstraintKind::Check { .. } => coll_policy.check = policy,
         }
         self.set(collection, coll_policy);

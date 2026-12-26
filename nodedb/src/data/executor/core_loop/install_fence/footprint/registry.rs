@@ -89,9 +89,10 @@ impl FenceRegistry for CoreLoop {
                 | ConstraintKind::BiTemporalFK { ref_collection, .. } => {
                     Some(ref_collection.clone())
                 }
-                ConstraintKind::Unique | ConstraintKind::NotNull | ConstraintKind::Check { .. } => {
-                    None
-                }
+                ConstraintKind::Unique
+                | ConstraintKind::NotNull
+                | ConstraintKind::NotNullIfPresent
+                | ConstraintKind::Check { .. } => None,
             })
             .collect();
         referents.sort();
