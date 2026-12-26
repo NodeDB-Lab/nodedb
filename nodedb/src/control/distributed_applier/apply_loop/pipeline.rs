@@ -268,12 +268,12 @@ impl<'a> Pipeline<'a> {
             let admission = admit_entry(gates, group_id, log_index, covered_through);
             // Before the entry joins the lane: no entry above the installed
             // index settles before the lane covers it.
-            if let Some(lane) = self.lanes.get_mut(&group_id)
-                && let Some(proposal_key) = lane.cover_through(admission.installed_through)
-            {
-                // The install holds every entry through its index: a held
+            if let Some(lane) = self.lanes.get_mut(&group_id) {
+                // The install holds every entry through its index: every held
                 // one concludes.
-                self.gate.note_covered(proposal_key);
+                for proposal_key in lane.cover_through(admission.installed_through) {
+                    self.gate.note_covered(proposal_key);
+                }
             }
             let permit = match admission.decision {
                 EntryAdmission::Installing => {
