@@ -99,7 +99,8 @@ impl TDigest {
     /// `max_centroids`. `quantile_sorted` reads them in sorted order, so the
     /// sort runs even when no merge is needed.
     fn compress(&mut self) {
-        self.centroids.sort_by(|a, b| a.mean.total_cmp(&b.mean));
+        self.centroids
+            .sort_by(|a, b| crate::numeric_cmp::cmp_f64(a.mean, b.mean));
         if self.centroids.len() <= self.max_centroids {
             return;
         }
