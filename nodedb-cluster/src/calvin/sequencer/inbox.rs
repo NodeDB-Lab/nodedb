@@ -293,7 +293,9 @@ impl InboxReceiver {
         // Drain the pending slot first.
         if let Some(pending) = self.pending.take() {
             let tx_bytes = tx_entry_bytes(&pending.tx_class);
-            if count < max_count && bytes_so_far.saturating_add(tx_bytes) <= max_bytes {
+            // The first entry of an epoch always drains, so an entry over
+            // `max_bytes` cannot block the queue.
+            if count < max_count {
                 bytes_so_far += tx_bytes;
                 self.decrement_tenant(&pending.tx_class.tenant_id);
                 self.depth_counter.fetch_sub(1, Ordering::Relaxed);
@@ -312,7 +314,7 @@ impl InboxReceiver {
                 Ok(tx) => {
                     let tx_bytes = tx_entry_bytes(&tx.tx_class);
                     let new_total = bytes_so_far.saturating_add(tx_bytes);
-                    if new_total > max_bytes {
+                    if new_total > max_bytes && count > 0 {
                         // Defer to next epoch.
                         self.pending = Some(tx);
                         break;
@@ -921,6 +923,19 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn drain_into_capped_emits_an_entry_over_the_byte_cap_alone() {
+        let (inbox, mut rx) = new_inbox(10, &default_config());
+        for _ in 0..2 {
+            inbox.submit(make_tx_class()).expect("submit");
+        }
+        // Each entry is 8 bytes, over a cap of 4.
+        let mut out = Vec::new();
+        assert_eq!(rx.drain_into_capped(&mut out, 100, 4), 1);
+        assert_eq!(rx.drain_into_capped(&mut out, 100, 4), 1);
+        assert_eq!(rx.depth(), 0);
     }
 
     #[test]

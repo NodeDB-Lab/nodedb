@@ -127,14 +127,12 @@ pub fn validate_batch_with_assignments(
                 }
             }
         }
-        // A cycle remains iff some node is neither emitted nor rejected. Break
-        // it by rejecting the largest sort key (largest index = highest
-        // inbox_seq): the later transaction loses. A rejected node imposes no
-        // ordering, so drop its outgoing edges.
-        match (0..n)
-            .rev()
-            .find(|&i| !rejected[i] && emitted_position[i].is_none())
-        {
+        // A cycle remains iff some node is neither emitted nor rejected.
+        // Restrict victim selection to actual cycle members, then reject the
+        // one with the largest sort key (highest inbox_seq): the later
+        // transaction loses. A rejected node imposes no ordering, so drop its
+        // outgoing edges.
+        match pick_cycle_victim(n, &out, &rejected, &emitted_position) {
             Some(victim) => {
                 rejected[victim] = true;
                 for &succ in &out[victim] {
@@ -201,6 +199,108 @@ pub fn validate_batch(
 ) -> (Vec<SequencedTxn>, Vec<RejectedTx>) {
     let (admitted, rejected) = validate_batch_with_assignments(epoch, candidates);
     (admitted.into_iter().map(|(_, txn)| txn).collect(), rejected)
+}
+
+/// Pick the largest-index node that belongs to a directed cycle among
+/// remaining (neither emitted nor rejected) nodes.
+///
+/// Prunes zero-out-degree remaining nodes first, then runs iterative Kosaraju
+/// SCC on the surviving subgraph so non-cycle bridge nodes between two cycles
+/// are excluded as well.
+fn pick_cycle_victim(
+    n: usize,
+    out: &[BTreeSet<usize>],
+    rejected: &[bool],
+    emitted_position: &[Option<u32>],
+) -> Option<usize> {
+    let mut active: Vec<bool> = (0..n)
+        .map(|i| !rejected[i] && emitted_position[i].is_none())
+        .collect();
+    if !active.iter().any(|&a| a) {
+        return None;
+    }
+
+    let mut out_deg = vec![0usize; n];
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for u in 0..n {
+        if !active[u] {
+            continue;
+        }
+        for &v in &out[u] {
+            if active[v] {
+                out_deg[u] += 1;
+                rev[v].push(u);
+                adj[u].push(v);
+            }
+        }
+    }
+
+    let mut zero_out: Vec<usize> = (0..n).filter(|&u| active[u] && out_deg[u] == 0).collect();
+    while let Some(u) = zero_out.pop() {
+        active[u] = false;
+        for &p in &rev[u] {
+            if active[p] {
+                out_deg[p] -= 1;
+                if out_deg[p] == 0 {
+                    zero_out.push(p);
+                }
+            }
+        }
+    }
+
+    // Kosaraju pass 1: compute finish order on active subgraph.
+    let mut visited = vec![false; n];
+    let mut order = Vec::new();
+    for start in 0..n {
+        if !active[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![(start, 0usize)];
+        while let Some((u, idx)) = stack.last_mut() {
+            let u = *u;
+            if *idx < adj[u].len() {
+                let v = adj[u][*idx];
+                *idx += 1;
+                if active[v] && !visited[v] {
+                    visited[v] = true;
+                    stack.push((v, 0));
+                }
+            } else {
+                order.push(u);
+                stack.pop();
+            }
+        }
+    }
+
+    // Kosaraju pass 2: collect SCCs on reversed active subgraph.
+    let mut assigned = vec![false; n];
+    let mut victim: Option<usize> = None;
+    for &start in order.iter().rev() {
+        if assigned[start] {
+            continue;
+        }
+        assigned[start] = true;
+        let mut stack = vec![start];
+        let mut comp = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            for &p in &rev[u] {
+                if active[p] && !assigned[p] {
+                    assigned[p] = true;
+                    stack.push(p);
+                }
+            }
+        }
+        let has_cycle = comp.len() >= 2 || out[start].contains(&start);
+        if has_cycle {
+            for node in comp {
+                victim = Some(victim.map_or(node, |best| best.max(node)));
+            }
+        }
+    }
+    victim
 }
 
 #[cfg(test)]
@@ -618,5 +718,29 @@ mod tests {
         let (admitted, rejected) = validate_batch_with_assignments(16, vec![tx0, tx1]);
         assert!(rejected.is_empty());
         assert!(position_of(&admitted, 1) < position_of(&admitted, 0));
+    }
+
+    #[test]
+    fn cycle_victim_excludes_downstream_non_cycle_node() {
+        let (col_a, col_b) = find_two_distinct_collections();
+        // Cycle between tx0 and tx1:
+        //   tx0 reads A[1], writes B[1]
+        //   tx1 reads B[1], writes A[1] and A[2]
+        // Downstream non-cycle tx2 (higher inbox_seq) writes B[2] after reading A[2],
+        // giving edge tx1 -> tx2 with out-degree 0 on tx2.
+        // tx2 must not be selected as the deadlock victim; tx1 loses and both tx0 and tx2 commit.
+        let tx0 = make_set_tx(0, vec![rows(&col_a, vec![1])], vec![rows(&col_b, vec![1])]);
+        let tx1 = make_set_tx(
+            1,
+            vec![rows(&col_b, vec![1])],
+            vec![rows(&col_a, vec![1, 2])],
+        );
+        let tx2 = make_set_tx(2, vec![rows(&col_a, vec![2])], vec![rows(&col_b, vec![2])]);
+
+        let (admitted, rejected) = validate_batch_with_assignments(17, vec![tx0, tx1, tx2]);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].admitted.inbox_seq, 1);
+        let admitted_seqs: Vec<u64> = admitted.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(admitted_seqs, vec![0, 2]);
     }
 }
