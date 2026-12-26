@@ -193,3 +193,72 @@ fn the_chunks_stay_until_a_checkpoint_passes_the_marker() {
     assert!(removed.segments_deleted > 0);
     assert_eq!(wal.floor_holds().lowest(), None);
 }
+
+/// A read whose LSN window starts mid-chunk (missing leading piece 0) or
+/// ends mid-chunk (missing trailing pieces) falls back to `fetch` instead of
+/// reporting corruption.
+#[test]
+fn a_read_straddling_a_chunk_falls_back_to_fetch() {
+    use crate::wal::redo::chunk::{RedoChunkHeader, RedoChunkPiece, RedoChunkRecord};
+    use nodedb_wal::record::WalRecordArgs;
+
+    let piece_bytes = |chunk_idx: u32, piece: u32, pieces: u32, data: &[u8]| {
+        let rec = RedoChunkRecord::Piece(RedoChunkPiece {
+            header: RedoChunkHeader {
+                stream: stream(),
+                group_id: 1,
+                term: 1,
+                len: 6,
+                index: chunk_idx,
+            },
+            piece,
+            pieces,
+            bytes: data.to_vec(),
+        });
+        let payload = rec.to_bytes().expect("encode piece");
+        WalRecord::new(WalRecordArgs {
+            record_type: RecordType::RedoChunk as u32,
+            lsn: 10 + u64::from(piece),
+            tenant_id: 1,
+            vshard_id: 2,
+            database_id: 0,
+            payload,
+            encryption_key: None,
+            preamble_bytes: None,
+        })
+        .expect("wal record")
+    };
+
+    let p0 = piece_bytes(0, 0, 2, b"abc");
+    let p1 = piece_bytes(0, 1, 2, b"def");
+    let reference = RedoStreamRef {
+        stream: stream(),
+        len: 6,
+        chunks: vec![RedoChunkRef {
+            index: 0,
+            first_lsn: 10,
+            last_lsn: 11,
+            len: 6,
+            crc: chunk_crc(b"abcdef"),
+        }],
+        publish_position: None,
+        entry: None,
+        stamp_floor: None,
+        keys: Default::default(),
+    };
+
+    // Missing leading piece (starts at LSN 11).
+    let tail_only: BTreeMap<u64, &WalRecord> = BTreeMap::from([(11, &p1)]);
+    assert_eq!(joined_in(&tail_only, &reference).expect("tail"), None);
+
+    // Missing trailing piece (ends at LSN 10).
+    let head_only: BTreeMap<u64, &WalRecord> = BTreeMap::from([(10, &p0)]);
+    assert_eq!(joined_in(&head_only, &reference).expect("head"), None);
+
+    // Full chunk present succeeds.
+    let full: BTreeMap<u64, &WalRecord> = BTreeMap::from([(10, &p0), (11, &p1)]);
+    assert_eq!(
+        joined_in(&full, &reference).expect("full"),
+        Some(b"abcdef".to_vec())
+    );
+}

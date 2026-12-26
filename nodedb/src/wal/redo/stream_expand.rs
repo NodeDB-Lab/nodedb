@@ -93,13 +93,24 @@ pub fn markers_in(records: &[WalRecord]) -> crate::Result<Vec<(u64, RedoStreamRe
 }
 
 /// The content of `reference` joined from the chunk records `chunks` holds,
-/// `None` when a chunk has no piece among them.
+/// `None` when a chunk has no piece among them or straddles the bounds of
+/// `chunks` (missing leading or trailing pieces).
 fn joined_in(
     chunks: &BTreeMap<u64, &WalRecord>,
     reference: &RedoStreamRef,
 ) -> crate::Result<Option<Vec<u8>>> {
     let mut content = Vec::with_capacity(usize::try_from(reference.len).unwrap_or(0));
+    let bounds = chunks
+        .keys()
+        .next()
+        .and_then(|&first| chunks.keys().next_back().map(|&last| (first, last)));
     for chunk in &reference.chunks {
+        let Some((first_avail, last_avail)) = bounds else {
+            return Ok(None);
+        };
+        if chunk.first_lsn < first_avail || chunk.last_lsn > last_avail {
+            return Ok(None);
+        }
         let start = content.len();
         let mut next_piece = 0u32;
         let mut pieces = None;
