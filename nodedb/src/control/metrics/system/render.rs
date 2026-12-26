@@ -80,6 +80,7 @@ impl SystemMetrics {
         let mut pairs: Vec<_> = m.iter().collect();
         pairs.sort_by(|a, b| a.0.cmp(b.0));
         for ((tenant_id, stream_name), count) in pairs {
+            let stream_name = crate::control::metrics::database_render::escape_label(stream_name);
             let _ = writeln!(
                 out,
                 r#"nodedb_cdc_events_dropped_total{{tenant="{tenant_id}",stream="{stream_name}"}} {count}"#

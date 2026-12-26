@@ -18,6 +18,7 @@ use nodedb_types::sync::violation::ViolationType;
 use super::authz_refusal::SyncRefusalDispatcher;
 use super::session::SyncSession;
 use super::wire::*;
+use crate::engine::timeseries::ilp::escape_measurement;
 use crate::types::{DatabaseId, TenantId, VShardId};
 
 // ── Dispatcher trait ─────────────────────────────────────────────────────────
@@ -273,13 +274,26 @@ impl SyncSession {
             return None;
         }
 
+        let Some(measurement) = escape_measurement(&msg.collection) else {
+            error!(collection = %msg.collection, batch_id = msg.batch_id,
+                "timeseries push names a collection line protocol cannot carry; closing without a verdict");
+            return None;
+        };
+        // `lite_id` goes into every line unescaped, so it must hold no
+        // ILP delimiter. An empty tag value does not parse.
+        if msg.lite_id.is_empty() || msg.lite_id.contains([',', ' ', '=', '\n', '\r', '\\']) {
+            error!(collection = %msg.collection, batch_id = msg.batch_id,
+                "timeseries push names an invalid lite_id; closing without a verdict");
+            return None;
+        }
+
         // Build ILP-format payload for Data Plane ingest.
         let mut ilp_lines = String::with_capacity(decoded_count * 80);
         for i in 0..decoded_count {
             let (ts, _) = timestamps[i];
             let (_, val) = values[i];
             // ILP format: measurement,__source=lite_id value=X timestamp_ns
-            ilp_lines.push_str(&msg.collection);
+            ilp_lines.push_str(&measurement);
             ilp_lines.push_str(",__source=");
             ilp_lines.push_str(&msg.lite_id);
             ilp_lines.push_str(" value=");
