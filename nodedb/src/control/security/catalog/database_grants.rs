@@ -104,7 +104,10 @@ impl SystemCatalog {
             // Parse key: "{database_id}:{user_id}:{privilege}"
             let without_db = &key_str[prefix.len()..];
             if let Some(colon) = without_db.find(':') {
-                let user_id: u64 = without_db[..colon].parse().unwrap_or(0);
+                let Ok(user_id) = without_db[..colon].parse::<u64>() else {
+                    tracing::warn!(key = key_str, "skipping corrupt database_grants key");
+                    continue;
+                };
                 let privilege = without_db[colon + 1..].to_string();
                 grants.push(DatabaseGrant {
                     database_id,
