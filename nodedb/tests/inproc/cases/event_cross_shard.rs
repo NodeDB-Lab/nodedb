@@ -98,6 +98,7 @@ fn dlq_enqueue_list_resolve_replay() {
     let mut dlq = CrossShardDlq::open(dir.path()).unwrap();
 
     dlq.enqueue(DlqEnqueueParams {
+        database_id: 0,
         tenant_id: 1,
         source_collection: "orders".into(),
         sql: "INSERT INTO audit VALUES (1)".into(),
@@ -116,7 +117,7 @@ fn dlq_enqueue_list_resolve_replay() {
     assert_eq!(dlq.len(), 1);
 
     // Replay candidates.
-    let candidates = dlq.replay_candidates("orders", 0);
+    let candidates = dlq.replay_candidates(0, 1, "orders", 0);
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sql, "INSERT INTO audit VALUES (1)");
 
