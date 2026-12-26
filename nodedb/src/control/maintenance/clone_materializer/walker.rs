@@ -90,8 +90,13 @@ pub async fn materialize_database(
 
     match outcome {
         MaintenanceOutcome::Deferred => Ok(MaterializeOutcome::BudgetDeferred),
-        MaintenanceOutcome::Ran(inner) => inner,
+        MaintenanceOutcome::Ran(inner) => inner.map(|sweep| sweep.outcome),
     }
+}
+
+struct SweepOutcome {
+    outcome: MaterializeOutcome,
+    first_refusal: Option<crate::Error>,
 }
 
 /// Inner sweep, runs inside the budget window.
@@ -99,11 +104,12 @@ pub async fn materialize_database(
 /// Document and columnar sources are read as of the clone point through
 /// `system_as_of_ms`, and a KV source is drained cluster-wide in
 /// `materialize_one`.
-async fn do_materialize_database(
-    params: &MaterializeParams<'_>,
-) -> crate::Result<MaterializeOutcome> {
+async fn do_materialize_database(params: &MaterializeParams<'_>) -> crate::Result<SweepOutcome> {
     if params.cancel.load(Ordering::Relaxed) {
-        return Ok(MaterializeOutcome::Cancelled);
+        return Ok(SweepOutcome {
+            outcome: MaterializeOutcome::Cancelled,
+            first_refusal: None,
+        });
     }
 
     let pending = pending_clone_collections(params.catalog, params.db_id)?;
@@ -113,13 +119,20 @@ async fn do_materialize_database(
     }
 
     if pending.is_empty() {
-        return Ok(MaterializeOutcome::AllComplete);
+        return Ok(SweepOutcome {
+            outcome: MaterializeOutcome::AllComplete,
+            first_refusal: None,
+        });
     }
 
     let mut remaining = 0usize;
+    let mut first_refusal: Option<crate::Error> = None;
     for coll in &pending {
         if params.cancel.load(Ordering::Relaxed) {
-            return Ok(MaterializeOutcome::Cancelled);
+            return Ok(SweepOutcome {
+                outcome: MaterializeOutcome::Cancelled,
+                first_refusal,
+            });
         }
         match materialize_one(params, coll).await {
             Ok(()) => {
@@ -128,8 +141,9 @@ async fn do_materialize_database(
                 }
             }
             Err(e) => {
-                // A per-collection failure does not abort the whole sweep —
-                // surface it after the loop so partial progress is not lost.
+                // A per-collection failure (including an RLS policy refusal)
+                // does not abort the sweep so sibling collections still
+                // materialize; record the first refusal for `force_materialize`.
                 tracing::warn!(
                     db_id = params.db_id.as_u64(),
                     collection = %coll.name,
@@ -137,23 +151,24 @@ async fn do_materialize_database(
                     "clone materialize: per-collection error",
                 );
                 remaining += 1;
-                // For unsupported-engine errors, propagate immediately so
-                // DDL handlers can map to `0A000`. Other errors continue so
-                // the surviving collections still progress.
-                if matches!(&e, crate::Error::BadRequest { .. }) {
-                    return Err(e);
+                if matches!(&e, crate::Error::BadRequest { .. }) && first_refusal.is_none() {
+                    first_refusal = Some(e);
                 }
             }
         }
     }
 
-    if remaining == 0 {
-        Ok(MaterializeOutcome::AllComplete)
+    let outcome = if remaining == 0 {
+        MaterializeOutcome::AllComplete
     } else {
-        Ok(MaterializeOutcome::Incomplete {
+        MaterializeOutcome::Incomplete {
             collections_remaining: remaining,
-        })
-    }
+        }
+    };
+    Ok(SweepOutcome {
+        outcome,
+        first_refusal,
+    })
 }
 
 /// Load all clone collections in `db_id` that still need materialization.
@@ -228,7 +243,11 @@ pub async fn force_materialize(
         estimated_secs: 0.0,
     };
 
-    match do_materialize_database(&params).await? {
+    let sweep = do_materialize_database(&params).await?;
+    if let Some(refusal) = sweep.first_refusal {
+        return Err(refusal);
+    }
+    match sweep.outcome {
         MaterializeOutcome::AllComplete => Ok(()),
         MaterializeOutcome::Incomplete {
             collections_remaining,
@@ -303,3 +322,7 @@ pub async fn run_scheduled_sweep(
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "walker_tests.rs"]
+mod tests;
