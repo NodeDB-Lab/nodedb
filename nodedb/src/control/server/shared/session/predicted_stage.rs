@@ -93,6 +93,7 @@ where
             task.plan = resolved;
             predicate_class = Some(class);
         }
+        let task_tenant_id = task.tenant_id;
         let route = if is_stageable_write(&task.plan) {
             let staged = stage_write(state, identity, sessions, session_id, task, dispatch).await;
             match (staged, predicate_class) {
@@ -105,12 +106,25 @@ where
                 ) => {
                     if budget.is_none() {
                         budget = state.ollp_orchestrator.get().map(|orchestrator| {
-                            OllpRetryBudget::configured(orchestrator, predicate_class)
+                            OllpRetryBudget::configured(
+                                orchestrator,
+                                predicate_class,
+                                task_tenant_id,
+                            )
                         });
                     }
                     match budget.as_mut() {
                         Some(budget) if !budget.exhausted() => {
-                            budget.spend().await;
+                            if let Err(err) = budget.spend().await {
+                                return Err(StagingGateError::Dispatch(
+                                    crate::Error::OllpExhausted {
+                                        retries: budget.spent(),
+                                        cause: crate::OllpExhaustedCause::AdmissionRefused {
+                                            detail: err.to_string(),
+                                        },
+                                    },
+                                ));
+                            }
                             continue;
                         }
                         // The statement's earlier reads stand, so the

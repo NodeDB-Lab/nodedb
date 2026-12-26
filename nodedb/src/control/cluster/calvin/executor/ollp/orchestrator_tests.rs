@@ -57,3 +57,34 @@ fn tenant_budget_exceeded_at_1000_per_min() {
     // 1001st must exceed.
     assert!(bucket.record_and_check());
 }
+
+#[tokio::test]
+async fn on_retry_required_enforces_per_tenant_budget_and_emits_metric() {
+    let orc = OllpOrchestrator::new(OllpConfig {
+        tenant_budget_per_minute: 2,
+        backoff_initial: Duration::ZERO,
+        backoff_max: Duration::ZERO,
+        ..OllpConfig::default()
+    });
+    let t1 = TenantId::new(10);
+    let t2 = TenantId::new(20);
+
+    assert!(orc.on_retry_required(7, t1, 0).await.is_ok());
+    assert!(orc.on_retry_required(7, t1, 1).await.is_ok());
+    let err = orc.on_retry_required(7, t1, 2).await.unwrap_err();
+    assert!(matches!(
+        err,
+        OllpError::TenantBudgetExceeded { tenant: 10 }
+    ));
+
+    // A separate tenant retains its own retry budget.
+    assert!(orc.on_retry_required(7, t2, 0).await.is_ok());
+
+    let prom = orc.render_prometheus();
+    assert!(
+        prom.contains(
+            "nodedb_calvin_ollp_retries_total{predicate_class=\"7\",outcome=\"tenant_budget_exceeded\"} 1"
+        ),
+        "missing tenant_budget_exceeded metric: {prom}"
+    );
+}

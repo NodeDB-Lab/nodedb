@@ -435,6 +435,7 @@ async fn dispatch_dependent_edge_recon_inner(
         registry,
         orchestrator: orc,
         predicate_class_hash: pred_class,
+        tenant_id,
         deadline,
         ollp_max_retries,
         initial_predicted,

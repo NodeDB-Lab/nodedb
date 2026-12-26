@@ -35,7 +35,7 @@ use super::config::OllpConfig;
 use super::error::OllpError;
 use super::metrics::{
     CIRCUIT_CLOSED, CIRCUIT_HALF_OPEN, CIRCUIT_OPEN, OUTCOME_CIRCUIT_OPEN, OUTCOME_RETRIED,
-    OUTCOME_SUCCEEDED, OllpMetrics,
+    OUTCOME_SUCCEEDED, OUTCOME_TENANT_BUDGET_EXCEEDED, OllpMetrics,
 };
 use super::rate_bucket::RateBucket;
 use crate::control::planner::calvin::submit::RoutedAssignment;
@@ -255,8 +255,36 @@ impl OllpOrchestrator {
     /// Called by the SPSC response handler when `OllpRetryRequired` status
     /// is returned by the active executor.
     ///
-    /// Applies adaptive backoff and records the retry in the circuit window.
-    pub async fn on_retry_required(&self, predicate_class: u64, retry_count: u32) {
+    /// Enforces the per-tenant sliding-window retry budget, records the retry
+    /// in the circuit window, and applies adaptive backoff.
+    pub async fn on_retry_required(
+        &self,
+        predicate_class: u64,
+        tenant_id: TenantId,
+        retry_count: u32,
+    ) -> Result<(), OllpError> {
+        // Check and consume per-tenant retry budget before retrying.
+        let budget_exceeded = {
+            let mut budgets = self
+                .tenant_budgets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let bucket = budgets.entry(tenant_id.as_u64()).or_insert_with(|| {
+                RateBucket::new(
+                    self.config.tenant_budget_per_minute,
+                    Duration::from_secs(60),
+                )
+            });
+            bucket.record_and_check()
+        };
+        if budget_exceeded {
+            self.metrics
+                .record_retry_outcome(predicate_class, OUTCOME_TENANT_BUDGET_EXCEEDED);
+            return Err(OllpError::TenantBudgetExceeded {
+                tenant: tenant_id.as_u64(),
+            });
+        }
+
         // Record in circuit window.
         {
             let mut breakers = self
@@ -289,6 +317,7 @@ impl OllpOrchestrator {
             .record_retry_outcome(predicate_class, OUTCOME_RETRIED);
 
         sleep(backoff).await;
+        Ok(())
     }
 }
 

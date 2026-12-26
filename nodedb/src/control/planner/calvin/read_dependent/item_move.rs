@@ -217,6 +217,7 @@ pub async fn move_item_across_shards(
         registry,
         orchestrator,
         predicate_class_hash: class_hash,
+        tenant_id,
         deadline: StatementDeadline::of_statement(state).tokio_instant(),
         ollp_max_retries: u32::from(orchestrator.ollp_max_retries()),
         initial_predicted: initial_item,

@@ -31,17 +31,20 @@ impl RateBucket {
         }
     }
 
-    /// Record one event at `Instant::now()` and return `true` if the budget
-    /// has been exceeded (i.e., more than `capacity` events in the window
-    /// AFTER recording this one).
+    /// Record one event at `Instant::now()`, or return `true` when the window
+    /// already holds `capacity` events. A refused event is not recorded, so
+    /// refusals never extend the refusal.
     ///
     /// `Instant::now()` — observability/off-WAL path only.
     pub fn record_and_check(&mut self) -> bool {
         // no-determinism: OLLP rate-limiter observability, not Calvin WAL data
         let now = Instant::now();
         self.evict_old(now);
+        if self.events.len() >= self.capacity {
+            return true;
+        }
         self.events.push_back(now);
-        self.events.len() > self.capacity
+        false
     }
 
     /// Current count of events within the window.
