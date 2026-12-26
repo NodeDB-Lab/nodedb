@@ -134,6 +134,10 @@ pub(super) async fn handle_frame(ws: &mut Ws, ctx: InboundCtx<'_>, frame: &SyncF
     if frame.msg_type == SyncMessageType::Handshake {
         reset_session_bindings(channels, shared, session_id).await;
     }
+    // The array engine holds a copy of the identity, so a refresh rebuilds it.
+    if frame.msg_type == SyncMessageType::TokenRefresh {
+        channels.array_inbound = None;
+    }
 
     handle_crdt(ws, session, shared, frame).await
 }
