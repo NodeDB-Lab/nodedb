@@ -67,6 +67,9 @@ pub struct LazyWalReader {
     /// active). The epoch is part of the AAD used to decrypt payloads.
     segment_preamble: Option<SegmentPreamble>,
     double_write: Option<crate::double_write::DoubleWriteBuffer>,
+    /// Deferred error from opening a companion `.dwb` file, surfaced if
+    /// torn-record repair needs the DWB.
+    double_write_open_error: Option<WalError>,
     stop_reason: Option<StopReason>,
     /// Turns encrypted payloads back into plaintext. Built once at open so the
     /// reader carries no borrow of the caller's ring, and so the per-segment
@@ -85,16 +88,11 @@ impl LazyWalReader {
     /// for a segment that was never encrypted.
     pub fn open(path: &Path, keys: Option<&KeyRing>) -> Result<Self> {
         let mut file = File::open(path)?;
-        let dwb_path = path.with_extension("dwb");
-        let double_write = if dwb_path.exists() {
-            crate::double_write::DoubleWriteBuffer::open(
-                &dwb_path,
-                crate::double_write::DwbMode::Buffered,
-            )
-            .ok()
-        } else {
-            None
-        };
+        let (double_write, double_write_open_error) =
+            match crate::double_write::recover::open_dwb_for_reader(path) {
+                Ok(dwb) => (dwb, None),
+                Err(err) => (None, Some(err)),
+            };
         let (segment_preamble, start_offset) =
             read_leading_preamble(&mut file, &WAL_PREAMBLE_MAGIC)?;
         let decryptor = SegmentDecryptor::new(segment_preamble.as_ref(), keys);
@@ -105,6 +103,7 @@ impl LazyWalReader {
             records_start: start_offset,
             segment_preamble,
             double_write,
+            double_write_open_error,
             stop_reason: None,
             decryptor,
         })
@@ -214,15 +213,16 @@ impl LazyWalReader {
     /// and before calling `next_header()` again (unless `skip_payload()`
     /// was called instead).
     pub fn read_payload(&mut self, header: &RecordHeader) -> Result<Vec<u8>> {
-        let raw = self.read_raw_payload(header)?;
-        self.decryptor.decrypt_payload(header, raw)
+        let (effective_header, raw) = self.read_raw_payload(header)?;
+        self.decryptor.decrypt_payload(&effective_header, raw)
     }
 
     /// Read the on-disk payload bytes, repairing a torn write from the
-    /// double-write buffer when possible. The result is still ciphertext for an
-    /// encrypted record — only [`Self::read_payload`] is public so no caller
+    /// double-write buffer when possible. Returns the authoritative header
+    /// paired with the raw payload bytes. The result is still ciphertext for
+    /// an encrypted record — only [`Self::read_payload`] is public so no caller
     /// can stop here.
-    fn read_raw_payload(&mut self, header: &RecordHeader) -> Result<Vec<u8>> {
+    fn read_raw_payload(&mut self, header: &RecordHeader) -> Result<(RecordHeader, Vec<u8>)> {
         header.validate(self.offset)?;
         let payload_len =
             usize::try_from(header.payload_len).map_err(|_| WalError::PayloadTooLarge {
@@ -249,8 +249,11 @@ impl LazyWalReader {
         let checksum_ok = header.crc32c == header.compute_checksum(&payload);
         if !checksum_ok {
             // Try double-write buffer recovery.
+            if let Some(err) = self.double_write_open_error.take() {
+                return Err(err);
+            }
             if let Some(dwb) = &mut self.double_write
-                && let Ok(Some(recovered)) = dwb.recover_record(header.lsn)
+                && let Some(recovered) = dwb.recover_record(header.lsn)?
             {
                 // The torn header's `payload_len` decided how far the read
                 // above advanced, and it cannot be trusted. Re-anchor on the
@@ -269,7 +272,7 @@ impl LazyWalReader {
                 let resume = checked_offset_add(payload_start, recovered.payload.len() as u64)?;
                 self.file.seek(SeekFrom::Start(resume))?;
                 self.offset = resume;
-                return Ok(recovered.payload);
+                return Ok((recovered.header, recovered.payload));
             }
             return Err(WalError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -277,7 +280,7 @@ impl LazyWalReader {
             )));
         }
 
-        Ok(payload)
+        Ok((*header, payload))
     }
 
     /// Read the payload and return a full plaintext WalRecord.
@@ -286,9 +289,9 @@ impl LazyWalReader {
     /// encryption: the flag is cleared and the CRC is recomputed, so downstream
     /// `logical_record_type()` dispatch and `verify_checksum()` both hold.
     pub fn read_record(&mut self, header: &RecordHeader) -> Result<WalRecord> {
-        let raw = self.read_raw_payload(header)?;
+        let (effective_header, raw) = self.read_raw_payload(header)?;
         let record = WalRecord {
-            header: *header,
+            header: effective_header,
             payload: raw,
         };
         self.decryptor.decrypt_record(record)
@@ -645,6 +648,87 @@ mod tests {
             reader.stop_reason(),
             Some(StopReason::Corruption { offset: second_at }),
             "a mismatch after the first record is damage, not a format gap"
+        );
+    }
+
+    #[test]
+    fn dwb_recovery_uses_recovered_header_for_record_and_decryption() {
+        use crate::double_write::{DoubleWriteBuffer, DwbMode};
+        use crate::record::WalRecordArgs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torn-header.wal");
+        let dwb_path = path.with_extension("dwb");
+
+        {
+            let mut writer = WalWriter::open_without_direct_io(&path).unwrap();
+            writer
+                .append(RecordType::Put as u32, 7, 2, 3, b"authoritative")
+                .unwrap();
+            writer.sync().unwrap();
+        }
+
+        // Mirror the intact record into the companion DWB.
+        let intact = WalRecord::new(WalRecordArgs {
+            record_type: RecordType::Put as u32,
+            lsn: 1,
+            tenant_id: 7,
+            vshard_id: 2,
+            database_id: 3,
+            payload: b"authoritative".to_vec(),
+            encryption_key: None,
+            preamble_bytes: None,
+        })
+        .unwrap();
+        {
+            let mut dwb = DoubleWriteBuffer::open(&dwb_path, DwbMode::Buffered).unwrap();
+            let _ = dwb.write_record(&intact).unwrap();
+        }
+
+        // Corrupt the on-disk header's tenant_id (bytes 18..26) so CRC fails
+        // while magic/version/lsn/payload_len remain readable.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[18..26].copy_from_slice(&999u64.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut reader = LazyWalReader::open(&path, None).unwrap();
+        let torn_header = reader.next_header().unwrap().expect("header");
+        assert_eq!(torn_header.tenant_id, 999);
+
+        let recovered = reader.read_record(&torn_header).unwrap();
+        assert_eq!(recovered.header.tenant_id, 7);
+        assert_eq!(recovered.payload, b"authoritative");
+        assert!(recovered.verify_checksum().is_ok());
+    }
+
+    #[test]
+    fn torn_record_surfaces_companion_dwb_open_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lazy-torn-bad-dwb.wal");
+        {
+            let mut writer = WalWriter::open_without_direct_io(&path).unwrap();
+            writer
+                .append(RecordType::Put as u32, 1, 0, 0, b"payload")
+                .unwrap();
+            writer.sync().unwrap();
+        }
+        // A directory in place of the companion .dwb makes its open fail.
+        let dwb_path = path.with_extension("dwb");
+        let _ = std::fs::remove_file(&dwb_path);
+        std::fs::create_dir(&dwb_path).unwrap();
+
+        // Flip the last payload byte so the checksum fails and repair runs.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut reader = LazyWalReader::open(&path, None).unwrap();
+        let header = reader.next_header().unwrap().expect("header");
+        let err = reader.read_payload(&header).unwrap_err();
+        assert!(
+            matches!(&err, WalError::Io(io) if io.kind() != std::io::ErrorKind::InvalidData),
+            "the .dwb open error, not a bare checksum mismatch: {err:?}"
         );
     }
 }

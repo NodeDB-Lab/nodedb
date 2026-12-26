@@ -80,6 +80,9 @@ pub struct WalReader {
     segment_preamble: Option<SegmentPreamble>,
     /// Optional double-write buffer for torn write recovery.
     double_write: Option<crate::double_write::DoubleWriteBuffer>,
+    /// Deferred error from opening a companion `.dwb` file, surfaced if torn-record
+    /// repair needs the DWB.
+    double_write_open_error: Option<WalError>,
     /// Why iteration stopped, once it has.
     stop_reason: Option<StopReason>,
     /// End of the last fully consumed record, padding included.
@@ -124,16 +127,11 @@ impl WalReader {
     /// (`*.dwb`) if it exists alongside the WAL file.
     pub fn open_raw(path: &Path) -> Result<Self> {
         let mut file = File::open(path)?;
-        let dwb_path = path.with_extension("dwb");
-        let double_write = if dwb_path.exists() {
-            crate::double_write::DoubleWriteBuffer::open(
-                &dwb_path,
-                crate::double_write::DwbMode::Buffered,
-            )
-            .ok()
-        } else {
-            None
-        };
+        let (double_write, double_write_open_error) =
+            match crate::double_write::recover::open_dwb_for_reader(path) {
+                Ok(dwb) => (dwb, None),
+                Err(err) => (None, Some(err)),
+            };
 
         let (segment_preamble, start_offset) =
             read_leading_preamble(&mut file, &WAL_PREAMBLE_MAGIC)?;
@@ -144,6 +142,7 @@ impl WalReader {
             records_start: start_offset,
             segment_preamble,
             double_write,
+            double_write_open_error,
             stop_reason: None,
             committed_end: start_offset,
             decryptor: None,
@@ -333,10 +332,13 @@ impl WalReader {
         header: &RecordHeader,
         header_offset: u64,
     ) -> Result<Option<WalRecord>> {
+        if let Some(err) = self.double_write_open_error.take() {
+            return Err(err);
+        }
         let Some(dwb) = &mut self.double_write else {
             return Ok(None);
         };
-        let Ok(Some(recovered)) = dwb.recover_record(header.lsn) else {
+        let Some(recovered) = dwb.recover_record(header.lsn)? else {
             return Ok(None);
         };
         tracing::info!(
@@ -666,5 +668,32 @@ mod tests {
             "a mismatch after the first record is damage, not a format gap: {:?}",
             reader.stop_reason()
         );
+    }
+
+    #[test]
+    fn torn_record_surfaces_companion_dwb_open_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torn-bad-dwb.wal");
+        {
+            let mut writer = WalWriter::open_without_direct_io(&path).unwrap();
+            writer
+                .append(RecordType::Put as u32, 1, 0, 0, b"payload")
+                .unwrap();
+            writer.sync().unwrap();
+        }
+        // Replace any companion .dwb file with a directory so opening it fails.
+        let dwb_path = path.with_extension("dwb");
+        let _ = std::fs::remove_file(&dwb_path);
+        std::fs::create_dir(&dwb_path).unwrap();
+
+        // Corrupt the record payload byte so CRC fails and torn-record repair runs.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut reader = WalReader::open_raw(&path).unwrap();
+        let err = reader.next_record().unwrap_err();
+        assert!(matches!(err, WalError::Io(_)), "{err:?}");
     }
 }
