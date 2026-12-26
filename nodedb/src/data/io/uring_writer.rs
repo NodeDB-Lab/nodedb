@@ -67,6 +67,8 @@ pub struct UringWriter {
     staging: Vec<u8>,
     /// Running write offset (pwrite-style). Advanced by bytes actually written.
     offset: u64,
+    /// Set when a wait failed and a write can still be in flight.
+    failed: bool,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -94,6 +96,7 @@ impl UringWriter {
             path: path.to_path_buf(),
             staging: Vec::with_capacity(buf_size.max(1)),
             offset: 0,
+            failed: false,
         })
     }
 
@@ -120,6 +123,7 @@ impl UringWriter {
             path: path.to_path_buf(),
             staging: Vec::with_capacity(DEFAULT_BUF_SIZE),
             offset,
+            failed: false,
         })
     }
 
@@ -133,6 +137,14 @@ impl UringWriter {
     pub fn append(&mut self, data: &[u8]) -> crate::Result<()> {
         if data.is_empty() {
             return Ok(());
+        }
+        // A completion of the failed write can still arrive and would be read
+        // as the completion of this one.
+        if self.failed {
+            return Err(crate::Error::Storage {
+                engine: "spill".into(),
+                detail: "uring writer refuses appends after a failed wait".into(),
+            });
         }
 
         // Copy the chunk into the reusable staging buffer so the pointer handed
@@ -164,8 +176,8 @@ impl UringWriter {
             .user_data(0);
 
             // SAFETY: `buf_ptr` points into `self.staging`, which outlives the
-            // SQE (we wait for the CQE before mutating/returning). The fd is
-            // valid for `self.file`'s lifetime.
+            // SQE: `wait_one` returns after the CQE, and an error leaks the
+            // buffer. The fd is valid for `self.file`'s lifetime.
             unsafe {
                 self.ring
                     .submission()
@@ -176,18 +188,16 @@ impl UringWriter {
                     })?;
             }
 
-            self.ring.submit_and_wait(1).map_err(crate::Error::Io)?;
-
-            let cqe = self
-                .ring
-                .completion()
-                .next()
-                .ok_or_else(|| crate::Error::Storage {
-                    engine: "spill".into(),
-                    detail: "uring write completion missing after submit_and_wait".into(),
-                })?;
-
-            let res = cqe.result();
+            let res = match super::uring_wait::wait_one(&mut self.ring) {
+                Ok(res) => res,
+                Err(e) => {
+                    // The write can still be in flight and read the
+                    // buffer, so the buffer is never freed or reused.
+                    std::mem::forget(std::mem::take(&mut self.staging));
+                    self.failed = true;
+                    return Err(crate::Error::Io(e));
+                }
+            };
             if res < 0 {
                 // CQE result < 0 is a negated errno.
                 return Err(crate::Error::Io(std::io::Error::from_raw_os_error(-res)));
@@ -261,6 +271,18 @@ mod tests {
         (0..size)
             .map(|i| ((i + seed as usize) % 256) as u8)
             .collect()
+    }
+
+    #[test]
+    fn a_failed_wait_leaks_the_buffer_and_refuses_later_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = UringWriter::new(&dir.path().join("spill")).unwrap();
+        writer.append(b"first").unwrap();
+        crate::data::io::uring_wait::break_ring(&writer.ring);
+        assert!(writer.append(b"second").is_err());
+        assert_eq!(writer.staging.capacity(), 0, "the staging buffer is leaked");
+        let again = writer.append(b"third").unwrap_err();
+        assert!(again.to_string().contains("failed wait"), "{again}");
     }
 
     #[test]
