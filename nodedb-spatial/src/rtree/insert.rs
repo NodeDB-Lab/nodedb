@@ -198,7 +198,7 @@ fn forced_reinsert(tree: &mut RTree, node_idx: usize) -> Vec<RTreeEntry> {
         entries.sort_by(|a, b| {
             let da = dist_sq_center(center_lng, center_lat, &a.bbox);
             let db = dist_sq_center(center_lng, center_lat, &b.bbox);
-            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+            nodedb_types::numeric_cmp::cmp_f64_desc(da, db)
         });
         let removed: Vec<RTreeEntry> = entries.drain(..reinsert_count).collect();
         tree.nodes[node_idx].recompute_bbox(tree.space);

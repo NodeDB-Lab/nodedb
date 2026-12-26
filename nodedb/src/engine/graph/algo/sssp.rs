@@ -93,12 +93,16 @@ pub fn run(csr: &CsrIndex, params: &AlgoParams) -> Result<AlgoResultBatch, crate
 
 /// Newtype wrapper for f64 that implements `Ord` for use in `BinaryHeap`.
 ///
-/// Uses `f64::total_cmp` which defines a total order: negative NaN < negative
-/// finite < -0.0 == +0.0 < positive finite < positive NaN. A NaN weight is
-/// therefore treated as greater than all finite distances and sinks to the
-/// bottom of the min-heap — correct because edge weights must never be NaN.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Uses `cmp_f64` so `-0.0 == +0.0` and both positive and negative NaN sort
+/// greater than every finite value (sinking to the bottom of the min-heap).
+#[derive(Debug, Clone, Copy)]
 struct OrdF64(f64);
+
+impl PartialEq for OrdF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
 
 impl Eq for OrdF64 {}
 
@@ -110,7 +114,7 @@ impl PartialOrd for OrdF64 {
 
 impl Ord for OrdF64 {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        nodedb_types::numeric_cmp::cmp_f64(self.0, other.0)
     }
 }
 

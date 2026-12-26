@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 /// The group a partial aggregate belongs to.
 ///
 /// `Scalar` keys the one partial of an aggregate with no group-by. Float64
-/// keys compare by `f64::total_cmp`, so equal keys have equal bits.
+/// keys compare by `cmp_f64`, so `-0.0 == +0.0` and all NaN payloads group
+/// together after finite values.
 #[derive(
     Debug, Clone, Serialize, Deserialize, zerompk::ToMessagePack, zerompk::FromMessagePack,
 )]
@@ -43,7 +44,7 @@ impl Ord for ArrayAggGroupKey {
         match (self, other) {
             (Scalar, Scalar) => Ordering::Equal,
             (Int64(a), Int64(b)) | (TimestampMs(a), TimestampMs(b)) => a.cmp(b),
-            (Float64(a), Float64(b)) => a.total_cmp(b),
+            (Float64(a), Float64(b)) => nodedb_types::numeric_cmp::cmp_f64(*a, *b),
             (String(a), String(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         }
@@ -79,6 +80,15 @@ mod tests {
             ArrayAggGroupKey::Float64(1.5),
             ArrayAggGroupKey::Float64(2.5)
         );
+        assert_eq!(
+            ArrayAggGroupKey::Float64(-0.0),
+            ArrayAggGroupKey::Float64(0.0)
+        );
+        assert_eq!(
+            ArrayAggGroupKey::Float64(f64::NAN),
+            ArrayAggGroupKey::Float64(-f64::NAN)
+        );
+        assert!(ArrayAggGroupKey::Float64(f64::INFINITY) < ArrayAggGroupKey::Float64(-f64::NAN));
     }
 
     #[test]

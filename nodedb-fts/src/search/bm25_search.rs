@@ -154,10 +154,7 @@ impl<B: FtsBackend> FtsIndex<B> {
             }
         }
         hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.doc_id.cmp(&b.doc_id))
+            nodedb_types::numeric_cmp::cmp_f32_desc(a.score, b.score).then(a.doc_id.cmp(&b.doc_id))
         });
         hits.truncate(top_k);
         Ok(hits)

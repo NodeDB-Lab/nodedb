@@ -82,21 +82,20 @@ pub fn compute_load_based_plan(
     }
 
     // Score every node, then sort ascending so the hot list and cold
-    // list are natural slices. `f64` isn't Ord, so use total_cmp for
-    // NaN-free deterministic ordering.
+    // list are natural slices. `cmp_f64` puts ±NaN last deterministically.
     let mut scored: Vec<(u64, f64)> = metrics
         .iter()
         .map(|m| (m.node_id, normalized_score(m, &cfg.weights)))
         .collect();
-    scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    scored.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f64(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
 
     let min = scored.first().map(|(_, s)| *s).unwrap_or(0.0);
     let max = scored.last().map(|(_, s)| *s).unwrap_or(0.0);
     let mean: f64 = scored.iter().map(|(_, s)| *s).sum::<f64>() / scored.len() as f64;
 
-    // Imbalance gate. A zero-mean cluster (everything idle) is
-    // considered already balanced — nothing to move.
-    if mean <= 0.0 {
+    // Imbalance gate. A zero-mean or non-finite cluster cannot produce a valid
+    // rebalance plan — nothing to move.
+    if !mean.is_finite() || mean <= 0.0 || !min.is_finite() || !max.is_finite() {
         return Vec::new();
     }
     let threshold = (cfg.imbalance_threshold_pct as f64 / 100.0) * mean;

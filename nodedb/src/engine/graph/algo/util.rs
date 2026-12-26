@@ -27,12 +27,7 @@ pub fn undirected_neighbors(csr: &CsrIndex, node: u32) -> Vec<u32> {
 /// treats NaN as the maximum value, which would incorrectly sort it to the
 /// front of a descending ranking.
 pub(crate) fn cmp_desc_nan_last(a: f64, b: f64) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,    // both NaN → tie, stays put
-        (true, false) => Ordering::Greater, // a is NaN → a after b (sinks)
-        (false, true) => Ordering::Less,    // b is NaN → a before b (floats up)
-        (false, false) => b.total_cmp(&a),  // both finite → descending
-    }
+    nodedb_types::numeric_cmp::cmp_f64_desc(a, b)
 }
 
 #[cfg(test)]

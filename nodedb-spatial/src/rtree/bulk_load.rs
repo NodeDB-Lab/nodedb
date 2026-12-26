@@ -69,7 +69,7 @@ fn str_pack(nodes: &mut Vec<Node>, mut entries: Vec<RTreeEntry>, space: BboxSpac
     entries.sort_by(|a, b| {
         let ca = (a.bbox.min_lng + a.bbox.max_lng) / 2.0;
         let cb = (b.bbox.min_lng + b.bbox.max_lng) / 2.0;
-        ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+        nodedb_types::numeric_cmp::cmp_f64(ca, cb)
     });
 
     let mut child_nodes: Vec<usize> = Vec::new();
@@ -80,7 +80,7 @@ fn str_pack(nodes: &mut Vec<Node>, mut entries: Vec<RTreeEntry>, space: BboxSpac
         slice_vec.sort_by(|a, b| {
             let ca = (a.bbox.min_lat + a.bbox.max_lat) / 2.0;
             let cb = (b.bbox.min_lat + b.bbox.max_lat) / 2.0;
-            ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+            nodedb_types::numeric_cmp::cmp_f64(ca, cb)
         });
 
         for chunk in slice_vec.chunks(LEAF_CAPACITY) {

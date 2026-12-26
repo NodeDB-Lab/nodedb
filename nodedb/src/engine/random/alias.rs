@@ -119,7 +119,9 @@ impl AliasTable {
                 (key, idx)
             })
             .collect();
-        keyed.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        keyed.sort_unstable_by(|a, b| {
+            nodedb_types::numeric_cmp::cmp_f64_desc(a.0, b.0).then_with(|| a.1.cmp(&b.1))
+        });
         keyed.into_iter().take(count).map(|(_, idx)| idx).collect()
     }
 

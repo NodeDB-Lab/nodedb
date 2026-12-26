@@ -21,11 +21,9 @@ pub struct ScoredDoc {
 }
 
 /// `Greater` when `a` ranks above `b`: a higher score, or an equal score and
-/// a lower surrogate.
+/// a lower surrogate. NaN (positive or negative) always ranks lowest.
 fn rank_cmp(a: &ScoredDoc, b: &ScoredDoc) -> Ordering {
-    a.score
-        .total_cmp(&b.score)
-        .then_with(|| b.doc_id.cmp(&a.doc_id))
+    nodedb_types::numeric_cmp::cmp_f32_desc(b.score, a.score).then_with(|| b.doc_id.cmp(&a.doc_id))
 }
 
 /// Fixed-capacity min-heap: the lowest-ranked candidate is at the root.
@@ -50,9 +48,9 @@ impl TopKHeap {
     }
 
     /// Current threshold: score must exceed this to be admitted.
-    /// Returns 0.0 while the heap is not yet full.
+    /// Returns 0.0 while the heap is not yet full or while a NaN sits at root.
     pub fn threshold(&self) -> f32 {
-        if self.data.len() < self.capacity {
+        if self.data.len() < self.capacity || self.data[0].score.is_nan() {
             0.0
         } else {
             self.data[0].score
@@ -216,5 +214,19 @@ mod tests {
         let sorted = heap.into_sorted();
         assert_eq!(sorted.len(), 1);
         assert_eq!(sorted[0].doc_id, Surrogate(2));
+    }
+
+    #[test]
+    fn positive_and_negative_nan_scores_evict_before_finite() {
+        let mut heap = TopKHeap::new(2);
+        heap.insert(f32::NAN, Surrogate(1));
+        heap.insert(-f32::NAN, Surrogate(2));
+        assert_eq!(heap.threshold(), 0.0);
+        heap.insert(1.5, Surrogate(3));
+        heap.insert(0.5, Surrogate(4));
+        let sorted = heap.into_sorted();
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0].doc_id, Surrogate(3));
+        assert_eq!(sorted[1].doc_id, Surrogate(4));
     }
 }

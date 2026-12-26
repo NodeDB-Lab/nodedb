@@ -204,9 +204,7 @@ impl GlobalIdfCoordinator {
             .flat_map(|hits| hits.iter().cloned())
             .collect();
         all_hits.sort_by(|a, b| {
-            b.bm25_score
-                .partial_cmp(&a.bm25_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            nodedb_types::numeric_cmp::cmp_f64_desc(a.bm25_score, b.bm25_score)
                 .then(a.shard_id.cmp(&b.shard_id))
         });
         all_hits.truncate(top_k);

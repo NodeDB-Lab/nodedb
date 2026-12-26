@@ -51,8 +51,8 @@ impl Ranked {
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) if nulls_first => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) if ascending => a.total_cmp(&b),
-            (Some(a), Some(b)) => b.total_cmp(&a),
+            (Some(a), Some(b)) if ascending => nodedb_types::numeric_cmp::cmp_f64(a, b),
+            (Some(a), Some(b)) => nodedb_types::numeric_cmp::cmp_f64_desc(a, b),
         };
         by_score.then(self.seq.cmp(&other.seq))
     }

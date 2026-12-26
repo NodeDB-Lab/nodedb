@@ -197,9 +197,9 @@ fn sssp_rejects_negative_weights() {
 }
 
 #[test]
-fn ordf64_total_cmp_nan_sorts_after_finite() {
+fn ordf64_nan_sorts_after_finite() {
     // NaN must sort deterministically in a BinaryHeap<Reverse<(OrdF64, u32)>>.
-    // total_cmp places NaN after +∞ after finite; in a min-heap (Reverse),
+    // OrdF64 places NaN after +∞ after finite; in a min-heap (Reverse),
     // NaN pops last (highest OrdF64 value = last out of min-heap).
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
