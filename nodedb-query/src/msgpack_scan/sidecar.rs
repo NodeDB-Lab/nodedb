@@ -140,7 +140,13 @@ pub fn build_sidecar(msgpack: &[u8]) -> Option<Vec<u8>> {
     for _ in 0..count {
         // Read key string bounds (start of str content, length of content).
         let (key_data_start, key_data_len) = str_bounds(msgpack, pos)?;
-        let key_bytes = msgpack.get(key_data_start..key_data_start + key_data_len)?;
+        let key_data_end = crate::msgpack_scan::reader::checked_advance_len(
+            msgpack,
+            key_data_start,
+            0,
+            key_data_len,
+        )?;
+        let key_bytes = msgpack.get(key_data_start..key_data_end)?;
         let field_hash = fnv1a_hash(key_bytes);
 
         // Skip over the key to reach the value.

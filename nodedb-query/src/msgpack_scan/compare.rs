@@ -66,13 +66,9 @@ pub fn compare_field_bytes(
     let a_off = a_range.0;
     let b_off = b_range.0;
 
-    let a_tag = match a_buf.get(a_off) {
-        Some(&t) => t,
-        None => return Ordering::Less,
-    };
-    let b_tag = match b_buf.get(b_off) {
-        Some(&t) => t,
-        None => return Ordering::Greater,
+    let (a_tag, b_tag) = match (a_buf.get(a_off), b_buf.get(b_off)) {
+        (Some(&a), Some(&b)) => (a, b),
+        (a, b) => return a.is_some().cmp(&b.is_some()),
     };
 
     let a_type = type_rank(a_buf, a_off, a_tag);
@@ -113,23 +109,23 @@ pub fn compare_field_bytes(
             }
         }
         RANK_STRING => {
-            // string — compare raw bytes
-            match (str_bounds(a_buf, a_off), str_bounds(b_buf, b_off)) {
-                (Some((a_s, a_l)), Some((b_s, b_l))) => {
-                    let a_bytes = &a_buf[a_s..a_s + a_l];
-                    let b_bytes = &b_buf[b_s..b_s + b_l];
-                    a_bytes.cmp(b_bytes)
-                }
-                _ => Ordering::Equal,
-            }
+            // Raw bytes. A string cut short has none and sorts first.
+            str_bytes(a_buf, a_off).cmp(&str_bytes(b_buf, b_off))
         }
         _ => {
-            // binary, array, map, ext — fallback to raw byte comparison
-            let a_slice = &a_buf[a_range.0..a_range.1];
-            let b_slice = &b_buf[b_range.0..b_range.1];
-            a_slice.cmp(b_slice)
+            // Binary, array, map, ext: raw bytes. A range outside its buffer
+            // has none and sorts first.
+            let a_bytes = a_buf.get(a_range.0..a_range.1);
+            a_bytes.cmp(&b_buf.get(b_range.0..b_range.1))
         }
     }
+}
+
+/// The bytes of the string at `off`. `None` when it is cut short.
+fn str_bytes(buf: &[u8], off: usize) -> Option<&[u8]> {
+    let (start, len) = str_bounds(buf, off)?;
+    let end = crate::msgpack_scan::reader::checked_advance_len(buf, start, 0, len)?;
+    buf.get(start..end)
 }
 
 /// Compare two integer MessagePack values exactly, `uint64` included.
@@ -499,5 +495,48 @@ mod tests {
         let range = crate::msgpack_scan::field::extract_field(&buf, 0, "id").unwrap();
         let h = hash_field_bytes(&buf, range);
         assert_ne!(h, 0);
+    }
+
+    #[test]
+    fn truncated_str32_does_not_panic_in_compare() {
+        let hostile = [0xdbu8, 0xff, 0xff, 0xff, 0xff, b'a'];
+        let ok = encode(&json!("a"));
+        assert_eq!(
+            compare_field_bytes(&hostile, (0, hostile.len()), &ok, val_range(&ok)),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_field_bytes(&hostile, (0, 999), &hostile, (0, 999)),
+            Ordering::Equal
+        );
+    }
+
+    /// A cell with no readable bytes sorts before every readable cell of its
+    /// type, so the order stays total.
+    #[test]
+    fn a_cut_cell_sorts_before_the_readable_cells_of_its_type() {
+        let (a, b) = (encode(&json!("a")), encode(&json!("b")));
+        let cut_str = [0xdbu8, 0xff, 0xff, 0xff, 0xff, b'a'];
+        let bin = [0xc4u8, 0x01, 0x00];
+        let bin2 = [0xc4u8, 0x01, 0x01];
+        for (cut, cut_range, low, high) in [
+            (&cut_str[..], (0, 6), &a[..], &b[..]),
+            (&bin[..], (0, 999), &bin[..], &bin2[..]),
+        ] {
+            let cmp = |x, xr, y, yr| compare_field_bytes(x, xr, y, yr);
+            assert_eq!(
+                cmp(low, val_range(low), high, val_range(high)),
+                Ordering::Less
+            );
+            for cell in [low, high] {
+                assert_eq!(cmp(cut, cut_range, cell, val_range(cell)), Ordering::Less);
+                assert_eq!(
+                    cmp(cell, val_range(cell), cut, cut_range),
+                    Ordering::Greater
+                );
+            }
+            assert_eq!(cmp(cut, cut_range, cut, cut_range), Ordering::Equal);
+        }
+        assert_eq!(compare_field_bytes(&a, (9, 9), &b, (9, 9)), Ordering::Equal);
     }
 }

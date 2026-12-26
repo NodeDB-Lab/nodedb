@@ -16,4 +16,5 @@ pub use scalar::{
 };
 pub(crate) use scalar::{read_numeric, str_bounds};
 pub use skip::skip_value;
+pub(crate) use tags::checked_advance_len;
 pub use value::read_value;
