@@ -258,6 +258,10 @@ impl CoreLoop {
         if let Err(e) = check_installable_rows(collection, &schema, post_images) {
             return self.response_error(task, e);
         }
+        let geom_rows = resolved.iter().map(|row| row.new_row.as_slice());
+        if let Err(e) = self.check_columnar_geometry_rows(task, &schema, collection, geom_rows) {
+            return self.response_error(task, ErrorCode::from(e));
+        }
         // The gate stays on every write path even though `DecidedEarlierInRequest`
         // makes this a no-op — mirrors `execute_columnar_resolved_update`.
         if let Err(response) = self.stage_admit_columnar_rows(

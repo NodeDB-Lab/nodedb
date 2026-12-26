@@ -75,6 +75,7 @@ fn cases() -> Vec<(ColumnType, &'static str, &'static str)> {
         ),
         (ColumnType::Ulid, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "nope"),
         (ColumnType::Range, "[1,5)", "nope"),
+        (ColumnType::Geometry, "POINT(1 2)", "nonsense"),
     ]
 }
 
