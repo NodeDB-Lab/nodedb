@@ -17,6 +17,7 @@
 
 use crate::analyzer::synonym::SynonymMap;
 use crate::backend::FtsBackend;
+use crate::index::error::FtsIndexError;
 use crate::index::writer::FtsIndex;
 use crate::scope::IndexScope;
 
@@ -41,12 +42,15 @@ impl<B: FtsBackend> FtsIndex<B> {
         database_id: u64,
         tid: u64,
         record: &SynonymGroupRecord,
-    ) -> Result<(), B::Error> {
-        let bytes = sonic_rs::to_vec(record).unwrap_or_default();
+    ) -> Result<(), FtsIndexError<B::Error>> {
+        let bytes = sonic_rs::to_vec(record).map_err(|e| FtsIndexError::CorruptMetadata {
+            subkey: record.name.clone(),
+            detail: e.to_string(),
+        })?;
 
         // Update the name index before writing the record so a crash between
         // writes never leaves an unlisted orphan record.
-        let mut names = self.read_name_index(database_id, tid)?;
+        let mut names = self.name_index_for_write(database_id, tid)?;
         let prev_names = if names.contains(&record.name) {
             None
         } else {
@@ -68,7 +72,7 @@ impl<B: FtsBackend> FtsIndex<B> {
             {
                 tracing::warn!(error = %undo, "synonym name index rollback failed");
             }
-            return Err(err);
+            return Err(FtsIndexError::backend(err));
         }
         Ok(())
     }
@@ -79,12 +83,13 @@ impl<B: FtsBackend> FtsIndex<B> {
         database_id: u64,
         tid: u64,
         name: &str,
-    ) -> Result<bool, B::Error> {
+    ) -> Result<bool, FtsIndexError<B::Error>> {
         // An empty byte slice is a tombstone written by a prior delete.
         // Only treat a non-empty (non-tombstoned) record as "existing".
         let Some(prev_bytes) = self
             .backend
-            .read_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name)?
+            .read_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name)
+            .map_err(FtsIndexError::backend)?
             .filter(|b| !b.is_empty())
         else {
             return Ok(false);
@@ -93,18 +98,14 @@ impl<B: FtsBackend> FtsIndex<B> {
         // Tombstone the record before updating the index so a crash between
         // writes never resurrects a deleted group.
         self.backend
-            .write_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name, &[])?;
+            .write_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name, &[])
+            .map_err(FtsIndexError::backend)?;
 
         let index_update = self
-            .read_name_index(database_id, tid)
+            .name_index_for_write(database_id, tid)
             .and_then(|mut names| {
-                let before = names.len();
                 names.retain(|n| n != name);
-                if names.len() != before {
-                    self.write_name_index(database_id, tid, &names)
-                } else {
-                    Ok(())
-                }
+                self.write_name_index(database_id, tid, &names)
             });
         if let Err(err) = index_update {
             if let Err(undo) = self.backend.write_meta(
@@ -127,14 +128,20 @@ impl<B: FtsBackend> FtsIndex<B> {
         database_id: u64,
         tid: u64,
         name: &str,
-    ) -> Result<Option<SynonymGroupRecord>, B::Error> {
+    ) -> Result<Option<SynonymGroupRecord>, FtsIndexError<B::Error>> {
         match self
             .backend
-            .read_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name)?
+            .read_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, name)
+            .map_err(FtsIndexError::backend)?
         {
             None => Ok(None),
             Some(bytes) if bytes.is_empty() => Ok(None),
-            Some(bytes) => Ok(sonic_rs::from_slice::<SynonymGroupRecord>(&bytes).ok()),
+            Some(bytes) => sonic_rs::from_slice::<SynonymGroupRecord>(&bytes)
+                .map(Some)
+                .map_err(|e| FtsIndexError::CorruptMetadata {
+                    subkey: name.to_string(),
+                    detail: e.to_string(),
+                }),
         }
     }
 
@@ -143,7 +150,7 @@ impl<B: FtsBackend> FtsIndex<B> {
         &self,
         database_id: u64,
         tid: u64,
-    ) -> Result<Vec<SynonymGroupRecord>, B::Error> {
+    ) -> Result<Vec<SynonymGroupRecord>, FtsIndexError<B::Error>> {
         let names = self.read_name_index(database_id, tid)?;
         let mut groups = Vec::with_capacity(names.len());
         for name in &names {
@@ -203,7 +210,7 @@ impl<B: FtsBackend> FtsIndex<B> {
         database_id: u64,
         tid: u64,
         tokens: Vec<String>,
-    ) -> Result<Vec<String>, B::Error> {
+    ) -> Result<Vec<String>, FtsIndexError<B::Error>> {
         let groups = self.list_synonym_groups(database_id, tid)?;
         if groups.is_empty() {
             return Ok(tokens);
@@ -221,7 +228,7 @@ impl<B: FtsBackend> FtsIndex<B> {
         database_id: u64,
         tid: u64,
         tokens: Vec<String>,
-    ) -> Result<Vec<Vec<String>>, B::Error> {
+    ) -> Result<Vec<Vec<String>>, FtsIndexError<B::Error>> {
         let groups = self.list_synonym_groups(database_id, tid)?;
         if groups.is_empty() {
             return Ok(tokens.into_iter().map(|token| vec![token]).collect());
@@ -240,14 +247,47 @@ impl<B: FtsBackend> FtsIndex<B> {
 
     // ── internal helpers ──────────────────────────────────────────────────────
 
-    fn read_name_index(&self, database_id: u64, tid: u64) -> Result<Vec<String>, B::Error> {
+    fn read_name_index(
+        &self,
+        database_id: u64,
+        tid: u64,
+    ) -> Result<Vec<String>, FtsIndexError<B::Error>> {
         match self
             .backend
-            .read_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, INDEX_SUBKEY)?
+            .read_meta(database_id, tid, SYNONYM_GROUPS_COLLECTION, INDEX_SUBKEY)
+            .map_err(FtsIndexError::backend)?
         {
             None => Ok(Vec::new()),
             Some(bytes) if bytes.is_empty() => Ok(Vec::new()),
-            Some(bytes) => Ok(sonic_rs::from_slice::<Vec<String>>(&bytes).unwrap_or_default()),
+            Some(bytes) => sonic_rs::from_slice::<Vec<String>>(&bytes).map_err(|e| {
+                FtsIndexError::CorruptMetadata {
+                    subkey: INDEX_SUBKEY.to_string(),
+                    detail: e.to_string(),
+                }
+            }),
+        }
+    }
+
+    /// The name index a create or a drop updates. One that does not decode
+    /// starts again empty: every search of the tenant fails on it, and a
+    /// create and a drop are the only statements that can replace it.
+    fn name_index_for_write(
+        &self,
+        database_id: u64,
+        tid: u64,
+    ) -> Result<Vec<String>, FtsIndexError<B::Error>> {
+        match self.read_name_index(database_id, tid) {
+            Err(error @ FtsIndexError::CorruptMetadata { .. }) => {
+                tracing::error!(
+                    database_id,
+                    tenant_id = tid,
+                    %error,
+                    "synonym name index replaced; drop and create each earlier synonym group \
+                     to list it again"
+                );
+                Ok(Vec::new())
+            }
+            names => names,
         }
     }
 
@@ -256,15 +296,20 @@ impl<B: FtsBackend> FtsIndex<B> {
         database_id: u64,
         tid: u64,
         names: &[String],
-    ) -> Result<(), B::Error> {
-        let bytes = sonic_rs::to_vec(names).unwrap_or_default();
-        self.backend.write_meta(
-            database_id,
-            tid,
-            SYNONYM_GROUPS_COLLECTION,
-            INDEX_SUBKEY,
-            &bytes,
-        )
+    ) -> Result<(), FtsIndexError<B::Error>> {
+        let bytes = sonic_rs::to_vec(names).map_err(|e| FtsIndexError::CorruptMetadata {
+            subkey: INDEX_SUBKEY.to_string(),
+            detail: e.to_string(),
+        })?;
+        self.backend
+            .write_meta(
+                database_id,
+                tid,
+                SYNONYM_GROUPS_COLLECTION,
+                INDEX_SUBKEY,
+                &bytes,
+            )
+            .map_err(FtsIndexError::backend)
     }
 }
 
@@ -402,6 +447,57 @@ mod tests {
         assert!(i.delete_synonym_group(DB, T, "g1").is_err());
         let got = i.get_synonym_group(DB, T, "g1").unwrap().unwrap();
         assert_eq!(got.name, "g1");
+        assert_eq!(i.read_name_index(DB, T).unwrap(), vec!["g1"]);
+    }
+
+    #[test]
+    fn corrupt_synonym_metadata_returns_error() {
+        use super::{INDEX_SUBKEY, SYNONYM_GROUPS_COLLECTION};
+        use crate::backend::FtsBackend;
+        use crate::index::error::FtsIndexError;
+
+        let i = idx();
+        i.backend
+            .write_meta(DB, T, SYNONYM_GROUPS_COLLECTION, "bad_group", b"{not-json")
+            .unwrap();
+        let err = i.get_synonym_group(DB, T, "bad_group").unwrap_err();
+        assert!(matches!(
+            err,
+            FtsIndexError::CorruptMetadata { ref subkey, .. } if subkey == "bad_group"
+        ));
+
+        i.backend
+            .write_meta(DB, T, SYNONYM_GROUPS_COLLECTION, INDEX_SUBKEY, b"{not-json")
+            .unwrap();
+        let err = i.list_synonym_groups(DB, T).unwrap_err();
+        assert!(matches!(
+            err,
+            FtsIndexError::CorruptMetadata { ref subkey, .. } if subkey == INDEX_SUBKEY
+        ));
+    }
+
+    /// A create or a drop replaces a name index that does not decode, so the
+    /// tenant's searches run again.
+    #[test]
+    fn a_create_or_a_drop_repairs_a_corrupt_name_index() {
+        use super::{INDEX_SUBKEY, SYNONYM_GROUPS_COLLECTION};
+        use crate::backend::FtsBackend;
+
+        let i = idx();
+        let corrupt = || {
+            i.backend
+                .write_meta(DB, T, SYNONYM_GROUPS_COLLECTION, INDEX_SUBKEY, b"{not-json")
+                .unwrap();
+            assert!(i.list_synonym_groups(DB, T).is_err());
+        };
+        i.put_synonym_group(DB, T, &rec("g1", &["a", "b"])).unwrap();
+
+        corrupt();
+        assert!(i.delete_synonym_group(DB, T, "g1").unwrap());
+        assert!(i.list_synonym_groups(DB, T).unwrap().is_empty());
+
+        corrupt();
+        i.put_synonym_group(DB, T, &rec("g1", &["a", "b"])).unwrap();
         assert_eq!(i.read_name_index(DB, T).unwrap(), vec!["g1"]);
     }
 }

@@ -91,9 +91,7 @@ impl<B: FtsBackend> FtsIndex<B> {
         } else {
             Vec::new()
         };
-        let words = self
-            .expand_query_groups(database_id, tid, base_tokens)
-            .map_err(FtsIndexError::backend)?;
+        let words = self.expand_query_groups(database_id, tid, base_tokens)?;
         let groups = words.len();
 
         let mut texts: Vec<String> = Vec::new();
@@ -254,9 +252,7 @@ impl<B: FtsBackend> FtsIndex<B> {
         if base.is_empty() {
             return Ok((HashSet::new(), negated));
         }
-        let terms = self
-            .expand_query_with_synonyms(database_id, tid, base)
-            .map_err(FtsIndexError::backend)?;
+        let terms = self.expand_query_with_synonyms(database_id, tid, base)?;
         for blocks in self.term_blocks(database_id, tid, index, &terms)? {
             for doc_id in blocks.doc_ids() {
                 negated.insert(doc_id);
