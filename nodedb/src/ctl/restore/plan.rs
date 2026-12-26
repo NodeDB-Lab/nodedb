@@ -261,6 +261,10 @@ pub(super) async fn plan_wal(
 ) -> Result<(), RestoreError> {
     if plan.replay_start() > plan.target_lsn {
         plan.target_commit_ns = commit_time_of(scanner, plan.target_lsn).await?;
+        // No WAL replays, but every reservation the archive holds counts.
+        plan.surrogate_hwm = plan
+            .surrogate_hwm
+            .max(archived_surrogate_hwm(scanner, plan.target_lsn).await?);
         return Ok(());
     }
     let archive = scanner.archive;
@@ -318,6 +322,20 @@ async fn commit_time_of(
         }
     }
     Ok(None)
+}
+
+/// The highest surrogate the archive reserves from the segment holding
+/// `from` on. `None` when none of those segments reserves one.
+async fn archived_surrogate_hwm(
+    scanner: &Scanner<'_, '_>,
+    from: u64,
+) -> Result<Option<u32>, RestoreError> {
+    let start = scanner.archive.containing(from).unwrap_or(0);
+    let mut hwm = None;
+    for index in start..scanner.archive.segments().len() {
+        hwm = hwm.max(scanner.scan_once(index).await?.surrogate_hwm);
+    }
+    Ok(hwm)
 }
 
 /// The newest base holding no write above `target_lsn`.
@@ -394,12 +412,16 @@ pub(super) async fn scan_after_target(
     let mut refused = BTreeSet::new();
     let mut groups = GroupMembership::default();
     for planned in plan.segments.iter().filter(|seg| seg.index < target_index) {
-        for (lsn, group) in scanner.scan_once(planned.index).await?.groups {
+        let scan = scanner.scan_once(planned.index).await?;
+        plan.surrogate_hwm = plan.surrogate_hwm.max(scan.surrogate_hwm);
+        for (lsn, group) in scan.groups {
             groups.observe(lsn, group);
         }
     }
     for index in target_index..scanner.archive.segments().len() {
         let scan = scanner.scan_once(index).await?;
+        // Every reservation the archive holds counts, after the target too.
+        plan.surrogate_hwm = plan.surrogate_hwm.max(scan.surrogate_hwm);
         for (lsn, group) in &scan.groups {
             groups.observe(*lsn, *group);
         }
@@ -432,4 +454,4 @@ pub(super) async fn scan_after_target(
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]
-mod tests;
+pub(super) mod tests;

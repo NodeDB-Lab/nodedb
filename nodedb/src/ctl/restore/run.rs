@@ -10,7 +10,7 @@ use super::args::{RestoreArgs, RestoreScope, RestoreTarget};
 use super::cluster::{ClusterReport, execute_cluster_plan, plan_cluster_restore};
 use super::env::RestoreEnv;
 use super::error::RestoreError;
-use super::execute::execute_plan;
+use super::execute::{SurrogateMark, execute_plan};
 use super::life::choose_life;
 use super::plan::plan_restore;
 use super::report::RestoreReport;
@@ -95,7 +95,7 @@ async fn restore_node(
     let outcome = if dry_run {
         None
     } else {
-        Some(execute_plan(env, life, archive, &plan).await?)
+        Some(execute_plan(env, life, archive, &plan, SurrogateMark::ThisRestore).await?)
     };
     Ok(Restored::Node(RestoreReport {
         data_dir: env.data_dir.clone(),
