@@ -113,7 +113,16 @@ impl<S: LogStorage> RaftNode<S> {
             data: Vec::new(),
         };
         let noop_index = noop.index;
-        let _ = self.log.append(noop);
+        if let Err(error) = self.log.append(noop) {
+            // Without the no-op this term can commit nothing, so give it up.
+            tracing::error!(
+                group = self.config.group_id,
+                %error,
+                "leader no-op append failed, stepping down"
+            );
+            self.become_follower(self.hard_state.current_term);
+            return;
+        }
         self.term_start_index = Some(noop_index);
         self.publish_leadership();
 
