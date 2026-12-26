@@ -110,7 +110,7 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("DROP SORTED INDEX ") {
         return Some(Arm::DropSortedIndex);
     }
-    if upper.starts_with("SELECT RANK(") || upper.starts_with("SELECT RANK (") {
+    if is_sorted_index_rank(sql) {
         return Some(Arm::Rank);
     }
     if upper.starts_with("SELECT TOPK(")
@@ -202,11 +202,7 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("SELECT CRDT_APPLY(") || upper.starts_with("SELECT CRDT_APPLY (") {
         return Some(Arm::CrdtApply);
     }
-    if upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT(")
-        || upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT (")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT(")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT (")
-    {
+    if is_chunk_text_tvf(sql) {
         return Some(Arm::ChunkText);
     }
     if upper.starts_with("SHOW CHANGES ") {
@@ -410,6 +406,28 @@ fn crdt_apply_forbidden_in_transaction(txn_ctx: &DmlTxnCtx<'_>) -> bool {
 
 fn crdt_transaction_error() -> DdlError {
     DdlError::from_error(&crate::Error::CrdtApplyForbiddenInTransaction)
+}
+
+/// `SELECT RANK(<index>, <key>)`, the sorted-index rank lookup.
+/// SQL window calls carry `OVER` or `FROM` and pass through to the planner.
+pub(super) fn is_sorted_index_rank(sql: &str) -> bool {
+    if !mentions(sql, "RANK") {
+        return false;
+    }
+    let tokens = RouteTokens::new(sql);
+    tokens.leads_with(&["SELECT", "RANK", "("])
+        && !tokens.has_word_from(0, "OVER")
+        && !tokens.has_word_from(0, "FROM")
+}
+
+/// `SELECT * FROM NDB_CHUNK_TEXT(...)`, the table-valued text chunker.
+/// Scalar `SELECT ndb_chunk_text(col, n) FROM t` passes through to the planner.
+pub(super) fn is_chunk_text_tvf(sql: &str) -> bool {
+    if !mentions(sql, "NDB_CHUNK_TEXT") {
+        return false;
+    }
+    let tokens = RouteTokens::new(sql);
+    tokens.leads_with(&["SELECT", "*", "FROM", "NDB_CHUNK_TEXT", "("])
 }
 
 /// `SELECT * FROM RANGE(<index>, <min>, <max>)`, the sorted-index range read.

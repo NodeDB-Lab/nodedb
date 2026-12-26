@@ -38,7 +38,9 @@ pub(super) fn parse_sort_columns(cols_str: &str) -> Result<Vec<(String, String)>
     Ok(columns)
 }
 
+/// The arguments of the one function call in `sql`. Comments are not read.
 pub(super) fn parse_function_args(sql: &str) -> Result<Vec<String>, DdlError> {
+    let sql = nodedb_sql::parser::preprocess::lex::without_comments(sql);
     let start = sql
         .find('(')
         .ok_or_else(|| ddl_err("42601", "expected '(' in function call"))?;

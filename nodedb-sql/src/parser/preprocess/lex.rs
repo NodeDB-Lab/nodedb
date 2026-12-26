@@ -335,6 +335,20 @@ pub fn keyword_positions_outside_literals(sql: &str, kw: &str) -> Vec<usize> {
     positions
 }
 
+/// `sql` with one space in place of each comment. Literals and quoted
+/// identifiers keep their text.
+pub fn without_comments(sql: &str) -> String {
+    segments(sql)
+        .iter()
+        .map(|segment| match segment {
+            SqlSegment::Text(text)
+            | SqlSegment::SingleQuotedString(text)
+            | SqlSegment::QuotedIdent(text) => *text,
+            SqlSegment::LineComment(_) | SqlSegment::BlockComment(_) => " ",
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +585,13 @@ mod tests {
                 .sum();
             assert_eq!(joined, sql.len(), "{sql}");
         }
+    }
+
+    #[test]
+    fn without_comments_keeps_literals() {
+        assert_eq!(
+            without_comments("SELECT /* (a) */ f('/* b */', \"--c\") -- d"),
+            "SELECT   f('/* b */', \"--c\")  "
+        );
     }
 }

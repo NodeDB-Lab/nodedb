@@ -9,7 +9,7 @@
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
-use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
+use nodedb_sql::parser::preprocess::lex::{find_ascii_case_insensitive, without_comments};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::server::response_shape::types::ShapedRows;
@@ -29,8 +29,11 @@ pub(crate) const EXECUTE_CHUNK_TEXT_COLUMNS: &[ColumnSpec] = &[
 /// Parses named (`text => '...'`) or positional arguments from the SQL string,
 /// delegates to `nodedb_query::chunk_text`, and returns a shaped result set.
 pub fn execute_chunk_text(sql: &str) -> Result<Vec<DdlResult>, DdlError> {
-    // Extract the parenthesized args from NDB_CHUNK_TEXT(...).
-    let fn_pos = find_ascii_case_insensitive(sql, "NDB_CHUNK_TEXT(")
+    // Extract the parenthesized args from NDB_CHUNK_TEXT(...), allowing
+    // whitespace and comments between the function name and `(`.
+    let sql = without_comments(sql);
+    let sql = sql.as_str();
+    let fn_pos = find_ascii_case_insensitive(sql, "NDB_CHUNK_TEXT")
         .ok_or_else(|| err("42601", "expected NDB_CHUNK_TEXT(...)"))?;
     let paren_start = fn_pos
         + sql
@@ -189,4 +192,31 @@ fn split_args_respecting_quotes(s: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_chunk_text_accepts_space_before_paren() {
+        let rows = execute_chunk_text("SELECT * FROM NDB_CHUNK_TEXT ('hello world', 5)")
+            .expect("space before paren must parse");
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn execute_chunk_text_reads_no_argument_from_a_comment() {
+        let plain = execute_chunk_text("SELECT * FROM NDB_CHUNK_TEXT('a (b) -- c', 100)");
+        let rows = format!("{:?}", plain.expect("plain call"));
+        assert!(rows.contains("a (b) -- c"), "{rows}");
+        for sql in [
+            "SELECT * FROM NDB_CHUNK_TEXT /* (note) */ ('a (b) -- c', 100)",
+            "/* ndb_chunk_text() */ SELECT * FROM NDB_CHUNK_TEXT('a (b) -- c', 100)",
+            "SELECT * FROM NDB_CHUNK_TEXT('a (b) -- c', /* size, */ 100) -- (end)",
+        ] {
+            let got = execute_chunk_text(sql).expect(sql);
+            assert_eq!(format!("{got:?}"), rows, "{sql}");
+        }
+    }
 }
